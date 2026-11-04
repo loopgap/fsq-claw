@@ -1,0 +1,846 @@
+//! Core types for Claw API
+
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// Maximum number of explicit multimodal parts in one request.
+pub const MAX_MULTIMODAL_PARTS: usize = 8;
+/// Maximum encoded request-side media/text payload retained by the durable
+/// request ledger. This bounds memory, SQLite and provider request pressure.
+pub const MAX_MULTIMODAL_INPUT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Detail hint understood by OpenAI-compatible vision endpoints. Other
+/// adapters preserve the request but may ignore this hint.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageDetail {
+    Auto,
+    Low,
+    High,
+}
+
+/// Provider-neutral input part for the current user request.
+///
+/// This is deliberately separate from the historical text-only `Message`
+/// schema. The runtime persists it with the request/checkpoint and providers
+/// project it into their native wire format without downloading remote data.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text {
+        text: String,
+    },
+    /// A bounded local text file, kept distinct from the user's prose so the
+    /// GUI can render the attachment name and the runtime can audit it.
+    FileText {
+        name: String,
+        media_type: String,
+        text: String,
+    },
+    ImageUrl {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<ImageDetail>,
+    },
+    ImageBase64 {
+        media_type: String,
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<ImageDetail>,
+    },
+}
+
+impl ContentPart {
+    /// Validate one part without performing network or filesystem access.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        match self {
+            Self::Text { text } if text.trim().is_empty() => {
+                Err("multimodal text part must not be empty".to_string())
+            }
+            Self::Text { .. } => Ok(()),
+            Self::FileText {
+                name,
+                media_type,
+                text,
+            } => {
+                if name.trim().is_empty() || name.len() > 256 {
+                    return Err("attached text file name must contain 1-256 bytes".to_string());
+                }
+                if media_type.trim().is_empty() || media_type.len() > 128 {
+                    return Err("attached text file media type is invalid".to_string());
+                }
+                if text.is_empty() {
+                    return Err("attached text file must not be empty".to_string());
+                }
+                if text.len() > MAX_MULTIMODAL_INPUT_BYTES {
+                    return Err("attached text file exceeds the multimodal input limit".to_string());
+                }
+                Ok(())
+            }
+            Self::ImageUrl { url, .. } => {
+                let is_http = url.starts_with("https://") || url.starts_with("http://");
+                let is_image_data = url.starts_with("data:image/") && url.contains(";base64,");
+                if !is_http && !is_image_data {
+                    return Err("image URL must use http(s) or a base64 image data URL".to_string());
+                }
+                if url.len() > MAX_MULTIMODAL_INPUT_BYTES {
+                    return Err("image URL exceeds the multimodal input limit".to_string());
+                }
+                Ok(())
+            }
+            Self::ImageBase64 {
+                media_type, data, ..
+            } => {
+                if !matches!(
+                    media_type.as_str(),
+                    "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                ) {
+                    return Err(format!(
+                        "unsupported image media type '{media_type}'; use png, jpeg, webp or gif"
+                    ));
+                }
+                if data.is_empty()
+                    || data.len() % 4 != 0
+                    || !data.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+                    })
+                {
+                    return Err("image base64 data is not valid canonical base64".to_string());
+                }
+                if data.len() > MAX_MULTIMODAL_INPUT_BYTES {
+                    return Err("image base64 data exceeds the multimodal input limit".to_string());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Return a bounded estimate used for context admission, without decoding
+    /// or copying image bytes. Provider billing remains provider-specific.
+    #[must_use]
+    pub fn estimated_tokens(&self) -> usize {
+        match self {
+            Self::Text { text } => text.len().saturating_add(16),
+            Self::FileText { name, text, .. } => {
+                name.len().saturating_add(text.len()).saturating_add(32)
+            }
+            Self::ImageUrl { url, .. } => 1024usize.saturating_add(url.len().min(4096) / 4),
+            Self::ImageBase64 { data, .. } => 1024usize.saturating_add(data.len().min(16_384) / 4),
+        }
+    }
+
+    /// Build a complete multimodal payload for a user message. A request may
+    /// provide only attachments; the text projection is then prepended once.
+    pub fn effective_for_user_message(
+        message: &str,
+        parts: &[Self],
+    ) -> std::result::Result<Vec<Self>, String> {
+        for part in parts {
+            part.validate()?;
+        }
+        if parts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let message_is_already_present = parts
+            .iter()
+            .any(|part| matches!(part, Self::Text { text } if text == message));
+        if message.is_empty() || message_is_already_present {
+            return Ok(parts.to_vec());
+        }
+        let mut effective = Vec::with_capacity(parts.len().saturating_add(1));
+        effective.push(Self::Text {
+            text: message.to_string(),
+        });
+        effective.extend_from_slice(parts);
+        Ok(effective)
+    }
+
+    /// Decode the local data-URL form for adapters such as Ollama that accept
+    /// only base64 image bytes and must never fetch remote URLs.
+    pub fn as_ollama_base64(&self) -> std::result::Result<Option<String>, String> {
+        match self {
+            Self::ImageBase64 { data, .. } => Ok(Some(data.clone())),
+            Self::ImageUrl { url, .. } if url.starts_with("data:image/") => url
+                .split_once(",")
+                .map(|(_, data)| Some(data.to_string()))
+                .ok_or_else(|| "invalid image data URL".to_string()),
+            Self::ImageUrl { .. } => Err(
+                "remote image URLs are unavailable for the Ollama REST adapter; use base64 data"
+                    .to_string(),
+            ),
+            Self::Text { .. } | Self::FileText { .. } => Ok(None),
+        }
+    }
+}
+
+/// Message role in conversation
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// A message in the conversation
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Message {
+    pub role: Role,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+}
+
+/// A tool call request
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub function: FunctionCall,
+}
+
+/// Function call details
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// Tool result
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolResult {
+    pub tool_call_id: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+}
+
+/// LLM response
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Response {
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+/// Token usage statistics
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Usage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub total_tokens: u32,
+}
+
+/// Chat completion request
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatRequest {
+    pub model: String,
+    pub messages: Vec<Message>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequences: Option<Vec<String>>,
+    /// Provider-specific request timeout in seconds. `None` delegates to the
+    /// provider/runtime default; zero explicitly disables the provider-only
+    /// timeout while the run budget remains authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
+    /// Additional provider retries for this logical call. The provider wrapper
+    /// clamps this value to its configured safety maximum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Arc<Vec<ToolDefinition>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    /// Explicit multimodal parts for the current user request. Historical
+    /// `Message` values remain text-only for schema compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_parts: Option<Arc<Vec<ContentPart>>>,
+}
+
+/// Tool definition for LLM
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    #[serde(rename = "type")]
+    pub tool_type: String,
+    pub function: FunctionDefinition,
+}
+
+/// Function definition
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+/// Stream chunk
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamChunk {
+    pub delta: Delta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+}
+
+/// Delta content
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Delta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallDelta>>,
+}
+
+/// Tool call delta for streaming
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallDelta {
+    pub index: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<FunctionCallDelta>,
+}
+
+/// Function call delta
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionCallDelta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_role_equality() {
+        assert_eq!(Role::System, Role::System);
+        assert_eq!(Role::User, Role::User);
+        assert_eq!(Role::Assistant, Role::Assistant);
+        assert_eq!(Role::Tool, Role::Tool);
+        assert_ne!(Role::System, Role::User);
+        assert_ne!(Role::User, Role::Assistant);
+        assert_ne!(Role::Assistant, Role::Tool);
+    }
+
+    #[test]
+    fn test_role_debug() {
+        assert_eq!(format!("{:?}", Role::System), "System");
+        assert_eq!(format!("{:?}", Role::User), "User");
+        assert_eq!(format!("{:?}", Role::Assistant), "Assistant");
+        assert_eq!(format!("{:?}", Role::Tool), "Tool");
+    }
+
+    #[test]
+    fn test_role_serde_roundtrip() {
+        for role in [Role::System, Role::User, Role::Assistant, Role::Tool] {
+            let json = serde_json::to_string(&role).unwrap();
+            let deserialized: Role = serde_json::from_str(&json).unwrap();
+            assert_eq!(role, deserialized);
+        }
+    }
+
+    #[test]
+    fn test_role_from_json() {
+        assert_eq!(
+            serde_json::from_str::<Role>("\"System\"").unwrap(),
+            Role::System
+        );
+        assert_eq!(
+            serde_json::from_str::<Role>("\"User\"").unwrap(),
+            Role::User
+        );
+        assert_eq!(
+            serde_json::from_str::<Role>("\"Assistant\"").unwrap(),
+            Role::Assistant
+        );
+        assert_eq!(
+            serde_json::from_str::<Role>("\"Tool\"").unwrap(),
+            Role::Tool
+        );
+    }
+
+    #[test]
+    fn test_role_invalid_json() {
+        assert!(serde_json::from_str::<Role>("\"Invalid\"").is_err());
+    }
+
+    #[test]
+    fn test_message_construction() {
+        let msg = Message {
+            role: Role::User,
+            content: "hello".into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        };
+        assert_eq!(msg.role, Role::User);
+        assert_eq!(msg.content, "hello");
+        assert!(msg.name.is_none());
+    }
+
+    #[test]
+    fn test_message_with_optional_fields() {
+        let msg = Message {
+            role: Role::Tool,
+            content: "result".into(),
+            name: Some("bash".into()),
+            tool_call_id: Some("call_123".into()),
+            tool_calls: None,
+        };
+        assert_eq!(msg.name.unwrap(), "bash");
+        assert_eq!(msg.tool_call_id.unwrap(), "call_123");
+    }
+
+    #[test]
+    fn test_message_serde_roundtrip() {
+        let msg = Message {
+            role: Role::Assistant,
+            content: "hi".into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "call_1".into(),
+                function: FunctionCall {
+                    name: "bash".into(),
+                    arguments: "{\"cmd\":\"ls\"}".into(),
+                },
+            }]),
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        let deserialized: Message = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.role, Role::Assistant);
+        assert_eq!(deserialized.content, "hi");
+        assert_eq!(deserialized.tool_calls.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_message_none_fields_not_serialized() {
+        let msg = Message {
+            role: Role::User,
+            content: "test".into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(!json.contains("name"));
+        assert!(!json.contains("tool_call_id"));
+        assert!(!json.contains("tool_calls"));
+    }
+
+    #[test]
+    fn test_tool_call_construction() {
+        let tc = ToolCall {
+            id: "call_abc".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: "{\"path\":\"/tmp/test.txt\"}".into(),
+            },
+        };
+        assert_eq!(tc.id, "call_abc");
+        assert_eq!(tc.function.name, "read_file");
+    }
+
+    #[test]
+    fn test_tool_call_serde_roundtrip() {
+        let tc = ToolCall {
+            id: "call_1".into(),
+            function: FunctionCall {
+                name: "fn".into(),
+                arguments: "{}".into(),
+            },
+        };
+        let json = serde_json::to_string(&tc).unwrap();
+        let deserialized: ToolCall = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.id, "call_1");
+    }
+
+    #[test]
+    fn test_function_call_construction() {
+        let fc = FunctionCall {
+            name: "sum".into(),
+            arguments: "{\"a\":1,\"b\":2}".into(),
+        };
+        assert_eq!(fc.name, "sum");
+        assert_eq!(fc.arguments, "{\"a\":1,\"b\":2}");
+    }
+
+    #[test]
+    fn test_tool_result_construction() {
+        let tr = ToolResult {
+            tool_call_id: "call_1".into(),
+            content: "output".into(),
+            is_error: Some(false),
+        };
+        assert_eq!(tr.tool_call_id, "call_1");
+        assert_eq!(tr.is_error, Some(false));
+    }
+
+    #[test]
+    fn test_tool_result_serde_roundtrip() {
+        let tr = ToolResult {
+            tool_call_id: "id".into(),
+            content: "data".into(),
+            is_error: None,
+        };
+        let json = serde_json::to_string(&tr).unwrap();
+        assert!(!json.contains("is_error"));
+        let deserialized: ToolResult = serde_json::from_str(&json).unwrap();
+        assert!(deserialized.is_error.is_none());
+    }
+
+    #[test]
+    fn test_response_construction() {
+        let resp = Response {
+            content: Some("answer".into()),
+            tool_calls: None,
+            finish_reason: Some("stop".into()),
+            usage: None,
+        };
+        assert_eq!(resp.content.unwrap(), "answer");
+        assert_eq!(resp.finish_reason.unwrap(), "stop");
+    }
+
+    #[test]
+    fn test_response_all_none() {
+        let resp = Response {
+            content: None,
+            tool_calls: None,
+            finish_reason: None,
+            usage: None,
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        let deserialized: Response = serde_json::from_str(&json).unwrap();
+        assert!(deserialized.content.is_none());
+    }
+
+    #[test]
+    fn test_response_with_usage() {
+        let resp = Response {
+            content: Some("".into()),
+            tool_calls: None,
+            finish_reason: None,
+            usage: Some(Usage {
+                prompt_tokens: 10,
+                completion_tokens: 20,
+                total_tokens: 30,
+            }),
+        };
+        let usage = resp.usage.unwrap();
+        assert_eq!(usage.total_tokens, 30);
+    }
+
+    #[test]
+    fn test_usage_serde_roundtrip() {
+        let usage = Usage {
+            prompt_tokens: 100,
+            completion_tokens: 200,
+            total_tokens: 300,
+        };
+        let json = serde_json::to_string(&usage).unwrap();
+        let deserialized: Usage = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.prompt_tokens, 100);
+        assert_eq!(deserialized.completion_tokens, 200);
+        assert_eq!(deserialized.total_tokens, 300);
+    }
+
+    #[test]
+    fn test_chat_request_minimal() {
+        let req = ChatRequest {
+            model: "gpt-4".into(),
+            messages: vec![],
+            temperature: None,
+            top_p: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+            stop_sequences: None,
+            request_timeout_secs: None,
+            max_retries: None,
+            max_tokens: None,
+            tools: None,
+            stream: None,
+            input_parts: None,
+        };
+        assert_eq!(req.model, "gpt-4");
+        assert!(req.messages.is_empty());
+    }
+
+    #[test]
+    fn test_chat_request_full() {
+        let req = ChatRequest {
+            model: "claude-3".into(),
+            messages: vec![Message {
+                role: Role::User,
+                content: "hi".into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            }],
+            temperature: Some(0.7),
+            top_p: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+            stop_sequences: None,
+            request_timeout_secs: None,
+            max_retries: None,
+            max_tokens: Some(1024),
+            tools: Some(Arc::new(vec![ToolDefinition {
+                tool_type: "function".into(),
+                function: FunctionDefinition {
+                    name: "search".into(),
+                    description: "search the web".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+            }])),
+            stream: Some(true),
+            input_parts: None,
+        };
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.temperature.unwrap(), 0.7);
+        assert!(req.tools.is_some());
+    }
+
+    #[test]
+    fn test_chat_request_serde_roundtrip() {
+        let req = ChatRequest {
+            model: "gpt-4".into(),
+            messages: vec![Message {
+                role: Role::System,
+                content: "you are helpful".into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            }],
+            temperature: Some(0.5),
+            top_p: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+            stop_sequences: None,
+            request_timeout_secs: None,
+            max_retries: None,
+            max_tokens: None,
+            tools: None,
+            stream: Some(false),
+            input_parts: None,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(!json.contains("request_timeout_secs"));
+        assert!(!json.contains("max_retries"));
+        let deserialized: ChatRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.model, "gpt-4");
+        assert_eq!(deserialized.temperature, Some(0.5));
+    }
+
+    #[test]
+    fn multimodal_parts_roundtrip_and_build_effective_payload() {
+        let parts = vec![ContentPart::ImageBase64 {
+            media_type: "image/png".into(),
+            data: "aGVsbG8=".into(),
+            detail: Some(ImageDetail::Low),
+        }];
+        let effective = ContentPart::effective_for_user_message("describe this", &parts).unwrap();
+        assert!(matches!(effective[0], ContentPart::Text { .. }));
+        assert_eq!(effective.len(), 2);
+        let json = serde_json::to_string(&parts).unwrap();
+        let restored: Vec<ContentPart> = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, parts);
+    }
+
+    #[test]
+    fn multimodal_validation_rejects_unsafe_urls_and_bad_base64() {
+        assert!(
+            ContentPart::ImageUrl {
+                url: "file:///secret.png".into(),
+                detail: None,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ContentPart::ImageBase64 {
+                media_type: "image/png".into(),
+                data: "not base64".into(),
+                detail: None,
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn file_text_parts_validate_and_roundtrip() {
+        let part = ContentPart::FileText {
+            name: "README.md".into(),
+            media_type: "text/markdown".into(),
+            text: "# Claw".into(),
+        };
+        part.validate().unwrap();
+        let json = serde_json::to_string(&part).unwrap();
+        assert_eq!(serde_json::from_str::<ContentPart>(&json).unwrap(), part);
+        assert!(
+            ContentPart::FileText {
+                name: "bad".into(),
+                media_type: "text/plain".into(),
+                text: String::new(),
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_tool_definition_serde() {
+        let td = ToolDefinition {
+            tool_type: "function".into(),
+            function: FunctionDefinition {
+                name: "get_weather".into(),
+                description: "Get weather info".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"}
+                    }
+                }),
+            },
+        };
+        let json = serde_json::to_string(&td).unwrap();
+        assert!(json.contains("\"type\":\"function\""));
+        let deserialized: ToolDefinition = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.function.name, "get_weather");
+    }
+
+    #[test]
+    fn test_stream_chunk_construction() {
+        let chunk = StreamChunk {
+            delta: Delta {
+                content: Some("hello".into()),
+                tool_calls: None,
+            },
+            finish_reason: None,
+        };
+        assert_eq!(chunk.delta.content.unwrap(), "hello");
+    }
+
+    #[test]
+    fn test_stream_chunk_serde_roundtrip() {
+        let chunk = StreamChunk {
+            delta: Delta {
+                content: Some("token".into()),
+                tool_calls: None,
+            },
+            finish_reason: Some("stop".into()),
+        };
+        let json = serde_json::to_string(&chunk).unwrap();
+        let deserialized: StreamChunk = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.finish_reason.unwrap(), "stop");
+    }
+
+    #[test]
+    fn test_tool_call_delta_construction() {
+        let delta = ToolCallDelta {
+            index: 0,
+            id: Some("call_1".into()),
+            function: Some(FunctionCallDelta {
+                name: Some("bash".into()),
+                arguments: Some("{\"cmd".into()),
+            }),
+        };
+        assert_eq!(delta.index, 0);
+        assert_eq!(delta.id.unwrap(), "call_1");
+    }
+
+    #[test]
+    fn test_tool_call_delta_serde() {
+        let delta = ToolCallDelta {
+            index: 1,
+            id: None,
+            function: None,
+        };
+        let json = serde_json::to_string(&delta).unwrap();
+        let deserialized: ToolCallDelta = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.index, 1);
+        assert!(deserialized.id.is_none());
+        assert!(deserialized.function.is_none());
+    }
+
+    #[test]
+    fn test_function_call_delta_serde() {
+        let fcd = FunctionCallDelta {
+            name: None,
+            arguments: Some("partial".into()),
+        };
+        let json = serde_json::to_string(&fcd).unwrap();
+        let deserialized: FunctionCallDelta = serde_json::from_str(&json).unwrap();
+        assert!(deserialized.name.is_none());
+        assert_eq!(deserialized.arguments.unwrap(), "partial");
+    }
+
+    #[test]
+    fn test_empty_content_message() {
+        let msg = Message {
+            role: Role::Assistant,
+            content: "".into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        };
+        assert!(msg.content.is_empty());
+    }
+
+    #[test]
+    fn test_response_serde_roundtrip() {
+        let resp = Response {
+            content: Some("text".into()),
+            tool_calls: Some(vec![ToolCall {
+                id: "c1".into(),
+                function: FunctionCall {
+                    name: "f".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+            finish_reason: Some("tool_calls".into()),
+            usage: Some(Usage {
+                prompt_tokens: 5,
+                completion_tokens: 10,
+                total_tokens: 15,
+            }),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        let deserialized: Response = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.content.unwrap(), "text");
+        assert_eq!(deserialized.tool_calls.unwrap().len(), 1);
+        assert_eq!(deserialized.usage.unwrap().total_tokens, 15);
+    }
+
+    #[test]
+    fn test_message_clone() {
+        let msg = Message {
+            role: Role::User,
+            content: "test".into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        };
+        let cloned = msg.clone();
+        assert_eq!(msg.content, cloned.content);
+    }
+}

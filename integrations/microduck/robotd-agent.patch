@@ -1,0 +1,656 @@
+--- a/robotd/src/main.rs
++++ b/robotd/src/main.rs
+@@ -18,6 +18,7 @@
+ //! publishes and never calls into the loop — a wedged loop reports itself unhealthy rather
+ //! than hanging the caller.
+
++mod agent;
+ mod chorale;
+ mod control;
+ mod head_imu;
+@@ -235,6 +236,10 @@
+     /// Socket to serve the `robot.*` API on. `updaterd --robot-socket` must match.
+     #[arg(long, default_value = "/run/robotd.sock")]
+     socket: PathBuf,
++
++    /// Experimental Agent endpoint, available only with --fake.
++    #[arg(long, requires = "fake")]
++    agent_socket: Option<PathBuf>,
+
+     /// Params file. Defaults to `/etc/robot/robotd.toml`, which may be absent — an
+     /// unprovisioned board comes up on defaults. A path given here must exist.
+@@ -1174,6 +1179,36 @@
+     }
+
+     let intents = Arc::new(Intents::new());
++    let mut agent_endpoint = if let Some(path) = args.agent_socket.as_ref() {
++        if path == &args.socket {
++            tracing::error!("agent socket must differ from operator socket");
++            return ExitCode::FAILURE;
++        }
++        if let Err(error) = intents.agent.enable() {
++            tracing::error!(%error, "cannot initialize agent session");
++            return ExitCode::FAILURE;
++        }
++        match claim_socket(path).await {
++            Ok((lock, listener)) => Some((lock, listener)),
++            Err(error) => {
++                tracing::error!(%error, "cannot claim agent socket");
++                return ExitCode::FAILURE;
++            }
++        }
++    } else {
++        None
++    };
++    let (agent_lock, agent_server) = match agent_endpoint.take() {
++        Some((lock, listener)) => (
++            Some(lock),
++            Some(tokio::spawn(agent::serve(
++                listener,
++                Arc::clone(&state),
++                Arc::clone(&intents),
++            ))),
++        ),
++        None => (None, None),
++    };
+
+     start_head_imu(&state, &params, args.fake || args.sim.is_some());
+
+@@ -1243,6 +1278,13 @@
+     state.vetbook.save();
+     // Bounded: an LED write that hangs on the expander must not hold the daemon up.
+     let _ = tokio::time::timeout(Duration::from_secs(1), leds).await;
++    if let Some(server) = agent_server {
++        server.abort();
++    }
++    if let Some(path) = args.agent_socket.as_ref() {
++        let _ = std::fs::remove_file(path);
++    }
++    drop(agent_lock);
+     let _ = std::fs::remove_file(&args.socket);
+     code
+ }
+@@ -2519,7 +2561,10 @@
+         }
+         state.fallen.store(safety.fallen(), Ordering::Relaxed);
+
+-        let snapshot = intents.snapshot();
++        let Some((snapshot, agent_generation)) = intents.agent.snapshot(&intents) else {
++            tracing::error!("agent lock poisoned; stopping control loop");
++            break;
++        };
+         let (gated, deadman) = safety.gate(snapshot.command, snapshot.twist_age);
+         let mut limits: Vec<duck_control::safety::Limit> = deadman.into_iter().collect();
+
+@@ -3908,10 +3953,18 @@
+             watch.commanded(&targets);
+         }
+
+-        last_targets = targets;
+-        match safety.apply(targets, hold, gain) {
+-            Ok(applied) => limits.extend(applied.limits),
+-            Err(e) => tracing::warn!(error = %e, "bus write failed"),
++        if intents
++            .agent
++            .apply(agent_generation, || {
++                last_targets = targets;
++                match safety.apply(targets, hold, gain) {
++                    Ok(applied) => limits.extend(applied.limits),
++                    Err(e) => tracing::warn!(error = %e, "bus write failed"),
++                }
++            })
++            .is_none()
++        {
++            continue;
+         }
+
+         vettally.tick(&vetbook::Facts {
+@@ -4540,6 +4593,20 @@
+             }
+         };
+
++        if request.method == "agent.release_manual" {
++            if let Some(id) = request.id.clone() {
++                let response = if intents.agent.release_manual(&intents) {
++                    proto::Response::ok(Some(id), &serde_json::json!({"released": true}))
++                } else {
++                    proto::Response::err(
++                        Some(id),
++                        proto::Error::new(proto::code::INTERNAL_ERROR, "unavailable"),
++                    )
++                };
++                write_line(&mut write_half, &response).await?;
++            }
++            continue;
++        }
+         let call = request.as_call();
+
+         // Notifications get no reply, per the spec. Continuous intents arrive this way —
+@@ -4547,7 +4614,13 @@
+         // useful to say about a velocity that is superseded 20 ms later.
+         let Some(id) = request.id.clone() else {
+             if let Ok(call) = call {
+-                apply_intent(&state, &intents, &call);
++                if manual_call(&call) {
++                    let _ = intents
++                        .agent
++                        .manual(&intents, || apply_intent(&state, &intents, &call));
++                } else {
++                    apply_intent(&state, &intents, &call);
++                }
+             }
+             continue;
+         };
+@@ -4577,11 +4650,51 @@
+         }
+
+         let response = match call {
++            Ok(call) if manual_call(&call) => intents
++                .agent
++                .manual(&intents, || dispatch(&state, &intents, id.clone(), &call))
++                .unwrap_or_else(|| {
++                    if matches!(call, proto::Call::RobotStop) {
++                        intents.stop();
++                    }
++                    proto::Response::err(
++                        Some(id),
++                        proto::Error::new(proto::code::INTERNAL_ERROR, "unavailable"),
++                    )
++                }),
+             Ok(call) => dispatch(&state, &intents, id, &call),
+             Err(e) => proto::Response::err(Some(id), e),
+         };
+         write_line(&mut write_half, &response).await?;
+     }
++}
++
++fn manual_call(call: &proto::Call) -> bool {
++    matches!(
++        call,
++        proto::Call::RobotMove(_)
++            | proto::Call::RobotHead(_)
++            | proto::Call::RobotLook(_)
++            | proto::Call::RobotStop
++            | proto::Call::RobotEnable(_)
++            | proto::Call::RobotInit
++            | proto::Call::RobotRelax
++            | proto::Call::RobotRebootMotors(_)
++            | proto::Call::RobotRest
++            | proto::Call::RobotDo(_)
++            | proto::Call::RobotPose(_)
++            | proto::Call::RobotMouth(_)
++            | proto::Call::RobotSound(_)
++            | proto::Call::RobotTheremin(_)
++            | proto::Call::RobotChorale(_)
++            | proto::Call::ChoraleHeard(_)
++            | proto::Call::RobotShutdown
++            | proto::Call::RobotSetMode(_)
++            | proto::Call::RobotLoadPolicy(_)
++            | proto::Call::RobotReloadPolicies
++            | proto::Call::RobotSetSkill(_)
++            | proto::Call::RobotRemoveSkill(_)
++    )
+ }
+
+ /// Answer one request.
+--- a/robotd/src/intents.rs
++++ b/robotd/src/intents.rs
+@@ -135,6 +135,7 @@
+ }
+
+ pub struct Intents {
++    pub agent: crate::agent::Arbitration,
+     /// Epoch for every stamp. `Instant` so the clock cannot run backwards under us.
+     epoch: Instant,
+     twist: ArcSwap<Stamped<[f64; 3]>>,
+@@ -266,6 +267,7 @@
+         let epoch = Instant::now();
+         Self {
+             epoch,
++            agent: crate::agent::Arbitration::default(),
+             // Stamped at zero, so before any client connects the twist already reads as
+             // maximally stale and the deadman holds the robot still. Starting "fresh" would
+             // mean a robot that briefly believes it has a live driver.
+--- /dev/null
++++ b/robotd/src/agent.rs
+@@ -0,0 +1,440 @@
++use std::io::Read;
++use std::sync::{
++    Mutex,
++    atomic::{AtomicBool, Ordering},
++};
++use std::time::Duration;
++
++use duck_ipc_proto as proto;
++use serde_json::{Value, json};
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::{UnixListener, UnixStream};
++
++use crate::{Intents, RobotState};
++use std::sync::Arc;
++
++const MAX_AGE_MS: u64 = 250;
++const LEASE_MS: u64 = 1000;
++const MAX_LINE: usize = 65536;
++
++#[derive(Default)]
++struct State {
++    session: String,
++    generation: u64,
++    owner: Option<u64>,
++    lease: String,
++    expires_ms: u64,
++    manual: bool,
++    sequence: u64,
++    observation: u64,
++    observation_owner: u64,
++    captured_ms: u64,
++    command_deadline_ms: u64,
++    command_observed_ms: u64,
++    active_command: bool,
++}
++
++#[derive(Default)]
++pub struct Arbitration {
++    enabled: AtomicBool,
++    state: Mutex<State>,
++}
++
++fn now_ms() -> u64 {
++    proto::clock::monotonic_ns() / 1_000_000
++}
++
++impl Arbitration {
++    pub fn enable(&self) -> std::io::Result<()> {
++        let mut bytes = [0u8; 16];
++        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
++        let session: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
++        let mut state = self
++            .state
++            .lock()
++            .map_err(|_| std::io::Error::other("agent lock poisoned"))?;
++        state.session = session;
++        self.enabled.store(true, Ordering::Release);
++        Ok(())
++    }
++
++    fn revoke(state: &mut State, intents: &Intents) {
++        if state.owner.take().is_some() {
++            state.generation = state.generation.saturating_add(1);
++            state.active_command = false;
++            intents.stop();
++        }
++    }
++
++    pub fn manual<F, T>(&self, intents: &Intents, f: F) -> Option<T>
++    where
++        F: FnOnce() -> T,
++    {
++        if !self.enabled.load(Ordering::Acquire) {
++            return Some(f());
++        }
++        let mut state = self.state.lock().ok()?;
++        if !state.session.is_empty() {
++            Self::revoke(&mut state, intents);
++            state.manual = true;
++        }
++        Some(f())
++    }
++
++    pub fn release_manual(&self, intents: &Intents) -> bool {
++        if !self.enabled.load(Ordering::Acquire) {
++            return false;
++        }
++        if let Ok(mut state) = self.state.lock() {
++            state.manual = false;
++            intents.stop();
++            true
++        } else {
++            false
++        }
++    }
++
++    pub fn snapshot(&self, intents: &Intents) -> Option<(crate::intents::Snapshot, u64)> {
++        if !self.enabled.load(Ordering::Acquire) {
++            return Some((intents.snapshot(), 0));
++        }
++        let mut state = self.state.lock().ok()?;
++        let now = now_ms();
++        if state.owner.is_some()
++            && (now >= state.expires_ms
++                || (state.active_command
++                    && (now >= state.command_deadline_ms
++                        || now.saturating_sub(state.command_observed_ms) > MAX_AGE_MS)))
++        {
++            Self::revoke(&mut state, intents);
++        }
++        Some((intents.snapshot(), state.generation))
++    }
++
++    pub fn apply<F>(&self, generation: u64, f: F) -> Option<()>
++    where
++        F: FnOnce(),
++    {
++        if !self.enabled.load(Ordering::Acquire) {
++            f();
++            return Some(());
++        }
++        let state = self.state.lock().ok()?;
++        let now = now_ms();
++        if state.generation != generation
++            || (state.owner.is_some()
++                && (now >= state.expires_ms
++                    || (state.active_command
++                        && (now >= state.command_deadline_ms
++                            || now.saturating_sub(state.command_observed_ms) > MAX_AGE_MS))))
++        {
++            return None;
++        }
++        f();
++        Some(())
++    }
++
++    fn disconnect(&self, connection: u64, intents: &Intents) {
++        if let Ok(mut state) = self.state.lock() {
++            if state.owner == Some(connection) {
++                Self::revoke(&mut state, intents);
++            }
++        }
++    }
++}
++
++fn error(id: Value, code: i32, message: &str) -> Value {
++    json!({"jsonrpc":"2.0", "id":id, "error":{"code":code,"message":message}})
++}
++fn ok(id: Value, result: Value) -> Value {
++    json!({"jsonrpc":"2.0", "id":id, "result":result})
++}
++
++async fn line(stream: &mut UnixStream) -> std::io::Result<Option<Vec<u8>>> {
++    let mut bytes = Vec::new();
++    loop {
++        match stream.read_u8().await {
++            Ok(b'\n') => return Ok(Some(bytes)),
++            Ok(b) if bytes.len() < MAX_LINE - 1 => bytes.push(b),
++            Ok(_) => return Err(std::io::Error::other("frame too large")),
++            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
++            Err(e) => return Err(e),
++        }
++    }
++}
++
++async fn connection(
++    mut stream: UnixStream,
++    number: u64,
++    robot: Arc<RobotState>,
++    intents: Arc<Intents>,
++) -> std::io::Result<()> {
++    let mut frames = robot.state_tx.subscribe();
++    let result = async {
++        while let Some(bytes) = line(&mut stream).await? {
++            let request: Value = match serde_json::from_slice(&bytes) {
++                Ok(value) => value,
++                Err(_) => { stream.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}\n").await?; continue; }
++            };
++            let Some(id) = request.get("id").filter(|v| v.as_u64().is_some()).cloned() else { continue; };
++            if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
++                let mut response = serde_json::to_vec(&error(id, -32600, "invalid request"))?;
++                response.push(b'\n'); stream.write_all(&response).await?; continue;
++            }
++            let method = request.get("method").and_then(Value::as_str).unwrap_or("");
++            let params = request.get("params").unwrap_or(&Value::Null);
++            let response = if method == "agent.observe" {
++                match tokio::time::timeout(Duration::from_millis(MAX_AGE_MS), frames.recv()).await {
++                    Ok(Ok(frame)) if frame.t_ns > 0 && now_ms().checked_sub(frame.t_ns / 1_000_000).is_some_and(|age| age <= MAX_AGE_MS) => {
++                        match intents.agent.state.lock() {
++                            Ok(mut state) => {
++                                state.observation = state.observation.saturating_add(1);
++                                state.observation_owner = number;
++                                state.captured_ms = frame.t_ns / 1_000_000;
++                                ok(id, json!({"session":state.session,"observation":state.observation,"captured_ms":state.captured_ms,"state":frame}))
++                            }
++                            Err(_) => error(id, -32000, "unavailable"),
++                        }
++                    }
++                    _ => error(id, -32000, "observation unavailable"),
++                }
++            } else {
++                match intents.agent.state.lock() {
++                    Ok(mut state) => handle(&mut state, number, method, params, id, &intents),
++                    Err(_) => error(id, -32000, "unavailable"),
++                }
++            };
++            let mut response = serde_json::to_vec(&response)?;
++            response.push(b'\n');
++            if response.len() > MAX_LINE { return Err(std::io::Error::other("response too large")); }
++            stream.write_all(&response).await?;
++        }
++        Ok(())
++    }.await;
++    intents.agent.disconnect(number, &intents);
++    result
++}
++
++fn handle(
++    state: &mut State,
++    connection: u64,
++    method: &str,
++    p: &Value,
++    id: Value,
++    intents: &Intents,
++) -> Value {
++    let now = now_ms();
++    if state.owner.is_some() && now >= state.expires_ms {
++        Arbitration::revoke(state, intents);
++    }
++    if method == "agent.acquire" {
++        if state.manual || state.owner.is_some() {
++            return error(id, -32000, "control unavailable");
++        }
++        state.generation = state.generation.saturating_add(1);
++        state.owner = Some(connection);
++        state.sequence = 0;
++        state.lease = format!("{}-{}", state.session, state.generation);
++        state.expires_ms = now.saturating_add(LEASE_MS);
++        return ok(
++            id,
++            json!({"session":state.session,"lease":state.lease,"expires_ms":state.expires_ms}),
++        );
++    }
++    if method != "agent.move" && method != "agent.stop" {
++        return error(id, -32601, "method unavailable");
++    }
++    let Some(action) = p
++        .get("action_id")
++        .and_then(Value::as_str)
++        .filter(|s| !s.is_empty() && s.len() <= 128)
++    else {
++        return error(id, -32602, "invalid action_id");
++    };
++    let Some(sequence) = p.get("sequence").and_then(Value::as_u64) else {
++        return error(id, -32602, "invalid sequence");
++    };
++    let Some(deadline) = p.get("deadline_ms").and_then(Value::as_u64) else {
++        return error(id, -32602, "invalid deadline");
++    };
++    if state.manual
++        || state.owner != Some(connection)
++        || p.get("session").and_then(Value::as_str) != Some(&state.session)
++        || p.get("lease").and_then(Value::as_str) != Some(&state.lease)
++        || sequence <= state.sequence
++        || deadline <= now
++        || deadline > now.saturating_add(MAX_AGE_MS)
++    {
++        return error(id, -32000, "expired or invalid control");
++    }
++    if method == "agent.move" {
++        let observation = p.get("observation").and_then(Value::as_u64);
++        let velocity = [
++            p.get("vx").and_then(Value::as_f64),
++            p.get("vy").and_then(Value::as_f64),
++            p.get("vyaw").and_then(Value::as_f64),
++        ];
++        if state.observation_owner != connection
++            || observation != Some(state.observation)
++            || state.observation == 0
++            || now
++                .checked_sub(state.captured_ms)
++                .is_none_or(|age| age > MAX_AGE_MS)
++            || velocity
++                .iter()
++                .any(|v| v.is_none_or(|x| !x.is_finite() || x.abs() > 0.25))
++        {
++            return error(id, -32000, "observation or velocity invalid");
++        }
++        let [Some(vx), Some(vy), Some(vyaw)] = velocity else {
++            return error(id, -32602, "invalid velocity");
++        };
++        intents.set_twist([vx, vy, vyaw]);
++        state.sequence = sequence;
++        state.command_deadline_ms = deadline;
++        state.command_observed_ms = state.captured_ms;
++        state.active_command = true;
++    } else {
++        Arbitration::revoke(state, intents);
++    }
++    ok(id, json!({"action_id":action,"accepted":true}))
++}
++
++pub async fn serve(
++    listener: UnixListener,
++    robot: Arc<RobotState>,
++    intents: Arc<Intents>,
++) -> std::io::Result<()> {
++    let mut number = 0u64;
++    loop {
++        let (stream, _) = listener.accept().await?;
++        number = number
++            .checked_add(1)
++            .ok_or_else(|| std::io::Error::other("connection id exhausted"))?;
++        let robot = Arc::clone(&robot);
++        let intents = Arc::clone(&intents);
++        tokio::spawn(async move {
++            let _ = connection(stream, number, robot, intents).await;
++        });
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn takeover_invalidates_snapshot_and_old_lease() {
++        let intents = Intents::new();
++        intents.agent.enabled.store(true, Ordering::Release);
++        {
++            let mut state = intents.agent.state.lock().expect("state");
++            state.session = "test-session".into();
++            let now = now_ms();
++            state.observation = 1;
++            state.observation_owner = 7;
++            state.captured_ms = now;
++            assert_eq!(
++                handle(
++                    &mut state,
++                    7,
++                    "agent.acquire",
++                    &json!({}),
++                    json!(1),
++                    &intents
++                )["result"]["session"],
++                "test-session"
++            );
++            let lease = state.lease.clone();
++            let params = json!({"session":"test-session","lease":lease,"sequence":1,"deadline_ms":now + 200,"observation":1,"action_id":"one","vx":0.1,"vy":0.0,"vyaw":0.0});
++            assert_eq!(
++                handle(&mut state, 7, "agent.move", &params, json!(2), &intents)["result"]["accepted"],
++                true
++            );
++        }
++        let (_, generation) = intents.agent.snapshot(&intents).expect("snapshot");
++        intents
++            .agent
++            .manual(&intents, || intents.set_twist([0.2, 0.0, 0.0]))
++            .expect("manual");
++        let mut wrote = false;
++        assert!(intents.agent.apply(generation, || wrote = true).is_none());
++        assert!(!wrote);
++        let mut state = intents.agent.state.lock().expect("state");
++        let response = handle(
++            &mut state,
++            7,
++            "agent.acquire",
++            &json!({}),
++            json!(3),
++            &intents,
++        );
++        assert!(response.get("error").is_some());
++        drop(state);
++        assert!(intents.agent.release_manual(&intents));
++        assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
++    }
++
++    #[test]
++    fn write_holds_the_same_lock_as_takeover() {
++        let intents = Intents::new();
++        intents.agent.enabled.store(true, Ordering::Release);
++        {
++            let mut state = intents.agent.state.lock().expect("state");
++            state.session = "session".into();
++        }
++        let (_, generation) = intents.agent.snapshot(&intents).expect("snapshot");
++        intents
++            .agent
++            .apply(generation, || {
++                assert!(
++                    intents.agent.state.try_lock().is_err(),
++                    "a takeover cannot acquire the lock while a write is in flight"
++                );
++            })
++            .expect("apply");
++        assert!(intents.agent.manual(&intents, || ()).is_some());
++    }
++
++    #[test]
++    fn old_session_observation_and_expired_deadline_are_refused() {
++        let intents = Intents::new();
++        let mut state = intents.agent.state.lock().expect("state");
++        state.session = "current".into();
++        state.observation = 2;
++        state.observation_owner = 1;
++        state.captured_ms = now_ms();
++        let acquired = handle(
++            &mut state,
++            1,
++            "agent.acquire",
++            &json!({}),
++            json!(1),
++            &intents,
++        );
++        let lease = acquired["result"]["lease"]
++            .as_str()
++            .expect("lease")
++            .to_owned();
++        let valid = json!({"session":"current","lease":lease,"sequence":1,"deadline_ms":now_ms()+200,"observation":2,"action_id":"one","vx":0.1,"vy":0.0,"vyaw":0.0});
++        for (key, value) in [
++            ("session", json!("old")),
++            ("observation", json!(1)),
++            ("deadline_ms", json!(0)),
++        ] {
++            let mut bad = valid.clone();
++            bad[key] = value;
++            assert!(
++                handle(&mut state, 1, "agent.move", &bad, json!(2), &intents)
++                    .get("error")
++                    .is_some()
++            );
++        }
++        state.captured_ms = now_ms().saturating_sub(MAX_AGE_MS + 1);
++        assert!(
++            handle(&mut state, 1, "agent.move", &valid, json!(3), &intents)
++                .get("error")
++                .is_some()
++        );
++    }
++}

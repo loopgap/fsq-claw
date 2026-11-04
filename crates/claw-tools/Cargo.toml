@@ -1,0 +1,45 @@
+[package]
+name = "claw-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+network = ["dep:reqwest", "dep:url"]
+shell = []
+robot = ["dep:claw-device-bridge"]
+sandbox = ["dep:claw-sandbox"]
+
+[dependencies]
+claw-api = { path = "../claw-api" }
+claw-config = { path = "../claw-config", default-features = false }
+claw-device-bridge = { path = "../claw-device-bridge", optional = true }
+claw-sandbox = { path = "../claw-sandbox", optional = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+futures = { workspace = true }
+glob = { workspace = true }
+regex = { workspace = true }
+cap-std = { workspace = true }
+cap-fs-ext = { workspace = true }
+dirs = { workspace = true }
+chrono = { workspace = true }
+serde_yaml_ng = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio-test = { workspace = true }
+
+[[test]]
+name = "robot_tool"
+path = "tests/robot_tool.rs"
+required-features = ["robot"]

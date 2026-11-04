@@ -1,0 +1,2 @@
+[build]
+jobs = 8                # Limit parallel compilation to reduce CPU spike

@@ -1,0 +1,867 @@
+//! Immutable runtime snapshots and atomic configuration activation.
+
+use crate::{
+    Agent, AgentConfig, AgentToolProfile, CheckpointManager, ExecutionKernel, GraphRunner,
+    RuntimeProfile,
+};
+use claw_api::{ClawError, ConfigUpdateResult, ModelRole, Provider, Tool};
+use claw_config::constants::EMBEDDED_MAX_TOOL_CONCURRENCY;
+use claw_config::{Config, ConfigPatch};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex, RwLock,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use thiserror::Error;
+use tokio::sync::Notify;
+use tokio::time::{Duration, timeout};
+
+/// Provider construction is owned by the host binary so minimal builds do not
+/// need to depend on every cloud provider implementation.
+pub type ProviderFactory =
+    Arc<dyn Fn(&Config) -> Result<Arc<dyn Provider>, ClawError> + Send + Sync>;
+
+/// Immutable bindings shared by every request lease.
+#[derive(Clone)]
+pub struct RuntimeBindings {
+    kernel: Arc<ExecutionKernel>,
+    graph_runner: Arc<GraphRunner>,
+    checkpoint_manager: Arc<CheckpointManager>,
+    memory: Arc<dyn claw_api::Memory>,
+    tools: Vec<Arc<dyn Tool>>,
+    profile: RuntimeProfile,
+    tool_profile: AgentToolProfile,
+    workspace_root: Option<Arc<RwLock<PathBuf>>>,
+    microduck_socket: Option<PathBuf>,
+}
+
+impl RuntimeBindings {
+    #[must_use]
+    pub fn new(
+        kernel: Arc<ExecutionKernel>,
+        graph_runner: Arc<GraphRunner>,
+        checkpoint_manager: Arc<CheckpointManager>,
+        memory: Arc<dyn claw_api::Memory>,
+        tools: Vec<Arc<dyn Tool>>,
+        profile: RuntimeProfile,
+    ) -> Self {
+        Self {
+            kernel,
+            graph_runner,
+            checkpoint_manager,
+            memory,
+            tools,
+            profile,
+            tool_profile: AgentToolProfile::all(),
+            workspace_root: None,
+            microduck_socket: None,
+        }
+    }
+
+    /// Attach the shared sandbox root assembled by `RuntimeServices`.
+    #[must_use]
+    pub fn with_workspace_root(mut self, workspace_root: Arc<RwLock<PathBuf>>) -> Self {
+        self.workspace_root = Some(workspace_root);
+        self
+    }
+
+    #[cfg(all(feature = "robot", unix))]
+    pub(crate) fn with_microduck_socket(mut self, socket: Option<PathBuf>) -> Self {
+        self.microduck_socket = socket;
+        self
+    }
+
+    /// Publish a workspace root after its configuration layer has been
+    /// persisted. Poison recovery keeps durable configuration and the active
+    /// execution sandbox aligned even after a prior lock failure.
+    pub fn update_workspace_root(&self, workspace_root: PathBuf) {
+        if let Some(shared) = &self.workspace_root {
+            match shared.write() {
+                Ok(mut current) => *current = workspace_root,
+                Err(poisoned) => *poisoned.into_inner() = workspace_root,
+            }
+        }
+    }
+
+    /// Set the default agent-local tool profile for future leases.
+    ///
+    /// This does not mutate the kernel or any active lease.  The profile is
+    /// validated when each Agent is bound against the host-owned catalog.
+    #[must_use]
+    pub fn with_tool_profile(mut self, tool_profile: AgentToolProfile) -> Self {
+        self.tool_profile = tool_profile;
+        self
+    }
+
+    /// Build an agent from one immutable lease. No presentation layer needs to
+    /// mutate provider or model state after this boundary.
+    pub fn bind_agent(
+        &self,
+        provider: Arc<dyn Provider>,
+        config: AgentConfig,
+    ) -> Result<Agent, ClawError> {
+        let agent = Agent::new(provider, self.tools.clone(), config);
+        let agent = match self.profile {
+            RuntimeProfile::PcAgent => agent,
+            RuntimeProfile::EmbeddedAgent => agent.constrain_for_embedded(),
+        };
+        let agent = agent
+            .with_kernel((*self.kernel).clone())
+            .with_memory(Arc::clone(&self.memory))
+            .with_durable_runtime(
+                Arc::clone(&self.graph_runner),
+                Arc::clone(&self.checkpoint_manager),
+            )?;
+        agent.with_tool_profile(self.tool_profile.clone())
+    }
+}
+
+/// The complete immutable execution configuration used by a request.
+pub struct RuntimeSnapshot {
+    pub generation: u64,
+    pub fingerprint: String,
+    pub config: Arc<Config>,
+    pub provider: Arc<dyn Provider>,
+    pub agent_config: AgentConfig,
+    pub runtime_bindings: Arc<RuntimeBindings>,
+}
+
+impl RuntimeSnapshot {
+    fn new(
+        generation: u64,
+        config: Config,
+        provider: Arc<dyn Provider>,
+        runtime_bindings: Arc<RuntimeBindings>,
+    ) -> Self {
+        let agent_config = agent_config_for(&config, runtime_bindings.profile);
+        let fingerprint = fingerprint_for(
+            &config,
+            provider.name(),
+            &agent_config,
+            runtime_bindings.microduck_socket.as_deref(),
+        );
+        Self {
+            generation,
+            fingerprint,
+            config: Arc::new(config),
+            provider,
+            agent_config,
+            runtime_bindings,
+        }
+    }
+}
+
+/// A request-owned reference to a stable runtime snapshot.
+pub struct RuntimeLease {
+    snapshot: Arc<RuntimeSnapshot>,
+    active_leases: Arc<AtomicUsize>,
+    drain_notify: Arc<Notify>,
+}
+
+impl Clone for RuntimeLease {
+    fn clone(&self) -> Self {
+        self.active_leases.fetch_add(1, Ordering::AcqRel);
+        Self {
+            snapshot: Arc::clone(&self.snapshot),
+            active_leases: Arc::clone(&self.active_leases),
+            drain_notify: Arc::clone(&self.drain_notify),
+        }
+    }
+}
+
+impl Drop for RuntimeLease {
+    fn drop(&mut self) {
+        if self.active_leases.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // `notify_one` retains a permit when the drain waiter has not
+            // registered yet. `notify_waiters` can lose the final wake-up in
+            // that check-then-await window and force a false timeout.
+            self.drain_notify.notify_one();
+        }
+    }
+}
+
+impl RuntimeLease {
+    #[must_use]
+    pub fn snapshot(&self) -> &Arc<RuntimeSnapshot> {
+        &self.snapshot
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.snapshot.generation
+    }
+
+    #[must_use]
+    pub fn fingerprint(&self) -> &str {
+        &self.snapshot.fingerprint
+    }
+
+    pub fn bind_agent(&self) -> Result<Agent, ClawError> {
+        let mut agent = self.snapshot.runtime_bindings.bind_agent(
+            Arc::clone(&self.snapshot.provider),
+            self.snapshot.agent_config.clone(),
+        )?;
+        // The controller is the only authority that can associate a request
+        // with an immutable runtime snapshot. Keep this value outside the
+        // model-visible request and pass it through the durable execution
+        // context; RobotTool uses it for V2 envelopes and fails closed when
+        // it is absent.
+        agent.set_trusted_snapshot_fingerprint(self.snapshot.fingerprint.clone());
+        Ok(agent)
+    }
+}
+
+/// A validated candidate that has not yet become active.
+pub struct PreparedSnapshot {
+    base_generation: u64,
+    patch: ConfigPatch,
+    snapshot: Arc<RuntimeSnapshot>,
+}
+
+/// Errors from prepare/activate are explicit so hosts can distinguish invalid
+/// input, provider construction failure, persistence failure, and conflicts.
+#[derive(Debug, Error)]
+pub enum RuntimeControllerError {
+    #[error(transparent)]
+    Claw(#[from] ClawError),
+    #[error("runtime snapshot lock is poisoned")]
+    Poisoned,
+    #[error("configuration update raced with another activation (generation {generation})")]
+    Conflict { generation: u64 },
+    #[error("runtime controller is closed")]
+    Closed,
+    #[error("runtime snapshot '{fingerprint}' is no longer available")]
+    SnapshotNotFound { fingerprint: String },
+}
+
+/// Coordinates immutable snapshots without changing an active request.
+pub struct RuntimeController {
+    active: RwLock<Arc<RuntimeSnapshot>>,
+    config_path: PathBuf,
+    provider_factory: ProviderFactory,
+    activation: Mutex<()>,
+    history: std::sync::Mutex<VecDeque<Arc<RuntimeSnapshot>>>,
+    closed: AtomicBool,
+    active_leases: Arc<AtomicUsize>,
+    drain_notify: Arc<Notify>,
+}
+
+impl RuntimeController {
+    pub fn new(
+        config_path: impl Into<PathBuf>,
+        config: Config,
+        provider: Arc<dyn Provider>,
+        bindings: Arc<RuntimeBindings>,
+        provider_factory: ProviderFactory,
+    ) -> Self {
+        let snapshot = Arc::new(RuntimeSnapshot::new(0, config, provider, bindings));
+        let mut history = VecDeque::new();
+        history.push_back(Arc::clone(&snapshot));
+        Self {
+            active: RwLock::new(snapshot),
+            config_path: config_path.into(),
+            provider_factory,
+            activation: Mutex::new(()),
+            history: std::sync::Mutex::new(history),
+            closed: AtomicBool::new(false),
+            active_leases: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    #[must_use]
+    pub fn current(&self) -> Arc<RuntimeSnapshot> {
+        match self.active.read() {
+            Ok(snapshot) => Arc::clone(&snapshot),
+            Err(poisoned) => Arc::clone(poisoned.get_ref()),
+        }
+    }
+
+    /// Prepare a provider and immutable snapshot without changing active state.
+    pub async fn prepare(
+        &self,
+        patch: ConfigPatch,
+    ) -> Result<PreparedSnapshot, RuntimeControllerError> {
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeControllerError::Closed);
+        }
+        let current = self.current();
+        let candidate = current.config.patched(&patch)?;
+        if patch.workspace.is_some()
+            && candidate.workspace.root != current.config.workspace.root
+            && self.active_lease_count() > 0
+        {
+            return Err(RuntimeControllerError::Claw(ClawError::Config(
+                "workspace cannot change while a run is active; wait for it to finish".to_string(),
+            )));
+        }
+        let provider = (self.provider_factory)(&candidate)?;
+        let snapshot = Arc::new(RuntimeSnapshot::new(
+            current.generation + 1,
+            candidate,
+            provider,
+            Arc::clone(&current.runtime_bindings),
+        ));
+        Ok(PreparedSnapshot {
+            base_generation: current.generation,
+            patch,
+            snapshot,
+        })
+    }
+
+    /// Persist first, then atomically publish the prepared snapshot.
+    pub async fn activate(
+        &self,
+        prepared: PreparedSnapshot,
+    ) -> Result<ConfigUpdateResult, RuntimeControllerError> {
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeControllerError::Closed);
+        }
+        let _activation = self
+            .activation
+            .lock()
+            .map_err(|_| RuntimeControllerError::Poisoned)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(RuntimeControllerError::Closed);
+        }
+        let current = self.current();
+        if current.generation != prepared.base_generation {
+            return Err(RuntimeControllerError::Conflict {
+                generation: current.generation,
+            });
+        }
+        if prepared.patch.workspace.is_some()
+            && prepared.snapshot.config.workspace.root != current.config.workspace.root
+            && self.active_lease_count() > 0
+        {
+            return Err(RuntimeControllerError::Claw(ClawError::Config(
+                "workspace cannot change while a run is active; wait for it to finish".to_string(),
+            )));
+        }
+        // Acquire the publication lock before persisting. This makes a
+        // poisoned active lock fail before the disk write, so the controller
+        // cannot report a persisted configuration that it was unable to
+        // publish in memory.
+        let mut active = self
+            .active
+            .write()
+            .map_err(|_| RuntimeControllerError::Poisoned)?;
+        Config::save_patch(&self.config_path, &prepared.patch)?;
+        if prepared
+            .patch
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.root.is_some())
+        {
+            let root = prepared.snapshot.config.workspace.root.clone();
+            prepared
+                .snapshot
+                .runtime_bindings
+                .update_workspace_root(root);
+        }
+        let result = ConfigUpdateResult {
+            generation: prepared.snapshot.generation,
+            fingerprint: prepared.snapshot.fingerprint.clone(),
+            changed_fields: changed_fields(&prepared.patch),
+            active_for_new_requests: prepared
+                .patch
+                .runtime
+                .as_ref()
+                .is_none_or(|runtime| runtime.max_outstanding_runs.is_none()),
+            restart_required: prepared
+                .patch
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.max_outstanding_runs.is_some()),
+        };
+        self.remember(Arc::clone(&current));
+        self.remember(Arc::clone(&prepared.snapshot));
+        *active = prepared.snapshot;
+        Ok(result)
+    }
+
+    pub async fn lease(&self) -> Result<RuntimeLease, RuntimeControllerError> {
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeControllerError::Closed);
+        }
+        self.active_leases.fetch_add(1, Ordering::AcqRel);
+        if self.closed.load(Ordering::Acquire) {
+            if self.active_leases.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.drain_notify.notify_one();
+            }
+            return Err(RuntimeControllerError::Closed);
+        }
+        Ok(RuntimeLease {
+            snapshot: self.current(),
+            active_leases: Arc::clone(&self.active_leases),
+            drain_notify: Arc::clone(&self.drain_notify),
+        })
+    }
+
+    /// Reacquire a recent snapshot for a pending durable continuation.
+    pub fn lease_for(&self, fingerprint: &str) -> Result<RuntimeLease, RuntimeControllerError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(RuntimeControllerError::Closed);
+        }
+        let history = self
+            .history
+            .lock()
+            .map_err(|_| RuntimeControllerError::Poisoned)?;
+        let snapshot = history
+            .iter()
+            .find(|snapshot| snapshot.fingerprint == fingerprint)
+            .cloned()
+            .ok_or_else(|| RuntimeControllerError::SnapshotNotFound {
+                fingerprint: fingerprint.to_string(),
+            })?;
+        if snapshot.config.workspace.root != self.current().config.workspace.root {
+            return Err(RuntimeControllerError::SnapshotNotFound {
+                fingerprint: fingerprint.to_string(),
+            });
+        }
+        self.active_leases.fetch_add(1, Ordering::AcqRel);
+        if self.closed.load(Ordering::Acquire) {
+            if self.active_leases.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.drain_notify.notify_one();
+            }
+            return Err(RuntimeControllerError::Closed);
+        }
+        Ok(RuntimeLease {
+            snapshot,
+            active_leases: Arc::clone(&self.active_leases),
+            drain_notify: Arc::clone(&self.drain_notify),
+        })
+    }
+
+    pub fn close(&self) {
+        match self.activation.lock() {
+            Ok(_activation) => self.closed.store(true, Ordering::Release),
+            Err(_poisoned) => self.closed.store(true, Ordering::Release),
+        }
+    }
+
+    /// Stop new leases and wait for request-owned snapshots to be released.
+    pub async fn drain(&self, wait: Duration) -> bool {
+        self.close();
+        if self.active_leases.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        timeout(wait, async {
+            loop {
+                let notified = self.drain_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.active_leases.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[must_use]
+    pub fn active_lease_count(&self) -> usize {
+        self.active_leases.load(Ordering::Acquire)
+    }
+
+    fn remember(&self, snapshot: Arc<RuntimeSnapshot>) {
+        let Ok(mut history) = self.history.lock() else {
+            return;
+        };
+        history.retain(|entry| entry.fingerprint != snapshot.fingerprint);
+        history.push_back(snapshot);
+        while history.len() > 16 {
+            history.pop_front();
+        }
+    }
+}
+
+fn agent_config_for(config: &Config, profile: RuntimeProfile) -> AgentConfig {
+    let base = match profile {
+        RuntimeProfile::PcAgent => AgentConfig::default(),
+        RuntimeProfile::EmbeddedAgent => AgentConfig::for_embedded(),
+    };
+    let mut model_roles = base.model_roles.clone();
+    if let Some(mut primary) = model_roles.get(ModelRole::Primary).cloned() {
+        primary.model.clone_from(&config.agent.model);
+        if let Err(error) = model_roles.insert(primary) {
+            tracing::warn!(%error, "configured primary model was not admitted to role plan");
+        }
+    }
+    let mut run_budget = base.run_budget;
+    run_budget.max_provider_calls = base.max_iterations;
+    // Preserve the bounded RunBudget defaults on PC.  The historical
+    // `usize::MAX` AgentConfig values are presentation hints, not a safety
+    // boundary and must never widen the durable run budget.
+    run_budget.max_tool_calls = base
+        .run_budget
+        .max_tool_calls
+        .min(base.max_tool_calls_per_turn.max(1));
+    run_budget.max_concurrent_tools =
+        config
+            .tools
+            .max_concurrency
+            .max(1)
+            .min(if profile == RuntimeProfile::EmbeddedAgent {
+                EMBEDDED_MAX_TOOL_CONCURRENCY
+            } else {
+                base.run_budget.max_concurrent_tools
+            });
+    run_budget.max_duration_ms = u64::try_from(base.timeout.as_millis()).unwrap_or(u64::MAX);
+    let max_concurrent_runs = if profile == RuntimeProfile::EmbeddedAgent {
+        1
+    } else {
+        config.agent.max_concurrent_runs.max(1)
+    };
+    AgentConfig {
+        model: Some(config.agent.model.clone()),
+        temperature: Some(config.agent.temperature),
+        top_p: if (config.agent.top_p - 1.0).abs() > f32::EPSILON {
+            Some(config.agent.top_p)
+        } else {
+            None
+        },
+        frequency_penalty: (config.agent.frequency_penalty != 0.0)
+            .then_some(config.agent.frequency_penalty),
+        presence_penalty: (config.agent.presence_penalty != 0.0)
+            .then_some(config.agent.presence_penalty),
+        stop_sequences: config.agent.stop_sequences.clone(),
+        request_timeout: Duration::from_secs(config.agent.request_timeout_secs),
+        max_retries: config.agent.max_retries,
+        max_concurrent_runs,
+        max_tokens: config.agent.max_tokens,
+        max_context_tokens: if config.agent.context_window == 0 {
+            base.max_context_tokens
+        } else {
+            config.agent.context_window as usize
+        },
+        system_prompt: config.agent.system_prompt.clone(),
+        stream: config.agent.stream,
+        model_roles,
+        run_budget,
+        ..base
+    }
+}
+
+fn fingerprint_for(
+    config: &Config,
+    provider_name: &str,
+    agent_config: &AgentConfig,
+    microduck_socket: Option<&Path>,
+) -> String {
+    let mut hasher = Sha256::new();
+    let redacted = config.redacted_for_display();
+    let encoded = toml::to_string(&redacted).unwrap_or_default();
+    hasher.update(encoded.as_bytes());
+    hasher.update(provider_name.as_bytes());
+    hasher.update(agent_config.max_context_tokens.to_le_bytes());
+    if let Some(socket) = microduck_socket {
+        hasher.update(b"\0microduck-health-socket\0");
+        hasher.update(socket.as_os_str().as_encoded_bytes());
+    }
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+fn changed_fields(patch: &ConfigPatch) -> Vec<String> {
+    let mut fields = Vec::new();
+    if let Some(runtime) = &patch.runtime {
+        if runtime.max_outstanding_runs.is_some() {
+            fields.push("runtime.max_outstanding_runs (restart-required)".to_string());
+        }
+        if runtime.terminal_retention_days.is_some() {
+            fields.push("runtime.terminal_retention_days".to_string());
+        }
+        if runtime.max_terminal_requests.is_some() {
+            fields.push("runtime.max_terminal_requests".to_string());
+        }
+    }
+    if let Some(agent) = &patch.agent {
+        if agent.model.is_some() {
+            fields.push("agent.model".to_string());
+        }
+        if agent.stream.is_some() {
+            fields.push("agent.stream".to_string());
+        }
+        if agent.top_p.is_some() {
+            fields.push("agent.top_p".to_string());
+        }
+        if agent.frequency_penalty.is_some() {
+            fields.push("agent.frequency_penalty".to_string());
+        }
+        if agent.presence_penalty.is_some() {
+            fields.push("agent.presence_penalty".to_string());
+        }
+        if agent.stop_sequences.is_some() {
+            fields.push("agent.stop_sequences".to_string());
+        }
+        if agent.request_timeout_secs.is_some() {
+            fields.push("agent.request_timeout_secs".to_string());
+        }
+        if agent.max_retries.is_some() {
+            fields.push("agent.max_retries".to_string());
+        }
+        if agent.max_concurrent_runs.is_some() {
+            fields.push("agent.max_concurrent_runs (restart-required)".to_string());
+        }
+    }
+    if let Some(tui) = &patch.tui {
+        if tui.theme.is_some() {
+            fields.push("tui.theme".to_string());
+        }
+        if tui.show_timestamps.is_some() {
+            fields.push("tui.show_timestamps".to_string());
+        }
+        if tui.compact_mode.is_some() {
+            fields.push("tui.compact_mode".to_string());
+        }
+    }
+    if let Some(gui) = &patch.gui {
+        if gui.font_size.is_some() {
+            fields.push("gui.font_size".to_string());
+        }
+        if gui.sidebar_width.is_some() {
+            fields.push("gui.sidebar_width".to_string());
+        }
+    }
+    if let Some(workspace) = &patch.workspace {
+        if workspace.root.is_some() {
+            fields.push("workspace.root".to_string());
+        }
+        if workspace.managed_roots.is_some() {
+            fields.push("workspace.managed_roots".to_string());
+        }
+    }
+    fields
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RuntimeServices;
+    use async_trait::async_trait;
+    use claw_api::{ChatRequest, Response, Result, StreamChunk};
+    use claw_config::{AgentConfigPatch, ConfigPatch};
+    use futures::stream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tempfile::TempDir;
+
+    struct TestProvider;
+
+    #[async_trait]
+    impl Provider for TestProvider {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+
+        async fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn chat(&self, _request: &ChatRequest) -> Result<Response> {
+            Ok(Response {
+                content: Some("test".to_string()),
+                tool_calls: None,
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+            })
+        }
+
+        async fn stream_chat(
+            &self,
+            _request: &ChatRequest,
+        ) -> Result<Box<dyn futures::Stream<Item = Result<StreamChunk>> + Send + Unpin>> {
+            Ok(Box::new(stream::empty()))
+        }
+
+        async fn warmup(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn models(&self) -> Result<Vec<String>> {
+            Ok(vec!["test".to_string()])
+        }
+    }
+
+    async fn test_controller() -> (TempDir, RuntimeServices, RuntimeController) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.workspace.root = temp.path().to_path_buf();
+        config.workspace.memory_dir = temp.path().join("runtime");
+        config.workspace.logs_dir = temp.path().join("logs");
+        config.workspace.temp_dir = temp.path().join("tmp");
+        config.memory.path = temp.path().join("memory.db");
+        let services = RuntimeServices::start(&config, RuntimeProfile::PcAgent)
+            .await
+            .unwrap();
+        let controller = RuntimeController::new(
+            temp.path().join("config.toml"),
+            config,
+            Arc::new(TestProvider),
+            services.runtime_bindings(),
+            Arc::new(|candidate| {
+                if candidate.agent.model == "fail" {
+                    Err(ClawError::Provider(
+                        "provider construction failed".to_string(),
+                    ))
+                } else {
+                    Ok(Arc::new(TestProvider) as Arc<dyn Provider>)
+                }
+            }),
+        );
+        (temp, services, controller)
+    }
+
+    #[test]
+    fn changed_fields_is_sparse_and_stable() {
+        let patch = ConfigPatch {
+            agent: Some(claw_config::AgentConfigPatch {
+                model: Some("model".into()),
+                stream: Some(false),
+                max_concurrent_runs: Some(2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            changed_fields(&patch),
+            [
+                "agent.model",
+                "agent.stream",
+                "agent.max_concurrent_runs (restart-required)"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn activation_changes_new_leases_but_not_existing_leases() {
+        let (_temp, services, controller) = test_controller().await;
+        let old = controller.lease().await.unwrap();
+        let old_fingerprint = old.fingerprint().to_string();
+        let prepared = controller
+            .prepare(ConfigPatch {
+                agent: Some(AgentConfigPatch {
+                    model: Some("next".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let result = controller.activate(prepared).await.unwrap();
+        let current = controller.current();
+
+        assert_eq!(result.generation, 1);
+        assert_eq!(old.generation(), 0);
+        assert_ne!(old.fingerprint(), current.fingerprint);
+        assert_eq!(
+            controller.lease_for(&old_fingerprint).unwrap().generation(),
+            0
+        );
+        services.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lease_drain_waits_for_request_owned_snapshot() {
+        let (_temp, services, controller) = test_controller().await;
+        let lease = controller.lease().await.unwrap();
+        assert_eq!(controller.active_lease_count(), 1);
+        let drained = controller.drain(Duration::from_millis(10)).await;
+        assert!(!drained);
+        drop(lease);
+        assert!(controller.drain(Duration::from_millis(100)).await);
+        assert_eq!(controller.active_lease_count(), 0);
+        services.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closed_controller_rejects_durable_lease_reacquisition() {
+        let (_temp, services, controller) = test_controller().await;
+        let fingerprint = controller.current().fingerprint.clone();
+        controller.close();
+        assert!(matches!(
+            controller.lease_for(&fingerprint),
+            Err(RuntimeControllerError::Closed)
+        ));
+        services.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_serializes_with_activation_publication() {
+        let (_temp, services, controller) = test_controller().await;
+        let controller = Arc::new(controller);
+        let activation_held = Arc::new(AtomicBool::new(false));
+        let release_activation = Arc::new(AtomicBool::new(false));
+        let holder_controller = Arc::clone(&controller);
+        let holder_started = Arc::clone(&activation_held);
+        let holder_release = Arc::clone(&release_activation);
+        let holder_task = tokio::task::spawn_blocking(move || {
+            let _activation = holder_controller.activation.lock().unwrap();
+            holder_started.store(true, Ordering::Release);
+            while !holder_release.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !activation_held.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert!(activation_held.load(Ordering::Acquire));
+
+        let close_started = Arc::new(AtomicBool::new(false));
+        let close_controller = Arc::clone(&controller);
+        let close_started_signal = Arc::clone(&close_started);
+        let close_task = tokio::task::spawn_blocking(move || {
+            close_started_signal.store(true, Ordering::Release);
+            close_controller.close();
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !close_started.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert!(close_started.load(Ordering::Acquire));
+        tokio::task::yield_now().await;
+        assert!(!controller.closed.load(Ordering::Acquire));
+
+        release_activation.store(true, Ordering::Release);
+        holder_task.await.unwrap();
+        close_task.await.unwrap();
+        assert!(controller.closed.load(Ordering::Acquire));
+        services.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_or_failed_candidates_leave_active_snapshot_unchanged() {
+        let (_temp, services, controller) = test_controller().await;
+        let before = controller.current();
+        let invalid = controller
+            .prepare(ConfigPatch {
+                agent: Some(AgentConfigPatch {
+                    model: Some(String::new()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await;
+        assert!(invalid.is_err());
+        assert_eq!(controller.current().fingerprint, before.fingerprint);
+
+        let failed = controller
+            .prepare(ConfigPatch {
+                agent: Some(AgentConfigPatch {
+                    model: Some("fail".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(controller.current().generation, before.generation);
+        services.shutdown().await.unwrap();
+    }
+}

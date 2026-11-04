@@ -1,0 +1,38 @@
+[package]
+name = "claw-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+robot = ["dep:claw-device-bridge", "claw-tools/robot"]
+
+[dependencies]
+claw-api = { path = "../claw-api" }
+claw-config = { path = "../claw-config", default-features = false }
+claw-device-bridge = { path = "../claw-device-bridge", optional = true }
+claw-memory = { path = "../claw-memory", default-features = false, features = ["sqlite"] }
+claw-tools = { path = "../claw-tools", default-features = false }
+tokio = { workspace = true, features = ["signal"] }
+futures = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+sqlx = { workspace = true }
+toml = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+dashmap = "6"
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[test]]
+name = "robot_brain"
+path = "tests/robot_brain.rs"
+required-features = ["robot"]

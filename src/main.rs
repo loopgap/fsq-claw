@@ -1,0 +1,226 @@
+//! Claw - AI Agent Runtime
+
+// Use mimalloc for better performance
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use clap::Parser;
+#[cfg(feature = "tui")]
+use claw_api::Provider;
+#[cfg(feature = "tui")]
+use claw_tui::App;
+#[cfg(feature = "tui")]
+use crossterm::{
+    event::DisableMouseCapture,
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+#[cfg(feature = "tui")]
+use ratatui::{Terminal, backend::CrosstermBackend};
+#[cfg(feature = "tui")]
+use std::sync::Arc;
+#[cfg(feature = "log-env-filter")]
+use tracing_subscriber::EnvFilter;
+
+#[cfg(feature = "tui")]
+struct TerminalRestoreGuard {
+    active: bool,
+}
+
+#[cfg(feature = "tui")]
+impl TerminalRestoreGuard {
+    fn armed() -> Self {
+        Self { active: true }
+    }
+
+    fn restore(&mut self) -> std::io::Result<()> {
+        let raw_mode = disable_raw_mode();
+        let mut stdout = std::io::stdout();
+        let screen = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
+        if raw_mode.is_ok() && screen.is_ok() {
+            self.active = false;
+        }
+        raw_mode.and(screen)
+    }
+}
+
+#[cfg(feature = "tui")]
+impl Drop for TerminalRestoreGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = disable_raw_mode();
+            let mut stdout = std::io::stdout();
+            let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
+        }
+    }
+}
+
+mod chat;
+mod cli;
+mod commands;
+#[cfg(all(unix, feature = "headless"))]
+mod host;
+mod tui_launcher;
+
+use cli::Cli;
+#[cfg(any(
+    feature = "cloud-providers",
+    feature = "tui",
+    all(unix, feature = "headless")
+))]
+use cli::Commands;
+
+fn init_tracing() {
+    #[cfg(feature = "log-env-filter")]
+    {
+        tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::from_default_env())
+            .init();
+    }
+
+    #[cfg(not(feature = "log-env-filter"))]
+    {
+        tracing_subscriber::fmt().init();
+    }
+}
+
+/// Build tokio runtime with embedded-aware thread count
+fn build_tokio_runtime() -> tokio::runtime::Runtime {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+
+    if matches!(
+        commands::runtime_profile(),
+        claw_runtime::RuntimeProfile::EmbeddedAgent
+    ) {
+        use claw_config::constants::EMBEDDED_TOKIO_WORKER_THREADS;
+        builder.worker_threads(EMBEDDED_TOKIO_WORKER_THREADS);
+        eprintln!("[embedded] tokio worker threads limited to {EMBEDDED_TOKIO_WORKER_THREADS}");
+    }
+
+    builder.build().expect("Failed to build tokio runtime")
+}
+
+fn main() -> anyhow::Result<()> {
+    let rt = build_tokio_runtime();
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
+    init_tracing();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        #[cfg(all(unix, feature = "headless"))]
+        Commands::Serve {
+            socket,
+            principal,
+            model_socket,
+            microduck_socket,
+        } => host::serve(socket, principal, model_socket, microduck_socket).await,
+        #[cfg(feature = "cloud-providers")]
+        Commands::Chat { model } => {
+            let mut config = commands::load_config()?;
+            commands::load_credentials_to_config(&mut config)?;
+            chat::run(config, model).await
+        }
+        #[cfg(feature = "tui")]
+        Commands::Tui => {
+            use crossterm::event::EnableMouseCapture;
+            let config_path = claw_config::Config::default_path();
+            let mut config = commands::load_config()?;
+            commands::load_credentials_to_config(&mut config)?;
+
+            let model_name = config.agent.model.clone();
+
+            let provider: Arc<dyn Provider> = chat::select_provider(&model_name, &config)?;
+
+            let services = Arc::new(
+                claw_runtime::RuntimeServices::start(&config, commands::runtime_profile()).await?,
+            );
+            services
+                .session_manager()
+                .ensure_session("tui-session", "TUI Session")
+                .await?;
+            let controller = Arc::new(claw_runtime::RuntimeController::new(
+                config_path.clone(),
+                config.clone(),
+                Arc::clone(&provider),
+                services.runtime_bindings(),
+                Arc::new(|candidate| {
+                    crate::chat::select_provider(&candidate.agent.model, candidate)
+                        .map_err(|error| claw_api::ClawError::Provider(error.to_string()))
+                }),
+            ));
+            let facade =
+                claw_runtime::RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&services));
+            facade.initialize().await?;
+
+            let (event_tx, event_rx) = tokio::sync::mpsc::channel(100);
+            let mut app = App::with_sender(event_tx)
+                .with_controller(Arc::clone(&controller))
+                .with_facade(Arc::clone(&facade))
+                .with_session_manager(Arc::clone(services.session_manager()));
+
+            // Apply TUI settings from config
+            app.apply_tui_settings(
+                &config.tui.theme,
+                config.tui.sidebar_visible,
+                config.tui.sidebar_width,
+                &config.tui.split_mode,
+                &config.tui.active_panel,
+                config.tui.show_welcome,
+            );
+
+            // Apply display config (参考 hermes-agent 的配置驱动显示)
+            app.apply_display_config(
+                true, // streaming
+                config.tui.show_timestamps,
+                config.tui.compact_mode,
+                config.tui.notification_sound,
+            );
+
+            if !config_path.exists() {
+                app.ui.setup_wizard = Some(claw_tui::startup::SetupWizard::first_run());
+            }
+
+            let original_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |panic_info| {
+                let _ = disable_raw_mode();
+                let mut stdout = std::io::stdout();
+                let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
+                original_hook(panic_info);
+            }));
+
+            let session_result: anyhow::Result<()> = async {
+                let mut restore_guard = TerminalRestoreGuard::armed();
+                enable_raw_mode()?;
+                let mut stdout = std::io::stdout();
+                execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+                let backend = CrosstermBackend::new(stdout);
+                let mut terminal = Terminal::new(backend)?;
+
+                let run_result = tui_launcher::run_tui(&mut terminal, &mut app, event_rx).await;
+                let restore_result = restore_guard.restore();
+                let cursor_result = terminal.show_cursor();
+                restore_result?;
+                cursor_result?;
+                run_result?;
+                Ok(())
+            }
+            .await;
+            let shutdown_result: anyhow::Result<()> = facade.shutdown().await.map_err(Into::into);
+            match (session_result, shutdown_result) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(error), Ok(())) => Err(error),
+                (Ok(()), Err(error)) => Err(error),
+                (Err(session_error), Err(shutdown_error)) => Err(anyhow::anyhow!(
+                    "TUI session failed: {session_error}; runtime shutdown also failed: {shutdown_error}"
+                )),
+            }
+        }
+        _ => commands::dispatch(cli.command).await,
+    }
+}

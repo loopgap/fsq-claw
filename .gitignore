@@ -1,0 +1,91 @@
+# Build artifacts
+/target
+/target*/
+*.tmp
+
+# Local caches and generated evidence
+/.cache/
+.fastembed_cache/
+/.tmp/
+/.claw/config.toml
+/.claw/.config.toml.claw-backup-*
+/.omo/
+/.playwright-cli/
+/.sisyphus/evidence/
+/.sisyphus/drafts/
+/.sisyphus/notepads/
+/.sisyphus/plans/
+/.sisyphus/skills/
+/.codegraph/daemon.pid
+
+# Local credentials and machine-specific overrides
+.env
+.env.*
+!.env.example
+*.local.toml
+*.local.json
+*.local.yaml
+*.local.yml
+*.secret
+*.secrets
+credentials*.json
+secrets*.json
+*.pem
+*.p12
+*.pfx
+*.key
+
+# Tauri CLI/editor metadata; no active build currently consumes these files.
+/crates/claw-gui/src-tauri/gen/schemas/*
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test output files (temporary)
+*_output.txt
+*_results.txt
+*_report.txt
+clippy_output.txt
+hardcode_scan.txt
+test_coverage.txt
+test_output.txt
+
+# Cache directories
+.cache/
+
+# GUI dependencies
+/crates/claw-gui/node_modules/
+
+# ONNX Runtime environment script (use scripts/ version)
+/setup-ort-env.ps1
+
+# Local ONNX Runtime binaries (download separately)
+onnxruntime/
+
+# Local database files
+memory.db
+memory.db-shm
+memory.db-wal
+
+# Runtime state created relative to the current process directory
+/logs/
+/memory/
+/output/
+/crates/claw-runtime/logs/
+/crates/claw-runtime/memory/
+
+# GUI runtime state; preserve locally for recovery/testing, never commit it.
+/crates/claw-gui/logs/
+/crates/claw-gui/memory/
+/crates/claw-gui/src-tauri/logs/
+/crates/claw-gui/src-tauri/memory/
+
+# Vendored dependencies
+vendor/

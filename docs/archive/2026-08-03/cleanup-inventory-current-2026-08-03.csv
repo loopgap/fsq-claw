@@ -1,0 +1,6 @@
+"path","status","batch","classification","decision","reference_check"
+"docs/archive/2026-08-03/CLEANUP_CONTINUATION-2026-08-03.md","untracked","evidence","documentation-or-policy","retain-or-archive-after-reference-check","run rg/CodeGraph before archive or removal"
+"docs/archive/2026-08-03/CLEANUP_MANIFEST.md","staged=M;unstaged=M","evidence","documentation-or-policy","retain-or-archive-after-reference-check","run rg/CodeGraph before archive or removal"
+"docs/archive/2026-08-03/cleanup-inventory.csv","staged=M;unstaged=M","evidence","other","review-before-adoption","run rg/CodeGraph before archive or removal"
+"docs/CLAW_RUNTIME_ARCHITECTURE.md","staged=M;unstaged= ","evidence","documentation-or-policy","retain-or-archive-after-reference-check","run rg/CodeGraph before archive or removal"
+"docs/STATUS.md","staged=M;unstaged= ","evidence","documentation-or-policy","retain-or-archive-after-reference-check","run rg/CodeGraph before archive or removal"

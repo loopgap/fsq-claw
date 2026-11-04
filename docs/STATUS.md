@@ -1,0 +1,112 @@
+# Current Status
+
+本文件是当前工作区状态的权威入口；历史审计、checkpoint、性能记录和设计草案不覆盖本文件。
+
+本文件不手工维护"更新时间"、门禁计数或测试/性能数字。证据的解析规则是：
+
+- 当前证据 = [`.sisyphus/evidence/`](../.sisyphus/evidence/) 中 `runStartedUtc` 最新的 `quality-check-*.json`；`stage` 字段决定它覆盖的阶段范围，partial stage 不是全量证据。
+- 报告的 `repository.commit` / `repository.dirty` / `repository.cleanStateStable` 决定它能证明什么。`dirty=true` 或 `cleanStateStable=false` 的报告只能作为历史上下文。
+- 当前 HEAD 上不存在干净树的完整报告，因此本文件不引用、也不得推出任何 `VERIFIED` 结论。
+- 历史基线提交（如 `732ed08`）的提交记录中列出的"已知偏差"只描述**该提交自身**的状态；已被后续提交修复的偏差必须按后续提交的代码与测试判断，不得据历史提交记录推断当前仍有该偏差。
+
+## 当前结论
+
+最近一次完整门禁报告属于历史提交；本轮运行时可靠性改动尚未完成全量门禁，当前不能标记 `VERIFIED`。
+
+## 当前质量证据与体积规则
+
+- 最近一次 `stage: all` 的完整本地报告按上述规则解析为 [质量报告](../.sisyphus/evidence/quality-check-20261005-002652763-cada699d5704413ea65dacda5c604de2.md) 与 [机器可读记录](../.sisyphus/evidence/quality-check-20261005-002652763-cada699d5704413ea65dacda5c604de2.json)。它绑定的是更早的 HEAD `f0a74e708bbd822b84a6777207263e6f5bf88ada`，初始 `dirty=false`，但门禁结束时工作树已变脏，`cleanStateStable=false`，因此其 `status` 为 `UNVERIFIED`、`score` 为 `null`。该报告与本文件提到的所有更早 `VERIFIED` 报告都只能作为历史上下文；不得用它或它们覆盖当前状态。
+- root-hygiene 只维护静态预算，不在本文件记录会随构建变化的占用快照：`target` 7,168 MiB、`.tmp` 1,024 MiB、`crates/claw-gui/node_modules` 512 MiB、`crates/claw-gui/dist` 64 MiB、`.sisyphus/evidence` 64 MiB，managed total 8,192 MiB。前五项是生成/临时 scope；logs、memory、output、audit、checkpoint、backup、recovery/quarantine 等运行时受保护状态不计入。
+- 历史失败报告、文档对齐重跑以及全部 `status=VERIFIED` 的历史报告仍保留在 `.sisyphus/evidence/`，但**产物本身没有历史标记**：报告 JSON 无 `historical`/`archived` 字段，`.md` 报告头也没有标记，该目录没有索引或 manifest。历史性只由本文件的这句散文声明。历史报告中的 GUI、shell 或计数摘要不得当作当前状态；`status=VERIFIED` 只对报告自身绑定的那个 HEAD 有效。
+- governance 现在还包含 `scripts/check-release-metadata.ps1`：它校验 Rust workspace 的版本/repository 元数据，并对齐 GUI `package.json`、`package-lock.json` 与 Tauri 配置，同时检查根 `LICENSE`、NSIS 打包契约、release-candidate workflow 和 SBOM 工具固定版本；这些是门禁输入检查，不构成外部发布证据。
+- 当前候选已加入根目录 MIT `LICENSE`、`scripts/generate-release-compliance.ps1`（固定 cargo-cyclonedx 0.5.9、cyclonedx-npm 6.0.0、cargo-about 0.9.1，工具需预装或缓存）以及手动触发的 `.github/workflows/release-candidate.yml`。workflow 要求同提交 CI `quality_run_id`，定义 unsigned Windows x64 NSIS 构建和 install/start/terminate/uninstall smoke，并只上传未发布 bundle；当前真实 CI、workflow、NSIS smoke、WebView2 原生运行时验证、签名、SBOM/许可证 generator 和 HIL 均未执行，因而没有当前生成的 SBOM/许可证、安装包、签名或 HIL evidence。候选预算仍由脚本守卫：CLI 10/5 MiB、NSIS 64 MiB、合规材料 16 MiB、总包 128 MiB。
+
+root-hygiene 的安全清单与 [`docs/DEV.md`](DEV.md) 保持一致：canonical root 及父路径不能是 reparse point；managed scope 必须解析在 root 内；扫描跳过 reparse point，越界、非目录和扫描错误 fail closed；缺失 scope 按零计量；根目录临时文件模式和未忽略的额外 `target*` 目录会失败；`.sisyphus/evidence` 只计量、不自动清理。预算是守卫，不是当前占用或发布证据。
+
+## 本阶段已完成
+
+- `CommandRequest`、`RuntimeEvent`、`RunSnapshot` 和生命周期枚举已扩展为 CLI/TUI/GUI 共用契约。
+- `RuntimeController` 的 lease 计数和 bounded drain 已接入 `RuntimeFacade`；活跃请求继续持有原 snapshot。
+- SQLite 增加 Agent profile、Thread 默认 Agent、request/run lifecycle、ACK/recovery 字段和按 sequence 的 runtime event ledger，并保留旧数据迁移兼容。
+- GUI/TUI 的对话入口通过 `RuntimeFacade.start`；Tauri 新 UI 使用 `start_run`，旧 `stream_message` 仅保留兼容。确认和取消操作原始 `run_id`；React reducer 使用 canonical `runtime-event` 并在 sequence 缺口时请求 run snapshot。
+- GUI 增加 Run Center、真实 Agent projection、生命周期健康 projection；Processes 面板直接展示 RuntimeFacade 的活跃 durable run，并返回真实 capacity/used/available/rejected_total，避免本地 task store。
+- GUI Agents 面板支持真实的暂停、恢复、软归档和带 `agent_id` 覆盖的 durable task dispatch；派发结果统一回到 Run Center 的 event/sequence/confirmation/recovery/ACK 闭环。
+- GUI Thread 的默认 Agent 选择会持久化；请求未覆盖 Agent 时从 Thread 绑定解析。
+- TUI 的聊天确认/恢复不再重新 lease Agent 或重新调用 `process_with_trace`，只转发到原始 facade run。
+- CLI `Chat` 已移除旧的本地 Agent/confirmation/request ledger 路径，改为通过 `RuntimeFacade`、canonical `runtime-event`、run snapshot compensation 和 durable ACK 工作；CLI/TUI/GUI 的请求身份与终态语义现在一致。
+- Agent 在无可见工具且配置启用 `agent.stream` 时使用 Provider 原生文本流，真实 token 通过 durable event bridge 进入 GUI/TUI/CLI；带工具请求继续使用 GraphRunner 保护的非流式路径，避免伪流式或丢失工具恢复边界。
+- TUI 的手工工具、模型切换、内存操作和取消路径也已接入 RuntimeFacade；仅测试/兼容壳保留旧 kernel fallback。
+- GUI 工具目录、策略、schema、执行、确认和取消统一通过 RuntimeFacade；Worktree 文件图标不再由后端返回 emoji。
+- GUI 的 Thread/History、Memory、Context、Debug、配置快照和诊断查询已统一经 RuntimeFacade；`AppState` 字段不再直接持有 `RuntimeServices`（只有 `facade` 字段）。**这是已知的边界开口**：命令层仍可经 `state.facade.services()` 取到 `&Arc<RuntimeServices>`（`RuntimeFacade::services` 是 `pub`，`crates/claw-runtime/src/facade.rs`），当前调用点集中在 `crates/claw-gui/src-tauri/src/commands/processes.rs`（调用点数会随代码变动，本文件不固定它；核对方式见 `rg -n "services\(\)" -g '*.rs'`）。尚未做到展示层无法触达 `RuntimeServices`。
+- Provider-only run 的取消先进入 `Cancelling`，由原始 agent task 返回后再写入 `Cancelled`，不会把 GraphRunner 的 `not found` 误报为终态。
+- 深色开发工具视觉语言、Lucide 图标、focus、触控目标、状态播报、ErrorBoundary 和 reduced-motion 约束已应用到新增/修改的 GUI 交互。
+- GUI 移动端改为可关闭的 overlay navigation，桌面端保留可折叠 sidebar；导航选择会关闭 drawer，Escape/遮罩关闭会恢复触发按钮焦点。
+- App 增加 skip link、主内容 focus transfer、移动端标题栏、滚动锁定和无 Tauri 预览环境的 `Unavailable` 降级。
+- 新增 `scripts/check-ui-ux.ps1` 与 `docs/UI_UX_SCORECARD.md`，将自适应布局、焦点、状态、事件归约、motion 和触控目标纳入可重复评分闭环。
+- Runtime 增加确定性的 `intelligence` 策略层：分层记忆选择、按模型能力拼接 prompt、自适应上下文压缩，以及带 `review_required` 的反思学习候选；不自动修改代码、权限或工具策略。
+- Runtime 增加 `AgentToolProfile`、`PluginManifest` 和 protected core policy：Agent 可按 allow-list/deny-list 裁剪 provider-visible 工具与宿主注册扩展，执行入口再次 fail-closed 校验；插件不能同名替换 builtin，也不能申请 RuntimeController、PolicyGate、GraphRunner、checkpoint、audit、recovery 或配置存储。
+- Provider 契约增加显式 `ProviderCapabilities`：OpenAI、Anthropic、Ollama 的工具 schema 会进入真实请求；OpenAI/Anthropic 模型列表通过服务端 discovery 获取；Anthropic 携带工具的流式路径 fail-closed 返回 `ClawError::Provider(...)`（`crates/claw-providers/src/anthropic.rs`），不再静默丢弃 tool-use 事件；对应的能力侧声明是 `ProviderCapabilityReason::AnthropicStreamingToolCallsUnavailable`（`crates/claw-api/src/provider.rs`），它不是 `ClawError` 变体——`ClawError` 没有 `Unavailable` 变体；Ollama 服务不可用时不再返回硬编码模型。
+- Provider 路由优先匹配显式 custom/provider 配置与 `api_format`，再使用旧模型前缀兼容路径；OpenAI-compatible 自定义 endpoint 不会仅因模型名不以 `gpt` 开头而被误送到 Ollama。
+- Runtime 增加确定性的 ECC（Evidence–Correction–Closure）闭环：终态响应记录质量信号、受约束修正、验证阶段和稳定 fingerprint；反思学习候选携带闭环证据，恢复问题只升级人工处理，不修改 provider、权限、工具 profile 或源码。
+- Runtime 增加 durable governance gate：prompt、model、permission、plugin、source 和 workspace rule 只能先进入 `governance_changes` 提案 ledger；人工 reviewer 批准、前后 fingerprint 匹配和审计记录齐全后才能应用。模型切换仍由 RuntimeController 原子激活，Agent tool profile 仅影响新 lease，ECC 审批不会越权代替治理审批。
+
+## 当前明确缺口
+
+- Robot contract now has backward-compatible Legacy/Auto defaults, shared assurance/protocol/operating-state diagnostics, a bounded V2 envelope/ACK path, trusted runtime/action fingerprints, a deterministic conservative SafetyEnvelope, and a fixed-capacity safety-action lane selected from argument-sensitive tool semantics. GUI robot status is an optional backend projection and does not invent a healthy state. Guarded production motion remains `ROBOT_DEPLOYMENT_BLOCKED / HIL_UNVERIFIED` until protective stop is confirmed by `SafeState` across watchdog/shutdown paths, Rust integration gates pass, and device-matched HIL evidence exists.
+- `RuntimeFacade.resume/cancel` 已能从 durable request 按 snapshot fingerprint 重建 in-memory Agent control；新增测试覆盖 WaitingConfirmation 与 Committed/ACK 的进程重建、sequence、fingerprint 和 provider 调用次数。RecoveryRequired/Uncertain 的 facade 级重启证据仍需补齐。
+- Agent registry 已持久化 identity/status/model 与工具 profile；新 run 的 profile、sampling、timeout、retry 和容量配置由 RuntimeController 快照兑现，容量变更标记为 restart-required。
+- TUI 仍保留部分历史 presentation 字段和测试兼容 builder；生产聊天、工具、模型、内存和取消路径已走 facade。
+- GUI Worktree 仍是独立的只读文件系统 projection；其写操作未授权时返回明确拒绝，不持有 RuntimeServices 事实副本。
+- 归档快照仍主要依托 session archive/checkpoint；thread tombstone、摘要、audit 引用和最小恢复清单的独立 schema 尚未完成。
+- 关闭流程已有 quiesce、lease drain、取消和 services flush；shutdown 期间的 ACK 语义已实现（`crates/claw-runtime/src/facade.rs` 计算 `ack_required`、持久化并写回 snapshot），且 `crates/claw-runtime/tests/runtime_services.rs` 的跨进程测试覆盖 `RecoveryRequired` run 的重建、以及 resume 对 recovery run 必须被拒绝。仍缺端到端覆盖的是 GUI 侧的 shutdown projection —— 目前没有对应的 GUI 测试。独立 recovery manifest schema 尚不存在（全仓无该符号）；不确定副作用当前由 graph action record 的 `Uncertain` phase 与 `pending_action` 承载。
+- evidence 目录中标记为 `VERIFIED` 的本地报告仅是其各自绑定提交的历史证据；当前修改尚未在同一干净 HEAD 上重跑完整门禁，仍不能据此宣称外部发布、签名、SBOM、NSIS smoke、WebView2 原生运行时验证或 HIL 完成。
+- 真实 Provider、原生 Tauri event bridge 的人工交互、屏幕阅读器、对比度人工审查和硬件 HIL 仍需独立证据，不能由静态 UI scorecard 或启动烟测代替。
+- 分层记忆和自进化候选当前复用既有 Memory API 与 metadata 标签；程序性候选的人工审核、批准后 skill 发布和跨会话效果评估仍未形成独立 durable ledger。
+- Provider 已接通请求级文本、图片 URL 和图片 base64 的统一输入契约：OpenAI-compatible 与 Anthropic 映射两种图片格式，Ollama 仅接受 base64（远程 URL 明确 `Unavailable`）。输入会写入 durable request/checkpoint 并参与上下文预算；GUI composer 现在支持受限图片选择、8 张/8 MiB 预算校验、双语附件状态和 `start_multimodal_run` 事件链。真实厂商 endpoint 仍需独立 smoke/conformance 证据，wiremock 不能替代线上协议验证；structured output 与 Anthropic streaming tool calls 仍不可用。
+- ECC 当前是确定性运行时策略和可审查 memory candidate：候选先以 `review_required` 标签写入并从 recall 排除，人工审批通过 facade 后才转为 `approved_candidate`；它仍不是自动批准/发布系统，效果回测和跨请求闭环指标尚未接入。
+- 高风险治理当前已形成 proposal/review/apply ledger 与 fail-closed runtime path；源码、规则和通用 prompt 的自动候选生产者尚未接入独立生成器，默认仍只能由宿主显式创建提案。
+- TUI 新增 `:agent [id]` 选择下一次请求的 Agent 并通过 RuntimeFacade 校验；目前仍是轻量显式选择，不提供未经持久化配额与优先级的后台自动调度。
+- GUI 模型选择和 Agent 工具 profile 变更已接入原生确认、durable proposal 与 reviewer；Debug 面板提供待处理治理提案的批准/拒绝入口。**fingerprint apply 这一段尚未接通**：`apply_model_change` / `apply_agent_tool_profile` 已注册为 Tauri 命令，但没有任何宿主调用它们，且 durable 提案只存指纹、不存候选，因此当前治理链止于 `Approved`，任何已批准的提案都不会真正生效。
+
+## 本轮运行时优化
+
+- 运行时新增有界诊断日志管线：可配置日志目录、30 天默认保留、清理间隔和队列容量；单写线程按日期写入精确命名的 JSONL，队列满时丢弃并计数，不阻塞请求；`audit.jsonl`、checkpoint、backup 和 recovery 文件永不由该策略删除。
+- GUI Tauri 不再初始化终端格式化输出，改由共享 Runtime 日志管理器接收结构化 tracing 事件；Debug projection 可读取近期诊断日志、日志队列健康与备份校验状态。
+- SQLite memory 默认连接池从 10 收敛到 4，并统一 busy timeout 与 1..8 的硬上限；TaskPool 移除没有查询者的全局任务索引，保留有界优先级队列、取消和延迟指标，降低每次提交的锁与 Arc 开销。
+- Recovery projection 暴露 checkpoint/memory 最近备份数量、最新校验摘要和 `latest_verified`；恢复仍使用 checksum、quarantine 和 SQLite quick check，失败不覆盖原始数据库。
+- Runtime admission 现在同时受 run semaphore 与 durable `runtime.max_outstanding_runs`（默认 256）约束；终态墓碑按 30 天/10,000 条双限维护，ACK 只保留紧凑 receipt，非终态 operator backlog 不自动删除。
+- Runtime event token 采用 64 KiB/4 KiB/16 ms 有界 volatile accumulator，token chunk 不写 SQLite；生命周期事件仍 persist-before-publish，sequence gap 通过 snapshot resync。
+- Ollama 配置拥有独立 `OllamaProviderConfig`：缺省 `api_format` 保持 native `/api/chat`，显式 `openai` 走兼容 endpoint；retry wrapper 暴露 logical/physical/stream setup 只读指标。
+- Audit logger 支持 64 MiB 分段、180 天/1 GiB 双限和 manifest；达到上限且旧段无法删除时 fail-closed 拒绝继续执行。
+
+## 已验证的局部结果
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo check -p claw-api -p claw-runtime -p claw-gui --all-targets`
+- `cargo check --features tui`
+- `cargo test --locked -p claw-runtime --lib`
+- `npm ci --ignore-scripts`
+- `npm run typecheck`
+- `npm run lint`
+- `npm test -- --run`
+- `npm run build`
+- `pwsh -NoProfile -File scripts/check-ui-ux.ps1 -Root .`
+- `cargo test --locked -p claw-tui --lib`
+- 历史完整本地质量证据：[质量证据目录](../.sisyphus/evidence/) 中标记 `VERIFIED` 的 Markdown/JSON 报告；其得分、门禁计数、commit、锁哈希和日志 SHA-256 只能从该报告自身的 JSON 读取，不能代表当前工作树，也不得手工复制到本文件。
+- targeted shell fail-closed 证据：`cargo test --locked -p claw-tools --features shell --lib test_windows_fail_closed_for_posix_injection_shapes` 通过；security anti-regression 证据：`cargo test --locked -p claw --test anti_regression_test security` 通过。
+- GUI `npm ci --ignore-scripts`、`npm run typecheck`、`npm run lint`、`npm test -- --run`、`npm run build`
+- `cargo test --locked -p claw-runtime --all-targets` 与 `cargo clippy -p claw-runtime --all-targets -- -D warnings`
+- 本轮 `cargo fmt --all -- --check`、`cargo check --locked --workspace --all-targets`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 与 `cargo test --locked --workspace` 曾通过；runtime facade/session、GUI store、Provider contract、audit chain 和 admission stress 的定向回归也曾通过。由于之后仍有脚本和文档修改，以上仅是局部基线，需在归属并清理工作树后重新生成同 HEAD 最终证据。
+- 最近一次 PASS 的 dirty-tree targeted `-RobotSimulation` run（报告时间戳 `2026-09-10T16:31:41Z`，HEAD `a43f1b76…`，dirty=true）已生成 [256×32 RobotSimulation 软件证据](../.sisyphus/evidence/stress-test-20260910-163141537-85f66b876db74a82a6d9e34723237fe5.md)：8,448 条 mock transport 命令全部 `Applied`，普通/safety 峰值为 4/1，物理动作 256 次，permit 泄漏和 safety starvation 均为 0。evidence 目录中时间戳更新的 `stress-test-*.md` 为 `status: FAIL` 的负向运行，不构成更新的正面证据。该结果只证明 `ExecutionKernel → ToolRegistry → RobotTool → RobotController` 软件子路径；`simulation_host_latency_*` 不代表停止时间或 HIL。Busy/replay、GUI/store ring 和 SQLite token/raw-telemetry 仍由各自 targeted tests 证明，不合成延迟、容量或 HIL 数字。
+- 当前候选没有绑定同一提交的原生 Windows Tauri 启动/窗口交互证据；旧日志或静态 UI scorecard 不能替代该人工/原生证据。
+- 历史完整质量报告保存在 `.sisyphus/evidence/`，并绑定其各自执行时的 HEAD、锁文件 hash 和 dirty 状态；这些报告不覆盖后续提交的状态。新文档或代码变更后必须重新生成适用 evidence。
+
+诊断日志当前按保留策略清理普通 `claw-diagnostic-YYYY-MM-DD.jsonl`；审计链按分段 manifest 与双限策略轮转，失败时 fail-closed。历史 GUI、治理、恢复、profile、hardware、maintainability 和 UI scorecard 结果只作追溯，当前门禁状态必须读取同提交生成的 evidence。原生 Tauri、真实 Provider、日志写入/关闭 flush 持久化和人工可访问性审查仍需独立证据。
+
+## 下一步
+
+1. 将未跟踪的生产源码（尤其 `crates/claw-providers/src/retry.rs`）归属并纳入同一提交，再在干净树上重跑严格门禁。
+2. 用户完成 dirty-tree 变更归属后，在同一干净 HEAD 重新运行严格门禁和 `-RobotSimulation`；当前 targeted run 不能替代 clean-tree 证据，也不能把宿主 mock 延迟解释为真实机器人性能。
+3. 为 durable `RecoveryRequired`/`Uncertain` run 增加 facade 级重启 control 重建与原始 run resume/cancel 证据，并将关闭 drain、ACK 和 recovery manifest 纳入集成测试。
+4. 在不自动删除用户数据的前提下，人工归档重复质量目录；运行压力和完整门禁时复用仓库外的共享 Cargo target，并先执行 evidence 容量预检，不记录动态 target 占用快照。

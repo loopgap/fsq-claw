@@ -1,0 +1,234 @@
+# ============================================================================
+# Claw AI Agent Runtime — Configuration Reference
+# ============================================================================
+#
+# Copy to ~/.claw/config.toml and customize.
+# Environment variables override config file values.
+#
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Agent Settings
+# ──────────────────────────────────────────────────────────────────────────────
+[agent]
+name = "Claw"
+model = "claude-sonnet-4-20250514"
+temperature = 0.7
+max_tokens = 8192
+system_prompt = ""
+
+# Advanced sampling
+top_p = 1.0
+frequency_penalty = 0.0
+presence_penalty = 0.0
+context_window = 0
+stop_sequences = []
+request_timeout_secs = 120
+max_retries = 3
+# Runtime admission capacity (restart required; embedded profile clamps to 1)
+max_concurrent_runs = 4
+stream = true
+
+# Durable runtime capacity and terminal tombstone retention
+[runtime]
+max_outstanding_runs = 256
+terminal_retention_days = 30
+max_terminal_requests = 10000
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Providers
+# ──────────────────────────────────────────────────────────────────────────────
+
+[providers.anthropic]
+api_key = "sk-ant-..."
+model = "claude-sonnet-4-20250514"
+api_format = "anthropic"
+enabled = true
+
+# [providers.openai]
+# api_key = "sk-..."
+# model = "gpt-4o"
+# api_format = "openai"
+# enabled = true
+
+# [providers.google]
+# api_key = "AIza..."
+# model = "gemini-2.0-flash"
+# api_format = "google"
+# enabled = true
+
+# [providers.deepseek]
+# api_key = "sk-..."
+# model = "deepseek-chat"
+# base_url = "https://api.deepseek.com/v1"
+# api_format = "openai"
+# enabled = true
+
+# [providers.groq]
+# api_key = "gsk_..."
+# model = "llama-3.3-70b-versatile"
+# base_url = "https://api.groq.com/openai/v1"
+# api_format = "openai"
+# enabled = true
+
+# [providers.together]
+# api_key = "..."
+# model = "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo"
+# base_url = "https://api.together.xyz/v1"
+# api_format = "openai"
+# enabled = true
+
+# [providers.fireworks]
+# api_key = "fw_..."
+# model = "accounts/fireworks/models/llama-v3p3-70b-instruct"
+# base_url = "https://api.fireworks.ai/inference/v1"
+# api_format = "openai"
+# enabled = true
+
+# [providers.azure]
+# api_key = "..."
+# model = "gpt-4o"
+# base_url = "https://YOUR_RESOURCE.openai.azure.com/openai/deployments/DEPLOYMENT"
+# api_format = "openai"
+# enabled = true
+
+# [providers.ollama]
+# model = "llama3.2"
+# base_url = "http://localhost:11434/v1"
+# api_format = "openai"
+# enabled = true
+
+# Custom providers (any OpenAI-compatible API)
+# [[providers.custom]]
+# name = "my-vllm"
+# display_name = "My vLLM Server"
+# base_url = "http://localhost:8000/v1"
+# model = "llama-3.1-8b"
+# api_format = "openai"
+# enabled = true
+# models = ["llama-3.1-8b", "mistral-7b"]
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Data-only extensions (optional)
+# ──────────────────────────────────────────────────────────────────────────────
+# Skill templates loaded from local directories at runtime startup. Each entry is
+# read for its templates; templates referencing an unregistered tool or an
+# ungranted capability are reported as diagnostics, not silently accepted.
+# An empty list is the default and keeps existing configurations compatible.
+# [[extensions.skills]]
+# path = ".claw/skills"
+# required = false            # true -> a failed load is reported as a hard error
+
+# ──────────────────────────────────────────────────────────────────────────────
+# TUI Display & Interaction
+# ──────────────────────────────────────────────────────────────────────────────
+[tui]
+theme = "catppuccin_mocha"                 # dark, light, high_contrast, tokyo_night, dracula, catppuccin_mocha
+sidebar_visible = true
+sidebar_width = 20
+header_height = 3
+split_mode = "single"                      # single, vertical, horizontal, grid
+active_panel = "chat"                      # chat, tools, memory, logs, files
+show_welcome = true
+mouse_enabled = true
+tick_rate_ms = 50
+smooth_scroll = true
+word_wrap = true
+code_line_numbers = true
+show_timestamps = false
+max_chat_lines = 0
+compact_mode = false
+notification_sound = false
+
+# [tui.keybindings]
+# "ctrl+n" = "scroll_down"
+# "ctrl+p" = "scroll_up"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Desktop GUI (Tauri) presentation only
+# ──────────────────────────────────────────────────────────────────────────────
+# Only read by the Tauri GUI; terminal clients ignore this section entirely.
+# Both values are editable at runtime from the GUI Settings panel, and that patch
+# path rejects font_size outside 10..=24 and sidebar_width outside 200..=400.
+# The bounds are NOT re-checked when this file is loaded directly, so keep the
+# values inside the ranges here.
+[gui]
+font_size = 14                 # base font size in pixels (10-24)
+sidebar_width = 256            # navigation sidebar width in pixels (200-400)
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Memory
+# ──────────────────────────────────────────────────────────────────────────────
+[memory]
+backend = "sqlite"
+path = "memory.db"
+max_entries = 10000
+# `embedding_model` is declared in `MemoryConfig`, but no runtime code reads
+# it. Setting it here changes nothing, so it stays commented out rather than
+# presenting a value that looks effective but is not.
+# embedding_model = "text-embedding-3-small"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Security
+# ──────────────────────────────────────────────────────────────────────────────
+[security]
+sandbox_enabled = true
+policy_mode = "whitelist_auto"
+allowed_commands = ["ls", "cat", "grep", "find", "git", "cargo", "npm", "python"]
+blocked_commands = ["rm -rf /", "dd", "mkfs", "shutdown", "reboot"]
+allowed_paths = []
+blocked_paths = ["/etc", "/sys", "/proc", "~/.ssh"]
+allowed_domains = []
+allowed_methods = ["GET"]
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Tools
+# ──────────────────────────────────────────────────────────────────────────────
+[tools]
+default_timeout_ms = 30000
+max_output_bytes = 1048576
+max_concurrency = 4
+
+# Optional robot control. Legacy is the compatibility mode and is not a
+# hardware safety certification. Guarded requires a V2-capable device with
+# acknowledgements, deduplication, complete telemetry and stop confirmation.
+# [robot]
+# transport = { kind = "tcp", addr = "127.0.0.1:9000" }
+# owner = "claw"
+# max_linear_mm_s = 1000
+# max_angular_mdeg_s = 180000
+# max_motion_duration_ms = 10000
+# lease_duration_ms = 5000
+# telemetry_timeout_ms = 1000
+# command_timeout_ms = 1000
+# assurance_mode = "legacy"  # legacy | guarded; restart required
+# protocol_mode = "auto"      # auto | v1 | v2; restart required
+# Guarded mode also requires device-specific, explicitly calibrated limits.
+# These fields remain omitted in Legacy mode and are never inferred from the
+# Legacy defaults.  The two age limits are enforced against host receive age;
+# device timestamps are used only for integrity/monotonicity without a trusted
+# clock-synchronization contract.
+# max_acceleration_mm_s2 = 500
+# max_deceleration_mm_s2 = 700
+# max_jerk_mm_s3 = 1200
+# min_clearance_mm = 600
+# safety_margin_mm = 100
+# max_telemetry_age_ms = 200
+# max_device_timestamp_age_ms = 200
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Workspace
+# ──────────────────────────────────────────────────────────────────────────────
+[workspace]
+root = "."
+# Roots approved for the GUI workspace switcher. `root` must be one of these
+# after a workspace change; keeping the list in durable config prevents a
+# presentation layer from becoming the source of truth for workspace access.
+managed_roots = ["."]
+memory_dir = ".claw/memory"
+logs_dir = ".claw/logs"
+temp_dir = ".claw/tmp"
+# Generated diagnostic logs only; audit.jsonl and recovery backups are never
+# removed by this policy.
+log_retention_days = 30
+log_cleanup_interval_hours = 24
+log_queue_capacity = 512

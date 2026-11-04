@@ -1,0 +1,8 @@
+# Ollama test directory - not tracked by git
+*
+!.gitignore
+!*.rs
+!*.sh
+!*.ps1
+!*.toml
+!README.md

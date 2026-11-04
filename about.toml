@@ -1,0 +1,21 @@
+# cargo-about configuration for release third-party license materials.
+# Keep this acceptance order synchronized with deny.toml [licenses].allow.
+accepted = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "OpenSSL",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+
+# Workspace crates are private application code; only third-party crates are
+# included in the generated attribution materials.
+private = { ignore = true }

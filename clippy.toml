@@ -1,0 +1,17 @@
+# Clippy 严格配置
+# 用于代码质量保障
+
+# 参数数量限制
+too-many-arguments-threshold = 6
+
+# 类型复杂度限制
+type-complexity-threshold = 200
+
+# 结构体布尔字段限制
+max-struct-bools = 3
+
+# 行数限制
+too-many-lines-threshold = 100
+
+# 认知复杂度
+cognitive-complexity-threshold = 15

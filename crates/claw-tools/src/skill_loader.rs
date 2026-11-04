@@ -1,0 +1,269 @@
+//! Workflow template loader - loads data-only skill templates from SKILL.md.
+//!
+//! Templates carry a prompt plus a validated input schema; they never contain
+//! executable code. The graph runtime interprets the prompt and dispatches only
+//! the explicitly allowed catalog tools, so no tool surface is fabricated here
+//! for a template that has no compiled implementation.
+
+use claw_api::{SkillError, SkillTemplate};
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+/// A non-fatal error discovered while loading an optional skill source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillDiagnostic {
+    pub source: std::path::PathBuf,
+    pub message: String,
+}
+
+/// Valid templates and every loader diagnostic from one source.
+#[derive(Debug, Default)]
+pub struct SkillLoadReport {
+    pub templates: Vec<SkillTemplate>,
+    pub diagnostics: Vec<SkillDiagnostic>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillFrontmatter {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_template_schema")]
+    input_schema: Value,
+    #[serde(default)]
+    allowed_tools: Vec<String>,
+    #[serde(default)]
+    required_capabilities: Vec<String>,
+    #[serde(default)]
+    require_confirmation: bool,
+}
+
+fn default_template_schema() -> Value {
+    serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
+}
+
+/// Load workflow templates while retaining every failure as a diagnostic.
+///
+/// A missing source is a diagnostic rather than a silent skip; callers decide
+/// whether that source is required at runtime assembly time.
+pub fn load_skill_templates_from_dir(dir: &Path) -> SkillLoadReport {
+    let mut report = SkillLoadReport::default();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            report.diagnostics.push(SkillDiagnostic {
+                source: dir.to_path_buf(),
+                message: error.to_string(),
+            });
+            return report;
+        }
+    };
+
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) => {
+                report.diagnostics.push(SkillDiagnostic {
+                    source: dir.to_path_buf(),
+                    message: error.to_string(),
+                });
+                continue;
+            }
+        };
+        if !path.is_dir() {
+            continue;
+        }
+        match load_skill_template_from_dir(&path) {
+            Ok(template) => report.templates.push(template),
+            Err(error) => report.diagnostics.push(SkillDiagnostic {
+                source: path,
+                message: error.to_string(),
+            }),
+        }
+    }
+    report
+}
+
+/// Load one data-only workflow template from `SKILL.md`.
+pub fn load_skill_template_from_dir(dir: &Path) -> Result<SkillTemplate, SkillError> {
+    let source = dir.join("SKILL.md");
+    let content = std::fs::read_to_string(&source).map_err(SkillError::Io)?;
+    let (frontmatter, prompt) = split_frontmatter(&content)?;
+    let parsed: SkillFrontmatter = serde_yaml_ng::from_str(frontmatter)
+        .map_err(|error| SkillError::Parse(format!("invalid SKILL.md frontmatter: {error}")))?;
+    validate_skill_id(&parsed.name)?;
+    validate_input_schema(&parsed.input_schema)?;
+    for tool in &parsed.allowed_tools {
+        if tool.trim().is_empty() {
+            return Err(SkillError::Parse(
+                "allowed_tools cannot contain an empty name".to_string(),
+            ));
+        }
+    }
+    for capability in &parsed.required_capabilities {
+        if capability.trim().is_empty() {
+            return Err(SkillError::Parse(
+                "required_capabilities cannot contain an empty capability".to_string(),
+            ));
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    let fingerprint = format!("{:x}", hasher.finalize());
+    Ok(SkillTemplate {
+        id: parsed.name,
+        description: parsed.description,
+        prompt: prompt.trim().to_string(),
+        input_schema: parsed.input_schema,
+        allowed_tools: parsed.allowed_tools,
+        required_capabilities: parsed.required_capabilities,
+        require_confirmation: parsed.require_confirmation,
+        source,
+        fingerprint,
+    })
+}
+
+fn split_frontmatter(content: &str) -> Result<(&str, &str), SkillError> {
+    let Some(rest) = content.strip_prefix("---") else {
+        return Err(SkillError::Parse(
+            "SKILL.md workflow templates require YAML frontmatter".to_string(),
+        ));
+    };
+    let rest = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))
+        .ok_or_else(|| SkillError::Parse("invalid SKILL.md frontmatter delimiter".to_string()))?;
+    let Some((frontmatter, prompt)) = rest.split_once("\n---") else {
+        return Err(SkillError::Parse(
+            "SKILL.md frontmatter is missing a closing delimiter".to_string(),
+        ));
+    };
+    let prompt = prompt
+        .trim_start_matches('-')
+        .trim_start_matches('\r')
+        .trim_start_matches('\n');
+    Ok((frontmatter, prompt))
+}
+
+fn validate_skill_id(id: &str) -> Result<(), SkillError> {
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+    {
+        return Err(SkillError::Parse(
+            "skill name must contain only ASCII letters, digits, '_' or '-'".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_input_schema(schema: &Value) -> Result<(), SkillError> {
+    let object = schema
+        .as_object()
+        .ok_or_else(|| SkillError::Parse("input_schema must be an object".to_string()))?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "type" | "properties" | "required" | "additionalProperties"
+        ) {
+            return Err(SkillError::Parse(format!(
+                "input_schema keyword '{key}' is not supported"
+            )));
+        }
+    }
+    if object.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(SkillError::Parse(
+            "input_schema.type must be 'object'".to_string(),
+        ));
+    }
+    if let Some(properties) = object.get("properties") {
+        let properties = properties.as_object().ok_or_else(|| {
+            SkillError::Parse("input_schema.properties must be an object".to_string())
+        })?;
+        for (name, property) in properties {
+            let property = property
+                .as_object()
+                .ok_or_else(|| SkillError::Parse(format!("property '{name}' must be an object")))?;
+            if property.len() != 1
+                || !matches!(
+                    property.get("type").and_then(Value::as_str),
+                    Some("string" | "number" | "integer" | "boolean" | "object" | "array")
+                )
+            {
+                return Err(SkillError::Parse(format!(
+                    "property '{name}' must declare one supported type"
+                )));
+            }
+        }
+    }
+    if let Some(required) = object.get("required")
+        && !required
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string))
+    {
+        return Err(SkillError::Parse(
+            "input_schema.required must be an array of strings".to_string(),
+        ));
+    }
+    if let Some(additional) = object.get("additionalProperties")
+        && !additional.is_boolean()
+    {
+        return Err(SkillError::Parse(
+            "input_schema.additionalProperties must be a boolean".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_template_rejects_code_declarations_and_reports_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let skill_directory = directory.path().join("unsafe");
+        std::fs::create_dir(&skill_directory).unwrap();
+        std::fs::write(
+            skill_directory.join("SKILL.md"),
+            "---\nname: unsafe\ncode: rm -rf /\n---\nDo not run this.",
+        )
+        .unwrap();
+
+        let report = load_skill_templates_from_dir(directory.path());
+        assert!(report.templates.is_empty());
+        assert_eq!(report.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn workflow_template_has_stable_sha256_fingerprint() {
+        let directory = tempfile::tempdir().unwrap();
+        let skill_directory = directory.path().join("safe");
+        std::fs::create_dir(&skill_directory).unwrap();
+        std::fs::write(
+            skill_directory.join("SKILL.md"),
+            "---\nname: safe\ndescription: safe workflow\ninput_schema:\n  type: object\n  properties:\n    input:\n      type: string\n  required: [input]\n  additionalProperties: false\n---\nSummarize {{input}}.",
+        )
+        .unwrap();
+
+        let first = load_skill_template_from_dir(&skill_directory).unwrap();
+        let second = load_skill_template_from_dir(&skill_directory).unwrap();
+        assert_eq!(first.fingerprint, second.fingerprint);
+        assert_eq!(first.allowed_tools, Vec::<String>::new());
+    }
+
+    #[test]
+    fn missing_template_source_is_a_diagnostic_not_a_panic() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let report = load_skill_templates_from_dir(&directory.path().join("missing"));
+
+        assert!(report.templates.is_empty());
+        assert_eq!(report.diagnostics.len(), 1);
+    }
+}

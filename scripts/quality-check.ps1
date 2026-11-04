@@ -1,0 +1,1824 @@
+# Evidence-producing Claw quality gate.
+#
+# A release is VERIFIED only when every hard gate runs and passes against a
+# clean commit. Partial stages remain useful locally, but cannot attest a
+# release because omitted gates are recorded as NotRun.
+
+param(
+    [ValidateSet("quick", "core", "workspace", "recovery", "security", "profiles", "hardware", "gui", "governance", "hygiene", "all")]
+    [string]$Stage = "all",
+
+    [switch]$ListStages,
+    [switch]$PlanOnly,
+    [switch]$AdvisoryFormat,
+    [switch]$StrictGitState,
+    [switch]$SkipAudit,
+    [switch]$Report,
+    [string]$ReportDir = ".sisyphus\evidence",
+    [switch]$QuietAdvisory,
+    [switch]$QuietAudit,
+    [string]$CargoTargetDir = "",
+    [switch]$CleanupCargoTarget,
+    [string]$LogDir = ".tmp\quality",
+    [int]$LogTailLines = 80,
+    [ValidateRange(1, 200)]
+    [int]$InventoryUntrackedFileLimit = 25
+)
+
+$ErrorActionPreference = "Stop"
+if (Get-Variable PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+    $PSNativeCommandUseErrorActionPreference = $false
+}
+
+$CategoryWeights = [ordered]@{
+    Software        = 20
+    Recovery        = 20
+    Security        = 20
+    PortabilitySize = 15
+    HardwareContract = 15
+    Maintainability = 10
+}
+
+$script:MaxStepLogBytes = 4MB
+$script:QualityEvidenceSchemaVersion = 2
+$script:ManagedEvidenceRelativeRoot = ".sisyphus\evidence"
+$script:ManagedLogRelativeRoot = ".tmp\quality"
+# Only artifacts this script publishes are eligible for evidence retention.
+# `aborted-` records are the exception-path receipts (see Write-AbortedRunRecord);
+# they are named so a consumer globbing `quality-check-*.json` cannot mistake an
+# aborted run for a completed report.
+$script:EvidenceArtifactNamePattern = '^(?:quality-check-|aborted-)(?<runId>\d{8}-\d{9}-[0-9a-fA-F]{32})\.(?:md|json)$'
+
+# An aborted run used to leave nothing at all: the temporary evidence files are
+# removed in `finally`, so a run killed by an assertion (Cargo target marker,
+# evidence capacity, path chain) was indistinguishable from a run that never
+# happened. This writes one small receipt next to the normal evidence so the
+# abort is visible without pretending the run produced a report. It is written
+# with the same single-shot write used for the markdown report, and any failure
+# to write it is reported rather than replacing the original error.
+function Write-AbortedRunRecord {
+    param(
+        [Parameter(Mandatory = $true)][string]$ReportDir,
+        [Parameter(Mandatory = $true)][string]$RunId,
+        [Parameter(Mandatory = $true)][string]$Stage,
+        [Parameter(Mandatory = $true)][DateTimeOffset]$StartedUtc,
+        [Parameter(Mandatory = $true)][string]$Reason,
+        [AllowNull()]$Gates
+    )
+
+    $record = [ordered]@{
+        schemaVersion = $script:QualityEvidenceSchemaVersion
+        completed     = $false
+        aborted       = $true
+        runId         = $RunId
+        runStartedUtc = $StartedUtc.ToString("o")
+        abortedUtc    = [DateTimeOffset]::UtcNow.ToString("o")
+        stage         = $Stage
+        status        = "ABORTED"
+        reason        = $Reason
+        gates         = @($Gates)
+    }
+    $path = Join-Path $ReportDir ("aborted-{0}.json" -f $RunId)
+    try {
+        [System.IO.File]::WriteAllText(
+            $path,
+            ($record | ConvertTo-Json -Depth 6),
+            [System.Text.UTF8Encoding]::new($false)
+        )
+    } catch {
+        Write-Warning ("Unable to record the aborted quality run at '{0}': {1}" -f $path, $_.Exception.Message)
+        return
+    }
+    Write-Host ("Aborted run recorded: {0}" -f $path) -ForegroundColor Yellow
+}
+
+function New-Step {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Stage,
+        [Parameter(Mandatory = $true)][string]$Category,
+        [Parameter(Mandatory = $true)][string[]]$Command,
+        [bool]$Required = $true,
+        [string]$Note = "",
+        [bool]$RequireTestExecution = $false
+    )
+
+    $releaseRequired = $Required -and $Stage -ne "quick" -and $Stage -ne "core"
+    [pscustomobject]@{
+        Name     = $Name
+        Stage    = $Stage
+        Category = $Category
+        Command  = $Command
+        Required = $releaseRequired
+        Note     = $Note
+        RequireTestExecution = $RequireTestExecution
+    }
+}
+
+function Get-StrictClippyCommand {
+    $base = @("cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings")
+    $isWindowsHost = ($PSVersionTable.PSEdition -eq "Desktop") -or
+        ($PSVersionTable.Platform -eq "Win32NT") -or $IsWindows
+
+    if ((Get-Command rustup -ErrorAction SilentlyContinue) -and $isWindowsHost) {
+        $toolchains = & rustup toolchain list 2>$null
+        if ($toolchains -match "(?:^|\s)1\.99\.1-x86_64-pc-windows-gnu(?:\s|\(|$)") {
+            return @(
+                "rustup", "run", "1.99.1-x86_64-pc-windows-gnu",
+                "cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"
+            )
+        }
+    }
+
+    return $base
+}
+
+function Get-CargoFmtCommand {
+    $base = @("cargo", "fmt", "--all", "--", "--check")
+    $isWindowsHost = ($PSVersionTable.PSEdition -eq "Desktop") -or
+        ($PSVersionTable.Platform -eq "Win32NT") -or $IsWindows
+
+    if ((Get-Command rustup -ErrorAction SilentlyContinue) -and $isWindowsHost) {
+        $toolchains = & rustup toolchain list 2>$null
+        if ($toolchains -match "(?:^|\s)1\.99\.1-x86_64-pc-windows-gnu(?:\s|\(|$)") {
+            return @(
+                "rustup", "run", "1.99.1-x86_64-pc-windows-gnu",
+                "cargo", "fmt", "--all", "--", "--check"
+            )
+        }
+    }
+
+    return $base
+}
+
+function Get-NpmCommand {
+    $isWindowsHost = ($PSVersionTable.PSEdition -eq "Desktop") -or
+        ($PSVersionTable.Platform -eq "Win32NT") -or $IsWindows
+    if ($isWindowsHost) {
+        $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+        if ($npmCmd) {
+            return $npmCmd.Source
+        }
+    }
+
+    return "npm"
+}
+
+function Get-DependencyBoundaryCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$Profile,
+        [Parameter(Mandatory = $true)][string]$ForbiddenPattern
+    )
+
+    $command = @"
+& {
+    `$tree = & cargo tree --locked -p claw --no-default-features --features '$Profile' -e features,no-dev 2>&1
+    `$tree | ForEach-Object { Write-Output `$_ }
+    if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }
+    if (`$tree | Select-String -Pattern '$ForbiddenPattern') {
+        Write-Error '$Profile contains a forbidden dependency or feature'
+        exit 1
+    }
+}
+"@
+    return @("pwsh", "-NoProfile", "-Command", $command)
+}
+
+function Get-StepDefinitions {
+    $fmtRequired = -not [bool]$AdvisoryFormat
+    $fmtNote = if ($fmtRequired) {
+        "required format gate"
+    } else {
+        "format was explicitly downgraded; release status will be UNVERIFIED"
+    }
+
+    $workspaceInventoryCommand = @("pwsh", "-NoProfile", "-File", "scripts/check-workspace-inventory.ps1")
+    if ($StrictGitState) {
+        $workspaceInventoryCommand += @(
+            "-StrictGitState",
+            "-ListUntrackedFiles",
+            "-MaxUntrackedFiles",
+            "$InventoryUntrackedFileLimit"
+        )
+    }
+
+    $npm = Get-NpmCommand
+
+    return @(
+        New-Step "check-runtime" "quick" "Software" @(
+            "cargo", "check", "--locked", "-p", "claw-runtime", "--all-targets"
+        )
+        New-Step "check-tui" "quick" "Software" @(
+            "cargo", "check", "--locked", "-p", "claw-tui", "--all-targets"
+        )
+
+        New-Step "test-runtime" "core" "Software" @("cargo", "test", "--locked", "-p", "claw-runtime") -RequireTestExecution $true
+        New-Step "test-tui" "core" "Software" @("cargo", "test", "--locked", "-p", "claw-tui") -RequireTestExecution $true
+        New-Step "test-providers" "core" "Software" @("cargo", "test", "--locked", "-p", "claw-providers") -RequireTestExecution $true
+        New-Step "test-root" "core" "Software" @("cargo", "test", "--locked", "-p", "claw") -RequireTestExecution $true
+
+        New-Step "check-workspace" "workspace" "Software" @(
+            "cargo", "check", "--locked", "--workspace", "--all-targets"
+        )
+        New-Step "clippy-workspace-strict" "workspace" "Maintainability" (Get-StrictClippyCommand)
+        New-Step "test-workspace" "workspace" "Software" @("cargo", "test", "--locked", "--workspace") -RequireTestExecution $true
+        New-Step "go-gateway-test" "workspace" "Software" @(
+            "pwsh", "-NoProfile", "-Command",
+            '& { $ErrorActionPreference = ''Stop''; $env:GOTOOLCHAIN = ''go1.27.3''; $env:GOPROXY = ''off''; go -C services/gateway test ./...; exit $LASTEXITCODE }'
+        )
+        New-Step "go-gateway-vet" "workspace" "Software" @(
+            "pwsh", "-NoProfile", "-Command",
+            '& { $ErrorActionPreference = ''Stop''; $env:GOTOOLCHAIN = ''go1.27.3''; $env:GOPROXY = ''off''; go -C services/gateway vet ./...; exit $LASTEXITCODE }'
+        )
+        New-Step "python-embodied-lock" "workspace" "Software" @(
+            "uv", "lock", "--locked", "--offline", "--no-python-downloads", "--project", "tools/embodied", "--python", "3.15.2"
+        )
+        New-Step "python-embodied-test" "workspace" "Software" @(
+            "uv", "run", "--no-project", "--offline", "--no-python-downloads", "--python", "3.15.2",
+            "python", "-B", "-m", "unittest", "discover", "-s", "tools/embodied/tests"
+        )
+
+        New-Step "graph-recovery-contract" "recovery" "Recovery" @(
+            "cargo", "test", "--locked", "-p", "claw-runtime", "--lib", "graph::tests"
+        ) -RequireTestExecution $true
+        New-Step "state-backup-contract" "recovery" "Recovery" @(
+            "cargo", "test", "--locked", "-p", "claw-runtime", "--lib", "backup::tests"
+        ) -RequireTestExecution $true
+        New-Step "runtime-services-recovery-contract" "recovery" "Recovery" @(
+            "cargo", "test", "--locked", "-p", "claw-runtime", "--test", "runtime_services"
+        ) -RequireTestExecution $true
+        New-Step "config-preimage-contract" "recovery" "Recovery" @(
+            "cargo", "test", "--locked", "-p", "claw-config", "--lib", "preimage"
+        ) -RequireTestExecution $true
+        New-Step "file-preimage-contract" "recovery" "Recovery" @(
+            "cargo", "test", "--locked", "-p", "claw-tools", "--lib", "overwrite_retains_exact_preimage_backup"
+        ) -RequireTestExecution $true
+
+        New-Step "security-boundary-contract" "security" "Security" @(
+            "cargo", "test", "--locked", "-p", "claw", "--test", "anti_regression_test", "security"
+        ) -RequireTestExecution $true
+        New-Step "sandbox-boundary-contract" "security" "Security" @(
+            "cargo", "test", "--locked", "-p", "claw-sandbox", "--lib"
+        ) -RequireTestExecution $true
+        New-Step "audit-chain-contract" "security" "Security" @(
+            "cargo", "test", "--locked", "-p", "claw-tools", "--lib", "audit"
+        ) -RequireTestExecution $true
+
+        New-Step "check-minimal-profile" "profiles" "PortabilitySize" @(
+            "cargo", "check", "--locked", "-p", "claw", "--all-targets",
+            "--no-default-features", "--features", "minimal"
+        )
+        New-Step "test-minimal-profile" "profiles" "PortabilitySize" @(
+            "cargo", "test", "--locked", "-p", "claw", "--bins", "--tests",
+            "--no-default-features", "--features", "minimal"
+        ) -RequireTestExecution $true
+        New-Step "check-linux-embedded-profile" "profiles" "PortabilitySize" @(
+            "cargo", "check", "--locked", "-p", "claw", "--all-targets",
+            "--profile", "embedded-release", "--no-default-features", "--features", "linux-embedded"
+        )
+        New-Step "test-linux-embedded-profile" "profiles" "PortabilitySize" @(
+            "cargo", "test", "--locked", "-p", "claw", "--bins", "--tests",
+            "--no-default-features", "--features", "linux-embedded"
+        ) -RequireTestExecution $true
+        New-Step "minimal-dependency-boundary" "profiles" "PortabilitySize" (
+            Get-DependencyBoundaryCommand "minimal" (
+                'claw-providers|claw-tui|claw-telegram|claw-channels|claw-sandbox|' +
+                'claw-device-bridge|claw-platform|reqwest v|keyring v|claw-tools feature "shell"'
+            )
+        )
+        New-Step "embedded-dependency-boundary" "profiles" "PortabilitySize" (
+            Get-DependencyBoundaryCommand "linux-embedded" (
+                'claw-providers|claw-tui|claw-telegram|claw-channels|claw-sandbox|' +
+                'reqwest v|keyring v|claw-tools feature "shell"'
+            )
+        )
+
+        New-Step "device-controller-contract" "hardware" "HardwareContract" @(
+            "cargo", "test", "--locked", "-p", "claw-device-bridge", "--test", "robot_controller"
+        ) -RequireTestExecution $true
+        New-Step "device-transport-fault-contract" "hardware" "HardwareContract" @(
+            "cargo", "test", "--locked", "-p", "claw-device-bridge", "--test", "tcp_device"
+        ) -RequireTestExecution $true
+        New-Step "robot-brain-contract" "hardware" "HardwareContract" @(
+            "cargo", "test", "--locked", "-p", "claw-runtime", "--features", "robot", "--test", "robot_brain"
+        ) -RequireTestExecution $true
+        New-Step "robot-tool-contract" "hardware" "HardwareContract" @(
+            "cargo", "test", "--locked", "-p", "claw-tools", "--features", "robot", "--test", "robot_tool"
+        ) -RequireTestExecution $true
+
+        New-Step "gui-install" "gui" "Software" @(
+            $npm, "--prefix", "crates/claw-gui", "ci", "--ignore-scripts"
+        )
+        New-Step "gui-typecheck" "gui" "Software" @(
+            $npm, "--prefix", "crates/claw-gui", "run", "typecheck"
+        )
+        New-Step "gui-lint" "gui" "Software" @(
+            $npm, "--prefix", "crates/claw-gui", "run", "lint"
+        )
+        New-Step "gui-test" "gui" "Software" @(
+            $npm, "--prefix", "crates/claw-gui", "test", "--", "--run"
+        )
+        New-Step "gui-build" "gui" "Software" @(
+            $npm, "--prefix", "crates/claw-gui", "run", "build"
+        )
+        New-Step "gui-audit" "gui" "Security" @(
+            "pwsh", "-NoProfile", "-File", "scripts/gui-audit.ps1"
+        ) $true "Full development audit is checked against the tracked, expiring advisory exceptions."
+        New-Step "gui-audit-production" "gui" "Security" @(
+            "pwsh", "-NoProfile", "-File", "scripts/gui-audit.ps1", "-Production"
+        )
+        New-Step "ui-ux-score" "gui" "Software" @(
+            "pwsh", "-NoProfile", "-File", "scripts/check-ui-ux.ps1", "-Root", "."
+        )
+
+        New-Step "governance-contract" "governance" "Maintainability" @(
+            "pwsh", "-NoProfile", "-File", "scripts/check-governance.ps1", "-StrictGitState"
+        )
+
+        New-Step "diff-whitespace" "hygiene" "Maintainability" @("git", "diff", "--check")
+        New-Step "diff-staged-whitespace" "hygiene" "Maintainability" @("git", "diff", "--cached", "--check")
+        New-Step "root-hygiene" "hygiene" "Maintainability" @(
+            "pwsh", "-NoProfile", "-File", "scripts/check-root-hygiene.ps1"
+        )
+        New-Step "workspace-inventory" "hygiene" "Maintainability" $workspaceInventoryCommand
+        New-Step "fmt-check" "hygiene" "Maintainability" (Get-CargoFmtCommand) $fmtRequired $fmtNote
+        # `pwsh -Command` does not inherit the exit code of the last native
+        # command inside the script block, so this step used to report Pass no
+        # matter what `cargo doc` did and the RUSTDOCFLAGS gate never fired.
+        # The trailing `exit $LASTEXITCODE` is required, not decorative.
+        New-Step "rustdoc-workspace" "hygiene" "Maintainability" @(
+            "pwsh", "-NoProfile", "-Command",
+            '& { $env:RUSTDOCFLAGS = ''-D warnings''; cargo doc --locked --workspace --no-deps; exit $LASTEXITCODE }'
+        )
+        New-Step "rust-audit-offline" "hygiene" "Security" @(
+            "cargo", "audit", "--no-fetch"
+        ) $true "cargo-audit reads Cargo.lock directly and has no --locked option"
+    )
+}
+
+function Get-StageOrder {
+    param([string]$RequestedStage)
+
+    switch ($RequestedStage) {
+        "quick" { return @("quick") }
+        "core" { return @("quick", "core") }
+        "workspace" { return @("workspace") }
+        "recovery" { return @("recovery") }
+        "security" { return @("security") }
+        "profiles" { return @("profiles") }
+        "hardware" { return @("hardware") }
+        "gui" { return @("gui") }
+        "governance" { return @("governance") }
+        "hygiene" { return @("hygiene") }
+        "all" { return @("workspace", "recovery", "security", "profiles", "hardware", "gui", "governance", "hygiene") }
+    }
+}
+
+function Format-Command {
+    param([string[]]$Command)
+
+    return ($Command | ForEach-Object {
+        if ($_ -match "\s") { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join " "
+}
+
+function Normalize-QualityPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    try {
+        $resolved = [System.IO.Path]::GetFullPath($Path)
+    }
+    catch {
+        throw "Unable to resolve quality path '$Path': $($_.Exception.Message)"
+    }
+    $pathRoot = [System.IO.Path]::GetPathRoot($resolved)
+    if ($resolved.Length -gt $pathRoot.Length) {
+        return $resolved.TrimEnd(
+            [System.IO.Path]::DirectorySeparatorChar,
+            [System.IO.Path]::AltDirectorySeparatorChar
+        )
+    }
+    return $resolved
+}
+
+function Test-QualityPathWithin {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Root
+    )
+
+    $normalizedPath = Normalize-QualityPath $Path
+    $normalizedRoot = Normalize-QualityPath $Root
+    $prefix = if ($normalizedRoot.EndsWith([System.IO.Path]::DirectorySeparatorChar) -or
+        $normalizedRoot.EndsWith([System.IO.Path]::AltDirectorySeparatorChar)) {
+        $normalizedRoot
+    }
+    else {
+        $normalizedRoot + [System.IO.Path]::DirectorySeparatorChar
+    }
+    return $normalizedPath.Equals($normalizedRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $normalizedPath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-QualityPathChain {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot
+    )
+
+    $normalizedPath = Normalize-QualityPath $Path
+    $normalizedRoot = Normalize-QualityPath $RepositoryRoot
+    if (-not (Test-QualityPathWithin -Path $normalizedPath -Root $normalizedRoot)) {
+        throw "Quality path must remain inside the canonical repository root: $normalizedPath"
+    }
+
+    $current = [System.IO.DirectoryInfo]::new($normalizedPath)
+    $reachedRoot = $false
+    while ($null -ne $current) {
+        $currentPath = Normalize-QualityPath $current.FullName
+        if (Test-Path -LiteralPath $currentPath) {
+            $item = Get-Item -LiteralPath $currentPath -ErrorAction Stop
+            if (-not $item.PSIsContainer) {
+                throw "Quality path component is not a directory: $currentPath"
+            }
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Quality path must not traverse a reparse point: $currentPath"
+            }
+        }
+        if ([System.String]::Equals($currentPath, $normalizedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $reachedRoot = $true
+            break
+        }
+        $parent = $current.Parent
+        if ($null -eq $parent -or
+            [System.String]::Equals($parent.FullName, $current.FullName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        $current = $parent
+    }
+    if (-not $reachedRoot) {
+        throw "Quality path chain did not reach the canonical repository root: $normalizedPath"
+    }
+}
+
+function Resolve-ManagedQualityPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [Parameter(Mandatory = $true)][string]$RequestedPath,
+        [Parameter(Mandatory = $true)][string]$ManagedRelativeRoot,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+
+    $canonicalRepositoryRoot = Normalize-QualityPath $RepositoryRoot
+    $managedRoot = Normalize-QualityPath (Join-Path $canonicalRepositoryRoot $ManagedRelativeRoot)
+    $candidate = if ([string]::IsNullOrWhiteSpace($RequestedPath)) {
+        $managedRoot
+    }
+    elseif ([System.IO.Path]::IsPathRooted($RequestedPath)) {
+        $RequestedPath
+    }
+    else {
+        Join-Path $canonicalRepositoryRoot $RequestedPath
+    }
+    $resolved = Normalize-QualityPath $candidate
+    if (-not (Test-QualityPathWithin -Path $resolved -Root $managedRoot)) {
+        throw "$Label must remain inside the managed repository path '$managedRoot': $resolved"
+    }
+    Assert-QualityPathChain -Path $resolved -RepositoryRoot $canonicalRepositoryRoot
+    if (Test-Path -LiteralPath $resolved) {
+        $item = Get-Item -LiteralPath $resolved -ErrorAction Stop
+        if (-not $item.PSIsContainer) {
+            throw "$Label must resolve to a directory: $resolved"
+        }
+    }
+    return [pscustomobject]@{
+        RequestedPath = $RequestedPath
+        Path          = $resolved
+        ManagedRoot   = $managedRoot
+    }
+}
+
+function Get-StepLogPath {
+    param($Step)
+
+    if ([string]::IsNullOrWhiteSpace($script:QualityRunId)) {
+        throw "quality run identifier is not initialized"
+    }
+    $runLogDir = Join-Path $LogDir $script:QualityRunId
+    New-Item -ItemType Directory -Force -Path $runLogDir | Out-Null
+    $safeName = ("{0}-{1}" -f $Step.Stage, $Step.Name) -replace "[^A-Za-z0-9_.-]", "_"
+    return Join-Path $runLogDir ("{0}.log" -f $safeName)
+}
+
+function Prune-QualityArtifacts {
+    param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string]$CurrentRunId)
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) { return }
+    try {
+        $rootItem = Get-Item -LiteralPath $Root -ErrorAction Stop
+        if (($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "quality artifact root is a reparse point: $Root"
+        }
+        $rootFull = [System.IO.Path]::GetFullPath($rootItem.FullName).TrimEnd(
+            [System.IO.Path]::DirectorySeparatorChar,
+            [System.IO.Path]::AltDirectorySeparatorChar
+        )
+        # Only directories emitted by this script are eligible for retention.
+        # Leave operator-created or otherwise unknown content untouched even
+        # when it happens to live below .tmp\quality.
+        $runIdPattern = '^\d{8}-\d{9}-[0-9a-fA-F]{32}$'
+        $dirs = @(Get-ChildItem -LiteralPath $rootFull -Directory -Force -ErrorAction Stop |
+            Where-Object { $_.Name -match $runIdPattern } |
+            Sort-Object LastWriteTimeUtc -Descending)
+    } catch {
+        throw "Unable to safely enumerate quality artifacts under '$Root': $($_.Exception.Message)"
+    }
+    $cutoff = [DateTime]::UtcNow.AddDays(-14)
+    $keep = @{}
+    for ($index = 0; $index -lt [Math]::Min(20, $dirs.Count); $index++) {
+        $keep[$dirs[$index].FullName] = $true
+    }
+    foreach ($dir in $dirs) {
+        if ($dir.LastWriteTimeUtc -ge $cutoff) { $keep[$dir.FullName] = $true }
+    }
+    foreach ($dir in $dirs) {
+        if ($dir.Name -eq $CurrentRunId -or $keep.ContainsKey($dir.FullName)) { continue }
+        if (($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to delete reparse-point quality artifact directory: $($dir.FullName)"
+        }
+        try {
+            $resolved = [System.IO.Path]::GetFullPath($dir.FullName)
+        } catch {
+            throw "Unable to resolve quality artifact directory '$($dir.FullName)': $($_.Exception.Message)"
+        }
+        $prefix = $rootFull + [System.IO.Path]::DirectorySeparatorChar
+        if (-not $resolved.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to delete quality artifact outside '$rootFull': $resolved"
+        }
+        Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Stop
+    }
+}
+
+# `.sisyphus\evidence` also accumulated unbounded: every run published a flat
+# `quality-check-<runId>.{md,json}` pair and nothing ever reclaimed them, so the
+# only reclamation path was the 64 MiB preflight throw in Assert-EvidenceCapacity
+# -- which runs before any gate and therefore made the whole run unable to start.
+# Retention mirrors Prune-QualityArtifacts (newest 20 runs union newest 14 days)
+# but is restricted to artifacts this script itself publishes. Operator-created
+# evidence next to them (ledger directories, hand-written reports) is never
+# matched and never deleted.
+function Prune-EvidenceArtifacts {
+    param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string]$CurrentRunId)
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) { return }
+    try {
+        $rootItem = Get-Item -LiteralPath $Root -ErrorAction Stop
+        if (($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "evidence root is a reparse point: $Root"
+        }
+        $rootFull = [System.IO.Path]::GetFullPath($rootItem.FullName).TrimEnd(
+            [System.IO.Path]::DirectorySeparatorChar,
+            [System.IO.Path]::AltDirectorySeparatorChar
+        )
+        # Top level only: this script never writes evidence into subdirectories,
+        # so a recursive scan would only widen the deletion surface.
+        $files = @(Get-ChildItem -LiteralPath $rootFull -File -Force -ErrorAction Stop |
+            Where-Object { $_.Name -match $script:EvidenceArtifactNamePattern })
+    } catch {
+        throw "Unable to safely enumerate quality evidence under '$Root': $($_.Exception.Message)"
+    }
+
+    $cutoff = [DateTime]::UtcNow.AddDays(-14)
+    $runs = @{}
+    foreach ($file in $files) {
+        $runId = [regex]::Match($file.Name, $script:EvidenceArtifactNamePattern).Groups["runId"].Value
+        $existing = $runs[$runId]
+        if ($null -eq $existing -or $file.LastWriteTimeUtc -gt $existing) {
+            $runs[$runId] = $file.LastWriteTimeUtc
+        }
+    }
+    $keep = @{}
+    $ordered = @($runs.GetEnumerator() | Sort-Object -Property Value -Descending)
+    for ($index = 0; $index -lt [Math]::Min(20, $ordered.Count); $index++) {
+        $keep[$ordered[$index].Key] = $true
+    }
+    foreach ($entry in $ordered) {
+        if ($entry.Value -ge $cutoff) { $keep[$entry.Key] = $true }
+    }
+
+    foreach ($file in $files) {
+        $runId = [regex]::Match($file.Name, $script:EvidenceArtifactNamePattern).Groups["runId"].Value
+        if ($runId -eq $CurrentRunId -or $keep.ContainsKey($runId)) { continue }
+        if (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to delete reparse-point quality evidence file: $($file.FullName)"
+        }
+        try {
+            $resolved = [System.IO.Path]::GetFullPath($file.FullName)
+        } catch {
+            throw "Unable to resolve quality evidence file '$($file.FullName)': $($_.Exception.Message)"
+        }
+        $prefix = $rootFull + [System.IO.Path]::DirectorySeparatorChar
+        if (-not $resolved.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to delete quality evidence outside '$rootFull': $resolved"
+        }
+        Remove-Item -LiteralPath $resolved -Force -ErrorAction Stop
+    }
+}
+
+function Assert-EvidenceCapacity {
+    param([Parameter(Mandatory = $true)][string]$Root)
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) { return }
+    try {
+        $item = Get-Item -LiteralPath $Root -ErrorAction Stop
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "evidence directory is a reparse point"
+        }
+        $bytes = (Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction Stop |
+            Measure-Object -Property Length -Sum).Sum
+    } catch {
+        throw "Unable to measure evidence directory '$Root': $($_.Exception.Message)"
+    }
+    if ([double]$bytes -ge (64MB)) {
+        throw "Evidence directory is at or above the 64 MiB safety limit; archive it manually before a full quality gate."
+    }
+}
+
+function Invoke-Probe {
+    param([Parameter(Mandatory = $true)][string[]]$Command)
+
+    $exe = $Command[0]
+    $probeArgs = if ($Command.Count -gt 1) {
+        ,@($Command[1..($Command.Count - 1)])
+    } else {
+        @()
+    }
+    try {
+        # Clear the inherited value first: $LASTEXITCODE persists across
+        # statements, so leaving it in place can report the previous command's
+        # status for this one. If it is still null afterwards the command never
+        # produced a native exit code (not a native command, or it never
+        # started), which is not success -- report the shell's "not found"
+        # sentinel so toolchainComplete goes false instead of silently true.
+        $global:LASTEXITCODE = $null
+        $output = & $exe @probeArgs 2>&1 | Out-String
+        $exitCode = if ($null -eq $LASTEXITCODE) { 127 } else { $LASTEXITCODE }
+        return [pscustomobject]@{
+            Command  = Format-Command $Command
+            ExitCode = $exitCode
+            Output   = $output.Trim()
+        }
+    } catch {
+        return [pscustomobject]@{
+            Command  = Format-Command $Command
+            ExitCode = $null
+            Output   = $_.Exception.Message
+        }
+    }
+}
+
+function Get-LockEvidence {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return [pscustomobject]@{
+            Path   = $Path
+            Status = "Missing"
+            Sha256 = $null
+        }
+    }
+
+    try {
+        return [pscustomobject]@{
+            Path   = $Path
+            Status = "Present"
+            Sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    } catch {
+        return [pscustomobject]@{
+            Path   = $Path
+            Status = "Error"
+            Sha256 = $null
+        }
+    }
+}
+
+$script:CargoTargetTaskId = "fsq-claw-action-software"
+$script:CargoTargetMarkerName = ".fsq-claw-cargo-target-owner.json"
+
+function Resolve-ExternalCargoTarget {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [string]$RequestedPath
+    )
+
+    $candidate = if ([string]::IsNullOrWhiteSpace($RequestedPath)) {
+        Join-Path ([System.IO.Path]::GetTempPath()) "fsq-claw-cargo-target-action-software"
+    }
+    else {
+        $RequestedPath
+    }
+    try {
+        $resolved = [System.IO.Path]::GetFullPath($candidate)
+    }
+    catch {
+        throw "Invalid Cargo target directory '$candidate': $($_.Exception.Message)"
+    }
+    $pathRoot = [System.IO.Path]::GetPathRoot($resolved)
+    if ($resolved.Length -gt $pathRoot.Length) {
+        $resolved = $resolved.TrimEnd(
+            [System.IO.Path]::DirectorySeparatorChar,
+            [System.IO.Path]::AltDirectorySeparatorChar
+        )
+    }
+    $root = $RepositoryRoot.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    $rootPrefix = $root + [System.IO.Path]::DirectorySeparatorChar
+    if ($resolved.Equals($root, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $resolved.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Cargo target directory must be outside the repository to prevent workspace build-artifact growth: $resolved"
+    }
+    $current = [System.IO.DirectoryInfo]::new($resolved)
+    while ($null -ne $current) {
+        if ($current.Exists -and
+            (($current.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Cargo target path must not traverse a reparse point: $($current.FullName)"
+        }
+        $parent = $current.Parent
+        if ($null -eq $parent -or $parent.FullName -eq $current.FullName) { break }
+        $current = $parent
+    }
+    if (Test-Path -LiteralPath $resolved) {
+        $item = Get-Item -LiteralPath $resolved -ErrorAction Stop
+        if (-not $item.PSIsContainer) {
+            throw "Cargo target path is not a directory: $resolved"
+        }
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Cargo target directory must not be a reparse point: $resolved"
+        }
+    }
+    return $resolved
+}
+
+function Read-CargoTargetMarker {
+    param([Parameter(Mandatory = $true)][string]$TargetPath)
+
+    $markerPath = Join-Path $TargetPath $script:CargoTargetMarkerName
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
+        throw "Cargo target directory has no ownership marker; refusing to use an existing directory: $TargetPath"
+    }
+    $markerItem = Get-Item -LiteralPath $markerPath -ErrorAction Stop
+    if (($markerItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Cargo target ownership marker must not be a reparse point: $markerPath"
+    }
+    if ($markerItem.Length -gt 64KB) {
+        throw "Cargo target ownership marker is unexpectedly large: $markerPath"
+    }
+    try {
+        $marker = Get-Content -LiteralPath $markerPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        throw "Cargo target ownership marker is invalid: $markerPath"
+    }
+    return $marker
+}
+
+function Assert-CargoTargetMarkerOwner {
+    param(
+        [Parameter(Mandatory = $true)]$Marker,
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [Parameter(Mandatory = $true)][string]$TaskId
+    )
+
+    $markerRoot = [string]$Marker.repositoryRoot
+    $markerTask = [string]$Marker.taskId
+    $markerTarget = [string]$Marker.targetPath
+    if ([string]::IsNullOrWhiteSpace($markerRoot) -or
+        [string]::IsNullOrWhiteSpace($markerTask) -or
+        [string]::IsNullOrWhiteSpace($markerTarget)) {
+        throw "Cargo target ownership marker is missing required owner fields: $TargetPath"
+    }
+    if ([int]$Marker.schemaVersion -ne 1) {
+        throw "Cargo target ownership marker has an unsupported schema: $TargetPath"
+    }
+    try {
+        $expectedRoot = [System.IO.Path]::GetFullPath($RepositoryRoot).TrimEnd(
+            [System.IO.Path]::DirectorySeparatorChar,
+            [System.IO.Path]::AltDirectorySeparatorChar
+        )
+        $expectedTarget = [System.IO.Path]::GetFullPath($TargetPath).TrimEnd(
+            [System.IO.Path]::DirectorySeparatorChar,
+            [System.IO.Path]::AltDirectorySeparatorChar
+        )
+        $markerRoot = [System.IO.Path]::GetFullPath($markerRoot).TrimEnd(
+            [System.IO.Path]::DirectorySeparatorChar,
+            [System.IO.Path]::AltDirectorySeparatorChar
+        )
+        $markerTarget = [System.IO.Path]::GetFullPath($markerTarget).TrimEnd(
+            [System.IO.Path]::DirectorySeparatorChar,
+            [System.IO.Path]::AltDirectorySeparatorChar
+        )
+    }
+    catch {
+        throw "Cargo target ownership marker contains an invalid path: $TargetPath"
+    }
+    if (-not [System.String]::Equals($markerRoot, $expectedRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $markerTask -cne $TaskId -or
+        -not [System.String]::Equals($markerTarget, $expectedTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Cargo target ownership marker does not match this repository/task: $TargetPath"
+    }
+}
+
+function Assert-CargoTargetRunMarker {
+    param(
+        [Parameter(Mandatory = $true)]$Marker,
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [Parameter(Mandatory = $true)][string]$TaskId,
+        [Parameter(Mandatory = $true)][string]$InitialHead,
+        [Parameter(Mandatory = $true)][string]$CargoLockHash
+    )
+
+    Assert-CargoTargetMarkerOwner -Marker $Marker -TargetPath $TargetPath -RepositoryRoot $RepositoryRoot -TaskId $TaskId
+    if ([string]$Marker.initialHead -notmatch '^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$' -or
+        [string]$Marker.cargoLockSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+        throw "Cargo target ownership marker has invalid HEAD or Cargo.lock evidence: $TargetPath"
+    }
+    if ([string]$Marker.initialHead -cne $InitialHead -or
+        [string]$Marker.cargoLockSha256 -cne $CargoLockHash) {
+        throw "Cargo target marker is from a different HEAD or Cargo.lock; rerun with -CleanupCargoTarget to explicitly replace the owned target: $TargetPath"
+    }
+}
+
+function Remove-OwnedCargoTarget {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [Parameter(Mandatory = $true)][string]$TaskId
+    )
+
+    if (-not (Test-Path -LiteralPath $TargetPath)) { return }
+    $targetItem = Get-Item -LiteralPath $TargetPath -ErrorAction Stop
+    if (-not $targetItem.PSIsContainer -or
+        (($targetItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "Refusing to remove a non-directory or reparse-point Cargo target: $TargetPath"
+    }
+    $marker = Read-CargoTargetMarker -TargetPath $TargetPath
+    Assert-CargoTargetMarkerOwner -Marker $marker -TargetPath $TargetPath -RepositoryRoot $RepositoryRoot -TaskId $TaskId
+    Remove-Item -LiteralPath $TargetPath -Recurse -Force -ErrorAction Stop
+}
+
+function Initialize-OwnedCargoTarget {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [Parameter(Mandatory = $true)][string]$TaskId,
+        [Parameter(Mandatory = $true)][string]$InitialHead,
+        [Parameter(Mandatory = $true)][string]$CargoLockHash,
+        [switch]$Cleanup
+    )
+
+    $existed = Test-Path -LiteralPath $TargetPath
+    if ($existed) {
+        $targetItem = Get-Item -LiteralPath $TargetPath -ErrorAction Stop
+        if (-not $targetItem.PSIsContainer -or
+            (($targetItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Cargo target directory must be a non-reparse directory: $TargetPath"
+        }
+        $existingMarker = Read-CargoTargetMarker -TargetPath $TargetPath
+        Assert-CargoTargetMarkerOwner -Marker $existingMarker -TargetPath $TargetPath -RepositoryRoot $RepositoryRoot -TaskId $TaskId
+        if ($Cleanup) {
+            Remove-OwnedCargoTarget -TargetPath $TargetPath -RepositoryRoot $RepositoryRoot -TaskId $TaskId
+            $existed = $false
+        }
+        else {
+            Assert-CargoTargetRunMarker -Marker $existingMarker -TargetPath $TargetPath -RepositoryRoot $RepositoryRoot -TaskId $TaskId -InitialHead $InitialHead -CargoLockHash $CargoLockHash
+            return [pscustomobject]@{ Path = $TargetPath; MarkerPath = (Join-Path $TargetPath $script:CargoTargetMarkerName) }
+        }
+    }
+    if (-not $existed) {
+        New-Item -ItemType Directory -Force -Path $TargetPath | Out-Null
+    }
+    $targetItem = Get-Item -LiteralPath $TargetPath -ErrorAction Stop
+    if (-not $targetItem.PSIsContainer -or
+        (($targetItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "Cargo target directory must be a non-reparse directory: $TargetPath"
+    }
+    $markerPath = Join-Path $TargetPath $script:CargoTargetMarkerName
+    if (Test-Path -LiteralPath $markerPath) {
+        throw "Cargo target marker appeared during initialization; refusing to overwrite an existing owner: $TargetPath"
+    }
+    $marker = [ordered]@{
+        schemaVersion = 1
+        repositoryRoot = $RepositoryRoot
+        taskId = $TaskId
+        targetPath = $TargetPath
+        initialHead = $InitialHead
+        cargoLockSha256 = $CargoLockHash
+        createdUtc = [DateTimeOffset]::UtcNow.ToString("o")
+    }
+    $temporaryMarkerPath = Join-Path $TargetPath (".{0}.{1}.tmp" -f $script:CargoTargetMarkerName, [Guid]::NewGuid().ToString("N"))
+    try {
+        [System.IO.File]::WriteAllText(
+            $temporaryMarkerPath,
+            ($marker | ConvertTo-Json -Depth 4),
+            [System.Text.UTF8Encoding]::new($false)
+        )
+        [System.IO.File]::Move($temporaryMarkerPath, $markerPath)
+    }
+    finally {
+        if (Test-Path -LiteralPath $temporaryMarkerPath) {
+            Remove-Item -LiteralPath $temporaryMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+    return [pscustomobject]@{ Path = $TargetPath; MarkerPath = $markerPath }
+}
+
+function Get-RepositorySnapshot {
+    $rootProbe = Invoke-Probe @("git", "rev-parse", "--show-toplevel")
+    $canonicalRoot = $null
+    if ($rootProbe.ExitCode -eq 0 -and $rootProbe.Output) {
+        try {
+            $candidateRoot = [System.IO.Path]::GetFullPath($rootProbe.Output.Trim())
+            if (Test-Path -LiteralPath $candidateRoot -PathType Container) {
+                $canonicalRoot = $candidateRoot
+            }
+        } catch {
+            $canonicalRoot = $null
+        }
+    }
+    $commitProbe = Invoke-Probe @("git", "rev-parse", "HEAD")
+    $dirtyProbe = Invoke-Probe @("git", "status", "--porcelain=v1", "--untracked-files=normal")
+    $commit = if ($commitProbe.ExitCode -eq 0 -and $commitProbe.Output) {
+        $commitProbe.Output.Trim()
+    } else {
+        $null
+    }
+    $dirtyKnown = $dirtyProbe.ExitCode -eq 0
+    $dirtyLines = if ($dirtyKnown -and $dirtyProbe.Output) {
+        @($dirtyProbe.Output -split "\r?\n")
+    } else {
+        @()
+    }
+
+    [pscustomobject]@{
+        Root            = $canonicalRoot
+        RootProbe       = $rootProbe
+        Commit          = $commit
+        Dirty           = if ($dirtyKnown) { $dirtyLines.Count -gt 0 } else { $null }
+        DirtyEntryCount = if ($dirtyKnown) { $dirtyLines.Count } else { $null }
+        CommitProbe     = $commitProbe
+        DirtyProbe      = [pscustomobject]@{
+            Command  = $dirtyProbe.Command
+            ExitCode = $dirtyProbe.ExitCode
+        }
+        Lockfiles       = @(
+            Get-LockEvidence "Cargo.lock"
+            Get-LockEvidence "crates/claw-gui/package-lock.json"
+        )
+    }
+}
+
+function Get-ToolVersionCommand {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$GateCommand,
+        [Parameter(Mandatory = $true)][ValidateSet("fmt", "clippy")][string]$Subcommand
+    )
+
+    $prefix = if ($GateCommand.Count -ge 3 -and
+        $GateCommand[0] -eq "rustup" -and $GateCommand[1] -eq "run") {
+        @("rustup", "run", $GateCommand[2])
+    } else {
+        @()
+    }
+    return @($prefix + @("cargo", $Subcommand, "--version"))
+}
+
+function Test-RepositorySnapshotStable {
+    param(
+        [AllowNull()]$Initial,
+        [AllowNull()]$Current
+    )
+
+    if ($null -eq $Initial -or $null -eq $Current) {
+        return $false
+    }
+    if ([string]::IsNullOrWhiteSpace($Initial.Root) -or
+        [string]::IsNullOrWhiteSpace($Current.Root) -or
+        -not [System.String]::Equals($Initial.Root, $Current.Root, [System.StringComparison]::OrdinalIgnoreCase) -or
+        [string]::IsNullOrWhiteSpace($Initial.Commit) -or
+        [string]::IsNullOrWhiteSpace($Current.Commit) -or
+        $Initial.Commit -ne $Current.Commit -or
+        $null -eq $Initial.Dirty -or $null -eq $Current.Dirty -or
+        $Initial.Dirty -ne $Current.Dirty) {
+        return $false
+    }
+
+    foreach ($initialLock in @($Initial.Lockfiles)) {
+        $currentLock = @($Current.Lockfiles | Where-Object { $_.Path -eq $initialLock.Path })[0]
+        if ($initialLock.Status -ne "Present" -or $null -eq $currentLock -or
+            $currentLock.Status -ne "Present" -or
+            $initialLock.Sha256 -ne $currentLock.Sha256) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function New-NotRunResult {
+    param($Step, [string]$Reason)
+
+    [pscustomobject]@{
+        Stage        = $Step.Stage
+        Category     = $Step.Category
+        Name         = $Step.Name
+        Command      = Format-Command $Step.Command
+        Required     = $Step.Required
+        Status       = "NotRun"
+        ExitCode     = $null
+        DurationMs   = $null
+        StartedUtc   = $null
+        CompletedUtc = $null
+        LogPath      = $null
+        LogSha256    = $null
+        LogBytes     = 0
+        LogTruncated = $false
+        postRepository = $null
+        Note         = $Reason
+    }
+}
+
+function Add-BoundedLogRecord {
+    param(
+        [Parameter(Mandatory = $true)][System.IO.FileStream]$Stream,
+        [AllowNull()][string]$Text,
+        [Parameter(Mandatory = $true)][int]$MaxBytes,
+        [Parameter(Mandatory = $true)][ref]$BytesWritten,
+        [Parameter(Mandatory = $true)][ref]$Truncated
+    )
+
+    if ($Truncated.Value) { return }
+    $encoding = [System.Text.UTF8Encoding]::new($false)
+    $markerText = "[truncated] step log exceeded $MaxBytes bytes$([Environment]::NewLine)"
+    $markerBytes = $encoding.GetBytes($markerText)
+    $recordBytes = $encoding.GetBytes(([string]$Text) + [Environment]::NewLine)
+    $available = [int64]$MaxBytes - [int64]$BytesWritten.Value
+    $payloadBudget = $available - $markerBytes.Length
+
+    if ($recordBytes.Length -le $payloadBudget) {
+        $Stream.Write($recordBytes, 0, $recordBytes.Length)
+        $BytesWritten.Value = [int64]$BytesWritten.Value + $recordBytes.Length
+        return
+    }
+
+    if ($payloadBudget -gt 0) {
+        $prefixLength = [Math]::Min([int]$payloadBudget, $recordBytes.Length)
+        $Stream.Write($recordBytes, 0, $prefixLength)
+        $BytesWritten.Value = [int64]$BytesWritten.Value + $prefixLength
+    }
+    $remaining = [int64]$MaxBytes - [int64]$BytesWritten.Value
+    if ($remaining -ge $markerBytes.Length) {
+        $Stream.Write($markerBytes, 0, $markerBytes.Length)
+        $BytesWritten.Value = [int64]$BytesWritten.Value + $markerBytes.Length
+    }
+    $Truncated.Value = $true
+}
+
+function Update-TestExecutionEvidence {
+    param(
+        [AllowEmptyString()][string]$Line,
+        [Parameter(Mandatory = $true)][ref]$RunningTests,
+        [Parameter(Mandatory = $true)][ref]$ExecutedTests
+    )
+
+    # Cargo's libtest output is the contract here.  Requiring both the
+    # canonical running line and a non-zero passed/failed result prevents
+    # arbitrary command output from satisfying a targeted test gate.
+    $normalized = [regex]::Replace($Line, '\x1B\[[0-?]*[ -/]*[@-~]', '').Trim()
+    if ($normalized -match '^running\s+([0-9]+)\s+tests?$') {
+        $RunningTests.Value += [int64]$Matches[1]
+        return
+    }
+    if ($normalized -match '^test result:\s+(?:ok|FAILED)\.\s+([0-9]+)\s+passed;\s+([0-9]+)\s+failed;') {
+        $ExecutedTests.Value += [int64]$Matches[1] + [int64]$Matches[2]
+    }
+}
+
+function Invoke-Step {
+    param($Step)
+
+    $display = Format-Command $Step.Command
+    Write-Host ""
+    Write-Host ("[{0}] {1}" -f $Step.Stage, $Step.Name) -ForegroundColor Cyan
+    Write-Host $display -ForegroundColor DarkGray
+    if ($Step.Note) {
+        Write-Host $Step.Note -ForegroundColor DarkGray
+    }
+
+    $exe = $Step.Command[0]
+    $stepArgs = if ($Step.Command.Count -gt 1) {
+        ,@($Step.Command[1..($Step.Command.Count - 1)])
+    } else {
+        @()
+    }
+    $logPath = Get-StepLogPath $Step
+    $started = [DateTimeOffset]::UtcNow
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $exitCode = $null
+    $errorNote = $null
+    $logStream = $null
+    $logBytes = [int64]0
+    $logTruncated = $false
+    $runningTestCount = [int64]0
+    $executedTestCount = [int64]0
+    $quiet = ($QuietAdvisory -and -not $Step.Required) -or
+        ($QuietAudit -and ($Step.Name -eq "rust-audit-offline" -or
+            $Step.Name -eq "gui-audit" -or $Step.Name -eq "gui-audit-production")) -or
+        $Step.Name -like "*-dependency-boundary"
+
+    try {
+        $logStream = [System.IO.FileStream]::new(
+            $logPath,
+            [System.IO.FileMode]::Create,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::Read
+        )
+        & $exe @stepArgs 2>&1 |
+            ForEach-Object {
+                $line = [string]$_
+                Add-BoundedLogRecord -Stream $logStream -Text $line -MaxBytes $script:MaxStepLogBytes `
+                    -BytesWritten ([ref]$logBytes) -Truncated ([ref]$logTruncated)
+                Update-TestExecutionEvidence -Line $line -RunningTests ([ref]$runningTestCount) `
+                    -ExecutedTests ([ref]$executedTestCount)
+                if (-not $quiet) { Write-Host $line }
+            }
+        $exitCode = if ($null -eq $LASTEXITCODE) { 0 } else { $LASTEXITCODE }
+        if ($Step.RequireTestExecution -and $exitCode -eq 0 -and
+            ($runningTestCount -le 0 -or $executedTestCount -le 0)) {
+            $errorNote = "required test gate did not report an executed Cargo test (running=$runningTestCount, passed_or_failed=$executedTestCount)"
+            Add-BoundedLogRecord -Stream $logStream -Text $errorNote -MaxBytes $script:MaxStepLogBytes `
+                -BytesWritten ([ref]$logBytes) -Truncated ([ref]$logTruncated)
+            $exitCode = 1
+        }
+    } catch {
+        $errorNote = $_.Exception.Message
+        if ($null -ne $logStream) {
+            Add-BoundedLogRecord -Stream $logStream -Text $errorNote -MaxBytes $script:MaxStepLogBytes `
+                -BytesWritten ([ref]$logBytes) -Truncated ([ref]$logTruncated)
+        }
+    } finally {
+        $timer.Stop()
+        if ($null -ne $logStream) {
+            $logStream.Flush()
+            $logStream.Dispose()
+        }
+    }
+
+    $status = if ($null -ne $exitCode -and $exitCode -eq 0) { "Pass" } else { "Fail" }
+    if ($status -eq "Fail") {
+        $exitText = if ($null -eq $exitCode) { "process did not start" } else { "exit code $exitCode" }
+        Write-Host ("Gate '{0}' failed: {1}." -f $Step.Name, $exitText) -ForegroundColor Red
+        if ($quiet -and (Test-Path -LiteralPath $logPath)) {
+            Get-Content -LiteralPath $logPath -Tail $LogTailLines | ForEach-Object { Write-Host $_ }
+        }
+    }
+
+    $completed = [DateTimeOffset]::UtcNow
+    $logHash = (Get-FileHash -LiteralPath $logPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $logNote = if ($logTruncated) {
+        "step log truncated at $script:MaxStepLogBytes bytes"
+    } else {
+        $null
+    }
+    $resultNote = if ($errorNote -and $logNote) {
+        "$errorNote; $logNote"
+    } elseif ($errorNote) {
+        $errorNote
+    } elseif ($logNote -and $Step.Note) {
+        "$($Step.Note); $logNote"
+    } elseif ($logNote) {
+        $logNote
+    } else {
+        $Step.Note
+    }
+    $postRepositoryState = Get-RepositorySnapshot
+    $postRepositoryStable = if ($null -ne $script:InitialRepositoryState) {
+        Test-RepositorySnapshotStable $script:InitialRepositoryState $postRepositoryState
+    } else {
+        $false
+    }
+    [pscustomobject]@{
+        Stage        = $Step.Stage
+        Category     = $Step.Category
+        Name         = $Step.Name
+        Command      = $display
+        Required     = $Step.Required
+        Status       = $status
+        ExitCode     = $exitCode
+        DurationMs   = $timer.ElapsedMilliseconds
+        StartedUtc   = $started.ToString("o")
+        CompletedUtc = $completed.ToString("o")
+        LogPath      = $logPath
+        LogSha256    = $logHash
+        LogBytes     = $logBytes
+        LogTruncated = $logTruncated
+        postRepository = [ordered]@{
+            root            = $postRepositoryState.Root
+            commit          = $postRepositoryState.Commit
+            dirty           = $postRepositoryState.Dirty
+            dirtyEntryCount = $postRepositoryState.DirtyEntryCount
+            lockfiles       = @($postRepositoryState.Lockfiles)
+            stable          = $postRepositoryStable
+        }
+        Note         = $resultNote
+    }
+}
+
+function Show-Stages {
+    $descriptions = [ordered]@{
+        quick     = "Fast runtime and TUI compile checks."
+        core      = "Quick checks plus core package tests."
+        workspace = "Whole-workspace check, strict clippy, Rust tests, Go gateway tests/vet, and locked Python tests."
+        recovery  = "Idempotency, uncertain-effect, checkpoint, backup, and configuration recovery contracts."
+        security  = "Path, SSRF, policy, audit-chain, and sandbox boundary contracts."
+        profiles  = "Minimal and linux-embedded profile checks."
+        hardware  = "Simulated device, watchdog, lease, and robot policy contracts."
+        gui       = "Locked install, typecheck, lint, tests, build, and dependency audit."
+        hygiene   = "Whitespace, inventory, formatting, and Rust dependency audit."
+        all       = "Every hard gate; the only stage eligible for VERIFIED status."
+    }
+
+    foreach ($entry in $descriptions.GetEnumerator()) {
+        Write-Output ("{0}: {1}" -f $entry.Key, $entry.Value)
+    }
+}
+
+function ConvertTo-MarkdownCell {
+    param($Value)
+
+    if ($null -eq $Value) { return "" }
+    return (($Value.ToString() -replace "\r?\n", " ") -replace "\|", "\|")
+}
+
+if ($ListStages) {
+    Show-Stages
+    exit 0
+}
+
+$allSteps = @(Get-StepDefinitions)
+$selectedStages = @(Get-StageOrder $Stage)
+
+if ($PlanOnly) {
+    foreach ($step in $allSteps | Where-Object { $selectedStages -contains $_.Stage }) {
+        $required = if ($step.Required) { "required" } else { "advisory" }
+        Write-Output ("{0}/{1}/{2}: {3}" -f $step.Stage, $step.Category, $required, (Format-Command $step.Command))
+    }
+    exit 0
+}
+
+$runStartedUtc = [DateTimeOffset]::UtcNow
+$script:QualityRunId = "{0}-{1}" -f $runStartedUtc.ToString("yyyyMMdd-HHmmssfff"),
+    [Guid]::NewGuid().ToString("N")
+
+# Normalize all gate paths and Git probes to the repository root. Evidence
+# directories are ignored today, but this ordering prevents that policy from
+# hiding a dirty tree and makes invocation from a subdirectory deterministic.
+$workingRoot = [System.IO.Path]::GetFullPath((Get-Location).Path)
+$rootProbe = Invoke-Probe @("git", "rev-parse", "--show-toplevel")
+$repositoryRoot = $null
+if ($rootProbe.ExitCode -eq 0 -and $rootProbe.Output) {
+    try {
+        $candidateRoot = [System.IO.Path]::GetFullPath($rootProbe.Output.Trim())
+        if (Test-Path -LiteralPath $candidateRoot -PathType Container) {
+            $repositoryRoot = $candidateRoot
+            Set-Location -LiteralPath $repositoryRoot
+        }
+    } catch {
+        $repositoryRoot = $null
+    }
+}
+if ([string]::IsNullOrWhiteSpace($repositoryRoot)) {
+    throw "Unable to resolve the repository root before preparing the external Cargo target."
+}
+$requestedReportDir = $ReportDir
+$requestedLogDir = $LogDir
+$reportPathInfo = Resolve-ManagedQualityPath `
+    -RepositoryRoot $repositoryRoot `
+    -RequestedPath $requestedReportDir `
+    -ManagedRelativeRoot $script:ManagedEvidenceRelativeRoot `
+    -Label "ReportDir"
+$logPathInfo = Resolve-ManagedQualityPath `
+    -RepositoryRoot $repositoryRoot `
+    -RequestedPath $requestedLogDir `
+    -ManagedRelativeRoot $script:ManagedLogRelativeRoot `
+    -Label "LogDir"
+$ReportDir = $reportPathInfo.Path
+$LogDir = $logPathInfo.Path
+$cargoTargetDir = Resolve-ExternalCargoTarget -RepositoryRoot $repositoryRoot -RequestedPath $CargoTargetDir
+
+# Run retention and evidence capacity checks only after paths are anchored at
+# the repository root. This keeps invocations from subdirectories deterministic.
+Prune-QualityArtifacts -Root $LogDir -CurrentRunId $script:QualityRunId
+Prune-EvidenceArtifacts -Root $ReportDir -CurrentRunId $script:QualityRunId
+Assert-EvidenceCapacity -Root $ReportDir
+
+$initialRepository = Get-RepositorySnapshot
+$script:InitialRepositoryState = $initialRepository
+$commitProbe = $initialRepository.CommitProbe
+$dirtyProbe = $initialRepository.DirtyProbe
+$commit = $initialRepository.Commit
+$dirty = $initialRepository.Dirty
+$dirtyEntryCount = $initialRepository.DirtyEntryCount
+$initialCargoLockEvidence = @($initialRepository.Lockfiles | Where-Object { $_.Path -eq "Cargo.lock" })[0]
+if ($null -eq $initialCargoLockEvidence -or $initialCargoLockEvidence.Status -ne "Present" -or
+    [string]::IsNullOrWhiteSpace($initialCargoLockEvidence.Sha256)) {
+    throw "Cargo.lock must be present and hashable before preparing the external Cargo target."
+}
+$cargoTargetOwnership = Initialize-OwnedCargoTarget `
+    -TargetPath $cargoTargetDir `
+    -RepositoryRoot $repositoryRoot `
+    -TaskId $script:CargoTargetTaskId `
+    -InitialHead $commit `
+    -CargoLockHash $initialCargoLockEvidence.Sha256 `
+    -Cleanup:$CleanupCargoTarget
+$cargoTargetMarkerPath = Normalize-QualityPath $cargoTargetOwnership.MarkerPath
+$cargoTargetMarker = Read-CargoTargetMarker -TargetPath $cargoTargetDir
+Assert-CargoTargetRunMarker `
+    -Marker $cargoTargetMarker `
+    -TargetPath $cargoTargetDir `
+    -RepositoryRoot $repositoryRoot `
+    -TaskId $script:CargoTargetTaskId `
+    -InitialHead $commit `
+    -CargoLockHash $initialCargoLockEvidence.Sha256
+$cargoTargetMarkerSha256 = (Get-FileHash -LiteralPath $cargoTargetMarkerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$previousCargoTargetDir = $env:CARGO_TARGET_DIR
+$env:CARGO_TARGET_DIR = $cargoTargetDir
+$script:QualityExitCode = 1
+try {
+
+$npm = Get-NpmCommand
+$fmtStep = @($allSteps | Where-Object { $_.Name -eq "fmt-check" })[0]
+$clippyStep = @($allSteps | Where-Object { $_.Name -eq "clippy-workspace-strict" })[0]
+$fmtVersionCommand = if ($null -ne $fmtStep) {
+    Get-ToolVersionCommand $fmtStep.Command "fmt"
+} else {
+    @("cargo", "fmt", "--version")
+}
+$clippyVersionCommand = if ($null -ne $clippyStep) {
+    Get-ToolVersionCommand $clippyStep.Command "clippy"
+} else {
+    @("cargo", "clippy", "--version")
+}
+$toolchain = [ordered]@{
+    # The gate scripts depend on pwsh 7 (ConvertFrom-Json -Depth, among others),
+    # so a 5.1 host would fail mid-run while still reporting a healthy runtime.
+    powershell = [pscustomobject]@{
+        Command  = "pwsh runtime"
+        ExitCode = if ($PSVersionTable.PSVersion.Major -lt 7) { 1 } else { 0 }
+        Output   = $PSVersionTable.PSVersion.ToString()
+    }
+    rustc     = Invoke-Probe @("rustc", "--version", "--verbose")
+    cargo     = Invoke-Probe @("cargo", "--version")
+    rustfmt   = Invoke-Probe $fmtVersionCommand
+    clippy    = Invoke-Probe $clippyVersionCommand
+    cargoAudit = Invoke-Probe @("cargo", "audit", "--version")
+    node      = Invoke-Probe @("node", "--version")
+    npm       = Invoke-Probe @($npm, "--version")
+}
+$requiredRustVersion = '1.99.1'
+$rustcVersionOutput = [string]$toolchain.rustc.Output
+$cargoVersionOutput = [string]$toolchain.cargo.Output
+$rustfmtVersionOutput = [string]$toolchain.rustfmt.Output
+$clippyVersionOutput = [string]$toolchain.clippy.Output
+$rustcVersionLine = if ([string]::IsNullOrWhiteSpace($rustcVersionOutput)) {
+    ""
+} else {
+    ($rustcVersionOutput -split "\r?\n")[0].Trim()
+}
+$rustcCommit = (($rustcVersionOutput -split "\r?\n" | Where-Object { $_ -match '^commit-hash:\s*' } | Select-Object -First 1) -replace '^commit-hash:\s*', '').Trim()
+$rustfmtCommit = if ($rustfmtVersionOutput -match '\(([0-9a-fA-F]{8,})\s') { $Matches[1] } else { '' }
+$clippyCommit = if ($clippyVersionOutput -match '\(([0-9a-fA-F]{8,})\s') { $Matches[1] } else { '' }
+$rustcCommitPrefix = if ($rustcCommit.Length -ge 8) { $rustcCommit.Substring(0, 8) } else { $rustcCommit }
+$rustVersionMatches = $toolchain.rustc.ExitCode -eq 0 -and
+    $toolchain.cargo.ExitCode -eq 0 -and
+    $toolchain.rustfmt.ExitCode -eq 0 -and
+    $toolchain.clippy.ExitCode -eq 0 -and
+    $rustcVersionLine -match "^rustc\s+$([regex]::Escape($requiredRustVersion))(?:\s|$)" -and
+    $cargoVersionOutput -match "^cargo\s+$([regex]::Escape($requiredRustVersion))(?:\s|$)" -and
+    $rustcCommitPrefix.Length -ge 8 -and
+    $rustfmtCommit.StartsWith($rustcCommitPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and
+    $clippyCommit.StartsWith($rustcCommitPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+$rustVersionReason = if ($rustVersionMatches) {
+    $null
+} else {
+    "required Rust version $requiredRustVersion or matching rustfmt/clippy toolchain commit was not reported (rustc first line: '$rustcVersionLine'; cargo: '$cargoVersionOutput'; rustc commit: '$rustcCommit'; rustfmt: '$rustfmtVersionOutput'; clippy: '$clippyVersionOutput')"
+}
+$lockfiles = @($initialRepository.Lockfiles)
+
+$results = New-Object System.Collections.Generic.List[object]
+foreach ($step in $allSteps) {
+    if ($selectedStages -notcontains $step.Stage) {
+        $results.Add((New-NotRunResult $step "stage '$($step.Stage)' was not selected"))
+        continue
+    }
+    if ($SkipAudit -and ($step.Name -eq "rust-audit-offline" -or
+            $step.Name -eq "gui-audit" -or $step.Name -eq "gui-audit-production")) {
+        $results.Add((New-NotRunResult $step "audit was explicitly skipped"))
+        continue
+    }
+    if ($step.Name -eq "rust-audit-offline" -and $toolchain["cargoAudit"].ExitCode -ne 0) {
+        $results.Add((New-NotRunResult $step "cargo-audit is unavailable; security evidence was not executed"))
+        continue
+    }
+    $results.Add((Invoke-Step $step))
+}
+
+# Reserve same-directory temporary evidence paths before the closing repository
+# probe. This keeps a caller-supplied, non-ignored managed ReportDir visible to
+# the Git snapshot without ever creating an empty final report.
+$generatedUtc = [DateTimeOffset]::UtcNow
+$reportId = $script:QualityRunId
+New-Item -ItemType Directory -Force -Path $ReportDir | Out-Null
+$markdownPath = Join-Path $ReportDir ("quality-check-{0}.md" -f $reportId)
+$jsonPath = Join-Path $ReportDir ("quality-check-{0}.json" -f $reportId)
+Assert-QualityPathChain -Path $ReportDir -RepositoryRoot $repositoryRoot
+$temporaryEvidenceSuffix = [Guid]::NewGuid().ToString("N")
+$markdownTempPath = Join-Path $ReportDir (".quality-check-{0}.{1}.md.tmp" -f $reportId, $temporaryEvidenceSuffix)
+$jsonTempPath = Join-Path $ReportDir (".quality-check-{0}.{1}.json.tmp" -f $reportId, $temporaryEvidenceSuffix)
+$script:EvidenceTempPaths = @($markdownTempPath, $jsonTempPath)
+$script:PublishedEvidencePaths = @()
+[System.IO.File]::WriteAllText($markdownTempPath, "", [System.Text.UTF8Encoding]::new($false))
+[System.IO.File]::WriteAllText($jsonTempPath, "", [System.Text.UTF8Encoding]::new($false))
+
+# Bind the result to the same repository state captured before the gates. A
+# gate that changes HEAD, the worktree, or either lockfile cannot attest the
+# inputs it started with, even when every command itself returned success.
+$finalRepository = Get-RepositorySnapshot
+$finalCommitProbe = $finalRepository.CommitProbe
+$finalDirtyProbe = $finalRepository.DirtyProbe
+$finalCommit = $finalRepository.Commit
+$finalDirty = $finalRepository.Dirty
+$finalDirtyEntryCount = $finalRepository.DirtyEntryCount
+$finalLockfiles = @($finalRepository.Lockfiles)
+$finalCargoTargetMarker = Read-CargoTargetMarker -TargetPath $cargoTargetDir
+Assert-CargoTargetRunMarker `
+    -Marker $finalCargoTargetMarker `
+    -TargetPath $cargoTargetDir `
+    -RepositoryRoot $repositoryRoot `
+    -TaskId $script:CargoTargetTaskId `
+    -InitialHead $commit `
+    -CargoLockHash $initialCargoLockEvidence.Sha256
+$finalCargoTargetMarkerSha256 = (Get-FileHash -LiteralPath $cargoTargetMarkerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$cargoTargetMarkerStable = $cargoTargetMarkerSha256 -eq $finalCargoTargetMarkerSha256
+if (-not $cargoTargetMarkerStable) {
+    throw "Cargo target ownership marker changed during the quality run: $cargoTargetMarkerPath"
+}
+$lockfileComparisons = @(
+    foreach ($initialLock in $lockfiles) {
+        $finalLock = @($finalLockfiles | Where-Object { $_.Path -eq $initialLock.Path })[0]
+        $stable = $initialLock.Status -eq "Present" -and $null -ne $finalLock -and
+            $finalLock.Status -eq "Present" -and $initialLock.Sha256 -eq $finalLock.Sha256
+        [pscustomobject]@{
+            Path          = $initialLock.Path
+            InitialStatus = $initialLock.Status
+            InitialSha256 = $initialLock.Sha256
+            FinalStatus   = if ($null -ne $finalLock) { $finalLock.Status } else { "Missing" }
+            FinalSha256   = if ($null -ne $finalLock) { $finalLock.Sha256 } else { $null }
+            Stable        = $stable
+        }
+    }
+)
+$commitStable = $null -ne $commit -and $null -ne $finalCommit -and $commit -eq $finalCommit
+$cleanStateStable = -not [string]::IsNullOrWhiteSpace($initialRepository.Root) -and
+    -not [string]::IsNullOrWhiteSpace($finalRepository.Root) -and
+    $dirty -eq $false -and $finalDirty -eq $false
+$lockEvidenceComplete = @($lockfileComparisons | Where-Object { -not $_.Stable }).Count -eq 0
+$gateStateResults = @($results | Where-Object { $null -ne $_.postRepository })
+$gateStatesStable = @($gateStateResults | Where-Object { -not $_.postRepository.stable }).Count -eq 0
+$rootIdentityStable = $rootProbe.ExitCode -eq 0 -and
+    $finalRepository.RootProbe.ExitCode -eq 0 -and
+    -not [string]::IsNullOrWhiteSpace($initialRepository.Root) -and
+    -not [string]::IsNullOrWhiteSpace($finalRepository.Root) -and
+    [System.String]::Equals($initialRepository.Root, $repositoryRoot, [System.StringComparison]::OrdinalIgnoreCase) -and
+    [System.String]::Equals($finalRepository.Root, $repositoryRoot, [System.StringComparison]::OrdinalIgnoreCase)
+$repositoryStable = -not [string]::IsNullOrWhiteSpace($initialRepository.Root) -and
+    -not [string]::IsNullOrWhiteSpace($finalRepository.Root) -and
+    $rootIdentityStable -and
+    [System.String]::Equals($initialRepository.Root, $finalRepository.Root, [System.StringComparison]::OrdinalIgnoreCase) -and
+    $commitStable -and $cleanStateStable -and $lockEvidenceComplete -and $gateStatesStable
+
+$categoryResults = foreach ($entry in $CategoryWeights.GetEnumerator()) {
+    $categoryGates = @($results | Where-Object { $_.Category -eq $entry.Key -and $_.Required })
+    $hasNotRun = @($categoryGates | Where-Object { $_.Status -eq "NotRun" }).Count -gt 0
+    $hasFailure = @($categoryGates | Where-Object { $_.Status -eq "Fail" }).Count -gt 0
+    $status = if ($hasNotRun) { "Unverified" } elseif ($hasFailure) { "Fail" } else { "Pass" }
+    [pscustomobject]@{
+        Name         = $entry.Key
+        Weight       = $entry.Value
+        Status       = $status
+        EarnedPoints = if ($status -eq "Pass") { $entry.Value } else { 0 }
+    }
+}
+
+$hasNotRun = @($results | Where-Object { $_.Required -and $_.Status -eq "NotRun" }).Count -gt 0
+$hasFailure = @($results | Where-Object { $_.Required -and $_.Status -eq "Fail" }).Count -gt 0
+$requiredGateCount = @($results | Where-Object { $_.Required }).Count
+$evidencedGateCount = @($results | Where-Object {
+    $_.Required -and ($_.Status -eq "Pass" -or $_.Status -eq "Fail")
+}).Count
+$evidenceCoverage = if ($repositoryStable -and $requiredGateCount -gt 0) {
+    [Math]::Round(100 * $evidencedGateCount / $requiredGateCount, 2)
+} else {
+    0
+}
+$toolchainComplete = @($toolchain.Values | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0
+$policyOverride = [bool]$AdvisoryFormat -or [bool]$SkipAudit
+$evidenceIncomplete = $hasNotRun -or -not $repositoryStable -or
+    -not $toolchainComplete -or -not $rustVersionMatches -or $policyOverride
+$score = if ($evidenceIncomplete) {
+    $null
+} else {
+    ($categoryResults | Measure-Object -Property EarnedPoints -Sum).Sum
+}
+$status = if ($evidenceIncomplete) {
+    "UNVERIFIED"
+} elseif ($hasFailure -or $score -ne 100) {
+    "FAILED"
+} else {
+    "VERIFIED"
+}
+$localGateVerified = $status -eq "VERIFIED" -and $score -eq 100
+$releaseEligible = $false
+$completedUtc = [DateTimeOffset]::UtcNow
+
+$evidence = [ordered]@{
+    schemaVersion   = $script:QualityEvidenceSchemaVersion
+    completed       = $true
+    runId           = $script:QualityRunId
+    runStartedUtc   = $runStartedUtc.ToString("o")
+    generatedUtc    = $generatedUtc.ToString("o")
+    completedUtc    = $completedUtc.ToString("o")
+    stage           = $Stage
+    status          = $status
+    score           = $score
+    attestationScope = "local"
+    localGateVerified = $localGateVerified
+    evidenceCoverage = $evidenceCoverage
+    evidencedGates  = $evidencedGateCount
+    applicableGates = $requiredGateCount
+    releaseEligible = $releaseEligible
+    embeddedReleaseEligible = $false
+    hilEvidence     = "NotRun"
+    releaseRule     = "Local evidence is necessary but not release evidence; matching CI hard gates and artifacts are also required"
+    paths           = [ordered]@{
+        reportDir                 = $ReportDir
+        reportMarkdownPath        = $markdownPath
+        reportJsonPath            = $jsonPath
+        logDir                    = $LogDir
+        cargoTargetDir            = $cargoTargetDir
+        cargoTargetMarkerPath     = $cargoTargetMarkerPath
+        cargoTargetMarkerSha256   = $cargoTargetMarkerSha256
+    }
+    provenance     = [ordered]@{
+        report        = [ordered]@{
+            requestedPath = $requestedReportDir
+            resolvedPath  = $ReportDir
+            managedRoot   = $reportPathInfo.ManagedRoot
+            markdownPath  = $markdownPath
+            jsonPath      = $jsonPath
+        }
+        log           = [ordered]@{
+            requestedPath = $requestedLogDir
+            resolvedPath  = $LogDir
+            managedRoot   = $logPathInfo.ManagedRoot
+        }
+        cargoTarget   = [ordered]@{
+            resolvedPath         = $cargoTargetDir
+            markerPath           = $cargoTargetMarkerPath
+            markerSha256         = $cargoTargetMarkerSha256
+            finalMarkerSha256    = $finalCargoTargetMarkerSha256
+            markerStable         = $cargoTargetMarkerStable
+            marker               = $cargoTargetMarker
+        }
+    }
+    repository      = [ordered]@{
+        root            = $repositoryRoot
+        invocationRoot  = $workingRoot
+        rootProbe       = $rootProbe
+        rootIdentityStable = $rootIdentityStable
+        commit          = $commit
+        dirty           = $dirty
+        dirtyEntryCount = $dirtyEntryCount
+        finalCommit     = $finalCommit
+        finalDirty      = $finalDirty
+        finalDirtyEntryCount = $finalDirtyEntryCount
+        commitStable    = $commitStable
+        cleanStateStable = $cleanStateStable
+        lockfilesStable = $lockEvidenceComplete
+        gateStatesStable = $gateStatesStable
+        stable          = $repositoryStable
+        commitProbe     = $commitProbe
+        dirtyProbe      = [pscustomobject]@{
+            Command  = $dirtyProbe.Command
+            ExitCode = $dirtyProbe.ExitCode
+        }
+        finalCommitProbe = $finalCommitProbe
+        finalDirtyProbe = [pscustomobject]@{
+            Command  = $finalDirtyProbe.Command
+            ExitCode = $finalDirtyProbe.ExitCode
+        }
+    }
+    options         = [ordered]@{
+        advisoryFormat = [bool]$AdvisoryFormat
+        strictGitState = [bool]$StrictGitState
+        skipAudit      = [bool]$SkipAudit
+    }
+    requiredRustVersion = $requiredRustVersion
+    rustVersionMatches = $rustVersionMatches
+    rustVersionReason = $rustVersionReason
+    toolchain       = $toolchain
+    lockfiles       = $lockfiles
+    finalLockfiles  = $finalLockfiles
+    lockfileComparisons = $lockfileComparisons
+    categories      = @($categoryResults)
+    gates           = $results.ToArray()
+}
+$jsonText = $evidence | ConvertTo-Json -Depth 10
+[System.IO.File]::WriteAllText($jsonTempPath, $jsonText, [System.Text.UTF8Encoding]::new($false))
+
+$scoreText = if ($null -eq $score) { "UNVERIFIED" } else { "$score/100" }
+$markdown = New-Object System.Collections.Generic.List[string]
+$markdown.Add("# Claw Quality Gate Evidence")
+$markdown.Add("")
+$markdown.Add("- Run ID: $script:QualityRunId")
+$markdown.Add("- Schema version: $script:QualityEvidenceSchemaVersion")
+$markdown.Add("- Started (UTC): $($runStartedUtc.ToString('o'))")
+$markdown.Add("- Generated (UTC): $($generatedUtc.ToString('o'))")
+$markdown.Add("- Commit (initial/final): $(if ($commit) { $commit } else { 'UNAVAILABLE' }) / $(if ($finalCommit) { $finalCommit } else { 'UNAVAILABLE' })")
+$markdown.Add("- Dirty tree (initial/final): $(if ($null -eq $dirty) { 'UNKNOWN' } else { $dirty }) / $(if ($null -eq $finalDirty) { 'UNKNOWN' } else { $finalDirty })")
+$markdown.Add("- Repository root: $(if ($repositoryRoot) { $repositoryRoot } else { 'UNAVAILABLE' })")
+$markdown.Add("- Repository root identity stable: **$rootIdentityStable**")
+$markdown.Add("- Repository state stable: **$repositoryStable** (gate snapshots stable: **$gateStatesStable**)")
+$markdown.Add("- Stage: $Stage")
+$markdown.Add("- Status: **$status**")
+$markdown.Add("- Completed: **True**")
+$markdown.Add("- Resolved report directory: $(ConvertTo-MarkdownCell $ReportDir)")
+$markdown.Add("- Resolved log directory: $(ConvertTo-MarkdownCell $LogDir)")
+$markdown.Add("- Resolved Cargo target: $(ConvertTo-MarkdownCell $cargoTargetDir)")
+$markdown.Add("- Cargo target marker SHA-256: $cargoTargetMarkerSha256")
+$markdown.Add(("- Required Rust version: " + [char]96 + $requiredRustVersion + [char]96))
+$markdown.Add("- Rust version probes match required version: **$rustVersionMatches**")
+if ($rustVersionReason) {
+    $markdown.Add("- Unverified reason: $(ConvertTo-MarkdownCell $rustVersionReason)")
+}
+$markdown.Add("- Score: **$scoreText**")
+$markdown.Add("- Evidence coverage: **$evidenceCoverage%** ($evidencedGateCount/$requiredGateCount hard gates)")
+$markdown.Add("- Local gate verified: **$localGateVerified**")
+$markdown.Add("- Release eligible: **False** (local attestation scope)")
+$markdown.Add("- Embedded release eligible: **False** (matching-artifact HIL evidence is NotRun)")
+$markdown.Add("")
+$markdown.Add("A score below 100 is never a release threshold. NotRun, skipped gates, policy downgrades, missing evidence, or a dirty tree make the result UNVERIFIED.")
+$markdown.Add("")
+$markdown.Add("## Lockfiles")
+$markdown.Add("")
+$markdown.Add("| Path | Initial status | Initial SHA-256 | Final status | Final SHA-256 | Stable |")
+$markdown.Add("|---|---|---|---|---|---|")
+foreach ($lock in $lockfileComparisons) {
+    $markdown.Add("| $(ConvertTo-MarkdownCell $lock.Path) | $($lock.InitialStatus) | $($lock.InitialSha256) | $($lock.FinalStatus) | $($lock.FinalSha256) | $($lock.Stable) |")
+}
+$markdown.Add("")
+$markdown.Add("## Toolchain")
+$markdown.Add("")
+$markdown.Add("| Tool | Command | Exit | Version |")
+$markdown.Add("|---|---|---:|---|")
+foreach ($entry in $toolchain.GetEnumerator()) {
+    $markdown.Add("| $($entry.Key) | $(ConvertTo-MarkdownCell $entry.Value.Command) | $($entry.Value.ExitCode) | $(ConvertTo-MarkdownCell $entry.Value.Output) |")
+}
+$markdown.Add("")
+$markdown.Add("## Fixed categories")
+$markdown.Add("")
+$markdown.Add("| Category | Weight | Status | Earned |")
+$markdown.Add("|---|---:|---|---:|")
+foreach ($category in $categoryResults) {
+    $markdown.Add("| $($category.Name) | $($category.Weight) | $($category.Status) | $($category.EarnedPoints) |")
+}
+$markdown.Add("")
+$markdown.Add("## Hard gates")
+$markdown.Add("")
+$markdown.Add("| Stage | Category | Gate | Status | Command | Exit | Duration (ms) | Log | Log SHA-256 | Log bytes | Truncated | Note |")
+$markdown.Add("|---|---|---|---|---|---:|---:|---|---|---:|---|---|")
+foreach ($result in $results) {
+    $markdown.Add("| $($result.Stage) | $($result.Category) | $($result.Name) | $($result.Status) | $(ConvertTo-MarkdownCell $result.Command) | $($result.ExitCode) | $($result.DurationMs) | $(ConvertTo-MarkdownCell $result.LogPath) | $($result.LogSha256) | $($result.LogBytes) | $($result.LogTruncated) | $(ConvertTo-MarkdownCell $result.Note) |")
+}
+$markdown.Add("")
+$markdown.Add("## Per-gate repository snapshots")
+$markdown.Add("")
+$markdown.Add("| Stage | Gate | Root | Commit | Dirty | Lockfiles | Stable |")
+$markdown.Add("|---|---|---|---|---|---|---|")
+foreach ($result in $results | Where-Object { $null -ne $_.postRepository }) {
+    $snapshot = $result.postRepository
+    $lockSummary = @($snapshot.lockfiles | ForEach-Object { "{0}:{1}:{2}" -f $_.Path, $_.Status, $_.Sha256 }) -join "; "
+    $markdown.Add("| $($result.Stage) | $($result.Name) | $(ConvertTo-MarkdownCell $snapshot.root) | $($snapshot.commit) | $($snapshot.dirty) | $(ConvertTo-MarkdownCell $lockSummary) | $($snapshot.stable) |")
+}
+$markdownText = ([string]::Join([Environment]::NewLine, [string[]]$markdown)) + [Environment]::NewLine
+[System.IO.File]::WriteAllText($markdownTempPath, $markdownText, [System.Text.UTF8Encoding]::new($false))
+
+# The temp files are included in the capacity probe. A failure here or during
+# either same-directory rename cleans every newly-created path and therefore
+# cannot leave a partial report that looks complete to a later consumer.
+Assert-QualityPathChain -Path $ReportDir -RepositoryRoot $repositoryRoot
+Assert-EvidenceCapacity -Root $ReportDir
+if ((Test-Path -LiteralPath $markdownPath) -or (Test-Path -LiteralPath $jsonPath)) {
+    throw "Quality evidence final path already exists for run $reportId"
+}
+try {
+    [System.IO.File]::Move($markdownTempPath, $markdownPath)
+    $script:PublishedEvidencePaths += $markdownPath
+    [System.IO.File]::Move($jsonTempPath, $jsonPath)
+    $script:PublishedEvidencePaths += $jsonPath
+    $script:EvidenceTempPaths = @()
+}
+catch {
+    foreach ($publishedPath in @($script:PublishedEvidencePaths)) {
+        if (Test-Path -LiteralPath $publishedPath) {
+            Remove-Item -LiteralPath $publishedPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+    throw "Unable to atomically publish complete quality evidence: $($_.Exception.Message)"
+}
+
+Write-Host ""
+Write-Host "Quality gate summary" -ForegroundColor Cyan
+$results | Format-Table Stage, Category, Name, Status, ExitCode, DurationMs -AutoSize
+Write-Host ("Status: {0}; score: {1}; local gate verified: {2}" -f $status, $scoreText, $localGateVerified)
+Write-Host "Markdown evidence: $markdownPath"
+Write-Host "JSON evidence: $jsonPath"
+
+$selectedFailure = @($results | Where-Object {
+    $selectedStages -contains $_.Stage -and $_.Status -eq "Fail" -and
+    ($_.Required -or $_.Stage -eq "quick" -or $_.Stage -eq "core")
+}).Count -gt 0
+# NotRun is not a pass. Under a partial stage every unselected stage's required
+# gates are recorded NotRun, and `-Stage all` already refuses to exit 0 unless
+# localGateVerified; without this arm a partial run exited 0 while its own
+# status field said UNVERIFIED, so any caller checking only $LASTEXITCODE read
+# UNVERIFIED as green. Advisory steps stay excluded because $hasNotRun already
+# requires Required, and every quick/core step is Required=false by construction.
+if ($selectedFailure -or $hasNotRun -or ($Stage -eq "all" -and -not $localGateVerified)) {
+    $script:QualityExitCode = 1
+    if (-not $selectedFailure -and $hasNotRun) {
+        Write-Host ("Exit code 1: {0} required gate(s) were NotRun, so this run is UNVERIFIED and cannot be read as a pass." -f
+            @($results | Where-Object { $_.Required -and $_.Status -eq "NotRun" }).Count) -ForegroundColor Red
+    }
+}
+else {
+    $script:QualityExitCode = 0
+}
+}
+catch {
+    # Record the abort before `finally` removes the unpublished temporary files,
+    # so an aborted run is distinguishable from a run that never started. Only
+    # the gate names that already have a recorded status are listed; this is a
+    # receipt of where the run stopped, not a report.
+    # An abort can happen before $results exists, so an empty pipeline would
+    # otherwise serialize as a single all-null gate entry.
+    $partialGates = @()
+    if ($null -ne $results) {
+        $partialGates = @($results | ForEach-Object {
+            [ordered]@{
+                Stage    = $_.Stage
+                Name     = $_.Name
+                Required = $_.Required
+                Status   = $_.Status
+                ExitCode = $_.ExitCode
+            }
+        })
+    }
+    # The report directory is created further down, so an abort before that point
+    # would otherwise lose the receipt to a missing-directory error.
+    New-Item -ItemType Directory -Force -Path $ReportDir -ErrorAction SilentlyContinue | Out-Null
+    Write-AbortedRunRecord -ReportDir $ReportDir -RunId $script:QualityRunId -Stage $Stage `
+        -StartedUtc $runStartedUtc -Reason $_.Exception.Message -Gates $partialGates
+    $script:QualityExitCode = 1
+    throw
+}
+finally {
+    # Skip null entries explicitly: an abort before the temp paths are created
+    # leaves the EvidenceTempPaths variable undefined, and wrapping that in an array
+    # yields one element that is null. Test-Path on a null path throws, which replaced
+    # the original exception with an unrelated null-path error and hid the real failure.
+    foreach ($temporaryPath in @($script:EvidenceTempPaths | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
+        if (Test-Path -LiteralPath $temporaryPath) {
+            Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ($null -eq $previousCargoTargetDir) {
+        Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:CARGO_TARGET_DIR = $previousCargoTargetDir
+    }
+    if ($CleanupCargoTarget -and $null -ne $cargoTargetOwnership) {
+        Remove-OwnedCargoTarget -TargetPath $cargoTargetDir -RepositoryRoot $repositoryRoot -TaskId $script:CargoTargetTaskId
+    }
+}
+
+if ($script:QualityExitCode -ne 0) { exit 1 }
+exit 0

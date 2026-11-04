@@ -1,0 +1,6 @@
+[project]
+name = "fsq-embodied"
+version = "0.1.0"
+description = "Offline runtime event replay and review drafts"
+requires-python = ">=3.15"
+dependencies = []

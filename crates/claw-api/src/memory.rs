@@ -1,0 +1,228 @@
+//! Memory trait for agent memory systems
+
+use crate::error::Result;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+/// A memory entry
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub id: String,
+    pub content: String,
+    pub metadata: MemoryMetadata,
+    pub embedding: Option<Vec<f32>>,
+}
+
+/// Memory metadata
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryMetadata {
+    pub source: String,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub tags: Vec<String>,
+    pub importance: f32,
+}
+
+/// Search result
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub entry: MemoryEntry,
+    pub score: f32,
+}
+
+/// Trait for memory systems
+#[async_trait]
+pub trait Memory: Send + Sync {
+    /// Store a memory entry
+    async fn store(&self, content: String, metadata: MemoryMetadata) -> Result<String>;
+
+    /// Search for similar memories
+    async fn search(&self, query: String, limit: usize) -> Result<Vec<SearchResult>>;
+
+    /// Get a memory by ID
+    async fn get(&self, id: &str) -> Result<Option<MemoryEntry>>;
+
+    /// Delete a memory by ID
+    async fn delete(&self, id: &str) -> Result<()>;
+
+    /// Update a memory entry
+    async fn update(&self, id: &str, content: String, metadata: MemoryMetadata) -> Result<()>;
+
+    /// Get memory count
+    async fn count(&self) -> Result<usize>;
+
+    /// Clear all memories
+    async fn clear(&self) -> Result<()>;
+
+    /// Store multiple memory entries in a single batch.
+    ///
+    /// The default implementation falls back to individual `store` calls.
+    /// Implementations backed by a database should override this to wrap all
+    /// inserts in a single transaction for better throughput.
+    async fn store_batch(&self, items: Vec<(String, MemoryMetadata)>) -> Result<Vec<String>> {
+        let mut ids = Vec::with_capacity(items.len());
+        for (content, metadata) in items {
+            ids.push(self.store(content, metadata).await?);
+        }
+        Ok(ids)
+    }
+
+    /// Delete multiple memory entries by ID in a single batch.
+    ///
+    /// The default implementation falls back to individual `delete` calls.
+    /// Implementations backed by a database should override this to wrap all
+    /// deletes in a single transaction for better throughput.
+    async fn delete_batch(&self, ids: &[String]) -> Result<()> {
+        for id in ids {
+            self.delete(id).await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn sample_metadata() -> MemoryMetadata {
+        MemoryMetadata {
+            source: "test".into(),
+            timestamp: Utc::now(),
+            tags: vec!["tag1".into(), "tag2".into()],
+            importance: 0.8,
+        }
+    }
+
+    fn sample_entry() -> MemoryEntry {
+        MemoryEntry {
+            id: "mem_001".into(),
+            content: "hello world".into(),
+            metadata: sample_metadata(),
+            embedding: None,
+        }
+    }
+
+    #[test]
+    fn test_memory_metadata_construction() {
+        let meta = sample_metadata();
+        assert_eq!(meta.source, "test");
+        assert_eq!(meta.tags.len(), 2);
+        assert_eq!(meta.importance, 0.8);
+    }
+
+    #[test]
+    fn test_memory_metadata_empty_tags() {
+        let meta = MemoryMetadata {
+            source: "src".into(),
+            timestamp: Utc::now(),
+            tags: vec![],
+            importance: 0.0,
+        };
+        assert!(meta.tags.is_empty());
+    }
+
+    #[test]
+    fn test_memory_metadata_serde_roundtrip() {
+        let meta = sample_metadata();
+        let json = serde_json::to_string(&meta).unwrap();
+        let deserialized: MemoryMetadata = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.source, "test");
+        assert_eq!(deserialized.tags.len(), 2);
+        assert_eq!(deserialized.importance, 0.8);
+    }
+
+    #[test]
+    fn test_memory_entry_construction() {
+        let entry = sample_entry();
+        assert_eq!(entry.id, "mem_001");
+        assert_eq!(entry.content, "hello world");
+        assert!(entry.embedding.is_none());
+    }
+
+    #[test]
+    fn test_memory_entry_with_embedding() {
+        let entry = MemoryEntry {
+            id: "mem_002".into(),
+            content: "embedded".into(),
+            metadata: sample_metadata(),
+            embedding: Some(vec![0.1, 0.2, 0.3]),
+        };
+        let emb = entry.embedding.unwrap();
+        assert_eq!(emb.len(), 3);
+        assert_eq!(emb[0], 0.1);
+    }
+
+    #[test]
+    fn test_memory_entry_serde_roundtrip() {
+        let entry = sample_entry();
+        let json = serde_json::to_string(&entry).unwrap();
+        let deserialized: MemoryEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.id, "mem_001");
+        assert_eq!(deserialized.content, "hello world");
+        assert!(deserialized.embedding.is_none());
+    }
+
+    #[test]
+    fn test_memory_entry_with_embedding_serde() {
+        let entry = MemoryEntry {
+            id: "e1".into(),
+            content: "c".into(),
+            metadata: sample_metadata(),
+            embedding: Some(vec![1.0, 2.0]),
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        let deserialized: MemoryEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.embedding.unwrap(), vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn test_search_result_construction() {
+        let sr = SearchResult {
+            entry: sample_entry(),
+            score: 0.95,
+        };
+        assert_eq!(sr.score, 0.95);
+        assert_eq!(sr.entry.id, "mem_001");
+    }
+
+    #[test]
+    fn test_search_result_serde_roundtrip() {
+        let sr = SearchResult {
+            entry: sample_entry(),
+            score: 0.5,
+        };
+        let json = serde_json::to_string(&sr).unwrap();
+        let deserialized: SearchResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.score, 0.5);
+        assert_eq!(deserialized.entry.content, "hello world");
+    }
+
+    #[test]
+    fn test_memory_entry_empty_content() {
+        let entry = MemoryEntry {
+            id: "empty".into(),
+            content: "".into(),
+            metadata: sample_metadata(),
+            embedding: None,
+        };
+        assert!(entry.content.is_empty());
+    }
+
+    #[test]
+    fn test_memory_entry_clone() {
+        let entry = sample_entry();
+        let cloned = entry.clone();
+        assert_eq!(entry.id, cloned.id);
+        assert_eq!(entry.content, cloned.content);
+    }
+
+    #[test]
+    fn test_search_result_clone() {
+        let sr = SearchResult {
+            entry: sample_entry(),
+            score: 0.7,
+        };
+        let cloned = sr.clone();
+        assert_eq!(sr.score, cloned.score);
+    }
+}
