@@ -1,0 +1,18 @@
+[Unit]
+Description=Claw HTTP gateway
+Requires=claw-host.service
+After=claw-host.service
+PartOf=claw-host.service
+
+[Service]
+Type=exec
+User=claw
+Group=claw
+Slice=claw-agent.slice
+EnvironmentFile=/etc/claw/gateway.env
+LimitNOFILE=256:256
+OOMPolicy=kill
+ExecStart=/opt/claw/bin/claw-gateway
+
+[Install]
+WantedBy=multi-user.target

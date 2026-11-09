@@ -1,30 +1,337 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use claw_api::budget::{ResourceLimits, TaskBudget};
 use claw_api::{
     Action, ActionKind, ExecutionEvent, ExecutionRequest, ExecutionState, PolicyDecision, Result,
-    RobotAssuranceMode, RobotOperatingState, RobotProtocolMode, Tool, ToolLimits, ToolSemantics,
+    RobotAssuranceMode, RobotOperatingState, RobotProtocolMode, Tool, ToolLimits,
+    ToolLocalWorkLifetime, ToolSemantics,
 };
 use claw_config::{RobotConfig, RobotTransportConfig};
 use claw_device_bridge::{
-    Device, DeviceMessage, RobotAck, RobotAckStage, RobotCommand, RobotController,
-    RobotDeviceCapabilities, RobotError, RobotLimits, RobotTelemetry, RobotTelemetryCapabilities,
-    SafetyEnvelope, mock::MockDevice,
+    Device, DeviceError, DeviceInfo, DeviceMessage, RobotAck, RobotAckStage, RobotCommand,
+    RobotCommandEnvelope, RobotController, RobotControllerOptions, RobotDeviceCapabilities,
+    RobotError, RobotLimits, RobotTelemetry, RobotTelemetryCapabilities, SafetyEnvelope,
+    mock::MockDevice,
 };
 use claw_runtime::{
-    CheckpointStore, ExecutionKernel, GraphCommand, GraphOutcome, HeartbeatManager, Interrupt,
-    MemoryCheckpointStore, RobotBrain, RobotRuntime, RuntimeProfile, ToolActionPhase,
+    CheckpointStore, ExecutionKernel, GraphCommand, GraphOutcome, GraphRunner, HeartbeatManager,
+    Interrupt, MemoryCheckpointStore, RobotBrain, RobotRuntime, RuntimeProfile, ToolActionPhase,
 };
 use claw_tools::{PolicyGate, PolicyMode, RobotTool};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 
 fn robot_policy() -> PolicyGate {
     PolicyGate::default().with_capabilities(["device-read", "device-write"])
+}
+
+#[derive(Default)]
+struct SimulatedRobotState {
+    moving: bool,
+    stopped: bool,
+    commands: Vec<RobotCommand>,
+    responses: VecDeque<DeviceMessage>,
+}
+
+struct SimulatedRobot {
+    connected: AtomicBool,
+    state: Mutex<SimulatedRobotState>,
+    store: Arc<MemoryCheckpointStore>,
+    ack_fault: AtomicUsize,
+    hold_write: AtomicBool,
+    write_started: Semaphore,
+    write_release: Semaphore,
+}
+
+impl SimulatedRobot {
+    fn new(store: Arc<MemoryCheckpointStore>) -> Self {
+        Self {
+            connected: AtomicBool::new(true),
+            state: Mutex::new(SimulatedRobotState::default()),
+            store,
+            ack_fault: AtomicUsize::new(0),
+            hold_write: AtomicBool::new(false),
+            write_started: Semaphore::new(0),
+            write_release: Semaphore::new(0),
+        }
+    }
+
+    async fn controller(self: &Arc<Self>) -> Arc<RobotController> {
+        self.controller_with_completion(true).await
+    }
+
+    async fn controller_with_completion(
+        self: &Arc<Self>,
+        stop_complete: bool,
+    ) -> Arc<RobotController> {
+        let device: Arc<dyn Device> = self.clone();
+        let controller = Arc::new(RobotController::with_host_verified_backend(
+            device,
+            RobotLimits::default(),
+            RobotControllerOptions {
+                protocol_mode: RobotProtocolMode::V2,
+                ..RobotControllerOptions::default()
+            },
+            stop_complete,
+        ));
+        controller.negotiate_capabilities().await.unwrap();
+        controller
+            .record_telemetry(RobotTelemetry::nominal())
+            .await
+            .unwrap();
+        controller
+    }
+
+    async fn commands(&self) -> Vec<RobotCommand> {
+        self.state.lock().await.commands.clone()
+    }
+
+    async fn set_moving(&self) {
+        let mut state = self.state.lock().await;
+        state.moving = true;
+        state.stopped = false;
+    }
+}
+
+#[async_trait]
+impl Device for SimulatedRobot {
+    async fn connect(&mut self) -> std::result::Result<(), DeviceError> {
+        self.connected.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn disconnect(&self) -> std::result::Result<(), DeviceError> {
+        self.connected.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
+    fn info(&self) -> DeviceInfo {
+        DeviceInfo {
+            name: "simulated-robot".to_string(),
+            transport: "simulation".to_string(),
+            connected: self.is_connected(),
+            metadata: json!({}),
+        }
+    }
+
+    fn local_work_lifetime(&self) -> ToolLocalWorkLifetime {
+        ToolLocalWorkLifetime::FutureOwnsWork
+    }
+
+    async fn write(
+        &self,
+        message: &DeviceMessage,
+        timeout: Duration,
+    ) -> std::result::Result<(), DeviceError> {
+        if !self.is_connected() {
+            return Err(DeviceError::NotConnected);
+        }
+        let value: serde_json::Value = serde_json::from_slice(&message.payload)
+            .map_err(|error| DeviceError::InvalidMessage(error.to_string()))?;
+        if value.get("type").and_then(serde_json::Value::as_str) == Some("capabilities_request") {
+            let capabilities = RobotDeviceCapabilities {
+                protocol_version: 2,
+                device_id: "untrusted-device-report".to_string(),
+                firmware_version: None,
+                session_id: "simulation-session".to_string(),
+                supports_ack: true,
+                supports_deduplication: true,
+                supports_sequence_rejection: true,
+                supports_deadline: true,
+                supports_protective_stop_ack: true,
+                telemetry: RobotTelemetryCapabilities::default(),
+            };
+            let payload = serde_json::to_vec(&capabilities)
+                .map_err(|error| DeviceError::InvalidMessage(error.to_string()))?;
+            self.state
+                .lock()
+                .await
+                .responses
+                .push_back(DeviceMessage::rx(payload));
+            return Ok(());
+        }
+        let envelope: RobotCommandEnvelope = serde_json::from_value(value)
+            .map_err(|error| DeviceError::InvalidMessage(error.to_string()))?;
+        let prepared = self
+            .store
+            .load_action(&envelope.command_id, &envelope.command_id)
+            .await
+            .map_err(|error| DeviceError::WriteFailed(error.to_string()))?;
+        if !prepared.is_some_and(|record| record.phase == ToolActionPhase::Prepared) {
+            return Err(DeviceError::WriteFailed(
+                "missing Prepared action".to_string(),
+            ));
+        }
+        if self.hold_write.load(Ordering::Acquire) {
+            self.write_started.add_permits(1);
+            tokio::time::timeout(timeout, self.write_release.acquire())
+                .await
+                .map_err(|_| DeviceError::TimedOut(timeout))?
+                .map_err(|error| DeviceError::WriteFailed(error.to_string()))?
+                .forget();
+        }
+        let mut state = self.state.lock().await;
+        let stage = match &envelope.payload {
+            RobotCommand::Motion { .. } => {
+                state.moving = true;
+                state.stopped = false;
+                RobotAckStage::Applied
+            }
+            RobotCommand::Stop | RobotCommand::EmergencyStop => {
+                state.moving = false;
+                state.stopped = true;
+                RobotAckStage::SafeState
+            }
+        };
+        state.commands.push(envelope.payload);
+        let mut ack = RobotAck {
+            protocol_version: 2,
+            command_id: envelope.command_id,
+            device_session_id: envelope.device_session_id,
+            sequence: envelope.sequence,
+            stage,
+            error_code: None,
+        };
+        match self.ack_fault.load(Ordering::Acquire) {
+            1 => return Ok(()),
+            2 => ack.command_id.push_str("-wrong"),
+            3 => ack.sequence += 1,
+            _ => {}
+        }
+        let payload = serde_json::to_vec(&ack)
+            .map_err(|error| DeviceError::InvalidMessage(error.to_string()))?;
+        state.responses.push_back(DeviceMessage::rx(payload));
+        Ok(())
+    }
+
+    async fn read(&self, _timeout: Duration) -> std::result::Result<DeviceMessage, DeviceError> {
+        if !self.is_connected() {
+            return Err(DeviceError::NotConnected);
+        }
+        self.state
+            .lock()
+            .await
+            .responses
+            .pop_front()
+            .ok_or_else(|| DeviceError::ReadFailed("no simulated response".to_string()))
+    }
+}
+
+struct RobotAlias(RobotTool);
+
+#[async_trait]
+impl Tool for RobotAlias {
+    fn name(&self) -> &str {
+        "robot_control_alias"
+    }
+
+    fn description(&self) -> &str {
+        self.0.description()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        self.0.parameters()
+    }
+
+    fn classify(&self, arguments: &serde_json::Value) -> claw_api::ToolRisk {
+        self.0.classify(arguments)
+    }
+
+    fn policy_hint(&self) -> claw_api::ToolPolicyHint {
+        self.0.policy_hint()
+    }
+
+    fn required_capabilities_for(&self, arguments: &serde_json::Value) -> Vec<&'static str> {
+        self.0.required_capabilities_for(arguments)
+    }
+
+    fn semantics_for(&self, arguments: &serde_json::Value) -> ToolSemantics {
+        self.0.semantics_for(arguments)
+    }
+
+    fn physical_resource(&self) -> Option<&str> {
+        self.0.physical_resource()
+    }
+
+    fn recovery_capabilities_for(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> claw_api::ToolRecoveryCapabilities {
+        self.0.recovery_capabilities_for(arguments)
+    }
+
+    async fn execute(&self, arguments: serde_json::Value) -> Result<String> {
+        self.0.execute(arguments).await
+    }
+
+    async fn execute_output_with_context(
+        &self,
+        arguments: serde_json::Value,
+        context: &claw_api::ToolExecutionContext,
+    ) -> Result<claw_api::ToolOutput> {
+        self.0.execute_output_with_context(arguments, context).await
+    }
+}
+
+async fn simulated_runner(
+    policy: PolicyGate,
+) -> (Arc<SimulatedRobot>, Arc<ExecutionKernel>, GraphRunner) {
+    let store = Arc::new(MemoryCheckpointStore::default());
+    let device = Arc::new(SimulatedRobot::new(store.clone()));
+    let controller = device.controller().await;
+    let tool =
+        RobotTool::with_host_binding(controller, "claw", "host-robot-1".to_string()).unwrap();
+    let kernel = Arc::new(ExecutionKernel::with_tools(vec![Arc::new(tool)], policy));
+    let runner = GraphRunner::new(kernel.clone(), store);
+    (device, kernel, runner)
+}
+
+async fn robot_action(
+    runner: &GraphRunner,
+    thread_id: &str,
+    action_id: &str,
+    arguments: serde_json::Value,
+    approve: bool,
+) -> GraphOutcome {
+    let outcome = runner
+        .command(GraphCommand::StartWithSnapshot {
+            run_id: action_id.to_string(),
+            thread_id: thread_id.to_string(),
+            goal: "simulate robot action".to_string(),
+            action: Action::new(
+                action_id,
+                ActionKind::Custom("robot_control".to_string()),
+                "robot_control",
+                arguments,
+            ),
+            snapshot_fingerprint: "simulation-snapshot".to_string(),
+        })
+        .await;
+    if approve
+        && matches!(
+            outcome,
+            GraphOutcome::Interrupted(Interrupt::Confirmation { .. })
+        )
+    {
+        runner
+            .command(GraphCommand::Resume {
+                run_id: action_id.to_string(),
+                approved: true,
+            })
+            .await
+    } else {
+        outcome
+    }
 }
 
 struct StressNormalTool {
@@ -223,40 +530,26 @@ async fn profile_kernel_keeps_default_tools_when_robot_is_added() {
 
 #[tokio::test]
 async fn kernel_allows_emergency_stop_without_confirmation() {
-    let mut device = MockDevice::new("robot");
-    device.connect().await.unwrap();
-    let controller = Arc::new(RobotController::new(Arc::new(device)));
-    let kernel = ExecutionKernel::with_tools(
-        vec![Arc::new(RobotTool::new(controller, "claw"))],
-        robot_policy(),
-    );
-
-    let result = kernel
-        .dispatch(ExecutionRequest::new(
-            "trace",
-            "stop robot",
-            Action::new(
-                "estop",
-                ActionKind::Custom("robot_control".to_string()),
-                "robot_control",
-                json!({"action": "emergency_stop"}),
-            ),
-        ))
-        .await;
-
-    assert_eq!(result.state, ExecutionState::Succeeded);
+    let (device, _kernel, runner) = simulated_runner(robot_policy()).await;
+    device.set_moving().await;
+    let result = robot_action(
+        &runner,
+        "trace",
+        "estop",
+        json!({"action": "emergency_stop"}),
+        false,
+    )
+    .await;
+    assert!(matches!(result, GraphOutcome::Completed(_)));
+    assert_eq!(device.commands().await, vec![RobotCommand::EmergencyStop]);
+    let state = device.state.lock().await;
+    assert!(!state.moving && state.stopped);
 }
 
 #[tokio::test]
 async fn read_only_mode_preserves_observation_and_fail_safe_stop() {
-    let mut device = MockDevice::new("robot");
-    device.connect().await.unwrap();
-    let device = Arc::new(device);
-    let controller = Arc::new(RobotController::new(device.clone()));
-    let kernel = ExecutionKernel::with_tools(
-        vec![Arc::new(RobotTool::new(controller, "claw"))],
-        robot_policy().with_mode(PolicyMode::ReadOnly),
-    );
+    let (device, kernel, runner) =
+        simulated_runner(robot_policy().with_mode(PolicyMode::ReadOnly)).await;
     let request = |id: &str, action: &str| {
         ExecutionRequest::new(
             "trace",
@@ -274,14 +567,21 @@ async fn read_only_mode_preserves_observation_and_fail_safe_stop() {
         kernel.dispatch(request("status", "status")).await.state,
         ExecutionState::Succeeded
     );
-    assert_eq!(
-        kernel
-            .dispatch(request("emergency-stop", "emergency_stop"))
-            .await
-            .state,
-        ExecutionState::Succeeded
-    );
-    assert_eq!(device.sent_messages().await.len(), 1);
+    device.set_moving().await;
+    assert!(matches!(
+        robot_action(
+            &runner,
+            "trace",
+            "emergency-stop",
+            json!({"action": "emergency_stop"}),
+            false
+        )
+        .await,
+        GraphOutcome::Completed(_)
+    ));
+    assert_eq!(device.commands().await, vec![RobotCommand::EmergencyStop]);
+    let state = device.state.lock().await;
+    assert!(!state.moving && state.stopped);
 }
 
 #[tokio::test]
@@ -349,11 +649,12 @@ async fn stopping_brain_sends_a_safe_stop_command() {
 
 #[tokio::test]
 async fn config_connection_rejects_zero_physical_limits_before_io() {
-    let config = RobotConfig {
+    let mut config = RobotConfig {
         transport: RobotTransportConfig::Tcp {
             addr: "127.0.0.1:9".parse().unwrap(),
         },
         owner: "claw".to_string(),
+        robot_id: None,
         max_linear_mm_s: 0,
         max_angular_mdeg_s: 180_000,
         max_motion_duration_ms: 10_000,
@@ -374,6 +675,12 @@ async fn config_connection_rejects_zero_physical_limits_before_io() {
     assert!(matches!(
         RobotBrain::connect(&config).await,
         Err(RobotError::InvalidConfig(_))
+    ));
+    config.max_linear_mm_s = 1_000;
+    config.robot_id = Some(" ".to_string());
+    assert!(matches!(
+        RobotBrain::connect(&config).await,
+        Err(RobotError::InvalidConfig(message)) if message.contains("identity")
     ));
 }
 
@@ -407,9 +714,10 @@ async fn configured_tcp_runtime_ingests_telemetry_and_stops_on_shutdown() {
         }
         commands
     });
-    let config = RobotConfig {
+    let mut config = RobotConfig {
         transport: RobotTransportConfig::Tcp { addr },
         owner: "claw".to_string(),
+        robot_id: None,
         max_linear_mm_s: 1_000,
         max_angular_mdeg_s: 180_000,
         max_motion_duration_ms: 10_000,
@@ -427,8 +735,10 @@ async fn configured_tcp_runtime_ingests_telemetry_and_stops_on_shutdown() {
         max_device_timestamp_age_ms: None,
     };
 
+    config.robot_id = Some("host-robot-1".to_string());
     let runtime = RobotRuntime::connect(&config).await.unwrap();
     assert_eq!(runtime.tool().name(), "robot_control");
+    assert_eq!(runtime.tool().physical_resource(), Some("host-robot-1"));
     tokio::time::timeout(Duration::from_secs(1), async {
         while runtime.status().await.telemetry.as_ref() != Some(&telemetry) {
             tokio::task::yield_now().await;
@@ -449,135 +759,129 @@ async fn configured_tcp_runtime_ingests_telemetry_and_stops_on_shutdown() {
 }
 
 #[tokio::test]
-async fn confirmed_motion_then_emergency_stop_is_end_to_end_safe() {
-    let mut device = MockDevice::new("robot");
-    device.connect().await.unwrap();
-    let device = Arc::new(device);
-    let controller = Arc::new(RobotController::new(device.clone()));
-    controller
-        .record_telemetry(RobotTelemetry::nominal())
-        .await
-        .unwrap();
-    let kernel = ExecutionKernel::with_tools(
-        vec![Arc::new(RobotTool::new(controller, "claw"))],
-        robot_policy(),
-    );
-
-    let request = |id: &str, arguments: serde_json::Value| {
-        ExecutionRequest::new(
+async fn confirmed_motion_is_isolated_and_a_separate_estop_latches() {
+    let (device, kernel, runner) = simulated_runner(robot_policy()).await;
+    assert!(matches!(
+        robot_action(
+            &runner,
             "trace",
-            "control robot",
-            Action::new(
-                id,
-                ActionKind::Custom("robot_control".to_string()),
-                "robot_control",
-                arguments,
-            ),
+            "acquire",
+            json!({"action": "acquire"}),
+            true
         )
-    };
-
-    let acquire = kernel
-        .dispatch_confirmed(request("acquire", json!({"action": "acquire"})))
+        .await,
+        GraphOutcome::Completed(_)
+    ));
+    let arguments =
+        json!({"action": "motion", "linear_mm_s": 100, "angular_mdeg_s": 0, "duration_ms": 250});
+    assert!(matches!(
+        robot_action(&runner, "trace", "motion", arguments, false).await,
+        GraphOutcome::Interrupted(Interrupt::Confirmation { .. })
+    ));
+    assert!(device.commands().await.is_empty());
+    let motion = runner
+        .command(GraphCommand::Resume {
+            run_id: "motion".to_string(),
+            approved: true,
+        })
         .await;
-    assert_eq!(acquire.state, ExecutionState::Succeeded);
-
-    let motion = kernel
-        .dispatch_confirmed(
-            request(
-                "motion",
-                json!({"action": "motion", "linear_mm_s": 100, "angular_mdeg_s": 0, "duration_ms": 250}),
-            ),
+    assert!(matches!(
+        motion,
+        GraphOutcome::Interrupted(Interrupt::UncertainSideEffect { .. })
+    ));
+    assert_eq!(
+        device.commands().await,
+        vec![RobotCommand::motion(100, 0, 250)]
+    );
+    assert!(device.state.lock().await.moving);
+    assert_eq!(kernel.recovery_status().isolated_physical_resources, 1);
+    assert!(matches!(
+        robot_action(
+            &runner,
+            "trace",
+            "estop",
+            json!({"action": "emergency_stop"}),
+            false
         )
-        .await;
-    assert_eq!(motion.state, ExecutionState::Succeeded);
+        .await,
+        GraphOutcome::Failed(_)
+    ));
+    assert_eq!(device.commands().await.len(), 1);
 
-    let emergency_stop = kernel
-        .dispatch(request("estop", json!({"action": "emergency_stop"})))
-        .await;
-    assert_eq!(emergency_stop.state, ExecutionState::Succeeded);
-
-    let rejected_motion = kernel
-        .dispatch_confirmed(request(
+    let (stopped_device, _, stopped_runner) = simulated_runner(robot_policy()).await;
+    stopped_device.set_moving().await;
+    assert!(matches!(
+        robot_action(
+            &stopped_runner,
+            "trace",
+            "independent-estop",
+            json!({"action": "emergency_stop"}),
+            false
+        )
+        .await,
+        GraphOutcome::Completed(_)
+    ));
+    assert!(matches!(
+        robot_action(
+            &stopped_runner,
+            "trace",
             "motion-after-estop",
             json!({"action": "motion", "linear_mm_s": 1, "angular_mdeg_s": 0, "duration_ms": 1}),
-        ))
-        .await;
-    assert_eq!(rejected_motion.state, ExecutionState::Failed);
-
-    let sent = device.sent_messages().await;
-    let commands: Vec<RobotCommand> = sent
-        .iter()
-        .map(|message| serde_json::from_slice(&message.payload).unwrap())
-        .collect();
+            true
+        )
+        .await,
+        GraphOutcome::Interrupted(Interrupt::UncertainSideEffect { .. })
+    ));
     assert_eq!(
-        commands,
-        vec![
-            RobotCommand::motion(100, 0, 250),
-            RobotCommand::EmergencyStop,
-        ]
+        stopped_device.commands().await,
+        vec![RobotCommand::EmergencyStop]
     );
+    let state = stopped_device.state.lock().await;
+    assert!(!state.moving && state.stopped);
 }
 
 #[tokio::test]
 async fn robot_lease_is_scoped_to_trusted_execution_trace() {
-    let mut device = MockDevice::new("robot");
-    device.connect().await.unwrap();
-    let device = Arc::new(device);
-    let controller = Arc::new(RobotController::new(device.clone()));
-    controller
-        .record_telemetry(RobotTelemetry::nominal())
-        .await
-        .unwrap();
-    let kernel = ExecutionKernel::with_tools(
-        vec![Arc::new(RobotTool::new(controller, "direct-call-fallback"))],
-        robot_policy(),
-    );
-    let request = |trace: &str, id: &str, arguments: serde_json::Value| {
-        ExecutionRequest::new(
-            trace,
-            "trace-scoped robot lease",
-            Action::new(
-                id,
-                ActionKind::Custom("robot_control".to_string()),
-                "robot_control",
-                arguments,
-            ),
-        )
-    };
-
-    assert_eq!(
-        kernel
-            .dispatch_confirmed(request("trace-a", "acquire", json!({"action": "acquire"})))
-            .await
-            .state,
-        ExecutionState::Succeeded
-    );
-    let wrong_trace = kernel
-        .dispatch_confirmed(request(
-            "trace-b",
-            "wrong-owner-motion",
-            json!({"action": "motion", "linear_mm_s": 1, "angular_mdeg_s": 0, "duration_ms": 100}),
-        ))
-        .await;
-    assert_eq!(wrong_trace.state, ExecutionState::Failed);
-    assert!(
-        wrong_trace
-            .error
-            .as_deref()
-            .is_some_and(|error| error.contains("lease"))
-    );
-    assert_eq!(
-        kernel
-            .dispatch_confirmed(request(
+    let arguments =
+        json!({"action": "motion", "linear_mm_s": 1, "angular_mdeg_s": 0, "duration_ms": 100});
+    for (trace, action_id, expected_writes) in [
+        ("trace-b", "wrong-owner-motion", 0),
+        ("trace-a", "owner-motion", 1),
+    ] {
+        let (device, _, runner) = simulated_runner(robot_policy()).await;
+        assert!(matches!(
+            robot_action(
+                &runner,
                 "trace-a",
-                "owner-motion",
-                json!({"action": "motion", "linear_mm_s": 1, "angular_mdeg_s": 0, "duration_ms": 100}),
-            ))
+                "acquire",
+                json!({"action": "acquire"}),
+                true
+            )
+            .await,
+            GraphOutcome::Completed(_)
+        ));
+        assert!(matches!(
+            robot_action(&runner, trace, action_id, arguments.clone(), true).await,
+            GraphOutcome::Interrupted(Interrupt::UncertainSideEffect { .. })
+        ));
+        assert_eq!(device.commands().await.len(), expected_writes);
+        let record = device
+            .store
+            .load_action(action_id, action_id)
             .await
-            .state,
-        ExecutionState::Succeeded
-    );
-    assert_eq!(device.sent_messages().await.len(), 1);
+            .unwrap()
+            .unwrap();
+        if trace == "trace-b" {
+            assert!(
+                record
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("lease"))
+            );
+        } else {
+            assert!(device.state.lock().await.moving);
+        }
+    }
 }
 
 #[tokio::test]
@@ -621,6 +925,305 @@ async fn confirmed_hard_deny_never_emits_authorized_or_started() {
 }
 
 #[tokio::test]
+async fn robot_actions_require_identity_and_cannot_bypass_graph() {
+    let mut device = MockDevice::new("robot");
+    device.connect().await.unwrap();
+    let device = Arc::new(device);
+    let controller = Arc::new(RobotController::with_host_verified_backend(
+        device.clone(),
+        RobotLimits::default(),
+        RobotControllerOptions::default(),
+        false,
+    ));
+    let too_long = "a".repeat(129);
+    for id in ["", " ", "robot\n", too_long.as_str()] {
+        assert!(RobotTool::with_host_binding(controller.clone(), "claw", id.to_string()).is_err());
+    }
+    let unbound = Arc::new(RobotTool::new(controller.clone(), "claw"));
+    assert!(unbound.physical_resource().is_none());
+    let kernel = Arc::new(ExecutionKernel::with_tools(vec![unbound], robot_policy()));
+    let store = Arc::new(MemoryCheckpointStore::default());
+    let runner = GraphRunner::new(kernel.clone(), store.clone());
+    for action in ["stop", "emergency_stop", "acquire", "motion"] {
+        let arguments =
+            json!({"action": action, "linear_mm_s": 1, "angular_mdeg_s": 0, "duration_ms": 1});
+        let request = ExecutionRequest::new(
+            "trace",
+            "identity check",
+            Action::new(
+                action,
+                ActionKind::Custom("robot_control".to_string()),
+                "robot_control",
+                arguments.clone(),
+            ),
+        );
+        assert_ne!(
+            kernel.dispatch_confirmed(request).await.state,
+            ExecutionState::Succeeded
+        );
+        assert!(matches!(
+            robot_action(&runner, "trace", action, arguments, true).await,
+            GraphOutcome::Failed(_)
+        ));
+        assert!(store.load_action(action, action).await.unwrap().is_none());
+    }
+    assert!(device.sent_messages().await.is_empty());
+
+    let bound = Arc::new(
+        RobotTool::with_host_binding(controller, "claw", "host-robot-1".to_string()).unwrap(),
+    );
+    assert_eq!(bound.physical_resource(), Some("host-robot-1"));
+    let kernel = Arc::new(ExecutionKernel::with_tools(vec![bound], robot_policy()));
+    let request = ExecutionRequest::new(
+        "trace",
+        "direct stop",
+        Action::new(
+            "direct",
+            ActionKind::Custom("robot_control".to_string()),
+            "robot_control",
+            json!({"action": "stop"}),
+        ),
+    );
+    assert_ne!(
+        kernel.dispatch_confirmed(request).await.state,
+        ExecutionState::Succeeded
+    );
+    assert!(device.sent_messages().await.is_empty());
+    let runner = GraphRunner::new(kernel, Arc::new(MemoryCheckpointStore::default()));
+    for _ in 0..2 {
+        assert!(matches!(
+            robot_action(
+                &runner,
+                "trace",
+                "legacy-stop",
+                json!({"action": "stop"}),
+                false
+            )
+            .await,
+            GraphOutcome::Interrupted(Interrupt::UncertainSideEffect { .. })
+        ));
+    }
+    assert_eq!(device.sent_messages().await.len(), 1);
+}
+
+#[tokio::test]
+async fn unknown_device_work_lifetime_rejects_before_prepared_or_write() {
+    let mut device = MockDevice::new("robot");
+    device.connect().await.unwrap();
+    let device = Arc::new(device);
+    let controller = Arc::new(RobotController::new(device.clone()));
+    let tool =
+        RobotTool::with_host_binding(controller, "claw", "host-robot-1".to_string()).unwrap();
+    let kernel = Arc::new(ExecutionKernel::with_tools(
+        vec![Arc::new(tool)],
+        robot_policy(),
+    ));
+    let store = Arc::new(MemoryCheckpointStore::default());
+    let runner = GraphRunner::new(kernel, store.clone());
+    assert!(matches!(
+        robot_action(&runner, "trace", "unknown-lifetime", json!({"action": "stop"}), false).await,
+        GraphOutcome::Failed(ref error) if error.contains("local work lifetime is unknown")
+    ));
+    assert!(
+        store
+            .load_action("unknown-lifetime", "unknown-lifetime")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(device.sent_messages().await.is_empty());
+}
+
+#[tokio::test]
+async fn invalid_or_missing_stop_ack_stays_uncertain_without_resending() {
+    for (fault, action_id) in [(1, "missing-ack"), (2, "wrong-id"), (3, "wrong-sequence")] {
+        let (device, _, runner) = simulated_runner(robot_policy()).await;
+        device.set_moving().await;
+        device.ack_fault.store(fault, Ordering::Release);
+        for _ in 0..2 {
+            assert!(matches!(
+                robot_action(
+                    &runner,
+                    "trace",
+                    action_id,
+                    json!({"action": "stop"}),
+                    false
+                )
+                .await,
+                GraphOutcome::Interrupted(Interrupt::UncertainSideEffect { .. })
+            ));
+        }
+        let action = device
+            .store
+            .load_action(action_id, action_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(action.action_id, action_id);
+        assert_eq!(action.phase, ToolActionPhase::Uncertain);
+        assert_eq!(device.commands().await, vec![RobotCommand::Stop]);
+        let state = device.state.lock().await;
+        assert!(!state.moving && state.stopped);
+    }
+}
+
+#[tokio::test]
+async fn unverified_safe_state_ack_does_not_prove_completion() {
+    let store = Arc::new(MemoryCheckpointStore::default());
+    let device = Arc::new(SimulatedRobot::new(store.clone()));
+    let controller = device.controller_with_completion(false).await;
+    let tool =
+        RobotTool::with_host_binding(controller, "claw", "host-robot-1".to_string()).unwrap();
+    assert_eq!(
+        tool.recovery_capabilities_for(&json!({"action": "stop"}))
+            .completion,
+        claw_api::ToolCompletionEvidence::Unknown
+    );
+    let kernel = Arc::new(ExecutionKernel::with_tools(
+        vec![Arc::new(tool)],
+        robot_policy(),
+    ));
+    let runner = GraphRunner::new(kernel, store);
+    device.set_moving().await;
+    assert!(matches!(
+        robot_action(
+            &runner,
+            "trace",
+            "unverified-stop",
+            json!({"action": "stop"}),
+            false
+        )
+        .await,
+        GraphOutcome::Interrupted(Interrupt::UncertainSideEffect { .. })
+    ));
+    assert_eq!(device.commands().await, vec![RobotCommand::Stop]);
+    let state = device.state.lock().await;
+    assert!(!state.moving && state.stopped);
+}
+
+#[tokio::test]
+async fn timed_out_robot_write_retains_its_work_and_resource() {
+    let store = Arc::new(MemoryCheckpointStore::default());
+    let device = Arc::new(SimulatedRobot::new(store.clone()));
+    let controller = device.controller_with_completion(false).await;
+    let alias = RobotAlias(
+        RobotTool::with_host_binding(controller.clone(), "claw", "host-robot-1".to_string())
+            .unwrap(),
+    );
+    let tool =
+        RobotTool::with_host_binding(controller, "claw", "host-robot-1".to_string()).unwrap();
+    let kernel = Arc::new(ExecutionKernel::with_tools(
+        vec![Arc::new(tool), Arc::new(alias)],
+        robot_policy(),
+    ));
+    let runner = GraphRunner::new(kernel.clone(), store.clone());
+    device.hold_write.store(true, Ordering::Release);
+    let mut limits = ResourceLimits::default();
+    limits.run.max_duration_ms = 500;
+    limits.recovery_reserved_ms = 100;
+    let budget = TaskBudget::new(limits, Instant::now()).unwrap();
+    let worker = tokio::spawn({
+        let runner = runner.clone();
+        let budget = budget.clone();
+        async move {
+            runner
+                .command_with_budget(
+                    GraphCommand::StartWithSnapshot {
+                        run_id: "blocked-stop".to_string(),
+                        thread_id: "trace".to_string(),
+                        goal: "blocked simulated stop".to_string(),
+                        action: Action::new(
+                            "blocked-stop",
+                            ActionKind::Custom("robot_control".to_string()),
+                            "robot_control",
+                            json!({"action": "stop"}),
+                        ),
+                        snapshot_fingerprint: "simulation-snapshot".to_string(),
+                    },
+                    budget,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), device.write_started.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let alias_action = GraphCommand::StartWithSnapshot {
+        run_id: "alias-acquire".to_string(),
+        thread_id: "other".to_string(),
+        goal: "shared physical resource".to_string(),
+        action: Action::new(
+            "alias-acquire",
+            ActionKind::Custom("robot_control_alias".to_string()),
+            "robot_control_alias",
+            json!({"action": "acquire"}),
+        ),
+        snapshot_fingerprint: "simulation-snapshot".to_string(),
+    };
+    let alias_outcome = runner.command(alias_action).await;
+    let alias_outcome = if matches!(
+        alias_outcome,
+        GraphOutcome::Interrupted(Interrupt::Confirmation { .. })
+    ) {
+        runner
+            .command(GraphCommand::Resume {
+                run_id: "alias-acquire".to_string(),
+                approved: true,
+            })
+            .await
+    } else {
+        alias_outcome
+    };
+    assert!(
+        matches!(alias_outcome, GraphOutcome::Failed(ref error) if error.contains("physical resource"))
+    );
+    assert!(matches!(
+        robot_action(
+            &runner,
+            "other",
+            "concurrent-stop",
+            json!({"action": "stop"}),
+            false
+        )
+        .await,
+        GraphOutcome::Failed(_)
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .unwrap()
+            .unwrap(),
+        GraphOutcome::Interrupted(_)
+    ));
+    assert!(budget.snapshot().active_work > 0);
+    assert!(device.commands().await.is_empty());
+    device.write_release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while budget.snapshot().active_work != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(device.commands().await, vec![RobotCommand::Stop]);
+    assert_eq!(kernel.recovery_status().isolated_physical_resources, 1);
+    assert!(matches!(
+        robot_action(
+            &runner,
+            "other",
+            "later-stop",
+            json!({"action": "stop"}),
+            false
+        )
+        .await,
+        GraphOutcome::Failed(_)
+    ));
+    assert_eq!(device.commands().await.len(), 1);
+}
+
+#[tokio::test]
 async fn v2_stop_without_safe_state_ack_reaches_uncertain_graph_boundary() {
     let mut device = MockDevice::new("robot");
     device.connect().await.unwrap();
@@ -646,15 +1249,19 @@ async fn v2_stop_without_safe_state_ack_reaches_uncertain_graph_boundary() {
             .unwrap(),
         ))
         .await;
-    let controller = Arc::new(RobotController::guarded(
+    let controller = Arc::new(RobotController::with_host_verified_backend(
         device.clone(),
         RobotLimits::default(),
-        SafetyEnvelope::default(),
+        RobotControllerOptions::guarded(SafetyEnvelope::default()),
+        false,
     ));
     controller.negotiate_capabilities().await.unwrap();
 
     let kernel = Arc::new(ExecutionKernel::with_tools(
-        vec![Arc::new(RobotTool::new(controller.clone(), "claw"))],
+        vec![Arc::new(
+            RobotTool::with_host_binding(controller.clone(), "claw", "host-robot-1".to_string())
+                .unwrap(),
+        )],
         robot_policy(),
     ));
     let store = Arc::new(MemoryCheckpointStore::default());
@@ -690,14 +1297,36 @@ async fn v2_stop_without_safe_state_ack_reaches_uncertain_graph_boundary() {
         .unwrap()
         .expect("uncertain action checkpoint");
     assert_eq!(action_record.phase, ToolActionPhase::Uncertain);
+    assert_eq!(action_record.run_id, run_id);
+    assert_eq!(action_record.action_id, "stop-action");
     assert_eq!(action_record.tool_name, "robot_control");
     let checkpoint = store
         .load(&run_id)
         .await
         .unwrap()
         .expect("graph checkpoint");
-    assert_eq!(checkpoint.sequence, 2);
+    assert!(checkpoint.sequence >= 2);
     assert_eq!(checkpoint.current_node, claw_runtime::NodeId::ExecuteTool);
+    assert_eq!(checkpoint.run_id, run_id);
+    assert_eq!(checkpoint.state.action.id, "stop-action");
+    assert_eq!(
+        checkpoint.state.snapshot_fingerprint.as_deref(),
+        Some("snapshot-test")
+    );
+
+    let sent_before_replay = device.sent_messages().await;
+    assert_eq!(sent_before_replay.len(), 2);
+    let handshake: serde_json::Value =
+        serde_json::from_slice(&sent_before_replay[0].payload).unwrap();
+    assert_eq!(handshake["type"], "capabilities_request");
+    assert_eq!(handshake["protocol_version"], 2);
+    let envelope: RobotCommandEnvelope =
+        serde_json::from_slice(&sent_before_replay[1].payload).unwrap();
+    assert_eq!(envelope.command_id, "stop-action");
+    assert_eq!(envelope.device_session_id, "session-1");
+    assert_eq!(envelope.sequence, 1);
+    assert_eq!(envelope.payload, RobotCommand::Stop);
+    assert_eq!(envelope.snapshot_fingerprint, "snapshot-test");
 
     let replay = runner
         .command(GraphCommand::StartWithSnapshot {
@@ -712,6 +1341,16 @@ async fn v2_stop_without_safe_state_ack_reaches_uncertain_graph_boundary() {
         replay,
         GraphOutcome::Interrupted(Interrupt::UncertainSideEffect { .. })
     ));
+    let replay_checkpoint = store.load(&run_id).await.unwrap().unwrap();
+    assert_eq!(replay_checkpoint.sequence, checkpoint.sequence);
+    assert_eq!(replay_checkpoint.current_node, checkpoint.current_node);
+    let replay_record = store
+        .load_action(&run_id, "stop-action")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay_record.phase, ToolActionPhase::Uncertain);
+    assert_eq!(replay_record.idempotency_key, action_record.idempotency_key);
 
     let diagnostics = controller.diagnostics().await;
     assert_eq!(
@@ -720,9 +1359,10 @@ async fn v2_stop_without_safe_state_ack_reaches_uncertain_graph_boundary() {
     );
     assert_eq!(diagnostics.command_attempts, 1);
     assert_eq!(diagnostics.last_ack_stage, None);
-    // One write is the capability handshake and one is the V2 stop envelope;
-    // replaying the run only returns the durable uncertainty boundary.
-    assert_eq!(device.sent_messages().await.len(), 2);
+    assert_eq!(
+        serde_json::to_value(device.sent_messages().await).unwrap(),
+        serde_json::to_value(sent_before_replay).unwrap()
+    );
 }
 
 fn stress_env_usize(name: &str, default: usize, maximum: usize) -> usize {
@@ -748,46 +1388,19 @@ async fn robot_simulation_stress() {
     let concurrency = stress_env_usize("FSQ_ROBOT_SIMULATION_CONCURRENCY", 10, 256);
     let normal_width = concurrency.min(4);
 
-    let mut device = MockDevice::new("robot");
-    device.connect().await.unwrap();
-    let device = Arc::new(device);
-    device
-        .push_response(DeviceMessage::rx(
-            serde_json::to_vec(&RobotDeviceCapabilities {
-                protocol_version: 2,
-                device_id: "robot".to_string(),
-                firmware_version: Some("stress-fw".to_string()),
-                session_id: "stress-session".to_string(),
-                supports_ack: true,
-                supports_deduplication: true,
-                supports_sequence_rejection: true,
-                supports_deadline: true,
-                supports_protective_stop_ack: true,
-                telemetry: RobotTelemetryCapabilities {
-                    actual_velocity: true,
-                    device_timestamp: true,
-                    clearance: true,
-                },
-            })
-            .unwrap(),
-        ))
-        .await;
-    let controller = Arc::new(RobotController::guarded(
-        device.clone(),
-        RobotLimits::default(),
-        SafetyEnvelope::default(),
-    ));
-    controller.negotiate_capabilities().await.unwrap();
-    // Keep the mock transport's sent-frame buffer bounded while retaining the
-    // exact physical-write count for the stress metric.
-    device.clear_sent().await;
+    let store = Arc::new(MemoryCheckpointStore::default());
+    let device = Arc::new(SimulatedRobot::new(store.clone()));
+    let controller = device.controller().await;
 
     let normal_active = Arc::new(AtomicUsize::new(0));
     let normal_peak = Arc::new(AtomicUsize::new(0));
     let normal_release = Arc::new(Semaphore::new(0));
     let kernel = Arc::new(ExecutionKernel::with_tools(
         vec![
-            Arc::new(RobotTool::new(controller, "claw")),
+            Arc::new(
+                RobotTool::with_host_binding(controller, "claw", "host-robot-1".to_string())
+                    .unwrap(),
+            ),
             Arc::new(StressNormalTool {
                 active: Arc::clone(&normal_active),
                 peak: Arc::clone(&normal_peak),
@@ -796,6 +1409,7 @@ async fn robot_simulation_stress() {
         ],
         robot_policy(),
     ));
+    let runner = Arc::new(GraphRunner::new(Arc::clone(&kernel), store));
 
     let safety_active = Arc::new(AtomicUsize::new(0));
     let safety_peak = Arc::new(AtomicUsize::new(0));
@@ -838,21 +1452,8 @@ async fn robot_simulation_stress() {
         .expect("ordinary lane did not reach its bounded peak");
 
         let action_id = format!("stop-action-{iteration}");
-        let sequence = u64::try_from(iteration + 1).expect("bounded stress sequence");
-        device
-            .push_response(DeviceMessage::rx(
-                serde_json::to_vec(&RobotAck {
-                    protocol_version: 2,
-                    command_id: action_id.clone(),
-                    device_session_id: "stress-session".to_string(),
-                    sequence,
-                    stage: RobotAckStage::SafeState,
-                    error_code: None,
-                })
-                .unwrap(),
-            ))
-            .await;
-        let safety_kernel = Arc::clone(&kernel);
+        device.set_moving().await;
+        let safety_runner = Arc::clone(&runner);
         let safety_active_for_task = Arc::clone(&safety_active);
         let safety_peak_for_task = Arc::clone(&safety_peak);
         let started_at = Instant::now();
@@ -870,21 +1471,14 @@ async fn robot_simulation_stress() {
                     Err(current) => observed = current,
                 }
             }
-            let result = safety_kernel
-                .dispatch(
-                    ExecutionRequest::new(
-                        format!("safety-trace-{iteration}"),
-                        "robot simulation protective stop",
-                        Action::new(
-                            action_id,
-                            ActionKind::Custom("robot_control".to_string()),
-                            "robot_control",
-                            json!({"action": "stop"}),
-                        ),
-                    )
-                    .with_snapshot_fingerprint("stress-snapshot"),
-                )
-                .await;
+            let result = robot_action(
+                &safety_runner,
+                &format!("safety-trace-{iteration}"),
+                &action_id,
+                json!({"action": "stop"}),
+                false,
+            )
+            .await;
             safety_active_for_task.fetch_sub(1, Ordering::AcqRel);
             result
         });
@@ -894,11 +1488,13 @@ async fn robot_simulation_stress() {
             .expect("safety task panicked");
         latencies.push(started_at.elapsed().as_secs_f64() * 1_000.0);
         commands += 1;
-        match safety_result.state {
-            ExecutionState::Succeeded => applied += 1,
-            ExecutionState::TimedOut => timeouts += 1,
-            ExecutionState::Denied | ExecutionState::Failed => rejected += 1,
+        match safety_result {
+            GraphOutcome::Completed(_) => applied += 1,
             _ => rejected += 1,
+        }
+        {
+            let state = device.state.lock().await;
+            assert!(!state.moving && state.stopped);
         }
         if normal_active.load(Ordering::Acquire) < normal_width {
             safety_starvation += 1;
@@ -919,12 +1515,13 @@ async fn robot_simulation_stress() {
             }
         }
         if (iteration + 1) % 256 == 0 {
-            physical_calls += device.sent_messages().await.len();
-            device.clear_sent().await;
+            let mut state = device.state.lock().await;
+            physical_calls += state.commands.len();
+            state.commands.clear();
         }
     }
 
-    physical_calls += device.sent_messages().await.len();
+    physical_calls += device.commands().await.len();
     let mut sorted_latencies = latencies;
     sorted_latencies.sort_by(f64::total_cmp);
     let permit_leaks = usize::from(

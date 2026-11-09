@@ -43,7 +43,18 @@ impl RobotRuntime {
             check_timeout: Duration::from_millis(config.command_timeout_ms),
             failure_threshold: 1,
         }));
-        let tool = brain.attach(&heartbeat, config.owner.clone()).await;
+        let tool = if let Some(robot_id) = &config.robot_id {
+            let tool = RobotTool::with_host_binding(
+                Arc::clone(&brain.controller),
+                config.owner.clone(),
+                robot_id.clone(),
+            )
+            .map_err(|error| RobotError::InvalidConfig(error.to_string()))?;
+            brain.register(&heartbeat).await;
+            Arc::new(tool) as Arc<dyn Tool>
+        } else {
+            brain.attach(&heartbeat, config.owner.clone()).await
+        };
         brain.start().await;
         heartbeat.start().await;
         Ok(Self {
@@ -149,7 +160,7 @@ impl RobotBrain {
         safety_envelope.safety_margin_mm = config.safety_margin_mm;
         safety_envelope.max_telemetry_age_ms = config.max_telemetry_age_ms;
         safety_envelope.max_device_timestamp_age_ms = config.max_device_timestamp_age_ms;
-        let controller = Arc::new(RobotController::with_options(
+        let controller = Arc::new(RobotController::with_host_verified_backend(
             device,
             limits,
             RobotControllerOptions {
@@ -157,6 +168,7 @@ impl RobotBrain {
                 protocol_mode: config.protocol_mode,
                 safety_envelope,
             },
+            false,
         ));
         if config.assurance_mode == RobotAssuranceMode::Guarded
             || config.protocol_mode == RobotProtocolMode::V2
@@ -319,6 +331,10 @@ impl RobotBrain {
     }
 
     pub(crate) fn validate_config(config: &RobotConfig) -> Result<(), RobotError> {
+        if let Some(robot_id) = &config.robot_id {
+            RobotTool::validate_host_robot_id(robot_id)
+                .map_err(|error| RobotError::InvalidConfig(error.to_string()))?;
+        }
         if config.owner.trim().is_empty()
             || config.max_linear_mm_s <= 0
             || config.max_angular_mdeg_s <= 0
@@ -647,6 +663,7 @@ mod tests {
                 addr: "127.0.0.1:9000".parse().unwrap(),
             },
             owner: "claw".to_string(),
+            robot_id: None,
             max_linear_mm_s: 1_000,
             max_angular_mdeg_s: 180_000,
             max_motion_duration_ms: 10_000,

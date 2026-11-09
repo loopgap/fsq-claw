@@ -6,7 +6,10 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use claw_api::{ChatRequest, ClawError, Message, Provider, Response, Result as ClawResult, Role};
+use claw_api::{
+    ChatRequest, ClawError, Message, Provider, ResourceLimits, Response, Result as ClawResult,
+    Role, TaskBudget,
+};
 use claw_runtime::agent::{Agent, AgentConfig};
 use claw_runtime::checkpoint::{
     AGENT_CHECKPOINT_VERSION, AgentCheckpoint, AgentCheckpointPhase, CheckpointManager,
@@ -255,6 +258,10 @@ async fn checkpoint_save_load_resume_cycle() {
 async fn agent_process_with_trace_resumes_matching_checkpoint() {
     let mgr = Arc::new(CheckpointManager::new("sqlite::memory:").await.unwrap());
     let trace_id = "agent:agent-1:session:session-a";
+    let original_budget = TaskBudget::new(ResourceLimits::default(), std::time::Instant::now())
+        .expect("the original task budget should be valid");
+    original_budget.charge_provider().unwrap();
+    let original_deadline = original_budget.checkpoint().unwrap().deadline_utc;
     mgr.save(&AgentCheckpoint {
         version: AGENT_CHECKPOINT_VERSION,
         trace_id: trace_id.into(),
@@ -276,12 +283,12 @@ async fn agent_process_with_trace_resumes_matching_checkpoint() {
                 tool_calls: None,
             },
         ],
-        iteration: 0,
+        iteration: 1,
         tool_calls_received: 0,
         phase: AgentCheckpointPhase::BeforeProvider,
         pending_tool_calls: Vec::new(),
         final_response: None,
-        saved_at: "2026-01-01T00:00:00Z".into(),
+        saved_at: chrono::Utc::now().to_rfc3339(),
         estimated_tokens: 100,
     })
     .await
@@ -296,13 +303,31 @@ async fn agent_process_with_trace_resumes_matching_checkpoint() {
         max_iterations: 3,
         ..Default::default()
     };
-    let mut agent = Agent::new(provider, vec![], config).with_checkpoint(Arc::clone(&mgr));
+    let mut missing_budget =
+        Agent::new(provider.clone(), vec![], config.clone()).with_checkpoint(Arc::clone(&mgr));
+    let error = missing_budget
+        .process_with_trace(trace_id, "resume this")
+        .await
+        .expect_err("an interrupted checkpoint must not invent its original budget");
+    assert!(
+        error
+            .to_string()
+            .contains("requires the original task budget")
+    );
+    assert!(seen_messages.lock().unwrap().is_empty());
+
+    let mut agent = Agent::new(provider, vec![], config)
+        .with_checkpoint(Arc::clone(&mgr))
+        .with_task_budget(original_budget.clone());
 
     let response = agent
         .process_with_trace(trace_id, "resume this")
         .await
         .unwrap();
     assert_eq!(response, "resumed");
+    let resumed_budget = original_budget.checkpoint().unwrap();
+    assert_eq!(resumed_budget.deadline_utc, original_deadline);
+    assert_eq!(resumed_budget.usage.provider_calls, 2);
 
     {
         let request_messages = seen_messages.lock().unwrap();

@@ -5,7 +5,7 @@ RUN --mount=type=cache,target=/var/cache/apt rm -f /etc/apt/apt.conf.d/docker-cl
     && apt-get update \
     && for attempt in 1 2 3; do \
         apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends \
-            ca-certificates gcc libc6-dev make gcc-aarch64-linux-gnu libc6-dev-arm64-cross pkg-config && break; \
+            ca-certificates gcc libc6-dev make gcc-aarch64-linux-gnu libc6-dev-arm64-cross pkg-config qemu-user && break; \
         [ "$attempt" -lt 3 ] || exit 1; \
     done \
     && rm -rf /var/lib/apt/lists/*

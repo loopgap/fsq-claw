@@ -3356,6 +3356,26 @@ mod tests {
                 Ok("tool executed successfully".to_string())
             }
         }
+
+        fn semantics(&self) -> claw_api::ToolSemantics {
+            claw_api::ToolSemantics {
+                read_only: true,
+                idempotent: true,
+                destructive: false,
+                external_side_effect: false,
+                safety_action: false,
+            }
+        }
+
+        fn recovery_capabilities_for(
+            &self,
+            _arguments: &serde_json::Value,
+        ) -> claw_api::ToolRecoveryCapabilities {
+            claw_api::ToolRecoveryCapabilities {
+                local_work: claw_api::ToolLocalWorkLifetime::FutureOwnsWork,
+                ..Default::default()
+            }
+        }
     }
 
     fn make_app_with_mock_tool(name: &'static str, should_fail: bool) -> App {
@@ -3792,6 +3812,7 @@ mod tests {
             agent_id: "agent-original".to_string(),
             snapshot_fingerprint: "sha256:original".to_string(),
             replay: false,
+            dedupe_expires_at: None,
         };
         let snapshot = |state, sequence, error| claw_api::RunSnapshot {
             thread_id: accepted.thread_id.clone(),
@@ -3944,6 +3965,7 @@ mod tests {
             agent_id: "agent-cancel".to_string(),
             snapshot_fingerprint: "sha256:cancel".to_string(),
             replay: false,
+            dedupe_expires_at: None,
         };
         let runtime_event = |sequence, state, kind| claw_api::RuntimeEvent {
             thread_id: accepted.thread_id.clone(),
@@ -4056,6 +4078,7 @@ mod tests {
             agent_id: "agent-operator".to_string(),
             snapshot_fingerprint: "sha256:operator".to_string(),
             replay: false,
+            dedupe_expires_at: None,
         };
         let snapshot = |state| claw_api::RunSnapshot {
             thread_id: accepted.thread_id.clone(),

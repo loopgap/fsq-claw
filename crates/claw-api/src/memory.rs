@@ -22,6 +22,18 @@ pub struct MemoryMetadata {
     pub importance: f32,
 }
 
+/// Observed capacity of a memory backend, when it can report one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryCapacityStatus {
+    pub entries: usize,
+    pub max_entries: usize,
+    pub can_add: bool,
+    pub page_count: u64,
+    pub page_size: u64,
+    pub free_pages: u64,
+    pub max_pages: u64,
+}
+
 /// Search result
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
@@ -32,8 +44,35 @@ pub struct SearchResult {
 /// Trait for memory systems
 #[async_trait]
 pub trait Memory: Send + Sync {
+    /// Return observed capacity, or `None` when the backend cannot report it.
+    async fn capacity_status(&self) -> Result<Option<MemoryCapacityStatus>> {
+        Ok(None)
+    }
+
+    /// Count a skipped automatic save, or return `None` when unsupported.
+    fn record_capacity_skip(&self) -> Option<u64> {
+        None
+    }
+
     /// Store a memory entry
     async fn store(&self, content: String, metadata: MemoryMetadata) -> Result<String>;
+
+    /// Store an entry on behalf of an existing request.
+    ///
+    /// Backends that account durable writes to request storage must override
+    /// this method and use the original `trace_id` for that accounting.
+    /// Other backends retain the behavior of `store` by default. An
+    /// implementation that detaches work must move `work` to that worker.
+    async fn store_for_request(
+        &self,
+        _trace_id: &str,
+        content: String,
+        metadata: MemoryMetadata,
+        work: Option<crate::WorkReservation>,
+    ) -> Result<String> {
+        let _work = work;
+        self.store(content, metadata).await
+    }
 
     /// Search for similar memories
     async fn search(&self, query: String, limit: usize) -> Result<Vec<SearchResult>>;

@@ -1,5 +1,6 @@
 //! Read-only access to Microduck's local robotd health endpoint.
 
+use claw_api::microduck::{HEALTH_METHOD, MAX_HEALTH_FRAME_BYTES};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -8,10 +9,6 @@ use crate::DeviceError;
 
 /// Default socket on a Microduck. The simulator uses a socket in its state directory.
 pub const ROBOTD_SOCKET: &str = "/run/robotd.sock";
-
-// One request per connection, so the ID is scoped to that connection.
-const HEALTH_REQUEST: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"robot.health\"}\n";
-const MAX_HEALTH_FRAME_BYTES: usize = 16 * 1024;
 
 /// Health reported by robotd for its update health check.
 #[derive(Debug, Deserialize, PartialEq)]
@@ -47,10 +44,14 @@ pub async fn read_health(
     .map_err(|_| DeviceError::TimedOut(timeout))?
 }
 
-async fn exchange_health(
+/// Send one fixed, read-only health request on an already connected stream.
+/// The caller owns the deadline and must use a fresh stream with no pending request.
+pub async fn exchange_health(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
 ) -> Result<RobotHealth, DeviceError> {
-    stream.write_all(HEALTH_REQUEST).await?;
+    // One request per connection, so the ID is scoped to that connection.
+    let request = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{HEALTH_METHOD}\"}}\n");
+    stream.write_all(request.as_bytes()).await?;
     let mut reader =
         BufReader::with_capacity(1024, stream).take((MAX_HEALTH_FRAME_BYTES + 1) as u64);
     let mut frame = Vec::new();

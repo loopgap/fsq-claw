@@ -27,16 +27,374 @@ use async_trait::async_trait;
 use claw_api::{ClawError, ContentPart, Message, ToolCall};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
-use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{Connection, SqlitePool};
+use std::fs::File;
 #[cfg(windows)]
 use std::path::Path;
-#[cfg(any(windows, test))]
 use std::path::PathBuf;
-use tokio::sync::Mutex;
+use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
 
-use crate::{CheckpointStore, GraphCheckpoint, GraphStep, NodeId, RunStatus, ToolActionRecord};
+use crate::file_lock::{FileLock, LockKind};
+use crate::{
+    CheckpointStore, GraphCheckpoint, GraphOwner, GraphStep, GraphWriteGuard, NodeId, RunStatus,
+    ToolActionPhase, ToolActionRecord,
+};
+
+type StoredGraphRow = (Option<String>, Option<String>, Vec<u8>);
+
+#[derive(Clone, Copy)]
+pub(crate) struct CollectionBudget {
+    pub graphs: usize,
+    pub steps: usize,
+    pub actions: usize,
+    pub bytes: usize,
+}
+
+/// Keep the existing maintenance and per-run locks alive for a detached writer.
+pub(crate) struct GraphCollectionGuards {
+    _operation: Arc<File>,
+    _maintenance: Arc<crate::file_lock::MaintenanceGuard>,
+    _runs: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl GraphCollectionGuards {
+    pub(crate) fn new(
+        operation: Arc<File>,
+        maintenance: Arc<crate::file_lock::MaintenanceGuard>,
+        runs: Vec<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Self {
+        Self {
+            _operation: operation,
+            _maintenance: maintenance,
+            _runs: runs,
+        }
+    }
+}
+
+enum GraphTransactionOutcome<T> {
+    Committed(T),
+    RolledBack(Result<T, ClawError>),
+    Uncertain(ClawError),
+}
+
+impl<T> GraphTransactionOutcome<T> {
+    fn into_result(self) -> Result<T, ClawError> {
+        match self {
+            Self::Committed(value) => Ok(value),
+            Self::RolledBack(result) => result,
+            Self::Uncertain(error) => Err(error),
+        }
+    }
+}
+
+async fn finish_collection_transaction(
+    transaction: sqlx::Transaction<'_, sqlx::Sqlite>,
+    result: Result<(bool, bool), ClawError>,
+) -> GraphTransactionOutcome<bool> {
+    match result {
+        Ok((value, true)) => match transaction.commit().await {
+            Ok(()) => GraphTransactionOutcome::Committed(value),
+            Err(error) => {
+                GraphTransactionOutcome::Uncertain(ClawError::Database(error.to_string()))
+            }
+        },
+        Ok((value, false)) => match transaction.rollback().await {
+            Ok(()) => GraphTransactionOutcome::RolledBack(Ok(value)),
+            Err(error) => {
+                GraphTransactionOutcome::Uncertain(ClawError::Database(error.to_string()))
+            }
+        },
+        Err(error) => match transaction.rollback().await {
+            Ok(()) => GraphTransactionOutcome::RolledBack(Err(error)),
+            Err(rollback) => GraphTransactionOutcome::Uncertain(ClawError::Execution(format!(
+                "{error}; graph collection rollback failed: {rollback}"
+            ))),
+        },
+    }
+}
+
+async fn finish_graph_transaction<T>(
+    transaction: sqlx::Transaction<'_, sqlx::Sqlite>,
+    result: Result<T, ClawError>,
+) -> GraphTransactionOutcome<T> {
+    match result {
+        Ok(value) => match transaction.commit().await {
+            Ok(()) => GraphTransactionOutcome::Committed(value),
+            Err(error) => {
+                GraphTransactionOutcome::Uncertain(ClawError::Database(error.to_string()))
+            }
+        },
+        Err(error) => match transaction.rollback().await {
+            Ok(()) => GraphTransactionOutcome::RolledBack(Err(error)),
+            Err(rollback) => GraphTransactionOutcome::Uncertain(ClawError::Execution(format!(
+                "{error}; graph rollback failed: {rollback}"
+            ))),
+        },
+    }
+}
+
+async fn settle_graph_transaction<T>(
+    connection: claw_memory::sqlite::ManagedWalConnection,
+    outcome: GraphTransactionOutcome<T>,
+) -> Result<T, ClawError> {
+    use claw_memory::sqlite::ManagedWalOutcome;
+    match outcome {
+        GraphTransactionOutcome::Committed(value) => {
+            connection.finish(ManagedWalOutcome::Committed).await?;
+            Ok(value)
+        }
+        GraphTransactionOutcome::RolledBack(result) => {
+            connection.finish(ManagedWalOutcome::RolledBack).await?;
+            result
+        }
+        GraphTransactionOutcome::Uncertain(error) => Err(connection.discard(error).await),
+    }
+}
+
+/// A bounded page of actions that may still own an execution resource.
+pub(crate) struct PendingActionPage {
+    pub records: Vec<(GraphCheckpoint, ToolActionRecord)>,
+    pub next_cursor: Option<(String, String)>,
+    pub has_more: bool,
+}
+
+impl CollectionBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            graphs: 16,
+            steps: 256,
+            actions: 256,
+            bytes: 1024 * 1024,
+        }
+    }
+
+    pub(crate) fn consume_bytes(&mut self, bytes: usize) -> bool {
+        if bytes > self.bytes {
+            return false;
+        }
+        self.bytes -= bytes;
+        true
+    }
+}
+
+async fn with_graph_reservation<T>(
+    limiter: Option<&dyn claw_api::storage_budget::StorageLimiter>,
+    payload_bytes: usize,
+    recovery: bool,
+    database_growth: bool,
+    operation: impl std::future::Future<Output = Result<T, ClawError>>,
+) -> Result<T, ClawError> {
+    use claw_api::storage_budget::with_storage_reservation;
+    let demands = graph_storage_demands(payload_bytes, recovery, database_growth);
+    with_storage_reservation(limiter, &demands, operation).await
+}
+
+fn graph_storage_demands(
+    payload_bytes: usize,
+    recovery: bool,
+    database_growth: bool,
+) -> Vec<claw_api::storage_budget::StorageDemand> {
+    use claw_api::storage_budget::{StorageClass, StorageDemand};
+    let payload = u64::try_from(payload_bytes).unwrap_or(u64::MAX);
+    let mut demands = Vec::with_capacity(2);
+    if database_growth {
+        demands.push(StorageDemand {
+            class: StorageClass::GraphDatabase,
+            bytes: payload.saturating_mul(4).saturating_add(256 * 1024),
+        });
+    }
+    demands.push(StorageDemand {
+        class: if recovery {
+            StorageClass::GraphWalRecovery
+        } else {
+            StorageClass::GraphWal
+        },
+        bytes: payload.saturating_mul(8).saturating_add(512 * 1024),
+    });
+    demands
+}
+
+fn managed_graph_collection_demands(
+    transaction_growth_bytes: Option<u64>,
+) -> Result<[claw_api::storage_budget::StorageDemand; 1], ClawError> {
+    use claw_api::storage_budget::{StorageClass, StorageDemand};
+    let bytes = transaction_growth_bytes
+        .filter(|bytes| *bytes != 0)
+        .ok_or_else(|| {
+            ClawError::Execution("managed graph transaction WAL limit is unavailable".to_string())
+        })?;
+    Ok([StorageDemand {
+        class: StorageClass::GraphWalRecovery,
+        bytes,
+    }])
+}
+
+async fn reserve_managed_graph_request(
+    limiter: &dyn claw_api::storage_budget::StorageLimiter,
+    trace_id: &str,
+    payload_bytes: usize,
+    recovery: bool,
+    database_growth: bool,
+) -> Result<claw_memory::sqlite::ManagedWalReservation, ClawError> {
+    use claw_api::storage_budget::{RequestWalTail, StorageClass, WalDatabase};
+    let demands = graph_storage_demands(payload_bytes, recovery, database_growth);
+    let storage = if recovery {
+        let wal_bytes = demands
+            .iter()
+            .find(|demand| demand.class == StorageClass::GraphWalRecovery)
+            .ok_or_else(|| ClawError::Execution("graph WAL demand is unavailable".to_string()))?
+            .bytes;
+        let non_wal: Vec<_> = demands
+            .iter()
+            .copied()
+            .filter(|demand| demand.class != StorageClass::GraphWalRecovery)
+            .collect();
+        limiter
+            .consume_request_tail_and_write(
+                trace_id,
+                RequestWalTail {
+                    memory_bytes: 0,
+                    graph_bytes: wal_bytes,
+                },
+                &non_wal,
+            )
+            .await?
+    } else {
+        limiter.reserve_request_write(trace_id, &demands).await?
+    };
+    claw_memory::sqlite::ManagedWalReservation::new(storage, WalDatabase::Graph, Some(trace_id))
+        .await
+}
+
+async fn lock_managed_checkpoint(
+    operation_lock: Option<FileLock>,
+    gate: Arc<Mutex<()>>,
+    reservation: &mut claw_memory::sqlite::ManagedWalReservation,
+) -> Result<(Option<File>, tokio::sync::OwnedMutexGuard<()>), ClawError> {
+    let operation = match operation_lock {
+        Some(lock) => match lock.shared().await {
+            Ok(operation) => Some(operation),
+            Err(error) => {
+                reservation.finish_unbound()?;
+                reservation
+                    .settle(claw_memory::sqlite::ManagedWalOutcome::RolledBack)
+                    .await?;
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+    Ok((operation, gate.lock_owned().await))
+}
+
+enum CheckpointWriteFailure {
+    NotStarted(ClawError),
+    Unknown(ClawError),
+}
+
+struct CheckpointWaitGuard {
+    work: claw_api::WorkReservation,
+    finished: bool,
+}
+
+impl Drop for CheckpointWaitGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.work.mark_retained();
+        }
+    }
+}
+
+struct ManagedCheckpointStartup {
+    schema: ManagedCheckpointSchema,
+    startup: Box<dyn claw_api::storage_budget::StorageReservation>,
+}
+
+struct ManagedCheckpointSchema {
+    limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+    wal_vfs: claw_memory::sqlite_vfs::WalVfsDatabase,
+    transaction_growth_bytes: u64,
+}
+
+async fn checkpoint_schema_statement(
+    pool: &SqlitePool,
+    managed: Option<&ManagedCheckpointSchema>,
+    statement: &'static str,
+) -> Result<(), ClawError> {
+    if let Some(managed) = managed {
+        claw_memory::sqlite::execute_managed_schema_statement(
+            pool.clone(),
+            managed.wal_vfs.clone(),
+            Arc::clone(&managed.limiter),
+            claw_api::storage_budget::WalDatabase::Graph,
+            managed.transaction_growth_bytes,
+            statement,
+        )
+        .await
+    } else {
+        sqlx::query(statement)
+            .execute(pool)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        Ok(())
+    }
+}
+
+fn completed_lock_remaining(
+    budget: &claw_api::TaskBudget,
+    cancellation: Option<&watch::Receiver<bool>>,
+) -> Result<Duration, ClawError> {
+    if budget.is_cancelled() || cancellation.is_some_and(|signal| *signal.borrow()) {
+        return Err(ClawError::Agent("run cancelled".to_string()));
+    }
+    let remaining = budget.remaining(claw_api::BudgetPhase::Recovery);
+    if remaining.is_zero() {
+        return Err(ClawError::ResourceLimit(
+            "checkpoint lock deadline expired".to_string(),
+        ));
+    }
+    Ok(remaining)
+}
+
+fn request_checkpoint_ready(
+    budget: &claw_api::TaskBudget,
+    cancellation: Option<&watch::Receiver<bool>>,
+    completed: bool,
+) -> Result<(), ClawError> {
+    if completed {
+        return completed_lock_remaining(budget, cancellation).map(|_| ());
+    }
+    if budget.is_cancelled() || cancellation.is_some_and(|signal| *signal.borrow()) {
+        return Err(ClawError::Agent("run cancelled".to_string()));
+    }
+    if budget.remaining(claw_api::BudgetPhase::Ordinary).is_zero() {
+        return Err(ClawError::ResourceLimit(
+            "checkpoint deadline expired".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn wait_completed_cancellation(cancellation: &mut Option<watch::Receiver<bool>>) {
+    loop {
+        match cancellation.as_mut() {
+            Some(signal) => {
+                if *signal.borrow_and_update() {
+                    return;
+                }
+                if signal.changed().await.is_err() {
+                    *cancellation = None;
+                }
+            }
+            None => std::future::pending::<()>().await,
+        }
+    }
+}
 
 // Note: We use JSON for checkpoint serialization rather than MessagePack (rmp-serde)
 // because Message's `#[serde(skip_serializing_if = "Option::is_none")]` causes
@@ -46,12 +404,6 @@ use crate::{CheckpointStore, GraphCheckpoint, GraphStep, NodeId, RunStatus, Tool
 
 /// Current durable schema for agent-loop checkpoints.
 pub const AGENT_CHECKPOINT_VERSION: u32 = 4;
-
-/// Unacknowledged completion receipts are bounded so an abandoned host cannot
-/// grow the checkpoint database forever. Hosts should acknowledge immediately
-/// after they have durably stored or displayed the response.
-const MAX_COMPLETED_TOMBSTONES: i64 = 128;
-const COMPLETED_TOMBSTONE_TTL: &str = "-7 days";
 const RECOVERY_DISCOVERY_LIMIT: i64 = 256;
 
 const fn legacy_checkpoint_version() -> u32 {
@@ -151,9 +503,15 @@ pub struct CheckpointDelta {
 /// fully committed.
 pub struct CheckpointManager {
     pool: SqlitePool,
+    lifecycle_guard: Mutex<Option<Arc<File>>>,
+    operation_lock: Option<FileLock>,
     #[cfg(windows)]
     database_path: Option<PathBuf>,
-    write_gate: Mutex<()>,
+    write_gate: Arc<Mutex<()>>,
+    storage_limiter: OnceLock<Arc<dyn claw_api::storage_budget::StorageLimiter>>,
+    wal_vfs: OnceLock<claw_memory::sqlite_vfs::WalVfsDatabase>,
+    #[cfg(test)]
+    completed_lock_contention: tokio::sync::Notify,
 }
 
 impl CheckpointManager {
@@ -163,11 +521,461 @@ impl CheckpointManager {
     ///
     /// Returns `ClawError::Database` if connection or schema init fails.
     pub async fn new(database_url: &str) -> Result<Self, ClawError> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(2) // minimal pool for checkpoint-only usage
-            .connect(database_url)
+        let database_path = database_path_from_url(database_url);
+        let options = SqliteConnectOptions::from_str(database_url)
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        Self::open_with_options(options, database_path, None, None).await
+    }
+
+    async fn open_path_with_limits(
+        path: &std::path::Path,
+        limits: &claw_api::budget::StorageLimits,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+    ) -> Result<Self, ClawError> {
+        limits.validate().map_err(ClawError::Config)?;
+        let options = claw_memory::sqlite::with_sqlite_lifetime_guard(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true),
+            "__claw_storage_writer_lifetime",
+            limiter,
+        );
+        Self::open_with_options(
+            options,
+            Some(path.to_path_buf()),
+            Some(limits.graph_db_bytes),
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_path_with_limits_and_limiter(
+        path: &std::path::Path,
+        limits: &claw_api::budget::StorageLimits,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+    ) -> Result<Self, ClawError> {
+        use claw_api::storage_budget::{StorageClass, StorageDemand};
+        let mut reservation = limiter
+            .reserve(&[
+                StorageDemand {
+                    class: StorageClass::GraphDatabase,
+                    bytes: 1024 * 1024,
+                },
+                StorageDemand {
+                    class: StorageClass::GraphWal,
+                    bytes: 1024 * 1024,
+                },
+            ])
+            .await?;
+        match Self::open_path_with_limits(path, limits, Arc::clone(&limiter)).await {
+            Ok(manager) => {
+                manager.bind_storage_limiter(limiter)?;
+                if let Err(error) =
+                    claw_api::storage_budget::commit_storage_reservation(reservation.as_mut()).await
+                {
+                    manager.close().await;
+                    return Err(error);
+                }
+                Ok(manager)
+            }
+            Err(error) => {
+                reservation.release().await?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Managed-VFS checkpoint constructor variant: opens through the private
+    /// sqlite_vfs with a limiter reservation. Production wiring uses
+    /// `open_path_with_limits_and_limiter`; this variant is exercised by the
+    /// managed-storage tests until a production switch lands.
+    #[cfg(test)]
+    pub(crate) async fn open_with_managed_storage(
+        path: &std::path::Path,
+        limits: &claw_api::budget::StorageLimits,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+        wal_vfs: claw_memory::sqlite_vfs::WalVfsDatabase,
+    ) -> Result<Self, ClawError> {
+        use claw_api::storage_budget::{StorageClass, StorageDemand};
+        limits.validate().map_err(ClawError::Config)?;
+        let path = path.to_path_buf();
+        let limits = *limits;
+        tokio::spawn(async move {
+            let startup = limiter
+                .reserve(&[StorageDemand {
+                    class: StorageClass::GraphDatabase,
+                    bytes: 1024 * 1024,
+                }])
+                .await?;
+            let options = claw_memory::sqlite::with_sqlite_lifetime_guard(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true),
+                "__claw_storage_writer_lifetime",
+                Arc::clone(&limiter),
+            );
+            let options = wal_vfs.options(options);
+            let managed = ManagedCheckpointStartup {
+                schema: ManagedCheckpointSchema {
+                    limiter,
+                    wal_vfs,
+                    transaction_growth_bytes: limits.wal_transaction_growth_bytes,
+                },
+                startup,
+            };
+            Self::open_with_options(
+                options,
+                Some(path),
+                Some(limits.graph_db_bytes),
+                Some(managed),
+            )
+            .await
+        })
+        .await
+        .map_err(|error| {
+            ClawError::Execution(format!("checkpoint startup worker failed: {error}"))
+        })?
+    }
+
+    /// Share the bounded graph pool with the node checkpoint store.
+    pub(crate) fn shared_pool(&self) -> SqlitePool {
+        self.pool.clone()
+    }
+
+    pub(crate) fn runtime_wal_vfs(&self) -> Option<claw_memory::sqlite_vfs::WalVfsDatabase> {
+        self.wal_vfs.get().cloned()
+    }
+
+    /// Hold the existing graph operation lock until the caller releases the
+    /// original request tail. A successful snapshot alone is not sufficient:
+    /// a new graph could otherwise publish Prepared after the snapshot.
+    pub(crate) async fn verify_owner_has_no_recovery(
+        &self,
+        owner: &GraphOwner,
+    ) -> Result<File, ClawError> {
+        let fields = [
+            owner.namespace.as_str(),
+            owner.thread_id.as_str(),
+            owner.request_id.as_str(),
+            owner.trace_id.as_str(),
+        ];
+        if fields
+            .iter()
+            .any(|field| field.is_empty() || field.len() > 256 * 1024)
+            || fields.iter().map(|field| field.len()).sum::<usize>() > 1024 * 1024
+        {
+            return Err(ClawError::ResourceLimit(
+                "graph owner is empty or exceeds the storage limits".to_string(),
+            ));
+        }
+        let lock = self.operation_lock.as_ref().ok_or_else(|| {
+            ClawError::Execution("graph operation lock is unavailable".to_string())
+        })?;
+        let operation = lock.try_exclusive().await?.ok_or_else(|| ClawError::Busy {
+            scope: "graph_operation_lock".to_string(),
+            limit: 1,
+            active: 1,
+        })?;
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        Self::verify_owner_graph_snapshot(&mut transaction, owner).await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        Ok(operation)
+    }
+
+    async fn verify_owner_graph_snapshot(
+        connection: &mut sqlx::SqliteConnection,
+        owner: &GraphOwner,
+    ) -> Result<(), ClawError> {
+        // Each lookup returns only one bounded identifier. The owner index is
+        // ordered by rowid within its fixed namespace and trace; the second
+        // pass uses the run_id primary key to catch missing or mismatched owner
+        // columns. Both passes share the caller's SQLite read snapshot.
+        let mut after_rowid: Option<i64> = None;
+        loop {
+            let row: Option<(i64, Option<i64>)> = match after_rowid {
+                Some(cursor) => sqlx::query_as(
+                    "SELECT rowid, length(CAST(run_id AS BLOB)) FROM graph_runs INDEXED BY idx_graph_runs_owner WHERE owner_namespace = ? AND owner_trace_id = ? AND rowid > ? ORDER BY rowid LIMIT 1",
+                ).bind(&owner.namespace).bind(&owner.trace_id).bind(cursor).fetch_optional(&mut *connection).await,
+                None => sqlx::query_as(
+                    "SELECT rowid, length(CAST(run_id AS BLOB)) FROM graph_runs INDEXED BY idx_graph_runs_owner WHERE owner_namespace = ? AND owner_trace_id = ? ORDER BY rowid LIMIT 1",
+                ).bind(&owner.namespace).bind(&owner.trace_id).fetch_optional(&mut *connection).await,
+            }.map_err(|error| ClawError::Database(error.to_string()))?;
+            let Some((rowid, length)) = row else { break };
+            let length = length.ok_or_else(|| {
+                ClawError::Execution("owned graph run ID is unavailable".to_string())
+            })?;
+            if !(1..=262_144).contains(&length) {
+                return Err(ClawError::ResourceLimit(
+                    "owned graph run ID exceeds the bounded check".to_string(),
+                ));
+            }
+            let (run_id,): (String,) =
+                sqlx::query_as("SELECT run_id FROM graph_runs WHERE rowid = ?")
+                    .bind(rowid)
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            Self::verify_owner_graph_candidate(connection, owner, &run_id).await?;
+            after_rowid = Some(rowid);
+        }
+
+        let lower = format!("agent:{}:tool:", owner.trace_id);
+        let upper = format!("agent:{}:tool;", owner.trace_id);
+        let mut after_run_id: Option<String> = None;
+        loop {
+            let row: Option<(i64, Option<i64>)> = match &after_run_id {
+                Some(cursor) => sqlx::query_as(
+                    "SELECT rowid, length(CAST(run_id AS BLOB)) FROM graph_runs WHERE run_id >= ? AND run_id < ? AND run_id > ? ORDER BY run_id LIMIT 1",
+                ).bind(&lower).bind(&upper).bind(cursor).fetch_optional(&mut *connection).await,
+                None => sqlx::query_as(
+                    "SELECT rowid, length(CAST(run_id AS BLOB)) FROM graph_runs WHERE run_id >= ? AND run_id < ? ORDER BY run_id LIMIT 1",
+                ).bind(&lower).bind(&upper).fetch_optional(&mut *connection).await,
+            }.map_err(|error| ClawError::Database(error.to_string()))?;
+            let Some((rowid, length)) = row else { break };
+            let length = length
+                .ok_or_else(|| ClawError::Execution("graph run ID is unavailable".to_string()))?;
+            if !(1..=262_144).contains(&length) {
+                return Err(ClawError::ResourceLimit(
+                    "graph run ID exceeds the bounded check".to_string(),
+                ));
+            }
+            let (run_id,): (String,) =
+                sqlx::query_as("SELECT run_id FROM graph_runs WHERE rowid = ?")
+                    .bind(rowid)
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            Self::verify_owner_graph_candidate(connection, owner, &run_id).await?;
+            after_run_id = Some(run_id);
+        }
+        Ok(())
+    }
+
+    async fn verify_owner_graph_candidate(
+        connection: &mut sqlx::SqliteConnection,
+        owner: &GraphOwner,
+        run_id: &str,
+    ) -> Result<(), ClawError> {
+        let mut budget = CollectionBudget::new();
+        if !budget.consume_bytes(run_id.len()) {
+            return Err(ClawError::ResourceLimit(
+                "graph run ID exceeds the bounded check".to_string(),
+            ));
+        }
+        let (namespace_len, trace_len, graph_len): (Option<i64>, Option<i64>, i64) =
+            sqlx::query_as("SELECT length(CAST(owner_namespace AS BLOB)), length(CAST(owner_trace_id AS BLOB)), length(data) FROM graph_runs WHERE run_id = ?")
+                .bind(run_id).fetch_one(&mut *connection).await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+        let (Some(namespace_len), Some(trace_len)) = (namespace_len, trace_len) else {
+            return Err(ClawError::Execution(
+                "graph request ownership is unavailable".to_string(),
+            ));
+        };
+        if [namespace_len, trace_len, graph_len]
+            .into_iter()
+            .any(|length| !(0..=262_144).contains(&length))
+        {
+            return Err(ClawError::ResourceLimit(
+                "graph ownership or checkpoint exceeds 256 KiB".to_string(),
+            ));
+        }
+        let bytes = usize::try_from(namespace_len + trace_len + graph_len)
+            .map_err(|_| ClawError::Serialization("invalid graph checkpoint size".to_string()))?;
+        if !budget.consume_bytes(bytes) {
+            return Err(ClawError::ResourceLimit(
+                "owned graphs exceed the bounded check".to_string(),
+            ));
+        }
+        let (namespace, trace, data): (String, String, Vec<u8>) = sqlx::query_as(
+            "SELECT owner_namespace, owner_trace_id, data FROM graph_runs WHERE run_id = ?",
+        )
+        .bind(run_id)
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(|error| ClawError::Database(error.to_string()))?;
+        let graph: GraphCheckpoint = serde_json::from_slice(&data)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        let stored_owner = graph.owner.as_ref().ok_or_else(|| {
+            ClawError::Execution("graph request ownership is unavailable".to_string())
+        })?;
+        if stored_owner.namespace.is_empty()
+            || stored_owner.thread_id.is_empty()
+            || stored_owner.request_id.is_empty()
+            || stored_owner.trace_id.is_empty()
+            || graph.state.action.id.is_empty()
+            || namespace != stored_owner.namespace
+            || trace != stored_owner.trace_id
+            || graph.run_id != run_id
+            || graph.thread_id != stored_owner.trace_id
+            || run_id
+                != format!(
+                    "agent:{}:tool:{}",
+                    stored_owner.trace_id, graph.state.action.id
+                )
+        {
+            return Err(ClawError::Execution(
+                "graph identity or owner index does not match".to_string(),
+            ));
+        }
+        if stored_owner != owner {
+            // A different trace can contain the target prefix. Ignore it
+            // only after its own index, complete owner and run ID agree.
+            if stored_owner.trace_id == owner.trace_id {
+                return Err(ClawError::Execution(
+                    "graph owner does not match the request".to_string(),
+                ));
+            }
+            return Ok(());
+        }
+        if graph.status != RunStatus::Completed
+            || graph.current_node != NodeId::Complete
+            || graph.interrupt.is_some()
+            || graph.collected
+        {
+            return Err(ClawError::Execution(
+                "graph requires recovery or is unavailable".to_string(),
+            ));
+        }
+        let actions: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT length(CAST(action_id AS BLOB)), length(data) FROM tool_actions WHERE run_id = ? LIMIT 2",
+        ).bind(run_id).fetch_all(&mut *connection).await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let [(action_id_len, action_len)] = actions.as_slice() else {
+            return Err(ClawError::Execution(
+                "graph action is missing or ambiguous".to_string(),
+            ));
+        };
+        let step: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT sequence, length(data) FROM graph_steps WHERE run_id = ? ORDER BY sequence DESC LIMIT 1",
+        ).bind(run_id).fetch_optional(&mut *connection).await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let (sequence, step_len) =
+            step.ok_or_else(|| ClawError::Execution("graph terminal step is missing".to_string()))?;
+        if [*action_id_len, *action_len, step_len]
+            .into_iter()
+            .any(|length| !(0..=262_144).contains(&length))
+        {
+            return Err(ClawError::ResourceLimit(
+                "graph action or step exceeds 256 KiB".to_string(),
+            ));
+        }
+        let bytes = usize::try_from(*action_id_len + *action_len + step_len)
+            .map_err(|_| ClawError::Serialization("invalid graph action size".to_string()))?;
+        if !budget.consume_bytes(bytes) {
+            return Err(ClawError::ResourceLimit(
+                "owned graph actions exceed the bounded check".to_string(),
+            ));
+        }
+        let (action_id, action_data): (String, Vec<u8>) =
+            sqlx::query_as("SELECT action_id, data FROM tool_actions WHERE run_id = ? LIMIT 1")
+                .bind(run_id)
+                .fetch_one(&mut *connection)
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+        let (step_data,): (Vec<u8>,) =
+            sqlx::query_as("SELECT data FROM graph_steps WHERE run_id = ? AND sequence = ?")
+                .bind(run_id)
+                .bind(sequence)
+                .fetch_one(&mut *connection)
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+        let action: ToolActionRecord = serde_json::from_slice(&action_data)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        let step: GraphStep = serde_json::from_slice(&step_data)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        if action_id != graph.state.action.id
+            || action.run_id != run_id
+            || action.action_id != action_id
+            || action.phase != ToolActionPhase::Committed
+            || i64::try_from(graph.sequence).ok() != Some(sequence)
+            || step.run_id != run_id
+            || step.sequence != graph.sequence
+            || step.action_id != action_id
+            || step.node != NodeId::Complete
+            || step.status != RunStatus::Completed
+            || !step.committed
+        {
+            return Err(ClawError::Execution(
+                "graph action or terminal step requires recovery".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn open_with_options(
+        mut options: SqliteConnectOptions,
+        database_path: Option<PathBuf>,
+        max_bytes: Option<u64>,
+        managed: Option<ManagedCheckpointStartup>,
+    ) -> Result<Self, ClawError> {
+        let (managed, mut startup) = match managed {
+            Some(ManagedCheckpointStartup { schema, startup }) => (Some(schema), Some(startup)),
+            None => (None, None),
+        };
+        let operation_lock = database_path
+            .as_ref()
+            .map(|path| FileLock::for_database(path, LockKind::Operations))
+            .transpose()?;
+        let lifecycle_guard = match &database_path {
+            Some(path) => Some(Arc::new(
+                FileLock::for_database(path, LockKind::Lifecycle)?
+                    .shared()
+                    .await?,
+            )),
+            None => None,
+        };
+        if let Some(guard) = &lifecycle_guard {
+            options = claw_memory::sqlite::with_sqlite_lifetime_guard(
+                options,
+                "__claw_database_lifetime",
+                Arc::clone(guard),
+            );
+        }
+        let mut pool_options = SqlitePoolOptions::new().max_connections(2);
+        if let Some(max_bytes) = max_bytes {
+            pool_options = pool_options.after_connect(move |connection, _| {
+                Box::pin(claw_memory::sqlite::enforce_database_page_limit(
+                    connection, max_bytes,
+                ))
+            });
+        }
+        let pool = pool_options
+            .connect_with(options)
             .await
             .map_err(|e| ClawError::Database(e.to_string()))?;
+
+        let startup_result: Result<(), ClawError> = async {
+            if let Some(managed) = managed.as_ref() {
+                claw_memory::sqlite::set_managed_journal_mode(
+                    pool.clone(),
+                    managed.wal_vfs.clone(),
+                    Arc::clone(&managed.limiter),
+                    claw_api::storage_budget::WalDatabase::Graph,
+                    managed.transaction_growth_bytes,
+                )
+                .await?;
+                let reservation = startup.as_mut().ok_or_else(|| {
+                    ClawError::Execution(
+                        "checkpoint startup reservation is unavailable".to_string(),
+                    )
+                })?;
+                claw_api::storage_budget::commit_storage_reservation(reservation.as_mut()).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = startup_result {
+            pool.close().await;
+            return Err(error);
+        }
+        drop(startup);
 
         let initialization: Result<(), ClawError> = async {
             for pragma in [
@@ -176,13 +984,18 @@ impl CheckpointManager {
                 "PRAGMA busy_timeout=5000",
                 "PRAGMA foreign_keys=ON",
             ] {
+                if managed.is_some() && pragma == "PRAGMA journal_mode=WAL" {
+                    continue;
+                }
                 sqlx::query(pragma)
                     .execute(&pool)
                     .await
                     .map_err(|e| ClawError::Database(e.to_string()))?;
             }
 
-            sqlx::query(
+            checkpoint_schema_statement(
+                &pool,
+                managed.as_ref(),
                 r"
             CREATE TABLE IF NOT EXISTS checkpoints (
                 trace_id TEXT PRIMARY KEY,
@@ -193,9 +1006,7 @@ impl CheckpointManager {
             )
             ",
             )
-            .execute(&pool)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
+            .await?;
 
             // Existing v1/v2/v3 databases predate the indexed recovery metadata.
             // Keep the JSON blob authoritative while adding nullable columns so
@@ -206,28 +1017,30 @@ impl CheckpointManager {
                     .await
                     .map_err(|e| ClawError::Database(e.to_string()))?;
             if !columns.iter().any(|(name,)| name == "phase") {
-                sqlx::query("ALTER TABLE checkpoints ADD COLUMN phase TEXT")
-                    .execute(&pool)
-                    .await
-                    .map_err(|e| ClawError::Database(e.to_string()))?;
+                checkpoint_schema_statement(
+                    &pool,
+                    managed.as_ref(),
+                    "ALTER TABLE checkpoints ADD COLUMN phase TEXT",
+                )
+                .await?;
             }
             if !columns
                 .iter()
                 .any(|(name,)| name == "user_message_hash")
             {
-                sqlx::query("ALTER TABLE checkpoints ADD COLUMN user_message_hash TEXT")
-                    .execute(&pool)
-                    .await
-                    .map_err(|e| ClawError::Database(e.to_string()))?;
+                checkpoint_schema_statement(
+                    &pool,
+                    managed.as_ref(),
+                    "ALTER TABLE checkpoints ADD COLUMN user_message_hash TEXT",
+                )
+                .await?;
             }
             for statement in [
                 "CREATE INDEX IF NOT EXISTS idx_checkpoints_recovery ON checkpoints(user_message_hash, updated_at DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_checkpoints_phase_updated ON checkpoints(phase, updated_at DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_checkpoints_legacy_order ON checkpoints(COALESCE(updated_at, '') DESC, trace_id ASC) WHERE phase IS NULL OR user_message_hash IS NULL",
             ] {
-                sqlx::query(statement)
-                    .execute(&pool)
-                    .await
-                    .map_err(|e| ClawError::Database(e.to_string()))?;
+                checkpoint_schema_statement(&pool, managed.as_ref(), statement).await?;
             }
 
             Ok(())
@@ -241,12 +1054,34 @@ impl CheckpointManager {
             return Err(error);
         }
 
+        let (storage_limiter, wal_vfs) = match managed {
+            Some(managed) => (
+                OnceLock::from(managed.limiter),
+                OnceLock::from(managed.wal_vfs),
+            ),
+            None => (OnceLock::new(), OnceLock::new()),
+        };
         info!("Checkpoint manager initialized (WAL mode)");
         Ok(Self {
             pool,
+            lifecycle_guard: Mutex::new(lifecycle_guard),
+            operation_lock,
             #[cfg(windows)]
-            database_path: database_path_from_url(database_url),
-            write_gate: Mutex::new(()),
+            database_path,
+            write_gate: Arc::new(Mutex::new(())),
+            storage_limiter,
+            wal_vfs,
+            #[cfg(test)]
+            completed_lock_contention: tokio::sync::Notify::new(),
+        })
+    }
+
+    pub(crate) fn bind_storage_limiter(
+        &self,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+    ) -> Result<(), ClawError> {
+        self.storage_limiter.set(limiter).map_err(|_| {
+            ClawError::Execution("checkpoint storage limiter is already bound".to_string())
         })
     }
 
@@ -271,6 +1106,11 @@ impl CheckpointManager {
 
     /// Create a transactionally consistent standalone SQLite image.
     pub async fn consistent_copy(&self, destination: &std::path::Path) -> Result<(), ClawError> {
+        if self.wal_vfs.get().is_some() {
+            return Err(ClawError::Execution(
+                "managed standalone checkpoint copy is unavailable; use the controlled paired backup".to_string(),
+            ));
+        }
         let _write_gate = self.write_gate.lock().await;
         if destination.exists() {
             return Err(ClawError::Io(format!(
@@ -295,6 +1135,10 @@ impl CheckpointManager {
     pub async fn close(&self) {
         let _write_gate = self.write_gate.lock().await;
         self.pool.close().await;
+        // A closed pool retains its connect options, including the lifecycle
+        // guard. Actual SQLite connections keep their own guard until close.
+        self.pool.set_connect_options(SqliteConnectOptions::new());
+        self.lifecycle_guard.lock().await.take();
         #[cfg(windows)]
         if let Some(path) = &self.database_path {
             wait_for_windows_file_release(path).await;
@@ -310,9 +1154,274 @@ impl CheckpointManager {
     ///
     /// Returns `ClawError::Serialization` or `ClawError::Database` on failure.
     pub async fn save(&self, checkpoint: &AgentCheckpoint) -> Result<(), ClawError> {
+        if self.wal_vfs.get().is_some() {
+            return Err(ClawError::Execution(
+                "managed checkpoint write without request work is unavailable".to_string(),
+            ));
+        }
+        self.save_with_operation(checkpoint, None, None).await
+    }
+
+    pub(crate) async fn save_for_request(
+        &self,
+        checkpoint: &AgentCheckpoint,
+        budget: &claw_api::TaskBudget,
+        mut cancellation: Option<watch::Receiver<bool>>,
+    ) -> Result<(), ClawError> {
+        let Some(vfs) = self.wal_vfs.get().cloned() else {
+            return if checkpoint.phase == AgentCheckpointPhase::Completed {
+                self.save_completed_with_budget(checkpoint, budget, cancellation)
+                    .await
+            } else {
+                self.save(checkpoint).await
+            };
+        };
+        let limiter = self.storage_limiter.get().cloned().ok_or_else(|| {
+            ClawError::Execution("managed checkpoint accounting is unavailable".to_string())
+        })?;
+        let completed = checkpoint.phase == AgentCheckpointPhase::Completed;
+        let phase = if completed {
+            claw_api::BudgetPhase::Recovery
+        } else {
+            claw_api::BudgetPhase::Ordinary
+        };
+        request_checkpoint_ready(budget, cancellation.as_ref(), completed)?;
+        let work = budget.try_begin_work(phase).map_err(|error| match error {
+            claw_api::budget::BudgetError::Exceeded(error) => ClawError::RunBudgetExceeded(error),
+            claw_api::budget::BudgetError::Cancelled => {
+                ClawError::Agent("run cancelled".to_string())
+            }
+            other => ClawError::ResourceLimit(other.to_string()),
+        })?;
+        let operation = if completed {
+            let operation = self
+                .wait_for_completed_operation(budget, &mut cancellation)
+                .await?;
+            request_checkpoint_ready(budget, cancellation.as_ref(), true)?;
+            operation
+        } else {
+            None
+        };
+        let size = serde_json::to_vec(checkpoint)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?
+            .len();
+        let pool = self.pool.clone();
+        let operation_lock = self.operation_lock.clone();
+        let gate = Arc::clone(&self.write_gate);
+        let checkpoint = checkpoint.clone();
+        let budget = budget.clone();
+        let mut waiting = CheckpointWaitGuard {
+            work: work.clone(),
+            finished: false,
+        };
+        let worker = tokio::spawn(async move {
+            use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome};
+            let _work = work;
+            let mut reservation = reserve_managed_graph_request(
+                limiter.as_ref(),
+                &checkpoint.trace_id,
+                size,
+                completed,
+                true,
+            )
+            .await?;
+            let prepared: Result<_, ClawError> = async {
+                let operation = match operation {
+                    Some(operation) => Some(operation),
+                    None => match operation_lock {
+                        Some(lock) => Some(lock.shared().await?),
+                        None => None,
+                    },
+                };
+                request_checkpoint_ready(&budget, cancellation.as_ref(), completed)?;
+                let gate = gate.lock_owned().await;
+                let data = serde_json::to_vec(&checkpoint)
+                    .map_err(|error| ClawError::Serialization(error.to_string()))?;
+                if data.len() > 256 * 1024 || checkpoint.trace_id.len() > 256 * 1024 {
+                    return Err(ClawError::ResourceLimit(
+                        "agent checkpoint field exceeds 256 KiB".to_string(),
+                    ));
+                }
+                request_checkpoint_ready(&budget, cancellation.as_ref(), completed)?;
+                Ok((operation, gate, data))
+            }
+            .await;
+            let (_operation, _gate, data) = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    reservation.finish_unbound()?;
+                    reservation.settle(ManagedWalOutcome::RolledBack).await?;
+                    return Err(error);
+                }
+            };
+            let mut connection = ManagedWalConnection::bind(pool, vfs, reservation).await?;
+            let result = match connection.parts() {
+                Ok((connection, _)) => sqlx::query("INSERT INTO checkpoints (trace_id, data, phase, user_message_hash, updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(trace_id) DO UPDATE SET data = excluded.data, phase = excluded.phase, user_message_hash = excluded.user_message_hash, updated_at = CURRENT_TIMESTAMP")
+                    .bind(&checkpoint.trace_id)
+                    .bind(&data)
+                    .bind(checkpoint.phase.storage_name())
+                    .bind(user_message_hash(&checkpoint.user_message))
+                    .execute(connection)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| ClawError::Database(error.to_string())),
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => connection.finish(ManagedWalOutcome::Committed).await,
+                Err(error) => Err(connection.discard(error).await),
+            }
+        });
+        let result = worker.await;
+        waiting.finished = true;
+        result.map_err(|error| {
+            ClawError::Execution(format!("checkpoint write worker failed: {error}"))
+        })?
+    }
+
+    /// Save a completed checkpoint after bounded operation-lock waiting.
+    pub(crate) async fn save_completed_with_budget(
+        &self,
+        checkpoint: &AgentCheckpoint,
+        budget: &claw_api::TaskBudget,
+        mut cancellation: Option<watch::Receiver<bool>>,
+    ) -> Result<(), ClawError> {
+        if checkpoint.phase != AgentCheckpointPhase::Completed {
+            return Err(ClawError::Agent(
+                "completed checkpoint required".to_string(),
+            ));
+        }
+        let operation = self
+            .wait_for_completed_operation(budget, &mut cancellation)
+            .await?;
+        completed_lock_remaining(budget, cancellation.as_ref())?;
+        self.save_with_operation(checkpoint, operation, Some((budget, cancellation.as_ref())))
+            .await
+    }
+
+    async fn wait_for_completed_operation(
+        &self,
+        budget: &claw_api::TaskBudget,
+        cancellation: &mut Option<watch::Receiver<bool>>,
+    ) -> Result<Option<File>, ClawError> {
+        const CHECK_INTERVAL: Duration = Duration::from_millis(10);
+        completed_lock_remaining(budget, cancellation.as_ref())?;
+        let Some(lock) = &self.operation_lock else {
+            return Ok(None);
+        };
+        loop {
+            let attempt = lock.shared();
+            tokio::pin!(attempt);
+            let result = loop {
+                let remaining = completed_lock_remaining(budget, cancellation.as_ref())?;
+                tokio::select! {
+                    biased;
+                    () = wait_completed_cancellation(cancellation) => {
+                        return Err(ClawError::Agent("run cancelled".to_string()));
+                    }
+                    result = &mut attempt => break result,
+                    () = tokio::time::sleep(remaining.min(CHECK_INTERVAL)) => {}
+                }
+            };
+            match result {
+                Ok(operation) => {
+                    completed_lock_remaining(budget, cancellation.as_ref())?;
+                    return Ok(Some(operation));
+                }
+                Err(ClawError::Busy { ref scope, .. }) if scope == "database_lock" => {
+                    #[cfg(test)]
+                    self.completed_lock_contention.notify_one();
+                }
+                Err(error) => return Err(error),
+            }
+            let remaining = completed_lock_remaining(budget, cancellation.as_ref())?;
+            tokio::select! {
+                biased;
+                () = wait_completed_cancellation(cancellation) => {
+                    return Err(ClawError::Agent("run cancelled".to_string()));
+                }
+                () = tokio::time::sleep(remaining.min(CHECK_INTERVAL)) => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_completed_lock_contention(&self) {
+        self.completed_lock_contention.notified().await;
+    }
+
+    async fn save_with_operation(
+        &self,
+        checkpoint: &AgentCheckpoint,
+        operation: Option<File>,
+        control: Option<(&claw_api::TaskBudget, Option<&watch::Receiver<bool>>)>,
+    ) -> Result<(), ClawError> {
+        if self.wal_vfs.get().is_some() {
+            return Err(ClawError::Execution(
+                "managed checkpoint write without request work is unavailable".to_string(),
+            ));
+        }
+        let size = serde_json::to_vec(checkpoint)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?
+            .len();
+        let demands = graph_storage_demands(
+            size,
+            checkpoint.phase == AgentCheckpointPhase::Completed,
+            true,
+        );
+        claw_api::storage_budget::with_storage_reservation_outcome(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            &demands,
+            async {
+                use claw_api::storage_budget::StorageWriteOutcome;
+                match self.save_inner(checkpoint, operation, control).await {
+                    Ok(()) => StorageWriteOutcome::Committed(()),
+                    Err(CheckpointWriteFailure::NotStarted(error)) => {
+                        StorageWriteOutcome::RolledBack(error)
+                    }
+                    Err(CheckpointWriteFailure::Unknown(error)) => {
+                        StorageWriteOutcome::Uncertain(error)
+                    }
+                }
+            },
+        )
+        .await
+    }
+
+    async fn save_inner(
+        &self,
+        checkpoint: &AgentCheckpoint,
+        operation: Option<File>,
+        control: Option<(&claw_api::TaskBudget, Option<&watch::Receiver<bool>>)>,
+    ) -> Result<(), CheckpointWriteFailure> {
+        let _operation = match operation {
+            Some(operation) => Some(operation),
+            None => match &self.operation_lock {
+                Some(lock) => Some(
+                    lock.shared()
+                        .await
+                        .map_err(CheckpointWriteFailure::NotStarted)?,
+                ),
+                None => None,
+            },
+        };
+        if let Some((budget, cancellation)) = control {
+            completed_lock_remaining(budget, cancellation)
+                .map_err(CheckpointWriteFailure::NotStarted)?;
+        }
         let _write_gate = self.write_gate.lock().await;
-        let data =
-            serde_json::to_vec(checkpoint).map_err(|e| ClawError::Serialization(e.to_string()))?;
+        let data = serde_json::to_vec(checkpoint).map_err(|error| {
+            CheckpointWriteFailure::NotStarted(ClawError::Serialization(error.to_string()))
+        })?;
+        if data.len() > 256 * 1024 || checkpoint.trace_id.len() > 256 * 1024 {
+            return Err(CheckpointWriteFailure::NotStarted(
+                ClawError::ResourceLimit("agent checkpoint field exceeds 256 KiB".to_string()),
+            ));
+        }
+        if let Some((budget, cancellation)) = control {
+            completed_lock_remaining(budget, cancellation)
+                .map_err(CheckpointWriteFailure::NotStarted)?;
+        }
 
         sqlx::query("INSERT INTO checkpoints (trace_id, data, phase, user_message_hash, updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(trace_id) DO UPDATE SET data = excluded.data, phase = excluded.phase, user_message_hash = excluded.user_message_hash, updated_at = CURRENT_TIMESTAMP")
             .bind(&checkpoint.trace_id)
@@ -321,11 +1430,7 @@ impl CheckpointManager {
             .bind(user_message_hash(&checkpoint.user_message))
             .execute(&self.pool)
             .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-
-        if checkpoint.phase == AgentCheckpointPhase::Completed {
-            self.prune_completed_tombstones().await;
-        }
+            .map_err(|e| CheckpointWriteFailure::Unknown(ClawError::Database(e.to_string())))?;
 
         debug!(
             trace_id = %checkpoint.trace_id,
@@ -334,29 +1439,6 @@ impl CheckpointManager {
             "Checkpoint saved"
         );
         Ok(())
-    }
-
-    async fn prune_completed_tombstones(&self) {
-        let expired = sqlx::query(
-            "DELETE FROM checkpoints WHERE phase = 'completed' AND updated_at < datetime('now', ?)",
-        )
-        .bind(COMPLETED_TOMBSTONE_TTL)
-        .execute(&self.pool)
-        .await;
-        if let Err(error) = expired {
-            warn!("Could not prune expired completion tombstones: {error}");
-            return;
-        }
-
-        if let Err(error) = sqlx::query(
-            "DELETE FROM checkpoints WHERE trace_id IN (SELECT trace_id FROM checkpoints WHERE phase = 'completed' ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET ?)",
-        )
-        .bind(MAX_COMPLETED_TOMBSTONES)
-        .execute(&self.pool)
-        .await
-        {
-            warn!("Could not enforce completion tombstone retention: {error}");
-        }
     }
 
     /// Save an incremental delta — only the new messages since last save.
@@ -439,6 +1521,63 @@ impl CheckpointManager {
     ///
     /// Returns `ClawError::Database` on failure.
     pub async fn clear(&self, trace_id: &str) -> Result<(), ClawError> {
+        if let Some(vfs) = self.wal_vfs.get().cloned() {
+            let limiter = self.storage_limiter.get().cloned().ok_or_else(|| {
+                ClawError::Execution("managed checkpoint accounting is unavailable".to_string())
+            })?;
+            let pool = self.pool.clone();
+            let operation_lock = self.operation_lock.clone();
+            let gate = Arc::clone(&self.write_gate);
+            let trace_id = trace_id.to_string();
+            return tokio::spawn(async move {
+                use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome};
+                let mut reservation = reserve_managed_graph_request(
+                    limiter.as_ref(),
+                    &trace_id,
+                    trace_id.len(),
+                    true,
+                    false,
+                )
+                .await?;
+                let (_operation, _gate) =
+                    lock_managed_checkpoint(operation_lock, gate, &mut reservation).await?;
+                let mut connection = ManagedWalConnection::bind(pool, vfs, reservation).await?;
+                let result = match connection.parts() {
+                    Ok((connection, _)) => {
+                        sqlx::query("DELETE FROM checkpoints WHERE trace_id = ?")
+                            .bind(&trace_id)
+                            .execute(connection)
+                            .await
+                            .map(|_| ())
+                            .map_err(|error| ClawError::Database(error.to_string()))
+                    }
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(()) => connection.finish(ManagedWalOutcome::Committed).await,
+                    Err(error) => Err(connection.discard(error).await),
+                }
+            })
+            .await
+            .map_err(|error| {
+                ClawError::Execution(format!("checkpoint clear worker failed: {error}"))
+            })?;
+        }
+        with_graph_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            trace_id.len(),
+            true,
+            false,
+            self.clear_inner(trace_id),
+        )
+        .await
+    }
+
+    async fn clear_inner(&self, trace_id: &str) -> Result<(), ClawError> {
+        let _operation = match &self.operation_lock {
+            Some(lock) => Some(lock.shared().await?),
+            None => None,
+        };
         let _write_gate = self.write_gate.lock().await;
         sqlx::query("DELETE FROM checkpoints WHERE trace_id = ?")
             .bind(trace_id)
@@ -455,43 +1594,111 @@ impl CheckpointManager {
     /// A pending or uncertain checkpoint is never deleted by this operation.
     /// `Ok(false)` means the receipt was already acknowledged or never existed.
     pub async fn acknowledge_completed(&self, trace_id: &str) -> Result<bool, ClawError> {
-        let _write_gate = self.write_gate.lock().await;
-        let mut transaction = self
-            .pool
-            .begin()
+        if let Some(vfs) = self.wal_vfs.get().cloned() {
+            let limiter = self.storage_limiter.get().cloned().ok_or_else(|| {
+                ClawError::Execution("managed checkpoint accounting is unavailable".to_string())
+            })?;
+            let pool = self.pool.clone();
+            let operation_lock = self.operation_lock.clone();
+            let gate = Arc::clone(&self.write_gate);
+            let trace_id = trace_id.to_string();
+            return tokio::spawn(async move {
+                let mut reservation = reserve_managed_graph_request(
+                    limiter.as_ref(),
+                    &trace_id,
+                    trace_id.len(),
+                    true,
+                    false,
+                )
+                .await?;
+                let (_operation, _gate) =
+                    lock_managed_checkpoint(operation_lock, gate, &mut reservation).await?;
+                let mut connection =
+                    claw_memory::sqlite::ManagedWalConnection::bind(pool, vfs, reservation).await?;
+                let outcome = match connection.parts() {
+                    Ok((connection, _)) => {
+                        Self::acknowledge_completed_transaction(connection, &trace_id).await
+                    }
+                    Err(error) => GraphTransactionOutcome::Uncertain(error),
+                };
+                settle_graph_transaction(connection, outcome).await
+            })
             .await
-            .map_err(|error| ClawError::Database(error.to_string()))?;
-        let row: Option<(Vec<u8>,)> =
-            sqlx::query_as("SELECT data FROM checkpoints WHERE trace_id = ?")
-                .bind(trace_id)
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(|error| ClawError::Database(error.to_string()))?;
-        let Some((data,)) = row else {
-            transaction
-                .commit()
-                .await
-                .map_err(|error| ClawError::Database(error.to_string()))?;
-            return Ok(false);
-        };
-        let checkpoint: AgentCheckpoint = serde_json::from_slice(&data)
-            .map_err(|error| ClawError::Serialization(error.to_string()))?;
-        if checkpoint.phase != AgentCheckpointPhase::Completed {
-            return Err(ClawError::Agent(format!(
-                "refusing to acknowledge non-terminal checkpoint {trace_id}"
-            )));
+            .map_err(|error| {
+                ClawError::Execution(format!("checkpoint ACK worker failed: {error}"))
+            })?;
         }
-        sqlx::query("DELETE FROM checkpoints WHERE trace_id = ?")
-            .bind(trace_id)
-            .execute(&mut *transaction)
+        with_graph_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            trace_id.len(),
+            true,
+            false,
+            self.acknowledge_completed_inner(trace_id),
+        )
+        .await
+    }
+
+    async fn acknowledge_completed_inner(&self, trace_id: &str) -> Result<bool, ClawError> {
+        let _operation = match &self.operation_lock {
+            Some(lock) => Some(lock.shared().await?),
+            None => None,
+        };
+        let _write_gate = self.write_gate.lock().await;
+        let mut connection = self
+            .pool
+            .acquire()
             .await
             .map_err(|error| ClawError::Database(error.to_string()))?;
-        transaction
-            .commit()
+        Self::acknowledge_completed_transaction(&mut connection, trace_id)
             .await
-            .map_err(|error| ClawError::Database(error.to_string()))?;
-        debug!(trace_id = %trace_id, "Completed checkpoint acknowledged");
-        Ok(true)
+            .into_result()
+    }
+
+    async fn acknowledge_completed_transaction(
+        connection: &mut sqlx::SqliteConnection,
+        trace_id: &str,
+    ) -> GraphTransactionOutcome<bool> {
+        let mut transaction = match connection.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return GraphTransactionOutcome::Uncertain(ClawError::Database(error.to_string()));
+            }
+        };
+        let result: Result<bool, ClawError> = async {
+            let row: Option<(Vec<u8>,)> =
+                sqlx::query_as("SELECT data FROM checkpoints WHERE trace_id = ?")
+                    .bind(trace_id)
+                    .fetch_optional(&mut *transaction)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            let Some((data,)) = row else {
+                return Ok(false);
+            };
+            let checkpoint: AgentCheckpoint = serde_json::from_slice(&data)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            if checkpoint.trace_id != trace_id {
+                return Err(ClawError::Serialization(
+                    "checkpoint trace identity mismatch".to_string(),
+                ));
+            }
+            if checkpoint.phase != AgentCheckpointPhase::Completed {
+                return Err(ClawError::Agent(format!(
+                    "refusing to acknowledge non-terminal checkpoint {trace_id}"
+                )));
+            }
+            sqlx::query("DELETE FROM checkpoints WHERE trace_id = ?")
+                .bind(trace_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+            Ok(true)
+        }
+        .await;
+        let outcome = finish_graph_transaction(transaction, result).await;
+        if matches!(&outcome, GraphTransactionOutcome::Committed(true)) {
+            debug!(trace_id = %trace_id, "Completed checkpoint acknowledged");
+        }
+        outcome
     }
 
     /// Delete all checkpoints (for cleanup/testing).
@@ -500,6 +1707,26 @@ impl CheckpointManager {
     ///
     /// Returns `ClawError::Database` on failure.
     pub async fn clear_all(&self) -> Result<(), ClawError> {
+        if self.wal_vfs.get().is_some() {
+            return Err(ClawError::Execution(
+                "clearing all managed checkpoints is unavailable".to_string(),
+            ));
+        }
+        with_graph_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            1024 * 1024,
+            true,
+            false,
+            self.clear_all_inner(),
+        )
+        .await
+    }
+
+    async fn clear_all_inner(&self) -> Result<(), ClawError> {
+        let _operation = match &self.operation_lock {
+            Some(lock) => Some(lock.shared().await?),
+            None => None,
+        };
         let _write_gate = self.write_gate.lock().await;
         sqlx::query("DELETE FROM checkpoints")
             .execute(&self.pool)
@@ -556,9 +1783,8 @@ impl CheckpointManager {
 
     /// Find the newest recoverable request for an exact namespace/message pair.
     ///
-    /// New rows use indexed message hashes. A bounded legacy fallback upgrades
-    /// intact rows lazily; corrupt legacy rows are isolated and remain visible
-    /// through exact `load(trace_id)` rather than blocking unrelated recovery.
+    /// New rows use indexed message hashes. The bounded legacy fallback stops
+    /// explicitly when it cannot prove whether an old request matches.
     pub(crate) async fn find_recovery_candidate(
         &self,
         trace_prefix: &str,
@@ -566,57 +1792,204 @@ impl CheckpointManager {
     ) -> Result<Option<AgentCheckpoint>, ClawError> {
         let pattern = format!("{trace_prefix}*");
         let message_hash = user_message_hash(user_message);
-        let indexed: Option<(Vec<u8>,)> = sqlx::query_as(
-            "SELECT data FROM checkpoints WHERE trace_id GLOB ? AND user_message_hash = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-        )
-        .bind(&pattern)
-        .bind(&message_hash)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|error| ClawError::Database(error.to_string()))?;
-        if let Some((data,)) = indexed {
-            let checkpoint = serde_json::from_slice::<AgentCheckpoint>(&data)
-                .map_err(|error| ClawError::Serialization(error.to_string()))?;
-            if checkpoint.user_message != user_message {
-                return Err(ClawError::Agent(
-                    "checkpoint message hash collision detected".to_string(),
-                ));
-            }
+        if let Some(checkpoint) = self
+            .indexed_recovery_candidate(&pattern, &message_hash, user_message)
+            .await?
+        {
             return Ok(Some(checkpoint));
         }
 
-        let legacy_rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
-            "SELECT trace_id, data FROM checkpoints WHERE trace_id GLOB ? AND (phase IS NULL OR user_message_hash IS NULL) ORDER BY updated_at DESC, rowid DESC LIMIT ?",
-        )
-        .bind(pattern)
-        .bind(RECOVERY_DISCOVERY_LIMIT)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|error| ClawError::Database(error.to_string()))?;
-        for (trace_id, data) in legacy_rows {
-            let checkpoint = match serde_json::from_slice::<AgentCheckpoint>(&data) {
-                Ok(checkpoint) => checkpoint,
-                Err(error) => {
-                    warn!(trace_id = %trace_id, "Skipping corrupt legacy checkpoint during recovery lookup: {error}");
-                    continue;
+        let (has_legacy,): (i64,) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM checkpoints WHERE trace_id GLOB ? AND (phase IS NULL OR user_message_hash IS NULL))",
+        ).bind(&pattern).fetch_one(&self.pool).await.map_err(|error| ClawError::Database(error.to_string()))?;
+        if has_legacy == 0 {
+            return Ok(None);
+        }
+        // Prevent cooperative writers and collection from changing the legacy
+        // set while a bounded page is inspected. Normal indexed requests do
+        // not take this exclusive lock.
+        let operation = match &self.operation_lock {
+            Some(lock) => Some(Arc::new(lock.try_exclusive().await?.ok_or_else(|| {
+                ClawError::Busy {
+                    scope: "checkpoint_recovery".to_string(),
+                    limit: 1,
+                    active: 1,
                 }
+            })?)),
+            None => None,
+        };
+        if let Some(checkpoint) = self
+            .indexed_recovery_candidate(&pattern, &message_hash, user_message)
+            .await?
+        {
+            return Ok(Some(checkpoint));
+        }
+        let mut cursor: Option<(String, String)> = None;
+        let mut used = 0_usize;
+        for index in 0..=16 {
+            let metadata: Option<(i64, i64, i64, i64)> = if let Some((updated, trace)) = &cursor {
+                sqlx::query_as("SELECT rowid, length(data), length(CAST(trace_id AS BLOB)), length(CAST(COALESCE(updated_at, '') AS BLOB)) FROM checkpoints WHERE trace_id GLOB ? AND (phase IS NULL OR user_message_hash IS NULL) AND (COALESCE(updated_at, '') < ? OR (COALESCE(updated_at, '') = ? AND trace_id > ?)) ORDER BY COALESCE(updated_at, '') DESC, trace_id ASC LIMIT 1")
+                    .bind(&pattern).bind(updated).bind(updated).bind(trace).fetch_optional(&self.pool).await
+            } else {
+                sqlx::query_as("SELECT rowid, length(data), length(CAST(trace_id AS BLOB)), length(CAST(COALESCE(updated_at, '') AS BLOB)) FROM checkpoints WHERE trace_id GLOB ? AND (phase IS NULL OR user_message_hash IS NULL) ORDER BY COALESCE(updated_at, '') DESC, trace_id ASC LIMIT 1")
+                    .bind(&pattern).fetch_optional(&self.pool).await
+            }.map_err(|error| ClawError::Database(error.to_string()))?;
+            let Some((rowid, data_len, trace_len, updated_len)) = metadata else {
+                return Ok(None);
             };
-            if let Err(error) = sqlx::query(
-                "UPDATE checkpoints SET phase = ?, user_message_hash = ? WHERE trace_id = ? AND (phase IS NULL OR user_message_hash IS NULL)",
-            )
-            .bind(checkpoint.phase.storage_name())
-            .bind(user_message_hash(&checkpoint.user_message))
-            .bind(&trace_id)
-            .execute(&self.pool)
-            .await
+            if index == 16 {
+                return Err(ClawError::ResourceLimit(
+                    "legacy checkpoint search exceeds 16 rows".to_string(),
+                ));
+            }
+            if [data_len, trace_len, updated_len]
+                .into_iter()
+                .any(|length| !(0..=262_144).contains(&length))
             {
+                return Err(ClawError::ResourceLimit(
+                    "legacy checkpoint field exceeds 256 KiB".to_string(),
+                ));
+            }
+            let size = usize::try_from(data_len + trace_len + updated_len).map_err(|_| {
+                ClawError::Serialization("invalid legacy checkpoint size".to_string())
+            })?;
+            if size > (1024 * 1024_usize).saturating_sub(used) {
+                return Err(ClawError::ResourceLimit(
+                    "legacy checkpoint search exceeds 1 MiB".to_string(),
+                ));
+            }
+            let (trace_id, data, updated_at): (String, Vec<u8>, String) = sqlx::query_as(
+                "SELECT trace_id, data, COALESCE(updated_at, '') FROM checkpoints WHERE rowid = ?",
+            )
+            .bind(rowid)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+            if data.len() != usize::try_from(data_len).unwrap_or(usize::MAX)
+                || trace_id.len() != usize::try_from(trace_len).unwrap_or(usize::MAX)
+                || updated_at.len() != usize::try_from(updated_len).unwrap_or(usize::MAX)
+            {
+                return Err(ClawError::Execution(
+                    "legacy checkpoint changed during recovery lookup".to_string(),
+                ));
+            }
+            let checkpoint: AgentCheckpoint = serde_json::from_slice(&data).map_err(|error| {
+                ClawError::Serialization(format!(
+                    "legacy checkpoint {trace_id} cannot be decoded: {error}"
+                ))
+            })?;
+            if checkpoint.trace_id != trace_id {
+                return Err(ClawError::Serialization(
+                    "legacy checkpoint identity mismatch".to_string(),
+                ));
+            }
+            let backfill = self
+                .backfill_legacy_metadata(
+                    &trace_id,
+                    checkpoint.phase,
+                    user_message_hash(&checkpoint.user_message),
+                    operation.clone(),
+                )
+                .await;
+            if let Err(error) = backfill {
                 warn!(trace_id = %trace_id, "Could not index legacy checkpoint metadata: {error}");
             }
             if checkpoint.user_message == user_message {
                 return Ok(Some(checkpoint));
             }
+            used += size;
+            cursor = Some((updated_at, trace_id));
         }
-        Ok(None)
+        Err(ClawError::ResourceLimit(
+            "legacy checkpoint search exhausted".to_string(),
+        ))
+    }
+
+    async fn backfill_legacy_metadata(
+        &self,
+        trace_id: &str,
+        phase: AgentCheckpointPhase,
+        message_hash: String,
+        operation: Option<Arc<File>>,
+    ) -> Result<(), ClawError> {
+        if let Some(vfs) = self.wal_vfs.get().cloned() {
+            let operation = operation.ok_or_else(|| {
+                ClawError::Execution("managed checkpoint recovery lock is unavailable".to_string())
+            })?;
+            let limiter = self.storage_limiter.get().cloned().ok_or_else(|| {
+                ClawError::Execution("managed checkpoint accounting is unavailable".to_string())
+            })?;
+            let pool = self.pool.clone();
+            let gate = Arc::clone(&self.write_gate);
+            let trace_id = trace_id.to_string();
+            return tokio::spawn(async move {
+                use claw_api::storage_budget::WalDatabase;
+                use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome, ManagedWalReservation};
+                let _operation = operation;
+                let demands = graph_storage_demands(trace_id.len().saturating_add(128), true, true);
+                let storage = limiter.reserve(&demands).await?;
+                let reservation = ManagedWalReservation::new(storage, WalDatabase::Graph, None).await?;
+                let _gate = gate.lock_owned().await;
+                let mut connection = ManagedWalConnection::bind(pool, vfs, reservation).await?;
+                let result = match connection.parts() {
+                    Ok((connection, _)) => sqlx::query("UPDATE checkpoints SET phase = ?, user_message_hash = ? WHERE trace_id = ? AND (phase IS NULL OR user_message_hash IS NULL)")
+                        .bind(phase.storage_name()).bind(&message_hash).bind(&trace_id)
+                        .execute(connection).await.map(|_| ()).map_err(|error| ClawError::Database(error.to_string())),
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(()) => connection.finish(ManagedWalOutcome::Committed).await,
+                    Err(error) => Err(connection.discard(error).await),
+                }
+            }).await.map_err(|error| ClawError::Execution(format!("checkpoint backfill worker failed: {error}")))?;
+        }
+        with_graph_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref), trace_id.len().saturating_add(128), true, true,
+            async {
+                sqlx::query("UPDATE checkpoints SET phase = ?, user_message_hash = ? WHERE trace_id = ? AND (phase IS NULL OR user_message_hash IS NULL)")
+                    .bind(phase.storage_name()).bind(message_hash).bind(trace_id)
+                    .execute(&self.pool).await.map_err(|error| ClawError::Database(error.to_string()))?;
+                Ok(())
+            },
+        ).await
+    }
+
+    async fn indexed_recovery_candidate(
+        &self,
+        pattern: &str,
+        message_hash: &str,
+        user_message: &str,
+    ) -> Result<Option<AgentCheckpoint>, ClawError> {
+        let metadata: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT rowid, length(data) FROM checkpoints WHERE trace_id GLOB ? AND user_message_hash = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+        ).bind(pattern).bind(message_hash).fetch_optional(&self.pool).await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let Some((rowid, length)) = metadata else {
+            return Ok(None);
+        };
+        if !(0..=262_144).contains(&length) {
+            return Err(ClawError::ResourceLimit(
+                "indexed checkpoint exceeds 256 KiB".to_string(),
+            ));
+        }
+        let (data,): (Vec<u8>,) = sqlx::query_as("SELECT data FROM checkpoints WHERE rowid = ?")
+            .bind(rowid)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        if data.len() != usize::try_from(length).unwrap_or(usize::MAX) {
+            return Err(ClawError::Execution(
+                "indexed checkpoint changed during recovery lookup".to_string(),
+            ));
+        }
+        let checkpoint: AgentCheckpoint = serde_json::from_slice(&data)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        if checkpoint.user_message != user_message {
+            return Err(ClawError::Agent(
+                "checkpoint message hash collision detected".to_string(),
+            ));
+        }
+        Ok(Some(checkpoint))
     }
 
     /// Get the number of stored checkpoints.
@@ -634,13 +2007,52 @@ impl CheckpointManager {
     }
 }
 
-#[cfg(any(windows, test))]
-fn database_path_from_url(database_url: &str) -> Option<PathBuf> {
-    let path = database_url
-        .strip_prefix("sqlite://")
-        .or_else(|| database_url.strip_prefix("sqlite:"))?;
-    let path = path.split_once('?').map_or(path, |(path, _)| path);
-    (!path.is_empty() && path != ":memory:").then(|| PathBuf::from(path))
+pub(crate) fn database_path_from_url(database_url: &str) -> Option<PathBuf> {
+    if !database_url.starts_with("sqlite:") {
+        return None;
+    }
+    let options = SqliteConnectOptions::from_str(database_url).ok()?;
+    let database = database_url
+        .trim_start_matches("sqlite://")
+        .trim_start_matches("sqlite:");
+    if database.split('?').next() == Some(":memory:")
+        || database.split_once('?').is_some_and(|(_, query)| {
+            query.split('&').any(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                ascii_url_value_is(key, b"mode") && ascii_url_value_is(value, b"memory")
+            })
+        })
+    {
+        return None;
+    }
+    let path = options.get_filename();
+    (!path.as_os_str().is_empty()).then(|| path.to_path_buf())
+}
+
+fn ascii_url_value_is(encoded: &str, expected: &[u8]) -> bool {
+    let mut bytes = encoded.bytes();
+    for expected in expected {
+        let Some(byte) = bytes.next() else {
+            return false;
+        };
+        let byte = if byte == b'%' {
+            let Some(high) = bytes.next().and_then(|byte| (byte as char).to_digit(16)) else {
+                return false;
+            };
+            let Some(low) = bytes.next().and_then(|byte| (byte as char).to_digit(16)) else {
+                return false;
+            };
+            ((high << 4) | low) as u8
+        } else if byte == b'+' {
+            b' '
+        } else {
+            byte
+        };
+        if byte != *expected {
+            return false;
+        }
+    }
+    bytes.next().is_none()
 }
 
 #[cfg(windows)]
@@ -682,30 +2094,248 @@ async fn wait_for_windows_file_release(path: &Path) {
 pub struct SqliteCheckpointStore {
     pool: SqlitePool,
     max_steps: u64,
-    write_gate: Mutex<()>,
+    write_gate: Arc<Mutex<()>>,
+    operation_lock: Option<FileLock>,
+    lifecycle_guard: Mutex<Option<Arc<File>>>,
+    database_identity: Option<String>,
+    storage_limiter: OnceLock<Arc<dyn claw_api::storage_budget::StorageLimiter>>,
+    wal_vfs: OnceLock<claw_memory::sqlite_vfs::WalVfsDatabase>,
+    managed_wal_transaction_growth_bytes: Option<u64>,
 }
+
+type ManagedGraphInitialization<'vfs, 'limiter> = (
+    &'vfs claw_memory::sqlite_vfs::WalVfsDatabase,
+    &'limiter Arc<dyn claw_api::storage_budget::StorageLimiter>,
+    u64,
+);
 
 impl SqliteCheckpointStore {
     pub async fn new(database_url: &str) -> Result<Self, ClawError> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(2)
-            .connect(database_url)
+        let database_path = database_path_from_url(database_url);
+        let options = SqliteConnectOptions::from_str(database_url)
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        Self::open_with_options(options, database_path, None).await
+    }
+
+    async fn open_with_options(
+        mut options: SqliteConnectOptions,
+        database_path: Option<PathBuf>,
+        max_bytes: Option<u64>,
+    ) -> Result<Self, ClawError> {
+        let operation_lock = database_path
+            .as_ref()
+            .map(|path| FileLock::for_database(path, LockKind::Operations))
+            .transpose()?;
+        let lifecycle_guard = match &database_path {
+            Some(path) => Some(Arc::new(
+                FileLock::for_database(path, LockKind::Lifecycle)?
+                    .shared()
+                    .await?,
+            )),
+            None => None,
+        };
+        if let Some(guard) = &lifecycle_guard {
+            options = claw_memory::sqlite::with_sqlite_lifetime_guard(
+                options,
+                "__claw_database_lifetime",
+                Arc::clone(guard),
+            );
+        }
+        let mut pool_options = SqlitePoolOptions::new().max_connections(2);
+        if let Some(max_bytes) = max_bytes {
+            pool_options = pool_options.after_connect(move |connection, _| {
+                Box::pin(claw_memory::sqlite::enforce_database_page_limit(
+                    connection, max_bytes,
+                ))
+            });
+        }
+        let pool = pool_options
+            .connect_with(options)
             .await
             .map_err(|error| ClawError::Database(error.to_string()))?;
+        Self::initialize(pool, database_path, operation_lock, lifecycle_guard, None).await
+    }
+
+    /// Attach the graph store to the checkpoint manager's bounded pool.
+    pub(crate) async fn from_shared_pool(
+        pool: SqlitePool,
+        graph_path: &std::path::Path,
+        limits: &claw_api::budget::StorageLimits,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+        wal_vfs: Option<claw_memory::sqlite_vfs::WalVfsDatabase>,
+    ) -> Result<Self, ClawError> {
+        use claw_api::storage_budget::{StorageClass, StorageDemand};
+        limits.validate().map_err(ClawError::Config)?;
+        if pool.options().get_max_connections() > 2 {
+            return Err(ClawError::Config(
+                "shared graph pool must have at most two connections".to_string(),
+            ));
+        }
+        let actual = std::fs::canonicalize(pool.connect_options().get_filename())
+            .map_err(|error| ClawError::Io(format!("resolve shared graph database: {error}")))?;
+        let expected = std::fs::canonicalize(graph_path)
+            .map_err(|error| ClawError::Io(format!("resolve graph database: {error}")))?;
+        if actual != expected {
+            return Err(ClawError::Config(
+                "shared graph pool points to a different database".to_string(),
+            ));
+        }
+        let mut reservation = if wal_vfs.is_none() {
+            Some(
+                limiter
+                    .reserve(&[
+                        StorageDemand {
+                            class: StorageClass::GraphDatabase,
+                            bytes: 1024 * 1024,
+                        },
+                        StorageDemand {
+                            class: StorageClass::GraphWal,
+                            bytes: 1024 * 1024,
+                        },
+                    ])
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let mut connection = pool
+            .acquire()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        claw_memory::sqlite::enforce_database_page_limit(&mut connection, limits.graph_db_bytes)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        drop(connection);
+        let operation_lock = Some(FileLock::for_database(graph_path, LockKind::Operations)?);
+        match Self::initialize(
+            pool,
+            Some(graph_path.to_path_buf()),
+            operation_lock,
+            None,
+            wal_vfs
+                .as_ref()
+                .map(|vfs| (vfs, &limiter, limits.wal_transaction_growth_bytes)),
+        )
+        .await
+        {
+            Ok(store) => {
+                store.bind_storage_limiter(limiter)?;
+                if let Some(wal_vfs) = wal_vfs {
+                    store.wal_vfs.set(wal_vfs).map_err(|_| {
+                        ClawError::Execution("graph WAL VFS is already bound".to_string())
+                    })?;
+                }
+                if let Some(reservation) = reservation.as_mut()
+                    && let Err(error) =
+                        claw_api::storage_budget::commit_storage_reservation(reservation.as_mut())
+                            .await
+                {
+                    store.close().await;
+                    return Err(error);
+                }
+                Ok(store)
+            }
+            Err(error) => {
+                if let Some(reservation) = reservation.as_mut() {
+                    reservation.release().await?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn initialize(
+        pool: SqlitePool,
+        database_path: Option<PathBuf>,
+        operation_lock: Option<FileLock>,
+        lifecycle_guard: Option<Arc<File>>,
+        managed: Option<ManagedGraphInitialization<'_, '_>>,
+    ) -> Result<Self, ClawError> {
+        let database_identity = database_path
+            .as_ref()
+            .map(|path| {
+                let canonical = std::fs::canonicalize(path).map_err(|error| {
+                    ClawError::Io(format!(
+                        "resolve graph database {}: {error}",
+                        path.display()
+                    ))
+                })?;
+                canonical
+                    .to_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| ClawError::Io("graph database path is not UTF-8".to_string()))
+            })
+            .transpose();
+        let database_identity = match database_identity {
+            Ok(identity) => identity,
+            Err(error) => {
+                pool.close().await;
+                return Err(error);
+            }
+        };
         let initialization: Result<(), ClawError> = async {
             for statement in [
                 "PRAGMA journal_mode=WAL",
                 "PRAGMA synchronous=FULL",
                 "PRAGMA busy_timeout=5000",
                 "PRAGMA foreign_keys=ON",
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(statement))
+                    .execute(&pool)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            }
+            for statement in [
                 "CREATE TABLE IF NOT EXISTS graph_runs (run_id TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
                 "CREATE TABLE IF NOT EXISTS graph_steps (run_id TEXT NOT NULL, sequence INTEGER NOT NULL, data BLOB NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (run_id, sequence))",
                 "CREATE TABLE IF NOT EXISTS tool_actions (run_id TEXT NOT NULL, action_id TEXT NOT NULL, data BLOB NOT NULL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (run_id, action_id))",
             ] {
-                sqlx::query(statement)
-                    .execute(&pool)
-                    .await
-                    .map_err(|error| ClawError::Database(error.to_string()))?;
+                if let Some((vfs, limiter, transaction_growth_bytes)) = managed {
+                    claw_memory::sqlite::execute_managed_schema_statement(
+                        pool.clone(), vfs.clone(), Arc::clone(limiter),
+                        claw_api::storage_budget::WalDatabase::Graph, transaction_growth_bytes, statement,
+                    ).await?;
+                } else {
+                    sqlx::query(sqlx::AssertSqlSafe(statement))
+                        .execute(&pool)
+                        .await
+                        .map_err(|error| ClawError::Database(error.to_string()))?;
+                }
+            }
+            if let Some((vfs, limiter, transaction_growth_bytes)) = managed {
+                use claw_memory::sqlite::{ManagedSchemaBegin, ManagedSchemaStep};
+                claw_memory::sqlite::execute_managed_schema_transaction(
+                    pool.clone(), vfs.clone(), Arc::clone(limiter),
+                    claw_api::storage_budget::WalDatabase::Graph, transaction_growth_bytes,
+                    ManagedSchemaBegin::Immediate,
+                    vec![
+                        ManagedSchemaStep::AddColumnIfMissing {
+                            table: "graph_runs", column: "owner_namespace",
+                            statement: "ALTER TABLE graph_runs ADD COLUMN owner_namespace TEXT",
+                        },
+                        ManagedSchemaStep::AddColumnIfMissing {
+                            table: "graph_runs", column: "owner_trace_id",
+                            statement: "ALTER TABLE graph_runs ADD COLUMN owner_trace_id TEXT",
+                        },
+                        ManagedSchemaStep::Statement("CREATE INDEX IF NOT EXISTS idx_graph_runs_owner ON graph_runs(owner_namespace, owner_trace_id)"),
+                    ],
+                ).await?;
+            } else {
+                let mut connection = pool.acquire().await.map_err(|error| ClawError::Database(error.to_string()))?;
+                let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await.map_err(|error| ClawError::Database(error.to_string()))?;
+                let columns: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_table_info('graph_runs')")
+                    .fetch_all(&mut *transaction).await.map_err(|error| ClawError::Database(error.to_string()))?;
+                if !columns.iter().any(|(name,)| name == "owner_namespace") {
+                    sqlx::query("ALTER TABLE graph_runs ADD COLUMN owner_namespace TEXT")
+                        .execute(&mut *transaction).await.map_err(|error| ClawError::Database(error.to_string()))?;
+                }
+                if !columns.iter().any(|(name,)| name == "owner_trace_id") {
+                    sqlx::query("ALTER TABLE graph_runs ADD COLUMN owner_trace_id TEXT")
+                        .execute(&mut *transaction).await.map_err(|error| ClawError::Database(error.to_string()))?;
+                }
+                sqlx::query("CREATE INDEX IF NOT EXISTS idx_graph_runs_owner ON graph_runs(owner_namespace, owner_trace_id)")
+                    .execute(&mut *transaction).await.map_err(|error| ClawError::Database(error.to_string()))?;
+                transaction.commit().await.map_err(|error| ClawError::Database(error.to_string()))?;
             }
             Ok(())
         }
@@ -717,8 +2347,23 @@ impl SqliteCheckpointStore {
         Ok(Self {
             pool,
             max_steps: 64,
-            write_gate: Mutex::new(()),
+            write_gate: Arc::new(Mutex::new(())),
+            operation_lock,
+            lifecycle_guard: Mutex::new(lifecycle_guard),
+            database_identity,
+            storage_limiter: OnceLock::new(),
+            wal_vfs: OnceLock::new(),
+            managed_wal_transaction_growth_bytes: managed.map(|(_, _, bytes)| bytes),
         })
+    }
+
+    pub(crate) fn bind_storage_limiter(
+        &self,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+    ) -> Result<(), ClawError> {
+        self.storage_limiter
+            .set(limiter)
+            .map_err(|_| ClawError::Execution("graph storage limiter is already bound".to_string()))
     }
 
     #[must_use]
@@ -731,6 +2376,1077 @@ impl SqliteCheckpointStore {
     pub async fn close(&self) {
         let _write_gate = self.write_gate.lock().await;
         self.pool.close().await;
+        self.pool.set_connect_options(SqliteConnectOptions::new());
+        self.lifecycle_guard.lock().await.take();
+    }
+
+    pub(crate) async fn try_collection_lock(&self) -> Result<Option<File>, ClawError> {
+        match &self.operation_lock {
+            Some(lock) => lock.try_exclusive().await,
+            None => Err(ClawError::Execution(
+                "graph collection requires a file-backed operation lock".to_string(),
+            )),
+        }
+    }
+
+    /// Scan at most one bounded page of durable actions. The caller must hold
+    /// the cross-process operation lock until startup quarantine is installed.
+    pub(crate) async fn pending_action_page(
+        &self,
+        after: Option<(&str, &str)>,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<PendingActionPage, ClawError> {
+        let max_rows = max_rows.min(16);
+        let max_bytes = max_bytes.min(1024 * 1024);
+        if max_rows == 0 || max_bytes == 0 {
+            return Err(ClawError::Config(
+                "pending action page limits must be positive".to_string(),
+            ));
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let mut cursor =
+            after.map(|(run_id, action_id)| (run_id.to_string(), action_id.to_string()));
+        let mut records = Vec::new();
+        let mut bytes = 0_usize;
+        let mut scanned = 0_usize;
+        let mut has_more = false;
+        while scanned < max_rows {
+            let metadata: Option<(i64, i64, i64)> = if let Some((run_id, action_id)) = &cursor {
+                sqlx::query_as("SELECT length(CAST(run_id AS BLOB)), length(CAST(action_id AS BLOB)), length(data) FROM tool_actions WHERE (run_id, action_id) > (?, ?) ORDER BY run_id, action_id LIMIT 1")
+                    .bind(run_id).bind(action_id).fetch_optional(&mut *tx).await
+            } else {
+                sqlx::query_as("SELECT length(CAST(run_id AS BLOB)), length(CAST(action_id AS BLOB)), length(data) FROM tool_actions ORDER BY run_id, action_id LIMIT 1")
+                    .fetch_optional(&mut *tx).await
+            }.map_err(|error| ClawError::Database(error.to_string()))?;
+            let Some((run_len, action_len, data_len)) = metadata else {
+                break;
+            };
+            if [run_len, action_len, data_len]
+                .into_iter()
+                .any(|length| !(0..=262_144).contains(&length))
+            {
+                return Err(ClawError::ResourceLimit(
+                    "pending action contains a field over 256 KiB".to_string(),
+                ));
+            }
+            let action_bytes = usize::try_from(run_len + action_len + data_len)
+                .map_err(|_| ClawError::Serialization("invalid pending action size".to_string()))?;
+            if action_bytes > max_bytes.saturating_sub(bytes) {
+                if scanned == 0 {
+                    return Err(ClawError::ResourceLimit(
+                        "pending action exceeds page byte limit".to_string(),
+                    ));
+                }
+                has_more = true;
+                break;
+            }
+            let (run_id, action_id, data): (String, String, Vec<u8>) = if let Some((run_id, action_id)) = &cursor {
+                sqlx::query_as("SELECT run_id, action_id, data FROM tool_actions WHERE (run_id, action_id) > (?, ?) ORDER BY run_id, action_id LIMIT 1")
+                    .bind(run_id).bind(action_id).fetch_one(&mut *tx).await
+            } else {
+                sqlx::query_as("SELECT run_id, action_id, data FROM tool_actions ORDER BY run_id, action_id LIMIT 1")
+                    .fetch_one(&mut *tx).await
+            }.map_err(|error| ClawError::Database(error.to_string()))?;
+            let graph_length: Option<(i64,)> =
+                sqlx::query_as("SELECT length(data) FROM graph_runs WHERE run_id = ?")
+                    .bind(&run_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            let (graph_length,) = graph_length.ok_or_else(|| {
+                ClawError::Execution(format!("action graph '{run_id}' is missing"))
+            })?;
+            let graph_length = usize::try_from(graph_length)
+                .map_err(|_| ClawError::Serialization("invalid graph size".to_string()))?;
+            if graph_length > 256 * 1024 {
+                return Err(ClawError::ResourceLimit(
+                    "pending action graph exceeds 256 KiB".to_string(),
+                ));
+            }
+            let item_bytes = action_bytes.saturating_add(graph_length);
+            if item_bytes > max_bytes.saturating_sub(bytes) {
+                if scanned == 0 {
+                    return Err(ClawError::ResourceLimit(
+                        "pending action and graph exceed page byte limit".to_string(),
+                    ));
+                }
+                has_more = true;
+                break;
+            }
+            let (graph_data,): (Vec<u8>,) =
+                sqlx::query_as("SELECT data FROM graph_runs WHERE run_id = ?")
+                    .bind(&run_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            let graph: GraphCheckpoint = serde_json::from_slice(&graph_data)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            let action: ToolActionRecord = serde_json::from_slice(&data)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            if graph.run_id != run_id
+                || action.run_id != run_id
+                || action.action_id != action_id
+                || graph.state.action.id != action_id
+            {
+                return Err(ClawError::Serialization(
+                    "pending action identity does not match its graph".to_string(),
+                ));
+            }
+            if matches!(
+                action.phase,
+                ToolActionPhase::Prepared | ToolActionPhase::Uncertain
+            ) || !graph.status.is_terminal()
+            {
+                records.push((graph, action));
+            }
+            bytes += item_bytes;
+            scanned += 1;
+            cursor = Some((run_id, action_id));
+        }
+        if scanned == max_rows
+            && !has_more
+            && let Some((run_id, action_id)) = &cursor
+        {
+            let (more,): (i64,) = sqlx::query_as(
+                "SELECT EXISTS(SELECT 1 FROM tool_actions WHERE (run_id, action_id) > (?, ?))",
+            )
+            .bind(run_id)
+            .bind(action_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+            has_more = more != 0;
+        }
+        tx.commit()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        Ok(PendingActionPage {
+            records,
+            next_cursor: cursor,
+            has_more,
+        })
+    }
+
+    pub(crate) fn database_identity(&self) -> Result<&str, ClawError> {
+        self.database_identity.as_deref().ok_or_else(|| {
+            ClawError::Execution("runtime retention requires a file-backed graph store".to_string())
+        })
+    }
+
+    pub(crate) async fn has_pending_agent_checkpoint(
+        &self,
+        trace_id: &str,
+        budget: &mut CollectionBudget,
+    ) -> Result<bool, ClawError> {
+        let length: Option<(i64,)> =
+            sqlx::query_as("SELECT length(data) FROM checkpoints WHERE trace_id = ?")
+                .bind(trace_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+        let Some((length,)) = length else {
+            return Ok(false);
+        };
+        let length = usize::try_from(length)
+            .map_err(|_| ClawError::Serialization("invalid agent checkpoint size".to_string()))?;
+        if length > 256 * 1024 || !budget.consume_bytes(length) {
+            tracing::warn!(trace_id, "retaining oversized or deferred agent checkpoint");
+            return Ok(true);
+        }
+        let row: Option<(Vec<u8>,)> =
+            sqlx::query_as("SELECT data FROM checkpoints WHERE trace_id = ?")
+                .bind(trace_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+        let Some((data,)) = row else {
+            return Err(ClawError::Execution(
+                "agent checkpoint changed during collection".to_string(),
+            ));
+        };
+        let checkpoint: AgentCheckpoint = serde_json::from_slice(&data)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        if checkpoint.trace_id != trace_id {
+            return Err(ClawError::Execution(
+                "agent checkpoint trace mismatch".to_string(),
+            ));
+        }
+        Ok(checkpoint.phase != AgentCheckpointPhase::Completed)
+    }
+
+    /// Return one indexed owned graph without loading an unbounded ID or blob.
+    pub(crate) async fn next_owned_run(
+        &self,
+        owner: &GraphOwner,
+        budget: &mut CollectionBudget,
+    ) -> Result<Option<String>, ClawError> {
+        let lengths: Option<(i64, i64)> = sqlx::query_as("SELECT length(CAST(run_id AS BLOB)), length(data) FROM graph_runs WHERE owner_namespace = ? AND owner_trace_id = ? ORDER BY run_id LIMIT 1")
+            .bind(&owner.namespace).bind(&owner.trace_id).fetch_optional(&self.pool).await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let Some((id_length, data_length)) = lengths else {
+            return Ok(None);
+        };
+        if !(0..=262_144).contains(&id_length) || !(0..=262_144).contains(&data_length) {
+            return Err(ClawError::ResourceLimit(
+                "owned graph contains a field over 256 KiB".to_string(),
+            ));
+        }
+        let bytes = usize::try_from(id_length + data_length)
+            .map_err(|_| ClawError::Serialization("invalid owned graph size".to_string()))?;
+        if !budget.consume_bytes(bytes) {
+            return Err(ClawError::ResourceLimit(
+                "graph collection batch byte limit reached".to_string(),
+            ));
+        }
+        let (run_id, data): (String, Vec<u8>) = sqlx::query_as("SELECT run_id, data FROM graph_runs WHERE owner_namespace = ? AND owner_trace_id = ? ORDER BY run_id LIMIT 1")
+            .bind(&owner.namespace).bind(&owner.trace_id).fetch_one(&self.pool).await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let checkpoint: GraphCheckpoint = serde_json::from_slice(&data)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        if checkpoint.run_id != run_id
+            || checkpoint.owner.as_ref() != Some(owner)
+            || checkpoint.collected
+        {
+            return Err(ClawError::Execution(format!(
+                "graph '{run_id}' has invalid ownership or an unexpected collection marker"
+            )));
+        }
+        Ok(Some(run_id))
+    }
+
+    pub(crate) async fn has_owned_runs(&self, owner: &GraphOwner) -> Result<bool, ClawError> {
+        let (exists,): (i64,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM graph_runs WHERE owner_namespace = ? AND owner_trace_id = ?)")
+            .bind(&owner.namespace).bind(&owner.trace_id).fetch_one(&self.pool).await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        Ok(exists != 0)
+    }
+
+    pub(crate) async fn verify_owned_runs_exact(
+        &self,
+        owner: &GraphOwner,
+        run_ids: &[String],
+    ) -> Result<(), ClawError> {
+        if run_ids.len() > 16 || run_ids.iter().any(|id| id.len() > 262_144) {
+            return Err(ClawError::ResourceLimit(
+                "legacy prepared graph list exceeds the collection limit".to_string(),
+            ));
+        }
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM (SELECT 1 FROM graph_runs WHERE owner_namespace = ? AND owner_trace_id = ? LIMIT 17)")
+            .bind(&owner.namespace).bind(&owner.trace_id).fetch_one(&self.pool).await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        if usize::try_from(count).ok() != Some(run_ids.len()) {
+            return Err(ClawError::Execution(
+                "prepared graph list no longer matches the owned runs".to_string(),
+            ));
+        }
+        for id in run_ids {
+            let (exists,): (i64,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM graph_runs WHERE run_id = ? AND owner_namespace = ? AND owner_trace_id = ?)")
+                .bind(id).bind(&owner.namespace).bind(&owner.trace_id).fetch_one(&self.pool).await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+            if exists == 0 {
+                return Err(ClawError::Execution(format!(
+                    "prepared graph '{id}' is missing or has mismatched ownership"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate one graph, then remove at most the remaining batch allowance.
+    /// The collected marker and each deletion commit together, so a restart can
+    /// continue from the records that still exist.
+    pub(crate) async fn collect_owned_run_bounded(
+        &self,
+        owner: &GraphOwner,
+        run_id: &str,
+        budget: &mut CollectionBudget,
+    ) -> Result<bool, ClawError> {
+        if self.wal_vfs.get().is_some() {
+            return Err(ClawError::Execution(
+                "managed graph collection without its locks is unavailable".to_string(),
+            ));
+        }
+        with_graph_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            1024 * 1024,
+            true,
+            false,
+            self.collect_owned_run_bounded_inner(owner, run_id, budget),
+        )
+        .await
+    }
+
+    pub(crate) async fn collect_owned_run_bounded_guarded(
+        &self,
+        owner: &GraphOwner,
+        run_id: &str,
+        budget: &mut CollectionBudget,
+        guards: Arc<GraphCollectionGuards>,
+    ) -> Result<bool, ClawError> {
+        let Some(vfs) = self.wal_vfs.get().cloned() else {
+            return self.collect_owned_run_bounded(owner, run_id, budget).await;
+        };
+        let limiter = self.storage_limiter.get().cloned().ok_or_else(|| {
+            ClawError::Execution("managed graph collection accounting is unavailable".to_string())
+        })?;
+        let pool = self.pool.clone();
+        let gate = Arc::clone(&self.write_gate);
+        let transaction_growth_bytes = self.managed_wal_transaction_growth_bytes;
+        let owner = owner.clone();
+        let run_id = run_id.to_string();
+        let mut worker_budget = *budget;
+        let worker = tokio::spawn(async move {
+            let _guards = guards;
+            let result = async {
+                if worker_budget.graphs == 0 {
+                    return Ok(false);
+                }
+                let demand = managed_graph_collection_demands(transaction_growth_bytes)?;
+                let guard = limiter.reserve(&demand).await?;
+                let reservation = claw_memory::sqlite::ManagedWalReservation::new(
+                    guard,
+                    claw_api::storage_budget::WalDatabase::Graph,
+                    None,
+                )
+                .await?;
+                worker_budget.graphs -= 1;
+                let _gate = gate.lock_owned().await;
+                let mut connection =
+                    claw_memory::sqlite::ManagedWalConnection::bind(pool, vfs, reservation).await?;
+                let outcome = match connection.parts() {
+                    Ok((connection, _)) => {
+                        Self::collect_owned_run_transaction(
+                            connection,
+                            &owner,
+                            &run_id,
+                            &mut worker_budget,
+                        )
+                        .await
+                    }
+                    Err(error) => GraphTransactionOutcome::Uncertain(error),
+                };
+                match outcome {
+                    GraphTransactionOutcome::Committed(value) => {
+                        connection
+                            .finish(claw_memory::sqlite::ManagedWalOutcome::Committed)
+                            .await?;
+                        Ok(value)
+                    }
+                    GraphTransactionOutcome::RolledBack(result) => {
+                        connection
+                            .finish(claw_memory::sqlite::ManagedWalOutcome::RolledBack)
+                            .await?;
+                        result
+                    }
+                    GraphTransactionOutcome::Uncertain(error) => {
+                        Err(connection.discard(error).await)
+                    }
+                }
+            }
+            .await;
+            (worker_budget, result)
+        });
+        let (finished_budget, result) = worker.await.map_err(|error| {
+            ClawError::Execution(format!("graph collection worker failed: {error}"))
+        })?;
+        *budget = finished_budget;
+        result
+    }
+
+    async fn collect_owned_run_bounded_inner(
+        &self,
+        owner: &GraphOwner,
+        run_id: &str,
+        budget: &mut CollectionBudget,
+    ) -> Result<bool, ClawError> {
+        if budget.graphs == 0 {
+            return Ok(false);
+        }
+        budget.graphs -= 1;
+        let _write_gate = self.write_gate.lock().await;
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        Self::collect_owned_run_transaction(&mut connection, owner, run_id, budget)
+            .await
+            .into_result()
+    }
+
+    async fn collect_owned_run_transaction(
+        connection: &mut sqlx::SqliteConnection,
+        owner: &GraphOwner,
+        run_id: &str,
+        budget: &mut CollectionBudget,
+    ) -> GraphTransactionOutcome<bool> {
+        let mut tx = match connection.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return GraphTransactionOutcome::Uncertain(ClawError::Database(error.to_string()));
+            }
+        };
+        let result: Result<(bool, bool), ClawError> = async {
+        let length: Option<(i64,)> = sqlx::query_as("SELECT length(data) FROM graph_runs WHERE run_id = ? AND owner_namespace = ? AND owner_trace_id = ?")
+            .bind(run_id).bind(&owner.namespace).bind(&owner.trace_id).fetch_optional(&mut *tx).await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let (length,) = length.ok_or_else(|| {
+            ClawError::Execution(format!(
+                "prepared graph '{run_id}' is missing or has mismatched ownership"
+            ))
+        })?;
+        let length = usize::try_from(length)
+            .map_err(|_| ClawError::Serialization("invalid graph size".to_string()))?;
+        if length > 262_144 {
+            return Err(ClawError::ResourceLimit(
+                "graph checkpoint exceeds 256 KiB".to_string(),
+            ));
+        }
+        if !budget.consume_bytes(length) {
+            return Ok((false, false));
+        }
+        let (data,): (Vec<u8>,) = sqlx::query_as("SELECT data FROM graph_runs WHERE run_id = ?")
+            .bind(run_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let mut checkpoint: GraphCheckpoint = serde_json::from_slice(&data)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        if checkpoint.run_id != run_id
+            || checkpoint.owner.as_ref() != Some(owner)
+            || checkpoint.status != RunStatus::Completed
+            || checkpoint.current_node != NodeId::Complete
+            || checkpoint.interrupt.is_some()
+        {
+            return Err(ClawError::Execution(format!(
+                "graph '{run_id}' is not a completed owned run"
+            )));
+        }
+        if !checkpoint.collected {
+            let actions: Vec<(i64, i64)> = sqlx::query_as("SELECT length(CAST(action_id AS BLOB)), length(data) FROM tool_actions WHERE run_id = ? LIMIT 2")
+                .bind(run_id).fetch_all(&mut *tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+            let [(action_id_length, action_length)] = actions.as_slice() else {
+                return Err(ClawError::Execution(format!(
+                    "graph '{run_id}' does not have exactly one action"
+                )));
+            };
+            let step: Option<(i64, i64)> = sqlx::query_as("SELECT sequence, length(data) FROM graph_steps WHERE run_id = ? ORDER BY sequence DESC LIMIT 1")
+                .bind(run_id).fetch_optional(&mut *tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+            let (sequence, step_length) = step.ok_or_else(|| {
+                ClawError::Execution(format!("graph '{run_id}' has no terminal step"))
+            })?;
+            if ![action_id_length, action_length, &step_length]
+                .into_iter()
+                .all(|length| (0..=262_144).contains(length))
+            {
+                return Err(ClawError::ResourceLimit(
+                    "graph action or step field exceeds 256 KiB".to_string(),
+                ));
+            }
+            let read_bytes = usize::try_from(*action_id_length + *action_length + step_length)
+                .map_err(|_| ClawError::Serialization("invalid graph action size".to_string()))?;
+            if !budget.consume_bytes(read_bytes) {
+                return Ok((false, false));
+            }
+            let (action_id, action_data): (String, Vec<u8>) =
+                sqlx::query_as("SELECT action_id, data FROM tool_actions WHERE run_id = ? LIMIT 1")
+                    .bind(run_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            let (step_data,): (Vec<u8>,) =
+                sqlx::query_as("SELECT data FROM graph_steps WHERE run_id = ? AND sequence = ?")
+                    .bind(run_id)
+                    .bind(sequence)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            let action: ToolActionRecord = serde_json::from_slice(&action_data)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            let step: GraphStep = serde_json::from_slice(&step_data)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            if action_id != checkpoint.state.action.id
+                || action.run_id != run_id
+                || action.action_id != action_id
+                || action.phase != ToolActionPhase::Committed
+                || sequence != i64::try_from(checkpoint.sequence).unwrap_or(i64::MAX)
+                || step.run_id != run_id
+                || step.sequence != checkpoint.sequence
+                || step.action_id != action_id
+                || step.node != NodeId::Complete
+                || step.status != RunStatus::Completed
+                || !step.committed
+            {
+                return Err(ClawError::Execution(format!(
+                    "graph '{run_id}' has an incomplete or uncertain action"
+                )));
+            }
+            checkpoint.collected = true;
+            let marked = serde_json::to_vec(&checkpoint)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            if marked.len() > 262_144 || !budget.consume_bytes(marked.len()) {
+                return Ok((false, false));
+            }
+            sqlx::query("UPDATE graph_runs SET data = ? WHERE run_id = ?")
+                .bind(marked)
+                .bind(run_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+        }
+
+        loop {
+            let step: Option<(i64, i64)> = sqlx::query_as("SELECT sequence, length(data) FROM graph_steps WHERE run_id = ? ORDER BY sequence LIMIT 1")
+                .bind(run_id).fetch_optional(&mut *tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+            let Some((sequence, length)) = step else {
+                break;
+            };
+            let length = usize::try_from(length)
+                .map_err(|_| ClawError::Serialization("invalid graph step size".to_string()))?;
+            if length > 262_144 {
+                return Err(ClawError::ResourceLimit(
+                    "graph step exceeds 256 KiB".to_string(),
+                ));
+            }
+            if budget.steps == 0 || !budget.consume_bytes(length) {
+                break;
+            }
+            budget.steps -= 1;
+            sqlx::query("DELETE FROM graph_steps WHERE run_id = ? AND sequence = ?")
+                .bind(run_id)
+                .bind(sequence)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+        }
+        let (steps_left,): (i64,) =
+            sqlx::query_as("SELECT EXISTS(SELECT 1 FROM graph_steps WHERE run_id = ?)")
+                .bind(run_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+        if steps_left == 0 {
+            let actions: Vec<(i64, i64)> = sqlx::query_as("SELECT length(CAST(action_id AS BLOB)), length(data) FROM tool_actions WHERE run_id = ? LIMIT 2")
+                .bind(run_id).fetch_all(&mut *tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+            if actions.len() > 1 {
+                return Err(ClawError::Execution(format!(
+                    "graph '{run_id}' has multiple actions"
+                )));
+            }
+            if let Some((id_length, length)) = actions.first() {
+                if !(0..=262_144).contains(id_length) || !(0..=262_144).contains(length) {
+                    return Err(ClawError::ResourceLimit(
+                        "graph action exceeds 256 KiB".to_string(),
+                    ));
+                }
+                let length = usize::try_from(*id_length + *length)
+                    .map_err(|_| ClawError::Serialization("invalid action size".to_string()))?;
+                if budget.actions != 0 && budget.consume_bytes(length.saturating_mul(2)) {
+                    let (action_id, data): (String, Vec<u8>) = sqlx::query_as(
+                        "SELECT action_id, data FROM tool_actions WHERE run_id = ? LIMIT 1",
+                    )
+                    .bind(run_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+                    let action: ToolActionRecord = serde_json::from_slice(&data)
+                        .map_err(|error| ClawError::Serialization(error.to_string()))?;
+                    if action.run_id != run_id
+                        || action.action_id != checkpoint.state.action.id
+                        || action_id != action.action_id
+                        || action.phase != ToolActionPhase::Committed
+                    {
+                        return Err(ClawError::Execution(format!(
+                            "graph '{run_id}' has an incomplete or uncertain action"
+                        )));
+                    }
+                    budget.actions -= 1;
+                    sqlx::query("DELETE FROM tool_actions WHERE run_id = ? AND action_id = ?")
+                        .bind(run_id)
+                        .bind(action_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|error| ClawError::Database(error.to_string()))?;
+                }
+            }
+        }
+        let (remaining,): (i64,) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM graph_steps WHERE run_id = ?) + (SELECT COUNT(*) FROM tool_actions WHERE run_id = ?)")
+            .bind(run_id).bind(run_id).fetch_one(&mut *tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+        Ok((remaining == 0, true))
+        }.await;
+        finish_collection_transaction(tx, result).await
+    }
+
+    /// Remove one already-collected marker. A missing marker is accepted only
+    /// after the request ledger durably recorded the collected phase.
+    pub(crate) async fn purge_collected_run_bounded(
+        &self,
+        owner: &GraphOwner,
+        run_id: &str,
+        budget: &mut CollectionBudget,
+    ) -> Result<bool, ClawError> {
+        if self.wal_vfs.get().is_some() {
+            return Err(ClawError::Execution(
+                "managed graph collection without its locks is unavailable".to_string(),
+            ));
+        }
+        with_graph_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            256 * 1024,
+            true,
+            false,
+            self.purge_collected_run_bounded_inner(owner, run_id, budget),
+        )
+        .await
+    }
+
+    pub(crate) async fn purge_collected_run_bounded_guarded(
+        &self,
+        owner: &GraphOwner,
+        run_id: &str,
+        budget: &mut CollectionBudget,
+        guards: Arc<GraphCollectionGuards>,
+    ) -> Result<bool, ClawError> {
+        let Some(vfs) = self.wal_vfs.get().cloned() else {
+            return self
+                .purge_collected_run_bounded(owner, run_id, budget)
+                .await;
+        };
+        let limiter = self.storage_limiter.get().cloned().ok_or_else(|| {
+            ClawError::Execution("managed graph collection accounting is unavailable".to_string())
+        })?;
+        let pool = self.pool.clone();
+        let gate = Arc::clone(&self.write_gate);
+        let transaction_growth_bytes = self.managed_wal_transaction_growth_bytes;
+        let owner = owner.clone();
+        let run_id = run_id.to_string();
+        let mut worker_budget = *budget;
+        let worker = tokio::spawn(async move {
+            let _guards = guards;
+            let result = async {
+                if worker_budget.graphs == 0 {
+                    return Ok(false);
+                }
+                let demand = managed_graph_collection_demands(transaction_growth_bytes)?;
+                let guard = limiter.reserve(&demand).await?;
+                let reservation = claw_memory::sqlite::ManagedWalReservation::new(
+                    guard,
+                    claw_api::storage_budget::WalDatabase::Graph,
+                    None,
+                )
+                .await?;
+                worker_budget.graphs -= 1;
+                let _gate = gate.lock_owned().await;
+                let mut connection =
+                    claw_memory::sqlite::ManagedWalConnection::bind(pool, vfs, reservation).await?;
+                let outcome = match connection.parts() {
+                    Ok((connection, _)) => {
+                        Self::purge_collected_run_transaction(
+                            connection,
+                            &owner,
+                            &run_id,
+                            &mut worker_budget,
+                        )
+                        .await
+                    }
+                    Err(error) => GraphTransactionOutcome::Uncertain(error),
+                };
+                match outcome {
+                    GraphTransactionOutcome::Committed(value) => {
+                        connection
+                            .finish(claw_memory::sqlite::ManagedWalOutcome::Committed)
+                            .await?;
+                        Ok(value)
+                    }
+                    GraphTransactionOutcome::RolledBack(result) => {
+                        connection
+                            .finish(claw_memory::sqlite::ManagedWalOutcome::RolledBack)
+                            .await?;
+                        result
+                    }
+                    GraphTransactionOutcome::Uncertain(error) => {
+                        Err(connection.discard(error).await)
+                    }
+                }
+            }
+            .await;
+            (worker_budget, result)
+        });
+        let (finished_budget, result) = worker.await.map_err(|error| {
+            ClawError::Execution(format!("graph collection worker failed: {error}"))
+        })?;
+        *budget = finished_budget;
+        result
+    }
+
+    async fn purge_collected_run_bounded_inner(
+        &self,
+        owner: &GraphOwner,
+        run_id: &str,
+        budget: &mut CollectionBudget,
+    ) -> Result<bool, ClawError> {
+        if budget.graphs == 0 {
+            return Ok(false);
+        }
+        budget.graphs -= 1;
+        let _write_gate = self.write_gate.lock().await;
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        Self::purge_collected_run_transaction(&mut connection, owner, run_id, budget)
+            .await
+            .into_result()
+    }
+
+    async fn purge_collected_run_transaction(
+        connection: &mut sqlx::SqliteConnection,
+        owner: &GraphOwner,
+        run_id: &str,
+        budget: &mut CollectionBudget,
+    ) -> GraphTransactionOutcome<bool> {
+        let mut tx = match connection.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return GraphTransactionOutcome::Uncertain(ClawError::Database(error.to_string()));
+            }
+        };
+        let result: Result<(bool, bool), ClawError> = async {
+        let length: Option<(i64,)> =
+            sqlx::query_as("SELECT length(data) FROM graph_runs WHERE run_id = ?")
+                .bind(run_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+        let Some((length,)) = length else {
+            return Ok((true, true));
+        };
+        let length = usize::try_from(length)
+            .map_err(|_| ClawError::Serialization("invalid collected graph size".to_string()))?;
+        if length > 262_144 {
+            return Err(ClawError::ResourceLimit(
+                "collected graph exceeds 256 KiB".to_string(),
+            ));
+        }
+        if !budget.consume_bytes(length.saturating_mul(2)) {
+            return Ok((false, false));
+        }
+        let (namespace, trace_id, data): (Option<String>, Option<String>, Vec<u8>) =
+            sqlx::query_as(
+                "SELECT owner_namespace, owner_trace_id, data FROM graph_runs WHERE run_id = ?",
+            )
+            .bind(run_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let checkpoint: GraphCheckpoint = serde_json::from_slice(&data)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        if namespace.as_deref() != Some(owner.namespace.as_str())
+            || trace_id.as_deref() != Some(owner.trace_id.as_str())
+            || checkpoint.run_id != run_id
+            || checkpoint.owner.as_ref() != Some(owner)
+            || !checkpoint.collected
+        {
+            return Err(ClawError::Execution(format!(
+                "graph '{run_id}' is not the collected owned run"
+            )));
+        }
+        let (remaining,): (i64,) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM graph_steps WHERE run_id = ?) + (SELECT COUNT(*) FROM tool_actions WHERE run_id = ?)")
+            .bind(run_id).bind(run_id).fetch_one(&mut *tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+        if remaining != 0 {
+            return Err(ClawError::Execution(format!(
+                "collected graph '{run_id}' still has action or step records"
+            )));
+        }
+        sqlx::query("DELETE FROM graph_runs WHERE run_id = ?")
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        Ok((true, true))
+        }.await;
+        finish_collection_transaction(tx, result).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn collect_owned_runs(
+        &self,
+        owner: &GraphOwner,
+        run_ids: &[String],
+    ) -> Result<(), ClawError> {
+        let _write_gate = self.write_gate.lock().await;
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let mut transaction = connection
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let indexed: Vec<(String,)> = sqlx::query_as(
+            "SELECT run_id FROM graph_runs WHERE owner_namespace = ? AND owner_trace_id = ? ORDER BY run_id",
+        ).bind(&owner.namespace).bind(&owner.trace_id).fetch_all(&mut *transaction).await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let indexed: Vec<String> = indexed.into_iter().map(|(id,)| id).collect();
+        if indexed != run_ids {
+            return Err(ClawError::Execution(
+                "prepared graph list no longer matches the owned runs".to_string(),
+            ));
+        }
+        let mut checkpoints = Vec::with_capacity(run_ids.len());
+        for run_id in run_ids {
+            let row: Option<(Vec<u8>,)> =
+                sqlx::query_as("SELECT data FROM graph_runs WHERE run_id = ?")
+                    .bind(run_id)
+                    .fetch_optional(&mut *transaction)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            let (data,) = row.ok_or_else(|| {
+                ClawError::Execution(format!("prepared graph '{run_id}' is missing"))
+            })?;
+            let checkpoint: GraphCheckpoint = serde_json::from_slice(&data)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            if checkpoint.run_id != *run_id
+                || checkpoint.owner.as_ref() != Some(owner)
+                || checkpoint.status != RunStatus::Completed
+                || checkpoint.current_node != NodeId::Complete
+                || checkpoint.interrupt.is_some()
+            {
+                return Err(ClawError::Execution(format!(
+                    "graph '{run_id}' is not a completed owned run"
+                )));
+            }
+            let actions: Vec<(String, Vec<u8>)> =
+                sqlx::query_as("SELECT action_id, data FROM tool_actions WHERE run_id = ? LIMIT 2")
+                    .bind(run_id)
+                    .fetch_all(&mut *transaction)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            let steps: Vec<(i64, Vec<u8>)> = sqlx::query_as("SELECT sequence, data FROM graph_steps WHERE run_id = ? ORDER BY sequence DESC LIMIT 1")
+                .bind(run_id).fetch_all(&mut *transaction).await.map_err(|error| ClawError::Database(error.to_string()))?;
+            if checkpoint.collected {
+                if !actions.is_empty() || !steps.is_empty() {
+                    return Err(ClawError::Execution(format!(
+                        "collected graph '{run_id}' still has action or step records"
+                    )));
+                }
+            } else {
+                let [(action_id, data)] = actions.as_slice() else {
+                    return Err(ClawError::Execution(format!(
+                        "graph '{run_id}' does not have exactly one action"
+                    )));
+                };
+                let action: ToolActionRecord = serde_json::from_slice(data)
+                    .map_err(|error| ClawError::Serialization(error.to_string()))?;
+                let [(sequence, data)] = steps.as_slice() else {
+                    return Err(ClawError::Execution(format!(
+                        "graph '{run_id}' has no terminal step"
+                    )));
+                };
+                let step: GraphStep = serde_json::from_slice(data)
+                    .map_err(|error| ClawError::Serialization(error.to_string()))?;
+                if action_id != &checkpoint.state.action.id
+                    || action.run_id != *run_id
+                    || action.action_id != *action_id
+                    || action.phase != ToolActionPhase::Committed
+                    || *sequence != i64::try_from(checkpoint.sequence).unwrap_or(i64::MAX)
+                    || step.run_id != *run_id
+                    || step.sequence != checkpoint.sequence
+                    || step.action_id != *action_id
+                    || step.node != NodeId::Complete
+                    || step.status != RunStatus::Completed
+                    || !step.committed
+                {
+                    return Err(ClawError::Execution(format!(
+                        "graph '{run_id}' has an incomplete or uncertain action"
+                    )));
+                }
+            }
+            checkpoints.push(checkpoint);
+        }
+        if checkpoints.iter().any(|checkpoint| checkpoint.collected)
+            && checkpoints.iter().any(|checkpoint| !checkpoint.collected)
+        {
+            return Err(ClawError::Execution(
+                "prepared graphs have inconsistent collection markers".to_string(),
+            ));
+        }
+        for mut checkpoint in checkpoints {
+            if !checkpoint.collected {
+                checkpoint.collected = true;
+                let data = serde_json::to_vec(&checkpoint)
+                    .map_err(|error| ClawError::Serialization(error.to_string()))?;
+                sqlx::query("UPDATE graph_runs SET data = ? WHERE run_id = ?")
+                    .bind(data)
+                    .bind(&checkpoint.run_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+                sqlx::query("DELETE FROM graph_steps WHERE run_id = ?")
+                    .bind(&checkpoint.run_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+                sqlx::query("DELETE FROM tool_actions WHERE run_id = ?")
+                    .bind(&checkpoint.run_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            }
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn purge_collected_runs(
+        &self,
+        owner: &GraphOwner,
+        run_ids: &[String],
+    ) -> Result<(), ClawError> {
+        let _write_gate = self.write_gate.lock().await;
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let mut transaction = connection
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let indexed: Vec<(String,)> = sqlx::query_as(
+            "SELECT run_id FROM graph_runs WHERE owner_namespace = ? AND owner_trace_id = ?",
+        )
+        .bind(&owner.namespace)
+        .bind(&owner.trace_id)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|error| ClawError::Database(error.to_string()))?;
+        if indexed.iter().any(|(id,)| !run_ids.contains(id)) {
+            return Err(ClawError::Execution(
+                "owned graph is not in the collected request list".to_string(),
+            ));
+        }
+        for run_id in run_ids {
+            let row: Option<(Vec<u8>,)> =
+                sqlx::query_as("SELECT data FROM graph_runs WHERE run_id = ?")
+                    .bind(run_id)
+                    .fetch_optional(&mut *transaction)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            if let Some((data,)) = row {
+                let checkpoint: GraphCheckpoint = serde_json::from_slice(&data)
+                    .map_err(|error| ClawError::Serialization(error.to_string()))?;
+                if checkpoint.run_id != *run_id
+                    || checkpoint.owner.as_ref() != Some(owner)
+                    || !checkpoint.collected
+                {
+                    return Err(ClawError::Execution(format!(
+                        "graph '{run_id}' is not the collected owned run"
+                    )));
+                }
+                let (remaining,): (i64,) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM graph_steps WHERE run_id = ?) + (SELECT COUNT(*) FROM tool_actions WHERE run_id = ?)")
+                    .bind(run_id).bind(run_id).fetch_one(&mut *transaction).await.map_err(|error| ClawError::Database(error.to_string()))?;
+                if remaining != 0 {
+                    return Err(ClawError::Execution(format!(
+                        "collected graph '{run_id}' still has action or step records"
+                    )));
+                }
+                sqlx::query("DELETE FROM graph_runs WHERE run_id = ?")
+                    .bind(run_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            }
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))
+    }
+
+    fn cancel_graph_checkpoint(checkpoint: &mut GraphCheckpoint) -> Option<GraphStep> {
+        if matches!(
+            checkpoint.status,
+            RunStatus::Completed | RunStatus::Cancelled
+        ) {
+            return None;
+        }
+        checkpoint.status = RunStatus::Cancelled;
+        checkpoint.current_node = NodeId::Complete;
+        checkpoint.interrupt = None;
+        checkpoint.sequence += 1;
+        checkpoint.updated_at = chrono::Utc::now();
+        Some(GraphStep {
+            run_id: checkpoint.run_id.clone(),
+            sequence: checkpoint.sequence,
+            node: checkpoint.current_node,
+            status: checkpoint.status,
+            action_id: checkpoint.state.action.id.clone(),
+            idempotency_key: format!("{}:{}", checkpoint.run_id, checkpoint.state.action.id),
+            committed: false,
+            created_at: checkpoint.updated_at,
+        })
+    }
+
+    async fn save_managed_graph(
+        pool: SqlitePool,
+        vfs: claw_memory::sqlite_vfs::WalVfsDatabase,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+        checkpoint: &GraphCheckpoint,
+        step: &GraphStep,
+        max_steps: u64,
+    ) -> Result<(), ClawError> {
+        use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome};
+        let owner = checkpoint.owner.as_ref().ok_or_else(|| {
+            ClawError::Execution("managed graph owner is unavailable".to_string())
+        })?;
+        let size = serde_json::to_vec(checkpoint)
+            .and_then(|checkpoint| {
+                serde_json::to_vec(step).map(|step| checkpoint.len().saturating_add(step.len()))
+            })
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        let mut reservation = reserve_managed_graph_request(
+            limiter.as_ref(),
+            &owner.trace_id,
+            size,
+            checkpoint.status.is_terminal(),
+            true,
+        )
+        .await?;
+        let (checkpoint_data, step_data) = match Self::prepare_graph_write(checkpoint, step) {
+            Ok(data) => data,
+            Err(error) => {
+                reservation.finish_unbound()?;
+                reservation.settle(ManagedWalOutcome::RolledBack).await?;
+                return Err(error);
+            }
+        };
+        let mut connection = ManagedWalConnection::bind(pool, vfs, reservation).await?;
+        let outcome = match connection.parts() {
+            Ok((connection, _)) => {
+                Self::save_graph_transaction(
+                    connection,
+                    checkpoint,
+                    step,
+                    max_steps,
+                    checkpoint_data,
+                    step_data,
+                )
+                .await
+            }
+            Err(error) => GraphTransactionOutcome::Uncertain(error),
+        };
+        settle_graph_transaction(connection, outcome).await
     }
 
     async fn save_locked(
@@ -738,18 +3454,132 @@ impl SqliteCheckpointStore {
         checkpoint: &GraphCheckpoint,
         step: &GraphStep,
     ) -> Result<(), ClawError> {
+        if self.wal_vfs.get().is_some() && checkpoint.owner.is_none() {
+            return Err(ClawError::Execution(
+                "managed graph writes without a request owner are unavailable".to_string(),
+            ));
+        }
+        let size = serde_json::to_vec(checkpoint)
+            .and_then(|checkpoint| {
+                serde_json::to_vec(step).map(|step| checkpoint.len().saturating_add(step.len()))
+            })
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        with_graph_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            size,
+            checkpoint.status.is_terminal(),
+            true,
+            self.save_locked_inner(checkpoint, step),
+        )
+        .await
+    }
+
+    fn prepare_graph_write(
+        checkpoint: &GraphCheckpoint,
+        step: &GraphStep,
+    ) -> Result<(Vec<u8>, Vec<u8>), ClawError> {
         let checkpoint_data = serde_json::to_vec(checkpoint)
             .map_err(|error| ClawError::Serialization(error.to_string()))?;
         let step_data = serde_json::to_vec(step)
             .map_err(|error| ClawError::Serialization(error.to_string()))?;
-        let mut transaction = self
+        if checkpoint_data.len() > 256 * 1024
+            || step_data.len() > 256 * 1024
+            || checkpoint.run_id.len() > 256 * 1024
+            || step.run_id.len() > 256 * 1024
+        {
+            return Err(ClawError::ResourceLimit(
+                "graph storage field exceeds 256 KiB".to_string(),
+            ));
+        }
+        if checkpoint.run_id != step.run_id {
+            return Err(ClawError::Execution(
+                "graph step run identity mismatch".to_string(),
+            ));
+        }
+        if let Some(owner) = &checkpoint.owner
+            && (owner.namespace.is_empty()
+                || owner.thread_id.is_empty()
+                || owner.request_id.is_empty()
+                || owner.trace_id.is_empty()
+                || checkpoint.thread_id != owner.trace_id
+                || checkpoint.run_id
+                    != format!(
+                        "agent:{}:tool:{}",
+                        owner.trace_id, checkpoint.state.action.id
+                    ))
+        {
+            return Err(ClawError::Execution(
+                "invalid graph request ownership".to_string(),
+            ));
+        }
+        Ok((checkpoint_data, step_data))
+    }
+
+    async fn save_locked_inner(
+        &self,
+        checkpoint: &GraphCheckpoint,
+        step: &GraphStep,
+    ) -> Result<(), ClawError> {
+        let (checkpoint_data, step_data) = Self::prepare_graph_write(checkpoint, step)?;
+        let mut connection = self
             .pool
-            .begin()
+            .acquire()
             .await
             .map_err(|error| ClawError::Database(error.to_string()))?;
-        sqlx::query("INSERT OR REPLACE INTO graph_runs (run_id, data, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)")
+        Self::save_graph_transaction(
+            &mut connection,
+            checkpoint,
+            step,
+            self.max_steps,
+            checkpoint_data,
+            step_data,
+        )
+        .await
+        .into_result()
+    }
+
+    async fn save_graph_transaction(
+        connection: &mut sqlx::SqliteConnection,
+        checkpoint: &GraphCheckpoint,
+        step: &GraphStep,
+        max_steps: u64,
+        checkpoint_data: Vec<u8>,
+        step_data: Vec<u8>,
+    ) -> GraphTransactionOutcome<()> {
+        let mut transaction = match connection.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return GraphTransactionOutcome::Uncertain(ClawError::Database(error.to_string()));
+            }
+        };
+        let result: Result<(), ClawError> = async {
+        let existing: Option<StoredGraphRow> = sqlx::query_as(
+            "SELECT owner_namespace, owner_trace_id, data FROM graph_runs WHERE run_id = ?",
+        )
+        .bind(&checkpoint.run_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|error| ClawError::Database(error.to_string()))?;
+        if let Some((namespace, trace_id, data)) = existing {
+            let stored: GraphCheckpoint = serde_json::from_slice(&data)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            if stored.collected
+                || stored.owner != checkpoint.owner
+                || namespace.as_deref()
+                    != stored.owner.as_ref().map(|owner| owner.namespace.as_str())
+                || trace_id.as_deref() != stored.owner.as_ref().map(|owner| owner.trace_id.as_str())
+            {
+                return Err(ClawError::Execution(format!(
+                    "graph ownership mismatch for run '{}'",
+                    checkpoint.run_id
+                )));
+            }
+        }
+        sqlx::query("INSERT INTO graph_runs (run_id, data, owner_namespace, owner_trace_id, updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(run_id) DO UPDATE SET data = excluded.data, updated_at = CURRENT_TIMESTAMP")
             .bind(&checkpoint.run_id)
             .bind(checkpoint_data)
+            .bind(checkpoint.owner.as_ref().map(|owner| owner.namespace.as_str()))
+            .bind(checkpoint.owner.as_ref().map(|owner| owner.trace_id.as_str()))
             .execute(&mut *transaction)
             .await
             .map_err(|error| ClawError::Database(error.to_string()))?;
@@ -762,15 +3592,84 @@ impl SqliteCheckpointStore {
             .map_err(|error| ClawError::Database(error.to_string()))?;
         sqlx::query("DELETE FROM graph_steps WHERE run_id = ? AND sequence <= (SELECT COALESCE(MAX(sequence), 0) - ? FROM graph_steps WHERE run_id = ?)")
             .bind(&checkpoint.run_id)
-            .bind(i64::try_from(self.max_steps).unwrap_or(i64::MAX))
+            .bind(i64::try_from(max_steps).unwrap_or(i64::MAX))
             .bind(&checkpoint.run_id)
             .execute(&mut *transaction)
             .await
             .map_err(|error| ClawError::Database(error.to_string()))?;
-        transaction
-            .commit()
+        Ok(())
+        }.await;
+        finish_graph_transaction(transaction, result).await
+    }
+
+    async fn save_owned_action_transaction(
+        connection: &mut sqlx::SqliteConnection,
+        action: &ToolActionRecord,
+        owner: Option<&GraphOwner>,
+        data: Vec<u8>,
+    ) -> GraphTransactionOutcome<()> {
+        let mut tx = match connection.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return GraphTransactionOutcome::Uncertain(ClawError::Database(error.to_string()));
+            }
+        };
+        let result: Result<(), ClawError> = async {
+            let lengths: Option<(Option<i64>, Option<i64>, i64)> = sqlx::query_as(
+                "SELECT length(CAST(owner_namespace AS BLOB)), length(CAST(owner_trace_id AS BLOB)), length(CAST(data AS BLOB)) FROM graph_runs WHERE run_id = ?",
+            )
+            .bind(&action.run_id)
+            .fetch_optional(&mut *tx)
             .await
-            .map_err(|error| ClawError::Database(error.to_string()))
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+            let (namespace_len, trace_len, data_len) = lengths.ok_or_else(|| {
+                ClawError::Execution("graph request ownership is unavailable".to_string())
+            })?;
+            if [namespace_len, trace_len, Some(data_len)]
+                .into_iter()
+                .flatten()
+                .any(|length| !(0..=262_144).contains(&length))
+            {
+                return Err(ClawError::ResourceLimit(
+                    "graph request ownership field exceeds 256 KiB".to_string(),
+                ));
+            }
+            let row: Option<StoredGraphRow> = sqlx::query_as(
+                "SELECT owner_namespace, owner_trace_id, data FROM graph_runs WHERE run_id = ?",
+            )
+            .bind(&action.run_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+            let (namespace, trace_id, graph_data) = row.ok_or_else(|| {
+                ClawError::Execution("graph request ownership is unavailable".to_string())
+            })?;
+            let graph: GraphCheckpoint = serde_json::from_slice(&graph_data)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            if graph.owner.as_ref() != owner
+                || namespace.as_deref()
+                    != graph.owner.as_ref().map(|value| value.namespace.as_str())
+                || trace_id.as_deref()
+                    != graph.owner.as_ref().map(|value| value.trace_id.as_str())
+                || graph.run_id != action.run_id
+                || graph.state.action.id != action.action_id
+                || graph.collected
+            {
+                return Err(ClawError::Execution(
+                    "graph request ownership does not match the action".to_string(),
+                ));
+            }
+            sqlx::query("INSERT OR REPLACE INTO tool_actions (run_id, action_id, data, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)")
+                .bind(&action.run_id)
+                .bind(&action.action_id)
+                .bind(data)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+            Ok(())
+        }
+        .await;
+        finish_graph_transaction(tx, result).await
     }
 }
 
@@ -780,7 +3679,43 @@ impl CheckpointStore for SqliteCheckpointStore {
         true
     }
 
-    async fn save(&self, checkpoint: &GraphCheckpoint, step: &GraphStep) -> Result<(), ClawError> {
+    async fn lock_operation(&self) -> Result<Option<File>, ClawError> {
+        match &self.operation_lock {
+            Some(lock) => Ok(Some(lock.shared().await?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn save(
+        &self,
+        checkpoint: &GraphCheckpoint,
+        step: &GraphStep,
+        guard: Option<Arc<GraphWriteGuard>>,
+    ) -> Result<(), ClawError> {
+        if let Some(vfs) = self.wal_vfs.get().cloned() {
+            let guard = guard
+                .filter(|guard| guard.permits_request_write(&checkpoint.run_id))
+                .ok_or_else(|| {
+                    ClawError::Execution("managed graph request work is unavailable".to_string())
+                })?;
+            let limiter = self.storage_limiter.get().cloned().ok_or_else(|| {
+                ClawError::Execution("managed graph accounting is unavailable".to_string())
+            })?;
+            let pool = self.pool.clone();
+            let gate = Arc::clone(&self.write_gate);
+            let checkpoint = checkpoint.clone();
+            let step = step.clone();
+            let max_steps = self.max_steps;
+            return tokio::spawn(async move {
+                let _guard = guard;
+                let _gate = gate.lock_owned().await;
+                Self::save_managed_graph(pool, vfs, limiter, &checkpoint, &step, max_steps).await
+            })
+            .await
+            .map_err(|error| {
+                ClawError::Execution(format!("graph write worker failed: {error}"))
+            })?;
+        }
         let _write_gate = self.write_gate.lock().await;
         self.save_locked(checkpoint, step).await
     }
@@ -803,39 +3738,85 @@ impl CheckpointStore for SqliteCheckpointStore {
         &self,
         run_id: &str,
         _reason: &str,
+        guard: Option<Arc<GraphWriteGuard>>,
     ) -> Result<Option<GraphCheckpoint>, ClawError> {
+        if let Some(vfs) = self.wal_vfs.get().cloned() {
+            let guard = guard
+                .filter(|guard| guard.permits_cancel(run_id))
+                .ok_or_else(|| {
+                    ClawError::Execution(
+                        "managed graph cancellation control is unavailable".to_string(),
+                    )
+                })?;
+            let limiter = self.storage_limiter.get().cloned().ok_or_else(|| {
+                ClawError::Execution("managed graph accounting is unavailable".to_string())
+            })?;
+            let pool = self.pool.clone();
+            let gate = Arc::clone(&self.write_gate);
+            let run_id = run_id.to_string();
+            let max_steps = self.max_steps;
+            return tokio::spawn(async move {
+                let _guard = guard;
+                let _gate = gate.lock_owned().await;
+                let row: Option<(Vec<u8>,)> =
+                    sqlx::query_as("SELECT data FROM graph_runs WHERE run_id = ?")
+                        .bind(&run_id)
+                        .fetch_optional(&pool)
+                        .await
+                        .map_err(|error| ClawError::Database(error.to_string()))?;
+                let Some((data,)) = row else {
+                    return Ok(None);
+                };
+                let mut checkpoint: GraphCheckpoint = serde_json::from_slice(&data)
+                    .map_err(|error| ClawError::Serialization(error.to_string()))?;
+                if checkpoint.run_id != run_id {
+                    return Err(ClawError::Execution(
+                        "graph cancellation run identity mismatch".to_string(),
+                    ));
+                }
+                if let Some(step) = Self::cancel_graph_checkpoint(&mut checkpoint) {
+                    Self::save_managed_graph(pool, vfs, limiter, &checkpoint, &step, max_steps)
+                        .await?;
+                }
+                Ok(Some(checkpoint))
+            })
+            .await
+            .map_err(|error| {
+                ClawError::Execution(format!("graph cancellation worker failed: {error}"))
+            })?;
+        }
         let _write_gate = self.write_gate.lock().await;
         let Some(mut checkpoint) = self.load(run_id).await? else {
             return Ok(None);
         };
-        if !matches!(
-            checkpoint.status,
-            RunStatus::Completed | RunStatus::Cancelled
-        ) {
-            checkpoint.status = RunStatus::Cancelled;
-            checkpoint.current_node = NodeId::Complete;
-            checkpoint.interrupt = None;
-            checkpoint.sequence += 1;
-            checkpoint.updated_at = chrono::Utc::now();
-            let step = GraphStep {
-                run_id: checkpoint.run_id.clone(),
-                sequence: checkpoint.sequence,
-                node: checkpoint.current_node,
-                status: checkpoint.status,
-                action_id: checkpoint.state.action.id.clone(),
-                idempotency_key: format!("{}:{}", checkpoint.run_id, checkpoint.state.action.id),
-                committed: false,
-                created_at: checkpoint.updated_at,
-            };
+        if let Some(step) = Self::cancel_graph_checkpoint(&mut checkpoint) {
             self.save_locked(&checkpoint, &step).await?;
         }
         Ok(Some(checkpoint))
     }
 
     async fn save_action(&self, action: &ToolActionRecord) -> Result<(), ClawError> {
+        if self.wal_vfs.get().is_some() {
+            return Err(ClawError::Execution(
+                "managed action writes without a request owner are unavailable".to_string(),
+            ));
+        }
+        let size = serde_json::to_vec(action)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?
+            .len();
+        let recovery = action.phase != ToolActionPhase::Prepared;
+        with_graph_reservation(self.storage_limiter.get().map(AsRef::as_ref), size, recovery, true, async {
         let _write_gate = self.write_gate.lock().await;
         let data = serde_json::to_vec(action)
             .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        if data.len() > 256 * 1024
+            || action.run_id.len() > 256 * 1024
+            || action.action_id.len() > 256 * 1024
+        {
+            return Err(ClawError::ResourceLimit(
+                "graph action field exceeds 256 KiB".to_string(),
+            ));
+        }
         sqlx::query("INSERT OR REPLACE INTO tool_actions (run_id, action_id, data, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)")
             .bind(&action.run_id)
             .bind(&action.action_id)
@@ -844,6 +3825,91 @@ impl CheckpointStore for SqliteCheckpointStore {
             .await
             .map_err(|error| ClawError::Database(error.to_string()))?;
         Ok(())
+        }).await
+    }
+
+    async fn save_action_for_owner(
+        &self,
+        action: &ToolActionRecord,
+        owner: Option<&GraphOwner>,
+        guard: Option<Arc<GraphWriteGuard>>,
+    ) -> Result<(), ClawError> {
+        if self.wal_vfs.get().is_some() && owner.is_none() {
+            return Err(ClawError::Execution(
+                "managed action writes without a request owner are unavailable".to_string(),
+            ));
+        }
+        let data = serde_json::to_vec(action)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        if data.len() > 256 * 1024
+            || action.run_id.len() > 256 * 1024
+            || action.action_id.len() > 256 * 1024
+        {
+            return Err(ClawError::ResourceLimit(
+                "graph action field exceeds 256 KiB".to_string(),
+            ));
+        }
+        let recovery = action.phase != ToolActionPhase::Prepared;
+        if let Some(vfs) = self.wal_vfs.get().cloned() {
+            let guard = guard
+                .filter(|guard| guard.permits_request_write(&action.run_id))
+                .ok_or_else(|| {
+                    ClawError::Execution("managed action request work is unavailable".to_string())
+                })?;
+            let owner = owner.cloned().ok_or_else(|| {
+                ClawError::Execution("managed action request owner is unavailable".to_string())
+            })?;
+            let limiter = self.storage_limiter.get().cloned().ok_or_else(|| {
+                ClawError::Execution("managed graph accounting is unavailable".to_string())
+            })?;
+            let pool = self.pool.clone();
+            let gate = Arc::clone(&self.write_gate);
+            let action = action.clone();
+            return tokio::spawn(async move {
+                let _guard = guard;
+                let reservation = reserve_managed_graph_request(
+                    limiter.as_ref(),
+                    &owner.trace_id,
+                    data.len(),
+                    recovery,
+                    true,
+                )
+                .await?;
+                let _gate = gate.lock_owned().await;
+                let mut connection =
+                    claw_memory::sqlite::ManagedWalConnection::bind(pool, vfs, reservation).await?;
+                let outcome = match connection.parts() {
+                    Ok((connection, _)) => {
+                        Self::save_owned_action_transaction(connection, &action, Some(&owner), data)
+                            .await
+                    }
+                    Err(error) => GraphTransactionOutcome::Uncertain(error),
+                };
+                settle_graph_transaction(connection, outcome).await
+            })
+            .await
+            .map_err(|error| {
+                ClawError::Execution(format!("graph action worker failed: {error}"))
+            })?;
+        }
+        with_graph_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            data.len(),
+            recovery,
+            true,
+            async {
+                let _write_gate = self.write_gate.lock().await;
+                let mut connection = self
+                    .pool
+                    .acquire()
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+                Self::save_owned_action_transaction(&mut connection, action, owner, data)
+                    .await
+                    .into_result()
+            },
+        )
+        .await
     }
 
     async fn load_action(
@@ -870,6 +3936,1579 @@ impl CheckpointStore for SqliteCheckpointStore {
 mod tests {
     use super::*;
     use claw_api::Role;
+    use claw_api::storage_budget::{StorageDemand, StorageLimiter, StorageReservation};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn managed_collection_reserves_only_the_bound_transaction_wal_limit() {
+        use claw_api::storage_budget::StorageClass;
+        for bytes in [256 * 1024, 2 * 1024 * 1024] {
+            assert_eq!(
+                managed_graph_collection_demands(Some(bytes)).unwrap(),
+                [StorageDemand {
+                    class: StorageClass::GraphWalRecovery,
+                    bytes
+                }]
+            );
+        }
+        assert!(managed_graph_collection_demands(None).is_err());
+        assert!(managed_graph_collection_demands(Some(0)).is_err());
+    }
+
+    async fn ack_graph_fixture() -> (
+        tempfile::TempDir,
+        Arc<CheckpointManager>,
+        Arc<SqliteCheckpointStore>,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ack-graph.sqlite3");
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let manager = Arc::new(
+            CheckpointManager::open_with_options(options, Some(path.clone()), None, None)
+                .await
+                .unwrap(),
+        );
+        let operation = FileLock::for_database(&path, LockKind::Operations).unwrap();
+        let store = Arc::new(
+            SqliteCheckpointStore::initialize(
+                manager.shared_pool(),
+                Some(path),
+                Some(operation),
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        (directory, manager, store)
+    }
+
+    fn ack_graph_records(
+        owner: &GraphOwner,
+        action_id: &str,
+    ) -> (GraphCheckpoint, GraphStep, ToolActionRecord) {
+        let action = claw_api::Action::new(
+            action_id,
+            claw_api::ActionKind::Custom("test".into()),
+            "test",
+            serde_json::json!({}),
+        );
+        let now = chrono::Utc::now();
+        let run_id = format!("agent:{}:tool:{action_id}", owner.trace_id);
+        let graph = GraphCheckpoint {
+            graph_version: crate::GRAPH_VERSION,
+            run_id: run_id.clone(),
+            thread_id: owner.trace_id.clone(),
+            status: RunStatus::Completed,
+            current_node: NodeId::Complete,
+            sequence: 1,
+            state: crate::GraphState {
+                goal: "acknowledgement".into(),
+                action: action.clone(),
+                parent_namespace: Vec::new(),
+                confirmation_granted: false,
+                snapshot_fingerprint: None,
+                budget: None,
+            },
+            interrupt: None,
+            updated_at: now,
+            owner: Some(owner.clone()),
+            collected: false,
+        };
+        let step = GraphStep {
+            run_id: run_id.clone(),
+            sequence: 1,
+            node: NodeId::Complete,
+            status: RunStatus::Completed,
+            action_id: action.id.clone(),
+            idempotency_key: "test-key".into(),
+            committed: true,
+            created_at: now,
+        };
+        let record = ToolActionRecord {
+            run_id,
+            action_id: action.id,
+            tool_name: action.name,
+            idempotency_key: "test-key".into(),
+            semantics: claw_api::ToolSemantics::default(),
+            phase: ToolActionPhase::Committed,
+            output: None,
+            error: None,
+            updated_at: now,
+            recovery: None,
+        };
+        (graph, step, record)
+    }
+
+    #[tokio::test]
+    async fn ack_owner_snapshot_rejects_recovery_missing_and_corrupt_records() {
+        let (_directory, manager, store) = ack_graph_fixture().await;
+        assert_eq!(store.managed_wal_transaction_growth_bytes, None);
+        let owner = GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "thread".into(),
+            request_id: "request".into(),
+            trace_id: "original-trace".into(),
+        };
+        drop(manager.verify_owner_has_no_recovery(&owner).await.unwrap());
+        let mut other = owner.clone();
+        other.trace_id = format!("{}:tool:other", owner.trace_id);
+        let (other_graph, other_step, other_action) = ack_graph_records(&other, "other-call");
+        store.save(&other_graph, &other_step, None).await.unwrap();
+        store
+            .save_action_for_owner(&other_action, Some(&other), None)
+            .await
+            .unwrap();
+        // A different valid owner may have a run ID starting with this trace's
+        // prefix. It must be validated before it is recognized as unrelated.
+        drop(manager.verify_owner_has_no_recovery(&owner).await.unwrap());
+
+        let (graph, step, mut action) = ack_graph_records(&owner, "call");
+        store.save(&graph, &step, None).await.unwrap();
+        for phase in [ToolActionPhase::Prepared, ToolActionPhase::Uncertain] {
+            action.phase = phase;
+            store
+                .save_action_for_owner(&action, Some(&owner), None)
+                .await
+                .unwrap();
+            assert!(manager.verify_owner_has_no_recovery(&owner).await.is_err());
+        }
+        action.phase = ToolActionPhase::Committed;
+        store
+            .save_action_for_owner(&action, Some(&owner), None)
+            .await
+            .unwrap();
+        drop(manager.verify_owner_has_no_recovery(&owner).await.unwrap());
+        let mut wrong_owner = owner.clone();
+        wrong_owner.request_id = "other-request".into();
+        assert!(
+            manager
+                .verify_owner_has_no_recovery(&wrong_owner)
+                .await
+                .is_err()
+        );
+
+        let mut running = graph.clone();
+        running.status = RunStatus::Running;
+        running.current_node = NodeId::ExecuteTool;
+        let mut running_step = step.clone();
+        running_step.status = RunStatus::Running;
+        running_step.node = NodeId::ExecuteTool;
+        running_step.committed = false;
+        store.save(&running, &running_step, None).await.unwrap();
+        assert!(manager.verify_owner_has_no_recovery(&owner).await.is_err());
+        store.save(&graph, &step, None).await.unwrap();
+
+        sqlx::query("DELETE FROM tool_actions WHERE run_id = ?")
+            .bind(&graph.run_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(manager.verify_owner_has_no_recovery(&owner).await.is_err());
+        store
+            .save_action_for_owner(&action, Some(&owner), None)
+            .await
+            .unwrap();
+
+        sqlx::query("DELETE FROM graph_steps WHERE run_id = ?")
+            .bind(&graph.run_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(manager.verify_owner_has_no_recovery(&owner).await.is_err());
+        store.save(&graph, &step, None).await.unwrap();
+        sqlx::query("INSERT INTO tool_actions (run_id, action_id, data) VALUES (?, ?, ?)")
+            .bind(&graph.run_id)
+            .bind("extra-action")
+            .bind(serde_json::to_vec(&action).unwrap())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(manager.verify_owner_has_no_recovery(&owner).await.is_err());
+        sqlx::query("DELETE FROM tool_actions WHERE run_id = ? AND action_id = ?")
+            .bind(&graph.run_id)
+            .bind("extra-action")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tool_actions SET data = ? WHERE run_id = ?")
+            .bind(b"invalid-json".as_slice())
+            .bind(&graph.run_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(manager.verify_owner_has_no_recovery(&owner).await.is_err());
+        store
+            .save_action_for_owner(&action, Some(&owner), None)
+            .await
+            .unwrap();
+
+        sqlx::query("UPDATE graph_runs SET owner_trace_id = ? WHERE run_id = ?")
+            .bind("wrong-index")
+            .bind(&graph.run_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(manager.verify_owner_has_no_recovery(&owner).await.is_err());
+        sqlx::query(
+            "UPDATE graph_runs SET owner_namespace = NULL, owner_trace_id = NULL WHERE run_id = ?",
+        )
+        .bind(&graph.run_id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        assert!(manager.verify_owner_has_no_recovery(&owner).await.is_err());
+        let mut legacy_graph = graph.clone();
+        legacy_graph.owner = None;
+        sqlx::query("UPDATE graph_runs SET data = ? WHERE run_id = ?")
+            .bind(serde_json::to_vec(&legacy_graph).unwrap())
+            .bind(&graph.run_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(manager.verify_owner_has_no_recovery(&owner).await.is_err());
+        sqlx::query("UPDATE graph_runs SET owner_namespace = ?, owner_trace_id = ?, data = ? WHERE run_id = ?")
+            .bind(&owner.namespace).bind(&owner.trace_id).bind(b"invalid-json".as_slice())
+            .bind(&graph.run_id).execute(&store.pool).await.unwrap();
+        assert!(manager.verify_owner_has_no_recovery(&owner).await.is_err());
+        sqlx::query("UPDATE graph_runs SET data = ? WHERE run_id = ?")
+            .bind(serde_json::to_vec(&graph).unwrap())
+            .bind(&graph.run_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE graph_runs SET run_id = NULL WHERE run_id = ?")
+            .bind(&graph.run_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(manager.verify_owner_has_no_recovery(&owner).await.is_err());
+        sqlx::query("UPDATE graph_runs SET run_id = ? WHERE run_id IS NULL")
+            .bind(&graph.run_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        drop(manager.verify_owner_has_no_recovery(&owner).await.unwrap());
+        drop(store);
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn ack_owner_checks_more_than_one_page_without_dropping_later_recovery() {
+        let (_directory, manager, store) = ack_graph_fixture().await;
+        let owner = GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "thread".into(),
+            request_id: "request".into(),
+            trace_id: "original-trace".into(),
+        };
+        let mut last_action = None;
+        for index in 0..17 {
+            let (graph, step, action) = ack_graph_records(&owner, &format!("call-{index}"));
+            store.save(&graph, &step, None).await.unwrap();
+            store
+                .save_action_for_owner(&action, Some(&owner), None)
+                .await
+                .unwrap();
+            last_action = Some(action);
+        }
+        drop(manager.verify_owner_has_no_recovery(&owner).await.unwrap());
+        let mut last_action = last_action.unwrap();
+        last_action.phase = ToolActionPhase::Prepared;
+        store
+            .save_action_for_owner(&last_action, Some(&owner), None)
+            .await
+            .unwrap();
+        assert!(manager.verify_owner_has_no_recovery(&owner).await.is_err());
+        drop(store);
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn ack_owner_guard_excludes_an_existing_graph_writer_until_released() {
+        let (_directory, manager, store) = ack_graph_fixture().await;
+        let owner = GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "thread".into(),
+            request_id: "request".into(),
+            trace_id: "original-trace".into(),
+        };
+        let (graph, step, action) = ack_graph_records(&owner, "call");
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let writer = {
+            let store = Arc::clone(&store);
+            let owner = owner.clone();
+            let mut graph = graph.clone();
+            let mut step = step.clone();
+            let mut action = action.clone();
+            tokio::spawn(async move {
+                let _operation = store.lock_operation().await.unwrap().unwrap();
+                graph.status = RunStatus::Running;
+                graph.current_node = NodeId::ExecuteTool;
+                step.status = RunStatus::Running;
+                step.node = NodeId::ExecuteTool;
+                step.committed = false;
+                action.phase = ToolActionPhase::Prepared;
+                store.save(&graph, &step, None).await.unwrap();
+                store
+                    .save_action_for_owner(&action, Some(&owner), None)
+                    .await
+                    .unwrap();
+                ready_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            manager.verify_owner_has_no_recovery(&owner).await,
+            Err(ClawError::Busy { .. })
+        ));
+        release_tx.send(()).unwrap();
+        writer.await.unwrap();
+        assert!(manager.verify_owner_has_no_recovery(&owner).await.is_err());
+        store.save(&graph, &step, None).await.unwrap();
+        store
+            .save_action_for_owner(&action, Some(&owner), None)
+            .await
+            .unwrap();
+        let guard = manager.verify_owner_has_no_recovery(&owner).await.unwrap();
+        assert!(matches!(
+            store.lock_operation().await,
+            Err(ClawError::Busy { .. })
+        ));
+        drop(guard);
+        drop(store.lock_operation().await.unwrap());
+        drop(store);
+        manager.close().await;
+    }
+
+    #[derive(Default)]
+    struct ReservationCounts {
+        reserved: AtomicUsize,
+        committed: AtomicUsize,
+        released: AtomicUsize,
+        reserved_notify: tokio::sync::Notify,
+    }
+
+    struct CountingLimiter(Arc<ReservationCounts>);
+    struct CountingReservation(Arc<ReservationCounts>);
+
+    #[async_trait]
+    impl StorageLimiter for CountingLimiter {
+        async fn reserve(
+            &self,
+            _demands: &[StorageDemand],
+        ) -> claw_api::Result<Box<dyn StorageReservation>> {
+            self.0.reserved.fetch_add(1, Ordering::AcqRel);
+            self.0.reserved_notify.notify_one();
+            Ok(Box::new(CountingReservation(Arc::clone(&self.0))))
+        }
+    }
+
+    #[async_trait]
+    impl StorageReservation for CountingReservation {
+        async fn commit(&mut self) -> claw_api::Result<()> {
+            self.0.committed.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        async fn release(&mut self) -> claw_api::Result<()> {
+            self.0.released.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    struct GraphSchemaLimiter(Arc<ReservationCounts>);
+    struct GraphSchemaReservation {
+        counts: Arc<ReservationCounts>,
+        id: String,
+        allocation: Option<claw_api::storage_budget::WalAllocation>,
+    }
+
+    struct BlockingGraphLimiter {
+        inner: GraphSchemaLimiter,
+        block_once: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    struct GraphOpenLimiter(Arc<ReservationCounts>);
+
+    #[async_trait]
+    impl StorageLimiter for GraphOpenLimiter {
+        async fn reserve(
+            &self,
+            demands: &[StorageDemand],
+        ) -> claw_api::Result<Box<dyn StorageReservation>> {
+            if matches!(demands, [demand] if demand.class == claw_api::storage_budget::StorageClass::GraphDatabase)
+            {
+                self.0.reserved.fetch_add(1, Ordering::AcqRel);
+                return Ok(Box::new(CountingReservation(Arc::clone(&self.0))));
+            }
+            GraphSchemaLimiter(Arc::clone(&self.0))
+                .reserve(demands)
+                .await
+        }
+    }
+
+    struct GraphRequestLimiter {
+        counts: Arc<ReservationCounts>,
+        traces: std::sync::Mutex<Vec<String>>,
+        block_once: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    struct ManagedGraphTestTool(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl claw_api::Tool for ManagedGraphTestTool {
+        fn name(&self) -> &str {
+            "managed-test"
+        }
+        fn description(&self) -> &str {
+            "managed graph test tool"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(&self, _arguments: serde_json::Value) -> claw_api::Result<String> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Ok("done".to_string())
+        }
+        fn requires_confirmation(&self) -> bool {
+            true
+        }
+        fn classify(&self, _arguments: &serde_json::Value) -> claw_api::ToolRisk {
+            claw_api::ToolRisk::High
+        }
+        fn semantics(&self) -> claw_api::ToolSemantics {
+            claw_api::ToolSemantics {
+                read_only: true,
+                idempotent: true,
+                external_side_effect: false,
+                ..claw_api::ToolSemantics::default()
+            }
+        }
+        fn recovery_capabilities_for(
+            &self,
+            _arguments: &serde_json::Value,
+        ) -> claw_api::ToolRecoveryCapabilities {
+            claw_api::ToolRecoveryCapabilities {
+                local_work: claw_api::ToolLocalWorkLifetime::FutureOwnsWork,
+                completion: claw_api::ToolCompletionEvidence::ExecutionFinished,
+                ..claw_api::ToolRecoveryCapabilities::default()
+            }
+        }
+    }
+
+    impl GraphRequestLimiter {
+        async fn request_reservation(
+            &self,
+            trace_id: &str,
+            wal_bytes: u64,
+        ) -> claw_api::Result<Box<dyn StorageReservation>> {
+            use claw_api::storage_budget::{WalAllocation, WalDatabase};
+            if self.block_once.swap(false, Ordering::AcqRel) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.traces.lock().unwrap().push(trace_id.to_string());
+            let number = self.counts.reserved.fetch_add(1, Ordering::AcqRel);
+            let id = format!("graph-request-{number}");
+            Ok(Box::new(GraphSchemaReservation {
+                counts: Arc::clone(&self.counts),
+                allocation: Some(WalAllocation::from_persisted_request(
+                    id.clone(),
+                    WalDatabase::Graph,
+                    wal_bytes,
+                    wal_bytes.min(2 * 1024 * 1024),
+                    trace_id.to_string(),
+                )?),
+                id,
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl StorageLimiter for GraphRequestLimiter {
+        async fn reserve(
+            &self,
+            demands: &[StorageDemand],
+        ) -> claw_api::Result<Box<dyn StorageReservation>> {
+            GraphOpenLimiter(Arc::clone(&self.counts))
+                .reserve(demands)
+                .await
+        }
+
+        async fn reserve_request_write(
+            &self,
+            trace_id: &str,
+            demands: &[StorageDemand],
+        ) -> claw_api::Result<Box<dyn StorageReservation>> {
+            let wal_bytes = demands
+                .iter()
+                .find(|demand| demand.class == claw_api::storage_budget::StorageClass::GraphWal)
+                .ok_or_else(|| ClawError::Execution("missing graph request WAL".into()))?
+                .bytes;
+            self.request_reservation(trace_id, wal_bytes).await
+        }
+
+        async fn consume_request_tail_and_write(
+            &self,
+            trace_id: &str,
+            tail: claw_api::storage_budget::RequestWalTail,
+            _demands: &[StorageDemand],
+        ) -> claw_api::Result<Box<dyn StorageReservation>> {
+            if tail.memory_bytes != 0 || tail.graph_bytes == 0 {
+                return Err(ClawError::Execution("wrong graph request tail".into()));
+            }
+            self.request_reservation(trace_id, tail.graph_bytes).await
+        }
+    }
+
+    #[async_trait]
+    impl StorageLimiter for BlockingGraphLimiter {
+        async fn reserve(
+            &self,
+            demands: &[StorageDemand],
+        ) -> claw_api::Result<Box<dyn StorageReservation>> {
+            if self.block_once.swap(false, Ordering::AcqRel) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.reserve(demands).await
+        }
+    }
+
+    #[async_trait]
+    impl StorageLimiter for GraphSchemaLimiter {
+        async fn reserve(
+            &self,
+            demands: &[StorageDemand],
+        ) -> claw_api::Result<Box<dyn StorageReservation>> {
+            use claw_api::storage_budget::{StorageClass, WalAllocation, WalDatabase};
+            let wal_bytes = demands
+                .iter()
+                .find(|demand| {
+                    matches!(
+                        demand.class,
+                        StorageClass::GraphWal | StorageClass::GraphWalRecovery
+                    )
+                })
+                .ok_or_else(|| ClawError::Execution("missing graph WAL reservation".into()))?
+                .bytes;
+            let number = self.0.reserved.fetch_add(1, Ordering::AcqRel);
+            let id = format!("graph-schema-{number}");
+            Ok(Box::new(GraphSchemaReservation {
+                counts: Arc::clone(&self.0),
+                allocation: Some(WalAllocation::from_persisted(
+                    id.clone(),
+                    WalDatabase::Graph,
+                    wal_bytes,
+                    wal_bytes.min(2 * 1024 * 1024),
+                )?),
+                id,
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl StorageReservation for GraphSchemaReservation {
+        async fn commit(&mut self) -> claw_api::Result<()> {
+            Err(ClawError::Execution("WAL receipt required".into()))
+        }
+
+        async fn release(&mut self) -> claw_api::Result<()> {
+            Err(ClawError::Execution("WAL receipt required".into()))
+        }
+
+        async fn wal_allocation(
+            &mut self,
+        ) -> claw_api::Result<claw_api::storage_budget::WalAllocation> {
+            self.allocation
+                .take()
+                .ok_or_else(|| ClawError::Execution("allocation already issued".into()))
+        }
+
+        async fn commit_with_wal_receipt(
+            &mut self,
+            receipt: &claw_api::storage_budget::WalAllocationReceipt,
+        ) -> claw_api::Result<()> {
+            if receipt.allocation_id() != self.id
+                || receipt.database() != claw_api::storage_budget::WalDatabase::Graph
+            {
+                return Err(ClawError::Execution("wrong graph WAL receipt".into()));
+            }
+            self.counts.committed.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        async fn release_with_wal_receipt(
+            &mut self,
+            _receipt: &claw_api::storage_budget::WalAllocationReceipt,
+        ) -> claw_api::Result<()> {
+            self.counts.released.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_graph_schema_migrates_legacy_data_with_real_receipts() {
+        use claw_api::storage_budget::WalDatabase;
+        use claw_memory::sqlite_vfs::WalVfsDatabase;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("graph.sqlite3");
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let mut connection = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA journal_mode=WAL")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE graph_runs (run_id TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+            .execute(&mut connection).await.unwrap();
+        sqlx::query("INSERT INTO graph_runs (run_id, data) VALUES (?, ?)")
+            .bind("legacy-run")
+            .bind(b"{}".as_slice())
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE tool_actions (run_id TEXT NOT NULL, action_id TEXT NOT NULL, data BLOB NOT NULL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (run_id, action_id))")
+            .execute(&mut connection).await.unwrap();
+        let legacy_action = ToolActionRecord {
+            run_id: "legacy-run".into(),
+            action_id: "legacy-action".into(),
+            tool_name: "legacy-tool".into(),
+            idempotency_key: "legacy-key".into(),
+            semantics: claw_api::ToolSemantics::default(),
+            phase: ToolActionPhase::Uncertain,
+            output: None,
+            error: None,
+            updated_at: chrono::Utc::now(),
+            recovery: None,
+        };
+        sqlx::query("INSERT INTO tool_actions (run_id, action_id, data) VALUES (?, ?, ?)")
+            .bind(&legacy_action.run_id)
+            .bind(&legacy_action.action_id)
+            .bind(serde_json::to_vec(&legacy_action).unwrap())
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+
+        let limits = claw_api::budget::StorageLimits::default();
+        let vfs = WalVfsDatabase::register(
+            &path,
+            WalDatabase::Graph,
+            limits.wal_per_database_hard_bytes,
+        )
+        .unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(vfs.options(options))
+            .await
+            .unwrap();
+        let counts = Arc::new(ReservationCounts::default());
+        let limiter: Arc<dyn StorageLimiter> = Arc::new(GraphSchemaLimiter(Arc::clone(&counts)));
+        let store = SqliteCheckpointStore::from_shared_pool(
+            pool.clone(),
+            &path,
+            &limits,
+            limiter,
+            Some(vfs),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store.managed_wal_transaction_growth_bytes,
+            Some(limits.wal_transaction_growth_bytes)
+        );
+
+        let columns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('graph_runs') WHERE name IN ('owner_namespace', 'owner_trace_id')")
+            .fetch_one(&pool).await.unwrap();
+        let index: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_graph_runs_owner'")
+            .fetch_one(&pool).await.unwrap();
+        let data: Vec<u8> =
+            sqlx::query_scalar("SELECT data FROM graph_runs WHERE run_id = 'legacy-run'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(columns, 2);
+        assert_eq!(index, 1);
+        assert_eq!(data, b"{}");
+        assert_eq!(counts.reserved.load(Ordering::Acquire), 4);
+        assert_eq!(counts.committed.load(Ordering::Acquire), 4);
+        assert_eq!(counts.released.load(Ordering::Acquire), 0);
+        let mut changed_action = legacy_action.clone();
+        changed_action.phase = ToolActionPhase::Committed;
+        assert!(store.save_action(&changed_action).await.is_err());
+        assert!(
+            store
+                .save_action_for_owner(&changed_action, None, None)
+                .await
+                .is_err()
+        );
+        let stored = store
+            .load_action(&legacy_action.run_id, &legacy_action.action_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.phase, ToolActionPhase::Uncertain);
+        assert_eq!(counts.reserved.load(Ordering::Acquire), 4);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_checkpoint_clear_all_preserves_existing_rows() {
+        use claw_api::storage_budget::WalDatabase;
+        use claw_memory::sqlite_vfs::WalVfsDatabase;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("checkpoints.sqlite3");
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let manager = CheckpointManager::open_with_options(options, Some(path.clone()), None, None)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO checkpoints (trace_id, data) VALUES (?, ?)")
+            .bind("original-trace")
+            .bind(b"{}".as_slice())
+            .execute(&manager.pool)
+            .await
+            .unwrap();
+        let vfs = WalVfsDatabase::register(&path, WalDatabase::Graph, 32 * 1024 * 1024).unwrap();
+        assert!(manager.wal_vfs.set(vfs).is_ok());
+        let error = manager.clear_all().await.unwrap_err();
+        assert!(error.to_string().contains("unavailable"));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM checkpoints WHERE trace_id = ?")
+            .bind("original-trace")
+            .fetch_one(&manager.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_checkpoint_startup_migrates_legacy_schema() {
+        use claw_api::storage_budget::WalDatabase;
+        use claw_memory::sqlite_vfs::WalVfsDatabase;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("checkpoints.sqlite3");
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let mut connection = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE checkpoints (trace_id TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+            .execute(&mut connection).await.unwrap();
+        let legacy = sample_checkpoint("legacy-trace", 1);
+        let legacy_data = serde_json::to_vec(&legacy).unwrap();
+        sqlx::query("INSERT INTO checkpoints (trace_id, data) VALUES (?, ?)")
+            .bind("legacy-trace")
+            .bind(&legacy_data)
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+        let limits = claw_api::budget::StorageLimits::default();
+        let vfs = WalVfsDatabase::register(
+            &path,
+            WalDatabase::Graph,
+            limits.wal_per_database_hard_bytes,
+        )
+        .unwrap();
+        let counts = Arc::new(ReservationCounts::default());
+        let limiter: Arc<dyn StorageLimiter> = Arc::new(GraphOpenLimiter(Arc::clone(&counts)));
+        let manager = CheckpointManager::open_with_managed_storage(&path, &limits, limiter, vfs)
+            .await
+            .unwrap();
+        assert!(manager.runtime_wal_vfs().is_some());
+        let copy_path = directory.path().join("standalone-copy.sqlite3");
+        let error = manager.consistent_copy(&copy_path).await.unwrap_err();
+        assert!(error.to_string().contains("unavailable"));
+        assert!(!copy_path.exists());
+        let columns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('checkpoints') WHERE name IN ('phase', 'user_message_hash')")
+            .fetch_one(&manager.pool).await.unwrap();
+        let data: Vec<u8> =
+            sqlx::query_scalar("SELECT data FROM checkpoints WHERE trace_id = 'legacy-trace'")
+                .fetch_one(&manager.pool)
+                .await
+                .unwrap();
+        assert_eq!(columns, 2);
+        assert_eq!(data, legacy_data);
+        assert_eq!(counts.reserved.load(Ordering::Acquire), 8);
+        assert_eq!(counts.committed.load(Ordering::Acquire), 8);
+        assert_eq!(counts.released.load(Ordering::Acquire), 0);
+        let recovered = manager
+            .find_recovery_candidate("legacy-", "test query")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.trace_id, "legacy-trace");
+        let (phase, message_hash): (String, String) =
+            sqlx::query_as("SELECT phase, user_message_hash FROM checkpoints WHERE trace_id = ?")
+                .bind("legacy-trace")
+                .fetch_one(&manager.pool)
+                .await
+                .unwrap();
+        assert_eq!(phase, "before_provider");
+        assert_eq!(message_hash, user_message_hash("test query"));
+        assert_eq!(counts.reserved.load(Ordering::Acquire), 9);
+        assert_eq!(counts.committed.load(Ordering::Acquire), 9);
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_checkpoint_request_uses_original_trace_and_keeps_work_until_cancelled() {
+        use claw_api::storage_budget::WalDatabase;
+        use claw_memory::sqlite_vfs::WalVfsDatabase;
+        use std::sync::atomic::AtomicBool;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("checkpoints.sqlite3");
+        let limits = claw_api::budget::StorageLimits::default();
+        let vfs = WalVfsDatabase::register(
+            &path,
+            WalDatabase::Graph,
+            limits.wal_per_database_hard_bytes,
+        )
+        .unwrap();
+        let counts = Arc::new(ReservationCounts::default());
+        let request_limiter = Arc::new(GraphRequestLimiter {
+            counts: Arc::clone(&counts),
+            traces: std::sync::Mutex::new(Vec::new()),
+            block_once: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let limiter: Arc<dyn StorageLimiter> = request_limiter.clone();
+        let manager = Arc::new(
+            CheckpointManager::open_with_managed_storage(&path, &limits, limiter, vfs)
+                .await
+                .unwrap(),
+        );
+        let initial = sample_checkpoint("original-trace", 1);
+        let budget = task_budget();
+        manager
+            .save_for_request(&initial, &budget, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .load("original-trace")
+                .await
+                .unwrap()
+                .unwrap()
+                .iteration,
+            1
+        );
+        assert_eq!(
+            request_limiter.traces.lock().unwrap().as_slice(),
+            &["original-trace"]
+        );
+
+        request_limiter.block_once.store(true, Ordering::Release);
+        let cancelled_budget = task_budget();
+        let waiter = {
+            let manager = Arc::clone(&manager);
+            let budget = cancelled_budget.clone();
+            tokio::spawn(async move {
+                manager
+                    .save_for_request(&completed_checkpoint("original-trace"), &budget, None)
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), request_limiter.entered.notified())
+            .await
+            .unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert_eq!(cancelled_budget.active_work(), 1);
+        assert_eq!(cancelled_budget.snapshot().retained_work, 1);
+        assert!(
+            manager
+                .operation_lock
+                .as_ref()
+                .unwrap()
+                .try_exclusive()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        cancelled_budget.cancel();
+        request_limiter.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cancelled_budget.active_work() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_ne!(
+            manager.load("original-trace").await.unwrap().unwrap().phase,
+            AgentCheckpointPhase::Completed
+        );
+        assert_eq!(counts.released.load(Ordering::Acquire), 1);
+
+        manager
+            .save_for_request(
+                &completed_checkpoint("original-trace"),
+                &task_budget(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.load("original-trace").await.unwrap().unwrap().phase,
+            AgentCheckpointPhase::Completed
+        );
+        assert!(
+            manager
+                .acknowledge_completed("original-trace")
+                .await
+                .unwrap()
+        );
+        assert!(manager.load("original-trace").await.unwrap().is_none());
+        manager
+            .save_for_request(
+                &sample_checkpoint("original-trace", 2),
+                &task_budget(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            manager
+                .acknowledge_completed("original-trace")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager
+                .load("original-trace")
+                .await
+                .unwrap()
+                .unwrap()
+                .iteration,
+            2
+        );
+        manager.clear("original-trace").await.unwrap();
+        assert!(manager.load("original-trace").await.unwrap().is_none());
+        {
+            let traces = request_limiter.traces.lock().unwrap();
+            assert_eq!(traces.len(), 7);
+            assert!(traces.iter().all(|trace| trace == "original-trace"));
+        }
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_graph_runner_uses_original_trace_for_actions_and_cancel() {
+        use claw_api::storage_budget::WalDatabase;
+        use claw_memory::sqlite_vfs::WalVfsDatabase;
+        use std::sync::atomic::AtomicBool;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("graph.sqlite3");
+        let limits = claw_api::budget::StorageLimits::default();
+        let vfs = WalVfsDatabase::register(
+            &path,
+            WalDatabase::Graph,
+            limits.wal_per_database_hard_bytes,
+        )
+        .unwrap();
+        let counts = Arc::new(ReservationCounts::default());
+        let request_limiter = Arc::new(GraphRequestLimiter {
+            counts: Arc::clone(&counts),
+            traces: std::sync::Mutex::new(Vec::new()),
+            block_once: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let limiter: Arc<dyn StorageLimiter> = request_limiter.clone();
+        let manager = CheckpointManager::open_with_managed_storage(
+            &path,
+            &limits,
+            Arc::clone(&limiter),
+            vfs.clone(),
+        )
+        .await
+        .unwrap();
+        let store = Arc::new(
+            SqliteCheckpointStore::from_shared_pool(
+                manager.shared_pool(),
+                &path,
+                &limits,
+                Arc::clone(&limiter),
+                Some(vfs.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut registry = claw_tools::ToolRegistry::new();
+        registry
+            .register(ManagedGraphTestTool(Arc::clone(&calls)))
+            .unwrap();
+        let runner = crate::GraphRunner::new(
+            Arc::new(crate::ExecutionKernel::new(
+                registry,
+                claw_tools::PolicyGate::default(),
+            )),
+            store.clone(),
+        );
+        let owner = GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "thread".into(),
+            request_id: "request".into(),
+            trace_id: "original-trace".into(),
+        };
+        let budget = task_budget();
+        let run_id = "agent:original-trace:tool:call";
+        let action = claw_api::Action::new(
+            "call",
+            claw_api::ActionKind::Custom("managed-test".into()),
+            "managed-test",
+            serde_json::json!({}),
+        );
+        let start = runner
+            .command_with_owner_and_budget(
+                crate::GraphCommand::Start {
+                    run_id: run_id.into(),
+                    thread_id: owner.trace_id.clone(),
+                    goal: "test".into(),
+                    action,
+                },
+                Some(owner.clone()),
+                budget.clone(),
+            )
+            .await;
+        assert!(matches!(
+            start,
+            crate::GraphOutcome::Interrupted(crate::Interrupt::Confirmation { .. })
+        ));
+        let rejected = ToolActionRecord {
+            run_id: run_id.into(),
+            action_id: "call".into(),
+            tool_name: "managed-test".into(),
+            idempotency_key: "owner-mismatch".into(),
+            semantics: claw_api::ToolSemantics::default(),
+            phase: ToolActionPhase::Prepared,
+            output: None,
+            error: None,
+            updated_at: chrono::Utc::now(),
+            recovery: None,
+        };
+        let data = serde_json::to_vec(&rejected).unwrap();
+        let mut other_owner = owner.clone();
+        other_owner.request_id = "another-request".into();
+        let released_before = counts.released.load(Ordering::Acquire);
+        let reservation = reserve_managed_graph_request(
+            limiter.as_ref(),
+            &owner.trace_id,
+            data.len(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        let operation_guard = store.lock_operation().await.unwrap();
+        let write_guard = store.write_gate.lock().await;
+        let mut connection = claw_memory::sqlite::ManagedWalConnection::bind(
+            manager.shared_pool(),
+            vfs.clone(),
+            reservation,
+        )
+        .await
+        .unwrap();
+        let outcome = {
+            let (connection, _) = connection.parts().unwrap();
+            SqliteCheckpointStore::save_owned_action_transaction(
+                connection,
+                &rejected,
+                Some(&other_owner),
+                data,
+            )
+            .await
+        };
+        assert!(settle_graph_transaction(connection, outcome).await.is_err());
+        assert_eq!(counts.released.load(Ordering::Acquire), released_before + 1);
+        assert!(store.load_action(run_id, "call").await.unwrap().is_none());
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        drop(write_guard);
+        drop(operation_guard);
+        let completed = runner
+            .command_with_owner_and_budget(
+                crate::GraphCommand::Resume {
+                    run_id: run_id.into(),
+                    approved: true,
+                },
+                Some(owner.clone()),
+                budget,
+            )
+            .await;
+        assert!(matches!(completed, crate::GraphOutcome::Completed(_)));
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            store
+                .load_action(run_id, "call")
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            ToolActionPhase::Committed
+        );
+
+        let cancel_id = "agent:original-trace:tool:cancel";
+        let action = claw_api::Action::new(
+            "cancel",
+            claw_api::ActionKind::Custom("managed-test".into()),
+            "managed-test",
+            serde_json::json!({}),
+        );
+        let start = runner
+            .command_with_owner_and_budget(
+                crate::GraphCommand::Start {
+                    run_id: cancel_id.into(),
+                    thread_id: owner.trace_id.clone(),
+                    goal: "cancel".into(),
+                    action,
+                },
+                Some(owner.clone()),
+                task_budget(),
+            )
+            .await;
+        assert!(matches!(
+            start,
+            crate::GraphOutcome::Interrupted(crate::Interrupt::Confirmation { .. })
+        ));
+        let expired = claw_api::TaskBudget::new(
+            claw_api::ResourceLimits::default(),
+            std::time::Instant::now() - Duration::from_secs(60),
+        )
+        .unwrap();
+        let cancelled = runner
+            .command_with_owner_and_budget(
+                crate::GraphCommand::Cancel {
+                    run_id: cancel_id.into(),
+                    reason: "rejected".into(),
+                },
+                Some(owner),
+                expired,
+            )
+            .await;
+        assert!(matches!(cancelled, crate::GraphOutcome::Cancelled));
+        assert_eq!(
+            store.load(cancel_id).await.unwrap().unwrap().status,
+            RunStatus::Cancelled
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        {
+            let traces = request_limiter.traces.lock().unwrap();
+            assert!(!traces.is_empty());
+            assert!(traces.iter().all(|trace| trace == "original-trace"));
+        }
+        store.close().await;
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_graph_collection_keeps_locks_after_waiter_cancel_and_returns_budget() {
+        use claw_api::storage_budget::WalDatabase;
+        use claw_memory::sqlite_vfs::WalVfsDatabase;
+        use std::sync::atomic::AtomicBool;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("graph.sqlite3");
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let mut connection = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA journal_mode=WAL")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE graph_runs (run_id TEXT PRIMARY KEY, data BLOB NOT NULL, owner_namespace TEXT, owner_trace_id TEXT)")
+            .execute(&mut connection).await.unwrap();
+        connection.close().await.unwrap();
+        let vfs = WalVfsDatabase::register(&path, WalDatabase::Graph, 32 * 1024 * 1024).unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(vfs.options(options))
+            .await
+            .unwrap();
+        let counts = Arc::new(ReservationCounts::default());
+        let blocking = Arc::new(BlockingGraphLimiter {
+            inner: GraphSchemaLimiter(Arc::clone(&counts)),
+            block_once: AtomicBool::new(true),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let limiter: Arc<dyn StorageLimiter> = blocking.clone();
+        let store = Arc::new(SqliteCheckpointStore {
+            pool,
+            max_steps: 64,
+            write_gate: Arc::new(Mutex::new(())),
+            operation_lock: Some(FileLock::for_database(&path, LockKind::Operations).unwrap()),
+            lifecycle_guard: Mutex::new(None),
+            database_identity: None,
+            storage_limiter: OnceLock::from(limiter),
+            wal_vfs: OnceLock::from(vfs),
+            managed_wal_transaction_growth_bytes: Some(2 * 1024 * 1024),
+        });
+        let owner = GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "thread".into(),
+            request_id: "request".into(),
+            trace_id: "original-trace".into(),
+        };
+        let mut unguarded = CollectionBudget::new();
+        assert!(
+            store
+                .collect_owned_run_bounded(&owner, "missing", &mut unguarded)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .purge_collected_run_bounded(&owner, "missing", &mut unguarded)
+                .await
+                .is_err()
+        );
+        assert_eq!(unguarded.graphs, 16);
+
+        let maintenance_gate = crate::file_lock::MaintenanceGate::for_database(&path).unwrap();
+        let run_lock = Arc::new(Mutex::new(()));
+        let guards = Arc::new(GraphCollectionGuards::new(
+            Arc::new(store.try_collection_lock().await.unwrap().unwrap()),
+            maintenance_gate.try_start().await.unwrap().unwrap(),
+            vec![Arc::clone(&run_lock).lock_owned().await],
+        ));
+        let weak_guards = Arc::downgrade(&guards);
+        let waiter = {
+            let store = Arc::clone(&store);
+            let owner = owner.clone();
+            tokio::spawn(async move {
+                let mut budget = CollectionBudget::new();
+                store
+                    .collect_owned_run_bounded_guarded(&owner, "missing", &mut budget, guards)
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), blocking.entered.notified())
+            .await
+            .unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(weak_guards.upgrade().is_some());
+        assert!(maintenance_gate.try_start().await.unwrap().is_none());
+        assert!(store.try_collection_lock().await.unwrap().is_none());
+        assert!(run_lock.try_lock().is_err());
+        blocking.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while weak_guards.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(counts.released.load(Ordering::Acquire), 1);
+
+        let guards = Arc::new(GraphCollectionGuards::new(
+            Arc::new(store.try_collection_lock().await.unwrap().unwrap()),
+            maintenance_gate.try_start().await.unwrap().unwrap(),
+            vec![Arc::clone(&run_lock).lock_owned().await],
+        ));
+        let mut budget = CollectionBudget::new();
+        assert!(
+            store
+                .purge_collected_run_bounded_guarded(
+                    &owner,
+                    "missing",
+                    &mut budget,
+                    Arc::clone(&guards)
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(budget.graphs, 15);
+        assert!(
+            store
+                .collect_owned_run_bounded_guarded(&owner, "missing", &mut budget, guards)
+                .await
+                .is_err()
+        );
+        assert_eq!(budget.graphs, 14);
+        assert_eq!(counts.committed.load(Ordering::Acquire), 1);
+        assert_eq!(counts.released.load(Ordering::Acquire), 2);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn action_write_checks_durable_graph_owner_and_preserves_legacy_unknown() {
+        let store = SqliteCheckpointStore::new("sqlite::memory:").await.unwrap();
+        let owner = GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "thread".into(),
+            request_id: "request".into(),
+            trace_id: "original-trace".into(),
+        };
+        let action = claw_api::Action::new(
+            "call",
+            claw_api::ActionKind::Custom("test".into()),
+            "test",
+            serde_json::json!({}),
+        );
+        let now = chrono::Utc::now();
+        let graph = GraphCheckpoint {
+            graph_version: crate::GRAPH_VERSION,
+            run_id: "agent:original-trace:tool:call".into(),
+            thread_id: owner.trace_id.clone(),
+            status: RunStatus::Running,
+            current_node: NodeId::ExecuteTool,
+            sequence: 1,
+            state: crate::GraphState {
+                goal: "check owner".into(),
+                action: action.clone(),
+                parent_namespace: Vec::new(),
+                confirmation_granted: false,
+                snapshot_fingerprint: None,
+                budget: None,
+            },
+            interrupt: None,
+            updated_at: now,
+            owner: Some(owner.clone()),
+            collected: false,
+        };
+        let step = GraphStep {
+            run_id: graph.run_id.clone(),
+            sequence: 1,
+            node: NodeId::ExecuteTool,
+            status: RunStatus::Running,
+            action_id: action.id.clone(),
+            idempotency_key: "owner-key".into(),
+            committed: false,
+            created_at: now,
+        };
+        store.save(&graph, &step, None).await.unwrap();
+        let record = ToolActionRecord {
+            run_id: graph.run_id.clone(),
+            action_id: action.id.clone(),
+            tool_name: action.name.clone(),
+            idempotency_key: "owner-key".into(),
+            semantics: claw_api::ToolSemantics::default(),
+            phase: ToolActionPhase::Prepared,
+            output: None,
+            error: None,
+            updated_at: now,
+            recovery: None,
+        };
+        let mut other = owner.clone();
+        other.trace_id = "different-trace".into();
+        assert!(
+            store
+                .save_action_for_owner(&record, Some(&other), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .load_action(&graph.run_id, &action.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store
+            .save_action_for_owner(&record, Some(&owner), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .load_action(&graph.run_id, &action.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            ToolActionPhase::Prepared
+        );
+
+        sqlx::query("UPDATE graph_runs SET owner_trace_id = ? WHERE run_id = ?")
+            .bind("different-trace")
+            .bind(&graph.run_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let mut later = record.clone();
+        later.phase = ToolActionPhase::Committed;
+        assert!(
+            store
+                .save_action_for_owner(&later, Some(&owner), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .load_action(&graph.run_id, &action.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            ToolActionPhase::Prepared
+        );
+
+        sqlx::query("UPDATE graph_runs SET owner_trace_id = ?, data = ? WHERE run_id = ?")
+            .bind(&owner.trace_id)
+            .bind(vec![b'x'; 256 * 1024 + 1])
+            .bind(&graph.run_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let error = store
+            .save_action_for_owner(&later, Some(&owner), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ClawError::ResourceLimit(_)));
+        assert_eq!(
+            store
+                .load_action(&graph.run_id, &action.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            ToolActionPhase::Prepared
+        );
+
+        let mut legacy = graph.clone();
+        legacy.run_id = "legacy-run".into();
+        legacy.thread_id = "legacy-thread".into();
+        legacy.owner = None;
+        let mut legacy_step = step.clone();
+        legacy_step.run_id = legacy.run_id.clone();
+        store.save(&legacy, &legacy_step, None).await.unwrap();
+        let mut legacy_record = record;
+        legacy_record.run_id = legacy.run_id.clone();
+        store
+            .save_action_for_owner(&legacy_record, None, None)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .load_action(&legacy.run_id, &action.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .save_action_for_owner(&legacy_record, Some(&owner), None)
+                .await
+                .is_err()
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let vfs = claw_memory::sqlite_vfs::WalVfsDatabase::register(
+            &directory.path().join("graph.sqlite3"),
+            claw_api::storage_budget::WalDatabase::Graph,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        assert!(store.wal_vfs.set(vfs).is_ok());
+        let error = store.save(&graph, &step, None).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("managed graph request work is unavailable")
+        );
+        let error = store
+            .save_action_for_owner(&legacy_record, Some(&owner), None)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("managed action request work is unavailable")
+        );
+        legacy.status = RunStatus::Completed;
+        assert!(store.save(&legacy, &legacy_step, None).await.is_err());
+        assert_eq!(
+            store.load(&legacy.run_id).await.unwrap().unwrap().status,
+            RunStatus::Running
+        );
+    }
+
+    async fn file_manager() -> (
+        tempfile::TempDir,
+        Arc<CheckpointManager>,
+        Arc<ReservationCounts>,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("checkpoint.sqlite3");
+        let options = SqliteConnectOptions::new()
+            .filename(&database)
+            .create_if_missing(true);
+        let manager = Arc::new(
+            CheckpointManager::open_with_options(options, Some(database), None, None)
+                .await
+                .unwrap(),
+        );
+        let counts = Arc::new(ReservationCounts::default());
+        manager
+            .bind_storage_limiter(Arc::new(CountingLimiter(Arc::clone(&counts))))
+            .unwrap();
+        (directory, manager, counts)
+    }
+
+    async fn hold_operation(directory: &tempfile::TempDir) -> File {
+        FileLock::for_database(
+            &directory.path().join("checkpoint.sqlite3"),
+            LockKind::Operations,
+        )
+        .unwrap()
+        .try_exclusive()
+        .await
+        .unwrap()
+        .expect("exclusive operation lock")
+    }
+
+    fn task_budget() -> claw_api::TaskBudget {
+        claw_api::TaskBudget::new(
+            claw_api::ResourceLimits::default(),
+            std::time::Instant::now(),
+        )
+        .unwrap()
+    }
+
+    fn completed_checkpoint(trace_id: &str) -> AgentCheckpoint {
+        let mut checkpoint = sample_checkpoint(trace_id, 1);
+        checkpoint.phase = AgentCheckpointPhase::Completed;
+        checkpoint.final_response = Some("done".to_string());
+        checkpoint
+    }
+
+    async fn wait_for_contention(manager: &CheckpointManager) {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.wait_for_completed_lock_contention(),
+        )
+        .await
+        .expect("completed checkpoint did not encounter the operation lock");
+    }
 
     async fn test_manager() -> CheckpointManager {
         CheckpointManager::new("sqlite::memory:")
@@ -884,6 +5523,19 @@ mod tests {
             Some(PathBuf::from("C:/runtime/state.db"))
         );
         assert_eq!(database_path_from_url("sqlite::memory:"), None);
+        assert_eq!(database_path_from_url("sqlite://named?mode=memory"), None);
+        assert_eq!(
+            database_path_from_url("sqlite://named?%6dode=%6demory"),
+            None
+        );
+        assert_eq!(
+            database_path_from_url("sqlite://C:/runtime/my%20db.sqlite"),
+            Some(PathBuf::from("C:/runtime/my db.sqlite"))
+        );
+        assert_eq!(
+            database_path_from_url("sqlite://C:/runtime/my%3Fdb%23.sqlite"),
+            Some(PathBuf::from("C:/runtime/my?db#.sqlite"))
+        );
         assert_eq!(database_path_from_url("postgres://localhost/state"), None);
     }
 
@@ -908,6 +5560,371 @@ mod tests {
             saved_at: "2026-01-01T00:00:00Z".to_string(),
             estimated_tokens: 100,
         }
+    }
+
+    #[tokio::test]
+    async fn completed_waits_for_operation_before_reserving_storage() {
+        let (directory, manager, counts) = file_manager().await;
+        let exclusive = hold_operation(&directory).await;
+        let budget = task_budget();
+        let checkpoint = completed_checkpoint("wait-for-lock");
+        let (signal, receiver) = watch::channel(false);
+        drop(signal);
+        let worker = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move {
+                manager
+                    .save_completed_with_budget(&checkpoint, &budget, Some(receiver))
+                    .await
+            }
+        });
+        wait_for_contention(&manager).await;
+        assert!(!worker.is_finished());
+        assert_eq!(counts.reserved.load(Ordering::Acquire), 0);
+        drop(exclusive);
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("completed save did not finish")
+            .unwrap()
+            .unwrap();
+        let saved = manager.load("wait-for-lock").await.unwrap().unwrap();
+        assert_eq!(saved.phase, AgentCheckpointPhase::Completed);
+        assert_eq!(saved.final_response.as_deref(), Some("done"));
+        assert_eq!(counts.reserved.load(Ordering::Acquire), 1);
+        assert_eq!(counts.committed.load(Ordering::Acquire), 1);
+        assert_eq!(counts.released.load(Ordering::Acquire), 0);
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn completed_wait_cancelled_by_budget_or_watch_has_no_reservation() {
+        for watch_cancel in [false, true] {
+            let (directory, manager, counts) = file_manager().await;
+            let exclusive = hold_operation(&directory).await;
+            let budget = task_budget();
+            let (signal, receiver) = watch::channel(false);
+            let worker = tokio::spawn({
+                let manager = Arc::clone(&manager);
+                let budget = budget.clone();
+                async move {
+                    manager
+                        .save_completed_with_budget(
+                            &completed_checkpoint("cancel-wait"),
+                            &budget,
+                            watch_cancel.then_some(receiver),
+                        )
+                        .await
+                }
+            });
+            wait_for_contention(&manager).await;
+            if watch_cancel {
+                signal.send_replace(true);
+            } else {
+                budget.cancel();
+            }
+            let error = tokio::time::timeout(Duration::from_secs(5), worker)
+                .await
+                .expect("cancelled checkpoint kept waiting")
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(error, ClawError::Agent(ref text) if text == "run cancelled"));
+            assert_eq!(counts.reserved.load(Ordering::Acquire), 0);
+            assert!(manager.load("cancel-wait").await.unwrap().is_none());
+            drop(exclusive);
+            manager.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_wait_stops_at_original_recovery_deadline() {
+        let (directory, manager, counts) = file_manager().await;
+        let exclusive = hold_operation(&directory).await;
+        let mut limits = claw_api::ResourceLimits::default();
+        limits.run.max_duration_ms = 2_000;
+        limits.recovery_reserved_ms = 1_000;
+        let budget = claw_api::TaskBudget::new(limits, std::time::Instant::now()).unwrap();
+        let worker = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move {
+                manager
+                    .save_completed_with_budget(&completed_checkpoint("deadline"), &budget, None)
+                    .await
+            }
+        });
+        wait_for_contention(&manager).await;
+        let error = tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("checkpoint wait exceeded its deadline")
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ClawError::ResourceLimit(ref text) if text == "checkpoint lock deadline expired"
+        ));
+        assert_eq!(counts.reserved.load(Ordering::Acquire), 0);
+        assert!(manager.load("deadline").await.unwrap().is_none());
+        drop(exclusive);
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn completed_wait_uses_recovery_deadline_and_rejects_other_phases() {
+        let (_directory, manager, counts) = file_manager().await;
+        let limits = claw_api::ResourceLimits {
+            recovery_reserved_ms: 30_000,
+            ..Default::default()
+        };
+        let received = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(6))
+            .unwrap();
+        let recovery = claw_api::TaskBudget::new(limits.clone(), received).unwrap();
+        assert!(
+            recovery
+                .remaining(claw_api::BudgetPhase::Ordinary)
+                .is_zero()
+        );
+        assert!(
+            !recovery
+                .remaining(claw_api::BudgetPhase::Recovery)
+                .is_zero()
+        );
+        manager
+            .save_completed_with_budget(&completed_checkpoint("recovery-time"), &recovery, None)
+            .await
+            .unwrap();
+        let received = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(36))
+            .unwrap();
+        let expired = claw_api::TaskBudget::new(limits, received).unwrap();
+        assert!(matches!(
+            manager
+                .save_completed_with_budget(&completed_checkpoint("expired"), &expired, None)
+                .await,
+            Err(ClawError::ResourceLimit(ref error)) if error == "checkpoint lock deadline expired"
+        ));
+        assert!(matches!(
+            manager
+                .save_completed_with_budget(&sample_checkpoint("not-completed", 0), &task_budget(), None)
+                .await,
+            Err(ClawError::Agent(ref error)) if error == "completed checkpoint required"
+        ));
+        let (_signal, cancelled) = watch::channel(true);
+        assert!(matches!(
+            manager
+                .save_completed_with_budget(
+                    &completed_checkpoint("already-cancelled"),
+                    &task_budget(),
+                    Some(cancelled),
+                )
+                .await,
+            Err(ClawError::Agent(ref error)) if error == "run cancelled"
+        ));
+        assert_eq!(counts.reserved.load(Ordering::Acquire), 1);
+        assert!(manager.load("expired").await.unwrap().is_none());
+        assert!(manager.load("not-completed").await.unwrap().is_none());
+        assert!(manager.load("already-cancelled").await.unwrap().is_none());
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_after_reservation_releases_it_before_sql() {
+        let (_directory, manager, counts) = file_manager().await;
+        let gate = manager.write_gate.lock().await;
+        let budget = task_budget();
+        let worker = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            let budget = budget.clone();
+            async move {
+                manager
+                    .save_completed_with_budget(
+                        &completed_checkpoint("cancel-reserved"),
+                        &budget,
+                        None,
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), counts.reserved_notify.notified())
+            .await
+            .expect("storage was not reserved");
+        budget.cancel();
+        drop(gate);
+        let error = tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("cancelled checkpoint did not finish")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&error, ClawError::Agent(text) if text == "run cancelled"),
+            "unexpected cancellation error: {error:?}"
+        );
+        assert_eq!(counts.reserved.load(Ordering::Acquire), 1);
+        assert_eq!(counts.released.load(Ordering::Acquire), 1);
+        assert_eq!(counts.committed.load(Ordering::Acquire), 0);
+        assert!(manager.load("cancel-reserved").await.unwrap().is_none());
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn completed_wait_returns_non_busy_io_error() {
+        let (directory, manager, counts) = file_manager().await;
+        std::fs::create_dir(
+            directory
+                .path()
+                .join("checkpoint.sqlite3.claw-operations.lock"),
+        )
+        .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.save_completed_with_budget(
+                &completed_checkpoint("io-error"),
+                &task_budget(),
+                None,
+            ),
+        )
+        .await
+        .expect("non-Busy error was retried");
+        assert!(matches!(result, Err(ClawError::Io(_))));
+        assert_eq!(counts.reserved.load(Ordering::Acquire), 0);
+        assert!(manager.load("io-error").await.unwrap().is_none());
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_save_still_fails_immediately_when_operation_is_locked() {
+        let (directory, manager, counts) = file_manager().await;
+        let exclusive = hold_operation(&directory).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.save(&completed_checkpoint("ordinary-save")),
+        )
+        .await
+        .expect("ordinary save unexpectedly waited");
+        assert!(
+            matches!(&result, Err(ClawError::Busy { scope, .. }) if scope == "database_lock"),
+            "unexpected operation-lock result: {result:?}"
+        );
+        assert_eq!(counts.reserved.load(Ordering::Acquire), 1);
+        assert_eq!(counts.released.load(Ordering::Acquire), 1);
+        assert!(manager.load("ordinary-save").await.unwrap().is_none());
+        drop(exclusive);
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn checkpoint_sql_error_keeps_unknown_reservation() {
+        let (_directory, manager, counts) = file_manager().await;
+        sqlx::query(
+            "CREATE TRIGGER reject_checkpoint BEFORE INSERT ON checkpoints \
+             BEGIN SELECT RAISE(ABORT, 'checkpoint test failure'); END",
+        )
+        .execute(&manager.pool)
+        .await
+        .unwrap();
+        let error = manager
+            .save(&completed_checkpoint("sql-error"))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            &error,
+            ClawError::Execution(message)
+                if message.contains("write outcome is uncertain")
+                    && message.contains("checkpoint test failure")
+        ));
+        assert_eq!(counts.reserved.load(Ordering::Acquire), 1);
+        assert_eq!(counts.released.load(Ordering::Acquire), 0);
+        assert_eq!(counts.committed.load(Ordering::Acquire), 0);
+        assert!(manager.load("sql-error").await.unwrap().is_none());
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn completed_wait_respects_operation_lock_in_another_process() {
+        const DATABASE_ENV: &str = "CLAW_COMPLETED_CHECKPOINT_TEST_DATABASE";
+        const READY: &str = "completed-checkpoint-exclusive-ready";
+        if let Some(database) = std::env::var_os(DATABASE_ENV) {
+            use std::io::Write;
+            let _exclusive =
+                FileLock::for_database(std::path::Path::new(&database), LockKind::Operations)
+                    .unwrap()
+                    .try_exclusive()
+                    .await
+                    .unwrap()
+                    .expect("child operation lock");
+            println!("{READY}");
+            std::io::stdout().flush().unwrap();
+            let mut release = String::new();
+            std::io::stdin().read_line(&mut release).unwrap();
+            return;
+        }
+
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (directory, manager, counts) = file_manager().await;
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "checkpoint::tests::completed_wait_respects_operation_lock_in_another_process",
+                "--nocapture",
+            ])
+            .env(DATABASE_ENV, directory.path().join("checkpoint.sqlite3"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mut line = String::new();
+                assert_ne!(output.read_line(&mut line).await.unwrap(), 0);
+                if line.contains(READY) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("child did not acquire the operation lock");
+        let worker = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move {
+                manager
+                    .save_completed_with_budget(
+                        &completed_checkpoint("cross-process"),
+                        &task_budget(),
+                        None,
+                    )
+                    .await
+            }
+        });
+        wait_for_contention(&manager).await;
+        assert!(!worker.is_finished());
+        assert_eq!(counts.reserved.load(Ordering::Acquire), 0);
+        assert!(manager.load("cross-process").await.unwrap().is_none());
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"release\n")
+            .await
+            .unwrap();
+        drop(child.stdin.take());
+        tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .expect("completed save did not finish after child release")
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), child.wait())
+                .await
+                .expect("child did not exit")
+                .unwrap()
+                .success()
+        );
+        assert!(manager.load("cross-process").await.unwrap().is_some());
+        assert_eq!(counts.committed.load(Ordering::Acquire), 1);
+        manager.close().await;
     }
 
     #[tokio::test]
@@ -1056,7 +6073,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn corrupt_legacy_row_does_not_block_an_unrelated_recovery_candidate() {
+    async fn corrupt_legacy_row_blocks_ambiguous_recovery_without_deletion() {
         let mgr = test_manager().await;
         let mut valid = sample_checkpoint("gui-valid", 0);
         valid.user_message = "recover me".to_string();
@@ -1075,31 +6092,58 @@ mod tests {
             .await
             .unwrap();
 
-        let found = mgr
-            .find_recovery_candidate("gui-", "recover me")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(found.trace_id, "gui-valid");
+        assert!(matches!(
+            mgr.find_recovery_candidate("gui-", "recover me").await,
+            Err(ClawError::Serialization(_))
+        ));
         assert!(matches!(
             mgr.load("gui-corrupt").await,
             Err(ClawError::Serialization(_))
         ));
+        assert!(mgr.load("gui-valid").await.unwrap().is_some());
     }
 
     #[tokio::test]
-    async fn abandoned_completion_receipts_have_bounded_retention() {
+    async fn legacy_recovery_page_limit_preserves_every_record() {
         let mgr = test_manager().await;
-        for index in 0..=MAX_COMPLETED_TOMBSTONES {
+        for index in 0..17 {
+            let mut checkpoint = sample_checkpoint(&format!("gui-legacy-{index:02}"), 0);
+            checkpoint.user_message = format!("message-{index}");
+            mgr.save(&checkpoint).await.unwrap();
+            sqlx::query(
+                "UPDATE checkpoints SET phase = NULL, user_message_hash = NULL WHERE trace_id = ?",
+            )
+            .bind(&checkpoint.trace_id)
+            .execute(&mgr.pool)
+            .await
+            .unwrap();
+        }
+        assert!(matches!(
+            mgr.find_recovery_candidate("gui-", "not-present").await,
+            Err(ClawError::ResourceLimit(_))
+        ));
+        assert_eq!(mgr.count().await.unwrap(), 17);
+        for index in 0..17 {
+            assert!(
+                mgr.load(&format!("gui-legacy-{index:02}"))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unacknowledged_completion_receipts_are_not_pruned() {
+        let mgr = test_manager().await;
+        for index in 0..=128 {
             let mut completed = sample_checkpoint(&format!("completed-{index}"), 1);
             completed.phase = AgentCheckpointPhase::Completed;
             completed.final_response = Some("done".to_string());
             mgr.save(&completed).await.unwrap();
         }
-        assert_eq!(
-            mgr.count().await.unwrap(),
-            MAX_COMPLETED_TOMBSTONES as usize
-        );
+        assert_eq!(mgr.count().await.unwrap(), 129);
+        assert!(mgr.load("completed-0").await.unwrap().is_some());
     }
 
     #[tokio::test]

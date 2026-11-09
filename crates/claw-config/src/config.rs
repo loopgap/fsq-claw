@@ -50,6 +50,9 @@ pub struct Config {
 /// retention values may be activated for subsequent maintenance passes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeConfig {
+    /// Shared admission and per-request budgets (restart-required).
+    #[serde(default)]
+    pub resources: crate::budget::ResourceLimits,
     /// Maximum number of non-terminal durable requests (restart-required).
     #[serde(default = "default_max_outstanding_runs")]
     pub max_outstanding_runs: usize,
@@ -64,6 +67,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
+            resources: crate::budget::ResourceLimits::default(),
             max_outstanding_runs: default_max_outstanding_runs(),
             terminal_retention_days: default_terminal_retention_days(),
             max_terminal_requests: default_max_terminal_requests(),
@@ -699,6 +703,7 @@ fn default_active_panel() -> String {
 pub struct MemoryConfig {
     pub backend: String,
     pub path: PathBuf,
+    /// Maximum stored entries; zero rejects new entries. Changes require a restart.
     pub max_entries: usize,
     pub embedding_model: Option<String>,
 }
@@ -755,6 +760,9 @@ pub struct RobotConfig {
     pub transport: RobotTransportConfig,
     #[serde(default = "default_robot_owner")]
     pub owner: String,
+    /// Stable identity registered by the host; changes require a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub robot_id: Option<String>,
     #[serde(default = "default_max_linear_mm_s")]
     pub max_linear_mm_s: i32,
     #[serde(default = "default_max_angular_mdeg_s")]
@@ -960,6 +968,10 @@ fn validate_agent_config(config: &AgentConfig) -> claw_api::Result<()> {
 }
 
 fn validate_runtime_config(config: &RuntimeConfig) -> claw_api::Result<()> {
+    config
+        .resources
+        .validate()
+        .map_err(claw_api::ClawError::Config)?;
     if config.max_outstanding_runs == 0 || config.max_terminal_requests == 0 {
         return Err(claw_api::ClawError::Config(
             "runtime capacity limits must be greater than zero".to_string(),
@@ -1143,6 +1155,7 @@ impl Config {
             .try_into::<Config>()
             .map_err(|error| claw_api::ClawError::Config(format!("合并后的配置无效: {error}")))?;
         validate_agent_config(&config.agent)?;
+        validate_runtime_config(&config.runtime)?;
         Ok(config)
     }
 }
@@ -1908,6 +1921,7 @@ temp_dir = "/workspace/tmp"
                 addr: "127.0.0.1:9000".parse().unwrap(),
             },
             owner: "claw".to_string(),
+            robot_id: None,
             max_linear_mm_s: 1_000,
             max_angular_mdeg_s: 180_000,
             max_motion_duration_ms: 10_000,
@@ -1949,6 +1963,7 @@ command_timeout_ms = 1000
 
         assert_eq!(config.assurance_mode, RobotAssuranceMode::Legacy);
         assert_eq!(config.protocol_mode, RobotProtocolMode::Auto);
+        assert_eq!(config.robot_id, None);
         assert_eq!(config.max_acceleration_mm_s2, None);
         assert_eq!(config.max_deceleration_mm_s2, None);
         assert_eq!(config.max_jerk_mm_s3, None);
@@ -1957,6 +1972,7 @@ command_timeout_ms = 1000
         assert_eq!(config.max_telemetry_age_ms, None);
         assert_eq!(config.max_device_timestamp_age_ms, None);
         let encoded = toml::to_string(&config).expect("robot config should serialize");
+        assert!(!encoded.contains("robot_id"));
         assert!(!encoded.contains("assurance_mode"));
         assert!(!encoded.contains("protocol_mode"));
         assert!(!encoded.contains("max_acceleration_mm_s2"));
@@ -1966,6 +1982,11 @@ command_timeout_ms = 1000
         assert!(!encoded.contains("safety_margin_mm"));
         assert!(!encoded.contains("max_telemetry_age_ms"));
         assert!(!encoded.contains("max_device_timestamp_age_ms"));
+    }
+
+    #[test]
+    fn robot_identity_cannot_be_changed_by_a_live_patch() {
+        assert!(toml::from_str::<RobotConfigPatch>("robot_id = \"another-robot\"").is_err());
     }
 
     #[test]

@@ -8,6 +8,9 @@ pub mod schema;
 pub mod semantic;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+#[cfg(feature = "sqlite")]
+#[doc(hidden)]
+pub mod sqlite_vfs;
 pub mod vector;
 
 pub use compression::*;

@@ -11,9 +11,10 @@
 //! - Bounded by `max_reflections`
 //! - Observable via `tracing` spans
 
-use claw_api::ClawError;
+use claw_api::{ClawError, ResourceLimits, TaskBudget};
+use std::time::Instant;
 
-use super::{Agent, await_provider};
+use super::{Agent, process::budget_error};
 
 /// Result of a single reflection cycle.
 #[derive(Debug, Clone)]
@@ -56,11 +57,28 @@ impl Agent {
     /// # Errors
     ///
     /// Returns `ClawError::Agent` if the critique LLM call fails.
+    #[allow(dead_code)]
     pub(crate) async fn critique_response(
         &self,
         query: &str,
         response: &str,
     ) -> Result<ReflectionResult, ClawError> {
+        let budget = match &self.task_budget {
+            Some(budget) => budget.clone(),
+            None => {
+                TaskBudget::new(ResourceLimits::default(), Instant::now()).map_err(budget_error)?
+            }
+        };
+        self.critique_with_budget(query, response, budget).await
+    }
+
+    async fn critique_with_budget(
+        &self,
+        query: &str,
+        response: &str,
+        budget: TaskBudget,
+    ) -> Result<ReflectionResult, ClawError> {
+        budget.charge_reflection().map_err(budget_error)?;
         let request = self.build_auxiliary_request(
             "reflection",
             Self::critique_system_prompt(),
@@ -69,15 +87,17 @@ impl Agent {
             0.3,
         )?;
 
-        let resp = await_provider(
-            self.provider_cancellation.clone(),
-            self.provider.chat(&request),
-        )
-        .await?
-        .map_err(|e| {
-            tracing::warn!("Reflection critique failed: {e}");
-            ClawError::Agent(format!("Reflection critique failed: {e}"))
-        })?;
+        let trace_id = self.graph_owner.as_ref().map_or_else(
+            || uuid::Uuid::new_v4().to_string(),
+            |owner| owner.trace_id.clone(),
+        );
+        let resp = self
+            .managed_provider_chat(&trace_id, request, budget)
+            .await
+            .map_err(|e| {
+                tracing::warn!("Reflection critique failed: {e}");
+                ClawError::Agent(format!("Reflection critique failed: {e}"))
+            })?;
 
         let text = resp.content.unwrap_or_default();
         let trimmed = text.trim();
@@ -172,11 +192,19 @@ impl Agent {
         let mut current = response.to_string();
         let mut revised = false;
         let mut last_critique = None;
+        let budget = match &self.task_budget {
+            Some(budget) => budget.clone(),
+            None => {
+                TaskBudget::new(ResourceLimits::default(), Instant::now()).map_err(budget_error)?
+            }
+        };
 
         for cycle in 0..max_cycles {
             tracing::debug!("Reflection cycle {}/{}", cycle + 1, max_cycles);
 
-            let result = self.critique_response(query, &current).await?;
+            let result = self
+                .critique_with_budget(query, &current, budget.clone())
+                .await?;
 
             if !result.needs_revision {
                 tracing::debug!("Reflection passed on cycle {}", cycle + 1);

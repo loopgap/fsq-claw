@@ -298,6 +298,23 @@ async fn audit_logging_records_successful_dispatch() {
         fn parameters(&self) -> serde_json::Value {
             json!({"type": "object"})
         }
+        fn semantics(&self) -> claw_api::ToolSemantics {
+            claw_api::ToolSemantics {
+                read_only: true,
+                idempotent: true,
+                external_side_effect: false,
+                ..Default::default()
+            }
+        }
+        fn recovery_capabilities_for(
+            &self,
+            _arguments: &serde_json::Value,
+        ) -> claw_api::ToolRecoveryCapabilities {
+            claw_api::ToolRecoveryCapabilities {
+                local_work: claw_api::ToolLocalWorkLifetime::FutureOwnsWork,
+                ..Default::default()
+            }
+        }
         async fn execute(&self, args: serde_json::Value) -> claw_api::Result<String> {
             Ok(args
                 .get("text")

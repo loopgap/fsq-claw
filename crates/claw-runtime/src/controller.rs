@@ -35,6 +35,7 @@ pub struct RuntimeBindings {
     tool_profile: AgentToolProfile,
     workspace_root: Option<Arc<RwLock<PathBuf>>>,
     microduck_socket: Option<PathBuf>,
+    microduck_manifest: Option<claw_api::microduck::MicroduckManifest>,
 }
 
 impl RuntimeBindings {
@@ -57,6 +58,7 @@ impl RuntimeBindings {
             tool_profile: AgentToolProfile::all(),
             workspace_root: None,
             microduck_socket: None,
+            microduck_manifest: None,
         }
     }
 
@@ -69,6 +71,9 @@ impl RuntimeBindings {
 
     #[cfg(all(feature = "robot", unix))]
     pub(crate) fn with_microduck_socket(mut self, socket: Option<PathBuf>) -> Self {
+        self.microduck_manifest = socket
+            .as_ref()
+            .map(|_| claw_api::microduck::MicroduckManifest::health_only());
         self.microduck_socket = socket;
         self
     }
@@ -129,6 +134,12 @@ pub struct RuntimeSnapshot {
 }
 
 impl RuntimeSnapshot {
+    /// Describe the health integration configured for this immutable snapshot.
+    #[must_use]
+    pub fn microduck_manifest(&self) -> Option<&claw_api::microduck::MicroduckManifest> {
+        self.runtime_bindings.microduck_manifest.as_ref()
+    }
+
     fn new(
         generation: u64,
         config: Config,
@@ -715,6 +726,114 @@ mod tests {
         (temp, services, controller)
     }
 
+    #[tokio::test]
+    async fn unconfigured_snapshot_has_no_microduck_manifest() {
+        let (_temp, services, controller) = test_controller().await;
+        assert!(controller.current().microduck_manifest().is_none());
+        services.shutdown().await.unwrap();
+    }
+
+    #[cfg(all(feature = "robot", unix))]
+    #[tokio::test]
+    async fn microduck_manifest_follows_bindings_without_changing_legacy_fingerprint() {
+        let (_temp, services, controller) = test_controller().await;
+        let base = controller.current();
+        let socket = PathBuf::from("/tmp/robotd-test.sock");
+        let bindings = Arc::new(
+            (*base.runtime_bindings)
+                .clone()
+                .with_microduck_socket(Some(socket.clone())),
+        );
+        let snapshot = RuntimeSnapshot::new(
+            0,
+            (*base.config).clone(),
+            Arc::clone(&base.provider),
+            bindings,
+        );
+        assert!(snapshot.microduck_manifest().is_some());
+        assert!(base.microduck_manifest().is_none());
+        assert_ne!(snapshot.fingerprint, base.fingerprint);
+
+        // Keep the fingerprint encoding used before the manifest was introduced.
+        let mut hasher = Sha256::new();
+        hasher.update(
+            toml::to_string(&base.config.redacted_for_display())
+                .unwrap()
+                .as_bytes(),
+        );
+        hasher.update(base.provider.name().as_bytes());
+        hasher.update(base.agent_config.max_context_tokens.to_le_bytes());
+        hasher.update(b"\0microduck-health-socket\0");
+        hasher.update(socket.as_os_str().as_encoded_bytes());
+        assert_eq!(
+            snapshot.fingerprint,
+            format!("sha256:{:x}", hasher.finalize())
+        );
+
+        let other_bindings = Arc::new(
+            (*base.runtime_bindings)
+                .clone()
+                .with_microduck_socket(Some(PathBuf::from("/tmp/other-robotd.sock"))),
+        );
+        let other = RuntimeSnapshot::new(
+            0,
+            (*base.config).clone(),
+            Arc::clone(&base.provider),
+            other_bindings,
+        );
+        assert_ne!(snapshot.fingerprint, other.fingerprint);
+        services.shutdown().await.unwrap();
+    }
+
+    #[cfg(all(feature = "robot", unix))]
+    #[tokio::test]
+    async fn microduck_service_registers_only_health_without_contacting_socket() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("robotd.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let mut config = Config::default();
+        config.workspace.root = temp.path().to_path_buf();
+        config.workspace.memory_dir = temp.path().join("runtime");
+        config.workspace.logs_dir = temp.path().join("logs");
+        config.workspace.temp_dir = temp.path().join("tmp");
+        config.memory.path = temp.path().join("memory.db");
+        let baseline = RuntimeServices::start(&config, RuntimeProfile::PcAgent)
+            .await
+            .unwrap();
+        let baseline_names: std::collections::BTreeSet<_> =
+            baseline.kernel().tool_names().into_iter().collect();
+        baseline.shutdown().await.unwrap();
+        let services =
+            RuntimeServices::start_with_microduck(&config, RuntimeProfile::PcAgent, socket)
+                .await
+                .unwrap();
+        let bindings = services.runtime_bindings();
+        let snapshot = RuntimeSnapshot::new(0, config, Arc::new(TestProvider), bindings);
+        let manifest = snapshot.microduck_manifest().unwrap();
+        let registered_names: std::collections::BTreeSet<_> =
+            services.kernel().tool_names().into_iter().collect();
+        assert_eq!(
+            registered_names
+                .difference(&baseline_names)
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [manifest.health.tool]
+        );
+        assert!(baseline_names.is_subset(&registered_names));
+        let health_tool = services.kernel().get_tool(manifest.health.tool).unwrap();
+        assert_eq!(
+            health_tool.required_capabilities(),
+            [manifest.health.capability]
+        );
+        assert!(health_tool.semantics().read_only);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                .await
+                .is_err()
+        );
+        services.shutdown().await.unwrap();
+    }
+
     #[test]
     fn changed_fields_is_sparse_and_stable() {
         let patch = ConfigPatch {
@@ -734,6 +853,29 @@ mod tests {
                 "agent.max_concurrent_runs (restart-required)"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn memory_capacity_cannot_be_hot_patched() {
+        let (_temp, services, controller) = test_controller().await;
+        std::fs::write(&controller.config_path, b"# original config\n").unwrap();
+        let before = controller.current();
+        let lease = controller.lease().await.unwrap();
+
+        let patch = serde_json::from_str::<ConfigPatch>(r#"{"memory":{"max_entries":1}}"#);
+        assert!(patch.is_err());
+        assert!(Arc::ptr_eq(&before, &controller.current()));
+        assert_eq!(
+            lease.snapshot().config.memory.max_entries,
+            before.config.memory.max_entries
+        );
+        assert_eq!(
+            std::fs::read(&controller.config_path).unwrap(),
+            b"# original config\n"
+        );
+
+        drop(lease);
+        services.shutdown().await.unwrap();
     }
 
     #[tokio::test]

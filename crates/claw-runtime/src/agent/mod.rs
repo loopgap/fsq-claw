@@ -254,7 +254,18 @@ pub struct Agent {
     /// arguments. `None` is retained for compatibility-created agents; a
     /// V2/Guarded device tool must reject such a dispatch.
     pub(crate) snapshot_fingerprint: Option<String>,
+    pub(crate) graph_owner: Option<crate::GraphOwner>,
     pub(crate) provider_cancellation: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Shared slot for the in-flight provider worker's abort handle. The
+    /// facade registers the slot on the run control and the agent writes the
+    /// handle at spawn so a torn-down run can stop a provider call that is
+    /// parked past its run's terminal state.
+    pub(crate) provider_worker_abort:
+        Option<Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>>,
+    pub(crate) task_budget: Option<claw_api::TaskBudget>,
+    /// Trace owning an internally created budget; host-provided budgets have no implicit owner.
+    pub(crate) implicit_budget_trace: Option<String>,
+    pub(crate) request_ledger: Option<Arc<crate::SessionManager>>,
 }
 
 async fn await_provider<T>(
@@ -281,10 +292,24 @@ async fn await_provider<T>(
 }
 
 impl Agent {
+    /// Bind the request's shared parent budget to this agent.
+    #[must_use]
+    pub fn with_task_budget(mut self, budget: claw_api::TaskBudget) -> Self {
+        self.task_budget = Some(budget);
+        self.implicit_budget_trace = None;
+        self
+    }
+
+    /// Bind the durable request ledger used to isolate unknown provider work.
+    #[must_use]
+    pub fn with_request_ledger(mut self, ledger: Arc<crate::SessionManager>) -> Self {
+        self.request_ledger = Some(ledger);
+        self
+    }
+
     pub(crate) fn provider_cancel_signal(&mut self) -> Option<tokio::sync::watch::Sender<bool>> {
-        if !self.provider.supports_request_cancellation() {
-            return None;
-        }
+        // The signal stops only the waiter. The provider future remains in its
+        // owned worker until it really exits, regardless of adapter support.
         let (sender, receiver) = tokio::sync::watch::channel(false);
         self.provider_cancellation = Some(receiver);
         Some(sender)
@@ -340,7 +365,12 @@ impl Agent {
             durable_runtime_bound: false,
             pending_input_parts: None,
             snapshot_fingerprint: None,
+            graph_owner: None,
             provider_cancellation: None,
+            provider_worker_abort: None,
+            task_budget: None,
+            implicit_budget_trace: None,
+            request_ledger: None,
         }
     }
 
@@ -372,7 +402,12 @@ impl Agent {
             durable_runtime_bound: false,
             pending_input_parts: None,
             snapshot_fingerprint: None,
+            graph_owner: None,
             provider_cancellation: None,
+            provider_worker_abort: None,
+            task_budget: None,
+            implicit_budget_trace: None,
+            request_ledger: None,
         }
     }
 
@@ -515,6 +550,10 @@ impl Agent {
     /// forge a lease identity through a public Agent builder.
     pub(crate) fn set_trusted_snapshot_fingerprint(&mut self, fingerprint: String) {
         self.snapshot_fingerprint = Some(fingerprint);
+    }
+
+    pub(crate) fn set_graph_owner(&mut self, owner: crate::GraphOwner) {
+        self.graph_owner = Some(owner);
     }
 
     /// Return the profile captured by this Agent lease.

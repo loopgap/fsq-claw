@@ -5,9 +5,10 @@
 //! 2. Process Reward (ToolPRMBench, ICLR 2026)
 //! 3. Memory-Augmented Reasoning (Mem0/Graphiti, 2025)
 
-use super::{Agent, await_provider};
+use super::{Agent, process::budget_error};
 use crate::intelligence::{MemoryRouter, ModelCapabilities};
-use claw_api::ClawError;
+use claw_api::{ClawError, ResourceLimits, TaskBudget};
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct ThinkingStep {
@@ -138,6 +139,7 @@ impl Agent {
         query: &str,
         previous: &[ThinkingStep],
         memory_hint: Option<&str>,
+        budget: TaskBudget,
     ) -> Result<ThinkingStep, ClawError> {
         let steps_ctx = if previous.is_empty() {
             String::new()
@@ -173,12 +175,14 @@ impl Agent {
             0.2,
         )?;
 
-        let response = await_provider(
-            self.provider_cancellation.clone(),
-            self.provider.chat(&request),
-        )
-        .await?
-        .map_err(|e| ClawError::Agent(format!("KGR thinking step failed: {e}")))?;
+        let trace_id = self.graph_owner.as_ref().map_or_else(
+            || uuid::Uuid::new_v4().to_string(),
+            |owner| owner.trace_id.clone(),
+        );
+        let response = self
+            .managed_provider_chat(&trace_id, request, budget)
+            .await
+            .map_err(|e| ClawError::Agent(format!("KGR thinking step failed: {e}")))?;
 
         let text = response.content.unwrap_or_default();
         let mut step = Self::parse_thinking_step(&text);
@@ -206,6 +210,12 @@ impl Agent {
 
         let mut steps: Vec<ThinkingStep> = Vec::new();
         let mut had_reconsideration = false;
+        let budget = match &self.task_budget {
+            Some(budget) => budget.clone(),
+            None => {
+                TaskBudget::new(ResourceLimits::default(), Instant::now()).map_err(budget_error)?
+            }
+        };
 
         for step_num in 0..self.config.max_thinking_steps {
             tracing::debug!(
@@ -218,7 +228,7 @@ impl Agent {
             let memory_hint = self.retrieve_for_step(&mem_query).await;
 
             let step = self
-                .think_step(query, &steps, memory_hint.as_deref())
+                .think_step(query, &steps, memory_hint.as_deref(), budget.clone())
                 .await?;
 
             let is_conclude = matches!(step.action, StepAction::Conclude { .. });
@@ -308,6 +318,12 @@ impl Agent {
         let mut steps: Vec<ThinkingStep> = Vec::new();
         let mut had_reconsideration = false;
         let mut backtrack_count = 0u32;
+        let budget = match &self.task_budget {
+            Some(budget) => budget.clone(),
+            None => {
+                TaskBudget::new(ResourceLimits::default(), Instant::now()).map_err(budget_error)?
+            }
+        };
         // Snapshots: (step_index, context_snapshot) for rollback
         let mut snapshots: Vec<(usize, crate::context::ContextSnapshot)> = Vec::new();
 
@@ -326,7 +342,7 @@ impl Agent {
             let memory_hint = self.retrieve_for_step(&mem_query).await;
 
             let step = self
-                .think_step(query, &steps, memory_hint.as_deref())
+                .think_step(query, &steps, memory_hint.as_deref(), budget.clone())
                 .await?;
 
             let is_conclude = matches!(step.action, StepAction::Conclude { .. });
@@ -487,7 +503,8 @@ mod tests {
             max_thinking_steps: steps,
             ..Default::default()
         };
-        Agent::new(p, vec![], c)
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        Agent::new(p, vec![], c).with_task_budget(budget)
     }
 
     /// Memory that returns a fixed result set, so recall-deny behaviour is

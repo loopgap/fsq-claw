@@ -1,25 +1,31 @@
 //! Session management - create, switch, save, and restore conversation sessions
 
+mod dependency;
+mod management;
+mod retention;
+mod review;
+
 use crate::AgentToolProfile;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 #[cfg(test)]
 use std::collections::VecDeque;
 #[cfg(test)]
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Mutex as StdMutex;
 
 use claw_api::{
-    ActionSummary, ClawError, ContentPart, EccCorrection, EccCycleProjection, EccReviewDecision,
-    EccReviewStatus, EccSignal, EccStage, GovernanceDecision, GovernanceDomain, GovernanceProposal,
-    GovernanceStatus, Message, RunLifecycleState, RuntimeEvent, RuntimeEventKind, ecc_verdict,
-    ecc_verdict_source,
+    ActionSummary, ClawError, ContentPart, EccCorrection, EccCycleProjection, EccReviewStatus,
+    EccSignal, EccStage, GovernanceDomain, GovernanceProposal, GovernanceStatus, Message,
+    RunLifecycleState, RuntimeErrorInfo, RuntimeEvent, RuntimeEventKind,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{
-    Connection, SqlitePool,
+    AssertSqlSafe, Connection, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
 use tokio::sync::Mutex;
@@ -41,6 +47,8 @@ type SessionSummaryRow = (
 /// a digest preserves idempotency conflict detection without retaining the
 /// potentially multi-megabyte user message or multimodal input forever.
 const ACK_TOMBSTONE_PREFIX: &str = "[claw:ack-tombstone:v1]:";
+const RECEIPT_BY_ID: &str = "SELECT namespace, thread_id, request_id, payload_digest AS user_message, '[]' AS input_parts, trace_id, snapshot_fingerprint, agent_id, '{}' AS tool_profile, run_id, 'completed' AS state, lifecycle_state, last_sequence, 0 AS ack_required, NULL AS recovery_action, runtime_error_json, '[]' AS messages, accepted_at AS created_at, completed_at AS updated_at, budget_json, expires_at, expires_at AS dedupe_expires_at FROM runtime_request_receipts WHERE namespace = ? AND thread_id = ? AND request_id = ?";
+const RECEIPT_BY_RUN: &str = "SELECT namespace, thread_id, request_id, payload_digest AS user_message, '[]' AS input_parts, trace_id, snapshot_fingerprint, agent_id, '{}' AS tool_profile, run_id, 'completed' AS state, lifecycle_state, last_sequence, 0 AS ack_required, NULL AS recovery_action, runtime_error_json, '[]' AS messages, accepted_at AS created_at, completed_at AS updated_at, budget_json, expires_at, expires_at AS dedupe_expires_at FROM runtime_request_receipts WHERE namespace = ? AND run_id = ?";
 
 fn acknowledged_payload_digest(value: &str) -> Option<&str> {
     let digest = value.strip_prefix(ACK_TOMBSTONE_PREFIX)?;
@@ -62,6 +70,9 @@ type SessionRow = (
     Option<String>,
 );
 type RuntimeCompactionRow = (String, String, String, String, Option<String>);
+type DependencyWorkRow = (String, String, String, String, String, String, String);
+type RuntimeCompactionLengths = (i64, i64, i64, i64, String, i64, i64, String);
+type RetentionCandidateMetadata = (i64, i64, i64, i64, i64, i64);
 #[derive(Debug)]
 struct RequestRow {
     namespace: String,
@@ -79,9 +90,12 @@ struct RequestRow {
     last_sequence: i64,
     ack_required: i32,
     recovery_action: Option<String>,
+    runtime_error_json: Option<String>,
     messages: String,
     created_at: String,
     updated_at: String,
+    budget_json: Option<String>,
+    dedupe_expires_at: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -191,9 +205,12 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for RequestRow {
             last_sequence: row.try_get("last_sequence")?,
             ack_required: row.try_get("ack_required")?,
             recovery_action: row.try_get("recovery_action")?,
+            runtime_error_json: row.try_get("runtime_error_json")?,
             messages: row.try_get("messages")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
+            budget_json: row.try_get("budget_json")?,
+            dedupe_expires_at: row.try_get("dedupe_expires_at")?,
         })
     }
 }
@@ -294,10 +311,47 @@ pub struct RequestRecord {
     pub last_sequence: u64,
     pub ack_required: bool,
     pub recovery_action: Option<ActionSummary>,
+    /// Durable reason for a failed runtime event, absent for older records.
+    #[serde(default)]
+    pub error: Option<RuntimeErrorInfo>,
     pub messages: Vec<Message>,
     pub created_at: String,
     pub updated_at: String,
     pub ecc: Option<EccCycleProjection>,
+    /// Durable budget for this request; legacy rows have no checkpoint.
+    #[serde(default)]
+    pub budget: Option<claw_api::budget::BudgetCheckpoint>,
+    /// Last time the original request identity is guaranteed to be replayable.
+    /// Legacy requests do not have a known expiry.
+    #[serde(default)]
+    pub dedupe_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// A bounded durable event page. A caller must fetch a snapshot when history
+/// cannot be proven complete, including gaps caused by volatile tokens.
+#[derive(Debug, Clone)]
+pub struct RuntimeEventPage {
+    pub events: Vec<RuntimeEvent>,
+    pub next_sequence: u64,
+    pub has_more: bool,
+    pub resync_required: bool,
+}
+
+/// A durable dependency call that has not been proven to have ended.
+#[derive(Debug, Clone)]
+pub struct DependencyWorkRecord {
+    pub owner: crate::GraphOwner,
+    pub call_id: String,
+    pub resource: String,
+    pub deadline_utc: chrono::DateTime<chrono::Utc>,
+    pub uncertain: bool,
+}
+
+/// One bounded page of durable tool isolation state.
+pub(crate) struct ToolRecoveryPage {
+    pub records: Vec<crate::execution::ToolRecoveryCheckpoint>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
 }
 
 /// Check whether a new command is an idempotent replay of a durable request.
@@ -341,6 +395,71 @@ pub struct RuntimeEventPersistence<'a> {
 pub enum RequestStart {
     Created(RequestRecord),
     Existing(RequestRecord),
+}
+
+#[derive(Debug)]
+pub(crate) enum RequestClaimError {
+    Rejected(ClawError),
+    PersistenceIncomplete(ClawError),
+}
+
+#[derive(Debug)]
+pub(crate) enum ManagedEventError {
+    NotCommitted(ClawError),
+    Incomplete(ClawError),
+}
+
+/// Owned guard of the per-run lifecycle gate. A managed event persistence
+/// task acquires it through [`LifecycleGateEnter`] after the caller's last
+/// cancellation window and holds it until the SQL transaction and its
+/// settlement hooks have finished.
+pub(crate) type LifecycleGateGuard = tokio::sync::OwnedMutexGuard<()>;
+
+/// Caller-provided pre-SQL callback of `persist_managed_runtime_event`. Each
+/// call yields one gate-guard future; it is awaited after the test
+/// fault-injection hook and before the runtime write gate, so an aborted
+/// persistence task can only be cancelled while it holds neither the gate nor
+/// a storage reservation.
+pub(crate) type LifecycleGateEnter = Box<
+    dyn FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = LifecycleGateGuard> + Send>>
+        + Send,
+>;
+
+impl RequestClaimError {
+    fn incomplete(error: ClawError) -> Self {
+        let error = match error {
+            ClawError::Execution(_) => error,
+            error => {
+                ClawError::Execution(format!("request claim persistence is incomplete: {error}"))
+            }
+        };
+        Self::PersistenceIncomplete(error)
+    }
+
+    fn error(&self) -> &ClawError {
+        match self {
+            Self::Rejected(error) | Self::PersistenceIncomplete(error) => error,
+        }
+    }
+}
+
+impl From<ClawError> for RequestClaimError {
+    fn from(error: ClawError) -> Self {
+        Self::Rejected(error)
+    }
+}
+
+#[cfg(test)]
+struct ManagedClaimWriteHook {
+    inserted: Notify,
+    release: Notify,
+}
+
+#[cfg(test)]
+pub(crate) struct ManagedMessageWriteHook {
+    pub(crate) committed: Notify,
+    pub(crate) release: Notify,
+    pub(crate) commits: AtomicUsize,
 }
 
 /// A bounded, test-only fault script for exercising lifecycle compensation.
@@ -477,6 +596,67 @@ pub struct RequestIdentity<'a> {
     pub snapshot_fingerprint: &'a str,
 }
 
+struct ManagedRequestClaim {
+    namespace: String,
+    thread_id: String,
+    request_id: String,
+    trace_id: String,
+    snapshot_fingerprint: String,
+    user_message: String,
+    agent_id: String,
+    run_id: String,
+    tool_profile: AgentToolProfile,
+    input_parts: Vec<ContentPart>,
+    outstanding_limit: Option<usize>,
+    checkpoint: claw_api::budget::BudgetCheckpoint,
+}
+
+impl ManagedRequestClaim {
+    fn identity(&self) -> RequestIdentity<'_> {
+        RequestIdentity {
+            namespace: &self.namespace,
+            thread_id: &self.thread_id,
+            request_id: &self.request_id,
+            trace_id: &self.trace_id,
+            snapshot_fingerprint: &self.snapshot_fingerprint,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+enum GraphGc {
+    Tracking {
+        store_id: String,
+    },
+    Prepared {
+        store_id: String,
+        run_ids: Vec<String>,
+    },
+    Collected {
+        store_id: String,
+        run_ids: Vec<String>,
+    },
+    BatchPrepared {
+        store_id: String,
+        run_ids: Vec<String>,
+    },
+    BatchCollected {
+        store_id: String,
+        run_ids: Vec<String>,
+    },
+    LegacyPrepared {
+        store_id: String,
+        run_ids: Vec<String>,
+        next_index: usize,
+    },
+    LegacyCollected {
+        store_id: String,
+        run_ids: Vec<String>,
+        next_index: usize,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PersistedAgent {
     pub id: String,
@@ -492,50 +672,717 @@ pub struct PersistedAgent {
 /// Session manager with `SQLite` persistence
 pub struct SessionManager {
     pool: SqlitePool,
+    lifecycle_guard: Mutex<Option<Arc<std::fs::File>>>,
     /// SQLite has one writer; serialize every durable write/read-modify-write
     /// operation while leaving independent reads concurrent.
-    runtime_write_gate: Mutex<()>,
+    runtime_write_gate: Arc<Mutex<()>>,
+    retention: OnceLock<RetentionContext>,
+    storage: Arc<OnceLock<StorageBinding>>,
+    storage_limiter: OnceLock<Arc<dyn claw_api::storage_budget::StorageLimiter>>,
+    wal_vfs: OnceLock<claw_memory::sqlite_vfs::WalVfsDatabase>,
+    retention_cursor: Arc<AtomicUsize>,
     #[cfg(test)]
     lifecycle_write_faults: Arc<LifecycleWriteFaultHandle>,
+    #[cfg(test)]
+    managed_claim_write_hook: StdMutex<Option<Arc<ManagedClaimWriteHook>>>,
+    #[cfg(test)]
+    managed_message_write_hook: StdMutex<Option<Arc<ManagedMessageWriteHook>>>,
+}
+
+#[derive(Clone)]
+struct RetentionContext {
+    graph: Arc<crate::GraphRunner>,
+    store: Arc<crate::SqliteCheckpointStore>,
+    backups: Arc<crate::StateBackupManager>,
+    store_id: String,
+    maintenance: crate::file_lock::MaintenanceGate,
+}
+
+#[derive(Default)]
+pub(crate) struct RetentionOutcome {
+    pub deleted: usize,
+    pub busy: bool,
+    pub deferred: bool,
+}
+
+struct StorageBinding {
+    limits: claw_api::budget::StorageLimits,
+    retention_days: AtomicU32,
+}
+
+struct ManagedSessionSchema {
+    limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+    vfs: claw_memory::sqlite_vfs::WalVfsDatabase,
+    transaction_growth_bytes: u64,
+}
+
+enum RuntimeStorageMetadata {
+    Limits {
+        limits: claw_api::budget::StorageLimits,
+        encoded: String,
+    },
+    Layout {
+        graph_database: String,
+        backup_path: String,
+    },
+}
+
+async fn write_runtime_storage_metadata(
+    connection: &mut sqlx::SqliteConnection,
+    metadata: &RuntimeStorageMetadata,
+) -> Result<(), MemoryWriteFailure> {
+    let mut transaction = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|error| MemoryWriteFailure::Unknown(ClawError::Database(error.to_string())))?;
+    let result: Result<(), ClawError> = async {
+        match metadata {
+            RuntimeStorageMetadata::Limits { limits, encoded } => {
+                sqlx::query("CREATE TABLE IF NOT EXISTS runtime_storage_limits (id INTEGER PRIMARY KEY CHECK (id = 1), limits_json TEXT NOT NULL)")
+                    .execute(&mut *transaction).await.map_err(|error| ClawError::Database(error.to_string()))?;
+                let existing: Option<(String,)> =
+                    sqlx::query_as("SELECT limits_json FROM runtime_storage_limits WHERE id = 1")
+                        .fetch_optional(&mut *transaction)
+                        .await
+                        .map_err(|error| ClawError::Database(error.to_string()))?;
+                if let Some((existing,)) = existing {
+                    let existing: claw_api::budget::StorageLimits = serde_json::from_str(&existing)
+                        .map_err(|error| ClawError::Serialization(error.to_string()))?;
+                    if existing != *limits {
+                        return Err(ClawError::Config(
+                            "memory database is already bound to different storage limits".to_string(),
+                        ));
+                    }
+                } else {
+                    sqlx::query("INSERT INTO runtime_storage_limits (id, limits_json) VALUES (1, ?)")
+                        .bind(encoded)
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(|error| ClawError::Database(error.to_string()))?;
+                }
+            }
+            RuntimeStorageMetadata::Layout { graph_database, backup_path } => {
+                sqlx::query("CREATE TABLE IF NOT EXISTS runtime_storage_layout (id INTEGER PRIMARY KEY CHECK (id = 1), graph_database TEXT NOT NULL, memory_backups TEXT NOT NULL)")
+                    .execute(&mut *transaction).await.map_err(|error| ClawError::Database(error.to_string()))?;
+                let existing: Option<(String, String)> = sqlx::query_as(
+                    "SELECT graph_database, memory_backups FROM runtime_storage_layout WHERE id = 1",
+                ).fetch_optional(&mut *transaction).await.map_err(|error| ClawError::Database(error.to_string()))?;
+                if existing.as_ref().is_some_and(|(graph, backups)| graph != graph_database || backups != backup_path) {
+                    return Err(ClawError::Config("memory.path is already bound to another graph database or memory backup directory; use the same workspace.memory_dir or a separate memory database".to_string()));
+                }
+                let (conflicts,): (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM runtime_requests WHERE graph_gc IS NOT NULL AND CASE WHEN json_valid(graph_gc) THEN COALESCE(json_extract(graph_gc, '$.store_id'), '') != ? ELSE 1 END",
+                ).bind(graph_database).fetch_one(&mut *transaction).await.map_err(|error| ClawError::Database(error.to_string()))?;
+                if conflicts != 0 {
+                    return Err(ClawError::Config("memory.path contains requests owned by another graph database; use the original workspace.memory_dir or a separate memory database".to_string()));
+                }
+                sqlx::query("INSERT OR IGNORE INTO runtime_storage_layout (id, graph_database, memory_backups) VALUES (1, ?, ?)")
+                    .bind(graph_database).bind(backup_path).execute(&mut *transaction).await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            }
+        }
+        Ok(())
+    }.await;
+    match result {
+        Ok(()) => transaction
+            .commit()
+            .await
+            .map_err(|error| MemoryWriteFailure::Unknown(ClawError::Database(error.to_string()))),
+        Err(error) => match transaction.rollback().await {
+            Ok(()) => Err(MemoryWriteFailure::NotCommitted(error)),
+            Err(rollback) => Err(MemoryWriteFailure::Unknown(ClawError::Database(format!(
+                "{error}; rollback failed: {rollback}"
+            )))),
+        },
+    }
+}
+
+async fn write_managed_storage_metadata(
+    pool: SqlitePool,
+    limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+    vfs: claw_memory::sqlite_vfs::WalVfsDatabase,
+    payload_bytes: usize,
+    metadata: &RuntimeStorageMetadata,
+) -> Result<(), ClawError> {
+    use claw_api::storage_budget::WalDatabase;
+    use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome, ManagedWalReservation};
+
+    let demands = memory_storage_demands(payload_bytes, false, true);
+    let guard = limiter.reserve(&demands).await?;
+    let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, None).await?;
+    let mut connection = ManagedWalConnection::bind(pool, vfs, reservation).await?;
+    let outcome = match connection.parts() {
+        Ok((connection, _)) => write_runtime_storage_metadata(connection, metadata).await,
+        Err(error) => Err(MemoryWriteFailure::Unknown(error)),
+    };
+    match outcome {
+        Ok(()) => connection.finish(ManagedWalOutcome::Committed).await,
+        Err(MemoryWriteFailure::NotCommitted(error)) => {
+            connection.finish(ManagedWalOutcome::RolledBack).await?;
+            Err(error)
+        }
+        Err(MemoryWriteFailure::Unknown(error)) => Err(connection.discard(error).await),
+    }
+}
+
+async fn execute_unmanaged_schema_step(
+    connection: &mut sqlx::SqliteConnection,
+    step: claw_memory::sqlite::ManagedSchemaStep,
+) -> Result<(), ClawError> {
+    use claw_memory::sqlite::ManagedSchemaStep;
+    match step {
+        ManagedSchemaStep::Statement(statement) => {
+            sqlx::query(statement)
+                .execute(connection)
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+        }
+        ManagedSchemaStep::AddColumnIfMissing {
+            table,
+            column,
+            statement,
+        } => {
+            let (count,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
+                    .bind(table)
+                    .bind(column)
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            if count == 0 {
+                sqlx::query(statement)
+                    .execute(connection)
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn apply_session_schema_step(
+    pool: &SqlitePool,
+    managed: Option<&ManagedSessionSchema>,
+    step: claw_memory::sqlite::ManagedSchemaStep,
+) -> Result<(), ClawError> {
+    use claw_memory::sqlite::{ManagedSchemaBegin, ManagedSchemaStep};
+    if let Some(managed) = managed {
+        if let ManagedSchemaStep::Statement(statement) = step {
+            return claw_memory::sqlite::execute_managed_schema_statement(
+                pool.clone(),
+                managed.vfs.clone(),
+                Arc::clone(&managed.limiter),
+                claw_api::storage_budget::WalDatabase::Memory,
+                managed.transaction_growth_bytes,
+                statement,
+            )
+            .await;
+        }
+        return apply_session_schema_transaction(
+            pool,
+            Some(managed),
+            ManagedSchemaBegin::Immediate,
+            vec![step],
+        )
+        .await;
+    }
+    let mut connection = pool
+        .acquire()
+        .await
+        .map_err(|error| ClawError::Database(error.to_string()))?;
+    execute_unmanaged_schema_step(&mut connection, step).await
+}
+
+async fn apply_session_schema_transaction(
+    pool: &SqlitePool,
+    managed: Option<&ManagedSessionSchema>,
+    begin: claw_memory::sqlite::ManagedSchemaBegin,
+    steps: Vec<claw_memory::sqlite::ManagedSchemaStep>,
+) -> Result<(), ClawError> {
+    use claw_memory::sqlite::ManagedSchemaBegin;
+    if let Some(managed) = managed {
+        return claw_memory::sqlite::execute_managed_schema_transaction(
+            pool.clone(),
+            managed.vfs.clone(),
+            Arc::clone(&managed.limiter),
+            claw_api::storage_budget::WalDatabase::Memory,
+            managed.transaction_growth_bytes,
+            begin,
+            steps,
+        )
+        .await;
+    }
+    let mut connection = pool
+        .acquire()
+        .await
+        .map_err(|error| ClawError::Database(error.to_string()))?;
+    let mut transaction = match begin {
+        ManagedSchemaBegin::Deferred => connection.begin().await,
+        ManagedSchemaBegin::Immediate => connection.begin_with("BEGIN IMMEDIATE").await,
+    }
+    .map_err(|error| ClawError::Database(error.to_string()))?;
+    for step in steps {
+        execute_unmanaged_schema_step(&mut transaction, step).await?;
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ClawError::Database(error.to_string()))
 }
 
 impl SessionManager {
+    pub(crate) fn managed_wal_enabled(&self) -> bool {
+        self.wal_vfs.get().is_some()
+    }
+
+    pub(crate) async fn try_ack_maintenance(
+        &self,
+    ) -> Result<Arc<crate::file_lock::MaintenanceGuard>, ClawError> {
+        let context = self.retention.get().ok_or_else(|| {
+            ClawError::Execution("acknowledgment maintenance gate is unavailable".to_string())
+        })?;
+        context
+            .maintenance
+            .try_start()
+            .await?
+            .ok_or(ClawError::Busy {
+                scope: "storage_maintenance".to_string(),
+                limit: 1,
+                active: 1,
+            })
+    }
+
+    pub(crate) async fn has_request_tail(&self, trace_id: &str) -> Result<bool, ClawError> {
+        let limiter = self.storage_limiter.get().ok_or_else(|| {
+            ClawError::Execution("managed session accounting is unavailable".to_string())
+        })?;
+        Ok(limiter.request_tail_status(trace_id).await?.is_some())
+    }
+
+    pub(crate) async fn release_acknowledged_tail_with_control(
+        &self,
+        owner: &crate::GraphOwner,
+        _permit: &crate::budget::ActivePermit,
+    ) -> Result<(), ManagedEventError> {
+        let limiter = self.storage_limiter.get().ok_or_else(|| {
+            ManagedEventError::NotCommitted(ClawError::Execution(
+                "managed session accounting is unavailable".to_string(),
+            ))
+        })?;
+        let _write_gate = self.runtime_write_gate.lock().await;
+        let record = get_request_from_pool(
+            &self.pool,
+            &owner.namespace,
+            &owner.thread_id,
+            &owner.request_id,
+        )
+        .await
+        .map_err(ManagedEventError::NotCommitted)?
+        .ok_or_else(|| {
+            ManagedEventError::NotCommitted(ClawError::Execution(
+                "acknowledged request identity is unavailable".to_string(),
+            ))
+        })?;
+        let (dependencies,): (i64,) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM runtime_dependency_work WHERE namespace = ? AND thread_id = ? AND request_id = ? AND (status IS NULL OR status != 'completed'))",
+        )
+        .bind(&owner.namespace)
+        .bind(&owner.thread_id)
+        .bind(&owner.request_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| ManagedEventError::NotCommitted(ClawError::Database(error.to_string())))?;
+        if record.trace_id != owner.trace_id
+            || record.lifecycle_state != RunLifecycleState::Completed
+            || record.ack_required
+            || record.recovery_action.is_some()
+            || dependencies != 0
+        {
+            return Err(ManagedEventError::NotCommitted(ClawError::Execution(
+                "request still has unacknowledged or unresolved work".to_string(),
+            )));
+        }
+        if limiter
+            .request_tail_status(&owner.trace_id)
+            .await
+            .map_err(ManagedEventError::NotCommitted)?
+            .is_some()
+        {
+            limiter
+                .release_request_tail(&owner.trace_id)
+                .await
+                .map_err(|error| match error {
+                    ClawError::Busy { .. }
+                    | ClawError::ResourceLimit(_)
+                    | ClawError::NotFound(_) => ManagedEventError::NotCommitted(error),
+                    error => ManagedEventError::Incomplete(error),
+                })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bind_storage_limiter(
+        &self,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+    ) -> Result<(), ClawError> {
+        self.storage_limiter.set(limiter).map_err(|_| {
+            ClawError::Execution("session storage limiter is already bound".to_string())
+        })
+    }
+
+    /// Bind a single durable storage layout to this pool before accepting work.
+    ///
+    /// With a managed WAL, the actual write continues if the waiting caller is
+    /// cancelled. Dropping that wait does not establish that binding succeeded.
+    pub async fn bind_storage_limits(
+        &self,
+        limits: claw_api::budget::StorageLimits,
+        terminal_retention_days: u32,
+    ) -> Result<(), ClawError> {
+        limits.validate().map_err(ClawError::Config)?;
+        if self.storage.get().is_some() {
+            return Err(ClawError::Execution(
+                "storage limits are already bound".to_string(),
+            ));
+        }
+        let encoded = serde_json::to_string(&limits)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        let metadata = RuntimeStorageMetadata::Limits { limits, encoded };
+        if let Some(vfs) = self.wal_vfs.get().cloned() {
+            let limiter = self.storage_limiter.get().cloned().ok_or_else(|| {
+                ClawError::Execution("managed session accounting is unavailable".to_string())
+            })?;
+            let pool = self.pool.clone();
+            let gate = Arc::clone(&self.runtime_write_gate);
+            let storage = Arc::clone(&self.storage);
+            return tokio::spawn(async move {
+                let result = async {
+                    let _write_gate = gate.lock_owned().await;
+                    if storage.get().is_some() {
+                        return Err(ClawError::Execution(
+                            "storage limits are already bound".to_string(),
+                        ));
+                    }
+                    write_managed_storage_metadata(pool, limiter, vfs, 1024, &metadata).await?;
+                    storage
+                        .set(StorageBinding {
+                            limits,
+                            retention_days: AtomicU32::new(terminal_retention_days),
+                        })
+                        .map_err(|_| {
+                            ClawError::Execution("storage limits are already bound".to_string())
+                        })
+                }
+                .await;
+                if let Err(error) = &result {
+                    tracing::error!(%error, "managed storage limits binding failed");
+                }
+                result
+            })
+            .await
+            .map_err(|error| {
+                ClawError::Execution(format!("storage limits worker failed: {error}"))
+            })?;
+        }
+        with_memory_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            1024,
+            false,
+            true,
+            async move {
+                let _write_gate = self.runtime_write_gate.lock().await;
+                if self.storage.get().is_some() {
+                    return Err(ClawError::Execution(
+                        "storage limits are already bound".to_string(),
+                    ));
+                }
+                let mut connection = self
+                    .pool
+                    .acquire()
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+                write_runtime_storage_metadata(&mut connection, &metadata)
+                    .await
+                    .map_err(MemoryWriteFailure::into_error)?;
+                self.storage
+                    .set(StorageBinding {
+                        limits,
+                        retention_days: AtomicU32::new(terminal_retention_days),
+                    })
+                    .map_err(|_| {
+                        ClawError::Execution("storage limits are already bound".to_string())
+                    })
+            },
+        )
+        .await
+    }
+
+    /// Set the retention period used only for subsequently accepted requests.
+    pub fn set_terminal_retention_days_for_new_requests(&self, days: u32) -> Result<(), ClawError> {
+        let storage = self
+            .storage
+            .get()
+            .ok_or_else(|| ClawError::Execution("storage limits are not bound".to_string()))?;
+        storage.retention_days.store(days, Ordering::Release);
+        Ok(())
+    }
+
+    /// Bind the graph and backup paths. A cancelled wait does not establish
+    /// whether the managed write succeeded.
+    pub(crate) async fn bind_storage_layout(
+        &self,
+        graph_database: &str,
+        memory_backups: &Path,
+    ) -> Result<(), ClawError> {
+        let reservation_payload = graph_database
+            .len()
+            .saturating_add(memory_backups.to_string_lossy().len());
+        let backup_path = memory_backups.to_str().ok_or_else(|| {
+            ClawError::Io("memory backup directory path is not UTF-8".to_string())
+        })?;
+        let metadata = RuntimeStorageMetadata::Layout {
+            graph_database: graph_database.to_string(),
+            backup_path: backup_path.to_string(),
+        };
+        if let Some(vfs) = self.wal_vfs.get().cloned() {
+            let limiter = self.storage_limiter.get().cloned().ok_or_else(|| {
+                ClawError::Execution("managed session accounting is unavailable".to_string())
+            })?;
+            let pool = self.pool.clone();
+            let gate = Arc::clone(&self.runtime_write_gate);
+            return tokio::spawn(async move {
+                let _write_gate = gate.lock_owned().await;
+                let result = write_managed_storage_metadata(
+                    pool,
+                    limiter,
+                    vfs,
+                    reservation_payload,
+                    &metadata,
+                )
+                .await;
+                if let Err(error) = &result {
+                    tracing::error!(%error, "managed storage layout binding failed");
+                }
+                result
+            })
+            .await
+            .map_err(|error| {
+                ClawError::Execution(format!("storage layout worker failed: {error}"))
+            })?;
+        }
+        with_memory_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            reservation_payload,
+            false,
+            true,
+            async move {
+                let _write_gate = self.runtime_write_gate.lock().await;
+                let mut connection = self
+                    .pool
+                    .acquire()
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+                write_runtime_storage_metadata(&mut connection, &metadata)
+                    .await
+                    .map_err(MemoryWriteFailure::into_error)
+            },
+        )
+        .await
+    }
+
+    pub(crate) fn bind_retention(
+        &self,
+        graph: Arc<crate::GraphRunner>,
+        store: Arc<crate::SqliteCheckpointStore>,
+        backups: Arc<crate::StateBackupManager>,
+    ) -> Result<(), ClawError> {
+        let store_id = store.database_identity()?.to_string();
+        let maintenance = crate::file_lock::MaintenanceGate::for_database(Path::new(&store_id))?;
+        self.retention
+            .set(RetentionContext {
+                graph,
+                store,
+                backups,
+                store_id,
+                maintenance,
+            })
+            .map_err(|_| ClawError::Execution("runtime retention is already bound".to_string()))
+    }
+
     /// Create a new `SessionManager` and initialize the database schema
     ///
     /// # Errors
     ///
     /// Returns `ClawError` if the database connection or schema initialization fails.
     pub async fn new(database_url: &str) -> Result<Self, ClawError> {
-        let options = SqliteConnectOptions::from_str(database_url)
+        let lifecycle_guard = match crate::checkpoint::database_path_from_url(database_url) {
+            Some(path) => Some(Arc::new(
+                crate::file_lock::FileLock::for_database(
+                    &path,
+                    crate::file_lock::LockKind::Lifecycle,
+                )?
+                .shared()
+                .await?,
+            )),
+            None => None,
+        };
+        let mut options = SqliteConnectOptions::from_str(database_url)
             .map_err(|e| ClawError::Database(e.to_string()))?
             .busy_timeout(Duration::from_secs(5));
+        if let Some(guard) = &lifecycle_guard {
+            options = claw_memory::sqlite::with_sqlite_lifetime_guard(
+                options,
+                "__claw_database_lifetime",
+                Arc::clone(guard),
+            );
+        }
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options)
             .await
             .map_err(|e| ClawError::Database(e.to_string()))?;
 
-        Self::initialize(pool).await
+        Self::initialize(pool, lifecycle_guard, None).await
     }
 
     /// Open a file-backed session store without encoding a platform path as a
     /// URL. This is required for Windows drive letters and spaces.
     pub async fn open(database_path: &Path) -> Result<Self, ClawError> {
+        Self::open_with_page_limit(database_path, None).await
+    }
+
+    /// Open the session store with a live SQLite database page limit.
+    pub async fn open_with_storage_limits(
+        database_path: &Path,
+        limits: &claw_api::budget::StorageLimits,
+    ) -> Result<Self, ClawError> {
+        limits.validate().map_err(ClawError::Config)?;
+        Self::open_with_page_limit(database_path, Some(limits.memory_db_bytes)).await
+    }
+
+    /// Attach the ledger to the host's bounded memory pool. Its owner retains
+    /// the lifecycle file lock until the shared pool has closed.
+    pub(crate) async fn from_shared_pool(
+        pool: SqlitePool,
+        limits: &claw_api::budget::StorageLimits,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+        wal_vfs: Option<claw_memory::sqlite_vfs::WalVfsDatabase>,
+    ) -> Result<Self, ClawError> {
+        use claw_api::storage_budget::{StorageClass, StorageDemand};
+        limits.validate().map_err(ClawError::Config)?;
+        if pool.options().get_max_connections() > 2 {
+            return Err(ClawError::Config(
+                "shared memory pool must have at most two connections".to_string(),
+            ));
+        }
+        if let Some(wal_vfs) = wal_vfs {
+            let mut connection = pool
+                .acquire()
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+            claw_memory::sqlite::enforce_database_page_limit(
+                &mut connection,
+                limits.memory_db_bytes,
+            )
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+            drop(connection);
+            let schema = ManagedSessionSchema {
+                limiter: Arc::clone(&limiter),
+                vfs: wal_vfs.clone(),
+                transaction_growth_bytes: limits.wal_transaction_growth_bytes,
+            };
+            let manager = Self::initialize(pool, None, Some(&schema)).await?;
+            manager.bind_storage_limiter(limiter)?;
+            manager.wal_vfs.set(wal_vfs).map_err(|_| {
+                ClawError::Execution("session WAL VFS is already bound".to_string())
+            })?;
+            return Ok(manager);
+        }
+        let mut reservation = limiter
+            .reserve(&[
+                StorageDemand {
+                    class: StorageClass::MemoryDatabase,
+                    bytes: 1024 * 1024,
+                },
+                StorageDemand {
+                    class: StorageClass::MemoryWal,
+                    bytes: 1024 * 1024,
+                },
+            ])
+            .await?;
+        let mut connection = pool
+            .acquire()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        claw_memory::sqlite::enforce_database_page_limit(&mut connection, limits.memory_db_bytes)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        drop(connection);
+        let result = Self::initialize(pool, None, None).await;
+        match result {
+            Ok(manager) => {
+                manager.bind_storage_limiter(limiter)?;
+                if let Err(error) =
+                    claw_api::storage_budget::commit_storage_reservation(reservation.as_mut()).await
+                {
+                    manager.close().await;
+                    return Err(error);
+                }
+                Ok(manager)
+            }
+            Err(error) => {
+                reservation.release().await?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn open_with_page_limit(
+        database_path: &Path,
+        max_bytes: Option<u64>,
+    ) -> Result<Self, ClawError> {
+        let lifecycle_guard = Arc::new(
+            crate::file_lock::FileLock::for_database(
+                database_path,
+                crate::file_lock::LockKind::Lifecycle,
+            )?
+            .shared()
+            .await?,
+        );
         let options = SqliteConnectOptions::new()
             .filename(database_path)
             .create_if_missing(true)
             .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(4)
+        let options = claw_memory::sqlite::with_sqlite_lifetime_guard(
+            options,
+            "__claw_database_lifetime",
+            Arc::clone(&lifecycle_guard),
+        );
+        let mut pool_options = SqlitePoolOptions::new().max_connections(4);
+        if let Some(max_bytes) = max_bytes {
+            pool_options = pool_options.after_connect(move |connection, _| {
+                Box::pin(claw_memory::sqlite::enforce_database_page_limit(
+                    connection, max_bytes,
+                ))
+            });
+        }
+        let pool = pool_options
             .connect_with(options)
             .await
             .map_err(|e| ClawError::Database(e.to_string()))?;
 
-        Self::initialize(pool).await
+        Self::initialize(pool, Some(lifecycle_guard), None).await
     }
 
-    async fn initialize(pool: SqlitePool) -> Result<Self, ClawError> {
-        sqlx::query(
+    async fn initialize(
+        pool: SqlitePool,
+        lifecycle_guard: Option<Arc<std::fs::File>>,
+        managed: Option<&ManagedSessionSchema>,
+    ) -> Result<Self, ClawError> {
+        use claw_memory::sqlite::{ManagedSchemaBegin, ManagedSchemaStep};
+        let initialized: Result<(), ClawError> = async {
+        apply_session_schema_step(&pool, managed, ManagedSchemaStep::Statement(
             r"
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
@@ -549,34 +1396,20 @@ impl SessionManager {
                 agent_id TEXT
             )
             ",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
+        )).await?;
 
-        for (column, definition) in [
-            ("pinned", "INTEGER NOT NULL DEFAULT 0"),
-            ("tags", "TEXT NOT NULL DEFAULT '[]'"),
-            ("archived", "INTEGER NOT NULL DEFAULT 0"),
-            ("agent_id", "TEXT"),
+        for (column, statement) in [
+            ("pinned", "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"),
+            ("tags", "ALTER TABLE sessions ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'"),
+            ("archived", "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"),
+            ("agent_id", "ALTER TABLE sessions ADD COLUMN agent_id TEXT"),
         ] {
-            let (count,): (i64,) =
-                sqlx::query_as("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = ?")
-                    .bind(column)
-                    .fetch_one(&pool)
-                    .await
-                    .map_err(|e| ClawError::Database(e.to_string()))?;
-            if count == 0 {
-                sqlx::query(&format!(
-                    "ALTER TABLE sessions ADD COLUMN {column} {definition}"
-                ))
-                .execute(&pool)
-                .await
-                .map_err(|e| ClawError::Database(e.to_string()))?;
-            }
+            apply_session_schema_step(&pool, managed, ManagedSchemaStep::AddColumnIfMissing {
+                table: "sessions", column, statement,
+            }).await?;
         }
 
-        sqlx::query(
+        apply_session_schema_step(&pool, managed, ManagedSchemaStep::Statement(
             r"
             CREATE TABLE IF NOT EXISTS runtime_requests (
                 namespace TEXT NOT NULL,
@@ -600,39 +1433,61 @@ impl SessionManager {
                 PRIMARY KEY (namespace, thread_id, request_id)
             )
             ",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
+        )).await?;
 
-        for (column, definition) in [
-            ("input_parts", "TEXT NOT NULL DEFAULT '[]'"),
-            ("agent_id", "TEXT NOT NULL DEFAULT 'default-agent'"),
-            ("tool_profile", "TEXT NOT NULL DEFAULT '{}'"),
-            ("run_id", "TEXT NOT NULL DEFAULT ''"),
-            ("lifecycle_state", "TEXT NOT NULL DEFAULT 'accepted'"),
-            ("last_sequence", "INTEGER NOT NULL DEFAULT 0"),
-            ("ack_required", "INTEGER NOT NULL DEFAULT 0"),
-            ("recovery_action", "TEXT"),
-        ] {
-            let (count,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM pragma_table_info('runtime_requests') WHERE name = ?",
-            )
-            .bind(column)
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-            if count == 0 {
-                sqlx::query(&format!(
-                    "ALTER TABLE runtime_requests ADD COLUMN {column} {definition}"
-                ))
-                .execute(&pool)
-                .await
-                .map_err(|e| ClawError::Database(e.to_string()))?;
-            }
-        }
+        let request_columns = [
+            ("input_parts", "ALTER TABLE runtime_requests ADD COLUMN input_parts TEXT NOT NULL DEFAULT '[]'"),
+            ("agent_id", "ALTER TABLE runtime_requests ADD COLUMN agent_id TEXT NOT NULL DEFAULT 'default-agent'"),
+            ("tool_profile", "ALTER TABLE runtime_requests ADD COLUMN tool_profile TEXT NOT NULL DEFAULT '{}'"),
+            ("run_id", "ALTER TABLE runtime_requests ADD COLUMN run_id TEXT NOT NULL DEFAULT ''"),
+            ("lifecycle_state", "ALTER TABLE runtime_requests ADD COLUMN lifecycle_state TEXT NOT NULL DEFAULT 'accepted'"),
+            ("last_sequence", "ALTER TABLE runtime_requests ADD COLUMN last_sequence INTEGER NOT NULL DEFAULT 0"),
+            ("ack_required", "ALTER TABLE runtime_requests ADD COLUMN ack_required INTEGER NOT NULL DEFAULT 0"),
+            ("recovery_action", "ALTER TABLE runtime_requests ADD COLUMN recovery_action TEXT"),
+            ("runtime_error_json", "ALTER TABLE runtime_requests ADD COLUMN runtime_error_json TEXT"),
+            ("graph_gc", "ALTER TABLE runtime_requests ADD COLUMN graph_gc TEXT"),
+            ("budget_json", "ALTER TABLE runtime_requests ADD COLUMN budget_json TEXT"),
+            ("dedupe_expires_at", "ALTER TABLE runtime_requests ADD COLUMN dedupe_expires_at INTEGER"),
+        ];
+        apply_session_schema_transaction(
+            &pool,
+            managed,
+            ManagedSchemaBegin::Immediate,
+            request_columns.into_iter().map(|(column, statement)| ManagedSchemaStep::AddColumnIfMissing {
+                table: "runtime_requests", column, statement,
+            }).collect(),
+        ).await?;
 
-        sqlx::query(
+        apply_session_schema_step(&pool, managed, ManagedSchemaStep::Statement(
+            "CREATE TABLE IF NOT EXISTS runtime_request_receipts (namespace TEXT NOT NULL, thread_id TEXT NOT NULL, request_id TEXT NOT NULL, payload_digest TEXT NOT NULL, trace_id TEXT NOT NULL, snapshot_fingerprint TEXT NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, lifecycle_state TEXT NOT NULL, last_sequence INTEGER NOT NULL, accepted_at TEXT NOT NULL, completed_at TEXT NOT NULL, expires_at INTEGER NOT NULL, budget_json TEXT, runtime_error_json TEXT, PRIMARY KEY(namespace, thread_id, request_id))",
+        )).await?;
+        apply_session_schema_transaction(&pool, managed, ManagedSchemaBegin::Immediate, vec![
+            ManagedSchemaStep::AddColumnIfMissing {
+                table: "runtime_request_receipts",
+                column: "runtime_error_json",
+                statement: "ALTER TABLE runtime_request_receipts ADD COLUMN runtime_error_json TEXT",
+            },
+        ]).await?;
+        apply_session_schema_step(&pool, managed, ManagedSchemaStep::Statement(
+            "CREATE INDEX IF NOT EXISTS idx_runtime_request_receipts_expiry ON runtime_request_receipts(expires_at)"
+        )).await?;
+        apply_session_schema_step(&pool, managed, ManagedSchemaStep::Statement(
+            "CREATE INDEX IF NOT EXISTS idx_runtime_request_receipts_run ON runtime_request_receipts(namespace, run_id)"
+        )).await?;
+
+        apply_session_schema_step(&pool, managed, ManagedSchemaStep::Statement(
+            "CREATE TABLE IF NOT EXISTS runtime_dependency_work (namespace TEXT NOT NULL, thread_id TEXT NOT NULL, request_id TEXT NOT NULL, trace_id TEXT NOT NULL, call_id TEXT NOT NULL, resource TEXT NOT NULL, deadline_utc TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('prepared', 'uncertain', 'completed')), updated_at TEXT NOT NULL, PRIMARY KEY(namespace, thread_id, request_id, call_id))"
+        )).await?;
+        apply_session_schema_transaction(&pool, managed, ManagedSchemaBegin::Immediate, vec![
+            ManagedSchemaStep::Statement("DROP INDEX IF EXISTS idx_runtime_dependency_active_resource"),
+            ManagedSchemaStep::Statement("CREATE INDEX IF NOT EXISTS idx_runtime_dependency_resource ON runtime_dependency_work(resource)"),
+            ManagedSchemaStep::Statement("CREATE INDEX IF NOT EXISTS idx_runtime_dependency_unfinished_resource ON runtime_dependency_work(resource) WHERE status IS NULL OR status != 'completed'"),
+        ]).await?;
+        apply_session_schema_step(&pool, managed, ManagedSchemaStep::Statement(
+            "CREATE TABLE IF NOT EXISTS runtime_tool_recovery (tool_name TEXT PRIMARY KEY, isolated INTEGER NOT NULL CHECK (isolated IN (0, 1)))"
+        )).await?;
+
+        apply_session_schema_step(&pool, managed, ManagedSchemaStep::Statement(
             r"
             CREATE TABLE IF NOT EXISTS runtime_events (
                 namespace TEXT NOT NULL,
@@ -644,10 +1499,7 @@ impl SessionManager {
                 PRIMARY KEY (namespace, thread_id, request_id, sequence)
             )
             ",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
+        )).await?;
 
         // Keep admission, retention and projection scans indexed without
         // introducing another copy of the runtime ledger.
@@ -656,13 +1508,10 @@ impl SessionManager {
             "CREATE INDEX IF NOT EXISTS idx_runtime_requests_updated ON runtime_requests(namespace, updated_at)",
             "CREATE INDEX IF NOT EXISTS idx_runtime_events_request ON runtime_events(namespace, thread_id, request_id)",
         ] {
-            sqlx::query(statement)
-                .execute(&pool)
-                .await
-                .map_err(|e| ClawError::Database(e.to_string()))?;
+            apply_session_schema_step(&pool, managed, ManagedSchemaStep::Statement(statement)).await?;
         }
 
-        sqlx::query(
+        apply_session_schema_step(&pool, managed, ManagedSchemaStep::Statement(
             r"
             CREATE TABLE IF NOT EXISTS agents (
                 id TEXT PRIMARY KEY,
@@ -675,32 +1524,18 @@ impl SessionManager {
                 tool_profile TEXT NOT NULL DEFAULT '{}'
             )
             ",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
+        )).await?;
 
-        let (count,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM pragma_table_info('agents') WHERE name = 'tool_profile'",
-        )
-        .fetch_one(&pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
-        if count == 0 {
-            sqlx::query("ALTER TABLE agents ADD COLUMN tool_profile TEXT NOT NULL DEFAULT '{}'")
-                .execute(&pool)
-                .await
-                .map_err(|e| ClawError::Database(e.to_string()))?;
-        }
+        apply_session_schema_step(&pool, managed, ManagedSchemaStep::AddColumnIfMissing {
+            table: "agents",
+            column: "tool_profile",
+            statement: "ALTER TABLE agents ADD COLUMN tool_profile TEXT NOT NULL DEFAULT '{}'",
+        }).await?;
 
         // ECC is a metadata-only durable projection. Keep its migration in a
         // transaction so a partially-created table cannot be observed by a
         // concurrent runtime opener.
-        let mut migration = pool
-            .begin()
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-        sqlx::query(
+        apply_session_schema_transaction(&pool, managed, ManagedSchemaBegin::Deferred, vec![ManagedSchemaStep::Statement(
             r"
             CREATE TABLE IF NOT EXISTS ecc_cycles (
                 namespace TEXT NOT NULL,
@@ -724,51 +1559,26 @@ impl SessionManager {
                 UNIQUE (namespace, cycle_id)
             )
             ",
-        )
-        .execute(&mut *migration)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
-        migration
-            .commit()
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-        sqlx::query(
+        )]).await?;
+        apply_session_schema_step(&pool, managed, ManagedSchemaStep::Statement(
             "CREATE INDEX IF NOT EXISTS idx_ecc_cycles_review_updated ON ecc_cycles(namespace, review_status, updated_at)",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
+        )).await?;
 
         // Environment verdict columns. Guarded ALTERs keep an existing
         // database readable without a migration framework: a NULL verdict is
         // the honest value for every historical row, because no cycle before
         // this change recorded environment evidence at all.
-        for (column, definition) in [
-            ("verdict", "TEXT"),
-            ("verdict_source", "TEXT"),
-            ("verdict_provenance", "TEXT"),
+        for (column, statement) in [
+            ("verdict", "ALTER TABLE ecc_cycles ADD COLUMN verdict TEXT"),
+            ("verdict_source", "ALTER TABLE ecc_cycles ADD COLUMN verdict_source TEXT"),
+            ("verdict_provenance", "ALTER TABLE ecc_cycles ADD COLUMN verdict_provenance TEXT"),
         ] {
-            let (count,): (i64,) = sqlx::query_as(&format!(
-                "SELECT COUNT(*) FROM pragma_table_info('ecc_cycles') WHERE name = '{column}'"
-            ))
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-            if count == 0 {
-                sqlx::query(&format!(
-                    "ALTER TABLE ecc_cycles ADD COLUMN {column} {definition}"
-                ))
-                .execute(&pool)
-                .await
-                .map_err(|e| ClawError::Database(e.to_string()))?;
-            }
+            apply_session_schema_step(&pool, managed, ManagedSchemaStep::AddColumnIfMissing {
+                table: "ecc_cycles", column, statement,
+            }).await?;
         }
 
-        let mut governance_migration = pool
-            .begin()
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-        sqlx::query(
+        apply_session_schema_transaction(&pool, managed, ManagedSchemaBegin::Deferred, vec![ManagedSchemaStep::Statement(
             r"
             CREATE TABLE IF NOT EXISTS governance_changes (
                 namespace TEXT NOT NULL,
@@ -788,20 +1598,30 @@ impl SessionManager {
                 PRIMARY KEY (namespace, proposal_id)
             )
             ",
-        )
-        .execute(&mut *governance_migration)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
-        governance_migration
-            .commit()
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
+        )]).await?;
+
+        Ok(())
+        }.await;
+        if let Err(error) = initialized {
+            pool.close().await;
+            return Err(error);
+        }
 
         Ok(Self {
             pool,
-            runtime_write_gate: Mutex::new(()),
+            lifecycle_guard: Mutex::new(lifecycle_guard),
+            runtime_write_gate: Arc::new(Mutex::new(())),
+            retention: OnceLock::new(),
+            retention_cursor: Arc::new(AtomicUsize::new(0)),
+            storage: Arc::new(OnceLock::new()),
+            storage_limiter: OnceLock::new(),
+            wal_vfs: OnceLock::new(),
             #[cfg(test)]
             lifecycle_write_faults: Arc::new(LifecycleWriteFaultHandle::new()),
+            #[cfg(test)]
+            managed_claim_write_hook: StdMutex::new(None),
+            #[cfg(test)]
+            managed_message_write_hook: StdMutex::new(None),
         })
     }
 
@@ -811,112 +1631,15 @@ impl SessionManager {
         self.lifecycle_write_faults.as_ref().clone()
     }
 
-    /// Create a new session with the given name
-    ///
-    /// # Errors
-    ///
-    /// Returns `ClawError` if the database insert fails.
-    pub async fn create(&self, name: &str) -> Result<Session, ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let id = uuid::Uuid::new_v4().to_string();
-        let now = chrono::Utc::now().to_rfc3339();
-        let messages_json = serde_json::to_string(&Vec::<Message>::new())
-            .map_err(|e| ClawError::Serialization(e.to_string()))?;
-
-        sqlx::query("INSERT INTO sessions (id, name, created_at, updated_at, messages, pinned, tags, archived, agent_id) VALUES (?, ?, ?, ?, ?, 0, '[]', 0, NULL)")
-            .bind(&id)
-            .bind(name)
-            .bind(&now)
-            .bind(&now)
-            .bind(&messages_json)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-
-        Ok(Session {
-            id,
-            name: name.to_string(),
-            created_at: now.clone(),
-            updated_at: now,
-            messages: Vec::new(),
-            pinned: false,
-            tags: Vec::new(),
-            archived: false,
-            agent_id: None,
-        })
-    }
-
-    /// Ensure a stable host-owned thread exists without replacing any durable
-    /// messages. CLI/TUI use this for their long-lived session identity.
-    pub async fn ensure_session(&self, id: &str, name: &str) -> Result<Session, ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        if let Some(session) = self.get(id).await? {
-            return Ok(session);
-        }
-        let now = chrono::Utc::now().to_rfc3339();
-        sqlx::query("INSERT OR IGNORE INTO sessions (id, name, created_at, updated_at, messages, pinned, tags, archived, agent_id) VALUES (?, ?, ?, ?, '[]', 0, '[]', 0, NULL)")
-            .bind(id)
-            .bind(name)
-            .bind(&now)
-            .bind(&now)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-        self.get(id)
-            .await?
-            .ok_or_else(|| ClawError::NotFound(id.to_string()))
-    }
-
-    pub async fn ensure_agent(
-        &self,
-        id: &str,
-        name: &str,
-        model: &str,
-    ) -> Result<PersistedAgent, ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let now = chrono::Utc::now().to_rfc3339();
-        sqlx::query("INSERT OR IGNORE INTO agents (id, name, status, model, archived, created_at, updated_at, tool_profile) VALUES (?, ?, 'running', ?, 0, ?, ?, ?)")
-            .bind(id)
-            .bind(name)
-            .bind(model)
-            .bind(&now)
-            .bind(&now)
-            .bind(serde_json::to_string(&AgentToolProfile::all()).map_err(|e| ClawError::Serialization(e.to_string()))?)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-        self.get_agent(id)
-            .await?
-            .ok_or_else(|| ClawError::NotFound(id.to_string()))
-    }
-
-    pub async fn create_agent(
-        &self,
-        id: &str,
-        name: &str,
-        model: &str,
-    ) -> Result<PersistedAgent, ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let now = chrono::Utc::now().to_rfc3339();
-        let result = sqlx::query("INSERT INTO agents (id, name, status, model, archived, created_at, updated_at, tool_profile) VALUES (?, ?, 'running', ?, 0, ?, ?, ?)")
-            .bind(id)
-            .bind(name)
-            .bind(model)
-            .bind(&now)
-            .bind(&now)
-            .bind(serde_json::to_string(&AgentToolProfile::all()).map_err(|e| ClawError::Serialization(e.to_string()))?)
-            .execute(&self.pool)
-            .await;
-        match result {
-            Ok(_) => self
-                .get_agent(id)
-                .await?
-                .ok_or_else(|| ClawError::NotFound(id.to_string())),
-            Err(error) if error.to_string().contains("UNIQUE") => {
-                Err(ClawError::Config(format!("agent '{id}' already exists")))
-            }
-            Err(error) => Err(ClawError::Database(error.to_string())),
-        }
+    #[cfg(test)]
+    pub(crate) fn test_pause_managed_messages_after_commit(&self) -> Arc<ManagedMessageWriteHook> {
+        let hook = Arc::new(ManagedMessageWriteHook {
+            committed: Notify::new(),
+            release: Notify::new(),
+            commits: AtomicUsize::new(0),
+        });
+        *self.managed_message_write_hook.lock().unwrap() = Some(Arc::clone(&hook));
+        hook
     }
 
     pub async fn list_agents(&self) -> Result<Vec<PersistedAgent>, ClawError> {
@@ -946,72 +1669,12 @@ impl SessionManager {
     }
 
     pub async fn get_agent(&self, id: &str) -> Result<Option<PersistedAgent>, ClawError> {
-        let row: Option<AgentRow> = sqlx::query_as(
-            "SELECT id, name, status, model, archived, created_at, updated_at, tool_profile FROM agents WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
-        Ok(row.map(
-            |(id, name, status, model, archived, created_at, updated_at, tool_profile)| {
-                PersistedAgent {
-                    id,
-                    name,
-                    status,
-                    model,
-                    archived: archived != 0,
-                    created_at,
-                    updated_at,
-                    tool_profile: parse_agent_tool_profile(&tool_profile),
-                }
-            },
-        ))
-    }
-
-    pub async fn update_agent_tool_profile(
-        &self,
-        id: &str,
-        profile: &AgentToolProfile,
-    ) -> Result<(), ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let serialized = serde_json::to_string(profile)
-            .map_err(|error| ClawError::Serialization(error.to_string()))?;
-        let result = sqlx::query(
-            "UPDATE agents SET tool_profile = ?, updated_at = ? WHERE id = ? AND archived = 0",
-        )
-        .bind(serialized)
-        .bind(chrono::Utc::now().to_rfc3339())
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map_err(|error| ClawError::Database(error.to_string()))?;
-        if result.rows_affected() == 0 {
-            return Err(ClawError::NotFound(id.to_string()));
-        }
-        Ok(())
-    }
-
-    pub async fn update_agent_status(
-        &self,
-        id: &str,
-        status: &str,
-        archived: bool,
-    ) -> Result<(), ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let result =
-            sqlx::query("UPDATE agents SET status = ?, archived = ?, updated_at = ? WHERE id = ?")
-                .bind(status)
-                .bind(if archived { 1 } else { 0 })
-                .bind(chrono::Utc::now().to_rfc3339())
-                .bind(id)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| ClawError::Database(e.to_string()))?;
-        if result.rows_affected() == 0 {
-            return Err(ClawError::NotFound(id.to_string()));
-        }
-        Ok(())
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        get_agent_from_connection(&mut connection, id).await
     }
 
     /// List all sessions (summaries without messages)
@@ -1051,65 +1714,12 @@ impl SessionManager {
     ///
     /// Returns `ClawError` if the database query or deserialization fails.
     pub async fn get(&self, id: &str) -> Result<Option<Session>, ClawError> {
-        let row: Option<SessionRow> = sqlx::query_as(
-            "SELECT id, name, created_at, updated_at, messages, pinned, tags, archived, agent_id FROM sessions WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
-
-        match row {
-            Some((
-                id,
-                name,
-                created_at,
-                updated_at,
-                messages_json,
-                pinned,
-                tags,
-                archived,
-                agent_id,
-            )) => {
-                let messages: Vec<Message> = serde_json::from_str(&messages_json)
-                    .map_err(|e| ClawError::Serialization(e.to_string()))?;
-                Ok(Some(Session {
-                    id,
-                    name,
-                    created_at,
-                    updated_at,
-                    messages,
-                    pinned: pinned != 0,
-                    tags: serde_json::from_str(&tags).unwrap_or_default(),
-                    archived: archived != 0,
-                    agent_id,
-                }))
-            }
-            None => Ok(None),
-        }
-    }
-
-    /// Update a session's name
-    ///
-    /// # Errors
-    ///
-    /// Returns `ClawError::NotFound` if the session does not exist,
-    /// or `ClawError::Database` if the update fails.
-    pub async fn update_name(&self, id: &str, name: &str) -> Result<(), ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let now = chrono::Utc::now().to_rfc3339();
-        let result = sqlx::query("UPDATE sessions SET name = ?, updated_at = ? WHERE id = ?")
-            .bind(name)
-            .bind(&now)
-            .bind(id)
-            .execute(&self.pool)
+        let mut connection = self
+            .pool
+            .acquire()
             .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-
-        if result.rows_affected() == 0 {
-            return Err(ClawError::NotFound(id.to_string()));
-        }
-        Ok(())
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        get_session_from_connection(&mut connection, id).await
     }
 
     /// Save (replace) messages for a session
@@ -1119,40 +1729,138 @@ impl SessionManager {
     /// Returns `ClawError::NotFound` if the session does not exist,
     /// or `ClawError::Serialization`/`ClawError::Database` on failure.
     pub async fn save_messages(&self, id: &str, messages: &[Message]) -> Result<(), ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let now = chrono::Utc::now().to_rfc3339();
-        let messages_json =
-            serde_json::to_string(messages).map_err(|e| ClawError::Serialization(e.to_string()))?;
-
-        let result = sqlx::query("UPDATE sessions SET messages = ?, updated_at = ? WHERE id = ?")
-            .bind(&messages_json)
-            .bind(&now)
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-
-        if result.rows_affected() == 0 {
-            return Err(ClawError::NotFound(id.to_string()));
+        let messages_json = serde_json::to_string(messages)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        let reservation_payload = messages_json.len();
+        if reservation_payload > 256 * 1024 {
+            return Err(ClawError::ResourceLimit(
+                "session messages exceed 256 KiB".to_string(),
+            ));
         }
-        Ok(())
+        if self.managed_wal_enabled() {
+            return self
+                .management_write(
+                    reservation_payload,
+                    true,
+                    false,
+                    (id.to_string(), messages_json),
+                    |connection, (id, messages), managed| {
+                        Box::pin(async move {
+                            write_session_messages(connection, &id, &messages, None, managed).await
+                        })
+                    },
+                )
+                .await;
+        }
+        let reservation_recovery = false;
+        with_memory_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            reservation_payload,
+            reservation_recovery,
+            true,
+            async move {
+                let _write_gate = self.runtime_write_gate.lock().await;
+                let mut connection = self
+                    .pool
+                    .acquire()
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+                match write_session_messages(&mut connection, id, &messages_json, None, false)
+                    .await
+                    .map_err(MemoryWriteFailure::into_error)?
+                {
+                    management::ManagementSuccess::Unwritten(result)
+                    | management::ManagementSuccess::Committed(result) => result,
+                }
+            },
+        )
+        .await
     }
 
-    /// Persist the default Agent selected for a thread. A null value keeps the
-    /// legacy/default routing behaviour without inventing a presentation fact.
-    pub async fn set_agent_id(&self, id: &str, agent_id: Option<&str>) -> Result<(), ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let result = sqlx::query("UPDATE sessions SET agent_id = ?, updated_at = ? WHERE id = ?")
-            .bind(agent_id)
-            .bind(chrono::Utc::now().to_rfc3339())
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-        if result.rows_affected() == 0 {
-            return Err(ClawError::NotFound(id.to_string()));
+    /// The owning task must retain the original work and lifecycle guard until
+    /// this write, its receipt and the caller's result handling have completed.
+    pub(crate) async fn save_messages_for_request(
+        &self,
+        owner: &crate::GraphOwner,
+        messages: &[Message],
+        _work: &claw_api::budget::WorkReservation,
+    ) -> Result<(), ManagedEventError> {
+        use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome};
+
+        let messages_json = serde_json::to_string(messages).map_err(|error| {
+            ManagedEventError::NotCommitted(ClawError::Serialization(error.to_string()))
+        })?;
+        if owner.trace_id.trim().is_empty() {
+            return Err(ManagedEventError::NotCommitted(ClawError::Config(
+                "original request trace is unavailable".to_string(),
+            )));
         }
-        Ok(())
+        if messages_json.len() > 256 * 1024 {
+            return Err(ManagedEventError::NotCommitted(ClawError::ResourceLimit(
+                "session messages exceed 256 KiB".to_string(),
+            )));
+        }
+        let _write_gate = self.runtime_write_gate.lock().await;
+        let (vfs, reservation) = self
+            .reserve_managed_request_memory(&owner.trace_id, messages_json.len(), true, true)
+            .await?;
+        let mut connection = ManagedWalConnection::bind(self.pool.clone(), vfs, reservation)
+            .await
+            .map_err(ManagedEventError::Incomplete)?;
+        let outcome = match connection.parts() {
+            Ok((connection, _)) => {
+                write_session_messages(
+                    connection,
+                    &owner.thread_id,
+                    &messages_json,
+                    Some(owner),
+                    true,
+                )
+                .await
+            }
+            Err(error) => Err(MemoryWriteFailure::Unknown(error)),
+        };
+        #[cfg(test)]
+        if matches!(
+            &outcome,
+            Ok(management::ManagementSuccess::Committed(Ok(())))
+        ) {
+            let hook = self.managed_message_write_hook.lock().unwrap().clone();
+            if let Some(hook) = hook
+                && hook.commits.fetch_add(1, Ordering::AcqRel) == 0
+            {
+                hook.committed.notify_one();
+                hook.release.notified().await;
+            }
+        }
+        match outcome {
+            Ok(management::ManagementSuccess::Unwritten(result)) => {
+                connection
+                    .finish(ManagedWalOutcome::RolledBack)
+                    .await
+                    .map_err(ManagedEventError::Incomplete)?;
+                result.map_err(ManagedEventError::NotCommitted)
+            }
+            Ok(management::ManagementSuccess::Committed(result)) => {
+                connection
+                    .finish(ManagedWalOutcome::Committed)
+                    .await
+                    .map_err(ManagedEventError::Incomplete)?;
+                // The only post-commit error is zero affected rows, so no
+                // session content was changed.
+                result.map_err(ManagedEventError::NotCommitted)
+            }
+            Err(MemoryWriteFailure::NotCommitted(error)) => {
+                connection
+                    .finish(ManagedWalOutcome::RolledBack)
+                    .await
+                    .map_err(ManagedEventError::Incomplete)?;
+                Err(ManagedEventError::NotCommitted(error))
+            }
+            Err(MemoryWriteFailure::Unknown(error)) => Err(ManagedEventError::Incomplete(
+                connection.discard(error).await,
+            )),
+        }
     }
 
     /// Start or replay an idempotent request before any provider call.
@@ -1244,7 +1952,579 @@ impl SessionManager {
         input_parts: &[ContentPart],
         outstanding_limit: Option<usize>,
     ) -> Result<RequestStart, ClawError> {
+        self.begin_request_with_agent_and_profile_and_input_bounded_inner(
+            identity,
+            user_message,
+            agent_id,
+            run_id,
+            tool_profile,
+            input_parts,
+            outstanding_limit,
+            None,
+        )
+        .await
+    }
+
+    /// Atomically claim a request with its original deadline and usage.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin_request_with_agent_and_profile_and_input_bounded_with_budget(
+        &self,
+        identity: RequestIdentity<'_>,
+        user_message: &str,
+        agent_id: &str,
+        run_id: &str,
+        tool_profile: &AgentToolProfile,
+        input_parts: &[ContentPart],
+        outstanding_limit: Option<usize>,
+        budget: &claw_api::budget::BudgetCheckpoint,
+    ) -> Result<RequestStart, ClawError> {
+        self.begin_request_with_agent_and_profile_and_input_bounded_inner(
+            identity,
+            user_message,
+            agent_id,
+            run_id,
+            tool_profile,
+            input_parts,
+            outstanding_limit,
+            Some(budget),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn begin_request_with_task_budget(
+        &self,
+        identity: RequestIdentity<'_>,
+        user_message: &str,
+        agent_id: &str,
+        run_id: &str,
+        tool_profile: &AgentToolProfile,
+        input_parts: &[ContentPart],
+        outstanding_limit: Option<usize>,
+        checkpoint: &claw_api::budget::BudgetCheckpoint,
+        budget: claw_api::budget::TaskBudget,
+        work: claw_api::budget::WorkReservation,
+    ) -> Result<RequestStart, RequestClaimError> {
+        let Some(vfs) = self.wal_vfs.get().cloned() else {
+            let _work = work;
+            return self
+                .claim_legacy_with_task_budget(
+                    identity,
+                    user_message,
+                    agent_id,
+                    run_id,
+                    tool_profile,
+                    input_parts,
+                    outstanding_limit,
+                    checkpoint,
+                    budget,
+                )
+                .await;
+        };
+        let limiter = self.storage_limiter.get().cloned().ok_or_else(|| {
+            ClawError::Execution("managed request claim accounting is unavailable".to_string())
+        })?;
+        let claim = ManagedRequestClaim {
+            namespace: identity.namespace.to_string(),
+            thread_id: identity.thread_id.to_string(),
+            request_id: identity.request_id.to_string(),
+            trace_id: identity.trace_id.to_string(),
+            snapshot_fingerprint: identity.snapshot_fingerprint.to_string(),
+            user_message: user_message.to_string(),
+            agent_id: agent_id.to_string(),
+            run_id: run_id.to_string(),
+            tool_profile: tool_profile.clone(),
+            input_parts: input_parts.to_vec(),
+            outstanding_limit,
+            checkpoint: checkpoint.clone(),
+        };
+        let pool = self.pool.clone();
+        let gate = Arc::clone(&self.runtime_write_gate);
+        let storage = Arc::clone(&self.storage);
+        let retention_store_id = self.retention.get().map(|context| context.store_id.clone());
+        #[cfg(test)]
+        let claim_hook = self.managed_claim_write_hook.lock().unwrap().clone();
+        tokio::spawn(async move {
+            let _work = work;
+            let _write_gate = gate.lock_owned().await;
+            let result = Self::claim_managed_request(
+                pool,
+                limiter,
+                vfs,
+                storage,
+                retention_store_id,
+                claim,
+                budget,
+                #[cfg(test)]
+                claim_hook,
+            )
+            .await;
+            if let Err(error) = &result {
+                tracing::error!(error = %error.error(), "managed request claim failed");
+            }
+            result
+        })
+        .await
+        .map_err(|error| {
+            RequestClaimError::incomplete(ClawError::Execution(format!(
+                "request claim worker failed: {error}"
+            )))
+        })?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn claim_legacy_with_task_budget(
+        &self,
+        identity: RequestIdentity<'_>,
+        user_message: &str,
+        agent_id: &str,
+        run_id: &str,
+        tool_profile: &AgentToolProfile,
+        input_parts: &[ContentPart],
+        outstanding_limit: Option<usize>,
+        checkpoint: &claw_api::budget::BudgetCheckpoint,
+        budget: claw_api::budget::TaskBudget,
+    ) -> Result<RequestStart, RequestClaimError> {
+        use claw_api::budget::BudgetPhase;
+
+        let replay_identity = (identity.namespace, identity.thread_id, identity.request_id);
+        if let Some(record) = self
+            .get_request(replay_identity.0, replay_identity.1, replay_identity.2)
+            .await?
+        {
+            return if request_payload_matches(&record, user_message, input_parts) {
+                Ok(RequestStart::Existing(record))
+            } else {
+                Err(RequestClaimError::Rejected(
+                    ClawError::IdempotencyConflict {
+                        thread_id: replay_identity.1.to_string(),
+                        request_id: replay_identity.2.to_string(),
+                    },
+                ))
+            };
+        }
+        let input_size = serde_json::to_vec(input_parts)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?
+            .len();
+        let payload = user_message
+            .len()
+            .saturating_add(input_size)
+            .saturating_add(identity.namespace.len())
+            .saturating_add(identity.thread_id.len())
+            .saturating_add(identity.request_id.len())
+            .saturating_add(identity.trace_id.len());
+        let mut reservation = if let Some(limiter) = self.storage_limiter.get() {
+            let demands = memory_storage_demands(payload, false, true);
+            match limiter.reserve(&demands).await {
+                Ok(guard) => Some(guard),
+                Err(error) => {
+                    if matches!(error, ClawError::Busy { .. } | ClawError::ResourceLimit(_))
+                        && let Some(record) = self
+                            .get_request(replay_identity.0, replay_identity.1, replay_identity.2)
+                            .await?
+                    {
+                        return if request_payload_matches(&record, user_message, input_parts) {
+                            Ok(RequestStart::Existing(record))
+                        } else {
+                            Err(RequestClaimError::Rejected(
+                                ClawError::IdempotencyConflict {
+                                    thread_id: replay_identity.1.to_string(),
+                                    request_id: replay_identity.2.to_string(),
+                                },
+                            ))
+                        };
+                    }
+                    return Err(match error {
+                        error @ (ClawError::Busy { .. }
+                        | ClawError::ResourceLimit(_)
+                        | ClawError::Config(_)) => RequestClaimError::Rejected(error),
+                        error => RequestClaimError::incomplete(error),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        if budget.remaining(BudgetPhase::Ordinary).is_zero() {
+            if let Some(guard) = reservation.as_mut() {
+                guard
+                    .release()
+                    .await
+                    .map_err(RequestClaimError::incomplete)?;
+            }
+            return Err(RequestClaimError::Rejected(ClawError::Execution(
+                "request expired or cancelled before its durable claim".to_string(),
+            )));
+        }
+        let result = self
+            .begin_request_unreserved(
+                identity,
+                user_message,
+                agent_id,
+                run_id,
+                tool_profile,
+                input_parts,
+                outstanding_limit,
+                Some(checkpoint),
+                Some(&budget),
+            )
+            .await;
+        match result {
+            Ok(record) => {
+                if let Some(guard) = reservation.as_mut() {
+                    claw_api::storage_budget::commit_storage_reservation(guard.as_mut())
+                        .await
+                        .map_err(RequestClaimError::incomplete)?;
+                }
+                Ok(record)
+            }
+            Err(MemoryWriteFailure::NotCommitted(error)) => {
+                if let Some(guard) = reservation.as_mut() {
+                    guard
+                        .release()
+                        .await
+                        .map_err(RequestClaimError::incomplete)?;
+                }
+                Err(RequestClaimError::Rejected(error))
+            }
+            Err(MemoryWriteFailure::Unknown(error)) => Err(RequestClaimError::incomplete(error)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn begin_request_with_agent_and_profile_and_input_bounded_inner(
+        &self,
+        identity: RequestIdentity<'_>,
+        user_message: &str,
+        agent_id: &str,
+        run_id: &str,
+        tool_profile: &AgentToolProfile,
+        input_parts: &[ContentPart],
+        outstanding_limit: Option<usize>,
+        budget: Option<&claw_api::budget::BudgetCheckpoint>,
+    ) -> Result<RequestStart, ClawError> {
+        if self.wal_vfs.get().is_some() {
+            return Err(ClawError::Execution(
+                "managed request claim requires the original task work".to_string(),
+            ));
+        }
+        if let Some(record) = self
+            .get_request(identity.namespace, identity.thread_id, identity.request_id)
+            .await?
+        {
+            if request_payload_matches(&record, user_message, input_parts) {
+                return Ok(RequestStart::Existing(record));
+            }
+            return Err(ClawError::IdempotencyConflict {
+                thread_id: identity.thread_id.to_string(),
+                request_id: identity.request_id.to_string(),
+            });
+        }
+        let input_size = serde_json::to_vec(input_parts)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?
+            .len();
+        let payload = user_message
+            .len()
+            .saturating_add(input_size)
+            .saturating_add(identity.namespace.len())
+            .saturating_add(identity.thread_id.len())
+            .saturating_add(identity.request_id.len())
+            .saturating_add(identity.trace_id.len());
+        let replay_identity = (identity.namespace, identity.thread_id, identity.request_id);
+        let result = with_memory_write_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            payload,
+            false,
+            true,
+            self.begin_request_unreserved(
+                identity,
+                user_message,
+                agent_id,
+                run_id,
+                tool_profile,
+                input_parts,
+                outstanding_limit,
+                budget,
+                None,
+            ),
+        )
+        .await;
+        if matches!(
+            result,
+            Err(ClawError::Busy { .. } | ClawError::ResourceLimit(_))
+        ) && let Some(record) = self
+            .get_request(replay_identity.0, replay_identity.1, replay_identity.2)
+            .await?
+        {
+            if request_payload_matches(&record, user_message, input_parts) {
+                return Ok(RequestStart::Existing(record));
+            }
+            return Err(ClawError::IdempotencyConflict {
+                thread_id: replay_identity.1.to_string(),
+                request_id: replay_identity.2.to_string(),
+            });
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn claim_managed_request(
+        pool: SqlitePool,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+        vfs: claw_memory::sqlite_vfs::WalVfsDatabase,
+        storage: Arc<OnceLock<StorageBinding>>,
+        retention_store_id: Option<String>,
+        claim: ManagedRequestClaim,
+        budget: claw_api::budget::TaskBudget,
+        #[cfg(test)] claim_hook: Option<Arc<ManagedClaimWriteHook>>,
+    ) -> Result<RequestStart, RequestClaimError> {
+        use claw_api::budget::BudgetPhase;
+        use claw_api::storage_budget::{RequestWalTail, WalDatabase};
+        use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome, ManagedWalReservation};
+
+        if let Some(record) =
+            get_request_from_pool(&pool, &claim.namespace, &claim.thread_id, &claim.request_id)
+                .await?
+        {
+            return match_request_replay(record, &claim).map_err(RequestClaimError::Rejected);
+        }
+        if budget.remaining(BudgetPhase::Ordinary).is_zero() {
+            return Err(RequestClaimError::Rejected(ClawError::Execution(
+                "request expired or cancelled before its durable claim".to_string(),
+            )));
+        }
+        let live_checkpoint = budget
+            .checkpoint()
+            .map_err(|error| ClawError::Execution(error.to_string()))?;
+        if live_checkpoint.received_at_utc != claim.checkpoint.received_at_utc
+            || live_checkpoint.deadline_utc != claim.checkpoint.deadline_utc
+            || live_checkpoint.limits != claim.checkpoint.limits
+        {
+            return Err(RequestClaimError::Rejected(ClawError::Config(
+                "request claim does not match its original task budget".to_string(),
+            )));
+        }
+        let limits = storage
+            .get()
+            .ok_or_else(|| {
+                ClawError::Config(
+                    "storage limits must be bound before accepting requests".to_string(),
+                )
+            })?
+            .limits;
+        if claim.checkpoint.limits.storage != limits {
+            return Err(RequestClaimError::Rejected(ClawError::Config(
+                "request and durable storage limits do not match".to_string(),
+            )));
+        }
+        let input_size = serde_json::to_vec(&claim.input_parts)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?
+            .len();
+        let payload = claim
+            .user_message
+            .len()
+            .saturating_add(input_size)
+            .saturating_add(claim.namespace.len())
+            .saturating_add(claim.thread_id.len())
+            .saturating_add(claim.request_id.len())
+            .saturating_add(claim.trace_id.len());
+        let demands = memory_storage_demands(payload, false, true);
+        // The per-run tail starts small and grows through the top-up path of
+        // `consume_request_tail_with_top_up`: each managed write recharges the
+        // margin it needs from its own ordinary demands, so the shared tail
+        // budget stays proportional to actual concurrent traffic instead of
+        // `max_outstanding x wal_transaction_growth x databases` (which does
+        // not fit the default WAL envelope at 8 concurrent runs). The single
+        // transaction growth ceiling itself is still enforced per write.
+        let initial_tail = limits.wal_transaction_growth_bytes.min(256 * 1024);
+        let tail = RequestWalTail {
+            memory_bytes: initial_tail,
+            graph_bytes: initial_tail,
+        };
+        let guard = match limiter
+            .reserve_request_tail_and_write(&claim.trace_id, tail, &demands)
+            .await
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                let candidate = limiter
+                    .request_tail_status(&claim.trace_id)
+                    .await
+                    .map_err(RequestClaimError::incomplete)?;
+                if candidate.is_some() {
+                    return Err(RequestClaimError::incomplete(error));
+                }
+                if let Some(record) = get_request_from_pool(
+                    &pool,
+                    &claim.namespace,
+                    &claim.thread_id,
+                    &claim.request_id,
+                )
+                .await?
+                {
+                    return match_request_replay(record, &claim)
+                        .map_err(RequestClaimError::Rejected);
+                }
+                return Err(RequestClaimError::Rejected(error));
+            }
+        };
+        let mut reservation =
+            match ManagedWalReservation::new(guard, WalDatabase::Memory, Some(&claim.trace_id))
+                .await
+            {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    return Err(claim_setup_error(limiter.as_ref(), &claim.trace_id, error).await);
+                }
+            };
+        if budget.remaining(BudgetPhase::Ordinary).is_zero() {
+            reservation
+                .finish_unbound()
+                .map_err(RequestClaimError::incomplete)?;
+            reservation
+                .settle(ManagedWalOutcome::RolledBack)
+                .await
+                .map_err(RequestClaimError::incomplete)?;
+            release_unclaimed_tail(limiter.as_ref(), &claim.trace_id)
+                .await
+                .map_err(RequestClaimError::incomplete)?;
+            return Err(RequestClaimError::Rejected(ClawError::Execution(
+                "request expired or cancelled before its durable claim".to_string(),
+            )));
+        }
+        let mut connection = match ManagedWalConnection::bind(pool, vfs, reservation).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                return Err(claim_setup_error(limiter.as_ref(), &claim.trace_id, error).await);
+            }
+        };
+        if budget.remaining(BudgetPhase::Ordinary).is_zero() {
+            connection
+                .finish(ManagedWalOutcome::RolledBack)
+                .await
+                .map_err(RequestClaimError::incomplete)?;
+            release_unclaimed_tail(limiter.as_ref(), &claim.trace_id)
+                .await
+                .map_err(RequestClaimError::incomplete)?;
+            return Err(RequestClaimError::Rejected(ClawError::Execution(
+                "request expired or cancelled before its durable claim".to_string(),
+            )));
+        }
+        let result = match connection.parts() {
+            Ok((connection, _)) => {
+                Self::begin_request_on_connection(
+                    connection,
+                    storage.as_ref(),
+                    retention_store_id.as_deref(),
+                    claim.identity(),
+                    &claim.user_message,
+                    &claim.agent_id,
+                    &claim.run_id,
+                    &claim.tool_profile,
+                    &claim.input_parts,
+                    claim.outstanding_limit,
+                    Some(&claim.checkpoint),
+                    Some(&budget),
+                    true,
+                    #[cfg(test)]
+                    claim_hook,
+                )
+                .await
+            }
+            Err(error) => Err(MemoryWriteFailure::Unknown(error)),
+        };
+        match result {
+            Ok(RequestStart::Created(record)) => {
+                connection
+                    .finish(ManagedWalOutcome::Committed)
+                    .await
+                    .map_err(RequestClaimError::incomplete)?;
+                Ok(RequestStart::Created(record))
+            }
+            Ok(RequestStart::Existing(record)) => {
+                connection
+                    .finish(ManagedWalOutcome::RolledBack)
+                    .await
+                    .map_err(RequestClaimError::incomplete)?;
+                release_unclaimed_tail(limiter.as_ref(), &claim.trace_id)
+                    .await
+                    .map_err(RequestClaimError::incomplete)?;
+                Ok(RequestStart::Existing(record))
+            }
+            Err(MemoryWriteFailure::NotCommitted(error)) => {
+                connection
+                    .finish(ManagedWalOutcome::RolledBack)
+                    .await
+                    .map_err(RequestClaimError::incomplete)?;
+                release_unclaimed_tail(limiter.as_ref(), &claim.trace_id)
+                    .await
+                    .map_err(RequestClaimError::incomplete)?;
+                Err(RequestClaimError::Rejected(error))
+            }
+            Err(MemoryWriteFailure::Unknown(error)) => Err(RequestClaimError::incomplete(
+                connection.discard(error).await,
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn begin_request_unreserved(
+        &self,
+        identity: RequestIdentity<'_>,
+        user_message: &str,
+        agent_id: &str,
+        run_id: &str,
+        tool_profile: &AgentToolProfile,
+        input_parts: &[ContentPart],
+        outstanding_limit: Option<usize>,
+        budget: Option<&claw_api::budget::BudgetCheckpoint>,
+        task_budget: Option<&claw_api::budget::TaskBudget>,
+    ) -> Result<RequestStart, MemoryWriteFailure> {
         let _write_gate = self.runtime_write_gate.lock().await;
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        Self::begin_request_on_connection(
+            &mut connection,
+            self.storage.as_ref(),
+            self.retention
+                .get()
+                .map(|context| context.store_id.as_str()),
+            identity,
+            user_message,
+            agent_id,
+            run_id,
+            tool_profile,
+            input_parts,
+            outstanding_limit,
+            budget,
+            task_budget,
+            false,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn begin_request_on_connection(
+        connection: &mut sqlx::SqliteConnection,
+        storage: &OnceLock<StorageBinding>,
+        retention_store_id: Option<&str>,
+        identity: RequestIdentity<'_>,
+        user_message: &str,
+        agent_id: &str,
+        run_id: &str,
+        tool_profile: &AgentToolProfile,
+        input_parts: &[ContentPart],
+        outstanding_limit: Option<usize>,
+        budget: Option<&claw_api::budget::BudgetCheckpoint>,
+        task_budget: Option<&claw_api::budget::TaskBudget>,
+        rollback_existing: bool,
+        #[cfg(test)] claim_hook: Option<Arc<ManagedClaimWriteHook>>,
+    ) -> Result<RequestStart, MemoryWriteFailure> {
         let RequestIdentity {
             namespace,
             thread_id,
@@ -1263,37 +2543,64 @@ impl SessionManager {
             ("run_id", run_id),
         ] {
             if value.trim().is_empty() {
-                return Err(ClawError::Config(format!("{name} must not be empty")));
+                return Err(MemoryWriteFailure::NotCommitted(ClawError::Config(
+                    format!("{name} must not be empty"),
+                )));
+            }
+            if value.len() > 256 * 1024 {
+                return Err(MemoryWriteFailure::NotCommitted(ClawError::ResourceLimit(
+                    format!("{name} exceeds 256 KiB"),
+                )));
             }
         }
         if input_parts.len() > claw_api::MAX_MULTIMODAL_PARTS {
-            return Err(ClawError::Config(format!(
-                "multimodal input contains too many parts (maximum {})",
-                claw_api::MAX_MULTIMODAL_PARTS
+            return Err(MemoryWriteFailure::NotCommitted(ClawError::Config(
+                format!(
+                    "multimodal input contains too many parts (maximum {})",
+                    claw_api::MAX_MULTIMODAL_PARTS
+                ),
             )));
         }
         for part in input_parts {
             part.validate().map_err(ClawError::Config)?;
         }
+        if let Some(budget) = budget {
+            let storage = storage.get().ok_or_else(|| {
+                ClawError::Config(
+                    "storage limits must be bound before accepting requests".to_string(),
+                )
+            })?;
+            if budget.limits.storage != storage.limits {
+                return Err(MemoryWriteFailure::NotCommitted(ClawError::Config(
+                    "request and durable storage limits do not match".to_string(),
+                )));
+            }
+        }
+        let budget_json = budget.map(serialize_budget_checkpoint).transpose()?;
+        if task_budget.is_some_and(|budget| {
+            budget
+                .remaining(claw_api::budget::BudgetPhase::Ordinary)
+                .is_zero()
+        }) {
+            return Err(MemoryWriteFailure::NotCommitted(ClawError::Execution(
+                "request expired or cancelled before its durable claim".to_string(),
+            )));
+        }
         // A local mutex cannot serialize claims made by another process.  Take
         // SQLite's writer lock before replay, capacity admission, and insert so
         // the count cannot become stale between the check and the claim.
-        let mut connection = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
         let mut transaction = connection
             .begin_with("BEGIN IMMEDIATE")
             .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
+            .map_err(|e| MemoryWriteFailure::Unknown(ClawError::Database(e.to_string())))?;
 
+        let result: Result<RequestStart, ClawError> = async {
         // Replay is always resolved before capacity admission.  This keeps a
         // duplicate request idempotent even when the durable outstanding
         // backlog is full, and avoids manufacturing a Busy result for an
         // already-claimed request.
         let existing: Option<RequestRow> = sqlx::query_as(
-            "SELECT namespace, thread_id, request_id, user_message, input_parts, trace_id, snapshot_fingerprint, agent_id, tool_profile, run_id, state, lifecycle_state, last_sequence, ack_required, recovery_action, messages, created_at, updated_at FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ?",
+            "SELECT namespace, thread_id, request_id, user_message, input_parts, trace_id, snapshot_fingerprint, agent_id, tool_profile, run_id, state, lifecycle_state, last_sequence, ack_required, recovery_action, runtime_error_json, messages, created_at, updated_at, budget_json, dedupe_expires_at FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ?",
         )
         .bind(namespace)
         .bind(thread_id)
@@ -1309,11 +2616,41 @@ impl SessionManager {
                     request_id: request_id.to_string(),
                 });
             }
-            transaction
-                .commit()
-                .await
-                .map_err(|e| ClawError::Database(e.to_string()))?;
             return Ok(RequestStart::Existing(record));
+        }
+
+        let receipt = sqlx::query(RECEIPT_BY_ID)
+            .bind(namespace)
+            .bind(thread_id)
+            .bind(request_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        if let Some(receipt) = receipt {
+            let record = request_from_receipt(&receipt)?;
+            if !request_payload_matches(&record, user_message, input_parts) {
+                return Err(ClawError::IdempotencyConflict {
+                    thread_id: thread_id.to_string(),
+                    request_id: request_id.to_string(),
+                });
+            }
+            return Ok(RequestStart::Existing(record));
+        }
+
+        if let Some(storage) = storage.get() {
+            let (mut count,): (i64,) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM runtime_requests) + (SELECT COUNT(*) FROM runtime_request_receipts)")
+                .fetch_one(&mut *transaction).await.map_err(|error| ClawError::Database(error.to_string()))?;
+            if usize::try_from(count).unwrap_or(usize::MAX) >= storage.limits.max_dedup_entries {
+                sqlx::query("DELETE FROM runtime_request_receipts WHERE rowid IN (SELECT rowid FROM runtime_request_receipts WHERE expires_at <= ? ORDER BY expires_at LIMIT 16)")
+                    .bind(chrono::Utc::now().timestamp()).execute(&mut *transaction).await.map_err(|error| ClawError::Database(error.to_string()))?;
+                (count,) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM runtime_requests) + (SELECT COUNT(*) FROM runtime_request_receipts)")
+                    .fetch_one(&mut *transaction).await.map_err(|error| ClawError::Database(error.to_string()))?;
+            }
+            if usize::try_from(count).unwrap_or(usize::MAX) >= storage.limits.max_dedup_entries {
+                return Err(ClawError::ResourceLimit(
+                    "request deduplication capacity is full".to_string(),
+                ));
+            }
         }
 
         if let Some(limit) = outstanding_limit {
@@ -1330,23 +2667,48 @@ impl SessionManager {
                     limit,
                     active: usize::try_from(outstanding).unwrap_or(usize::MAX),
                 };
-                transaction
-                    .rollback()
-                    .await
-                    .map_err(|e| ClawError::Database(e.to_string()))?;
                 return Err(error);
             }
         }
-        let now = chrono::Utc::now().to_rfc3339();
+        let accepted_at = chrono::Utc::now();
+        let now = accepted_at.to_rfc3339();
+        let dedupe_expires_at = storage
+            .get()
+            .map(|storage| {
+                let days = storage.retention_days.load(Ordering::Acquire);
+                accepted_at
+                    .timestamp()
+                    .checked_add(i64::from(days) * 86_400)
+                    .ok_or_else(|| {
+                        ClawError::Config(
+                            "request deduplication expiry is out of range".to_string(),
+                        )
+                    })
+            })
+            .transpose()?;
         let tool_profile_json = serde_json::to_string(tool_profile)
             .map_err(|error| ClawError::Serialization(error.to_string()))?;
         let input_parts_json = serde_json::to_string(input_parts)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        if tool_profile_json.len() > 256 * 1024 || input_parts_json.len() > 256 * 1024 {
+            return Err(ClawError::ResourceLimit(
+                "request storage field exceeds 256 KiB".to_string(),
+            ));
+        }
+        let graph_gc = retention_store_id
+            .filter(|_| namespace == "runtime")
+            .map(|store_id| {
+                serde_json::to_string(&GraphGc::Tracking {
+                    store_id: store_id.to_string(),
+                })
+            })
+            .transpose()
             .map_err(|error| ClawError::Serialization(error.to_string()))?;
         // INSERT OR IGNORE closes the SELECT-then-INSERT race when two UI
         // retries arrive concurrently. Exactly one caller creates the row;
         // the other reads the durable row and follows the replay path.
         let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO runtime_requests (namespace, thread_id, request_id, user_message, input_parts, trace_id, snapshot_fingerprint, agent_id, tool_profile, run_id, state, lifecycle_state, last_sequence, ack_required, recovery_action, messages, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accepted', 'accepted', 0, 0, NULL, '[]', ?, ?)",
+            "INSERT OR IGNORE INTO runtime_requests (namespace, thread_id, request_id, user_message, input_parts, trace_id, snapshot_fingerprint, agent_id, tool_profile, run_id, state, lifecycle_state, last_sequence, ack_required, recovery_action, messages, created_at, updated_at, graph_gc, budget_json, dedupe_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accepted', 'accepted', 0, 0, NULL, '[]', ?, ?, ?, ?, ?)",
         )
         .bind(namespace)
         .bind(thread_id)
@@ -1360,10 +2722,18 @@ impl SessionManager {
         .bind(run_id)
         .bind(&now)
         .bind(&now)
+        .bind(graph_gc)
+        .bind(budget_json)
+        .bind(dedupe_expires_at)
         .execute(&mut *transaction)
         .await
         .map_err(|e| ClawError::Database(e.to_string()))?;
         if inserted.rows_affected() == 1 {
+            #[cfg(test)]
+            if let Some(hook) = &claim_hook {
+                hook.inserted.notify_one();
+                hook.release.notified().await;
+            }
             let record = RequestRecord {
                 namespace: namespace.to_string(),
                 thread_id: thread_id.to_string(),
@@ -1380,15 +2750,14 @@ impl SessionManager {
                 last_sequence: 0,
                 ack_required: false,
                 recovery_action: None,
+                error: None,
                 messages: Vec::new(),
                 created_at: now.clone(),
                 updated_at: now,
                 ecc: None,
+                budget: budget.cloned(),
+                dedupe_expires_at: dedupe_expiry(dedupe_expires_at)?,
             };
-            transaction
-                .commit()
-                .await
-                .map_err(|e| ClawError::Database(e.to_string()))?;
             return Ok(RequestStart::Created(record));
         }
 
@@ -1396,7 +2765,7 @@ impl SessionManager {
         // between the replay SELECT and this transaction.  Read it back and
         // apply the same conflict check instead of returning a second claim.
         let existing: RequestRow = sqlx::query_as(
-            "SELECT namespace, thread_id, request_id, user_message, input_parts, trace_id, snapshot_fingerprint, agent_id, tool_profile, run_id, state, lifecycle_state, last_sequence, ack_required, recovery_action, messages, created_at, updated_at FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ?",
+            "SELECT namespace, thread_id, request_id, user_message, input_parts, trace_id, snapshot_fingerprint, agent_id, tool_profile, run_id, state, lifecycle_state, last_sequence, ack_required, recovery_action, runtime_error_json, messages, created_at, updated_at, budget_json, dedupe_expires_at FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ?",
         )
         .bind(namespace)
         .bind(thread_id)
@@ -1411,11 +2780,31 @@ impl SessionManager {
                 request_id: request_id.to_string(),
             });
         }
-        transaction
-            .commit()
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
         Ok(RequestStart::Existing(record))
+        }
+        .await;
+        match result {
+            Ok(RequestStart::Existing(record)) if rollback_existing => transaction
+                .rollback()
+                .await
+                .map(|()| RequestStart::Existing(record))
+                .map_err(|error| {
+                    MemoryWriteFailure::Unknown(ClawError::Database(error.to_string()))
+                }),
+            Ok(record) => transaction
+                .commit()
+                .await
+                .map(|()| record)
+                .map_err(|error| {
+                    MemoryWriteFailure::Unknown(ClawError::Database(error.to_string()))
+                }),
+            Err(error) => match transaction.rollback().await {
+                Ok(()) => Err(MemoryWriteFailure::NotCommitted(error)),
+                Err(rollback) => Err(MemoryWriteFailure::Unknown(ClawError::Database(format!(
+                    "{error}; rollback failed: {rollback}"
+                )))),
+            },
+        }
     }
 
     /// Update the request ledger only after the corresponding durable action
@@ -1428,6 +2817,17 @@ impl SessionManager {
         state: RequestState,
         messages: &[Message],
     ) -> Result<RequestRecord, ClawError> {
+        let reservation_payload = serde_json::to_vec(messages)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?
+            .len();
+        let reservation_recovery = matches!(
+            &state,
+            RequestState::Completed
+                | RequestState::Cancelled
+                | RequestState::RecoveryRequired
+                | RequestState::Failed
+        );
+        with_memory_reservation(self.storage_limiter.get().map(AsRef::as_ref), reservation_payload, reservation_recovery, true, async move {
         let _write_gate = self.runtime_write_gate.lock().await;
         let messages_json =
             serde_json::to_string(messages).map_err(|e| ClawError::Serialization(e.to_string()))?;
@@ -1454,6 +2854,8 @@ impl SessionManager {
         self.get_request(namespace, thread_id, request_id)
             .await?
             .ok_or_else(|| ClawError::NotFound(request_id.to_string()))
+
+        }).await
     }
 
     /// Compensate a durable claim when execution setup fails or a worker exits
@@ -1466,6 +2868,9 @@ impl SessionManager {
         request: &claw_api::CommandRequest,
         reason: &str,
     ) -> Result<(), ClawError> {
+        let reservation_payload = reason.len().saturating_add(request.request_id.len());
+        let reservation_recovery = true;
+        with_memory_reservation(self.storage_limiter.get().map(AsRef::as_ref), reservation_payload, reservation_recovery, false, async move {
         let _write_gate = self.runtime_write_gate.lock().await;
         let result = sqlx::query(
             "UPDATE runtime_requests SET state = 'failed', lifecycle_state = 'failed', updated_at = ? WHERE namespace = ? AND thread_id = ? AND request_id = ? AND lifecycle_state IN ('accepted', 'running', 'cancelling')",
@@ -1484,6 +2889,8 @@ impl SessionManager {
             )));
         }
         Ok(())
+
+        }).await
     }
 
     /// Advance a request projection after its durable work has been recorded.
@@ -1491,9 +2898,343 @@ impl SessionManager {
         &self,
         update: RequestLifecycleUpdate<'_>,
     ) -> Result<RequestRecord, ClawError> {
+        self.update_request_lifecycle_inner(update, None).await
+    }
+
+    pub(crate) async fn update_request_lifecycle_for_trace(
+        &self,
+        update: RequestLifecycleUpdate<'_>,
+        trace_id: &str,
+    ) -> Result<RequestRecord, ClawError> {
+        if trace_id.trim().is_empty() {
+            return Err(ClawError::Config(
+                "request trace must not be empty".to_string(),
+            ));
+        }
+        self.update_request_lifecycle_inner(update, Some(trace_id))
+            .await
+    }
+
+    /// Test-only: durable lifecycle projection through the managed,
+    /// control-permitted path. The trace is read from the durable row so the
+    /// test setup code does not need to track it separately.
+    #[cfg(test)]
+    pub async fn test_permitted_lifecycle(
+        &self,
+        update: RequestLifecycleUpdate<'_>,
+    ) -> Result<RequestRecord, ClawError> {
+        if !self.managed_wal_enabled() {
+            // Legacy fixtures have no WAL VFS: keep the original direct path.
+            return self.update_request_lifecycle(update).await;
+        }
+        let budget = crate::budget::AdmissionBudget::new(8, 0)
+            .expect("test admission budget should construct");
+        let permit = budget
+            .try_enter()
+            .expect("test admission slot should be free")
+            .start()
+            .await
+            .expect("test admission should start");
+        let record = self
+            .get_request(update.namespace, update.thread_id, update.request_id)
+            .await?
+            .ok_or_else(|| {
+                ClawError::NotFound(format!(
+                    "request {}/{}/{}",
+                    update.namespace, update.thread_id, update.request_id
+                ))
+            })?;
+        self.update_request_lifecycle_with_control(update, &record.trace_id, &permit)
+            .await
+            .map_err(|error| match error {
+                ManagedEventError::NotCommitted(error) | ManagedEventError::Incomplete(error) => {
+                    error
+                }
+            })
+    }
+
+    /// Managed-claim fixture entry: claim a durable request through the same
+    /// task-budgeted managed writer the facade uses, so tests exercise the
+    /// production claim path instead of the legacy in-place insert that the
+    /// managed WAL rejects. Returns the budget that owns the claim's work
+    /// lifetime for later budgeted writes in the test.
+    #[cfg(test)]
+    // Mirrors the production claim entry's parameter list on purpose, so the
+    // fixture exercises the same call shape the facade makes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn test_permitted_claim(
+        &self,
+        identity: crate::RequestIdentity<'_>,
+        user_message: &str,
+        agent_id: &str,
+        run_id: &str,
+        tool_profile: &AgentToolProfile,
+        outstanding_limit: Option<usize>,
+        limits: claw_api::budget::ResourceLimits,
+    ) -> Result<claw_api::budget::TaskBudget, ClawError> {
+        use claw_api::budget::BudgetPhase;
+        use std::time::Instant;
+
+        let budget = claw_api::budget::TaskBudget::new(limits, Instant::now())
+            .map_err(|error| ClawError::Execution(error.to_string()))?;
+        let slots = crate::budget::AdmissionBudget::new(1, 0)
+            .map_err(|error| ClawError::Execution(error.to_string()))?;
+        let permit = std::sync::Arc::new(
+            slots
+                .try_enter()
+                .map_err(|error| ClawError::Execution(error.to_string()))?
+                .start()
+                .await
+                .map_err(|error| ClawError::Execution(error.to_string()))?,
+        );
+        let lifetime: std::sync::Arc<dyn Send + Sync> = permit.clone();
+        budget
+            .attach_work_lifetime(lifetime)
+            .map_err(|error| ClawError::Execution(error.to_string()))?;
+        let checkpoint = budget
+            .checkpoint()
+            .map_err(|error| ClawError::Execution(error.to_string()))?;
+        let work = budget
+            .try_begin_work(BudgetPhase::Ordinary)
+            .map_err(|error| ClawError::Execution(error.to_string()))?;
+        self.begin_request_with_task_budget(
+            identity,
+            user_message,
+            agent_id,
+            run_id,
+            tool_profile,
+            &[],
+            outstanding_limit,
+            &checkpoint,
+            budget.clone(),
+            work,
+        )
+        .await
+        .map_err(|error| match error {
+            crate::session::RequestClaimError::Rejected(error) => error,
+            crate::session::RequestClaimError::PersistenceIncomplete(error) => error,
+        })?;
+        Ok(budget)
+    }
+
+    async fn update_request_lifecycle_inner(
+        &self,
+        update: RequestLifecycleUpdate<'_>,
+        expected_trace: Option<&str>,
+    ) -> Result<RequestRecord, ClawError> {
+        if self.managed_wal_enabled() {
+            return Err(ClawError::Execution(
+                "managed lifecycle write requires the original work or control permit".to_string(),
+            ));
+        }
+        let reservation_payload = serde_json::to_vec(update.messages)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?
+            .len();
+        let reservation_recovery = matches!(
+            update.lifecycle_state,
+            RunLifecycleState::RecoveryRequired
+                | RunLifecycleState::Cancelling
+                | RunLifecycleState::Cancelled
+                | RunLifecycleState::CompletedPendingAck
+                | RunLifecycleState::Completed
+                | RunLifecycleState::Failed
+        );
+        with_memory_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            reservation_payload,
+            reservation_recovery,
+            true,
+            async move {
+                #[cfg(test)]
+                self.lifecycle_write_faults.before_sql().await?;
+                let _write_gate = self.runtime_write_gate.lock().await;
+                let mut connection = self
+                    .pool
+                    .acquire()
+                    .await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+                Self::update_request_lifecycle_on_connection(
+                    &mut connection,
+                    update,
+                    expected_trace,
+                )
+                .await
+            },
+        )
+        .await
+    }
+
+    /// The owning control task retains this permit and pending accounting until
+    /// the transaction and WAL receipt are settled.
+    pub(crate) async fn acknowledge_request_with_control(
+        &self,
+        update: RequestLifecycleUpdate<'_>,
+        trace_id: &str,
+        _permit: &crate::budget::ActivePermit,
+    ) -> Result<RequestRecord, ManagedEventError> {
+        use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome};
+
+        if update.lifecycle_state != RunLifecycleState::Completed
+            || update.ack_required
+            || update.recovery_action.is_some()
+            || trace_id.trim().is_empty()
+        {
+            return Err(ManagedEventError::NotCommitted(ClawError::Config(
+                "invalid managed request acknowledgment".to_string(),
+            )));
+        }
         #[cfg(test)]
-        self.lifecycle_write_faults.before_sql().await?;
+        self.lifecycle_write_faults
+            .before_sql()
+            .await
+            .map_err(ManagedEventError::NotCommitted)?;
+        let payload = serde_json::to_vec(update.messages)
+            .map_err(|error| {
+                ManagedEventError::NotCommitted(ClawError::Serialization(error.to_string()))
+            })?
+            .len();
         let _write_gate = self.runtime_write_gate.lock().await;
+        let (vfs, reservation) = self
+            .reserve_managed_request_memory(trace_id, payload, true, true)
+            .await?;
+        let mut connection = ManagedWalConnection::bind(self.pool.clone(), vfs, reservation)
+            .await
+            .map_err(ManagedEventError::Incomplete)?;
+        let outcome = match connection.parts() {
+            Ok((connection, _)) => {
+                Self::acknowledge_request_transaction(connection, update, trace_id).await
+            }
+            Err(error) => Err(MemoryWriteFailure::Unknown(error)),
+        };
+        match outcome {
+            Ok(record) => {
+                connection
+                    .finish(ManagedWalOutcome::Committed)
+                    .await
+                    .map_err(ManagedEventError::Incomplete)?;
+                Ok(record)
+            }
+            Err(MemoryWriteFailure::NotCommitted(error)) => {
+                connection
+                    .finish(ManagedWalOutcome::RolledBack)
+                    .await
+                    .map_err(ManagedEventError::Incomplete)?;
+                Err(ManagedEventError::NotCommitted(error))
+            }
+            Err(MemoryWriteFailure::Unknown(error)) => Err(ManagedEventError::Incomplete(
+                connection.discard(error).await,
+            )),
+        }
+    }
+
+    async fn acknowledge_request_transaction(
+        connection: &mut sqlx::SqliteConnection,
+        update: RequestLifecycleUpdate<'_>,
+        trace_id: &str,
+    ) -> Result<RequestRecord, MemoryWriteFailure> {
+        let mut transaction = connection
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| MemoryWriteFailure::Unknown(ClawError::Database(error.to_string())))?;
+        let result =
+            Self::update_request_lifecycle_on_connection(&mut transaction, update, Some(trace_id))
+                .await;
+        match result {
+            Ok(record) => {
+                transaction.commit().await.map_err(|error| {
+                    MemoryWriteFailure::Unknown(ClawError::Database(error.to_string()))
+                })?;
+                Ok(record)
+            }
+            Err(error) => match transaction.rollback().await {
+                Ok(()) => Err(MemoryWriteFailure::NotCommitted(error)),
+                Err(rollback) => Err(MemoryWriteFailure::Unknown(ClawError::Database(format!(
+                    "{error}; rollback failed: {rollback}"
+                )))),
+            },
+        }
+    }
+
+    /// Managed-WAL lifecycle update for facade control-path compensations.
+    ///
+    /// The caller must hold a control permit (the same admission the managed
+    /// acknowledgment uses). The write is accounted to the original request
+    /// trace through `reserve_managed_request_memory` and keeps the same
+    /// fail-closed cursor guard as every other lifecycle write.
+    pub(crate) async fn update_request_lifecycle_with_control(
+        &self,
+        update: RequestLifecycleUpdate<'_>,
+        trace_id: &str,
+        _permit: &crate::budget::ActivePermit,
+    ) -> Result<RequestRecord, ManagedEventError> {
+        use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome};
+
+        if trace_id.trim().is_empty() {
+            return Err(ManagedEventError::NotCommitted(ClawError::Config(
+                "request trace must not be empty".to_string(),
+            )));
+        }
+        #[cfg(test)]
+        self.lifecycle_write_faults
+            .before_sql()
+            .await
+            .map_err(ManagedEventError::NotCommitted)?;
+        let payload = serde_json::to_vec(update.messages)
+            .map_err(|error| {
+                ManagedEventError::NotCommitted(ClawError::Serialization(error.to_string()))
+            })?
+            .len();
+        let reservation_recovery = matches!(
+            update.lifecycle_state,
+            RunLifecycleState::RecoveryRequired
+                | RunLifecycleState::Cancelling
+                | RunLifecycleState::Cancelled
+                | RunLifecycleState::CompletedPendingAck
+                | RunLifecycleState::Completed
+                | RunLifecycleState::Failed
+        );
+        let _write_gate = self.runtime_write_gate.lock().await;
+        let (vfs, reservation) = self
+            .reserve_managed_request_memory(trace_id, payload, reservation_recovery, true)
+            .await?;
+        let mut connection = ManagedWalConnection::bind(self.pool.clone(), vfs, reservation)
+            .await
+            .map_err(ManagedEventError::Incomplete)?;
+        // `acknowledge_request_transaction` is the generic managed
+        // begin/commit wrapper despite its acknowledgment-specific name; it
+        // runs the same cursor-guarded lifecycle projection for any state.
+        let outcome = match connection.parts() {
+            Ok((connection, _)) => {
+                Self::acknowledge_request_transaction(connection, update, trace_id).await
+            }
+            Err(error) => Err(MemoryWriteFailure::Unknown(error)),
+        };
+        match outcome {
+            Ok(record) => {
+                connection
+                    .finish(ManagedWalOutcome::Committed)
+                    .await
+                    .map_err(ManagedEventError::Incomplete)?;
+                Ok(record)
+            }
+            Err(MemoryWriteFailure::NotCommitted(error)) => {
+                connection
+                    .finish(ManagedWalOutcome::RolledBack)
+                    .await
+                    .map_err(ManagedEventError::Incomplete)?;
+                Err(ManagedEventError::NotCommitted(error))
+            }
+            Err(MemoryWriteFailure::Unknown(error)) => Err(ManagedEventError::Incomplete(
+                connection.discard(error).await,
+            )),
+        }
+    }
+
+    async fn update_request_lifecycle_on_connection(
+        connection: &mut sqlx::SqliteConnection,
+        update: RequestLifecycleUpdate<'_>,
+        expected_trace: Option<&str>,
+    ) -> Result<RequestRecord, ClawError> {
         let messages_json = serde_json::to_string(update.messages)
             .map_err(|e| ClawError::Serialization(e.to_string()))?;
         let recovery_json = update
@@ -1501,11 +3242,20 @@ impl SessionManager {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| ClawError::Serialization(e.to_string()))?;
+        if messages_json.len() > 256 * 1024
+            || recovery_json
+                .as_ref()
+                .is_some_and(|value| value.len() > 256 * 1024)
+        {
+            return Err(ClawError::ResourceLimit(
+                "request lifecycle field exceeds 256 KiB".to_string(),
+            ));
+        }
         let state = request_state_for_lifecycle(update.lifecycle_state);
         let lifecycle_name = lifecycle_state_name(update.lifecycle_state);
         let sequence = i64::try_from(update.sequence).unwrap_or(i64::MAX);
         let result = sqlx::query(
-            "UPDATE runtime_requests SET state = ?, lifecycle_state = ?, last_sequence = ?, ack_required = ?, recovery_action = ?, messages = ?, updated_at = ? WHERE namespace = ? AND thread_id = ? AND request_id = ? AND (last_sequence < ? OR (last_sequence = ? AND (lifecycle_state = ? OR (lifecycle_state = 'completed_pending_ack' AND ? = 'completed') OR (lifecycle_state NOT IN ('cancelled', 'completed_pending_ack', 'completed', 'failed') AND ? IN ('cancelled', 'failed', 'recovery_required'))))) AND (lifecycle_state NOT IN ('cancelled', 'completed_pending_ack', 'completed', 'failed') OR lifecycle_state = ? OR (lifecycle_state = 'completed_pending_ack' AND ? = 'completed'))",
+            "UPDATE runtime_requests SET state = ?, lifecycle_state = ?, last_sequence = ?, ack_required = ?, recovery_action = ?, messages = ?, updated_at = ? WHERE namespace = ? AND thread_id = ? AND request_id = ? AND (? IS NULL OR trace_id = ?) AND (last_sequence < ? OR (last_sequence = ? AND (lifecycle_state = ? OR (lifecycle_state = 'completed_pending_ack' AND ? = 'completed') OR (lifecycle_state NOT IN ('cancelled', 'completed_pending_ack', 'completed', 'failed') AND ? IN ('cancelled', 'failed', 'recovery_required'))))) AND (lifecycle_state NOT IN ('cancelled', 'completed_pending_ack', 'completed', 'failed') OR lifecycle_state = ? OR (lifecycle_state = 'completed_pending_ack' AND ? = 'completed'))",
         )
         .bind(state.as_str())
         .bind(lifecycle_name)
@@ -1517,6 +3267,8 @@ impl SessionManager {
         .bind(update.namespace)
         .bind(update.thread_id)
         .bind(update.request_id)
+        .bind(expected_trace)
+        .bind(expected_trace)
         .bind(sequence)
         .bind(sequence)
         .bind(lifecycle_name)
@@ -1524,16 +3276,20 @@ impl SessionManager {
         .bind(lifecycle_name)
         .bind(lifecycle_name)
         .bind(lifecycle_name)
-        .execute(&self.pool)
+        .execute(&mut *connection)
         .await
         .map_err(|e| ClawError::Database(e.to_string()))?;
         if result.rows_affected() == 0 {
-            let existing = self
-                .get_request(update.namespace, update.thread_id, update.request_id)
-                .await?;
+            let existing = get_request_from_connection(
+                connection,
+                update.namespace,
+                update.thread_id,
+                update.request_id,
+            )
+            .await?;
             return match existing {
                 Some(record) => Err(ClawError::Execution(format!(
-                    "stale lifecycle update for request {}/{}/{} (durable sequence {}, requested {})",
+                    "stale lifecycle update or request trace mismatch for request {}/{}/{} (durable sequence {}, requested {})",
                     update.namespace,
                     update.thread_id,
                     update.request_id,
@@ -1546,9 +3302,20 @@ impl SessionManager {
                 ))),
             };
         }
-        self.get_request(update.namespace, update.thread_id, update.request_id)
-            .await?
-            .ok_or_else(|| ClawError::NotFound(update.request_id.to_string()))
+        let record = get_request_from_connection(
+            connection,
+            update.namespace,
+            update.thread_id,
+            update.request_id,
+        )
+        .await?
+        .ok_or_else(|| ClawError::NotFound(update.request_id.to_string()))?;
+        if expected_trace.is_some_and(|trace| record.trace_id != trace) {
+            return Err(ClawError::Execution(
+                "request trace changed after lifecycle update".to_string(),
+            ));
+        }
+        Ok(record)
     }
 
     /// Persist one ordered runtime event. Retries with the same sequence are
@@ -1558,6 +3325,22 @@ impl SessionManager {
         namespace: &str,
         event: &RuntimeEvent,
     ) -> Result<(), ClawError> {
+        if matches!(&event.kind, RuntimeEventKind::Token { .. }) {
+            return Ok(());
+        }
+        let reservation_payload = serde_json::to_vec(event)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?
+            .len();
+        let reservation_recovery = matches!(
+            event.state,
+            RunLifecycleState::RecoveryRequired
+                | RunLifecycleState::Cancelling
+                | RunLifecycleState::Cancelled
+                | RunLifecycleState::CompletedPendingAck
+                | RunLifecycleState::Completed
+                | RunLifecycleState::Failed
+        );
+        with_memory_reservation(self.storage_limiter.get().map(AsRef::as_ref), reservation_payload, reservation_recovery, true, async move {
         // Token deltas are volatile presentation data.  Keep this legacy
         // helper aligned with the canonical facade path so a compatibility
         // caller cannot accidentally turn every streamed chunk into SQLite
@@ -1581,6 +3364,8 @@ impl SessionManager {
         .await
         .map_err(|e| ClawError::Database(e.to_string()))?;
         Ok(())
+
+        }).await
     }
 
     /// Atomically persist an ordered runtime event, its request projection, and
@@ -1595,28 +3380,318 @@ impl SessionManager {
         if matches!(&persistence.event.kind, RuntimeEventKind::Token { .. }) {
             return Ok(());
         }
+        if self.managed_wal_enabled() {
+            return Err(ClawError::Execution(
+                "managed runtime event requires the original task work".to_string(),
+            ));
+        }
+        let payload = serde_json::to_vec(persistence.event)
+            .and_then(|event| {
+                serde_json::to_vec(persistence.messages)
+                    .map(|messages| event.len().saturating_add(messages.len()))
+            })
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        let recovery = matches!(
+            persistence.event.state,
+            RunLifecycleState::RecoveryRequired
+                | RunLifecycleState::Cancelling
+                | RunLifecycleState::Cancelled
+                | RunLifecycleState::CompletedPendingAck
+                | RunLifecycleState::Completed
+                | RunLifecycleState::Failed
+        );
+        with_memory_write_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            payload,
+            recovery,
+            true,
+            self.persist_runtime_event_unreserved(namespace, persistence),
+        )
+        .await
+    }
+
+    /// The caller must hold the original work, event accounting and lifecycle
+    /// guard in an owned task until this method has finished and its result has
+    /// been handled. The trace comes from the durable event itself.
+    pub(crate) async fn persist_runtime_event_with_work(
+        &self,
+        namespace: &str,
+        persistence: RuntimeEventPersistence<'_>,
+        _work: &claw_api::budget::WorkReservation,
+        enter_sql: Option<&mut LifecycleGateEnter>,
+    ) -> Result<(), ManagedEventError> {
+        self.persist_managed_runtime_event(namespace, persistence, enter_sql)
+            .await
+    }
+
+    pub(crate) async fn persist_runtime_event_with_control(
+        &self,
+        namespace: &str,
+        persistence: RuntimeEventPersistence<'_>,
+        _permit: &crate::budget::ActivePermit,
+        enter_sql: Option<&mut LifecycleGateEnter>,
+    ) -> Result<(), ManagedEventError> {
+        if !matches!(
+            (persistence.event.state, &persistence.event.kind),
+            (
+                RunLifecycleState::Cancelling | RunLifecycleState::Cancelled,
+                RuntimeEventKind::Cancelled { .. }
+            ) | (RunLifecycleState::Failed, RuntimeEventKind::Failed { .. })
+                | (
+                    RunLifecycleState::RecoveryRequired,
+                    RuntimeEventKind::RecoveryRequired { .. }
+                )
+                | (_, RuntimeEventKind::EccUpdated { .. })
+        ) {
+            return Err(ManagedEventError::NotCommitted(ClawError::Config(
+                "control work can only persist cancellation or recovery events".to_string(),
+            )));
+        }
+        self.persist_managed_runtime_event(namespace, persistence, enter_sql)
+            .await
+    }
+
+    async fn persist_managed_runtime_event(
+        &self,
+        namespace: &str,
+        persistence: RuntimeEventPersistence<'_>,
+        enter_sql: Option<&mut LifecycleGateEnter>,
+    ) -> Result<(), ManagedEventError> {
+        use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome};
+
         #[cfg(test)]
-        self.lifecycle_write_faults.before_sql().await?;
+        self.lifecycle_write_faults
+            .before_sql()
+            .await
+            .map_err(ManagedEventError::NotCommitted)?;
+        // Take the caller-provided lifecycle guard after the fault-injection
+        // window and before any accounting reservation: from here on the
+        // persistence task can no longer be cancelled, so an abort can never
+        // leak a storage reservation or orphan the write gate.
+        let _lifecycle_guard = match enter_sql {
+            Some(enter_sql) => Some(enter_sql().await),
+            None => None,
+        };
         let _write_gate = self.runtime_write_gate.lock().await;
+        let event = persistence.event;
+        let trace_id = event.trace_id.as_str();
+        if trace_id.trim().is_empty() {
+            return Err(ManagedEventError::NotCommitted(ClawError::Config(
+                "runtime event trace must not be empty".to_string(),
+            )));
+        }
+        let payload = serde_json::to_vec(event)
+            .and_then(|event| {
+                serde_json::to_vec(persistence.messages)
+                    .map(|messages| event.len().saturating_add(messages.len()))
+            })
+            .map_err(|error| {
+                ManagedEventError::NotCommitted(ClawError::Serialization(error.to_string()))
+            })?;
+        let recovery = runtime_event_uses_recovery(event.state, &event.kind);
+        let (vfs, reservation) = self
+            .reserve_managed_request_memory(trace_id, payload, recovery, true)
+            .await?;
+        let mut connection = ManagedWalConnection::bind(self.pool.clone(), vfs, reservation)
+            .await
+            .map_err(ManagedEventError::Incomplete)?;
+        let result = match connection.parts() {
+            Ok((connection, _)) => {
+                Self::persist_runtime_event_on_connection(connection, namespace, persistence).await
+            }
+            Err(error) => Err(MemoryWriteFailure::Unknown(error)),
+        };
+        match result {
+            Ok(()) => {
+                connection
+                    .finish(ManagedWalOutcome::Committed)
+                    .await
+                    .map_err(ManagedEventError::Incomplete)?;
+                // A terminal event settles the request's big tail margin: the
+                // remaining margin shrinks to the small post-terminal reserve
+                // (acknowledgment and cleanup writes top up through their own
+                // demands), releasing the rest back to the shared tail budget
+                // as a per-database main-growth commitment.
+                if matches!(
+                    event.state,
+                    RunLifecycleState::CompletedPendingAck
+                        | RunLifecycleState::Completed
+                        | RunLifecycleState::Failed
+                        | RunLifecycleState::Cancelled
+                ) {
+                    let trace_id = event.trace_id.clone();
+                    if let Some(limiter) = self.storage_limiter.get().map(AsRef::as_ref)
+                        && let Err(error) = limiter.settle_request_tail(&trace_id).await
+                    {
+                        tracing::warn!(
+                            %error,
+                            trace_id,
+                            "terminal request tail settlement failed"
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Err(MemoryWriteFailure::NotCommitted(error)) => {
+                connection
+                    .finish(ManagedWalOutcome::RolledBack)
+                    .await
+                    .map_err(ManagedEventError::Incomplete)?;
+                Err(ManagedEventError::NotCommitted(error))
+            }
+            Err(MemoryWriteFailure::Unknown(error)) => Err(ManagedEventError::Incomplete(
+                connection.discard(error).await,
+            )),
+        }
+    }
+
+    async fn reserve_managed_request_memory(
+        &self,
+        trace_id: &str,
+        payload: usize,
+        recovery: bool,
+        database_growth: bool,
+    ) -> Result<
+        (
+            claw_memory::sqlite_vfs::WalVfsDatabase,
+            claw_memory::sqlite::ManagedWalReservation,
+        ),
+        ManagedEventError,
+    > {
+        use claw_api::storage_budget::{RequestWalTail, StorageClass, WalDatabase};
+        use claw_memory::sqlite::ManagedWalReservation;
+
+        let limits = self
+            .storage
+            .get()
+            .ok_or_else(|| {
+                ManagedEventError::NotCommitted(ClawError::Execution(
+                    "managed session storage limits are unavailable".to_string(),
+                ))
+            })?
+            .limits;
+        let limiter = self.storage_limiter.get().cloned().ok_or_else(|| {
+            ManagedEventError::NotCommitted(ClawError::Execution(
+                "managed session accounting is unavailable".to_string(),
+            ))
+        })?;
+        let vfs = self.wal_vfs.get().cloned().ok_or_else(|| {
+            ManagedEventError::NotCommitted(ClawError::Execution(
+                "managed session WAL is unavailable".to_string(),
+            ))
+        })?;
+        let mut demands = memory_storage_demands(payload, recovery, database_growth);
+        let guard = if recovery {
+            demands.retain(|demand| demand.class != StorageClass::MemoryWalRecovery);
+            let available = limiter
+                .request_tail_status(trace_id)
+                .await
+                .map_err(ManagedEventError::Incomplete)?
+                .ok_or_else(|| {
+                    ManagedEventError::NotCommitted(ClawError::Execution(
+                        "original request WAL tail is unavailable".to_string(),
+                    ))
+                })?;
+            let tail = RequestWalTail {
+                memory_bytes: limits.wal_transaction_growth_bytes,
+                graph_bytes: 0,
+            };
+            let top_up = RequestWalTail {
+                memory_bytes: tail
+                    .memory_bytes
+                    .saturating_sub(available.remaining.memory_bytes),
+                graph_bytes: 0,
+            };
+            limiter
+                .consume_request_tail_with_top_up(trace_id, tail, top_up, &demands)
+                .await
+        } else {
+            for demand in &mut demands {
+                if demand.class == StorageClass::MemoryWal {
+                    demand.bytes = limits.wal_transaction_growth_bytes;
+                }
+            }
+            limiter.reserve_request_write(trace_id, &demands).await
+        }
+        .map_err(|error| match error {
+            ClawError::Busy { .. } | ClawError::ResourceLimit(_) | ClawError::NotFound(_) => {
+                ManagedEventError::NotCommitted(error)
+            }
+            error => ManagedEventError::Incomplete(error),
+        })?;
+        let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, Some(trace_id))
+            .await
+            .map_err(ManagedEventError::Incomplete)?;
+        Ok((vfs, reservation))
+    }
+
+    async fn persist_runtime_event_unreserved(
+        &self,
+        namespace: &str,
+        persistence: RuntimeEventPersistence<'_>,
+    ) -> Result<(), MemoryWriteFailure> {
+        #[cfg(test)]
+        self.lifecycle_write_faults
+            .before_sql()
+            .await
+            .map_err(MemoryWriteFailure::NotCommitted)?;
+        let _write_gate = self.runtime_write_gate.lock().await;
+        let mut connection =
+            self.pool.acquire().await.map_err(|error| {
+                MemoryWriteFailure::Unknown(ClawError::Database(error.to_string()))
+            })?;
+        Self::persist_runtime_event_on_connection(&mut connection, namespace, persistence).await
+    }
+
+    async fn persist_runtime_event_on_connection(
+        connection: &mut sqlx::SqliteConnection,
+        namespace: &str,
+        persistence: RuntimeEventPersistence<'_>,
+    ) -> Result<(), MemoryWriteFailure> {
         let event = persistence.event;
         let messages = persistence.messages;
         let recovery_action = persistence.recovery_action;
         let ack_required = persistence.ack_required;
         let ecc = persistence.ecc;
         let event_lifecycle_name = lifecycle_state_name(event.state);
-        let payload =
-            serde_json::to_string(event).map_err(|e| ClawError::Serialization(e.to_string()))?;
-        let messages_json =
-            serde_json::to_string(messages).map_err(|e| ClawError::Serialization(e.to_string()))?;
+        let payload = serde_json::to_string(event).map_err(|e| {
+            MemoryWriteFailure::NotCommitted(ClawError::Serialization(e.to_string()))
+        })?;
+        let messages_json = serde_json::to_string(messages).map_err(|e| {
+            MemoryWriteFailure::NotCommitted(ClawError::Serialization(e.to_string()))
+        })?;
         let recovery_json = recovery_action
             .map(serde_json::to_string)
             .transpose()
-            .map_err(|e| ClawError::Serialization(e.to_string()))?;
-        let mut tx = self
-            .pool
+            .map_err(|e| {
+                MemoryWriteFailure::NotCommitted(ClawError::Serialization(e.to_string()))
+            })?;
+        let runtime_error_json = match &event.kind {
+            RuntimeEventKind::Failed { error } => {
+                Some(serde_json::to_string(error).map_err(|error| {
+                    MemoryWriteFailure::NotCommitted(ClawError::Serialization(error.to_string()))
+                })?)
+            }
+            _ => None,
+        };
+        if payload.len() > 256 * 1024
+            || messages_json.len() > 256 * 1024
+            || recovery_json
+                .as_ref()
+                .is_some_and(|value| value.len() > 256 * 1024)
+            || runtime_error_json
+                .as_ref()
+                .is_some_and(|value| value.len() > 256 * 1024)
+        {
+            return Err(MemoryWriteFailure::NotCommitted(ClawError::ResourceLimit(
+                "runtime event storage field exceeds 256 KiB".to_string(),
+            )));
+        }
+        let mut tx = connection
             .begin()
             .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
+            .map_err(|e| MemoryWriteFailure::Unknown(ClawError::Database(e.to_string())))?;
+        let result: Result<(), ClawError> = async {
         // ECC candidates are bounded independently from runtime requests. A
         // full review backlog must not turn an otherwise valid lifecycle
         // event into a run-level RecoveryRequired state: the event and request
@@ -1675,18 +3750,20 @@ impl SessionManager {
         .map_err(|e| ClawError::Database(e.to_string()))?;
 
         let request_update = sqlx::query(
-            "UPDATE runtime_requests SET state = ?, lifecycle_state = ?, last_sequence = ?, ack_required = ?, recovery_action = ?, messages = ?, updated_at = ? WHERE namespace = ? AND thread_id = ? AND request_id = ? AND last_sequence < ? AND (lifecycle_state NOT IN ('cancelled', 'completed_pending_ack', 'completed', 'failed') OR lifecycle_state = ? OR (lifecycle_state = 'completed_pending_ack' AND ? = 'completed'))",
+            "UPDATE runtime_requests SET state = ?, lifecycle_state = ?, last_sequence = ?, ack_required = ?, recovery_action = ?, runtime_error_json = COALESCE(?, runtime_error_json), messages = ?, updated_at = ? WHERE namespace = ? AND thread_id = ? AND request_id = ? AND trace_id = ? AND last_sequence < ? AND (lifecycle_state NOT IN ('cancelled', 'completed_pending_ack', 'completed', 'failed') OR lifecycle_state = ? OR (lifecycle_state = 'completed_pending_ack' AND ? = 'completed'))",
         )
         .bind(request_state_for_lifecycle(event.state).as_str())
         .bind(lifecycle_state_name(event.state))
         .bind(i64::try_from(event.sequence).unwrap_or(i64::MAX))
         .bind(if ack_required { 1 } else { 0 })
         .bind(recovery_json)
+        .bind(runtime_error_json)
         .bind(messages_json)
         .bind(chrono::Utc::now().to_rfc3339())
         .bind(namespace)
         .bind(&event.thread_id)
         .bind(&event.request_id)
+        .bind(&event.trace_id)
         .bind(i64::try_from(event.sequence).unwrap_or(i64::MAX))
         .bind(event_lifecycle_name)
         .bind(event_lifecycle_name)
@@ -1695,13 +3772,12 @@ impl SessionManager {
         .map_err(|e| ClawError::Database(e.to_string()))?;
 
         if request_update.rows_affected() == 0 {
-            // Same fail-closed contract as `update_request_lifecycle`: the
-            // cursor guard refused this write, so the caller must not advance its
-            // in-memory projection to a sequence the ledger never stored.
-            // Returning here also drops the transaction, which rolls back the
-            // event row above so `runtime_events` cannot keep an unmarked gap.
+            // Refuse to advance the in-memory projection when the cursor or
+            // original request trace does not match the durable row.
+            // The error path explicitly waits for rollback of the event row
+            // before releasing the storage reservation.
             return Err(ClawError::Execution(format!(
-                "stale runtime event for request {}/{}/{} at sequence {}",
+                "stale runtime event: lifecycle update or request trace mismatch for {}/{}/{} at sequence {}",
                 namespace, event.thread_id, event.request_id, event.sequence
             )));
         }
@@ -1710,53 +3786,21 @@ impl SessionManager {
             upsert_ecc_cycle_tx(&mut tx, namespace, cycle).await?;
         }
 
-        tx.commit()
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))
-    }
-
-    /// Persist or idempotently update one metadata-only ECC cycle.
-    pub async fn upsert_ecc_cycle(
-        &self,
-        namespace: &str,
-        cycle: &EccCycleProjection,
-    ) -> Result<EccCycleProjection, ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        if cycle.candidate_reference.is_some() && cycle.review_status == EccReviewStatus::Pending {
-            let (pending,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM ecc_cycles WHERE namespace = ? AND review_status = 'pending' AND candidate_reference IS NOT NULL",
-            )
-            .bind(namespace)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-            let existing: Option<(i64,)> = sqlx::query_as(
-                "SELECT 1 FROM ecc_cycles WHERE namespace = ? AND run_id = ? AND request_id = ? LIMIT 1",
-            )
-            .bind(namespace)
-            .bind(&cycle.run_id)
-            .bind(&cycle.request_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-            if pending >= 256 && existing.is_none() {
-                return Err(ClawError::ResourceLimit(
-                    "ECC review backlog is full (256 pending candidates)".to_string(),
-                ));
-            }
+        Ok(())
         }
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-        upsert_ecc_cycle_tx(&mut tx, namespace, cycle).await?;
-        tx.commit()
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-        self.get_ecc_cycle(namespace, &cycle.run_id)
-            .await?
-            .ok_or_else(|| ClawError::NotFound(cycle.cycle_id.clone()))
+        .await;
+        match result {
+            Ok(()) => tx
+                .commit()
+                .await
+                .map_err(|e| MemoryWriteFailure::Unknown(ClawError::Database(e.to_string()))),
+            Err(error) => match tx.rollback().await {
+                Ok(()) => Err(MemoryWriteFailure::NotCommitted(error)),
+                Err(rollback) => Err(MemoryWriteFailure::Unknown(ClawError::Database(format!(
+                    "{error}; rollback failed: {rollback}"
+                )))),
+            },
+        }
     }
 
     pub async fn get_ecc_cycle(
@@ -1764,217 +3808,21 @@ impl SessionManager {
         namespace: &str,
         run_id: &str,
     ) -> Result<Option<EccCycleProjection>, ClawError> {
-        let row: Option<EccCycleRow> = sqlx::query_as(&format!(
-            "SELECT {ECC_CYCLE_SELECT} FROM ecc_cycles WHERE namespace = ? AND run_id = ?"
-        ))
-        .bind(namespace)
-        .bind(run_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
-        row.map(ecc_cycle_from_row).transpose()
+        get_ecc_cycle_from_pool(&self.pool, namespace, run_id).await
     }
 
     pub async fn list_ecc_cycles(
         &self,
         namespace: &str,
     ) -> Result<Vec<EccCycleProjection>, ClawError> {
-        let rows: Vec<EccCycleRow> = sqlx::query_as(&format!(
+        let rows: Vec<EccCycleRow> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT {ECC_CYCLE_SELECT} FROM ecc_cycles WHERE namespace = ? ORDER BY updated_at DESC LIMIT 10256"
-        ))
+        )))
         .bind(namespace)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| ClawError::Database(e.to_string()))?;
         rows.into_iter().map(ecc_cycle_from_row).collect()
-    }
-
-    /// Apply a human review decision without activating any prompt, provider,
-    /// tool, policy, or source-code change.
-    pub async fn review_ecc_cycle(
-        &self,
-        namespace: &str,
-        cycle_id: &str,
-        decision: EccReviewDecision,
-    ) -> Result<EccCycleProjection, ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let existing: EccCycleRow = sqlx::query_as(&format!(
-            "SELECT {ECC_CYCLE_SELECT} FROM ecc_cycles WHERE namespace = ? AND cycle_id = ?"
-        ))
-        .bind(namespace)
-        .bind(cycle_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?
-        .ok_or_else(|| ClawError::NotFound(cycle_id.to_string()))?;
-        let current = ecc_cycle_from_row(existing)?;
-        if current.candidate_reference.is_none() {
-            return Err(ClawError::Config(
-                "ECC cycle has no reviewable learning candidate".to_string(),
-            ));
-        }
-        let desired = match decision {
-            EccReviewDecision::Approve => EccReviewStatus::Approved,
-            EccReviewDecision::Reject => EccReviewStatus::Rejected,
-        };
-        // The RPent publish gate. Approval is refused before the ledger moves,
-        // so `review_status` can never claim an approval the runtime will not
-        // honour. A human can always reject: rejection needs no environment
-        // evidence, and refusing it would strand the row as pending forever.
-        if desired == EccReviewStatus::Approved
-            && !matches!(
-                current.verdict.as_deref(),
-                Some(ecc_verdict::ENV_SUCCESS) | Some(ecc_verdict::OPERATOR_SUCCESS)
-            )
-        {
-            return Err(ClawError::PermissionDenied(format!(
-                "ECC publish requires an environment-confirmed verdict (cycle {cycle_id} has {:?})",
-                current.verdict.as_deref()
-            )));
-        }
-        if matches!(
-            current.review_status,
-            EccReviewStatus::Approved | EccReviewStatus::Rejected
-        ) {
-            if current.review_status != desired {
-                return Err(ClawError::IdempotencyConflict {
-                    thread_id: current.run_id,
-                    request_id: cycle_id.to_string(),
-                });
-            }
-            return Ok(current);
-        }
-        let audit_reference = Some(format!("ecc-review:{cycle_id}"));
-        sqlx::query(
-            "UPDATE ecc_cycles SET review_status = ?, audit_reference = ?, updated_at = ? WHERE namespace = ? AND cycle_id = ? AND review_status = 'pending'",
-        )
-        .bind(ecc_review_status_name(desired))
-        .bind(&audit_reference)
-        .bind(chrono::Utc::now().to_rfc3339())
-        .bind(namespace)
-        .bind(cycle_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
-        self.get_ecc_cycle(namespace, &current.run_id)
-            .await?
-            .ok_or_else(|| ClawError::NotFound(cycle_id.to_string()))
-    }
-
-    /// Record an operator's adjudication of an unobservable side effect.
-    ///
-    /// This is the only way an `operator_*` verdict can ever be written; it is
-    /// never derived automatically. The decision is bound to the exact
-    /// `(run_id, action_id)` the operator saw, so it cannot be reused as a
-    /// general claim that the same approach works again.
-    ///
-    /// `ActionSummary` supplies that identity. It comes from the runtime's own
-    /// pending-action projection, which is already the value a human acted on.
-    pub async fn adjudicate_ecc_cycle(
-        &self,
-        namespace: &str,
-        cycle_id: &str,
-        action: &ActionSummary,
-        succeeded: bool,
-    ) -> Result<EccCycleProjection, ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let action_id = action.action_id.trim();
-        if action_id.is_empty() || action.tool_name.trim().is_empty() {
-            return Err(ClawError::Config(
-                "operator adjudication requires a non-empty action_id and tool_name".to_string(),
-            ));
-        }
-        let existing: EccCycleRow = sqlx::query_as(&format!(
-            "SELECT {ECC_CYCLE_SELECT} FROM ecc_cycles WHERE namespace = ? AND cycle_id = ?"
-        ))
-        .bind(namespace)
-        .bind(cycle_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?
-        .ok_or_else(|| ClawError::NotFound(cycle_id.to_string()))?;
-        let current = ecc_cycle_from_row(existing)?;
-        // Operator adjudication covers exactly one case: the environment could
-        // not decide. Once a verdict exists the two sources are mutually
-        // exclusive, so an environment result is never silently overwritten and
-        // a decision is never silently rewritten.
-        if current.verdict.is_some() {
-            return Err(ClawError::PermissionDenied(format!(
-                "ECC cycle {cycle_id} already carries verdict {:?}; operator adjudication applies only to an undecided cycle",
-                current.verdict.as_deref()
-            )));
-        }
-        // The evidence names the exact action adjudicated. An empty action_id
-        // would make the verdict unreferenceable, which is why it is refused
-        // above rather than stored as a vague success.
-        let evidence = serde_json::json!([{
-            "run_id": action.run_id,
-            "action_id": action_id,
-            "tool_name": action.tool_name,
-            "ack_stage": serde_json::Value::Null,
-            "reviewer": action.reason,
-        }])
-        .to_string();
-        sqlx::query(
-            "UPDATE ecc_cycles SET verdict = ?, verdict_source = ?, verdict_provenance = ?, updated_at = ? WHERE namespace = ? AND cycle_id = ?",
-        )
-        .bind(if succeeded {
-            ecc_verdict::OPERATOR_SUCCESS
-        } else {
-            ecc_verdict::OPERATOR_FAILURE
-        })
-        .bind(ecc_verdict_source::OPERATOR)
-        .bind(evidence)
-        .bind(chrono::Utc::now().to_rfc3339())
-        .bind(namespace)
-        .bind(cycle_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
-        self.get_ecc_cycle(namespace, &current.run_id)
-            .await?
-            .ok_or_else(|| ClawError::NotFound(cycle_id.to_string()))
-    }
-
-    /// Persist one metadata-only governance proposal.
-    pub async fn create_governance_proposal(
-        &self,
-        namespace: &str,
-        proposal: &GovernanceProposal,
-    ) -> Result<GovernanceProposal, ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        sqlx::query(
-            "INSERT INTO governance_changes (namespace, proposal_id, domain, target, summary, before_fingerprint, after_fingerprint, requested_by, status, reviewer_id, audit_reference, created_at, decided_at, applied_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(namespace)
-        .bind(&proposal.proposal_id)
-        .bind(governance_domain_name(proposal.domain))
-        .bind(&proposal.target)
-        .bind(&proposal.summary)
-        .bind(&proposal.before_fingerprint)
-        .bind(&proposal.after_fingerprint)
-        .bind(&proposal.requested_by)
-        .bind(governance_status_name(proposal.status))
-        .bind(&proposal.reviewer_id)
-        .bind(&proposal.audit_reference)
-        .bind(&proposal.created_at)
-        .bind(&proposal.decided_at)
-        .bind(&proposal.applied_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|error| {
-            if error.to_string().contains("UNIQUE") {
-                ClawError::IdempotencyConflict {
-                    thread_id: namespace.to_string(),
-                    request_id: proposal.proposal_id.clone(),
-                }
-            } else {
-                ClawError::Database(error.to_string())
-            }
-        })?;
-        self.get_governance_proposal(namespace, &proposal.proposal_id)
-            .await?
-            .ok_or_else(|| ClawError::NotFound(proposal.proposal_id.clone()))
     }
 
     pub async fn get_governance_proposal(
@@ -2007,116 +3855,6 @@ impl SessionManager {
         rows.into_iter().map(governance_proposal_from_row).collect()
     }
 
-    pub async fn review_governance_proposal(
-        &self,
-        namespace: &str,
-        proposal_id: &str,
-        decision: GovernanceDecision,
-        reviewer_id: &str,
-    ) -> Result<GovernanceProposal, ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        if reviewer_id.trim().is_empty() || reviewer_id.len() > 128 {
-            return Err(ClawError::Config(
-                "reviewer_id must contain 1-128 bytes".to_string(),
-            ));
-        }
-        let current = self
-            .get_governance_proposal(namespace, proposal_id)
-            .await?
-            .ok_or_else(|| ClawError::NotFound(proposal_id.to_string()))?;
-        let desired = match decision {
-            GovernanceDecision::Approve => GovernanceStatus::Approved,
-            GovernanceDecision::Reject => GovernanceStatus::Rejected,
-        };
-        if matches!(
-            current.status,
-            GovernanceStatus::Approved | GovernanceStatus::Rejected | GovernanceStatus::Applied
-        ) {
-            let same = current.status == desired
-                || (current.status == GovernanceStatus::Applied
-                    && desired == GovernanceStatus::Approved);
-            if same {
-                return Ok(current);
-            }
-            return Err(ClawError::IdempotencyConflict {
-                thread_id: namespace.to_string(),
-                request_id: proposal_id.to_string(),
-            });
-        }
-        if current.status != GovernanceStatus::Proposed {
-            return Err(ClawError::GovernanceStale {
-                proposal_id: proposal_id.to_string(),
-                reason: format!("status is {:?}", current.status),
-            });
-        }
-        let now = chrono::Utc::now().to_rfc3339();
-        let audit_reference = format!("governance-review:{proposal_id}");
-        sqlx::query(
-            "UPDATE governance_changes SET status = ?, reviewer_id = ?, audit_reference = ?, decided_at = ? WHERE namespace = ? AND proposal_id = ? AND status = 'proposed'",
-        )
-        .bind(governance_status_name(desired))
-        .bind(reviewer_id.trim())
-        .bind(&audit_reference)
-        .bind(&now)
-        .bind(namespace)
-        .bind(proposal_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|error| ClawError::Database(error.to_string()))?;
-        self.get_governance_proposal(namespace, proposal_id)
-            .await?
-            .ok_or_else(|| ClawError::NotFound(proposal_id.to_string()))
-    }
-
-    pub async fn mark_governance_applied(
-        &self,
-        namespace: &str,
-        proposal_id: &str,
-        after_fingerprint: &str,
-    ) -> Result<GovernanceProposal, ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let current = self
-            .get_governance_proposal(namespace, proposal_id)
-            .await?
-            .ok_or_else(|| ClawError::NotFound(proposal_id.to_string()))?;
-        if current.status == GovernanceStatus::Applied {
-            if current.after_fingerprint == after_fingerprint {
-                return Ok(current);
-            }
-            return Err(ClawError::GovernanceStale {
-                proposal_id: proposal_id.to_string(),
-                reason: "already applied with a different fingerprint".to_string(),
-            });
-        }
-        if current.status != GovernanceStatus::Approved {
-            return Err(ClawError::GovernanceStale {
-                proposal_id: proposal_id.to_string(),
-                reason: "proposal is not approved".to_string(),
-            });
-        }
-        if current.after_fingerprint != after_fingerprint {
-            return Err(ClawError::GovernanceStale {
-                proposal_id: proposal_id.to_string(),
-                reason: "candidate fingerprint does not match".to_string(),
-            });
-        }
-        let now = chrono::Utc::now().to_rfc3339();
-        let audit_reference = format!("governance-apply:{proposal_id}");
-        sqlx::query(
-            "UPDATE governance_changes SET status = 'applied', audit_reference = ?, applied_at = ? WHERE namespace = ? AND proposal_id = ? AND status = 'approved'",
-        )
-        .bind(&audit_reference)
-        .bind(&now)
-        .bind(namespace)
-        .bind(proposal_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|error| ClawError::Database(error.to_string()))?;
-        self.get_governance_proposal(namespace, proposal_id)
-            .await?
-            .ok_or_else(|| ClawError::NotFound(proposal_id.to_string()))
-    }
-
     /// Load events after a sequence for reconnect and gap compensation.
     pub async fn runtime_events_since(
         &self,
@@ -2125,21 +3863,118 @@ impl SessionManager {
         request_id: &str,
         after_sequence: u64,
     ) -> Result<Vec<RuntimeEvent>, ClawError> {
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT event FROM runtime_events WHERE namespace = ? AND thread_id = ? AND request_id = ? AND sequence > ? ORDER BY sequence ASC",
-        )
-        .bind(namespace)
-        .bind(thread_id)
-        .bind(request_id)
-        .bind(i64::try_from(after_sequence).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
-        rows.into_iter()
-            .map(|(payload,)| {
-                serde_json::from_str(&payload).map_err(|e| ClawError::Serialization(e.to_string()))
-            })
-            .collect()
+        let page = self
+            .runtime_events_page(
+                namespace,
+                thread_id,
+                request_id,
+                after_sequence,
+                (64, 512 * 1024),
+            )
+            .await?;
+        if page.has_more || page.resync_required {
+            return Err(ClawError::ResourceLimit(
+                "runtime event history requires snapshot resynchronization".to_string(),
+            ));
+        }
+        Ok(page.events)
+    }
+
+    /// Read a bounded page and end the read transaction before returning.
+    pub async fn runtime_events_page(
+        &self,
+        namespace: &str,
+        thread_id: &str,
+        request_id: &str,
+        after_sequence: u64,
+        limits: (usize, usize),
+    ) -> Result<RuntimeEventPage, ClawError> {
+        let (max_rows, max_bytes) = limits;
+        let max_rows = max_rows.min(64);
+        let max_bytes = max_bytes.min(512 * 1024);
+        if max_rows == 0 || max_bytes == 0 {
+            return Err(ClawError::Config(
+                "runtime event page limits must be positive".to_string(),
+            ));
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let last: Option<(i64,)> = sqlx::query_as("SELECT last_sequence FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ?")
+            .bind(namespace).bind(thread_id).bind(request_id).fetch_optional(&mut *tx).await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let mut page = RuntimeEventPage {
+            events: Vec::new(),
+            next_sequence: after_sequence,
+            has_more: false,
+            resync_required: false,
+        };
+        let Some((last,)) = last else {
+            page.resync_required = true;
+            tx.commit()
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+            return Ok(page);
+        };
+        let last = u64::try_from(last)
+            .map_err(|_| ClawError::Serialization("invalid runtime sequence".to_string()))?;
+        if after_sequence > last {
+            page.resync_required = true;
+        }
+        let mut bytes = 0_usize;
+        while !page.resync_required && page.events.len() < max_rows {
+            let metadata: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT sequence, length(CAST(event AS BLOB)) FROM runtime_events WHERE namespace = ? AND thread_id = ? AND request_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT 1",
+            ).bind(namespace).bind(thread_id).bind(request_id).bind(i64::try_from(page.next_sequence).unwrap_or(i64::MAX))
+                .fetch_optional(&mut *tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+            let Some((sequence, length)) = metadata else {
+                page.resync_required = page.next_sequence < last;
+                break;
+            };
+            let sequence = u64::try_from(sequence)
+                .map_err(|_| ClawError::Serialization("invalid event sequence".to_string()))?;
+            let length = usize::try_from(length)
+                .map_err(|_| ClawError::Serialization("invalid event length".to_string()))?;
+            if sequence != page.next_sequence.saturating_add(1) || length > max_bytes {
+                page.resync_required = true;
+                break;
+            }
+            if length > max_bytes.saturating_sub(bytes) {
+                page.has_more = true;
+                break;
+            }
+            let (payload,): (String,) = sqlx::query_as("SELECT event FROM runtime_events WHERE namespace = ? AND thread_id = ? AND request_id = ? AND sequence = ?")
+                .bind(namespace).bind(thread_id).bind(request_id).bind(i64::try_from(sequence).unwrap_or(i64::MAX))
+                .fetch_one(&mut *tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+            let event: RuntimeEvent = serde_json::from_str(&payload)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            if event.sequence != sequence
+                || event.thread_id != thread_id
+                || event.request_id != request_id
+            {
+                return Err(ClawError::Serialization(
+                    "runtime event identity does not match its ledger key".to_string(),
+                ));
+            }
+            bytes += length;
+            page.next_sequence = sequence;
+            page.events.push(event);
+        }
+        if !page.resync_required && !page.has_more && page.events.len() == max_rows {
+            let (more,): (i64,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE namespace = ? AND thread_id = ? AND request_id = ? AND sequence > ?)")
+                .bind(namespace).bind(thread_id).bind(request_id).bind(i64::try_from(page.next_sequence).unwrap_or(i64::MAX))
+                .fetch_one(&mut *tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+            page.has_more = more != 0;
+            if !page.has_more && page.next_sequence < last {
+                page.resync_required = true;
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        Ok(page)
     }
 
     pub async fn get_request(
@@ -2148,21 +3983,216 @@ impl SessionManager {
         thread_id: &str,
         request_id: &str,
     ) -> Result<Option<RequestRecord>, ClawError> {
-        let row: Option<RequestRow> = sqlx::query_as(
-            "SELECT namespace, thread_id, request_id, user_message, input_parts, trace_id, snapshot_fingerprint, agent_id, tool_profile, run_id, state, lifecycle_state, last_sequence, ack_required, recovery_action, messages, created_at, updated_at FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ?",
+        get_request_from_pool(&self.pool, namespace, thread_id, request_id).await
+    }
+
+    /// Mark an interrupted request only while its original identity and
+    /// non-terminal state still match the graph observed during startup.
+    pub(crate) async fn restore_request_recovery(
+        &self,
+        owner: &crate::GraphOwner,
+        snapshot_fingerprint: &str,
+        action: &ActionSummary,
+    ) -> Result<bool, ClawError> {
+        let action = serde_json::to_string(action)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        if action.len() > 256 * 1024 {
+            return Err(ClawError::ResourceLimit(
+                "recovery action exceeds 256 KiB".to_string(),
+            ));
+        }
+        if self.wal_vfs.get().is_some() {
+            // Under managed WAL the shared pool has no direct write grant, so
+            // the startup recovery projection must run on a managed
+            // connection with its own request-accounted reservation.
+            use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome};
+            let (vfs, reservation) = self
+                .reserve_managed_request_memory(&owner.trace_id, action.len(), true, true)
+                .await
+                .map_err(|error| match error {
+                    ManagedEventError::NotCommitted(error)
+                    | ManagedEventError::Incomplete(error) => error,
+                })?;
+            let mut connection = ManagedWalConnection::bind(self.pool.clone(), vfs, reservation)
+                .await
+                .map_err(|error| {
+                    ClawError::Execution(format!(
+                        "managed recovery projection bind failed: {error}"
+                    ))
+                })?;
+            let outcome = match connection.parts() {
+                Ok((connection, _)) => {
+                    let result = sqlx::query(
+                        "UPDATE runtime_requests SET state = 'recovery_required', lifecycle_state = 'recovery_required', recovery_action = COALESCE(recovery_action, ?), updated_at = ? WHERE namespace = ? AND thread_id = ? AND request_id = ? AND trace_id = ? AND snapshot_fingerprint = ? AND state NOT IN ('cancelled', 'completed', 'failed') AND lifecycle_state NOT IN ('cancelled', 'completed_pending_ack', 'completed', 'failed')",
+                    )
+                    .bind(&action)
+                    .bind(chrono::Utc::now().to_rfc3339())
+                    .bind(&owner.namespace)
+                    .bind(&owner.thread_id)
+                    .bind(&owner.request_id)
+                    .bind(&owner.trace_id)
+                    .bind(snapshot_fingerprint)
+                    .execute(connection)
+                    .await;
+                    match result {
+                        Ok(record) => Ok(record.rows_affected() != 0),
+                        Err(error) => Err(ClawError::Database(error.to_string())),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            return match outcome {
+                Ok(updated) => {
+                    connection
+                        .finish(ManagedWalOutcome::Committed)
+                        .await
+                        .map_err(|error| {
+                            ClawError::Execution(format!(
+                                "managed recovery projection finish failed: {error}"
+                            ))
+                        })?;
+                    Ok(updated)
+                }
+                Err(error) => {
+                    connection
+                        .finish(ManagedWalOutcome::RolledBack)
+                        .await
+                        .map_err(|error| {
+                            ClawError::Execution(format!(
+                                "managed recovery projection finish failed: {error}"
+                            ))
+                        })?;
+                    Err(error)
+                }
+            };
+        }
+        with_memory_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            action.len(),
+            true,
+            true,
+            async {
+                let _write_gate = self.runtime_write_gate.lock().await;
+                let result = sqlx::query(
+                    "UPDATE runtime_requests SET state = 'recovery_required', lifecycle_state = 'recovery_required', recovery_action = COALESCE(recovery_action, ?), updated_at = ? WHERE namespace = ? AND thread_id = ? AND request_id = ? AND trace_id = ? AND snapshot_fingerprint = ? AND state NOT IN ('cancelled', 'completed', 'failed') AND lifecycle_state NOT IN ('cancelled', 'completed_pending_ack', 'completed', 'failed')",
+                )
+                .bind(action)
+                .bind(chrono::Utc::now().to_rfc3339())
+                .bind(&owner.namespace)
+                .bind(&owner.thread_id)
+                .bind(&owner.request_id)
+                .bind(&owner.trace_id)
+                .bind(snapshot_fingerprint)
+                .execute(&self.pool)
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+                Ok(result.rows_affected() != 0)
+            },
         )
-        .bind(namespace)
-        .bind(thread_id)
-        .bind(request_id)
-        .fetch_optional(&self.pool)
         .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let mut record = request_from_row(row)?;
-        record.ecc = self.get_ecc_cycle(namespace, &record.run_id).await?;
-        Ok(Some(record))
+    }
+
+    /// Find the unresolved holder of a trusted resource, if present.
+    pub async fn dependency_work_for_resource(
+        &self,
+        resource: &str,
+    ) -> Result<Option<DependencyWorkRecord>, ClawError> {
+        let row: Option<DependencyWorkRow> = sqlx::query_as("SELECT namespace, thread_id, request_id, trace_id, call_id, deadline_utc, status FROM runtime_dependency_work WHERE resource = ? AND (status IS NULL OR status != 'completed')")
+            .bind(resource).fetch_optional(&self.pool).await.map_err(|error| ClawError::Database(error.to_string()))?;
+        row.map(
+            |(namespace, thread_id, request_id, trace_id, call_id, deadline, status)| {
+                if !matches!(status.as_str(), "prepared" | "uncertain") {
+                    return Err(ClawError::Serialization(
+                        "invalid dependency work status".to_string(),
+                    ));
+                }
+                let deadline_utc = chrono::DateTime::parse_from_rfc3339(&deadline)
+                    .map_err(|error| ClawError::Serialization(error.to_string()))?
+                    .with_timezone(&chrono::Utc);
+                Ok(DependencyWorkRecord {
+                    owner: crate::GraphOwner {
+                        namespace,
+                        thread_id,
+                        request_id,
+                        trace_id,
+                    },
+                    call_id,
+                    resource: resource.to_string(),
+                    deadline_utc,
+                    uncertain: status == "uncertain",
+                })
+            },
+        )
+        .transpose()
+    }
+
+    /// Load tool isolation without materializing an unbounded result set.
+    pub(crate) async fn tool_recovery_page(
+        &self,
+        after: Option<&str>,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<ToolRecoveryPage, ClawError> {
+        if max_rows == 0 || max_rows > 64 || max_bytes == 0 || max_bytes > 1024 * 1024 {
+            return Err(ClawError::Config(
+                "invalid tool recovery page limit".to_string(),
+            ));
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let count = i64::try_from(max_rows + 1).unwrap_or(i64::MAX);
+        let metadata: Vec<(i64, i64)> = if let Some(after) = after {
+            sqlx::query_as("SELECT rowid, length(CAST(tool_name AS BLOB)) FROM runtime_tool_recovery WHERE tool_name > ? ORDER BY tool_name LIMIT ?")
+                .bind(after).bind(count).fetch_all(&mut *tx).await
+        } else {
+            sqlx::query_as("SELECT rowid, length(CAST(tool_name AS BLOB)) FROM runtime_tool_recovery ORDER BY tool_name LIMIT ?")
+                .bind(count).fetch_all(&mut *tx).await
+        }.map_err(|error| ClawError::Database(error.to_string()))?;
+        let mut records = Vec::new();
+        let mut used = 0_usize;
+        for (rowid, length) in metadata.iter().take(max_rows) {
+            let length = usize::try_from(*length).map_err(|_| {
+                ClawError::Serialization("invalid tool recovery name length".to_string())
+            })?;
+            if length == 0 || length > 256 * 1024 || length > max_bytes {
+                return Err(ClawError::ResourceLimit(
+                    "tool recovery record exceeds page limits".to_string(),
+                ));
+            }
+            if used.saturating_add(length) > max_bytes {
+                break;
+            }
+            let (tool_name, isolated): (String, i64) = sqlx::query_as(
+                "SELECT tool_name, isolated FROM runtime_tool_recovery WHERE rowid = ?",
+            )
+            .bind(rowid)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+            if tool_name.trim().is_empty() || !matches!(isolated, 0 | 1) {
+                return Err(ClawError::Serialization(
+                    "invalid tool recovery record".to_string(),
+                ));
+            }
+            used += length;
+            records.push(crate::execution::ToolRecoveryCheckpoint {
+                tool_name,
+                isolated: isolated == 1,
+            });
+        }
+        let has_more = records.len() < metadata.len();
+        let next_cursor = records.last().map(|record| record.tool_name.clone());
+        tx.commit()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        Ok(ToolRecoveryPage {
+            records,
+            next_cursor,
+            has_more,
+        })
     }
 
     /// Find a durable request by its stable run identity for reconnects after
@@ -2173,7 +4203,7 @@ impl SessionManager {
         run_id: &str,
     ) -> Result<Option<RequestRecord>, ClawError> {
         let row: Option<RequestRow> = sqlx::query_as(
-            "SELECT namespace, thread_id, request_id, user_message, input_parts, trace_id, snapshot_fingerprint, agent_id, tool_profile, run_id, state, lifecycle_state, last_sequence, ack_required, recovery_action, messages, created_at, updated_at FROM runtime_requests WHERE namespace = ? AND run_id = ?",
+            "SELECT namespace, thread_id, request_id, user_message, input_parts, trace_id, snapshot_fingerprint, agent_id, tool_profile, run_id, state, lifecycle_state, last_sequence, ack_required, recovery_action, runtime_error_json, messages, created_at, updated_at, budget_json, dedupe_expires_at FROM runtime_requests WHERE namespace = ? AND run_id = ?",
         )
         .bind(namespace)
         .bind(run_id)
@@ -2181,11 +4211,47 @@ impl SessionManager {
         .await
         .map_err(|e| ClawError::Database(e.to_string()))?;
         let Some(row) = row else {
-            return Ok(None);
+            let receipt = sqlx::query(RECEIPT_BY_RUN)
+                .bind(namespace)
+                .bind(run_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|error| ClawError::Database(error.to_string()))?;
+            return receipt.as_ref().map(request_from_receipt).transpose();
         };
         let mut record = request_from_row(row)?;
         record.ecc = self.get_ecc_cycle(namespace, &record.run_id).await?;
         Ok(Some(record))
+    }
+
+    pub(crate) async fn graph_retention_tracked(
+        &self,
+        namespace: &str,
+        thread_id: &str,
+        request_id: &str,
+    ) -> Result<bool, ClawError> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT graph_gc FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ?",
+        )
+        .bind(namespace)
+        .bind(thread_id)
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| ClawError::Database(error.to_string()))?;
+        match row {
+            Some((Some(progress),)) => {
+                let progress: GraphGc = serde_json::from_str(&progress)
+                    .map_err(|error| ClawError::Serialization(error.to_string()))?;
+                Ok(
+                    matches!(progress, GraphGc::Tracking { store_id } if self.retention.get().is_some_and(|context| context.store_id == store_id)),
+                )
+            }
+            Some((None,)) => Ok(false),
+            None => Err(ClawError::NotFound(format!(
+                "request {namespace}/{thread_id}/{request_id}"
+            ))),
+        }
     }
 
     /// List durable requests that have not reached a terminal lifecycle state.
@@ -2194,7 +4260,7 @@ impl SessionManager {
         namespace: &str,
     ) -> Result<Vec<RequestRecord>, ClawError> {
         let rows: Vec<RequestRow> = sqlx::query_as(
-            "SELECT namespace, thread_id, request_id, user_message, input_parts, trace_id, snapshot_fingerprint, agent_id, tool_profile, run_id, state, lifecycle_state, last_sequence, ack_required, recovery_action, messages, created_at, updated_at FROM runtime_requests WHERE namespace = ? AND lifecycle_state NOT IN ('cancelled', 'completed', 'failed') ORDER BY updated_at DESC",
+            "SELECT namespace, thread_id, request_id, user_message, input_parts, trace_id, snapshot_fingerprint, agent_id, tool_profile, run_id, state, lifecycle_state, last_sequence, ack_required, recovery_action, runtime_error_json, messages, created_at, updated_at, budget_json, dedupe_expires_at FROM runtime_requests WHERE namespace = ? AND lifecycle_state NOT IN ('cancelled', 'completed', 'failed') ORDER BY updated_at DESC",
         )
         .bind(namespace)
         .fetch_all(&self.pool)
@@ -2223,22 +4289,146 @@ impl SessionManager {
         Ok(usize::try_from(count).unwrap_or(usize::MAX))
     }
 
-    /// Remove all presentation event details after ACK while retaining the
-    /// request row (including its last sequence) as an idempotency tombstone.
+    /// Compact an acknowledged request and remove a bounded page of events.
     pub async fn delete_runtime_event_details(
         &self,
         namespace: &str,
         thread_id: &str,
         request_id: &str,
     ) -> Result<(), ClawError> {
+        if self.managed_wal_enabled() {
+            return Err(ClawError::Execution(
+                "managed event cleanup requires the original control permit".to_string(),
+            ));
+        }
+        with_memory_reservation(
+            self.storage_limiter.get().map(AsRef::as_ref),
+            1024 * 1024,
+            true,
+            false,
+            self.delete_runtime_event_details_unreserved(namespace, thread_id, request_id),
+        )
+        .await
+    }
+
+    pub(crate) async fn delete_runtime_event_details_with_control(
+        &self,
+        namespace: &str,
+        thread_id: &str,
+        request_id: &str,
+        trace_id: &str,
+        _permit: &crate::budget::ActivePermit,
+    ) -> Result<(), ManagedEventError> {
+        use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome};
+
+        if trace_id.trim().is_empty() {
+            return Err(ManagedEventError::NotCommitted(ClawError::Config(
+                "request trace must not be empty".to_string(),
+            )));
+        }
         let _write_gate = self.runtime_write_gate.lock().await;
-        let mut tx = self
+        let (vfs, reservation) = self
+            .reserve_managed_request_memory(trace_id, 1024 * 1024, true, false)
+            .await?;
+        let mut connection = ManagedWalConnection::bind(self.pool.clone(), vfs, reservation)
+            .await
+            .map_err(ManagedEventError::Incomplete)?;
+        let outcome = match connection.parts() {
+            Ok((connection, _)) => {
+                Self::delete_runtime_event_details_on_connection(
+                    connection,
+                    namespace,
+                    thread_id,
+                    request_id,
+                    Some(trace_id),
+                )
+                .await
+            }
+            Err(error) => Err(MemoryWriteFailure::Unknown(error)),
+        };
+        match outcome {
+            Ok(()) => connection
+                .finish(ManagedWalOutcome::Committed)
+                .await
+                .map_err(ManagedEventError::Incomplete),
+            Err(MemoryWriteFailure::NotCommitted(error)) => {
+                connection
+                    .finish(ManagedWalOutcome::RolledBack)
+                    .await
+                    .map_err(ManagedEventError::Incomplete)?;
+                Err(ManagedEventError::NotCommitted(error))
+            }
+            Err(MemoryWriteFailure::Unknown(error)) => Err(ManagedEventError::Incomplete(
+                connection.discard(error).await,
+            )),
+        }
+    }
+
+    async fn delete_runtime_event_details_unreserved(
+        &self,
+        namespace: &str,
+        thread_id: &str,
+        request_id: &str,
+    ) -> Result<(), ClawError> {
+        let _write_gate = self.runtime_write_gate.lock().await;
+        let mut connection = self
             .pool
-            .begin()
+            .acquire()
             .await
             .map_err(|e| ClawError::Database(e.to_string()))?;
+        Self::delete_runtime_event_details_on_connection(
+            &mut connection,
+            namespace,
+            thread_id,
+            request_id,
+            None,
+        )
+        .await
+        .map_err(MemoryWriteFailure::into_error)
+    }
+
+    async fn delete_runtime_event_details_on_connection(
+        connection: &mut sqlx::SqliteConnection,
+        namespace: &str,
+        thread_id: &str,
+        request_id: &str,
+        expected_trace: Option<&str>,
+    ) -> Result<(), MemoryWriteFailure> {
+        let mut tx = connection
+            .begin()
+            .await
+            .map_err(|error| MemoryWriteFailure::Unknown(ClawError::Database(error.to_string())))?;
+        let result: Result<(), ClawError> = async {
         // Read the original request payload while it is still available so
         // the tombstone can retain only a bounded digest for conflict checks.
+        let lengths: Option<RuntimeCompactionLengths> = sqlx::query_as("SELECT length(CAST(user_message AS BLOB)), length(CAST(input_parts AS BLOB)), length(CAST(tool_profile AS BLOB)), length(CAST(messages AS BLOB)), lifecycle_state, ack_required, recovery_action IS NOT NULL, trace_id FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ?")
+            .bind(namespace).bind(thread_id).bind(request_id).fetch_optional(&mut *tx).await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let Some((a, b, c, d, state, ack_required, recovery_required, trace_id)) = lengths else {
+            return Err(ClawError::NotFound("request to compact".to_string()));
+        };
+        if expected_trace.is_some_and(|expected| expected != trace_id) {
+            return Err(ClawError::Execution("request trace changed before event cleanup".to_string()));
+        }
+        if state != "completed" || ack_required != 0 || recovery_required != 0 {
+            return Err(ClawError::Execution(
+                "only an acknowledged completed request can be compacted".to_string(),
+            ));
+        }
+        let lengths = [a, b, c, d];
+        if lengths.iter().any(|length| !(0..=262_144).contains(length)) {
+            return Err(ClawError::ResourceLimit(
+                "request compaction field exceeds 256 KiB".to_string(),
+            ));
+        }
+        let mut budget = crate::checkpoint::CollectionBudget::new();
+        let bytes = usize::try_from(lengths.into_iter().sum::<i64>())
+            .map_err(|_| ClawError::Serialization("invalid request field size".to_string()))?;
+        if !budget.consume_bytes(bytes) {
+            return Err(ClawError::ResourceLimit(
+                "request compaction exceeds batch byte limit".to_string(),
+            ));
+        }
         let original: Option<RuntimeCompactionRow> = sqlx::query_as(
             "SELECT user_message, input_parts, tool_profile, messages, recovery_action FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ?",
         )
@@ -2248,50 +4438,37 @@ impl SessionManager {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| ClawError::Database(e.to_string()))?;
-        let tombstone = original
-            .map(
-                |(
-                    user_message,
-                    input_parts_json,
-                    tool_profile_json,
-                    messages_json,
-                    recovery_action,
-                )| {
-                    let input_parts = serde_json::from_str::<Vec<ContentPart>>(&input_parts_json)
-                        .unwrap_or_default();
-                    // Recognize an existing tombstone by its entire compact row
-                    // shape, not by a user-controlled text prefix alone. This
-                    // makes repeated ACK cleanup idempotent without allowing an
-                    // exact prefix-plus-digest user message to collide.
-                    let already_compacted = input_parts.is_empty()
-                        && tool_profile_json == "{}"
-                        && messages_json == "[]"
-                        && recovery_action.is_none()
-                        && acknowledged_payload_digest(&user_message).is_some();
-                    if already_compacted {
-                        user_message
-                    } else {
-                        format!(
-                            "{ACK_TOMBSTONE_PREFIX}{}",
-                            request_input_digest(&user_message, &input_parts)
-                        )
-                    }
-                },
+        let (user_message, input_parts_json, tool_profile_json, messages_json, recovery_action) =
+            original.ok_or_else(|| ClawError::NotFound("request to compact".to_string()))?;
+        let input_parts: Vec<ContentPart> = serde_json::from_str(&input_parts_json)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        // Recognize a tombstone by its complete compact row shape so user text
+        // cannot impersonate an acknowledged digest.
+        let already_compacted = input_parts.is_empty()
+            && tool_profile_json == "{}"
+            && messages_json == "[]"
+            && recovery_action.is_none()
+            && acknowledged_payload_digest(&user_message).is_some();
+        let tombstone = if already_compacted {
+            user_message
+        } else {
+            format!(
+                "{ACK_TOMBSTONE_PREFIX}{}",
+                request_input_digest(&user_message, &input_parts)
             )
-            .unwrap_or_else(|| format!("{ACK_TOMBSTONE_PREFIX}{}", request_input_digest("", &[])));
+        };
+        if !budget.consume_bytes(bytes) {
+            return Err(ClawError::ResourceLimit(
+                "request compaction exceeds batch byte limit".to_string(),
+            ));
+        }
 
         // The request row remains the compact idempotency/replay tombstone.
         // Runtime events are presentation details and must not duplicate the
         // complete response after ACK.
-        sqlx::query(
-            "DELETE FROM runtime_events WHERE namespace = ? AND thread_id = ? AND request_id = ?",
-        )
-        .bind(namespace)
-        .bind(thread_id)
-        .bind(request_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
+        let _ =
+            delete_runtime_events_bounded(&mut tx, namespace, thread_id, request_id, &mut budget)
+                .await?;
         // Keep the request row as a compact idempotency tombstone.  The full
         // assistant transcript is already projected into the owning session;
         // retaining it here would create an unbounded second history copy.
@@ -2305,177 +4482,19 @@ impl SessionManager {
         .execute(&mut *tx)
         .await
         .map_err(|e| ClawError::Database(e.to_string()))?;
-        tx.commit()
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
         Ok(())
-    }
-
-    /// Apply terminal TTL and quantity limits. Non-terminal operator backlog
-    /// is never selected for deletion.
-    pub async fn maintain_runtime_retention(
-        &self,
-        namespace: &str,
-        retention_days: u32,
-        max_terminal_requests: usize,
-    ) -> Result<usize, ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let cutoff =
-            (chrono::Utc::now() - chrono::Duration::days(i64::from(retention_days))).to_rfc3339();
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-        let mut candidates: Vec<(String, String, String)> = sqlx::query_as(
-            // An escalated cycle is the runtime's own signal that an operator still has to act,
-            // so it protects its run row from retention regardless of whether a learning
-            // candidate needed review (an escalated cycle's candidate_reference is None,
-            // which yields not_required, so review_status alone would let it be aged out).
-            "SELECT thread_id, request_id, run_id FROM runtime_requests WHERE namespace = ? AND lifecycle_state IN ('cancelled', 'completed_pending_ack', 'completed', 'failed') AND updated_at < ? AND NOT EXISTS (SELECT 1 FROM ecc_cycles WHERE ecc_cycles.namespace = runtime_requests.namespace AND ecc_cycles.run_id = runtime_requests.run_id AND (ecc_cycles.review_status = 'pending' OR ecc_cycles.stage = 'escalated'))",
-        )
-        .bind(namespace)
-        .bind(&cutoff)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
-        let offset = i64::try_from(max_terminal_requests).unwrap_or(i64::MAX);
-        let excess: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT thread_id, request_id, run_id FROM runtime_requests WHERE namespace = ? AND lifecycle_state IN ('cancelled', 'completed_pending_ack', 'completed', 'failed') AND NOT EXISTS (SELECT 1 FROM ecc_cycles WHERE ecc_cycles.namespace = runtime_requests.namespace AND ecc_cycles.run_id = runtime_requests.run_id AND (ecc_cycles.review_status = 'pending' OR ecc_cycles.stage = 'escalated')) ORDER BY updated_at DESC LIMIT -1 OFFSET ?",
-        )
-        .bind(namespace)
-        .bind(offset)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
-        candidates.extend(excess);
-        candidates.sort();
-        candidates.dedup();
-        for (thread_id, request_id, run_id) in &candidates {
-            sqlx::query(
-                "DELETE FROM runtime_events WHERE namespace = ? AND thread_id = ? AND request_id = ?",
-            )
-            .bind(namespace)
-            .bind(thread_id)
-            .bind(request_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-            sqlx::query(
-                "DELETE FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ? AND lifecycle_state IN ('cancelled', 'completed_pending_ack', 'completed', 'failed')",
-            )
-            .bind(namespace)
-            .bind(thread_id)
-            .bind(request_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-            sqlx::query(
-                // Retention must not age out a cycle an operator still has to act on.
-                // The escalated exclusion is enforced upstream by the candidate and
-                // excess queries, which share this transaction's (namespace, run_id)
-                // key: a run carrying an escalated cycle never becomes a deletion
-                // candidate, so this loop never reaches one. Do not re-add a stage
-                // predicate here believing it is what protects escalated -- a mutation
-                // deleting only that predicate leaves every test green.
-                "DELETE FROM ecc_cycles WHERE namespace = ? AND run_id = ? AND review_status IN ('approved', 'rejected', 'not_required')",
-            )
-            .bind(namespace)
-            .bind(run_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
+        }.await;
+        match result {
+            Ok(()) => tx.commit().await.map_err(|error| {
+                MemoryWriteFailure::Unknown(ClawError::Database(error.to_string()))
+            }),
+            Err(error) => match tx.rollback().await {
+                Ok(()) => Err(MemoryWriteFailure::NotCommitted(error)),
+                Err(rollback) => Err(MemoryWriteFailure::Unknown(ClawError::Database(format!(
+                    "{error}; rollback failed: {rollback}"
+                )))),
+            },
         }
-        tx.commit()
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-        Ok(candidates.len())
-    }
-
-    /// Toggle the durable pinned flag for a session.
-    pub async fn toggle_pin(&self, id: &str) -> Result<bool, ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let result = sqlx::query(
-            "UPDATE sessions SET pinned = CASE pinned WHEN 0 THEN 1 ELSE 0 END, updated_at = ? WHERE id = ? AND archived = 0",
-        )
-        .bind(chrono::Utc::now().to_rfc3339())
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| ClawError::Database(e.to_string()))?;
-        if result.rows_affected() == 0 {
-            return Err(ClawError::NotFound(id.to_string()));
-        }
-        let (pinned,): (i32,) = sqlx::query_as("SELECT pinned FROM sessions WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-        Ok(pinned != 0)
-    }
-
-    /// Add a normalized tag to a durable session.
-    pub async fn add_tag(&self, id: &str, tag: &str) -> Result<Vec<String>, ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let tag = tag.trim();
-        if tag.is_empty() || tag.len() > 64 {
-            return Err(ClawError::Config(
-                "session tag must contain 1-64 bytes".to_string(),
-            ));
-        }
-        let session = self
-            .get(id)
-            .await?
-            .ok_or_else(|| ClawError::NotFound(id.to_string()))?;
-        let mut tags = session.tags;
-        if !tags.iter().any(|existing| existing == tag) {
-            tags.push(tag.to_string());
-        }
-        let tags_json =
-            serde_json::to_string(&tags).map_err(|e| ClawError::Serialization(e.to_string()))?;
-        sqlx::query("UPDATE sessions SET tags = ?, updated_at = ? WHERE id = ? AND archived = 0")
-            .bind(tags_json)
-            .bind(chrono::Utc::now().to_rfc3339())
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-        Ok(tags)
-    }
-
-    /// Archive a session without destroying its durable conversation history.
-    pub async fn archive(&self, id: &str) -> Result<(), ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let result = sqlx::query("UPDATE sessions SET archived = 1, updated_at = ? WHERE id = ?")
-            .bind(chrono::Utc::now().to_rfc3339())
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-        if result.rows_affected() == 0 {
-            return Err(ClawError::NotFound(id.to_string()));
-        }
-        Ok(())
-    }
-
-    /// Delete a session by ID
-    ///
-    /// # Errors
-    ///
-    /// Returns `ClawError::NotFound` if the session does not exist,
-    /// or `ClawError::Database` if the delete fails.
-    pub async fn delete(&self, id: &str) -> Result<(), ClawError> {
-        let _write_gate = self.runtime_write_gate.lock().await;
-        let result = sqlx::query("DELETE FROM sessions WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| ClawError::Database(e.to_string()))?;
-
-        if result.rows_affected() == 0 {
-            return Err(ClawError::NotFound(id.to_string()));
-        }
-        Ok(())
     }
 
     /// Get the number of sessions
@@ -2495,7 +4514,342 @@ impl SessionManager {
     pub async fn close(&self) {
         let _write_gate = self.runtime_write_gate.lock().await;
         self.pool.close().await;
+        self.pool.set_connect_options(SqliteConnectOptions::new());
+        self.lifecycle_guard.lock().await.take();
     }
+}
+
+#[async_trait::async_trait]
+impl crate::execution::ToolRecoveryStore for SessionManager {
+    async fn save_tool_recovery(
+        &self,
+        checkpoint: &crate::execution::ToolRecoveryCheckpoint,
+    ) -> Result<(), ClawError> {
+        with_memory_reservation(self.storage_limiter.get().map(AsRef::as_ref), checkpoint.tool_name.len(), checkpoint.isolated, true, async {
+        if checkpoint.tool_name.trim().is_empty() || checkpoint.tool_name.len() > 256 * 1024 {
+            return Err(ClawError::Config("invalid tool recovery name".to_string()));
+        }
+        let _write_gate = self.runtime_write_gate.lock().await;
+        // Once a tool has required isolation, preserve that fact across restarts.
+        // A new process must prove health again before opening the tool.
+        sqlx::query("INSERT INTO runtime_tool_recovery (tool_name, isolated) VALUES (?, ?) ON CONFLICT(tool_name) DO UPDATE SET isolated = MAX(runtime_tool_recovery.isolated, excluded.isolated)")
+            .bind(&checkpoint.tool_name).bind(if checkpoint.isolated { 1_i64 } else { 0_i64 })
+            .execute(&self.pool).await.map_err(|error| ClawError::Database(error.to_string()))?;
+        Ok(())
+        }).await
+    }
+}
+
+async fn with_memory_reservation<T>(
+    limiter: Option<&dyn claw_api::storage_budget::StorageLimiter>,
+    payload_bytes: usize,
+    recovery: bool,
+    database_growth: bool,
+    operation: impl std::future::Future<Output = Result<T, ClawError>>,
+) -> Result<T, ClawError> {
+    use claw_api::storage_budget::with_storage_reservation;
+    let demands = memory_storage_demands(payload_bytes, recovery, database_growth);
+    with_storage_reservation(limiter, &demands, operation).await
+}
+
+async fn write_session_messages(
+    connection: &mut sqlx::SqliteConnection,
+    id: &str,
+    messages: &str,
+    owner: Option<&crate::GraphOwner>,
+    managed: bool,
+) -> Result<management::ManagementSuccess<()>, MemoryWriteFailure> {
+    let namespace = owner.map(|owner| owner.namespace.as_str());
+    let thread_id = owner.map(|owner| owner.thread_id.as_str());
+    let request_id = owner.map(|owner| owner.request_id.as_str());
+    let trace_id = owner.map(|owner| owner.trace_id.as_str());
+    let updated_at = chrono::Utc::now().to_rfc3339();
+    let result = management::management_statement!(
+        connection,
+        managed,
+        sqlx::query(
+            "UPDATE sessions SET messages = ?, updated_at = ? WHERE id = ? AND (? IS NULL OR EXISTS(SELECT 1 FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ? AND trace_id = ? AND lifecycle_state IN ('accepted', 'running') AND recovery_action IS NULL))",
+        )
+        .bind(messages)
+        .bind(updated_at)
+        .bind(id)
+        .bind(namespace)
+        .bind(namespace)
+        .bind(thread_id)
+        .bind(request_id)
+        .bind(trace_id),
+        |error: sqlx::Error| ClawError::Database(error.to_string())
+    );
+    if result.rows_affected() == 0 {
+        let error = if owner.is_some() {
+            ClawError::Execution("request is no longer active for session messages".to_string())
+        } else {
+            ClawError::NotFound(id.to_string())
+        };
+        return Ok(management::ManagementSuccess::Committed(Err(error)));
+    }
+    Ok(management::ManagementSuccess::Committed(Ok(())))
+}
+
+fn memory_storage_demands(
+    payload_bytes: usize,
+    recovery: bool,
+    database_growth: bool,
+) -> Vec<claw_api::storage_budget::StorageDemand> {
+    use claw_api::storage_budget::{StorageClass, StorageDemand};
+    let payload = u64::try_from(payload_bytes).unwrap_or(u64::MAX);
+    let mut demands = Vec::with_capacity(2);
+    if database_growth {
+        demands.push(StorageDemand {
+            class: StorageClass::MemoryDatabase,
+            bytes: payload.saturating_mul(4).saturating_add(256 * 1024),
+        });
+    }
+    demands.push(StorageDemand {
+        class: if recovery {
+            StorageClass::MemoryWalRecovery
+        } else {
+            StorageClass::MemoryWal
+        },
+        bytes: payload.saturating_mul(8).saturating_add(512 * 1024),
+    });
+    demands
+}
+
+pub(crate) fn runtime_event_uses_recovery(
+    state: RunLifecycleState,
+    kind: &RuntimeEventKind,
+) -> bool {
+    matches!(
+        state,
+        RunLifecycleState::RecoveryRequired
+            | RunLifecycleState::Cancelling
+            | RunLifecycleState::Cancelled
+            | RunLifecycleState::CompletedPendingAck
+            | RunLifecycleState::Completed
+            | RunLifecycleState::Failed
+    ) || matches!(
+        kind,
+        RuntimeEventKind::ToolCompleted { .. } | RuntimeEventKind::ConfirmationRequired { .. }
+    )
+}
+
+async fn get_agent_from_connection(
+    connection: &mut sqlx::SqliteConnection,
+    id: &str,
+) -> Result<Option<PersistedAgent>, ClawError> {
+    let row: Option<AgentRow> = sqlx::query_as(
+        "SELECT id, name, status, model, archived, created_at, updated_at, tool_profile FROM agents WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(connection)
+    .await
+    .map_err(|error| ClawError::Database(error.to_string()))?;
+    Ok(row.map(
+        |(id, name, status, model, archived, created_at, updated_at, tool_profile)| {
+            PersistedAgent {
+                id,
+                name,
+                status,
+                model,
+                archived: archived != 0,
+                created_at,
+                updated_at,
+                tool_profile: parse_agent_tool_profile(&tool_profile),
+            }
+        },
+    ))
+}
+
+async fn get_session_from_connection(
+    connection: &mut sqlx::SqliteConnection,
+    id: &str,
+) -> Result<Option<Session>, ClawError> {
+    let row: Option<SessionRow> = sqlx::query_as(
+        "SELECT id, name, created_at, updated_at, messages, pinned, tags, archived, agent_id FROM sessions WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(connection)
+    .await
+    .map_err(|error| ClawError::Database(error.to_string()))?;
+    match row {
+        Some((
+            id,
+            name,
+            created_at,
+            updated_at,
+            messages_json,
+            pinned,
+            tags,
+            archived,
+            agent_id,
+        )) => {
+            let messages: Vec<Message> = serde_json::from_str(&messages_json)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            Ok(Some(Session {
+                id,
+                name,
+                created_at,
+                updated_at,
+                messages,
+                pinned: pinned != 0,
+                tags: serde_json::from_str(&tags).unwrap_or_default(),
+                archived: archived != 0,
+                agent_id,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+async fn get_ecc_cycle_from_pool(
+    pool: &SqlitePool,
+    namespace: &str,
+    run_id: &str,
+) -> Result<Option<EccCycleProjection>, ClawError> {
+    let mut connection = pool
+        .acquire()
+        .await
+        .map_err(|error| ClawError::Database(error.to_string()))?;
+    get_ecc_cycle_from_connection(&mut connection, namespace, run_id).await
+}
+
+async fn get_ecc_cycle_from_connection(
+    connection: &mut sqlx::SqliteConnection,
+    namespace: &str,
+    run_id: &str,
+) -> Result<Option<EccCycleProjection>, ClawError> {
+    let row: Option<EccCycleRow> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT {ECC_CYCLE_SELECT} FROM ecc_cycles WHERE namespace = ? AND run_id = ?"
+    )))
+    .bind(namespace)
+    .bind(run_id)
+    .fetch_optional(connection)
+    .await
+    .map_err(|error| ClawError::Database(error.to_string()))?;
+    row.map(ecc_cycle_from_row).transpose()
+}
+
+async fn get_request_from_pool(
+    pool: &SqlitePool,
+    namespace: &str,
+    thread_id: &str,
+    request_id: &str,
+) -> Result<Option<RequestRecord>, ClawError> {
+    let mut connection = pool
+        .acquire()
+        .await
+        .map_err(|error| ClawError::Database(error.to_string()))?;
+    get_request_from_connection(&mut connection, namespace, thread_id, request_id).await
+}
+
+async fn get_request_from_connection(
+    connection: &mut sqlx::SqliteConnection,
+    namespace: &str,
+    thread_id: &str,
+    request_id: &str,
+) -> Result<Option<RequestRecord>, ClawError> {
+    let row: Option<RequestRow> = sqlx::query_as(
+        "SELECT namespace, thread_id, request_id, user_message, input_parts, trace_id, snapshot_fingerprint, agent_id, tool_profile, run_id, state, lifecycle_state, last_sequence, ack_required, recovery_action, runtime_error_json, messages, created_at, updated_at, budget_json, dedupe_expires_at FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ?",
+    )
+    .bind(namespace)
+    .bind(thread_id)
+    .bind(request_id)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(|error| ClawError::Database(error.to_string()))?;
+    let Some(row) = row else {
+        let receipt = sqlx::query(RECEIPT_BY_ID)
+            .bind(namespace)
+            .bind(thread_id)
+            .bind(request_id)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        return receipt.as_ref().map(request_from_receipt).transpose();
+    };
+    let mut record = request_from_row(row)?;
+    record.ecc = get_ecc_cycle_from_connection(connection, namespace, &record.run_id).await?;
+    Ok(Some(record))
+}
+
+fn match_request_replay(
+    record: RequestRecord,
+    claim: &ManagedRequestClaim,
+) -> Result<RequestStart, ClawError> {
+    if request_payload_matches(&record, &claim.user_message, &claim.input_parts) {
+        Ok(RequestStart::Existing(record))
+    } else {
+        Err(ClawError::IdempotencyConflict {
+            thread_id: claim.thread_id.clone(),
+            request_id: claim.request_id.clone(),
+        })
+    }
+}
+
+async fn release_unclaimed_tail(
+    limiter: &dyn claw_api::storage_budget::StorageLimiter,
+    trace_id: &str,
+) -> Result<(), ClawError> {
+    limiter
+        .release_request_tail(trace_id)
+        .await
+        .map_err(|error| {
+            ClawError::Execution(format!(
+                "uncommitted request retains its storage reservation: {error}"
+            ))
+        })
+}
+
+async fn claim_setup_error(
+    limiter: &dyn claw_api::storage_budget::StorageLimiter,
+    trace_id: &str,
+    error: ClawError,
+) -> RequestClaimError {
+    match release_unclaimed_tail(limiter, trace_id).await {
+        Ok(()) => RequestClaimError::Rejected(error),
+        Err(cleanup) => {
+            RequestClaimError::incomplete(ClawError::Execution(format!("{error}; {cleanup}")))
+        }
+    }
+}
+
+enum MemoryWriteFailure {
+    NotCommitted(ClawError),
+    Unknown(ClawError),
+}
+
+impl MemoryWriteFailure {
+    fn into_error(self) -> ClawError {
+        match self {
+            Self::NotCommitted(error) | Self::Unknown(error) => error,
+        }
+    }
+}
+
+impl From<ClawError> for MemoryWriteFailure {
+    fn from(error: ClawError) -> Self {
+        Self::NotCommitted(error)
+    }
+}
+
+async fn with_memory_write_reservation<T>(
+    limiter: Option<&dyn claw_api::storage_budget::StorageLimiter>,
+    payload_bytes: usize,
+    recovery: bool,
+    database_growth: bool,
+    operation: impl std::future::Future<Output = Result<T, MemoryWriteFailure>>,
+) -> Result<T, ClawError> {
+    use claw_api::storage_budget::{StorageWriteOutcome, with_storage_reservation_outcome};
+    let demands = memory_storage_demands(payload_bytes, recovery, database_growth);
+    with_storage_reservation_outcome(limiter, &demands, async {
+        match operation.await {
+            Ok(value) => StorageWriteOutcome::Committed(value),
+            Err(MemoryWriteFailure::NotCommitted(error)) => StorageWriteOutcome::RolledBack(error),
+            Err(MemoryWriteFailure::Unknown(error)) => StorageWriteOutcome::Uncertain(error),
+        }
+    })
+    .await
 }
 
 fn request_input_digest(user_message: &str, input_parts: &[ContentPart]) -> String {
@@ -2509,6 +4863,59 @@ fn request_input_digest(user_message: &str, input_parts: &[ContentPart]) -> Stri
     hasher.update(encoded);
     let digest = hasher.finalize();
     format!("{digest:x}")
+}
+
+fn serialize_budget_checkpoint(
+    checkpoint: &claw_api::budget::BudgetCheckpoint,
+) -> Result<String, ClawError> {
+    checkpoint.limits.validate().map_err(ClawError::Config)?;
+    let duration_ms = i64::try_from(checkpoint.limits.run.max_duration_ms)
+        .map_err(|_| ClawError::Config("budget duration is too large".to_string()))?;
+    let deadline = checkpoint
+        .received_at_utc
+        .checked_add_signed(chrono::Duration::milliseconds(duration_ms))
+        .ok_or_else(|| ClawError::Config("budget deadline is out of range".to_string()))?;
+    if checkpoint.checkpointed_at_utc < checkpoint.received_at_utc
+        || checkpoint.deadline_utc != deadline
+    {
+        return Err(ClawError::Config(
+            "invalid budget checkpoint times".to_string(),
+        ));
+    }
+    let encoded = serde_json::to_string(checkpoint)
+        .map_err(|error| ClawError::Serialization(error.to_string()))?;
+    if encoded.len() > 256 * 1024 {
+        return Err(ClawError::ResourceLimit(
+            "budget checkpoint exceeds 256 KiB".to_string(),
+        ));
+    }
+    Ok(encoded)
+}
+
+fn validate_budget_advance(
+    old: &claw_api::budget::BudgetCheckpoint,
+    checkpoint: &claw_api::budget::BudgetCheckpoint,
+) -> Result<(), ClawError> {
+    let old_usage = old.usage;
+    let usage = checkpoint.usage;
+    if old.received_at_utc != checkpoint.received_at_utc
+        || old.deadline_utc != checkpoint.deadline_utc
+        || old.limits != checkpoint.limits
+        || (old.cancelled && !checkpoint.cancelled)
+        || (old.read_only && !checkpoint.read_only)
+        || old.checkpointed_at_utc > checkpoint.checkpointed_at_utc
+        || old_usage.provider_calls > usage.provider_calls
+        || old_usage.tool_calls > usage.tool_calls
+        || old_usage.tool_output_bytes > usage.tool_output_bytes
+        || old_usage.reflection_rounds > usage.reflection_rounds
+        || old_usage.compactions > usage.compactions
+        || old_usage.elapsed_ms > usage.elapsed_ms
+    {
+        return Err(ClawError::Execution(
+            "request budget update would reset its deadline or consumed resources".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn request_from_row(row: RequestRow) -> Result<RequestRecord, ClawError> {
@@ -2528,9 +4935,12 @@ fn request_from_row(row: RequestRow) -> Result<RequestRecord, ClawError> {
         last_sequence,
         ack_required,
         recovery_action,
+        runtime_error_json,
         messages,
         created_at,
         updated_at,
+        budget_json,
+        dedupe_expires_at,
     } = row;
     let tool_profile = serde_json::from_str(&tool_profile)
         .map_err(|error| ClawError::Serialization(error.to_string()))?;
@@ -2557,12 +4967,187 @@ fn request_from_row(row: RequestRow) -> Result<RequestRecord, ClawError> {
                     .map_err(|error| ClawError::Serialization(error.to_string()))
             })
             .transpose()?,
+        error: runtime_error_json
+            .map(|value| {
+                serde_json::from_str(&value)
+                    .map_err(|error| ClawError::Serialization(error.to_string()))
+            })
+            .transpose()?,
         messages: serde_json::from_str(&messages)
             .map_err(|error| ClawError::Serialization(error.to_string()))?,
         created_at,
         updated_at,
         ecc: None,
+        budget: budget_json
+            .map(|value| {
+                serde_json::from_str(&value)
+                    .map_err(|error| ClawError::Serialization(error.to_string()))
+            })
+            .transpose()?,
+        dedupe_expires_at: dedupe_expiry(dedupe_expires_at)?,
     })
+}
+
+fn dedupe_expiry(value: Option<i64>) -> Result<Option<chrono::DateTime<chrono::Utc>>, ClawError> {
+    value
+        .map(|seconds| {
+            chrono::DateTime::from_timestamp(seconds, 0).ok_or_else(|| {
+                ClawError::Serialization("invalid request deduplication expiry".to_string())
+            })
+        })
+        .transpose()
+}
+
+fn request_from_receipt(row: &sqlx::sqlite::SqliteRow) -> Result<RequestRecord, ClawError> {
+    use sqlx::{FromRow, Row};
+    let expires_at: i64 = row
+        .try_get("expires_at")
+        .map_err(|error| ClawError::Database(error.to_string()))?;
+    if chrono::Utc::now().timestamp() >= expires_at {
+        return Err(ClawError::Execution(
+            "request replay window expired".to_string(),
+        ));
+    }
+    let record =
+        RequestRow::from_row(row).map_err(|error| ClawError::Database(error.to_string()))?;
+    if acknowledged_payload_digest(&record.user_message).is_none() {
+        return Err(ClawError::Serialization(
+            "invalid request receipt digest".to_string(),
+        ));
+    }
+    request_from_row(record)
+}
+
+async fn retention_row_matches(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    owner: &crate::GraphOwner,
+    run_id: &str,
+    progress: &str,
+) -> Result<bool, ClawError> {
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ? AND trace_id = ? AND run_id = ? AND graph_gc = ? AND lifecycle_state = 'completed' AND ack_required = 0 AND recovery_action IS NULL AND NOT EXISTS (SELECT 1 FROM runtime_dependency_work WHERE runtime_dependency_work.namespace = runtime_requests.namespace AND runtime_dependency_work.thread_id = runtime_requests.thread_id AND runtime_dependency_work.request_id = runtime_requests.request_id AND (runtime_dependency_work.status IS NULL OR runtime_dependency_work.status != 'completed')) AND NOT EXISTS (SELECT 1 FROM ecc_cycles WHERE ecc_cycles.namespace = runtime_requests.namespace AND ecc_cycles.run_id = runtime_requests.run_id AND (ecc_cycles.review_status IS NULL OR ecc_cycles.review_status NOT IN ('approved', 'rejected', 'not_required') OR ecc_cycles.stage IS NULL OR ecc_cycles.stage NOT IN ('observed', 'corrected', 'verified', 'closed')))",
+    )
+    .bind(&owner.namespace)
+    .bind(&owner.thread_id)
+    .bind(&owner.request_id)
+    .bind(&owner.trace_id)
+    .bind(run_id)
+    .bind(progress)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| ClawError::Database(error.to_string()))?;
+    Ok(count == 1)
+}
+
+async fn delete_runtime_events_bounded(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    namespace: &str,
+    thread_id: &str,
+    request_id: &str,
+    budget: &mut crate::checkpoint::CollectionBudget,
+) -> Result<bool, ClawError> {
+    for _ in 0..256 {
+        let next: Option<(i64, i64)> = sqlx::query_as("SELECT sequence, length(CAST(event AS BLOB)) FROM runtime_events WHERE namespace = ? AND thread_id = ? AND request_id = ? ORDER BY sequence LIMIT 1")
+            .bind(namespace).bind(thread_id).bind(request_id).fetch_optional(&mut **tx).await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        let Some((sequence, length)) = next else {
+            return Ok(true);
+        };
+        let length = usize::try_from(length)
+            .map_err(|_| ClawError::Serialization("invalid event size".to_string()))?;
+        if length > 256 * 1024 {
+            return Err(ClawError::ResourceLimit(
+                "runtime event exceeds 256 KiB".to_string(),
+            ));
+        }
+        if !budget.consume_bytes(length) {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM runtime_events WHERE namespace = ? AND thread_id = ? AND request_id = ? AND sequence = ?")
+            .bind(namespace).bind(thread_id).bind(request_id).bind(sequence).execute(&mut **tx).await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+    }
+    let (remaining,): (i64,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE namespace = ? AND thread_id = ? AND request_id = ?)")
+        .bind(namespace).bind(thread_id).bind(request_id).fetch_one(&mut **tx).await
+        .map_err(|error| ClawError::Database(error.to_string()))?;
+    Ok(remaining == 0)
+}
+
+async fn delete_finished_ecc_bounded(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    namespace: &str,
+    run_id: &str,
+    budget: &mut crate::checkpoint::CollectionBudget,
+) -> Result<bool, ClawError> {
+    loop {
+        let row: Option<(i64, i64, i64, String, String)> = sqlx::query_as(
+            "SELECT rowid, max(length(CAST(cycle_id AS BLOB)), length(CAST(request_id AS BLOB)), length(CAST(snapshot_fingerprint AS BLOB)), length(CAST(signals AS BLOB)), length(CAST(corrections AS BLOB)), coalesce(length(CAST(candidate_reference AS BLOB)),0), coalesce(length(CAST(audit_reference AS BLOB)),0), coalesce(length(CAST(verdict_provenance AS BLOB)),0)), length(CAST(cycle_id AS BLOB)) + length(CAST(request_id AS BLOB)) + length(CAST(snapshot_fingerprint AS BLOB)) + length(CAST(signals AS BLOB)) + length(CAST(corrections AS BLOB)) + coalesce(length(CAST(candidate_reference AS BLOB)),0) + coalesce(length(CAST(audit_reference AS BLOB)),0) + coalesce(length(CAST(verdict_provenance AS BLOB)),0), stage, review_status FROM ecc_cycles WHERE namespace = ? AND run_id = ? ORDER BY rowid LIMIT 1",
+        ).bind(namespace).bind(run_id).fetch_optional(&mut **tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+        let Some((rowid, max_field, bytes, stage, review)) = row else {
+            return Ok(true);
+        };
+        if !matches!(
+            stage.as_str(),
+            "observed" | "corrected" | "verified" | "closed"
+        ) || !matches!(review.as_str(), "approved" | "rejected" | "not_required")
+        {
+            return Err(ClawError::Execution(
+                "ECC cycle is not safe to collect".to_string(),
+            ));
+        }
+        if !(0..=262_144).contains(&max_field) {
+            return Err(ClawError::ResourceLimit(
+                "ECC field exceeds 256 KiB".to_string(),
+            ));
+        }
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| ClawError::Serialization("invalid ECC size".to_string()))?;
+        if budget.actions == 0 || !budget.consume_bytes(bytes) {
+            return Ok(false);
+        }
+        budget.actions -= 1;
+        sqlx::query("DELETE FROM ecc_cycles WHERE rowid = ?")
+            .bind(rowid)
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+    }
+}
+
+async fn delete_finished_dependency_work_bounded(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    owner: &crate::GraphOwner,
+    budget: &mut crate::checkpoint::CollectionBudget,
+) -> Result<bool, ClawError> {
+    loop {
+        let row: Option<(i64, i64, i64, String)> = sqlx::query_as("SELECT rowid, max(length(CAST(call_id AS BLOB)), length(CAST(resource AS BLOB))), length(CAST(call_id AS BLOB)) + length(CAST(resource AS BLOB)), status FROM runtime_dependency_work WHERE namespace = ? AND thread_id = ? AND request_id = ? ORDER BY rowid LIMIT 1")
+            .bind(&owner.namespace).bind(&owner.thread_id).bind(&owner.request_id)
+            .fetch_optional(&mut **tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+        let Some((rowid, max_field, bytes, status)) = row else {
+            return Ok(true);
+        };
+        if status != "completed" {
+            return Err(ClawError::Execution(
+                "dependency work is not safe to collect".to_string(),
+            ));
+        }
+        if !(0..=262_144).contains(&max_field) {
+            return Err(ClawError::ResourceLimit(
+                "dependency work field exceeds 256 KiB".to_string(),
+            ));
+        }
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| ClawError::Serialization("invalid dependency work size".to_string()))?;
+        if budget.actions == 0 || !budget.consume_bytes(bytes) {
+            return Ok(false);
+        }
+        budget.actions -= 1;
+        sqlx::query("DELETE FROM runtime_dependency_work WHERE rowid = ?")
+            .bind(rowid)
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+    }
 }
 
 fn request_state_lifecycle(state: &RequestState) -> RunLifecycleState {
@@ -2634,9 +5219,9 @@ async fn upsert_ecc_cycle_tx(
         .map_err(|e| ClawError::Serialization(e.to_string()))?;
     let corrections = serde_json::to_string(&cycle.corrections)
         .map_err(|e| ClawError::Serialization(e.to_string()))?;
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO ecc_cycles ({ECC_CYCLE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(namespace, run_id, request_id) DO UPDATE SET cycle_id = excluded.cycle_id, snapshot_fingerprint = excluded.snapshot_fingerprint, stage = excluded.stage, score = excluded.score, signals = excluded.signals, corrections = excluded.corrections, candidate_reference = COALESCE(excluded.candidate_reference, ecc_cycles.candidate_reference), audit_reference = COALESCE(excluded.audit_reference, ecc_cycles.audit_reference), review_status = CASE WHEN ecc_cycles.review_status IN ('approved', 'rejected') THEN ecc_cycles.review_status ELSE excluded.review_status END, observed_at = ecc_cycles.observed_at, corrected_at = excluded.corrected_at, verified_at = excluded.verified_at, closed_at = excluded.closed_at, updated_at = excluded.updated_at, verdict = COALESCE(excluded.verdict, ecc_cycles.verdict), verdict_source = COALESCE(excluded.verdict_source, ecc_cycles.verdict_source), verdict_provenance = COALESCE(excluded.verdict_provenance, ecc_cycles.verdict_provenance)"
-    ))
+    )))
     .bind(namespace)
     .bind(&cycle.cycle_id)
     .bind(&cycle.run_id)
@@ -2822,7 +5407,7 @@ fn parse_agent_tool_profile(serialized: &str) -> AgentToolProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use claw_api::{Role, ecc_verdict, ecc_verdict_source};
+    use claw_api::{EccReviewDecision, GovernanceDecision, Role, ecc_verdict, ecc_verdict_source};
     use std::sync::Arc;
 
     /// Helper to create an in-memory SessionManager for tests
@@ -2830,6 +5415,1971 @@ mod tests {
         SessionManager::new("sqlite::memory:")
             .await
             .expect("failed to create in-memory session manager")
+    }
+
+    struct ClaimTestLimiter {
+        inner: Arc<crate::storage_budget::StorageBudget>,
+        pause_after_reserve: std::sync::atomic::AtomicBool,
+        reserved: Notify,
+        release: Notify,
+        fail_receipt: std::sync::atomic::AtomicBool,
+        settlement_entered: Arc<Notify>,
+        settlement_release: Arc<Notify>,
+        settlement_attempts: Arc<AtomicUsize>,
+    }
+
+    struct ClaimTestReservation {
+        inner: Box<dyn claw_api::storage_budget::StorageReservation>,
+        settlement_entered: Arc<Notify>,
+        settlement_release: Arc<Notify>,
+        settlement_attempts: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl claw_api::storage_budget::StorageReservation for ClaimTestReservation {
+        async fn commit(&mut self) -> Result<(), ClawError> {
+            self.inner.commit().await
+        }
+
+        async fn release(&mut self) -> Result<(), ClawError> {
+            self.inner.release().await
+        }
+
+        async fn wal_allocation(
+            &mut self,
+        ) -> Result<claw_api::storage_budget::WalAllocation, ClawError> {
+            self.inner.wal_allocation().await
+        }
+
+        async fn commit_with_wal_receipt(
+            &mut self,
+            _receipt: &claw_api::storage_budget::WalAllocationReceipt,
+        ) -> Result<(), ClawError> {
+            if self.settlement_attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+                self.settlement_entered.notify_one();
+                self.settlement_release.notified().await;
+            }
+            Err(ClawError::Busy {
+                scope: "storage_accounting".to_string(),
+                limit: 1,
+                active: 1,
+            })
+        }
+
+        async fn release_with_wal_receipt(
+            &mut self,
+            receipt: &claw_api::storage_budget::WalAllocationReceipt,
+        ) -> Result<(), ClawError> {
+            self.inner.release_with_wal_receipt(receipt).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl claw_api::storage_budget::StorageLimiter for ClaimTestLimiter {
+        async fn reserve(
+            &self,
+            demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>, ClawError> {
+            self.inner.reserve(demands).await
+        }
+
+        async fn reserve_request_tail_and_write(
+            &self,
+            trace_id: &str,
+            tail: claw_api::storage_budget::RequestWalTail,
+            demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>, ClawError> {
+            let guard = self
+                .inner
+                .reserve_request_tail_and_write(trace_id, tail, demands)
+                .await?;
+            if self.pause_after_reserve.swap(false, Ordering::AcqRel) {
+                self.reserved.notify_one();
+                self.release.notified().await;
+            }
+            if self.fail_receipt.swap(false, Ordering::AcqRel) {
+                Ok(Box::new(ClaimTestReservation {
+                    inner: guard,
+                    settlement_entered: Arc::clone(&self.settlement_entered),
+                    settlement_release: Arc::clone(&self.settlement_release),
+                    settlement_attempts: Arc::clone(&self.settlement_attempts),
+                }))
+            } else {
+                Ok(guard)
+            }
+        }
+
+        async fn reserve_request_write(
+            &self,
+            trace_id: &str,
+            demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>, ClawError> {
+            self.inner.reserve_request_write(trace_id, demands).await
+        }
+
+        async fn consume_request_tail_with_top_up(
+            &self,
+            trace_id: &str,
+            tail: claw_api::storage_budget::RequestWalTail,
+            top_up: claw_api::storage_budget::RequestWalTail,
+            demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>, ClawError> {
+            self.inner
+                .consume_request_tail_with_top_up(trace_id, tail, top_up, demands)
+                .await
+        }
+
+        async fn release_request_tail(&self, trace_id: &str) -> Result<(), ClawError> {
+            self.inner.release_request_tail(trace_id).await
+        }
+
+        async fn request_tail_status(
+            &self,
+            trace_id: &str,
+        ) -> Result<Option<claw_api::storage_budget::RequestWalTailStatus>, ClawError> {
+            self.inner.request_tail_status(trace_id).await
+        }
+    }
+
+    async fn managed_claim_fixture(
+        limits: claw_api::budget::StorageLimits,
+    ) -> (
+        tempfile::TempDir,
+        Arc<SessionManager>,
+        Arc<ClaimTestLimiter>,
+        claw_memory::sqlite_vfs::WalVfsDatabase,
+        std::path::PathBuf,
+    ) {
+        use claw_api::storage_budget::{StorageLimiter, WalDatabase};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let memory_path = root.join("memory.sqlite3");
+        let graph_path = root.join("graph.sqlite3");
+        std::fs::File::create(&graph_path).unwrap();
+        for name in ["memory-backups", "graph-backups", "logs"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        let legacy = SessionManager::open(&memory_path).await.unwrap();
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(&legacy.pool)
+            .await
+            .unwrap();
+        legacy.close().await;
+        let ledger = crate::storage_budget::StorageBudget::new(
+            root,
+            &memory_path,
+            &graph_path,
+            &root.join("memory-backups"),
+            &root.join("graph-backups"),
+            &root.join("logs"),
+            limits,
+        )
+        .unwrap();
+        let limiter = Arc::new(ClaimTestLimiter {
+            inner: ledger,
+            pause_after_reserve: std::sync::atomic::AtomicBool::new(false),
+            reserved: Notify::new(),
+            release: Notify::new(),
+            fail_receipt: std::sync::atomic::AtomicBool::new(false),
+            settlement_entered: Arc::new(Notify::new()),
+            settlement_release: Arc::new(Notify::new()),
+            settlement_attempts: Arc::new(AtomicUsize::new(0)),
+        });
+        let vfs = claw_memory::sqlite_vfs::WalVfsDatabase::register(
+            &memory_path,
+            WalDatabase::Memory,
+            limits.wal_per_database_hard_bytes,
+        )
+        .unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(vfs.options(SqliteConnectOptions::new().filename(&memory_path)))
+            .await
+            .unwrap();
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        let binding_limiter: Arc<dyn StorageLimiter> = limiter.clone();
+        let manager = Arc::new(
+            SessionManager::from_shared_pool(pool, &limits, binding_limiter, Some(vfs.clone()))
+                .await
+                .unwrap(),
+        );
+        manager.bind_storage_limits(limits, 30).await.unwrap();
+        (directory, manager, limiter, vfs, memory_path)
+    }
+
+    async fn claim_budget(
+        limits: claw_api::budget::StorageLimits,
+    ) -> (
+        claw_api::budget::TaskBudget,
+        claw_api::budget::WorkReservation,
+        crate::budget::AdmissionBudget,
+    ) {
+        let resources = claw_api::budget::ResourceLimits {
+            storage: limits,
+            ..Default::default()
+        };
+        let budget =
+            claw_api::budget::TaskBudget::new(resources, std::time::Instant::now()).unwrap();
+        let slots = crate::budget::AdmissionBudget::new(1, 0).unwrap();
+        let permit = Arc::new(slots.try_enter().unwrap().start().await.unwrap());
+        let lifetime: Arc<dyn Send + Sync> = permit.clone();
+        budget.attach_work_lifetime(lifetime).unwrap();
+        let work = budget
+            .try_begin_work(claw_api::budget::BudgetPhase::Ordinary)
+            .unwrap();
+        drop(permit);
+        (budget, work, slots)
+    }
+
+    async fn issue_managed_claim(
+        manager: &SessionManager,
+        request_id: &str,
+        trace_id: &str,
+        budget: claw_api::budget::TaskBudget,
+        work: claw_api::budget::WorkReservation,
+    ) -> Result<RequestStart, RequestClaimError> {
+        let checkpoint = budget.checkpoint().unwrap();
+        let run_id = format!("agent:{trace_id}");
+        manager
+            .begin_request_with_task_budget(
+                RequestIdentity {
+                    namespace: "runtime",
+                    thread_id: "claim-thread",
+                    request_id,
+                    trace_id,
+                    snapshot_fingerprint: "claim-snapshot",
+                },
+                "claim input",
+                "default-agent",
+                &run_id,
+                &AgentToolProfile::all(),
+                &[],
+                None,
+                &checkpoint,
+                budget,
+                work,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn managed_messages_use_the_original_request_and_tail() {
+        use claw_api::budget::BudgetPhase;
+        use claw_api::storage_budget::StorageLimiter;
+
+        let limits = claw_api::budget::StorageLimits::default();
+        let (_directory, manager, limiter, _vfs, _) = managed_claim_fixture(limits).await;
+        manager
+            .ensure_session("claim-thread", "messages")
+            .await
+            .unwrap();
+        let (budget, claim_work, _slots) = claim_budget(limits).await;
+        let recovery_work = budget.try_begin_work(BudgetPhase::Recovery).unwrap();
+        issue_managed_claim(
+            &manager,
+            "messages-request",
+            "messages-trace",
+            budget,
+            claim_work,
+        )
+        .await
+        .unwrap();
+        let owner = crate::GraphOwner {
+            namespace: "runtime".to_string(),
+            thread_id: "claim-thread".to_string(),
+            request_id: "messages-request".to_string(),
+            trace_id: "messages-trace".to_string(),
+        };
+        let mut other_owner = owner.clone();
+        other_owner.request_id = "other-request".to_string();
+        let wrong = [sample_message("must not be written")];
+        assert!(matches!(
+            manager
+                .save_messages_for_request(&other_owner, &wrong, &recovery_work)
+                .await,
+            Err(ManagedEventError::NotCommitted(_))
+        ));
+        assert!(
+            manager
+                .get("claim-thread")
+                .await
+                .unwrap()
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+
+        let messages = [sample_message("durable original request")];
+        manager
+            .save_messages_for_request(&owner, &messages, &recovery_work)
+            .await
+            .unwrap();
+        let saved = manager.get("claim-thread").await.unwrap().unwrap();
+        assert_eq!(saved.messages.len(), 1);
+        assert_eq!(saved.messages[0].content, "durable original request");
+        let tail = limiter
+            .request_tail_status("messages-trace")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tail.in_flight.is_empty());
+        assert!(tail.remaining.graph_bytes > 0);
+
+        let edited = [sample_message("independent edit")];
+        manager
+            .save_messages("claim-thread", &edited)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.get("claim-thread").await.unwrap().unwrap().messages[0].content,
+            "independent edit"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_control_rejects_a_non_cancelled_budget() {
+        use claw_api::storage_budget::StorageLimiter;
+
+        let limits = claw_api::budget::StorageLimits::default();
+        let (_directory, manager, limiter, _vfs, _) = managed_claim_fixture(limits).await;
+        let (budget, claim_work, _slots) = claim_budget(limits).await;
+        let checkpoint = budget.checkpoint().unwrap();
+        issue_managed_claim(
+            &manager,
+            "control-reject",
+            "control-reject-trace",
+            budget,
+            claim_work,
+        )
+        .await
+        .unwrap();
+        let control_slots = crate::budget::AdmissionBudget::new(1, 0).unwrap();
+        let permit = Arc::new(control_slots.try_enter().unwrap().start().await.unwrap());
+        let owner = crate::GraphOwner {
+            namespace: "runtime".to_string(),
+            thread_id: "claim-thread".to_string(),
+            request_id: "control-reject".to_string(),
+            trace_id: "control-reject-trace".to_string(),
+        };
+        assert!(matches!(
+            manager
+                .update_request_budget_for_control(&owner, &checkpoint, Arc::clone(&permit))
+                .await,
+            Err(ClawError::Config(_))
+        ));
+        let ordinary = RuntimeEvent {
+            thread_id: "claim-thread".to_string(),
+            request_id: "control-reject".to_string(),
+            trace_id: "control-reject-trace".to_string(),
+            run_id: Some("agent:control-reject-trace".to_string()),
+            agent_id: Some("default-agent".to_string()),
+            sequence: 1,
+            snapshot_fingerprint: "claim-snapshot".to_string(),
+            state: RunLifecycleState::Running,
+            kind: RuntimeEventKind::Accepted,
+        };
+        assert!(matches!(
+            manager
+                .persist_runtime_event_with_control(
+                    "runtime",
+                    RuntimeEventPersistence {
+                        event: &ordinary,
+                        messages: &[],
+                        recovery_action: None,
+                        ack_required: false,
+                        ecc: None,
+                    },
+                    &permit,
+                    None,
+                )
+                .await,
+            Err(ManagedEventError::NotCommitted(ClawError::Config(_)))
+        ));
+        assert!(
+            limiter
+                .request_tail_status("control-reject-trace")
+                .await
+                .unwrap()
+                .unwrap()
+                .in_flight
+                .is_empty()
+        );
+        let record = manager
+            .get_request("runtime", "claim-thread", "control-reject")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!record.budget.unwrap().cancelled);
+    }
+
+    #[tokio::test]
+    async fn managed_event_commits_atomically_and_reuses_original_tail() {
+        use claw_api::budget::BudgetPhase;
+        use claw_api::storage_budget::StorageLimiter;
+
+        let limits = claw_api::budget::StorageLimits::default();
+        let (_directory, manager, limiter, _vfs, _) = managed_claim_fixture(limits).await;
+        let (budget, claim_work, _slots) = claim_budget(limits).await;
+        let ordinary_work = budget.try_begin_work(BudgetPhase::Ordinary).unwrap();
+        issue_managed_claim(
+            &manager,
+            "event-request",
+            "event-trace",
+            budget.clone(),
+            claim_work,
+        )
+        .await
+        .unwrap();
+        let before = limiter
+            .request_tail_status("event-trace")
+            .await
+            .unwrap()
+            .unwrap();
+        // Frozen contract: the claim seed per database.
+        assert_eq!(before.remaining.memory_bytes, 256 * 1024);
+        let mut cycle = sample_ecc_cycle("agent:event-trace", true);
+        cycle.request_id = "event-request".to_string();
+        let event = RuntimeEvent {
+            thread_id: "claim-thread".to_string(),
+            request_id: "event-request".to_string(),
+            trace_id: "event-trace".to_string(),
+            run_id: Some("agent:event-trace".to_string()),
+            agent_id: Some("default-agent".to_string()),
+            sequence: 1,
+            snapshot_fingerprint: "claim-snapshot".to_string(),
+            state: RunLifecycleState::Running,
+            kind: RuntimeEventKind::EccUpdated {
+                cycle: Box::new(cycle.clone()),
+            },
+        };
+        let persistence = || RuntimeEventPersistence {
+            event: &event,
+            messages: &[],
+            recovery_action: None,
+            ack_required: false,
+            ecc: Some(&cycle),
+        };
+        assert!(
+            manager
+                .persist_runtime_event("runtime", persistence())
+                .await
+                .is_err()
+        );
+        manager
+            .persist_runtime_event_with_work("runtime", persistence(), &ordinary_work, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            limiter
+                .request_tail_status("event-trace")
+                .await
+                .unwrap()
+                .unwrap()
+                .remaining,
+            before.remaining
+        );
+        assert!(matches!(
+            manager
+                .persist_runtime_event_with_work("runtime", persistence(), &ordinary_work, None)
+                .await,
+            Err(ManagedEventError::NotCommitted(ClawError::Execution(_)))
+        ));
+        assert_eq!(
+            manager
+                .runtime_events_since("runtime", "claim-thread", "event-request", 0)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            manager
+                .get_ecc_cycle("runtime", "agent:event-trace")
+                .await
+                .unwrap(),
+            Some(cycle)
+        );
+
+        budget.cancel();
+        let recovery_work = budget.try_begin_work(BudgetPhase::Recovery).unwrap();
+        let completed = RuntimeEvent {
+            sequence: 2,
+            kind: RuntimeEventKind::ToolCompleted {
+                action_id: "call-1".to_string(),
+                tool_name: "read-only-tool".to_string(),
+                output: "done".to_string(),
+                is_error: false,
+            },
+            ..event
+        };
+        manager
+            .persist_runtime_event_with_work(
+                "runtime",
+                RuntimeEventPersistence {
+                    event: &completed,
+                    messages: &[],
+                    recovery_action: None,
+                    ack_required: false,
+                    ecc: None,
+                },
+                &recovery_work,
+                None,
+            )
+            .await
+            .unwrap();
+        let after = limiter
+            .request_tail_status("event-trace")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after.in_flight.is_empty());
+        // The approved accounting recharges the trace margin to its own
+        // transaction growth ceiling (top_up as needed) and the settle refunds
+        // the unused margin, so remaining is bounded by
+        // wal_transaction_growth_bytes rather than by the pre-write value.
+        assert!(after.remaining.memory_bytes <= limits.wal_transaction_growth_bytes);
+        assert_eq!(after.remaining.graph_bytes, before.remaining.graph_bytes);
+        assert_eq!(
+            manager
+                .runtime_events_since("runtime", "claim-thread", "event-request", 0)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_ack_keeps_tail_until_dependency_has_finished() {
+        use claw_api::budget::BudgetPhase;
+        use claw_api::storage_budget::{StorageClass, StorageDemand, StorageLimiter, WalDatabase};
+        use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome, ManagedWalReservation};
+
+        let limits = claw_api::budget::StorageLimits::default();
+        let (_directory, manager, limiter, vfs, _) = managed_claim_fixture(limits).await;
+        let (budget, claim_work, _slots) = claim_budget(limits).await;
+        let recovery_work = budget.try_begin_work(BudgetPhase::Recovery).unwrap();
+        issue_managed_claim(&manager, "ack-request", "ack-trace", budget, claim_work)
+            .await
+            .unwrap();
+        let event = RuntimeEvent {
+            thread_id: "claim-thread".to_string(),
+            request_id: "ack-request".to_string(),
+            trace_id: "ack-trace".to_string(),
+            run_id: Some("agent:ack-trace".to_string()),
+            agent_id: Some("default-agent".to_string()),
+            sequence: 1,
+            snapshot_fingerprint: "claim-snapshot".to_string(),
+            state: RunLifecycleState::CompletedPendingAck,
+            kind: RuntimeEventKind::AckRequired,
+        };
+        manager
+            .persist_runtime_event_with_work(
+                "runtime",
+                RuntimeEventPersistence {
+                    event: &event,
+                    messages: &[],
+                    recovery_action: None,
+                    ack_required: true,
+                    ecc: None,
+                },
+                &recovery_work,
+                None,
+            )
+            .await
+            .unwrap();
+        let controls = crate::budget::AdmissionBudget::new(1, 0).unwrap();
+        let permit = controls.try_enter().unwrap().start().await.unwrap();
+        let update = RequestLifecycleUpdate {
+            namespace: "runtime",
+            thread_id: "claim-thread",
+            request_id: "ack-request",
+            lifecycle_state: RunLifecycleState::Completed,
+            sequence: 1,
+            messages: &[],
+            ack_required: false,
+            recovery_action: None,
+        };
+        assert!(
+            manager
+                .update_request_lifecycle_for_trace(update, "ack-trace")
+                .await
+                .is_err()
+        );
+        manager
+            .acknowledge_request_with_control(update, "ack-trace", &permit)
+            .await
+            .unwrap();
+        manager
+            .delete_runtime_event_details_with_control(
+                "runtime",
+                "claim-thread",
+                "ack-request",
+                "ack-trace",
+                &permit,
+            )
+            .await
+            .unwrap();
+        let owner = crate::GraphOwner {
+            namespace: "runtime".to_string(),
+            thread_id: "claim-thread".to_string(),
+            request_id: "ack-request".to_string(),
+            trace_id: "ack-trace".to_string(),
+        };
+        let demands = [StorageDemand {
+            class: StorageClass::MemoryWal,
+            bytes: limits.wal_transaction_growth_bytes,
+        }];
+        for status in ["prepared", "completed"] {
+            let guard = limiter
+                .reserve_request_write("ack-trace", &demands)
+                .await
+                .unwrap();
+            let reservation =
+                ManagedWalReservation::new(guard, WalDatabase::Memory, Some("ack-trace"))
+                    .await
+                    .unwrap();
+            let mut connection =
+                ManagedWalConnection::bind(manager.pool.clone(), vfs.clone(), reservation)
+                    .await
+                    .unwrap();
+            let (connection_ref, _) = connection.parts().unwrap();
+            sqlx::query("INSERT INTO runtime_dependency_work (namespace, thread_id, request_id, trace_id, call_id, resource, deadline_utc, status, updated_at) VALUES ('runtime', 'claim-thread', 'ack-request', 'ack-trace', 'call', 'provider', '2099-01-01T00:00:00Z', ?, '2026-01-01T00:00:00Z') ON CONFLICT(namespace, thread_id, request_id, call_id) DO UPDATE SET status = excluded.status")
+                .bind(status)
+                .execute(connection_ref)
+                .await
+                .unwrap();
+            connection
+                .finish(ManagedWalOutcome::Committed)
+                .await
+                .unwrap();
+            let released = manager
+                .release_acknowledged_tail_with_control(&owner, &permit)
+                .await;
+            if status == "prepared" {
+                assert!(released.is_err());
+                assert!(
+                    limiter
+                        .request_tail_status("ack-trace")
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+            } else {
+                released.unwrap();
+                assert!(
+                    limiter
+                        .request_tail_status("ack-trace")
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                manager
+                    .release_acknowledged_tail_with_control(&owner, &permit)
+                    .await
+                    .expect("a completed acknowledgment remains idempotent after release");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_claim_cancelled_during_reservation_releases_only_after_worker_exits() {
+        use claw_api::storage_budget::StorageLimiter;
+
+        let limits = claw_api::budget::StorageLimits::default();
+        let (_directory, manager, limiter, _vfs, _path) = managed_claim_fixture(limits).await;
+        let (budget, work, slots) = claim_budget(limits).await;
+        limiter.pause_after_reserve.store(true, Ordering::Release);
+        let waiting = {
+            let manager = Arc::clone(&manager);
+            let budget = budget.clone();
+            tokio::spawn(async move {
+                issue_managed_claim(&manager, "reserve-cancel", "reserve-trace", budget, work).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), limiter.reserved.notified())
+            .await
+            .expect("the actual tail and first-write reservation must be recorded");
+        assert!(
+            limiter
+                .inner
+                .request_tail_status("reserve-trace")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        budget.cancel();
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        assert_eq!(budget.active_work(), 1);
+        assert_eq!(slots.snapshot().active, 1);
+        assert!(slots.try_enter().is_err());
+        limiter.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while budget.active_work() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the owned claim must finish its no-write settlement");
+        assert_eq!(slots.snapshot().active, 0);
+        assert!(
+            limiter
+                .inner
+                .request_tail_status("reserve-trace")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            manager
+                .get_request("runtime", "claim-thread", "reserve-cancel")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_claim_cancelled_after_insert_keeps_permit_until_commit() {
+        use claw_api::storage_budget::StorageLimiter;
+
+        let limits = claw_api::budget::StorageLimits::default();
+        let (_directory, manager, limiter, _vfs, _path) = managed_claim_fixture(limits).await;
+        let hook = Arc::new(ManagedClaimWriteHook {
+            inserted: Notify::new(),
+            release: Notify::new(),
+        });
+        *manager.managed_claim_write_hook.lock().unwrap() = Some(Arc::clone(&hook));
+        let (budget, work, slots) = claim_budget(limits).await;
+        let waiting = {
+            let manager = Arc::clone(&manager);
+            let budget = budget.clone();
+            tokio::spawn(async move {
+                issue_managed_claim(&manager, "sql-cancel", "sql-trace", budget, work).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), hook.inserted.notified())
+            .await
+            .expect("the claim insert must execute before cancellation");
+        budget.cancel();
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        assert_eq!(budget.active_work(), 1);
+        assert_eq!(slots.snapshot().active, 1);
+        assert!(slots.try_enter().is_err());
+        hook.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while budget.active_work() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the SQLite worker must commit and settle before releasing work");
+        let record = manager
+            .get_request("runtime", "claim-thread", "sql-cancel")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.trace_id, "sql-trace");
+        assert_eq!(record.lifecycle_state, RunLifecycleState::Accepted);
+        assert!(
+            limiter
+                .inner
+                .request_tail_status("sql-trace")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(slots.snapshot().active, 0);
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_claim_settlement_failure_retains_original_tail_and_inflight() {
+        use claw_api::storage_budget::StorageLimiter;
+
+        let limits = claw_api::budget::StorageLimits::default();
+        let (_directory, manager, limiter, vfs, path) = managed_claim_fixture(limits).await;
+        let (budget, work, slots) = claim_budget(limits).await;
+        limiter.fail_receipt.store(true, Ordering::Release);
+        let waiting = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move {
+                issue_managed_claim(
+                    &manager,
+                    "settlement-failure",
+                    "settlement-trace",
+                    budget,
+                    work,
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            limiter.settlement_entered.notified(),
+        )
+        .await
+        .expect("the committed claim must reach receipt settlement");
+        let mut observer = sqlx::SqliteConnection::connect_with(
+            &vfs.options(SqliteConnectOptions::new().filename(path)),
+        )
+        .await
+        .unwrap();
+        let persisted: String = sqlx::query_scalar(
+            "SELECT trace_id FROM runtime_requests WHERE namespace = 'runtime' AND thread_id = 'claim-thread' AND request_id = 'settlement-failure'",
+        )
+        .fetch_one(&mut observer)
+        .await
+        .unwrap();
+        assert_eq!(persisted, "settlement-trace");
+        assert_eq!(slots.snapshot().active, 1);
+        limiter.settlement_release.notify_one();
+        let error = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RequestClaimError::PersistenceIncomplete(ClawError::Execution(_))
+        ));
+        assert_eq!(limiter.settlement_attempts.load(Ordering::Acquire), 3);
+        assert!(
+            limiter
+                .inner
+                .request_tail_status("settlement-trace")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(matches!(
+            limiter.inner.release_request_tail("settlement-trace").await,
+            Err(ClawError::Busy { ref scope, .. }) if scope == "request_tail_in_flight"
+        ));
+        assert_eq!(limiter.inner.status().await.unwrap().reservations, 2);
+        assert_eq!(slots.snapshot().active, 0);
+        observer.close().await.unwrap();
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_claim_race_replays_original_and_releases_only_losing_tail() {
+        use claw_api::storage_budget::StorageLimiter;
+
+        let limits = claw_api::budget::StorageLimits::default();
+        let (_directory, first, limiter, vfs, path) = managed_claim_fixture(limits).await;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(vfs.options(SqliteConnectOptions::new().filename(path)))
+            .await
+            .unwrap();
+        let second_limiter: Arc<dyn StorageLimiter> = limiter.clone();
+        let second = SessionManager::from_shared_pool(pool, &limits, second_limiter, Some(vfs))
+            .await
+            .unwrap();
+        second.bind_storage_limits(limits, 30).await.unwrap();
+        let (first_budget, first_work, first_slots) = claim_budget(limits).await;
+        limiter.pause_after_reserve.store(true, Ordering::Release);
+        let pending = {
+            let first = Arc::clone(&first);
+            tokio::spawn(async move {
+                issue_managed_claim(&first, "same-key", "losing-trace", first_budget, first_work)
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), limiter.reserved.notified())
+            .await
+            .expect("the losing candidate must reserve before its SQL starts");
+        let (winning_budget, winning_work, winning_slots) = claim_budget(limits).await;
+        let winning = issue_managed_claim(
+            &second,
+            "same-key",
+            "winning-trace",
+            winning_budget,
+            winning_work,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(winning, RequestStart::Created(ref record) if record.trace_id == "winning-trace")
+        );
+        assert_eq!(winning_slots.snapshot().active, 0);
+        assert_eq!(first_slots.snapshot().active, 1);
+        limiter.release.notify_one();
+        let replay = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(replay, RequestStart::Existing(ref record) if record.trace_id == "winning-trace" && record.run_id == "agent:winning-trace")
+        );
+        assert!(
+            limiter
+                .inner
+                .request_tail_status("losing-trace")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let tail = limiter
+            .inner
+            .request_tail_status("winning-trace")
+            .await
+            .unwrap()
+            .unwrap();
+        // Frozen contract: the winning claim keeps exactly the per-database
+        // seed min(wal_transaction_growth_bytes, 256 KiB); the loser's tail
+        // registration was released with its losing candidate.
+        assert_eq!(tail.remaining.memory_bytes, 256 * 1024);
+        assert_eq!(tail.remaining.graph_bytes, 256 * 1024);
+        assert_eq!(first_slots.snapshot().active, 0);
+        first.close().await;
+        second.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_claim_rejects_tail_larger_than_shared_recovery_capacity() {
+        use claw_api::storage_budget::StorageLimiter;
+
+        let limits = claw_api::budget::StorageLimits {
+            // Pin the shared tail cap below the frozen per-database 256 KiB
+            // seed so the claim's own registration (256 KiB memory + 256 KiB
+            // graph = 512 KiB committed) genuinely exceeds
+            // min(32 MiB, wal_reserve_bytes) and the shared-cap rejection
+            // really triggers (storage_budget
+            // request_tail_shared_limit_respects_smaller_wal_reserve
+            // precedent). The frozen seed itself is untouched.
+            wal_reserve_bytes: 256 * 1024,
+            ..Default::default()
+        };
+        let (_directory, manager, limiter, _vfs, _path) = managed_claim_fixture(limits).await;
+        let (budget, work, slots) = claim_budget(limits).await;
+        let error = issue_managed_claim(&manager, "small-cap", "small-cap-trace", budget, work)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RequestClaimError::Rejected(ClawError::ResourceLimit(ref message)) if message.contains("request_tail_shared"))
+        );
+        assert!(
+            limiter
+                .inner
+                .request_tail_status("small-cap-trace")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            manager
+                .get_request("runtime", "claim-thread", "small-cap")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(slots.snapshot().active, 0);
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_shared_pool_migrates_existing_schema_and_settles_reservations() {
+        use claw_api::storage_budget::{
+            StorageDemand, StorageLimiter, StorageReservation, WalDatabase,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        struct PauseOnceLimiter {
+            inner: Arc<crate::storage_budget::StorageBudget>,
+            armed: AtomicBool,
+            entered: Notify,
+            release: Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageLimiter for PauseOnceLimiter {
+            async fn reserve(
+                &self,
+                demands: &[StorageDemand],
+            ) -> Result<Box<dyn StorageReservation>, ClawError> {
+                if self.armed.swap(false, Ordering::AcqRel) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                self.inner.reserve(demands).await
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let memory_path = root.join("memory.sqlite3");
+        let graph_path = root.join("graph.sqlite3");
+        std::fs::File::create(&graph_path).unwrap();
+        for name in ["memory-backups", "graph-backups", "logs"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+
+        let legacy = SessionManager::open(&memory_path).await.unwrap();
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(&legacy.pool)
+            .await
+            .unwrap();
+        for statement in [
+            "INSERT INTO sessions (id, name, created_at, updated_at, messages) VALUES ('old-thread', 'old name', 'old', 'old', '[]')",
+            "INSERT INTO runtime_requests (namespace, thread_id, request_id, user_message, trace_id, snapshot_fingerprint, state, created_at, updated_at) VALUES ('runtime', 'old-thread', 'old-request', 'old message', 'old-trace', 'old-snapshot', 'accepted', 'old', 'old')",
+            "ALTER TABLE sessions DROP COLUMN pinned",
+            "ALTER TABLE runtime_requests DROP COLUMN runtime_error_json",
+            "ALTER TABLE runtime_request_receipts DROP COLUMN runtime_error_json",
+            "ALTER TABLE ecc_cycles DROP COLUMN verdict",
+            "DROP INDEX idx_runtime_dependency_resource",
+            "DROP INDEX idx_runtime_dependency_unfinished_resource",
+            "CREATE INDEX idx_runtime_dependency_active_resource ON runtime_dependency_work(resource)",
+        ] {
+            sqlx::query(statement).execute(&legacy.pool).await.unwrap();
+        }
+        legacy.close().await;
+
+        let limits = claw_api::budget::StorageLimits::default();
+        let budget = crate::storage_budget::StorageBudget::new(
+            root,
+            &memory_path,
+            &graph_path,
+            &root.join("memory-backups"),
+            &root.join("graph-backups"),
+            &root.join("logs"),
+            limits,
+        )
+        .unwrap();
+        let blocker = Arc::new(PauseOnceLimiter {
+            inner: Arc::clone(&budget),
+            armed: AtomicBool::new(false),
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let vfs = claw_memory::sqlite_vfs::WalVfsDatabase::register(
+            &memory_path,
+            WalDatabase::Memory,
+            limits.wal_per_database_hard_bytes,
+        )
+        .unwrap();
+
+        for iteration in 0..2 {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(vfs.options(SqliteConnectOptions::new().filename(&memory_path)))
+                .await
+                .unwrap();
+            let limiter: Arc<dyn StorageLimiter> = blocker.clone();
+            let manager = Arc::new(
+                SessionManager::from_shared_pool(pool, &limits, limiter, Some(vfs.clone()))
+                    .await
+                    .unwrap(),
+            );
+
+            if iteration == 0 {
+                blocker.armed.store(true, Ordering::Release);
+                let waiting = {
+                    let manager = Arc::clone(&manager);
+                    tokio::spawn(async move { manager.bind_storage_limits(limits, 30).await })
+                };
+                tokio::time::timeout(Duration::from_secs(5), blocker.entered.notified())
+                    .await
+                    .expect("storage binding must reach its reservation");
+                waiting.abort();
+                assert!(waiting.await.unwrap_err().is_cancelled());
+                assert!(manager.storage.get().is_none());
+                blocker.release.notify_one();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while manager.storage.get().is_none() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the real storage binding must finish after its waiter is cancelled");
+            } else {
+                manager.bind_storage_limits(limits, 30).await.unwrap();
+            }
+            assert_eq!(manager.storage.get().unwrap().limits, limits);
+            let backup_path = root.join("memory-backups");
+            manager
+                .bind_storage_layout("graph-original", &backup_path)
+                .await
+                .unwrap();
+            assert!(matches!(
+                manager
+                    .bind_storage_layout("graph-other", &backup_path)
+                    .await,
+                Err(ClawError::Config(_))
+            ));
+            let stored_graph: String = sqlx::query_scalar(
+                "SELECT graph_database FROM runtime_storage_layout WHERE id = 1",
+            )
+            .fetch_one(&manager.pool)
+            .await
+            .unwrap();
+            assert_eq!(stored_graph, "graph-original");
+
+            let name: String =
+                sqlx::query_scalar("SELECT name FROM sessions WHERE id = 'old-thread'")
+                    .fetch_one(&manager.pool)
+                    .await
+                    .unwrap();
+            let trace: String = sqlx::query_scalar(
+                "SELECT trace_id FROM runtime_requests WHERE namespace = 'runtime' AND thread_id = 'old-thread' AND request_id = 'old-request'",
+            )
+            .fetch_one(&manager.pool)
+            .await
+            .unwrap();
+            assert_eq!(name, "old name");
+            assert_eq!(trace, "old-trace");
+            for (table, column) in [
+                ("sessions", "pinned"),
+                ("runtime_requests", "runtime_error_json"),
+                ("runtime_request_receipts", "runtime_error_json"),
+                ("ecc_cycles", "verdict"),
+            ] {
+                let count: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
+                        .bind(table)
+                        .bind(column)
+                        .fetch_one(&manager.pool)
+                        .await
+                        .unwrap();
+                assert_eq!(count, 1, "{table}.{column} must be migrated");
+            }
+            let indexes: Vec<String> = sqlx::query_scalar(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_runtime_dependency_%' ORDER BY name",
+            )
+            .fetch_all(&manager.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                indexes,
+                vec![
+                    "idx_runtime_dependency_resource".to_string(),
+                    "idx_runtime_dependency_unfinished_resource".to_string(),
+                ]
+            );
+            assert_eq!(budget.status().await.unwrap().reservations, 0);
+            manager.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_storage_binding_retains_reservation_when_settlement_fails() {
+        use claw_api::storage_budget::{
+            StorageDemand, StorageLimiter, StorageReservation, WalAllocation, WalAllocationReceipt,
+            WalDatabase,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        struct FailReceiptLimiter {
+            inner: Arc<crate::storage_budget::StorageBudget>,
+            armed: AtomicBool,
+            attempts: Arc<AtomicUsize>,
+        }
+
+        struct FailReceiptReservation {
+            inner: Box<dyn StorageReservation>,
+            attempts: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageReservation for FailReceiptReservation {
+            async fn commit(&mut self) -> Result<(), ClawError> {
+                self.inner.commit().await
+            }
+
+            async fn release(&mut self) -> Result<(), ClawError> {
+                self.inner.release().await
+            }
+
+            async fn wal_allocation(&mut self) -> Result<WalAllocation, ClawError> {
+                self.inner.wal_allocation().await
+            }
+
+            async fn commit_with_wal_receipt(
+                &mut self,
+                _receipt: &WalAllocationReceipt,
+            ) -> Result<(), ClawError> {
+                self.attempts.fetch_add(1, Ordering::AcqRel);
+                Err(ClawError::Busy {
+                    scope: "storage_accounting".to_string(),
+                    limit: 1,
+                    active: 1,
+                })
+            }
+
+            async fn release_with_wal_receipt(
+                &mut self,
+                receipt: &WalAllocationReceipt,
+            ) -> Result<(), ClawError> {
+                self.inner.release_with_wal_receipt(receipt).await
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl StorageLimiter for FailReceiptLimiter {
+            async fn reserve(
+                &self,
+                demands: &[StorageDemand],
+            ) -> Result<Box<dyn StorageReservation>, ClawError> {
+                let guard = self.inner.reserve(demands).await?;
+                if self.armed.swap(false, Ordering::AcqRel) {
+                    Ok(Box::new(FailReceiptReservation {
+                        inner: guard,
+                        attempts: Arc::clone(&self.attempts),
+                    }))
+                } else {
+                    Ok(guard)
+                }
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let memory_path = root.join("memory.sqlite3");
+        let graph_path = root.join("graph.sqlite3");
+        std::fs::File::create(&graph_path).unwrap();
+        for name in ["memory-backups", "graph-backups", "logs"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        let legacy = SessionManager::open(&memory_path).await.unwrap();
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(&legacy.pool)
+            .await
+            .unwrap();
+        legacy.close().await;
+
+        let limits = claw_api::budget::StorageLimits::default();
+        let budget = crate::storage_budget::StorageBudget::new(
+            root,
+            &memory_path,
+            &graph_path,
+            &root.join("memory-backups"),
+            &root.join("graph-backups"),
+            &root.join("logs"),
+            limits,
+        )
+        .unwrap();
+        let limiter = Arc::new(FailReceiptLimiter {
+            inner: Arc::clone(&budget),
+            armed: AtomicBool::new(false),
+            attempts: Arc::new(AtomicUsize::new(0)),
+        });
+        let vfs = claw_memory::sqlite_vfs::WalVfsDatabase::register(
+            &memory_path,
+            WalDatabase::Memory,
+            limits.wal_per_database_hard_bytes,
+        )
+        .unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(vfs.options(SqliteConnectOptions::new().filename(&memory_path)))
+            .await
+            .unwrap();
+        let binding_limiter: Arc<dyn StorageLimiter> = limiter.clone();
+        let manager = SessionManager::from_shared_pool(pool, &limits, binding_limiter, Some(vfs))
+            .await
+            .unwrap();
+
+        limiter.armed.store(true, Ordering::Release);
+        let error = manager.bind_storage_limits(limits, 30).await.unwrap_err();
+        assert!(claw_memory::sqlite::is_managed_wal_settlement_pending(
+            &error
+        ));
+        assert_eq!(limiter.attempts.load(Ordering::Acquire), 3);
+        assert!(manager.storage.get().is_none());
+        let stored: String =
+            sqlx::query_scalar("SELECT limits_json FROM runtime_storage_limits WHERE id = 1")
+                .fetch_one(&manager.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<claw_api::budget::StorageLimits>(&stored).unwrap(),
+            limits
+        );
+        assert_eq!(budget.status().await.unwrap().reservations, 1);
+        manager.close().await;
+    }
+
+    async fn retention_fixture() -> (
+        tempfile::TempDir,
+        SessionManager,
+        crate::CheckpointManager,
+        Arc<crate::SqliteCheckpointStore>,
+    ) {
+        retention_fixture_with_limits(claw_api::budget::StorageLimits::default()).await
+    }
+
+    async fn retention_fixture_with_limits(
+        limits: claw_api::budget::StorageLimits,
+    ) -> (
+        tempfile::TempDir,
+        SessionManager,
+        crate::CheckpointManager,
+        Arc<crate::SqliteCheckpointStore>,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("graph.sqlite3");
+        std::fs::File::create(&database).unwrap();
+        let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
+        let checkpoints = crate::CheckpointManager::new(&url).await.unwrap();
+        let store = Arc::new(crate::SqliteCheckpointStore::new(&url).await.unwrap());
+        let graph = Arc::new(crate::GraphRunner::new(
+            Arc::new(crate::ExecutionKernel::with_tools(
+                Vec::new(),
+                claw_tools::PolicyGate::default(),
+            )),
+            store.clone(),
+        ));
+        let backups = Arc::new(crate::StateBackupManager::new(
+            directory.path().join("memory.sqlite3"),
+            directory.path().join("backups"),
+            3,
+        ));
+        let manager = test_manager().await;
+        manager.bind_storage_limits(limits, 30).await.unwrap();
+        manager
+            .bind_retention(graph, store.clone(), backups)
+            .unwrap();
+        (directory, manager, checkpoints, store)
+    }
+
+    #[derive(Clone, Default)]
+    struct ControlledRetentionLimiter {
+        calls: Arc<AtomicUsize>,
+        reject: bool,
+        reserve_entered: Arc<tokio::sync::Notify>,
+        reserve_release: Arc<tokio::sync::Notify>,
+        commit_entered: Arc<tokio::sync::Notify>,
+        commit_release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl claw_api::storage_budget::StorageLimiter for ControlledRetentionLimiter {
+        async fn reserve(
+            &self,
+            demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>, ClawError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.reject || call != 0 {
+                return Err(ClawError::ResourceLimit("test storage limit".to_string()));
+            }
+            assert_eq!(demands.len(), 1);
+            assert_eq!(
+                demands[0].class,
+                claw_api::storage_budget::StorageClass::MemoryWalRecovery
+            );
+            assert_eq!(demands[0].bytes, 8_912_896);
+            self.reserve_entered.notify_one();
+            self.reserve_release.notified().await;
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl claw_api::storage_budget::StorageReservation for ControlledRetentionLimiter {
+        async fn commit(&mut self) -> Result<(), ClawError> {
+            self.commit_entered.notify_one();
+            self.commit_release.notified().await;
+            Ok(())
+        }
+
+        async fn release(&mut self) -> Result<(), ClawError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct EventReservationCounts {
+        reserved: AtomicUsize,
+        committed: AtomicUsize,
+        released: AtomicUsize,
+    }
+
+    #[derive(Clone)]
+    struct EventReservationLimiter(Arc<EventReservationCounts>);
+
+    #[async_trait::async_trait]
+    impl claw_api::storage_budget::StorageLimiter for EventReservationLimiter {
+        async fn reserve(
+            &self,
+            _demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>, ClawError> {
+            self.0.reserved.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl claw_api::storage_budget::StorageReservation for EventReservationLimiter {
+        async fn commit(&mut self) -> Result<(), ClawError> {
+            self.0.committed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn release(&mut self) -> Result<(), ClawError> {
+            self.0.released.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn full_outstanding_claim_rolls_back_before_returning_busy() {
+        let mgr = test_manager().await;
+        let limits = claw_api::budget::StorageLimits {
+            max_dedup_entries: 2,
+            ..Default::default()
+        };
+        mgr.bind_storage_limits(limits, 30).await.unwrap();
+        mgr.begin_request_with_agent(
+            RequestIdentity {
+                namespace: "runtime",
+                thread_id: "thread-busy",
+                request_id: "original",
+                trace_id: "original-trace",
+                snapshot_fingerprint: "sha256:original",
+            },
+            "original message",
+            "default-agent",
+            "original-run",
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO runtime_request_receipts \
+             (namespace, thread_id, request_id, payload_digest, trace_id, snapshot_fingerprint, \
+              agent_id, run_id, lifecycle_state, last_sequence, accepted_at, completed_at, expires_at) \
+             VALUES ('runtime', 'old-thread', 'old-request', 'digest', 'old-trace', 'sha256:old', \
+                     'default-agent', 'old-run', 'completed', 0, 'old', 'old', 0)",
+        )
+        .execute(&mgr.pool)
+        .await
+        .unwrap();
+        let counts = Arc::new(EventReservationCounts::default());
+        mgr.bind_storage_limiter(Arc::new(EventReservationLimiter(Arc::clone(&counts))))
+            .unwrap();
+
+        let error = mgr
+            .begin_request_with_agent_and_profile_and_input_bounded(
+                RequestIdentity {
+                    namespace: "runtime",
+                    thread_id: "thread-busy",
+                    request_id: "second",
+                    trace_id: "second-trace",
+                    snapshot_fingerprint: "sha256:second",
+                },
+                "second message",
+                "default-agent",
+                "second-run",
+                &AgentToolProfile::all(),
+                &[],
+                Some(1),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ClawError::Busy { ref scope, limit: 1, active: 1 }
+                if scope == "runtime_outstanding"
+        ));
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 1);
+        let receipts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM runtime_request_receipts WHERE request_id = 'old-request'",
+        )
+        .fetch_one(&mgr.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            receipts, 1,
+            "the transaction must restore its receipt deletion"
+        );
+        assert!(
+            mgr.get_request("runtime", "thread-busy", "second")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let replay = mgr
+            .begin_request_with_agent(
+                RequestIdentity {
+                    namespace: "runtime",
+                    thread_id: "thread-busy",
+                    request_id: "original",
+                    trace_id: "unused-new-trace",
+                    snapshot_fingerprint: "sha256:original",
+                },
+                "original message",
+                "default-agent",
+                "unused-new-run",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            replay,
+            RequestStart::Existing(record)
+                if record.trace_id == "original-trace" && record.run_id == "original-run"
+        ));
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn tool_recovery_survives_restart_and_pages_without_clearing_isolation() {
+        use crate::execution::{ToolRecoveryCheckpoint, ToolRecoveryStore};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        let manager = SessionManager::open(&path).await.unwrap();
+        for (tool_name, isolated) in [("alpha", true), ("beta", true), ("alpha", false)] {
+            manager
+                .save_tool_recovery(&ToolRecoveryCheckpoint {
+                    tool_name: tool_name.to_string(),
+                    isolated,
+                })
+                .await
+                .unwrap();
+        }
+        manager.close().await;
+        let reopened = SessionManager::open(&path).await.unwrap();
+        let first = reopened.tool_recovery_page(None, 1, 1024).await.unwrap();
+        assert_eq!(first.records.len(), 1);
+        assert_eq!(first.records[0].tool_name, "alpha");
+        assert!(first.records[0].isolated);
+        assert!(first.has_more);
+        let second = reopened
+            .tool_recovery_page(first.next_cursor.as_deref(), 1, 1024)
+            .await
+            .unwrap();
+        assert_eq!(second.records.len(), 1);
+        assert_eq!(second.records[0].tool_name, "beta");
+        assert!(second.records[0].isolated);
+        assert!(!second.has_more);
+        assert!(reopened.tool_recovery_page(None, 1, 1).await.is_err());
+        reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn dependency_capacity_preserves_uncertain_work_and_migrates_old_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        let manager = SessionManager::open(&path).await.unwrap();
+        manager
+            .bind_storage_limits(claw_api::budget::StorageLimits::default(), 30)
+            .await
+            .unwrap();
+        let budget = claw_api::budget::TaskBudget::new(
+            claw_api::budget::ResourceLimits::default(),
+            std::time::Instant::now(),
+        )
+        .unwrap()
+        .checkpoint()
+        .unwrap();
+        let owners: Vec<_> = (0..9)
+            .map(|index| crate::GraphOwner {
+                namespace: "runtime".to_string(),
+                thread_id: "thread".to_string(),
+                request_id: format!("request-{index}"),
+                trace_id: format!("trace-{index}"),
+            })
+            .collect();
+        for owner in &owners {
+            manager
+                .begin_request_with_agent_and_profile_and_input_bounded_with_budget(
+                    RequestIdentity {
+                        namespace: &owner.namespace,
+                        thread_id: &owner.thread_id,
+                        request_id: &owner.request_id,
+                        trace_id: &owner.trace_id,
+                        snapshot_fingerprint: "snapshot",
+                    },
+                    "input",
+                    "default-agent",
+                    &format!("run-{}", owner.request_id),
+                    &AgentToolProfile::all(),
+                    &[],
+                    None,
+                    &budget,
+                )
+                .await
+                .unwrap();
+        }
+        let resource = "provider:shared";
+        manager
+            .begin_dependency_work(&owners[0], "call", resource, &budget)
+            .await
+            .unwrap();
+        manager
+            .mark_dependency_uncertain(&owners[0], "call")
+            .await
+            .unwrap();
+        sqlx::query("CREATE UNIQUE INDEX idx_runtime_dependency_active_resource ON runtime_dependency_work(resource) WHERE status IN ('prepared', 'uncertain')")
+            .execute(&manager.pool)
+            .await
+            .unwrap();
+        manager.close().await;
+        drop(manager);
+
+        let first = Arc::new(SessionManager::open(&path).await.unwrap());
+        let second = Arc::new(SessionManager::open(&path).await.unwrap());
+        first
+            .bind_storage_limits(claw_api::budget::StorageLimits::default(), 30)
+            .await
+            .unwrap();
+        let (old_index,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_runtime_dependency_active_resource'",
+        )
+        .fetch_one(&first.pool)
+        .await
+        .unwrap();
+        assert_eq!(old_index, 0);
+        let retained = first
+            .dependency_work_for_resource(resource)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.owner, owners[0]);
+        assert!(retained.uncertain);
+        for owner in owners.iter().take(7).skip(1) {
+            first
+                .begin_dependency_work(owner, "call", resource, &budget)
+                .await
+                .unwrap();
+        }
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let mut tasks = Vec::new();
+        for (manager, owner) in [
+            (Arc::clone(&first), owners[7].clone()),
+            (Arc::clone(&second), owners[8].clone()),
+        ] {
+            let barrier = Arc::clone(&barrier);
+            let budget = budget.clone();
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let result = manager
+                    .begin_dependency_work(&owner, "call", resource, &budget)
+                    .await;
+                (owner, result)
+            }));
+        }
+        barrier.wait().await;
+        let mut blocked = None;
+        let mut accepted = 0;
+        for task in tasks {
+            let (owner, result) = task.await.unwrap();
+            match result {
+                Ok(()) => accepted += 1,
+                Err(ClawError::Busy {
+                    scope,
+                    limit,
+                    active,
+                }) => {
+                    assert_eq!(scope, "dependency_resource");
+                    assert_eq!((limit, active), (8, 8));
+                    blocked = Some(owner);
+                }
+                Err(error) => panic!("unexpected dependency reservation error: {error}"),
+            }
+        }
+        assert_eq!(accepted, 1);
+        let blocked = blocked.expect("one reservation must hit the limit");
+        first
+            .complete_dependency_work(&owners[1], "call")
+            .await
+            .unwrap();
+        assert!(matches!(
+            first.begin_dependency_work(&owners[1], "call", resource, &budget).await,
+            Err(ClawError::Busy { ref scope, .. }) if scope == "dependency_call"
+        ));
+        first
+            .begin_dependency_work(&blocked, "call", resource, &budget)
+            .await
+            .unwrap();
+        let (active, uncertain): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), SUM(CASE WHEN status = 'uncertain' THEN 1 ELSE 0 END) FROM runtime_dependency_work WHERE resource = ? AND status != 'completed'",
+        )
+        .bind(resource)
+        .fetch_one(&first.pool)
+        .await
+        .unwrap();
+        assert_eq!((active, uncertain), (8, 1));
+
+        let mut limited_budget = budget.clone();
+        limited_budget.limits.active_tasks = 2;
+        for index in 0..3 {
+            let owner = crate::GraphOwner {
+                namespace: "runtime".to_string(),
+                thread_id: "thread".to_string(),
+                request_id: format!("limited-{index}"),
+                trace_id: format!("limited-trace-{index}"),
+            };
+            first
+                .begin_request_with_agent_and_profile_and_input_bounded_with_budget(
+                    RequestIdentity {
+                        namespace: &owner.namespace,
+                        thread_id: &owner.thread_id,
+                        request_id: &owner.request_id,
+                        trace_id: &owner.trace_id,
+                        snapshot_fingerprint: "snapshot",
+                    },
+                    "input",
+                    "default-agent",
+                    &format!("run-{}", owner.request_id),
+                    &AgentToolProfile::all(),
+                    &[],
+                    None,
+                    &limited_budget,
+                )
+                .await
+                .unwrap();
+            let result = first
+                .begin_dependency_work(&owner, "call", "provider:limited", &limited_budget)
+                .await;
+            if index < 2 {
+                result.unwrap();
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ClawError::Busy { ref scope, limit: 2, active: 2 })
+                        if scope == "dependency_resource"
+                ));
+            }
+        }
+        first.close().await;
+        second.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_event_reason_survives_reopening_the_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        let manager = SessionManager::open(&path).await.unwrap();
+        manager
+            .begin_request_with_agent(
+                RequestIdentity {
+                    namespace: "runtime",
+                    thread_id: "thread",
+                    request_id: "request",
+                    trace_id: "trace",
+                    snapshot_fingerprint: "snapshot",
+                },
+                "input",
+                "default-agent",
+                "run",
+            )
+            .await
+            .unwrap();
+        let error = RuntimeErrorInfo {
+            code: "busy".to_string(),
+            message: "runtime is busy (storage_accounting: 1/1)".to_string(),
+            retryable: true,
+            recovery_required: false,
+            audit_reference: None,
+        };
+        let event = RuntimeEvent {
+            thread_id: "thread".to_string(),
+            request_id: "request".to_string(),
+            trace_id: "trace".to_string(),
+            run_id: Some("run".to_string()),
+            agent_id: Some("default-agent".to_string()),
+            sequence: 1,
+            snapshot_fingerprint: "snapshot".to_string(),
+            state: RunLifecycleState::Failed,
+            kind: RuntimeEventKind::Failed {
+                error: error.clone(),
+            },
+        };
+        manager
+            .persist_runtime_event(
+                "runtime",
+                RuntimeEventPersistence {
+                    event: &event,
+                    messages: &[],
+                    recovery_action: None,
+                    ack_required: false,
+                    ecc: None,
+                },
+            )
+            .await
+            .unwrap();
+        manager.close().await;
+        drop(manager);
+        let reopened = SessionManager::open(&path).await.unwrap();
+        let by_request = reopened
+            .get_request("runtime", "thread", "request")
+            .await
+            .unwrap()
+            .unwrap();
+        let by_run = reopened
+            .get_request_by_run("runtime", "run")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_request.error, Some(error.clone()));
+        assert_eq!(by_run.error, Some(error));
+        reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn persisted_request_budget_cannot_clear_read_only() {
+        let manager = test_manager().await;
+        manager
+            .bind_storage_limits(claw_api::budget::StorageLimits::default(), 30)
+            .await
+            .unwrap();
+        let budget = claw_api::budget::TaskBudget::new(
+            claw_api::budget::ResourceLimits::default(),
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        budget.restrict_to_read_only();
+        let checkpoint = budget.checkpoint().unwrap();
+        manager
+            .begin_request_with_agent_and_profile_and_input_bounded_with_budget(
+                RequestIdentity {
+                    namespace: "runtime",
+                    thread_id: "thread",
+                    request_id: "request",
+                    trace_id: "trace",
+                    snapshot_fingerprint: "snapshot",
+                },
+                "request",
+                "default-agent",
+                "run",
+                &AgentToolProfile::all(),
+                &[],
+                None,
+                &checkpoint,
+            )
+            .await
+            .unwrap();
+        let mut relaxed = checkpoint.clone();
+        relaxed.read_only = false;
+        assert!(
+            manager
+                .update_request_budget("runtime", "thread", "request", &relaxed)
+                .await
+                .is_err()
+        );
+        let stored = manager
+            .get_request("runtime", "thread", "request")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.budget.unwrap().read_only);
+        manager.close().await;
+    }
+
+    pub(super) async fn retention_completed_request(
+        manager: &SessionManager,
+        index: usize,
+    ) -> crate::GraphOwner {
+        let owner = crate::GraphOwner {
+            namespace: "runtime".to_string(),
+            thread_id: format!("thread-{index}"),
+            request_id: format!("request-{index}"),
+            trace_id: format!("trace-{index}"),
+        };
+        manager
+            .begin_request_with_agent(
+                RequestIdentity {
+                    namespace: &owner.namespace,
+                    thread_id: &owner.thread_id,
+                    request_id: &owner.request_id,
+                    trace_id: &owner.trace_id,
+                    snapshot_fingerprint: "snapshot",
+                },
+                "request",
+                "default-agent",
+                &format!("agent:{}", owner.trace_id),
+            )
+            .await
+            .unwrap();
+        manager
+            .update_request_lifecycle(RequestLifecycleUpdate {
+                namespace: &owner.namespace,
+                thread_id: &owner.thread_id,
+                request_id: &owner.request_id,
+                lifecycle_state: RunLifecycleState::Completed,
+                sequence: 1,
+                messages: &[],
+                ack_required: false,
+                recovery_action: None,
+            })
+            .await
+            .unwrap();
+        owner
+    }
+
+    pub(super) async fn retention_graph(
+        store: &crate::SqliteCheckpointStore,
+        owner: &crate::GraphOwner,
+        phase: crate::ToolActionPhase,
+    ) -> String {
+        use crate::CheckpointStore;
+        let run_id = format!("agent:{}:tool:call", owner.trace_id);
+        let now = chrono::Utc::now();
+        let action = claw_api::Action::new(
+            "call",
+            claw_api::ActionKind::Custom("test".to_string()),
+            "test",
+            serde_json::json!({}),
+        );
+        let checkpoint = crate::GraphCheckpoint {
+            graph_version: crate::GRAPH_VERSION,
+            run_id: run_id.clone(),
+            thread_id: owner.trace_id.clone(),
+            status: crate::RunStatus::Completed,
+            current_node: crate::NodeId::Complete,
+            sequence: 1,
+            state: crate::GraphState {
+                goal: "agent tool dispatch".to_string(),
+                action,
+                parent_namespace: Vec::new(),
+                confirmation_granted: false,
+                snapshot_fingerprint: Some("snapshot".to_string()),
+                budget: None,
+            },
+            interrupt: None,
+            updated_at: now,
+            owner: Some(owner.clone()),
+            collected: false,
+        };
+        let step = crate::GraphStep {
+            run_id: run_id.clone(),
+            sequence: 1,
+            node: crate::NodeId::Complete,
+            status: crate::RunStatus::Completed,
+            action_id: "call".to_string(),
+            idempotency_key: format!("{run_id}:call"),
+            committed: true,
+            created_at: now,
+        };
+        store.save(&checkpoint, &step, None).await.unwrap();
+        store
+            .save_action(&crate::ToolActionRecord {
+                run_id: run_id.clone(),
+                action_id: "call".to_string(),
+                tool_name: "test".to_string(),
+                idempotency_key: format!("{run_id}:call"),
+                semantics: claw_api::ToolSemantics::default(),
+                phase,
+                output: Some("ok".to_string()),
+                error: None,
+                updated_at: now,
+                recovery: None,
+            })
+            .await
+            .unwrap();
+        run_id
     }
 
     #[tokio::test]
@@ -3439,6 +7989,45 @@ mod tests {
         })
         .await
         .unwrap();
+        let before_ack = mgr
+            .delete_runtime_event_details("runtime", "compact-thread", "compact-request")
+            .await;
+        assert!(matches!(
+            before_ack,
+            Err(ClawError::Execution(ref message))
+                if message.contains("only an acknowledged completed request")
+        ));
+
+        let pending_ack = mgr
+            .get_request("runtime", "compact-thread", "compact-request")
+            .await
+            .unwrap()
+            .expect("the unacknowledged request must remain intact");
+        assert_eq!(
+            pending_ack.lifecycle_state,
+            RunLifecycleState::CompletedPendingAck
+        );
+        assert_eq!(pending_ack.last_sequence, 1);
+        assert!(pending_ack.ack_required);
+        assert_eq!(pending_ack.user_message, "a large request payload");
+        assert_eq!(pending_ack.messages, vec![sample_message("large response")]);
+
+        // The facade may receive the same ACK again after its in-memory run
+        // control has been removed. Replaying the terminal projection and
+        // compacting presentation details must leave the tombstone identity
+        // unchanged so the original request can still be replayed.
+        mgr.update_request_lifecycle(RequestLifecycleUpdate {
+            namespace: "runtime",
+            thread_id: "compact-thread",
+            request_id: "compact-request",
+            lifecycle_state: RunLifecycleState::Completed,
+            sequence: pending_ack.last_sequence,
+            messages: &[],
+            ack_required: false,
+            recovery_action: None,
+        })
+        .await
+        .unwrap();
         mgr.delete_runtime_event_details("runtime", "compact-thread", "compact-request")
             .await
             .unwrap();
@@ -3448,17 +8037,8 @@ mod tests {
             .await
             .unwrap()
             .expect("request tombstone must remain after the first ACK");
-        assert_eq!(
-            first_ack.lifecycle_state,
-            RunLifecycleState::CompletedPendingAck
-        );
-        assert_eq!(first_ack.last_sequence, 1);
-        assert!(first_ack.ack_required);
-
-        // The facade may receive the same ACK again after its in-memory run
-        // control has been removed. Replaying the terminal projection and
-        // compacting presentation details must leave the tombstone identity
-        // unchanged so the original request can still be replayed.
+        assert_eq!(first_ack.lifecycle_state, RunLifecycleState::Completed);
+        assert!(!first_ack.ack_required);
         mgr.update_request_lifecycle(RequestLifecycleUpdate {
             namespace: "runtime",
             thread_id: "compact-thread",
@@ -4057,6 +8637,9 @@ mod tests {
         .await
         .expect("recovery projection should be durable");
 
+        let counts = Arc::new(EventReservationCounts::default());
+        mgr.bind_storage_limiter(Arc::new(EventReservationLimiter(Arc::clone(&counts))))
+            .unwrap();
         for sequence in [1_u64, 3] {
             let event = RuntimeEvent {
                 thread_id: "thread-stale".to_string(),
@@ -4086,6 +8669,9 @@ mod tests {
                 "sequence {sequence} must be refused as stale, got {result:?}"
             );
         }
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 2);
 
         let record = mgr
             .get_request("runtime", "thread-stale", "request-stale")
@@ -4094,13 +8680,373 @@ mod tests {
             .unwrap();
         assert_eq!(record.last_sequence, 3);
         assert_eq!(record.lifecycle_state, RunLifecycleState::RecoveryRequired);
+        let page = mgr
+            .runtime_events_page(
+                "runtime",
+                "thread-stale",
+                "request-stale",
+                0,
+                (64, 512 * 1024),
+            )
+            .await
+            .unwrap();
         assert!(
-            mgr.runtime_events_since("runtime", "thread-stale", "request-stale", 0)
-                .await
-                .unwrap()
-                .is_empty(),
-            "a refused projection must not leave an unmarked event gap"
+            page.resync_required,
+            "the missing history requires a snapshot"
         );
+        assert!(page.events.is_empty());
+        assert_eq!(page.next_sequence, 0);
+        let persisted: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM runtime_events WHERE namespace = ? AND thread_id = ? AND request_id = ?",
+        )
+        .bind("runtime")
+        .bind("thread-stale")
+        .bind("request-stale")
+        .fetch_one(&mgr.pool)
+        .await
+        .unwrap();
+        assert_eq!(persisted.0, 0, "stale events must never enter the ledger");
+        assert!(matches!(
+            mgr.runtime_events_since("runtime", "thread-stale", "request-stale", 0)
+                .await,
+            Err(ClawError::ResourceLimit(ref message))
+                if message.contains("snapshot resynchronization")
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_event_commit_keeps_its_reservation() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+        let mgr = SessionManager::initialize(pool, None, None).await.unwrap();
+        mgr.begin_request_with_agent(
+            RequestIdentity {
+                namespace: "runtime",
+                thread_id: "thread-event-failure",
+                request_id: "request-event-failure",
+                trace_id: "trace-event-failure",
+                snapshot_fingerprint: "sha256:event-failure",
+            },
+            "event failure",
+            "default-agent",
+            "run-event-failure",
+        )
+        .await
+        .unwrap();
+        sqlx::query("CREATE TABLE test_event_parent (id INTEGER PRIMARY KEY)")
+            .execute(&mgr.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE test_event_child (parent_id INTEGER, \
+             FOREIGN KEY(parent_id) REFERENCES test_event_parent(id) \
+             DEFERRABLE INITIALLY DEFERRED)",
+        )
+        .execute(&mgr.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER test_deferred_event_failure AFTER INSERT ON runtime_events \
+             BEGIN INSERT INTO test_event_child (parent_id) VALUES (1); END",
+        )
+        .execute(&mgr.pool)
+        .await
+        .unwrap();
+        let counts = Arc::new(EventReservationCounts::default());
+        mgr.bind_storage_limiter(Arc::new(EventReservationLimiter(Arc::clone(&counts))))
+            .unwrap();
+        let event = RuntimeEvent {
+            thread_id: "thread-event-failure".into(),
+            request_id: "request-event-failure".into(),
+            trace_id: "trace-event-failure".into(),
+            run_id: Some("run-event-failure".into()),
+            agent_id: Some("default-agent".into()),
+            sequence: 1,
+            snapshot_fingerprint: "sha256:event-failure".into(),
+            state: RunLifecycleState::Running,
+            kind: RuntimeEventKind::Accepted,
+        };
+
+        let error = mgr
+            .persist_runtime_event(
+                "runtime",
+                RuntimeEventPersistence {
+                    event: &event,
+                    messages: &[],
+                    recovery_action: None,
+                    ack_required: false,
+                    ecc: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            &error,
+            ClawError::Execution(message)
+                if message.contains("write outcome is uncertain")
+                    && message.to_ascii_lowercase().contains("foreign key")
+        ));
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn runtime_event_cannot_advance_a_different_trace() {
+        let mgr = test_manager().await;
+        mgr.begin_request_with_agent(
+            RequestIdentity {
+                namespace: "runtime",
+                thread_id: "thread-trace-check",
+                request_id: "request-trace-check",
+                trace_id: "original-trace",
+                snapshot_fingerprint: "sha256:trace-check",
+            },
+            "trace check",
+            "default-agent",
+            "original-run",
+        )
+        .await
+        .unwrap();
+        let counts = Arc::new(EventReservationCounts::default());
+        mgr.bind_storage_limiter(Arc::new(EventReservationLimiter(Arc::clone(&counts))))
+            .unwrap();
+        let mut event = RuntimeEvent {
+            thread_id: "thread-trace-check".into(),
+            request_id: "request-trace-check".into(),
+            trace_id: "other-trace".into(),
+            run_id: Some("original-run".into()),
+            agent_id: Some("default-agent".into()),
+            sequence: 1,
+            snapshot_fingerprint: "sha256:trace-check".into(),
+            state: RunLifecycleState::Running,
+            kind: RuntimeEventKind::Accepted,
+        };
+
+        let error = mgr
+            .persist_runtime_event(
+                "runtime",
+                RuntimeEventPersistence {
+                    event: &event,
+                    messages: &[],
+                    recovery_action: None,
+                    ack_required: false,
+                    ecc: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            &error,
+            ClawError::Execution(message) if message.contains("trace mismatch")
+        ));
+        let request = mgr
+            .get_request("runtime", "thread-trace-check", "request-trace-check")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.trace_id, "original-trace");
+        assert_eq!(request.last_sequence, 0);
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runtime_events")
+            .fetch_one(&mgr.pool)
+            .await
+            .unwrap();
+        assert_eq!(events, 0);
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 1);
+
+        event.trace_id = "original-trace".into();
+        mgr.persist_runtime_event(
+            "runtime",
+            RuntimeEventPersistence {
+                event: &event,
+                messages: &[],
+                recovery_action: None,
+                ack_required: false,
+                ecc: None,
+            },
+        )
+        .await
+        .unwrap();
+        let request = mgr
+            .get_request("runtime", "thread-trace-check", "request-trace-check")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.last_sequence, 1);
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_update_requires_the_original_trace_when_supplied() {
+        let mgr = test_manager().await;
+        mgr.begin_request_with_agent(
+            RequestIdentity {
+                namespace: "runtime",
+                thread_id: "thread-lifecycle-trace",
+                request_id: "request-lifecycle-trace",
+                trace_id: "original-trace",
+                snapshot_fingerprint: "sha256:lifecycle-trace",
+            },
+            "lifecycle trace check",
+            "default-agent",
+            "original-run",
+        )
+        .await
+        .unwrap();
+        let update = RequestLifecycleUpdate {
+            namespace: "runtime",
+            thread_id: "thread-lifecycle-trace",
+            request_id: "request-lifecycle-trace",
+            lifecycle_state: RunLifecycleState::Running,
+            sequence: 1,
+            messages: &[],
+            ack_required: false,
+            recovery_action: None,
+        };
+
+        let error = mgr
+            .update_request_lifecycle_for_trace(update, "other-trace")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            &error,
+            ClawError::Execution(message) if message.contains("trace mismatch")
+        ));
+        let original = mgr
+            .get_request(
+                "runtime",
+                "thread-lifecycle-trace",
+                "request-lifecycle-trace",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.trace_id, "original-trace");
+        assert_eq!(original.last_sequence, 0);
+
+        let updated = mgr
+            .update_request_lifecycle_for_trace(update, "original-trace")
+            .await
+            .unwrap();
+        assert_eq!(updated.trace_id, "original-trace");
+        assert_eq!(updated.last_sequence, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelling_blocked_event_write_keeps_its_reservation() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mgr = SessionManager::initialize(pool, None, None).await.unwrap();
+        mgr.begin_request_with_agent(
+            RequestIdentity {
+                namespace: "runtime",
+                thread_id: "thread-blocked-event",
+                request_id: "request-blocked-event",
+                trace_id: "trace-blocked-event",
+                snapshot_fingerprint: "sha256:blocked-event",
+            },
+            "blocked event",
+            "default-agent",
+            "run-blocked-event",
+        )
+        .await
+        .unwrap();
+        let mut connection = mgr.pool.acquire().await.unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let entered = std::sync::atomic::AtomicBool::new(false);
+        {
+            let mut handle = connection.lock_handle().await.unwrap();
+            handle
+                .create_collation("__claw_test_event_hold", move |left, right| {
+                    if !entered.swap(true, Ordering::SeqCst) {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv();
+                    }
+                    left.cmp(right)
+                })
+                .unwrap();
+        }
+        sqlx::query(
+            "CREATE TRIGGER test_hold_event BEFORE INSERT ON runtime_events \
+             WHEN NEW.event COLLATE __claw_test_event_hold < 'z' BEGIN SELECT 1; END",
+        )
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        drop(connection);
+        let counts = Arc::new(EventReservationCounts::default());
+        mgr.bind_storage_limiter(Arc::new(EventReservationLimiter(Arc::clone(&counts))))
+            .unwrap();
+        let mgr = Arc::new(mgr);
+        let writer = Arc::clone(&mgr);
+        let task = tokio::spawn(async move {
+            let event = RuntimeEvent {
+                thread_id: "thread-blocked-event".into(),
+                request_id: "request-blocked-event".into(),
+                trace_id: "trace-blocked-event".into(),
+                run_id: Some("run-blocked-event".into()),
+                agent_id: Some("default-agent".into()),
+                sequence: 1,
+                snapshot_fingerprint: "sha256:blocked-event".into(),
+                state: RunLifecycleState::Running,
+                kind: RuntimeEventKind::Accepted,
+            };
+            writer
+                .persist_runtime_event(
+                    "runtime",
+                    RuntimeEventPersistence {
+                        event: &event,
+                        messages: &[],
+                        recovery_action: None,
+                        ack_required: false,
+                        ecc: None,
+                    },
+                )
+                .await
+        });
+        let entered =
+            tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
+                .await
+                .unwrap();
+        if let Err(error) = entered {
+            let _ = release_tx.send(());
+            task.abort();
+            panic!("SQLite event writer did not enter the held operation: {error}");
+        }
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 0);
+        release_tx.send(()).unwrap();
+        let persisted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runtime_events")
+            .fetch_one(&mgr.pool)
+            .await
+            .unwrap();
+        assert_eq!(persisted, 0);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -4430,6 +9376,28 @@ mod tests {
     #[tokio::test]
     async fn retention_keeps_escalated_ecc_cycle_and_ages_out_the_rest() {
         let mgr = test_manager().await;
+        mgr.bind_storage_limits(claw_api::budget::StorageLimits::default(), 30)
+            .await
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("graph.sqlite3");
+        std::fs::File::create(&database).unwrap();
+        let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
+        let checkpoints = crate::CheckpointManager::new(&url).await.unwrap();
+        let store = Arc::new(crate::SqliteCheckpointStore::new(&url).await.unwrap());
+        let graph = Arc::new(crate::GraphRunner::new(
+            Arc::new(crate::ExecutionKernel::with_tools(
+                Vec::new(),
+                claw_tools::PolicyGate::default(),
+            )),
+            store.clone(),
+        ));
+        let backups = Arc::new(crate::StateBackupManager::new(
+            directory.path().join("memory.sqlite3"),
+            directory.path().join("backups"),
+            3,
+        ));
+        mgr.bind_retention(graph, store.clone(), backups).unwrap();
         let mut escalated = sample_ecc_cycle("run-escalated", false);
         escalated.request_id = "request-escalated".to_string();
         // Same production shape (no candidate reference -> not_required), only the
@@ -4534,5 +9502,1109 @@ mod tests {
             vec!["run-escalated".to_string()],
             "retention must still delete the resolved run's request row"
         );
+        mgr.close().await;
+        store.close().await;
+        checkpoints.close().await;
+    }
+
+    #[tokio::test]
+    async fn retention_gate_precedes_and_outlives_reservation() {
+        let (_directory, manager, checkpoints, store) = retention_fixture().await;
+        let collectable = retention_completed_request(&manager, 0).await;
+        let pending_ack = retention_completed_request(&manager, 1).await;
+        sqlx::query(
+            "UPDATE runtime_requests SET lifecycle_state = 'completed_pending_ack', ack_required = 1 WHERE thread_id = ? AND request_id = ?",
+        )
+        .bind(&pending_ack.thread_id)
+        .bind(&pending_ack.request_id)
+        .execute(&manager.pool)
+        .await
+        .unwrap();
+
+        let manager = Arc::new(manager);
+        let limiter = Arc::new(ControlledRetentionLimiter::default());
+        manager.bind_storage_limiter(limiter.clone()).unwrap();
+        let first_manager = Arc::clone(&manager);
+        let first = tokio::spawn(async move {
+            first_manager
+                .maintain_runtime_retention_report("runtime", 30, 0, None)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), limiter.reserve_entered.notified())
+            .await
+            .expect("first cleanup must reach the reservation");
+        let operation_during_reservation = store.try_collection_lock().await.unwrap();
+        let collection_free_during_reservation = operation_during_reservation.is_some();
+        drop(operation_during_reservation);
+        let during_reservation = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.maintain_runtime_retention_report("runtime", 30, 0, None),
+        )
+        .await
+        .expect("a concurrent cleanup must not wait");
+        limiter.reserve_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), limiter.commit_entered.notified())
+            .await
+            .expect("first cleanup must reach reservation settlement");
+        let operation_during_commit = store.try_collection_lock().await.unwrap();
+        let collection_free_during_commit = operation_during_commit.is_some();
+        drop(operation_during_commit);
+        let during_commit = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.maintain_runtime_retention_report("runtime", 30, 0, None),
+        )
+        .await
+        .expect("a concurrent cleanup must not wait for settlement");
+        limiter.commit_release.notify_one();
+        let first = first.await.unwrap().unwrap();
+
+        assert!(
+            collection_free_during_reservation,
+            "collection lock must not be held while reserving storage"
+        );
+        assert!(
+            collection_free_during_commit,
+            "collection lock must not be held while settling storage"
+        );
+        assert!(matches!(during_reservation, Ok(outcome) if outcome.busy));
+        assert!(matches!(during_commit, Ok(outcome) if outcome.busy));
+        assert_eq!(limiter.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first.deleted, 1);
+        let remaining: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT thread_id, ack_required FROM runtime_requests WHERE namespace = 'runtime' ORDER BY thread_id",
+        )
+        .fetch_all(&manager.pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining, vec![(pending_ack.thread_id, 1)]);
+        assert!(
+            manager
+                .get_request(
+                    &collectable.namespace,
+                    &collectable.thread_id,
+                    &collectable.request_id
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "collection must preserve the replay receipt"
+        );
+        manager.close().await;
+        store.close().await;
+        checkpoints.close().await;
+    }
+
+    #[tokio::test]
+    async fn retention_gate_rechecks_collection_after_reservation() {
+        let (_directory, manager, checkpoints, store) = retention_fixture().await;
+        let owner = retention_completed_request(&manager, 0).await;
+        let manager = Arc::new(manager);
+        let limiter = Arc::new(ControlledRetentionLimiter::default());
+        manager.bind_storage_limiter(limiter.clone()).unwrap();
+        let first_manager = Arc::clone(&manager);
+        let first = tokio::spawn(async move {
+            first_manager
+                .maintain_runtime_retention_report("runtime", 30, 0, None)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), limiter.reserve_entered.notified())
+            .await
+            .expect("cleanup must reach the reservation");
+        let competing = store.try_collection_lock().await.unwrap();
+        let collection_was_available = competing.is_some();
+        limiter.reserve_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), limiter.commit_entered.notified())
+            .await
+            .expect("reservation must be settled even when collection is busy");
+        let (remaining,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ?",
+        )
+        .bind(&owner.namespace)
+        .bind(&owner.thread_id)
+        .bind(&owner.request_id)
+        .fetch_one(&manager.pool)
+        .await
+        .unwrap();
+        limiter.commit_release.notify_one();
+        let outcome = first.await.unwrap().unwrap();
+        drop(competing);
+
+        assert!(collection_was_available);
+        assert!(outcome.busy);
+        assert_eq!(outcome.deleted, 0);
+        assert_eq!(remaining, 1, "busy collection must not delete the request");
+        assert_eq!(limiter.calls.load(Ordering::SeqCst), 1);
+        manager.close().await;
+        store.close().await;
+        checkpoints.close().await;
+    }
+
+    #[tokio::test]
+    async fn retention_gate_collection_busy_skips_reservation_and_limits_still_fail() {
+        let (_directory, manager, checkpoints, store) = retention_fixture().await;
+        let owner = retention_completed_request(&manager, 0).await;
+        let limiter = Arc::new(ControlledRetentionLimiter {
+            reject: true,
+            ..Default::default()
+        });
+        manager.bind_storage_limiter(limiter.clone()).unwrap();
+        let operation = store.try_collection_lock().await.unwrap().unwrap();
+
+        let busy = manager
+            .maintain_runtime_retention_report("runtime", 30, 0, None)
+            .await;
+        drop(operation);
+        let rejected = manager
+            .maintain_runtime_retention_report("runtime", 30, 0, None)
+            .await;
+
+        assert!(matches!(busy, Ok(outcome) if outcome.busy));
+        assert!(matches!(rejected, Err(ClawError::ResourceLimit(_))));
+        assert_eq!(limiter.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            manager
+                .get_request(&owner.namespace, &owner.thread_id, &owner.request_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        manager.close().await;
+        store.close().await;
+        checkpoints.close().await;
+    }
+
+    #[tokio::test]
+    async fn retention_gate_reuses_supplied_guard() {
+        let (_directory, manager, checkpoints, store) = retention_fixture().await;
+        retention_completed_request(&manager, 0).await;
+        let guard = manager
+            .retention
+            .get()
+            .unwrap()
+            .maintenance
+            .try_start()
+            .await
+            .unwrap()
+            .unwrap();
+        let outcome = manager
+            .maintain_runtime_retention_guarded("runtime", 30, 0, guard.clone())
+            .await
+            .unwrap();
+        assert!(!outcome.busy);
+        assert_eq!(outcome.deleted, 1);
+        drop(guard);
+        manager.close().await;
+        store.close().await;
+        checkpoints.close().await;
+    }
+
+    #[tokio::test]
+    async fn retention_bounds_acknowledged_graphs_with_the_request_rows() {
+        use crate::CheckpointStore;
+        let (_directory, manager, checkpoints, store) = retention_fixture().await;
+        let mut runs = Vec::new();
+        for index in 0..8 {
+            let owner = retention_completed_request(&manager, index).await;
+            let run_id = retention_graph(&store, &owner, crate::ToolActionPhase::Committed).await;
+            manager
+                .maintain_runtime_retention("runtime", 30, 2)
+                .await
+                .unwrap();
+            runs.push((owner, run_id));
+        }
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM runtime_requests")
+            .fetch_one(&manager.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        for (index, (owner, run_id)) in runs.iter().enumerate() {
+            assert_eq!(store.load(run_id).await.unwrap().is_some(), index >= 6);
+            assert_eq!(
+                store.load_action(run_id, "call").await.unwrap().is_some(),
+                index >= 6
+            );
+            assert!(
+                manager
+                    .get_request(&owner.namespace, &owner.thread_id, &owner.request_id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "collected requests must remain replayable during the deduplication window"
+            );
+        }
+        manager.close().await;
+        store.close().await;
+        checkpoints.close().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_retention_keeps_graph_locks_until_real_collection_finishes() {
+        use crate::CheckpointStore;
+        use claw_api::storage_budget::{
+            StorageDemand, StorageLimiter, StorageReservation, WalDatabase,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        struct BlockingLimiter {
+            inner: Arc<crate::storage_budget::StorageBudget>,
+            armed: AtomicBool,
+            entered: Notify,
+            release: Notify,
+            settlement_entered: Arc<Notify>,
+            settlement_release: Arc<Notify>,
+        }
+
+        struct BlockingReservation {
+            inner: Box<dyn StorageReservation>,
+            settlement_entered: Arc<Notify>,
+            settlement_release: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageReservation for BlockingReservation {
+            async fn commit(&mut self) -> Result<(), ClawError> {
+                self.inner.commit().await
+            }
+
+            async fn release(&mut self) -> Result<(), ClawError> {
+                self.inner.release().await
+            }
+
+            async fn wal_allocation(
+                &mut self,
+            ) -> Result<claw_api::storage_budget::WalAllocation, ClawError> {
+                self.inner.wal_allocation().await
+            }
+
+            async fn commit_with_wal_receipt(
+                &mut self,
+                receipt: &claw_api::storage_budget::WalAllocationReceipt,
+            ) -> Result<(), ClawError> {
+                self.settlement_entered.notify_one();
+                self.settlement_release.notified().await;
+                self.inner.commit_with_wal_receipt(receipt).await
+            }
+
+            async fn release_with_wal_receipt(
+                &mut self,
+                receipt: &claw_api::storage_budget::WalAllocationReceipt,
+            ) -> Result<(), ClawError> {
+                self.inner.release_with_wal_receipt(receipt).await
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl StorageLimiter for BlockingLimiter {
+            async fn reserve(
+                &self,
+                demands: &[StorageDemand],
+            ) -> Result<Box<dyn StorageReservation>, ClawError> {
+                let block = self.armed.swap(false, Ordering::AcqRel);
+                if block {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                let reservation = self.inner.reserve(demands).await?;
+                if block {
+                    Ok(Box::new(BlockingReservation {
+                        inner: reservation,
+                        settlement_entered: Arc::clone(&self.settlement_entered),
+                        settlement_release: Arc::clone(&self.settlement_release),
+                    }))
+                } else {
+                    Ok(reservation)
+                }
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let graph_path = root.join("graph.sqlite3");
+        let memory_path = root.join("memory.sqlite3");
+        std::fs::File::create(&graph_path).unwrap();
+        std::fs::File::create(&memory_path).unwrap();
+        for name in ["memory-backups", "graph-backups", "logs"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        let url = format!(
+            "sqlite://{}",
+            graph_path.to_string_lossy().replace('\\', "/")
+        );
+        let checkpoints = crate::CheckpointManager::new(&url).await.unwrap();
+        let legacy_store = crate::SqliteCheckpointStore::new(&url).await.unwrap();
+        let owner = crate::GraphOwner {
+            namespace: "runtime".to_string(),
+            thread_id: "thread-0".to_string(),
+            request_id: "request-0".to_string(),
+            trace_id: "trace-0".to_string(),
+        };
+        let run_id =
+            retention_graph(&legacy_store, &owner, crate::ToolActionPhase::Committed).await;
+        legacy_store.close().await;
+        checkpoints.close().await;
+
+        let limits = claw_api::budget::StorageLimits::default();
+        let budget = crate::storage_budget::StorageBudget::new(
+            root,
+            &memory_path,
+            &graph_path,
+            &root.join("memory-backups"),
+            &root.join("graph-backups"),
+            &root.join("logs"),
+            limits,
+        )
+        .unwrap();
+        let blocker = Arc::new(BlockingLimiter {
+            inner: Arc::clone(&budget),
+            armed: AtomicBool::new(false),
+            entered: Notify::new(),
+            release: Notify::new(),
+            settlement_entered: Arc::new(Notify::new()),
+            settlement_release: Arc::new(Notify::new()),
+        });
+        let vfs = claw_memory::sqlite_vfs::WalVfsDatabase::register(
+            &graph_path,
+            WalDatabase::Graph,
+            limits.wal_per_database_hard_bytes,
+        )
+        .unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(vfs.options(SqliteConnectOptions::new().filename(&graph_path)))
+            .await
+            .unwrap();
+        let limiter: Arc<dyn StorageLimiter> = blocker.clone();
+        let store = Arc::new(
+            crate::SqliteCheckpointStore::from_shared_pool(
+                pool,
+                &graph_path,
+                &limits,
+                limiter,
+                Some(vfs.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let graph = Arc::new(crate::GraphRunner::new(
+            Arc::new(crate::ExecutionKernel::with_tools(
+                Vec::new(),
+                claw_tools::PolicyGate::default(),
+            )),
+            store.clone(),
+        ));
+        let manager_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let manager = Arc::new(
+            SessionManager::initialize(manager_pool, None, None)
+                .await
+                .unwrap(),
+        );
+        manager.bind_storage_limits(limits, 30).await.unwrap();
+        manager
+            .bind_retention(
+                Arc::clone(&graph),
+                Arc::clone(&store),
+                Arc::new(crate::StateBackupManager::new(
+                    memory_path,
+                    root.join("backups"),
+                    3,
+                )),
+            )
+            .unwrap();
+        assert_eq!(retention_completed_request(&manager, 0).await, owner);
+        let prepared = serde_json::to_string(&GraphGc::Prepared {
+            store_id: store.database_identity().unwrap().to_string(),
+            run_ids: vec![run_id.clone()],
+        })
+        .unwrap();
+        sqlx::query("UPDATE runtime_requests SET graph_gc = ? WHERE thread_id = ?")
+            .bind(prepared)
+            .bind(&owner.thread_id)
+            .execute(&manager.pool)
+            .await
+            .unwrap();
+
+        let mut observer = sqlx::SqliteConnection::connect_with(
+            &vfs.options(SqliteConnectOptions::new().filename(&graph_path)),
+        )
+        .await
+        .unwrap();
+        blocker.armed.store(true, Ordering::Release);
+        let waiter = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move { manager.maintain_runtime_retention("runtime", 30, 10).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), blocker.entered.notified())
+            .await
+            .expect("graph collection must reach its real reservation");
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        let maintenance = manager.retention.get().unwrap().maintenance.clone();
+        assert!(maintenance.try_start().await.unwrap().is_none());
+        assert!(store.try_collection_lock().await.unwrap().is_none());
+        let run_ids = vec![run_id.clone()];
+        let mut run_waiter = Box::pin(graph.lock_runs(&run_ids));
+        assert!(futures::poll!(run_waiter.as_mut()).is_pending());
+
+        blocker.release.notify_one();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            blocker.settlement_entered.notified(),
+        )
+        .await
+        .expect("the real graph commit must reach receipt settlement");
+        let graph_data: Vec<u8> =
+            sqlx::query_scalar("SELECT data FROM graph_runs WHERE run_id = ?")
+                .bind(&run_id)
+                .fetch_one(&mut observer)
+                .await
+                .unwrap();
+        let graph_checkpoint: crate::GraphCheckpoint = serde_json::from_slice(&graph_data).unwrap();
+        assert!(graph_checkpoint.collected);
+        assert_eq!(budget.status().await.unwrap().reservations, 1);
+        assert!(maintenance.try_start().await.unwrap().is_none());
+        assert!(store.try_collection_lock().await.unwrap().is_none());
+        assert!(futures::poll!(run_waiter.as_mut()).is_pending());
+        blocker.settlement_release.notify_one();
+        let run_guards = tokio::time::timeout(Duration::from_secs(10), run_waiter)
+            .await
+            .expect("the run lock must release after the real graph write finishes");
+        let maintenance_guard = maintenance.try_start().await.unwrap().unwrap();
+        let operation_guard = store.try_collection_lock().await.unwrap().unwrap();
+        drop(run_guards);
+        drop(maintenance_guard);
+        drop(operation_guard);
+        let _: i64 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&manager.pool)
+            .await
+            .unwrap();
+        assert!(store.load(&run_id).await.unwrap().unwrap().collected);
+        assert_eq!(budget.status().await.unwrap().reservations, 0);
+        assert_eq!(
+            manager
+                .maintain_runtime_retention("runtime", 30, 10)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(store.load(&run_id).await.unwrap().is_none());
+        observer.close().await.unwrap();
+        manager.close().await;
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn retention_receipts_enforce_the_original_retry_window_and_capacity() {
+        let limits = claw_api::budget::StorageLimits {
+            max_dedup_entries: 2,
+            ..claw_api::budget::StorageLimits::default()
+        };
+        let (_directory, manager, checkpoints, store) = retention_fixture_with_limits(limits).await;
+        let first = retention_completed_request(&manager, 0).await;
+        let second = retention_completed_request(&manager, 1).await;
+        let (original_expiry,): (i64,) = sqlx::query_as(
+            "SELECT dedupe_expires_at FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ?",
+        )
+        .bind(&first.namespace)
+        .bind(&first.thread_id)
+        .bind(&first.request_id)
+        .fetch_one(&manager.pool)
+        .await
+        .unwrap();
+        manager
+            .set_terminal_retention_days_for_new_requests(1)
+            .unwrap();
+        assert_eq!(
+            manager
+                .maintain_runtime_retention("runtime", 30, 0)
+                .await
+                .unwrap(),
+            2
+        );
+        let (receipt_expiry,): (i64,) = sqlx::query_as(
+            "SELECT expires_at FROM runtime_request_receipts WHERE namespace = ? AND thread_id = ? AND request_id = ?",
+        )
+        .bind(&first.namespace)
+        .bind(&first.thread_id)
+        .bind(&first.request_id)
+        .fetch_one(&manager.pool)
+        .await
+        .unwrap();
+        assert_eq!(receipt_expiry, original_expiry);
+        let identity = || RequestIdentity {
+            namespace: &first.namespace,
+            thread_id: &first.thread_id,
+            request_id: &first.request_id,
+            trace_id: "new-trace-must-not-run",
+            snapshot_fingerprint: "snapshot",
+        };
+        let replay = manager
+            .begin_request_with_agent(identity(), "request", "default-agent", "new-run")
+            .await
+            .unwrap();
+        assert!(
+            matches!(replay, RequestStart::Existing(record) if record.run_id == format!("agent:{}", first.trace_id))
+        );
+        assert!(matches!(
+            manager
+                .begin_request_with_agent(identity(), "different", "default-agent", "new-run")
+                .await,
+            Err(ClawError::IdempotencyConflict { .. })
+        ));
+        let third = || RequestIdentity {
+            namespace: "runtime",
+            thread_id: "thread-2",
+            request_id: "request-2",
+            trace_id: "trace-2",
+            snapshot_fingerprint: "snapshot",
+        };
+        assert!(matches!(
+            manager
+                .begin_request_with_agent(third(), "request", "default-agent", "run-2")
+                .await,
+            Err(ClawError::ResourceLimit(_))
+        ));
+        sqlx::query("UPDATE runtime_request_receipts SET expires_at = ? WHERE namespace = ? AND thread_id = ? AND request_id = ?")
+            .bind(chrono::Utc::now().timestamp() - 1)
+            .bind(&first.namespace).bind(&first.thread_id).bind(&first.request_id)
+            .execute(&manager.pool).await.unwrap();
+        assert!(
+            manager
+                .begin_request_with_agent(identity(), "request", "default-agent", "new-run")
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            manager
+                .begin_request_with_agent(third(), "request", "default-agent", "run-2")
+                .await
+                .unwrap(),
+            RequestStart::Created(_)
+        ));
+        assert!(
+            manager
+                .get_request(&second.namespace, &second.thread_id, &second.request_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        manager.close().await;
+        store.close().await;
+        checkpoints.close().await;
+    }
+
+    #[tokio::test]
+    async fn retention_processes_no_more_than_sixteen_requests_per_batch() {
+        let (_directory, manager, checkpoints, store) = retention_fixture().await;
+        for index in 0..20 {
+            retention_completed_request(&manager, index).await;
+        }
+        assert_eq!(
+            manager
+                .maintain_runtime_retention("runtime", 30, 0)
+                .await
+                .unwrap(),
+            16
+        );
+        assert_eq!(
+            manager
+                .maintain_runtime_retention("runtime", 30, 0)
+                .await
+                .unwrap(),
+            4
+        );
+        manager.close().await;
+        store.close().await;
+        checkpoints.close().await;
+    }
+
+    #[tokio::test]
+    async fn retention_recovers_committed_collection_and_refuses_missing_prepared_graph() {
+        use crate::CheckpointStore;
+        let (_directory, manager, checkpoints, store) = retention_fixture().await;
+        let before_graph_commit = retention_completed_request(&manager, 0).await;
+        let before_id = retention_graph(
+            &store,
+            &before_graph_commit,
+            crate::ToolActionPhase::Committed,
+        )
+        .await;
+        let prepared = serde_json::to_string(&GraphGc::Prepared {
+            store_id: store.database_identity().unwrap().to_string(),
+            run_ids: vec![before_id.clone()],
+        })
+        .unwrap();
+        sqlx::query("UPDATE runtime_requests SET graph_gc = ? WHERE thread_id = ?")
+            .bind(prepared)
+            .bind(&before_graph_commit.thread_id)
+            .execute(&manager.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .maintain_runtime_retention("runtime", 30, 10)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(store.load(&before_id).await.unwrap().is_none());
+        let owner = retention_completed_request(&manager, 1).await;
+        let run_id = retention_graph(&store, &owner, crate::ToolActionPhase::Committed).await;
+        let run_ids = vec![run_id.clone()];
+        let prepared = serde_json::to_string(&GraphGc::Prepared {
+            store_id: store.database_identity().unwrap().to_string(),
+            run_ids: run_ids.clone(),
+        })
+        .unwrap();
+        sqlx::query("UPDATE runtime_requests SET graph_gc = ? WHERE thread_id = ?")
+            .bind(prepared)
+            .bind(&owner.thread_id)
+            .execute(&manager.pool)
+            .await
+            .unwrap();
+        store.collect_owned_runs(&owner, &run_ids).await.unwrap();
+        assert!(store.load(&run_id).await.unwrap().unwrap().collected);
+        assert_eq!(
+            manager
+                .maintain_runtime_retention("runtime", 30, 10)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(store.load(&run_id).await.unwrap().is_none());
+        assert!(
+            manager
+                .get_request(&owner.namespace, &owner.thread_id, &owner.request_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "collected details must leave a replay receipt"
+        );
+
+        let already_purged = retention_completed_request(&manager, 2).await;
+        let purged_id =
+            retention_graph(&store, &already_purged, crate::ToolActionPhase::Committed).await;
+        let purged_ids = vec![purged_id.clone()];
+        store
+            .collect_owned_runs(&already_purged, &purged_ids)
+            .await
+            .unwrap();
+        let collected = serde_json::to_string(&GraphGc::Collected {
+            store_id: store.database_identity().unwrap().to_string(),
+            run_ids: purged_ids.clone(),
+        })
+        .unwrap();
+        sqlx::query("UPDATE runtime_requests SET graph_gc = ? WHERE thread_id = ?")
+            .bind(collected)
+            .bind(&already_purged.thread_id)
+            .execute(&manager.pool)
+            .await
+            .unwrap();
+        store
+            .purge_collected_runs(&already_purged, &purged_ids)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .maintain_runtime_retention("runtime", 30, 10)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            manager
+                .get_request(
+                    &already_purged.namespace,
+                    &already_purged.thread_id,
+                    &already_purged.request_id
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "already purged graphs must leave a replay receipt"
+        );
+
+        let before_purge = retention_completed_request(&manager, 8).await;
+        let before_purge_id =
+            retention_graph(&store, &before_purge, crate::ToolActionPhase::Committed).await;
+        let before_purge_ids = vec![before_purge_id.clone()];
+        store
+            .collect_owned_runs(&before_purge, &before_purge_ids)
+            .await
+            .unwrap();
+        let collected = serde_json::to_string(&GraphGc::Collected {
+            store_id: store.database_identity().unwrap().to_string(),
+            run_ids: before_purge_ids,
+        })
+        .unwrap();
+        sqlx::query("UPDATE runtime_requests SET graph_gc = ? WHERE thread_id = ?")
+            .bind(collected)
+            .bind(&before_purge.thread_id)
+            .execute(&manager.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .maintain_runtime_retention("runtime", 30, 10)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(store.load(&before_purge_id).await.unwrap().is_none());
+
+        let missing = retention_completed_request(&manager, 3).await;
+        let missing_id = format!("agent:{}:tool:missing", missing.trace_id);
+        let prepared = serde_json::to_string(&GraphGc::Prepared {
+            store_id: store.database_identity().unwrap().to_string(),
+            run_ids: vec![missing_id],
+        })
+        .unwrap();
+        sqlx::query("UPDATE runtime_requests SET graph_gc = ? WHERE thread_id = ?")
+            .bind(prepared)
+            .bind(&missing.thread_id)
+            .execute(&manager.pool)
+            .await
+            .unwrap();
+        assert!(
+            manager
+                .maintain_runtime_retention("runtime", 30, 10)
+                .await
+                .is_err()
+        );
+        assert!(
+            manager
+                .get_request(&missing.namespace, &missing.thread_id, &missing.request_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        manager.close().await;
+        store.close().await;
+        checkpoints.close().await;
+    }
+
+    #[tokio::test]
+    async fn retention_preserves_uncertain_graph_actions() {
+        use crate::CheckpointStore;
+        let (_directory, manager, checkpoints, store) = retention_fixture().await;
+        let owner = retention_completed_request(&manager, 3).await;
+        let run_id = retention_graph(&store, &owner, crate::ToolActionPhase::Uncertain).await;
+        assert!(
+            manager
+                .maintain_runtime_retention("runtime", 0, 0)
+                .await
+                .is_err()
+        );
+        assert!(
+            manager
+                .get_request(&owner.namespace, &owner.thread_id, &owner.request_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .load_action(&run_id, "call")
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            crate::ToolActionPhase::Uncertain
+        );
+        manager.close().await;
+        store.close().await;
+        checkpoints.close().await;
+    }
+
+    #[tokio::test]
+    async fn retention_preserves_legacy_graphs_and_rejects_owner_changes() {
+        use crate::CheckpointStore;
+        let (directory, manager, checkpoints, store) = retention_fixture().await;
+        let owner = retention_completed_request(&manager, 4).await;
+        let run_id = retention_graph(&store, &owner, crate::ToolActionPhase::Committed).await;
+        let mut checkpoint = store.load(&run_id).await.unwrap().unwrap();
+        checkpoint.owner.as_mut().unwrap().request_id = "other-request".to_string();
+        let step = crate::GraphStep {
+            run_id: run_id.clone(),
+            sequence: checkpoint.sequence,
+            node: checkpoint.current_node,
+            status: checkpoint.status,
+            action_id: "call".to_string(),
+            idempotency_key: format!("{run_id}:call"),
+            committed: true,
+            created_at: chrono::Utc::now(),
+        };
+        assert!(store.save(&checkpoint, &step, None).await.is_err());
+        assert_eq!(
+            store.load(&run_id).await.unwrap().unwrap().owner,
+            Some(owner.clone())
+        );
+
+        checkpoint.owner = None;
+        let url = format!(
+            "sqlite://{}",
+            directory
+                .path()
+                .join("graph.sqlite3")
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
+        let mut connection = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        sqlx::query("UPDATE graph_runs SET owner_namespace = NULL, owner_trace_id = NULL, data = ? WHERE run_id = ?")
+            .bind(serde_json::to_vec(&checkpoint).unwrap()).bind(&run_id).execute(&mut connection).await.unwrap();
+        connection.close().await.unwrap();
+        sqlx::query("UPDATE runtime_requests SET graph_gc = NULL WHERE thread_id = ?")
+            .bind(&owner.thread_id)
+            .execute(&manager.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .maintain_runtime_retention("runtime", 0, 0)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(store.load(&run_id).await.unwrap().unwrap().owner.is_none());
+        assert!(
+            manager
+                .get_request(&owner.namespace, &owner.thread_id, &owner.request_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        manager.close().await;
+        store.close().await;
+        checkpoints.close().await;
+    }
+
+    #[tokio::test]
+    async fn retention_preserves_a_request_needed_by_a_memory_backup() {
+        use crate::CheckpointStore;
+        let directory = tempfile::tempdir().unwrap();
+        let graph_path = directory.path().join("graph.sqlite3");
+        let memory_path = directory.path().join("memory.sqlite3");
+        std::fs::File::create(&graph_path).unwrap();
+        let url = format!(
+            "sqlite://{}",
+            graph_path.to_string_lossy().replace('\\', "/")
+        );
+        let checkpoints = crate::CheckpointManager::new(&url).await.unwrap();
+        let store = Arc::new(crate::SqliteCheckpointStore::new(&url).await.unwrap());
+        let graph = Arc::new(crate::GraphRunner::new(
+            Arc::new(crate::ExecutionKernel::with_tools(
+                Vec::new(),
+                claw_tools::PolicyGate::default(),
+            )),
+            store.clone(),
+        ));
+        let backup_dir = directory.path().join("backups");
+        std::fs::create_dir(&backup_dir).unwrap();
+        let backup_dir = std::fs::canonicalize(backup_dir).unwrap();
+        let backups = Arc::new(crate::StateBackupManager::new(
+            memory_path.clone(),
+            backup_dir.clone(),
+            3,
+        ));
+        let memory = claw_memory::SqliteMemory::open(&memory_path, 1)
+            .await
+            .unwrap();
+        let manager = SessionManager::open(&memory_path).await.unwrap();
+        manager
+            .bind_storage_limits(claw_api::budget::StorageLimits::default(), 30)
+            .await
+            .unwrap();
+        manager
+            .bind_storage_layout(store.database_identity().unwrap(), &backup_dir)
+            .await
+            .unwrap();
+        manager
+            .bind_retention(graph, store.clone(), backups.clone())
+            .unwrap();
+        let owner = crate::GraphOwner {
+            namespace: "runtime".to_string(),
+            thread_id: "backup-thread".to_string(),
+            request_id: "backup-request".to_string(),
+            trace_id: "backup-trace".to_string(),
+        };
+        manager
+            .begin_request_with_agent(
+                RequestIdentity {
+                    namespace: &owner.namespace,
+                    thread_id: &owner.thread_id,
+                    request_id: &owner.request_id,
+                    trace_id: &owner.trace_id,
+                    snapshot_fingerprint: "snapshot",
+                },
+                "request",
+                "default-agent",
+                &format!("agent:{}", owner.trace_id),
+            )
+            .await
+            .unwrap();
+        backups.create(&memory).await.unwrap();
+        backups
+            .verify_memory_restore_layout(store.database_identity().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            backups
+                .verify_memory_restore_layout("another-graph")
+                .await
+                .is_err()
+        );
+        manager
+            .update_request_lifecycle(RequestLifecycleUpdate {
+                namespace: &owner.namespace,
+                thread_id: &owner.thread_id,
+                request_id: &owner.request_id,
+                lifecycle_state: RunLifecycleState::Completed,
+                sequence: 1,
+                messages: &[],
+                ack_required: false,
+                recovery_action: None,
+            })
+            .await
+            .unwrap();
+        let run_id = retention_graph(&store, &owner, crate::ToolActionPhase::Committed).await;
+        assert_eq!(
+            manager
+                .maintain_runtime_retention("runtime", 0, 0)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            manager
+                .get_request(&owner.namespace, &owner.thread_id, &owner.request_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.load(&run_id).await.unwrap().is_some());
+        manager.close().await;
+        memory.close().await;
+        store.close().await;
+        checkpoints.close().await;
+    }
+
+    #[tokio::test]
+    async fn retention_never_claims_a_request_from_another_graph_database() {
+        use crate::CheckpointStore;
+        let directory = tempfile::tempdir().unwrap();
+        let graph_a = directory.path().join("graph-a.sqlite3");
+        let graph_b = directory.path().join("graph-b.sqlite3");
+        let memory_path = directory.path().join("shared-memory.sqlite3");
+        std::fs::File::create(&graph_a).unwrap();
+        std::fs::File::create(&graph_b).unwrap();
+        let url_a = format!("sqlite://{}", graph_a.to_string_lossy().replace('\\', "/"));
+        let url_b = format!("sqlite://{}", graph_b.to_string_lossy().replace('\\', "/"));
+        let checkpoints_a = crate::CheckpointManager::new(&url_a).await.unwrap();
+        let checkpoints_b = crate::CheckpointManager::new(&url_b).await.unwrap();
+        let store_a = Arc::new(crate::SqliteCheckpointStore::new(&url_a).await.unwrap());
+        let store_b = Arc::new(crate::SqliteCheckpointStore::new(&url_b).await.unwrap());
+        let manager_a = SessionManager::open(&memory_path).await.unwrap();
+        let manager_b = SessionManager::open(&memory_path).await.unwrap();
+        for (manager, store, name) in [
+            (&manager_a, &store_a, "backups-a"),
+            (&manager_b, &store_b, "backups-b"),
+        ] {
+            manager
+                .bind_storage_limits(claw_api::budget::StorageLimits::default(), 30)
+                .await
+                .unwrap();
+            let graph = Arc::new(crate::GraphRunner::new(
+                Arc::new(crate::ExecutionKernel::with_tools(
+                    Vec::new(),
+                    claw_tools::PolicyGate::default(),
+                )),
+                store.clone(),
+            ));
+            let backups = Arc::new(crate::StateBackupManager::new(
+                memory_path.clone(),
+                directory.path().join(name),
+                3,
+            ));
+            manager
+                .bind_retention(graph, store.clone(), backups)
+                .unwrap();
+        }
+        let owner = retention_completed_request(&manager_b, 7).await;
+        let run_id = retention_graph(&store_b, &owner, crate::ToolActionPhase::Committed).await;
+        assert_eq!(
+            manager_a
+                .maintain_runtime_retention("runtime", 0, 0)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            manager_b
+                .get_request(&owner.namespace, &owner.thread_id, &owner.request_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(store_b.load(&run_id).await.unwrap().is_some());
+        assert_eq!(
+            manager_b
+                .maintain_runtime_retention("runtime", 0, 0)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(store_b.load(&run_id).await.unwrap().is_none());
+        manager_a.close().await;
+        manager_b.close().await;
+        store_a.close().await;
+        store_b.close().await;
+        checkpoints_a.close().await;
+        checkpoints_b.close().await;
+    }
+
+    #[tokio::test]
+    async fn storage_layout_rejects_existing_foreign_tracking_without_binding() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = test_manager().await;
+        manager
+            .begin_request_with_agent(
+                RequestIdentity {
+                    namespace: "runtime",
+                    thread_id: "thread",
+                    request_id: "request",
+                    trace_id: "trace",
+                    snapshot_fingerprint: "snapshot",
+                },
+                "request",
+                "default-agent",
+                "run",
+            )
+            .await
+            .unwrap();
+        let foreign = serde_json::to_string(&GraphGc::Tracking {
+            store_id: "other-graph".to_string(),
+        })
+        .unwrap();
+        sqlx::query("UPDATE runtime_requests SET graph_gc = ? WHERE request_id = 'request'")
+            .bind(foreign)
+            .execute(&manager.pool)
+            .await
+            .unwrap();
+        assert!(
+            manager
+                .bind_storage_layout("this-graph", directory.path())
+                .await
+                .is_err()
+        );
+        let (exists,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'runtime_storage_layout'")
+            .fetch_one(&manager.pool).await.unwrap();
+        assert_eq!(
+            exists, 0,
+            "failed layout binding must roll back its schema change"
+        );
+        manager.close().await;
     }
 }

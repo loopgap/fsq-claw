@@ -37,6 +37,129 @@ struct ProtocolDevice {
     read_count: AtomicUsize,
 }
 
+#[derive(Clone, Copy)]
+enum StopReply {
+    Matching,
+    WrongCommand,
+    Missing,
+}
+
+struct StatefulStopDevice {
+    reply: StopReply,
+    connected: AtomicBool,
+    safe_state: AtomicBool,
+    stop_attempts: AtomicUsize,
+    stop_started: Notify,
+    release_stop: Notify,
+    responses: Mutex<VecDeque<DeviceMessage>>,
+}
+
+impl StatefulStopDevice {
+    fn new(reply: StopReply) -> Self {
+        Self {
+            reply,
+            connected: AtomicBool::new(true),
+            safe_state: AtomicBool::new(false),
+            stop_attempts: AtomicUsize::new(0),
+            stop_started: Notify::new(),
+            release_stop: Notify::new(),
+            responses: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl Device for StatefulStopDevice {
+    async fn connect(&mut self) -> Result<(), DeviceError> {
+        self.connected.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn disconnect(&self) -> Result<(), DeviceError> {
+        self.connected.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
+    fn local_work_lifetime(&self) -> claw_api::ToolLocalWorkLifetime {
+        claw_api::ToolLocalWorkLifetime::FutureOwnsWork
+    }
+
+    fn info(&self) -> DeviceInfo {
+        DeviceInfo {
+            name: "stateful-stop".to_string(),
+            transport: "test".to_string(),
+            connected: self.is_connected(),
+            metadata: serde_json::Value::Null,
+        }
+    }
+
+    async fn write(&self, message: &DeviceMessage, timeout: Duration) -> Result<(), DeviceError> {
+        if !self.is_connected() {
+            return Err(DeviceError::NotConnected);
+        }
+        let value: serde_json::Value = serde_json::from_slice(&message.payload)
+            .map_err(|error| DeviceError::InvalidMessage(error.to_string()))?;
+        if value.get("type").and_then(serde_json::Value::as_str) == Some("capabilities_request") {
+            self.responses
+                .lock()
+                .await
+                .push_back(capabilities_message());
+            return Ok(());
+        }
+        let envelope: RobotCommandEnvelope = serde_json::from_value(value)
+            .map_err(|error| DeviceError::InvalidMessage(error.to_string()))?;
+        if !matches!(
+            &envelope.payload,
+            RobotCommand::Stop | RobotCommand::EmergencyStop
+        ) {
+            return Err(DeviceError::InvalidMessage("expected stop".to_string()));
+        }
+        self.stop_attempts.fetch_add(1, Ordering::SeqCst);
+        self.stop_started.notify_one();
+        tokio::time::timeout(timeout, self.release_stop.notified())
+            .await
+            .map_err(|_| DeviceError::TimedOut(timeout))?;
+        self.safe_state.store(true, Ordering::SeqCst);
+        if !matches!(self.reply, StopReply::Missing) {
+            let command_id = if matches!(self.reply, StopReply::WrongCommand) {
+                "wrong-command".to_string()
+            } else {
+                envelope.command_id
+            };
+            let ack = RobotAck {
+                protocol_version: 2,
+                command_id,
+                device_session_id: envelope.device_session_id,
+                sequence: envelope.sequence,
+                stage: RobotAckStage::SafeState,
+                error_code: None,
+            };
+            let payload = serde_json::to_vec(&ack)
+                .map_err(|error| DeviceError::InvalidMessage(error.to_string()))?;
+            self.responses
+                .lock()
+                .await
+                .push_back(DeviceMessage::rx(payload));
+        }
+        Ok(())
+    }
+
+    async fn read(&self, timeout: Duration) -> Result<DeviceMessage, DeviceError> {
+        if !self.is_connected() {
+            return Err(DeviceError::NotConnected);
+        }
+        if let Some(response) = self.responses.lock().await.pop_front() {
+            return Ok(response);
+        }
+        tokio::time::sleep(timeout).await;
+        Err(DeviceError::TimedOut(timeout))
+    }
+}
+
 impl ProtocolDevice {
     fn new(responses: Vec<DeviceMessage>) -> Self {
         Self {
@@ -351,6 +474,145 @@ async fn connected_mock() -> Arc<MockDevice> {
     let mut device = MockDevice::new("robot");
     device.connect().await.unwrap();
     Arc::new(device)
+}
+
+#[test]
+fn controller_requires_a_host_verified_backend_for_recovery_claims() {
+    use claw_api::ToolLocalWorkLifetime::{FutureOwnsWork, Unknown};
+
+    let device = Arc::new(StatefulStopDevice::new(StopReply::Matching));
+    let limits = RobotLimits::default();
+    let v2 = RobotControllerOptions {
+        protocol_mode: RobotProtocolMode::V2,
+        safety_envelope: SafetyEnvelope::from_limits(&limits),
+        ..RobotControllerOptions::default()
+    };
+    let old = [
+        RobotController::new(device.clone()),
+        RobotController::with_limits(device.clone(), limits.clone()),
+        RobotController::with_options(device.clone(), limits.clone(), v2.clone()),
+        RobotController::guarded(
+            device.clone(),
+            limits.clone(),
+            SafetyEnvelope::from_limits(&limits),
+        ),
+    ];
+    for controller in old {
+        assert_eq!(controller.local_work_lifetime(), Unknown);
+        assert!(!controller.safe_stop_ack_proves_completion());
+    }
+    let verified = RobotController::with_host_verified_backend(
+        device.clone(),
+        limits.clone(),
+        v2.clone(),
+        true,
+    );
+    assert_eq!(verified.local_work_lifetime(), FutureOwnsWork);
+    assert!(verified.safe_stop_ack_proves_completion());
+    let no_stop_proof = RobotController::with_host_verified_backend(
+        device.clone(),
+        limits.clone(),
+        v2.clone(),
+        false,
+    );
+    assert_eq!(no_stop_proof.local_work_lifetime(), FutureOwnsWork);
+    assert!(!no_stop_proof.safe_stop_ack_proves_completion());
+
+    let mut v1 = v2.clone();
+    v1.protocol_mode = RobotProtocolMode::V1;
+    let legacy = RobotController::with_host_verified_backend(device, limits.clone(), v1, true);
+    assert_eq!(legacy.local_work_lifetime(), FutureOwnsWork);
+    assert!(!legacy.safe_stop_ack_proves_completion());
+
+    let unknown = Arc::new(ProtocolDevice::new(Vec::new()));
+    assert_eq!(unknown.local_work_lifetime(), Unknown);
+    let unverified = RobotController::with_host_verified_backend(unknown, limits, v2, true);
+    assert_eq!(unverified.local_work_lifetime(), Unknown);
+    assert!(!unverified.safe_stop_ack_proves_completion());
+}
+
+#[tokio::test]
+async fn verified_v2_stop_waits_for_state_and_rejects_missing_or_wrong_ack() {
+    for reply in [
+        StopReply::Matching,
+        StopReply::WrongCommand,
+        StopReply::Missing,
+    ] {
+        let device = Arc::new(StatefulStopDevice::new(reply));
+        let limits = RobotLimits {
+            command_timeout: Duration::from_secs(2),
+            ..RobotLimits::default()
+        };
+        let controller = Arc::new(RobotController::with_host_verified_backend(
+            device.clone(),
+            limits.clone(),
+            RobotControllerOptions {
+                protocol_mode: RobotProtocolMode::V2,
+                safety_envelope: SafetyEnvelope::from_limits(&limits),
+                ..RobotControllerOptions::default()
+            },
+            true,
+        ));
+        assert!(controller.safe_stop_ack_proves_completion());
+        controller.negotiate_capabilities().await.unwrap();
+        let context = controller.allocate_v2_command_context().await.unwrap();
+        let envelope = RobotCommandEnvelope::new(
+            "stateful-stop",
+            context.device_session_id,
+            context.lease_epoch,
+            context.sequence,
+            context.max_deadline_ms,
+            "stop-action",
+            "stop-snapshot",
+            RobotCommand::Stop,
+        );
+        let execution_controller = Arc::clone(&controller);
+        let execution_envelope = envelope.clone();
+        let mut execution = tokio::spawn(async move {
+            execution_controller
+                .execute_v2("safety", execution_envelope)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), device.stop_started.notified())
+            .await
+            .expect("stop must reach the simulated device");
+        assert!(!device.safe_state.load(Ordering::SeqCst));
+        assert!(device.responses.lock().await.is_empty());
+        if matches!(reply, StopReply::Matching) {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), &mut execution)
+                    .await
+                    .is_err()
+            );
+        }
+        device.release_stop.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(10), execution)
+            .await
+            .expect("stop must finish after the device releases it")
+            .unwrap();
+        assert!(device.safe_state.load(Ordering::SeqCst));
+        match reply {
+            StopReply::Matching => {
+                let ack = result.unwrap();
+                assert_eq!(ack.command_id, envelope.command_id);
+                assert_eq!(ack.device_session_id, envelope.device_session_id);
+                assert_eq!(ack.sequence, envelope.sequence);
+                assert_eq!(ack.stage, RobotAckStage::SafeState);
+                assert!(controller.status().await.safety_stop_latched);
+            }
+            StopReply::WrongCommand | StopReply::Missing => {
+                assert!(result.is_err());
+                let status = controller.status().await;
+                assert_eq!(
+                    status.operating_state,
+                    RobotOperatingState::RecoveryRequired
+                );
+                assert!(status.stop_pending);
+            }
+        }
+        assert!(controller.execute_v2("safety", envelope).await.is_err());
+        assert_eq!(device.stop_attempts.load(Ordering::SeqCst), 1);
+    }
 }
 
 async fn assert_capability_frame_rejected(payload: Vec<u8>, expected_fragment: Option<&str>) {

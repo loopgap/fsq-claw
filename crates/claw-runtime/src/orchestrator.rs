@@ -62,8 +62,8 @@ pub struct AgentStatus {
     pub last_error: Option<String>,
 }
 
-/// A completed pool turn that remains replayable until the caller acknowledges
-/// durable delivery using [`AgentPool::acknowledge_response`].
+/// A completed turn from the legacy, non-durable agent pool.
+/// Durable delivery and replay are provided by [`crate::RuntimeFacade`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPoolResponse {
     pub trace_id: String,
@@ -136,7 +136,7 @@ struct AgentSlot {
 }
 
 /// **Legacy/experimental** pool retained for compatibility integrations.
-/// Production request processing enters through `RuntimeFacade`.
+/// Durable request processing and acknowledgment enter through `RuntimeFacade`.
 pub struct AgentPool {
     config: PoolConfig,
     slots: RwLock<HashMap<String, AgentSlot>>,
@@ -194,6 +194,7 @@ impl AgentPool {
         request_id: &str,
         message: &str,
     ) -> Result<AgentPoolResponse, ClawError> {
+        self.ensure_non_durable()?;
         if request_id.is_empty() || request_id.len() > 256 {
             return Err(ClawError::Agent(
                 "request id must contain 1-256 bytes".to_string(),
@@ -231,13 +232,15 @@ impl AgentPool {
         result.map(|content| AgentPoolResponse { trace_id, content })
     }
 
-    /// Remove a completion receipt after the caller has durably stored or
-    /// displayed the corresponding [`AgentPoolResponse`].
+    /// Reject acknowledgment of durable work in this legacy pool.
+    /// Non-durable agents have no completion receipt and return `false`.
+    /// Durable requests must be acknowledged through `RuntimeFacade`.
     pub async fn acknowledge_response(
         &self,
         agent_id: &str,
         trace_id: &str,
     ) -> Result<bool, ClawError> {
+        self.ensure_non_durable()?;
         let expected_prefix = Self::agent_trace_prefix(agent_id);
         if !trace_id.starts_with(&expected_prefix) {
             return Err(ClawError::Agent(
@@ -291,6 +294,16 @@ impl AgentPool {
         let count = slots.len();
         slots.clear();
         info!(count = count, "All agents shut down");
+    }
+
+    fn ensure_non_durable(&self) -> Result<(), ClawError> {
+        if self.resources.graph_runner.is_some() || self.resources.checkpoint_manager.is_some() {
+            return Err(ClawError::Execution(
+                "legacy AgentPool cannot execute or acknowledge durable requests; use RuntimeFacade"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn build_agent(resources: &SharedResources, config: &AgentConfig) -> Result<Agent, ClawError> {
@@ -617,7 +630,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn durable_pool_replays_same_request_until_explicit_ack() {
+    async fn durable_pool_rejects_work_without_changing_existing_records() {
+        use crate::CheckpointStore;
+
         let root = std::env::temp_dir().join(format!("claw-pool-ack-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let database = root.join("pool.db");
@@ -642,39 +657,160 @@ mod tests {
         let pool = AgentPool::new(pool_cfg(), resources, AgentConfig::default());
         pool.spawn("agent").await.unwrap();
 
-        let first = pool
-            .chat("agent", "session", "request-1", "hello")
-            .await
-            .unwrap();
-        let replay = pool
-            .chat("agent", "session", "request-1", "hello")
-            .await
-            .unwrap();
-        assert_eq!(first.trace_id, replay.trace_id);
-        assert_eq!(first.content, replay.content);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(
-            pool.acknowledge_response("agent", &first.trace_id)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !pool
-                .acknowledge_response("agent", &first.trace_id)
-                .await
-                .unwrap()
-        );
+        let completed_trace = AgentPool::checkpoint_trace_id("agent", "session", "request-1");
+        let pending_trace = AgentPool::checkpoint_trace_id("agent", "session", "request-2");
+        let completed = crate::checkpoint::AgentCheckpoint {
+            version: crate::checkpoint::AGENT_CHECKPOINT_VERSION,
+            trace_id: completed_trace.clone(),
+            user_message: "hello".to_string(),
+            input_parts: Vec::new(),
+            messages: Vec::new(),
+            iteration: 1,
+            tool_calls_received: 0,
+            phase: crate::checkpoint::AgentCheckpointPhase::Completed,
+            pending_tool_calls: Vec::new(),
+            final_response: Some("cached response".to_string()),
+            saved_at: chrono::Utc::now().to_rfc3339(),
+            estimated_tokens: 0,
+        };
+        let pending = crate::checkpoint::AgentCheckpoint {
+            trace_id: pending_trace.clone(),
+            user_message: "pending work".to_string(),
+            phase: crate::checkpoint::AgentCheckpointPhase::ToolsPending,
+            tool_calls_received: 1,
+            pending_tool_calls: vec![claw_api::ToolCall {
+                id: "pending-action".to_string(),
+                function: claw_api::FunctionCall {
+                    name: "fixture".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
+            final_response: None,
+            ..completed.clone()
+        };
+        checkpoint.save(&completed).await.unwrap();
+        checkpoint.save(&pending).await.unwrap();
 
-        let next = pool
-            .chat("agent", "session", "request-2", "hello again")
+        let now = chrono::Utc::now();
+        let graph_run = format!("agent:{pending_trace}:tool:pending-action");
+        let graph = crate::GraphCheckpoint {
+            graph_version: crate::GRAPH_VERSION,
+            run_id: graph_run.clone(),
+            thread_id: pending_trace.clone(),
+            status: crate::RunStatus::Waiting,
+            current_node: crate::NodeId::ExecuteTool,
+            sequence: 1,
+            state: crate::GraphState {
+                goal: "recover pending work".to_string(),
+                action: claw_api::Action::new(
+                    "pending-action",
+                    claw_api::ActionKind::Custom("fixture".to_string()),
+                    "fixture",
+                    serde_json::json!({}),
+                ),
+                parent_namespace: Vec::new(),
+                confirmation_granted: false,
+                snapshot_fingerprint: None,
+                budget: None,
+            },
+            interrupt: Some(crate::Interrupt::UncertainSideEffect {
+                action_id: "pending-action".to_string(),
+                tool_name: "fixture".to_string(),
+            }),
+            updated_at: now,
+            owner: None,
+            collected: false,
+        };
+        let step = crate::GraphStep {
+            run_id: graph_run.clone(),
+            sequence: 1,
+            node: crate::NodeId::ExecuteTool,
+            status: crate::RunStatus::Waiting,
+            action_id: "pending-action".to_string(),
+            idempotency_key: format!("{graph_run}:pending-action"),
+            committed: false,
+            created_at: now,
+        };
+        graph_store.save(&graph, &step, None).await.unwrap();
+        graph_store
+            .save_action(&crate::ToolActionRecord {
+                run_id: graph_run.clone(),
+                action_id: "pending-action".to_string(),
+                tool_name: "fixture".to_string(),
+                idempotency_key: format!("{graph_run}:pending-action"),
+                semantics: claw_api::ToolSemantics::default(),
+                phase: crate::ToolActionPhase::Uncertain,
+                output: None,
+                error: Some("outcome unknown".to_string()),
+                updated_at: now,
+                recovery: None,
+            })
             .await
             .unwrap();
-        assert_ne!(first.trace_id, next.trace_id);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(
-            pool.acknowledge_response("agent", &next.trace_id)
+
+        // Rejection precedes admission and slot lookup even when both are busy.
+        let permits = Arc::clone(&pool.semaphore)
+            .acquire_many_owned(8)
+            .await
+            .unwrap();
+        let slots = pool.slots.write().await;
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            pool.chat("agent", "session", "request-1", "hello"),
+        )
+        .await
+        .expect("legacy durable chat must not wait for admission")
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ClawError::Execution(ref message) if message.contains("RuntimeFacade")
+        ));
+        for trace in [&completed_trace, &pending_trace] {
+            let error = tokio::time::timeout(
+                Duration::from_secs(1),
+                pool.acknowledge_response("agent", trace),
+            )
+            .await
+            .expect("legacy durable ACK must not wait for a slot")
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                ClawError::Execution(ref message) if message.contains("RuntimeFacade")
+            ));
+        }
+        drop(slots);
+        drop(permits);
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let kept = checkpoint.load(&completed_trace).await.unwrap().unwrap();
+        assert_eq!(
+            kept.phase,
+            crate::checkpoint::AgentCheckpointPhase::Completed
+        );
+        assert_eq!(kept.final_response.as_deref(), Some("cached response"));
+        let kept = checkpoint.load(&pending_trace).await.unwrap().unwrap();
+        assert_eq!(
+            kept.phase,
+            crate::checkpoint::AgentCheckpointPhase::ToolsPending
+        );
+        assert_eq!(kept.pending_tool_calls[0].id, "pending-action");
+        assert!(matches!(
+            graph_store
+                .load(&graph_run)
                 .await
                 .unwrap()
+                .unwrap()
+                .interrupt,
+            Some(crate::Interrupt::UncertainSideEffect { .. })
+        ));
+        assert_eq!(
+            graph_store
+                .load_action(&graph_run, "pending-action")
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            crate::ToolActionPhase::Uncertain
         );
 
         pool.shutdown_all().await;

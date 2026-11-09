@@ -10,17 +10,41 @@ git apply /path/to/robotd-agent.patch
 cargo test --locked -p robotd --bin robotd agent::tests
 cargo build --locked -p robotd
 python3 /path/to/integrations/microduck/test_fake_socket.py /path/to/target/debug/robotd
+python3 /path/to/integrations/microduck/test_api47_seeded.py /path/to/target/debug/robotd
 ```
 
 联调脚本自行启动 `robotd --fake --no-policy`，在临时目录创建两个 Unix socket 并在结束时关闭进程；不要向脚本传入其他程序。
 
-`--socket` 是已有人工控制接口；手柄、App 和有访问原 socket 权限的其他客户端同属一个受信来源集合，代码不识别具体客户端。人工动作的请求与通知都会撤销 Agent 租约并锁定 Agent 控制。原 socket 的 `robot.stop` 仍可独立使用；`agent.release_manual` 请求解除人工锁定并清零速度，但不会授予 Agent 新租约。原 socket 的访问控制和其他服务转发路径必须在部署前核验；两个 socket 本身不提供身份认证。Agent socket 沿用上游 `0660`，仅供受控测试环境。
+固定种子测试使用 `47`、`4701`、`4702`，每次启动两个隔离实例并交错两个 Agent 连接，检查无效序号、截止时间、租约、会话、观测、速度、损坏帧及人工接管；同时核对旧租约失效、各实例的 applied 与原请求匹配，以及一个实例被人工接管时另一个实例仍可控制。上游 API 47 将 `robot.move` 定义为带 `vx`、`vy`、`vyaw` 的通知，`robot.stop` 返回 `accepted`，`robot.health` 返回 `healthy`；测试使用这些实际接口。Agent 方法是本补丁新增接口，并非官方 API。
+
+`--socket` 是已有人工控制接口；手柄、App 和有访问原 socket 权限的其他客户端同属一个受信来源集合，代码不识别具体客户端。人工动作的请求与通知会请求撤销 Agent 租约并锁定 Agent 控制。原 socket 的 `robot.stop` 保留 `accepted` 响应，表示停止意图已登记；使用独立人工连接可避免它排在同一连接较慢的请求之后。交接未完成时，`agent.release_manual` 和新租约请求返回 busy 或 control unavailable；解除人工锁定会清零速度，不会授予新租约。其他带 id 的人工请求在锁忙或交接未完成时返回 busy，表示该动作未被接受，但可能已请求人工接管。人工速度通知只保留最新值及原接收时间；上游其他通知仍使用各自原有的槽、位集和队列。原 socket 的访问控制和其他服务转发路径必须在部署前核验；两个 socket 本身不提供身份认证。Agent socket 沿用上游 `0660`，仅供受控测试环境。
 
 Agent socket 是每行一个 JSON-RPC 2.0 对象；请求 id 为非负整数，响应原样返回 id，帧上限 65536 字节。每个客户端必须在同一连接内使用：
 
-- `agent.observe`：返回 `session`、`observation`、`captured_ms` 和官方 `robot.state` 帧；`captured_ms` 是传感器读取时的 Linux 单调时钟毫秒，读取失败、超时或过期时返回错误。FakeIo 的数据只是假体数据。
+- `agent.observe`：返回 `session`、`observation`、`captured_ms` 和官方 `robot.state` 帧；`captured_ms` 是传感器读取时的 Linux 单调时钟毫秒，读取失败、超时或过期时返回错误。每个连接保留自己的最新观测，其他连接的读取不会使其失效。FakeIo 的数据只是假体数据。
 - `agent.acquire`：返回 `session`、`lease` 和 `expires_ms`；只有一个连接可持有租约。手动锁定时拒绝。
 - `agent.move`：发送 `action_id`、`session`、`lease`、`sequence`、`deadline_ms`、`observation`、`vx`、`vy`、`vyaw`。序号严格递增，接收前检查会话、租约、截止时间和观测；控制周期写入前再次检查。初版测试使用租约 1000 ms、观测与截止时间最多 250 ms、各速度分量绝对值不大于 0.25，这些不是设备安全限值。
 - `agent.stop`：发送 `action_id`、`session`、`lease`、`sequence`、`deadline_ms`，清零速度并撤销租约。断线也撤销。结果的 `accepted: true` 只说明请求被接收并写入意图，不证明控制周期完成、物理静止或紧急停止。其他动作返回 unavailable；不能自动重放。
+- `agent.applied`：只读返回 `{"applied": null}` 或最近一条成功写入 FakeIo 的控制周期记录，包含 `session`、`lease`、`action_id`、`sequence`、`observation` 和单调时钟 `applied_ms`。调用方须与原请求逐项匹配；记录可能被后续动作覆盖。成功写入可能是安全门控后的保持姿态，不能证明速度指令生效或动作完成；停止没有此记录。
+- `agent.control`：不等待动作锁，返回 `session`、`pending`、`in_flight`、`manual`。`pending` 表示人工交接仍在等待旧周期结束；`in_flight` 表示受仲裁保护的 `safety.apply` 尚未返回，并不涵盖周期内其他 I/O。只有 `pending: false` 且 `manual: true` 表示人工交接已完成。查询可使用独立 Agent 连接；其他 Agent 方法在仲裁锁忙时返回 `busy`。
 
-应用前控制周期与人工撤销共用锁：在途写入先完成，接管使已读过的旧 Agent 快照失效。FakeIo 的串行结果不能证明硬件执行时间或机械停止距离；总线写入挂起时也不能承诺接管延迟。该补丁需独立审查、控制环性能评估、设备 ACL 验证和匹配设备、固件及校准的 HIL 才可考虑移除 `--fake` 限制。
+写入领取与人工停止通过同一个原子状态确定先后。已经领取的 FakeIo 写入可以在停止被接受后完成并保留原动作的 `Applied`；交接完成后不会再提交旧周期。若同步 I/O 挂起，`pending` 会保持为真，不能承诺交接延迟、物理静止或停止距离。原有平滑和控制器历史保持上游语义。该补丁需独立审查、控制环性能评估、设备 ACL 验证和匹配设备、固件及校准的 HIL 才可考虑移除 `--fake` 限制。
+
+## 离线计时诊断
+
+`robotd-timing.patch` 只用于诊断构建，须在本目录的接管补丁之后应用，并使用独立的 `CARGO_TARGET_DIR`。普通二进制不包含探针。诊断版设置 `MICRODUCK_TIMING=1` 后只允许 `--fake`；控制循环最多预分配 4096 条样本，累计统计和采样记录分别做大小检查，导出时报告缓冲、探针和导出预算的大小。此前 x86 构建的每条记录为 104 字节；实际大小以当前诊断构建的输出为准。记录写满后，累计计数和最大值仍继续更新；分位数只反映已保存的完整样本。
+
+计划周期的统计窗口从第一次到最后一次 `ticker.tick()` 返回的计划时间，两端均计入；相邻计划时间之间跳过的周期单独计数，最后一次返回之后的周期无法据此推断。每个已开始周期记录计划时间到循环结束的耗时，超过 20 ms 单独计数；未启动的跳过周期也留在分母中。`agent.apply` 提前跳过写入另行计数，这种循环结束时间不能证明写入完成或设备静止。若循环中断而没有结束时间，或本机时钟不满足记录要求，分析结果标为 `unverified`，不报告达标比例。旧版日志没有计划周期总数，也只作为样本查看，不能计算完整周期的达标比例。进程正常关闭且控制循环退出后才会导出数据；时钟值只可在同一进程内比较。
+
+```sh
+git apply /path/to/robotd-agent.patch
+git apply --check /path/to/robotd-timing.patch
+git apply /path/to/robotd-timing.patch
+CARGO_TARGET_DIR=/tmp/robotd-timing-target cargo build --locked -p robotd --bin robotd
+MICRODUCK_TIMING=1 /tmp/robotd-timing-target/debug/robotd --fake --no-policy --socket /tmp/robotd-timing.sock 2>/tmp/robotd-timing.log
+python3 -B /path/to/integrations/microduck/analyze_timing.py /tmp/robotd-timing.log
+python3 -B /path/to/integrations/microduck/test_timing_probe.py
+python3 -B /path/to/integrations/microduck/test_timing_binary.py /tmp/robotd-timing-target/debug/robotd /tmp
+```
+
+通过正常终止让进程写出诊断数据；写入永久挂起或进程被强杀时，缓冲不一定能导出。`test_timing_binary.py` 只在 FakeIo 中分别注入一次已知主体和尾部延迟，用于校验测量位置，不是性能门槛。后续对照应在相同环境中交错运行同一诊断二进制的探针开关，并报告样本和丢失量；控制循环 45 Hz 健康门槛不变。

@@ -1,0 +1,21 @@
+[package]
+name = "claw-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+claw-api = { path = "../../crates/claw-api" }
+claw-platform = { path = "../../crates/claw-platform" }
+futures.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+reqwest.workspace = true
+serde_json.workspace = true
+subtle = "2"
+tokio = { workspace = true, features = ["signal"] }
+url.workspace = true

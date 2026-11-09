@@ -120,6 +120,7 @@ async fn microduck_health_runs_through_facade_and_reports_daemon_verdict() {
             addr: "127.0.0.1:9".parse().unwrap(),
         },
         owner: "test".into(),
+        robot_id: None,
         max_linear_mm_s: 1_000,
         max_angular_mdeg_s: 180_000,
         max_motion_duration_ms: 10_000,

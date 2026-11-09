@@ -1,0 +1,723 @@
+diff --git a/robotd/src/main.rs b/robotd/src/main.rs
+index 53ce8ea..8b52ac0 100644
+--- a/robotd/src/main.rs
++++ b/robotd/src/main.rs
+@@ -31,6 +31,7 @@ mod posture;
+ mod soc;
+ mod sound;
+ mod theremin;
++mod timing;
+ mod vetbook;
+
+ use std::path::{Path, PathBuf};
+@@ -1091,6 +1092,10 @@ async fn main() -> ExitCode {
+     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+
+     let args = Args::parse();
++    if timing::requested() && !args.fake {
++        eprintln!("timing diagnostics require --fake");
++        return ExitCode::FAILURE;
++    }
+
+     tracing_subscriber::fmt()
+         .with_env_filter(
+@@ -2286,6 +2291,7 @@ async fn control_loop<T: RobotIo>(
+         "control loop running"
+     );
+
++    timing::init(period);
+     let mut ticker = tokio::time::interval(period);
+     // `Skip`, not `Burst` and not `Delay`.
+     //
+@@ -2504,9 +2510,11 @@ async fn control_loop<T: RobotIo>(
+     let mut sensors_read_ns = 0u64;
+     while !state.shutdown.load(Ordering::Relaxed) {
+         intents.agent.complete_manual(&intents);
+-        ticker.tick().await;
++        let scheduled = ticker.tick().await;
+         let tick_start = Instant::now();
++        timing::start(scheduled.into_std(), tick_start);
+
++        timing::read_start();
+         let read_at = proto::clock::monotonic_ns();
+         let fresh = match safety.read() {
+             Ok(sensors) => {
+@@ -2548,6 +2556,7 @@ async fn control_loop<T: RobotIo>(
+         // safety only observes fresh samples, so a repeat cannot feed the fall debounce, and
+         // `known_positions` only advances on fresh ones, so a coasted tick cannot pretend to
+         // know where the joints have moved to.
++        timing::read_end();
+         let sensors = coast.sample(fresh);
+
+         if let Some(fresh) = fresh.as_ref() {
+@@ -3954,6 +3963,7 @@ async fn control_loop<T: RobotIo>(
+             watch.commanded(&targets);
+         }
+
++        timing::lock_start();
+         if intents
+             .agent
+             .apply(agent_generation, || {
+@@ -3971,6 +3981,7 @@ async fn control_loop<T: RobotIo>(
+             })
+             .is_none()
+         {
++            timing::finish(true);
+             continue;
+         }
+
+@@ -4062,9 +4073,11 @@ async fn control_loop<T: RobotIo>(
+             state.started.elapsed().as_micros() as u64,
+             Ordering::Relaxed,
+         );
++        timing::inject_body();
+         if tick_start.elapsed() > period {
+             state.missed.fetch_add(1, Ordering::Relaxed);
+         }
++        timing::missed();
+
+         window_ticks += 1;
+         let window = window_start.elapsed();
+@@ -4074,7 +4087,9 @@ async fn control_loop<T: RobotIo>(
+             window_start = Instant::now();
+             window_ticks = 0;
+
++            timing::slow_start();
+             let temps = publish_slow_sensors(&mut safety, &state);
++            timing::slow_end();
+             let volts = f64::from_bits(state.battery_v.load(Ordering::Relaxed));
+             vettally.slow(
+                 temps.as_ref(),
+@@ -4127,6 +4142,8 @@ async fn control_loop<T: RobotIo>(
+                 bus_drops_window = 0;
+             }
+         }
++        timing::inject_tail();
++        timing::finish(false);
+     }
+     // The last second's counting, waiting for the book this once: the loop has no deadline left.
+     vettally.handoff(
+@@ -4135,6 +4152,7 @@ async fn control_loop<T: RobotIo>(
+         true,
+     );
+     tracing::info!("control loop stopped");
++    timing::end();
+ }
+
+ /// Stable wire names for the reasons a command was altered.
+diff --git a/robotd/src/agent.rs b/robotd/src/agent.rs
+index b25b500..5c86656 100644
+--- a/robotd/src/agent.rs
++++ b/robotd/src/agent.rs
+@@ -269,13 +269,17 @@ impl Arbitration {
+         F: FnOnce() -> bool,
+     {
+         if !self.enabled.load(Ordering::Acquire) {
++            crate::timing::lock_end();
++            crate::timing::write_start();
+             f();
++            crate::timing::write_end();
+             return Some(());
+         }
+         if self.gate.load(Ordering::SeqCst) & PENDING != 0 {
+             return None;
+         }
+         let mut state = self.state.lock().ok()?;
++        crate::timing::lock_end();
+         let now = now_ms();
+         if state.generation != generation
+             || (state.owner.is_some()
+@@ -299,7 +303,10 @@ impl Arbitration {
+             self.available.notify_one();
+             return None;
+         }
+-        if f()
++        crate::timing::write_start();
++        let wrote = f();
++        crate::timing::write_end();
++        if wrote
+             && state.active_command
+             && state.applied.as_ref().is_none_or(|record| {
+                 record["lease"].as_str() != Some(&state.lease)
+diff --git a/robotd/src/timing.rs b/robotd/src/timing.rs
+new file mode 100644
+index 0000000..b2ef5ce
+--- /dev/null
++++ b/robotd/src/timing.rs
+@@ -0,0 +1,576 @@
++use std::cell::RefCell;
++use std::io::{BufWriter, Write};
++use std::time::{Duration, Instant};
++
++const CAPACITY: usize = 4096;
++const OUTPUT_BUFFER_BYTES: usize = 8192;
++const OUTPUT_STACK_BUDGET: usize = 65536;
++const DEADLINE_NS: u64 = 20_000_000;
++const MISSING: u64 = u64::MAX;
++
++#[derive(Clone, Copy)]
++struct Sample {
++    planned: u64,
++    started: u64,
++    read_start: u64,
++    read_end: u64,
++    lock_start: u64,
++    lock_end: u64,
++    write_start: u64,
++    write_end: u64,
++    missed: u64,
++    slow_start: u64,
++    slow_end: u64,
++    finished: u64,
++    skipped: bool,
++}
++
++impl Default for Sample {
++    fn default() -> Self {
++        Self {
++            planned: MISSING,
++            started: MISSING,
++            read_start: MISSING,
++            read_end: MISSING,
++            lock_start: MISSING,
++            lock_end: MISSING,
++            write_start: MISSING,
++            write_end: MISSING,
++            missed: MISSING,
++            slow_start: MISSING,
++            slow_end: MISSING,
++            finished: MISSING,
++            skipped: false,
++        }
++    }
++}
++
++struct Stats {
++    period_ns: u64,
++    started: u64,
++    completed: u64,
++    scheduled_skipped: u64,
++    apply_skipped: u64,
++    late: u64,
++    over_100ms: u64,
++    max_elapsed_ns: u64,
++    streak: u64,
++    max_streak: u64,
++    first: Option<Instant>,
++    last: Option<Instant>,
++    in_flight: Option<(Instant, Instant)>,
++    clock_valid: bool,
++}
++
++impl Stats {
++    fn new(period: Duration) -> Self {
++        let period_ns = u64::try_from(period.as_nanos()).unwrap_or(0);
++        Self {
++            period_ns,
++            started: 0,
++            completed: 0,
++            scheduled_skipped: 0,
++            apply_skipped: 0,
++            late: 0,
++            over_100ms: 0,
++            max_elapsed_ns: 0,
++            streak: 0,
++            max_streak: 0,
++            first: None,
++            last: None,
++            in_flight: None,
++            clock_valid: period_ns != 0,
++        }
++    }
++
++    fn start(&mut self, planned: Instant, started: Instant) {
++        if self.in_flight.is_some() || started < planned {
++            self.clock_valid = false;
++        }
++        if let Some(previous) = self.last {
++            let gap = planned
++                .checked_duration_since(previous)
++                .and_then(|duration| u64::try_from(duration.as_nanos()).ok());
++            match gap {
++                Some(ns)
++                    if self.period_ns != 0 && ns >= self.period_ns && ns % self.period_ns == 0 =>
++                {
++                    let skipped = ns / self.period_ns - 1;
++                    self.scheduled_skipped = self.scheduled_skipped.saturating_add(skipped);
++                    self.streak = self.streak.saturating_add(skipped);
++                    self.max_streak = self.max_streak.max(self.streak);
++                }
++                _ => self.clock_valid = false,
++            }
++        } else {
++            self.first = Some(planned);
++        }
++        self.last = Some(planned);
++        self.started = self.started.saturating_add(1);
++        self.in_flight = Some((planned, started));
++    }
++
++    fn finish(&mut self, at: Instant, skipped: bool) {
++        let Some((planned, started)) = self.in_flight.take() else {
++            self.clock_valid = false;
++            return;
++        };
++        self.completed = self.completed.saturating_add(1);
++        self.apply_skipped = self.apply_skipped.saturating_add(u64::from(skipped));
++        let elapsed = at
++            .checked_duration_since(planned)
++            .and_then(|duration| u64::try_from(duration.as_nanos()).ok());
++        if let Some(ns) = elapsed.filter(|_| at >= started) {
++            self.max_elapsed_ns = self.max_elapsed_ns.max(ns);
++            self.over_100ms = self.over_100ms.saturating_add(u64::from(ns > 100_000_000));
++            if ns > DEADLINE_NS {
++                self.late = self.late.saturating_add(1);
++                self.streak = self.streak.saturating_add(1);
++                self.max_streak = self.max_streak.max(self.streak);
++            } else {
++                self.streak = 0;
++            }
++        } else {
++            self.clock_valid = false;
++        }
++    }
++}
++
++pub struct Probe {
++    origin: Instant,
++    origin_ns: u64,
++    stats: Stats,
++    samples: Vec<Sample>,
++    count: usize,
++    current: Option<usize>,
++    dropped: u64,
++    body_delay: Duration,
++    tail_delay: Duration,
++    body_injected: bool,
++    tail_injected: bool,
++}
++
++const _: () = assert!(std::mem::size_of::<Stats>() <= 65536);
++const _: () = assert!(
++    CAPACITY * std::mem::size_of::<Sample>()
++        + std::mem::size_of::<RefCell<Option<Probe>>>()
++        + std::mem::size_of::<BufWriter<std::io::StderrLock<'static>>>()
++        + OUTPUT_BUFFER_BYTES
++        + OUTPUT_STACK_BUDGET
++        <= 1024 * 1024
++);
++
++pub fn requested() -> bool {
++    std::env::var_os("MICRODUCK_TIMING").is_some()
++        || std::env::var_os("MICRODUCK_TIMING_BODY_US").is_some()
++        || std::env::var_os("MICRODUCK_TIMING_TAIL_US").is_some()
++}
++
++thread_local! {
++    static CURRENT: RefCell<Option<Probe>> = const { RefCell::new(None) };
++}
++
++pub fn init(period: Duration) {
++    if requested() {
++        CURRENT.with_borrow_mut(|slot| *slot = Some(Probe::from_env(period)));
++    }
++}
++
++pub fn end() {
++    CURRENT.with_borrow_mut(|slot| drop(slot.take()));
++}
++
++pub fn start(planned: Instant, started: Instant) {
++    CURRENT.with_borrow_mut(|p| {
++        if let Some(p) = p {
++            p.start(planned, started);
++        }
++    });
++}
++pub fn read_start() {
++    CURRENT.with_borrow_mut(|p| {
++        if let Some(p) = p {
++            p.read_start();
++        }
++    });
++}
++pub fn read_end() {
++    CURRENT.with_borrow_mut(|p| {
++        if let Some(p) = p {
++            p.read_end();
++        }
++    });
++}
++pub fn lock_start() {
++    CURRENT.with_borrow_mut(|p| {
++        if let Some(p) = p {
++            p.lock_start();
++        }
++    });
++}
++pub fn lock_end() {
++    CURRENT.with_borrow_mut(|p| {
++        if let Some(p) = p {
++            p.lock_end();
++        }
++    });
++}
++pub fn write_start() {
++    CURRENT.with_borrow_mut(|p| {
++        if let Some(p) = p {
++            p.write_start();
++        }
++    });
++}
++pub fn write_end() {
++    CURRENT.with_borrow_mut(|p| {
++        if let Some(p) = p {
++            p.write_end();
++        }
++    });
++}
++pub fn missed() {
++    CURRENT.with_borrow_mut(|p| {
++        if let Some(p) = p {
++            p.missed();
++        }
++    });
++}
++pub fn slow_start() {
++    CURRENT.with_borrow_mut(|p| {
++        if let Some(p) = p {
++            p.slow_start();
++        }
++    });
++}
++pub fn slow_end() {
++    CURRENT.with_borrow_mut(|p| {
++        if let Some(p) = p {
++            p.slow_end();
++        }
++    });
++}
++pub fn finish(skipped: bool) {
++    CURRENT.with_borrow_mut(|p| {
++        if let Some(p) = p {
++            p.finish(skipped);
++        }
++    });
++}
++pub fn inject_body() {
++    CURRENT.with_borrow_mut(|p| {
++        if let Some(p) = p {
++            p.inject_body();
++        }
++    });
++}
++pub fn inject_tail() {
++    CURRENT.with_borrow_mut(|p| {
++        if let Some(p) = p {
++            p.inject_tail();
++        }
++    });
++}
++
++impl Probe {
++    pub fn from_env(period: Duration) -> Self {
++        let delay = |name| {
++            std::env::var(name)
++                .ok()
++                .and_then(|v| v.parse::<u64>().ok())
++                .map_or(Duration::ZERO, Duration::from_micros)
++        };
++        Self::new(
++            requested(),
++            period,
++            delay("MICRODUCK_TIMING_BODY_US"),
++            delay("MICRODUCK_TIMING_TAIL_US"),
++        )
++    }
++
++    fn new(enabled: bool, period: Duration, body_delay: Duration, tail_delay: Duration) -> Self {
++        Self {
++            origin: Instant::now(),
++            origin_ns: crate::proto::clock::monotonic_ns(),
++            stats: Stats::new(period),
++            samples: if enabled {
++                vec![Sample::default(); CAPACITY]
++            } else {
++                Vec::new()
++            },
++            count: 0,
++            current: None,
++            dropped: 0,
++            body_delay,
++            tail_delay,
++            body_injected: false,
++            tail_injected: false,
++        }
++    }
++
++    fn stamp(&self, at: Instant) -> Option<u64> {
++        at.checked_duration_since(self.origin)
++            .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
++            .filter(|value| *value != MISSING)
++    }
++
++    pub fn start(&mut self, planned: Instant, started: Instant) {
++        if self.samples.is_empty() {
++            return;
++        }
++        self.stats.start(planned, started);
++        if self.count == self.samples.len() {
++            self.dropped = self.dropped.saturating_add(1);
++            self.current = None;
++            return;
++        }
++        let planned = self.stamp(planned);
++        let started = self.stamp(started);
++        if planned.is_none() || started.is_none() {
++            self.stats.clock_valid = false;
++        }
++        self.samples[self.count] = Sample {
++            planned: planned.unwrap_or(MISSING),
++            started: started.unwrap_or(MISSING),
++            ..Sample::default()
++        };
++        self.current = Some(self.count);
++        self.count += 1;
++    }
++
++    fn mark(&mut self, set: impl FnOnce(&mut Sample, u64)) {
++        if let Some(index) = self.current {
++            let now = self.stamp(Instant::now());
++            if now.is_none() {
++                self.stats.clock_valid = false;
++            }
++            set(&mut self.samples[index], now.unwrap_or(MISSING));
++        }
++    }
++
++    pub fn read_start(&mut self) {
++        self.mark(|s, t| s.read_start = t);
++    }
++    pub fn read_end(&mut self) {
++        self.mark(|s, t| s.read_end = t);
++    }
++    pub fn lock_start(&mut self) {
++        self.mark(|s, t| s.lock_start = t);
++    }
++    pub fn lock_end(&mut self) {
++        self.mark(|s, t| s.lock_end = t);
++    }
++    pub fn write_start(&mut self) {
++        self.mark(|s, t| s.write_start = t);
++    }
++    pub fn write_end(&mut self) {
++        self.mark(|s, t| s.write_end = t);
++    }
++    pub fn missed(&mut self) {
++        self.mark(|s, t| s.missed = t);
++    }
++    pub fn slow_start(&mut self) {
++        self.mark(|s, t| s.slow_start = t);
++    }
++    pub fn slow_end(&mut self) {
++        self.mark(|s, t| s.slow_end = t);
++    }
++    pub fn finish(&mut self, skipped: bool) {
++        self.finish_at(Instant::now(), skipped);
++    }
++
++    fn finish_at(&mut self, at: Instant, skipped: bool) {
++        self.stats.finish(at, skipped);
++        if let Some(index) = self.current.take() {
++            let finished = self.stamp(at);
++            if finished.is_none() {
++                self.stats.clock_valid = false;
++            }
++            self.samples[index].finished = finished.unwrap_or(MISSING);
++            self.samples[index].skipped = skipped;
++        }
++    }
++    pub fn inject_body(&mut self) {
++        if !self.body_injected && !self.body_delay.is_zero() {
++            self.body_injected = true;
++            std::thread::sleep(self.body_delay);
++        }
++    }
++    pub fn inject_tail(&mut self) {
++        if !self.tail_injected && !self.tail_delay.is_zero() {
++            self.tail_injected = true;
++            std::thread::sleep(self.tail_delay);
++        }
++    }
++}
++
++impl Drop for Probe {
++    fn drop(&mut self) {
++        if self.samples.is_empty() {
++            return;
++        }
++        let first = self
++            .stats
++            .first
++            .and_then(|at| self.stamp(at))
++            .unwrap_or(MISSING);
++        let last = self
++            .stats
++            .last
++            .and_then(|at| self.stamp(at))
++            .unwrap_or(MISSING);
++        let clock_valid = self.stats.clock_valid && first != MISSING && last != MISSING;
++        let pid = std::process::id();
++        let stderr = std::io::stderr();
++        let mut out = BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, stderr.lock());
++        let sample_bytes = self.samples.capacity() * std::mem::size_of::<Sample>();
++        let probe_bytes = std::mem::size_of::<RefCell<Option<Probe>>>();
++        let export_bytes = out.capacity() + std::mem::size_of_val(&out) + OUTPUT_STACK_BUDGET;
++        let total_bytes = sample_bytes
++            .saturating_add(probe_bytes)
++            .saturating_add(export_bytes);
++        let _ = writeln!(
++            out,
++            "microduck_timing_v2_summary,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
++            pid,
++            self.origin_ns,
++            self.stats.period_ns,
++            self.stats
++                .started
++                .saturating_add(self.stats.scheduled_skipped),
++            self.stats.started,
++            self.stats.completed,
++            self.stats.scheduled_skipped,
++            self.count,
++            self.dropped,
++            self.stats.apply_skipped,
++            self.stats.late,
++            self.stats.over_100ms,
++            self.stats.max_elapsed_ns,
++            self.stats.max_streak,
++            first,
++            last,
++            u8::from(clock_valid),
++            std::mem::size_of::<Stats>(),
++            std::mem::size_of::<Sample>(),
++            self.samples.len(),
++            sample_bytes,
++            probe_bytes,
++            export_bytes,
++            total_bytes,
++        );
++        for (index, s) in self.samples[..self.count].iter().enumerate() {
++            let _ = writeln!(
++                out,
++                "microduck_timing_v2,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
++                pid,
++                self.origin_ns,
++                index + 1,
++                s.planned,
++                s.started,
++                s.read_start,
++                s.read_end,
++                s.lock_start,
++                s.lock_end,
++                s.write_start,
++                s.write_end,
++                s.missed,
++                s.slow_start,
++                s.slow_end,
++                s.finished,
++                u8::from(s.skipped),
++            );
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn injected_delay_is_recorded_on_the_correct_side_of_missed() {
++        let period = Duration::from_millis(20);
++        let mut body = Probe::new(true, period, Duration::from_millis(5), Duration::ZERO);
++        let at = Instant::now();
++        body.start(at, at);
++        body.inject_body();
++        body.missed();
++        body.finish(false);
++        assert!(body.samples[0].missed - body.samples[0].started >= 5_000_000);
++        body.samples.clear();
++
++        let mut tail = Probe::new(true, period, Duration::ZERO, Duration::from_millis(5));
++        let at = Instant::now();
++        tail.start(at, at);
++        tail.missed();
++        tail.inject_tail();
++        tail.finish(false);
++        assert!(tail.samples[0].finished - tail.samples[0].missed >= 5_000_000);
++        tail.samples.clear();
++    }
++
++    #[test]
++    fn skipped_periods_and_late_completions_use_the_planned_window() {
++        let base = Instant::now();
++        let mut stats = Stats::new(Duration::from_millis(20));
++        stats.start(base, base);
++        stats.finish(base + Duration::from_millis(10), false);
++        stats.start(
++            base + Duration::from_millis(60),
++            base + Duration::from_millis(61),
++        );
++        stats.finish(base + Duration::from_millis(170), true);
++        assert_eq!(
++            (stats.started, stats.completed, stats.scheduled_skipped),
++            (2, 2, 2)
++        );
++        assert_eq!(
++            (stats.late, stats.over_100ms, stats.apply_skipped),
++            (1, 1, 1)
++        );
++        assert_eq!((stats.max_elapsed_ns, stats.max_streak), (110_000_000, 3));
++        assert!(stats.clock_valid);
++    }
++
++    #[test]
++    fn counters_continue_after_sample_buffer_is_full() {
++        let mut probe = Probe::new(
++            true,
++            Duration::from_millis(20),
++            Duration::ZERO,
++            Duration::ZERO,
++        );
++        let base = Instant::now();
++        for index in 0..=CAPACITY {
++            let planned = base + Duration::from_millis(index as u64 * 20);
++            probe.start(planned, planned + Duration::from_millis(21));
++            let last = index == CAPACITY;
++            let elapsed = if last { 150 } else { 22 };
++            probe.finish_at(planned + Duration::from_millis(elapsed), last);
++        }
++        assert_eq!((probe.count, probe.dropped), (CAPACITY, 1));
++        assert_eq!(probe.stats.started, CAPACITY as u64 + 1);
++        assert_eq!(probe.stats.completed, CAPACITY as u64 + 1);
++        assert_eq!(probe.stats.late, CAPACITY as u64 + 1);
++        assert_eq!(probe.stats.max_elapsed_ns, 150_000_000);
++        assert_eq!(probe.stats.over_100ms, 1);
++        assert_eq!(probe.stats.apply_skipped, 1);
++        assert_eq!(probe.stats.max_streak, CAPACITY as u64 + 1);
++        assert!(probe.stats.clock_valid);
++        probe.samples.clear();
++    }
++
++    #[test]
++    fn irregular_planned_periods_invalidate_coverage() {
++        let base = Instant::now();
++        let mut stats = Stats::new(Duration::from_millis(20));
++        stats.start(base, base);
++        stats.finish(base + Duration::from_millis(1), false);
++        stats.start(
++            base + Duration::from_millis(21),
++            base + Duration::from_millis(21),
++        );
++        assert!(!stats.clock_valid);
++    }
++}

@@ -170,6 +170,21 @@ impl Tool for ConfirmationTool {
     fn classify(&self, _arguments: &serde_json::Value) -> claw_api::ToolRisk {
         claw_api::ToolRisk::High
     }
+
+    fn recovery_capabilities_for(
+        &self,
+        _: &serde_json::Value,
+    ) -> claw_api::ToolRecoveryCapabilities {
+        in_memory_recovery_capabilities()
+    }
+}
+
+fn in_memory_recovery_capabilities() -> claw_api::ToolRecoveryCapabilities {
+    claw_api::ToolRecoveryCapabilities {
+        local_work: claw_api::ToolLocalWorkLifetime::FutureOwnsWork,
+        completion: claw_api::ToolCompletionEvidence::ExecutionFinished,
+        ..Default::default()
+    }
 }
 
 #[async_trait]
@@ -189,6 +204,13 @@ impl Tool for CountingRecoveryTool {
     async fn execute(&self, _arguments: serde_json::Value) -> ClawResult<String> {
         Ok((self.0.fetch_add(1, Ordering::SeqCst) + 1).to_string())
     }
+
+    fn recovery_capabilities_for(
+        &self,
+        _: &serde_json::Value,
+    ) -> claw_api::ToolRecoveryCapabilities {
+        in_memory_recovery_capabilities()
+    }
 }
 
 #[async_trait]
@@ -207,6 +229,23 @@ impl Tool for MockTool {
 
     async fn execute(&self, _arguments: serde_json::Value) -> ClawResult<String> {
         Ok(self.result.clone())
+    }
+
+    fn semantics(&self) -> claw_api::ToolSemantics {
+        claw_api::ToolSemantics {
+            read_only: true,
+            idempotent: true,
+            destructive: false,
+            external_side_effect: false,
+            safety_action: false,
+        }
+    }
+
+    fn recovery_capabilities_for(
+        &self,
+        _: &serde_json::Value,
+    ) -> claw_api::ToolRecoveryCapabilities {
+        in_memory_recovery_capabilities()
     }
 }
 
@@ -293,6 +332,43 @@ impl Provider for MockProviderManyToolCalls {
     ) -> ClawResult<Box<dyn futures::Stream<Item = ClawResult<claw_api::StreamChunk>> + Send + Unpin>>
     {
         Err(claw_api::ClawError::Provider("not supported".to_string()))
+    }
+
+    async fn warmup(&self) -> ClawResult<()> {
+        Ok(())
+    }
+
+    async fn models(&self) -> ClawResult<Vec<String>> {
+        Ok(vec![])
+    }
+}
+
+#[derive(Default)]
+struct MockProviderCumulativeToolCalls {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Provider for MockProviderCumulativeToolCalls {
+    fn name(&self) -> &'static str {
+        "mock_cumulative_tool_calls"
+    }
+
+    async fn is_available(&self) -> bool {
+        true
+    }
+
+    async fn chat(&self, request: &claw_api::ChatRequest) -> ClawResult<Response> {
+        let count = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        MockProviderManyToolCalls { count }.chat(request).await
+    }
+
+    async fn stream_chat(
+        &self,
+        request: &claw_api::ChatRequest,
+    ) -> ClawResult<Box<dyn futures::Stream<Item = ClawResult<claw_api::StreamChunk>> + Send + Unpin>>
+    {
+        MockProvider {}.stream_chat(request).await
     }
 
     async fn warmup(&self) -> ClawResult<()> {
@@ -751,6 +827,135 @@ async fn test_process_with_text_response() {
 }
 
 #[tokio::test]
+async fn completed_agent_checkpoint_waits_for_lock_and_honors_cancellation() {
+    struct PausedProvider {
+        calls: AtomicUsize,
+        entered: tokio::sync::Notify,
+        finish: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Provider for PausedProvider {
+        fn name(&self) -> &'static str {
+            "checkpoint-wait-test"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn chat(&self, _: &claw_api::ChatRequest) -> ClawResult<Response> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.finish.notified().await;
+            Ok(Response {
+                content: Some("mock response".to_string()),
+                tool_calls: None,
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+            })
+        }
+        async fn stream_chat(
+            &self,
+            _: &claw_api::ChatRequest,
+        ) -> ClawResult<
+            Box<dyn futures::Stream<Item = ClawResult<claw_api::StreamChunk>> + Send + Unpin>,
+        > {
+            Err(ClawError::Provider("not used".to_string()))
+        }
+        async fn warmup(&self) -> ClawResult<()> {
+            Ok(())
+        }
+        async fn models(&self) -> ClawResult<Vec<String>> {
+            Ok(vec![])
+        }
+    }
+
+    for cancel in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("agent-checkpoint.db");
+        std::fs::File::create(&database).unwrap();
+        let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
+        let checkpoint = Arc::new(crate::CheckpointManager::new(&url).await.unwrap());
+        let operation_lock = crate::file_lock::FileLock::for_database(
+            &database,
+            crate::file_lock::LockKind::Operations,
+        )
+        .unwrap();
+        let provider = Arc::new(PausedProvider {
+            calls: AtomicUsize::new(0),
+            entered: tokio::sync::Notify::new(),
+            finish: tokio::sync::Notify::new(),
+        });
+        let budget = claw_api::TaskBudget::new(
+            claw_api::ResourceLimits::default(),
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let mut agent = Agent::new(provider.clone(), vec![], AgentConfig::default())
+            .with_checkpoint(Arc::clone(&checkpoint))
+            .with_task_budget(budget);
+        let cancellation = agent.provider_cancel_signal().unwrap();
+        let trace_id = "completed-checkpoint-lock-test";
+        let mut run = Box::pin(agent.process_with_trace(trace_id, "hello"));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                () = provider.entered.notified() => {}
+                result = &mut run => panic!("provider did not pause: {result:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        let saved = checkpoint.load(trace_id).await.unwrap().unwrap();
+        assert_eq!(saved.phase, crate::AgentCheckpointPhase::BeforeProvider);
+        let exclusive = operation_lock.try_exclusive().await.unwrap().unwrap();
+        provider.finish.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                () = checkpoint.wait_for_completed_lock_contention() => {}
+                result = &mut run => panic!("checkpoint did not wait for the lock: {result:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            checkpoint.load(trace_id).await.unwrap().unwrap().phase,
+            crate::AgentCheckpointPhase::BeforeProvider
+        );
+
+        if cancel {
+            cancellation.send_replace(true);
+            let result = tokio::time::timeout(Duration::from_secs(10), &mut run)
+                .await
+                .unwrap();
+            assert!(
+                matches!(result, Err(ClawError::Agent(ref reason)) if reason == "run cancelled")
+            );
+            drop(exclusive);
+            let saved = checkpoint.load(trace_id).await.unwrap().unwrap();
+            assert_eq!(saved.phase, crate::AgentCheckpointPhase::BeforeProvider);
+            assert!(saved.final_response.is_none());
+        } else {
+            drop(exclusive);
+            let response = tokio::time::timeout(Duration::from_secs(10), &mut run)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response, "mock response");
+            let saved = checkpoint.load(trace_id).await.unwrap().unwrap();
+            assert_eq!(saved.phase, crate::AgentCheckpointPhase::Completed);
+            assert_eq!(saved.trace_id, trace_id);
+            assert_eq!(saved.final_response.as_deref(), Some("mock response"));
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        drop(run);
+        drop(agent);
+        checkpoint.close().await;
+    }
+}
+
+#[tokio::test]
 async fn test_clear() {
     let provider = Arc::new(MockProvider {});
     let mut agent = Agent::new(provider, vec![], AgentConfig::default());
@@ -769,7 +974,7 @@ async fn test_process_max_iterations_reached() {
         result: "ok".to_string(),
     });
     let config = AgentConfig {
-        max_iterations: 3,
+        max_iterations: 2,
         ..AgentConfig::default()
     };
     let mut agent = Agent::new(provider, vec![tool], config);
@@ -780,6 +985,16 @@ async fn test_process_max_iterations_reached() {
         ClawError::Agent(msg) => assert_eq!(msg, "Max iterations reached"),
         _ => panic!("Expected Agent error"),
     }
+    assert_eq!(
+        agent
+            .task_budget
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .usage
+            .provider_calls,
+        2
+    );
 }
 
 #[tokio::test]
@@ -814,9 +1029,19 @@ async fn test_process_provider_error() {
     let result = agent.process("hello").await;
     assert!(result.is_err());
     match result.unwrap_err() {
-        ClawError::Agent(msg) => assert!(msg.contains("connection failed")),
-        _ => panic!("Expected Agent error"),
+        ClawError::Provider(msg) => assert_eq!(msg, "connection failed"),
+        other => panic!("Expected Provider error, got {other:?}"),
     }
+    assert_eq!(
+        agent
+            .task_budget
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .usage
+            .provider_calls,
+        1
+    );
 }
 
 #[tokio::test]
@@ -876,6 +1101,159 @@ async fn volatile_graph_store_cannot_be_labeled_durable() {
     std::fs::remove_dir_all(root).ok();
 }
 
+async fn durable_request_fixture(
+    url: &str,
+    trace_id: &str,
+    message: &str,
+) -> (
+    claw_api::TaskBudget,
+    Arc<crate::SessionManager>,
+    crate::GraphOwner,
+    Arc<crate::ActivePermit>,
+) {
+    let limits = claw_api::ResourceLimits::default();
+    let budget = claw_api::TaskBudget::new(limits.clone(), std::time::Instant::now()).unwrap();
+    let admission = crate::AdmissionBudget::new(8, 16).unwrap();
+    let permit = Arc::new(admission.try_enter().unwrap().start().await.unwrap());
+    budget.attach_work_lifetime(permit.clone()).unwrap();
+    let ledger = Arc::new(crate::SessionManager::new(url).await.unwrap());
+    ledger
+        .bind_storage_limits(limits.storage, 30)
+        .await
+        .unwrap();
+    let owner = crate::GraphOwner {
+        namespace: "runtime".to_string(),
+        thread_id: trace_id.to_string(),
+        request_id: format!("request-{trace_id}"),
+        trace_id: trace_id.to_string(),
+    };
+    let identity = crate::RequestIdentity {
+        namespace: &owner.namespace,
+        thread_id: &owner.thread_id,
+        request_id: &owner.request_id,
+        trace_id: &owner.trace_id,
+        snapshot_fingerprint: "fixture-snapshot",
+    };
+    let start = ledger
+        .begin_request_with_agent_and_profile_and_input_bounded_with_budget(
+            identity,
+            message,
+            "default-agent",
+            &format!("run-{trace_id}"),
+            &crate::AgentToolProfile::all(),
+            &[],
+            None,
+            &budget.checkpoint().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(start, crate::RequestStart::Created(_)));
+    (budget, ledger, owner, permit)
+}
+
+#[tokio::test]
+async fn provider_request_identity_is_used_for_the_durable_dependency() {
+    struct RequestIdentityProvider {
+        entered: tokio::sync::Notify,
+        finish: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Provider for RequestIdentityProvider {
+        fn name(&self) -> &'static str {
+            "request-identity-test"
+        }
+        fn resource_identity_for(&self, _: &claw_api::ChatRequest) -> String {
+            "provider:local-inspection".to_string()
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn chat(&self, _: &claw_api::ChatRequest) -> ClawResult<Response> {
+            self.entered.notify_one();
+            self.finish.notified().await;
+            Ok(Response {
+                content: Some("ok".to_string()),
+                tool_calls: None,
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+            })
+        }
+        async fn stream_chat(
+            &self,
+            _: &claw_api::ChatRequest,
+        ) -> ClawResult<
+            Box<dyn futures::Stream<Item = ClawResult<claw_api::StreamChunk>> + Send + Unpin>,
+        > {
+            Err(ClawError::Provider("not used".to_string()))
+        }
+        async fn warmup(&self) -> ClawResult<()> {
+            Ok(())
+        }
+        async fn models(&self) -> ClawResult<Vec<String>> {
+            Ok(vec![])
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("provider-identity.db");
+    std::fs::File::create(&database).unwrap();
+    let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
+    let trace_id = "provider-identity-trace";
+    let (budget, ledger, owner, _permit) =
+        durable_request_fixture(&url, trace_id, "diagnose").await;
+    let provider = Arc::new(RequestIdentityProvider {
+        entered: tokio::sync::Notify::new(),
+        finish: tokio::sync::Notify::new(),
+    });
+    let mut agent = Agent::new(provider.clone(), vec![], AgentConfig::default())
+        .with_task_budget(budget.clone())
+        .with_request_ledger(ledger.clone());
+    agent.set_graph_owner(owner);
+    let request = agent.build_request().unwrap();
+    let mut call = Box::pin(agent.managed_provider_chat(trace_id, request, budget));
+    tokio::select! {
+        () = provider.entered.notified() => {}
+        result = &mut call => panic!("provider ended early: {result:?}"),
+    }
+    assert!(
+        ledger
+            .dependency_work_for_resource("provider:local-inspection")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        ledger
+            .dependency_work_for_resource("provider:request-identity-test")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    provider.finish.notify_one();
+    call.await.unwrap();
+    assert!(
+        ledger
+            .dependency_work_for_resource("provider:local-inspection")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+fn remove_durable_test_fixture(root: &std::path::Path) {
+    let parent = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let target = std::fs::canonicalize(root).unwrap();
+    let name = target.file_name().and_then(|name| name.to_str()).unwrap();
+    assert_eq!(target.parent(), Some(parent.as_path()));
+    assert!(
+        name.starts_with("claw-agent-recovery-")
+            || name.starts_with("claw-agent-confirmation-")
+            || name.starts_with("claw-confirm-")
+    );
+    std::fs::remove_dir_all(target).ok();
+}
+
 #[tokio::test]
 async fn pending_checkpoint_recovers_committed_tool_without_reexecution() {
     let root = std::env::temp_dir().join(format!("claw-agent-recovery-{}", uuid::Uuid::new_v4()));
@@ -901,6 +1279,8 @@ async fn pending_checkpoint_recovers_committed_tool_without_reexecution() {
     ));
     let trace_id = "durable-trace";
     let user_message = "perform the effect once";
+    let (budget, ledger, owner, _permit) =
+        durable_request_fixture(&url, trace_id, user_message).await;
     let tool_call = ToolCall {
         id: "call-durable".to_string(),
         function: FunctionCall {
@@ -910,17 +1290,21 @@ async fn pending_checkpoint_recovers_committed_tool_without_reexecution() {
     };
 
     let outcome = graph
-        .command(crate::GraphCommand::Start {
-            run_id: format!("agent:{trace_id}:tool:{}", tool_call.id),
-            thread_id: trace_id.to_string(),
-            goal: "agent tool dispatch".to_string(),
-            action: claw_api::Action::new(
-                tool_call.id.clone(),
-                claw_api::ActionKind::Custom("counting_recovery".to_string()),
-                "counting_recovery",
-                serde_json::json!({"value": 1}),
-            ),
-        })
+        .command_with_owner_and_budget(
+            crate::GraphCommand::Start {
+                run_id: format!("agent:{trace_id}:tool:{}", tool_call.id),
+                thread_id: trace_id.to_string(),
+                goal: "agent tool dispatch".to_string(),
+                action: claw_api::Action::new(
+                    tool_call.id.clone(),
+                    claw_api::ActionKind::Custom("counting_recovery".to_string()),
+                    "counting_recovery",
+                    serde_json::json!({"value": 1}),
+                ),
+            },
+            Some(owner.clone()),
+            budget.clone(),
+        )
         .await;
     assert!(matches!(outcome, crate::GraphOutcome::Completed(_)));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -966,7 +1350,10 @@ async fn pending_checkpoint_recovers_committed_tool_without_reexecution() {
     let mut agent = Agent::new(provider, Vec::new(), config)
         .with_kernel((*kernel).clone())
         .with_durable_runtime(Arc::clone(&graph), Arc::clone(&checkpoint))
-        .unwrap();
+        .unwrap()
+        .with_task_budget(budget)
+        .with_request_ledger(ledger);
+    agent.set_graph_owner(owner);
 
     let mut events = Vec::new();
     let response = agent
@@ -995,7 +1382,7 @@ async fn pending_checkpoint_recovers_committed_tool_without_reexecution() {
     checkpoint.close().await;
     drop(agent);
     drop(checkpoint);
-    std::fs::remove_dir_all(root).ok();
+    remove_durable_test_fixture(&root);
 }
 
 #[tokio::test]
@@ -1139,23 +1526,24 @@ async fn completed_checkpoint_is_cached_until_host_ack_without_provider_replay()
 
 async fn durable_confirmation_agent(
     label: &str,
+    trace_id: &str,
+    message: &str,
 ) -> (
     Agent,
     Arc<AtomicUsize>,
     Arc<crate::CheckpointManager>,
     Arc<crate::SqliteCheckpointStore>,
     std::path::PathBuf,
+    Arc<crate::ActivePermit>,
 ) {
-    let root = std::env::temp_dir().join(format!(
-        "claw-agent-confirmation-{label}-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let root = std::env::temp_dir().join(format!("claw-confirm-{label}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let database = root.join("agent-confirmation.db");
     std::fs::File::create(&database).unwrap();
     let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
     let checkpoint = Arc::new(crate::CheckpointManager::new(&url).await.unwrap());
     let graph_store = Arc::new(crate::SqliteCheckpointStore::new(&url).await.unwrap());
+    let (budget, ledger, owner, permit) = durable_request_fixture(&url, trace_id, message).await;
     let tool_calls = Arc::new(AtomicUsize::new(0));
     let mut registry = claw_tools::ToolRegistry::new();
     registry
@@ -1170,7 +1558,7 @@ async fn durable_confirmation_agent(
         graph_store.clone(),
     ));
     let provider_calls = Arc::new(AtomicUsize::new(0));
-    let agent = Agent::new(
+    let mut agent = Agent::new(
         Arc::new(ConfirmationProvider(provider_calls)),
         Vec::new(),
         AgentConfig {
@@ -1180,16 +1568,43 @@ async fn durable_confirmation_agent(
     )
     .with_kernel((*kernel).clone())
     .with_durable_runtime(graph, Arc::clone(&checkpoint))
-    .unwrap();
-    (agent, tool_calls, checkpoint, graph_store, root)
+    .unwrap()
+    .with_task_budget(budget)
+    .with_request_ledger(ledger);
+    agent.set_graph_owner(owner);
+    (agent, tool_calls, checkpoint, graph_store, root, permit)
+}
+
+#[tokio::test]
+async fn durable_confirmation_without_request_ledger_fails_closed() {
+    let trace_id = "confirmation-missing-ledger";
+    let message = "do not start without the durable request ledger";
+    let (mut agent, calls, checkpoint, graph_store, root, _permit) =
+        durable_confirmation_agent("missing-ledger", trace_id, message).await;
+    agent.request_ledger = None;
+    let error = agent
+        .process_with_trace(trace_id, message)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires its request identity and ledger")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    graph_store.close().await;
+    checkpoint.close().await;
+    drop(agent);
+    drop(checkpoint);
+    remove_durable_test_fixture(&root);
 }
 
 #[tokio::test]
 async fn durable_confirmation_approval_replays_committed_output_until_ack() {
-    let (mut agent, calls, checkpoint, graph_store, root) =
-        durable_confirmation_agent("approve").await;
     let trace_id = "confirmation-approval";
     let message = "perform a high-risk action";
+    let (mut agent, calls, checkpoint, graph_store, root, _permit) =
+        durable_confirmation_agent("approve", trace_id, message).await;
 
     let error = agent
         .process_with_trace(trace_id, message)
@@ -1229,15 +1644,15 @@ async fn durable_confirmation_approval_replays_committed_output_until_ack() {
     checkpoint.close().await;
     drop(agent);
     drop(checkpoint);
-    std::fs::remove_dir_all(root).ok();
+    remove_durable_test_fixture(&root);
 }
 
 #[tokio::test]
 async fn durable_confirmation_rejection_cancels_without_executing() {
-    let (mut agent, calls, checkpoint, graph_store, root) =
-        durable_confirmation_agent("reject").await;
     let trace_id = "confirmation-rejection";
     let message = "do not perform this action";
+    let (mut agent, calls, checkpoint, graph_store, root, _permit) =
+        durable_confirmation_agent("reject", trace_id, message).await;
 
     let error = agent
         .process_with_trace(trace_id, message)
@@ -1262,7 +1677,7 @@ async fn durable_confirmation_rejection_cancels_without_executing() {
     checkpoint.close().await;
     drop(agent);
     drop(checkpoint);
-    std::fs::remove_dir_all(root).ok();
+    remove_durable_test_fixture(&root);
 }
 
 #[tokio::test]
@@ -1291,7 +1706,7 @@ async fn test_process_rejects_tool_calls_over_budget() {
 
 #[tokio::test]
 async fn test_process_rejects_cumulative_tool_calls_over_budget() {
-    let provider = Arc::new(MockProviderAlwaysToolCalls {});
+    let provider = Arc::new(MockProviderCumulativeToolCalls::default());
     let tool = Arc::new(MockTool {
         name: "test_tool",
         result: "tool_result".to_string(),
@@ -1301,7 +1716,7 @@ async fn test_process_rejects_cumulative_tool_calls_over_budget() {
         max_tool_calls_per_turn: 2,
         ..AgentConfig::default()
     };
-    let mut agent = Agent::new(provider, vec![tool], config);
+    let mut agent = Agent::new(provider.clone(), vec![tool], config);
 
     let result = agent.process("too many cumulative tools").await;
 
@@ -1311,8 +1726,12 @@ async fn test_process_rejects_cumulative_tool_calls_over_budget() {
         }
         _ => panic!("Expected Agent error"),
     }
-    // Context: user + (assistant+tool_calls + tool_result) × 2 iterations = 5
-    assert_eq!(agent.messages().len(), 5);
+    // The second response is rejected before its two calls are dispatched.
+    assert_eq!(agent.messages().len(), 3);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    let usage = agent.task_budget.as_ref().unwrap().snapshot().usage;
+    assert_eq!(usage.provider_calls, 2);
+    assert_eq!(usage.tool_calls, 1);
 }
 
 #[test]
@@ -1862,9 +2281,19 @@ async fn test_process_next_task_provider_error() {
     let err = result.unwrap();
     assert!(err.is_err());
     match err.unwrap_err() {
-        ClawError::Agent(msg) => assert!(msg.contains("connection failed")),
-        _ => panic!("Expected Agent error"),
+        ClawError::Provider(msg) => assert_eq!(msg, "connection failed"),
+        other => panic!("Expected Provider error, got {other:?}"),
     }
+    assert_eq!(
+        agent
+            .task_budget
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .usage
+            .provider_calls,
+        1
+    );
 }
 
 #[test]
@@ -2288,7 +2717,7 @@ async fn test_process_with_events_rejects_tool_calls_over_budget() {
 
 #[tokio::test]
 async fn test_process_with_events_rejects_cumulative_tool_calls_over_budget() {
-    let provider = Arc::new(MockProviderAlwaysToolCalls {});
+    let provider = Arc::new(MockProviderCumulativeToolCalls::default());
     let tool = Arc::new(MockTool {
         name: "test_tool",
         result: "tool_ok".to_string(),
@@ -2298,7 +2727,7 @@ async fn test_process_with_events_rejects_cumulative_tool_calls_over_budget() {
         max_tool_calls_per_turn: 2,
         ..AgentConfig::default()
     };
-    let mut agent = Agent::new(provider, vec![tool], config);
+    let mut agent = Agent::new(provider.clone(), vec![tool], config);
 
     let mut events = Vec::new();
     let result = agent
@@ -2317,13 +2746,17 @@ async fn test_process_with_events_rejects_cumulative_tool_calls_over_budget() {
             .iter()
             .filter(|e| matches!(e, claw_api::StepEvent::ToolCallPending { .. }))
             .count(),
-        2
+        1
     );
     assert!(matches!(
         events.last(),
         Some(claw_api::StepEvent::Error { error, .. })
             if error.contains("Tool call limit exceeded: received 3, maximum 2")
     ));
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    let usage = agent.task_budget.as_ref().unwrap().snapshot().usage;
+    assert_eq!(usage.provider_calls, 2);
+    assert_eq!(usage.tool_calls, 1);
 }
 
 #[tokio::test]

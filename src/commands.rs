@@ -3,10 +3,12 @@
 //! Implements dispatch for Status, Config, Tool, and Memory subcommands.
 //! Also contains shared helper functions used across the application.
 
+use anyhow::Context;
 use chrono::Utc;
 use claw_api::{Action, ActionKind, ExecutionRequest, ExecutionState, PolicyDecision};
 use claw_runtime::{RuntimeProfile, RuntimeServices};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use crate::cli::{Commands, ConfigAction, MemoryAction, ToolAction};
 
@@ -39,6 +41,64 @@ pub(crate) fn load_config() -> anyhow::Result<claw_config::Config> {
     )?)
 }
 
+pub(crate) fn configured_restart_directory(
+    config: &claw_config::Config,
+) -> anyhow::Result<PathBuf> {
+    let diagnostic = RuntimeServices::inspect_storage_read_only(config)?;
+    if diagnostic.graph_path.contains('\u{fffd}') {
+        anyhow::bail!("无法无损解析数据目录，请使用 --data-dir 指定确切路径");
+    }
+    let graph = Path::new(&diagnostic.graph_path);
+    if graph.file_name() != Some(std::ffi::OsStr::new("graph-checkpoints.db")) {
+        anyhow::bail!("运行时数据目录不可用，请使用 --data-dir 指定确切路径");
+    }
+    graph
+        .parent()
+        .map(Path::to_path_buf)
+        .context("运行时数据目录没有父路径")
+}
+
+fn storage_diagnostic_json(config: &claw_config::Config) -> anyhow::Result<String> {
+    let diagnostic =
+        RuntimeServices::inspect_storage_read_only(config).context("无法只读检查存储状态")?;
+    Ok(serde_json::to_string(&diagnostic)?)
+}
+
+fn restart_result(data_dir: Option<PathBuf>, permit: bool) -> anyhow::Result<String> {
+    let data_dir = match data_dir {
+        Some(path) => path,
+        None => configured_restart_directory(&load_config()?)?,
+    };
+    let budget = claw_runtime::restart::RestartBudget::open(&data_dir).with_context(|| {
+        format!(
+            "无法打开重启记录；请确认使用 Linux 完整 profile（启用 os-resources），且数据目录已存在。首次部署请先停止旧宿主，再正常启动宿主完成登记（{}）",
+            data_dir.display()
+        )
+    })?;
+    let current = budget
+        .state()
+        .context("无法读取重启记录；请检查记录和权限，不要删除或重置")?;
+    let state = if permit {
+        if !current.initialized {
+            anyhow::bail!(
+                "首次部署尚未登记，无法申请自动替换；请先确认旧宿主已停止，再正常启动宿主完成登记"
+            );
+        }
+        budget
+            .request_restart()
+            .context("无法申请重启许可；旧宿主必须已退出，且不得超过重启次数上限")?
+    } else {
+        current
+    };
+    Ok(serde_json::to_string(&serde_json::json!({
+        "initialized": state.initialized,
+        "last_process": state.last_process,
+        "last_15_minutes": state.last_15_minutes,
+        "last_hour": state.last_hour,
+        "permit_pending": state.permit_pending,
+    }))?)
+}
+
 pub(crate) fn action_kind_for_tool(tool_name: &str) -> ActionKind {
     match tool_name {
         "shell" | "bash" => ActionKind::Shell,
@@ -61,6 +121,12 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
     match action {
         #[cfg(all(unix, feature = "headless"))]
         Commands::Serve { .. } => anyhow::bail!("serve requires the headless host"),
+        Commands::RestartState { data_dir } => {
+            println!("{}", restart_result(data_dir, false)?);
+        }
+        Commands::RestartPermit { data_dir } => {
+            println!("{}", restart_result(data_dir, true)?);
+        }
         Commands::Status => {
             println!("Claw v{}", env!("CARGO_PKG_VERSION"));
             println!("Status: Unavailable (CLI is not connected to a live runtime)");
@@ -94,6 +160,8 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
                     config_path.display()
                 ),
             }
+            let config = load_config()?;
+            println!("Storage: {}", storage_diagnostic_json(&config)?);
         }
         Commands::Config { action } => match action {
             ConfigAction::Show => {
@@ -359,6 +427,119 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
 mod tests {
     use super::*;
 
+    fn isolated_runtime_config(root: &Path) -> claw_config::Config {
+        let mut config = claw_config::Config::default();
+        config.workspace.root = root.to_path_buf();
+        config.workspace.managed_roots = vec![root.to_path_buf()];
+        config.workspace.memory_dir = root.join("runtime");
+        config.workspace.logs_dir = root.join("logs");
+        config.workspace.temp_dir = root.join("temp");
+        config.memory.path = root.join("long-term.sqlite3");
+        config
+    }
+
+    #[cfg(not(all(target_os = "linux", feature = "os-resources")))]
+    #[test]
+    fn restart_without_linux_os_resources_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = restart_result(Some(dir.path().to_path_buf()), false).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<claw_runtime::restart::RestartError>(),
+            Some(claw_runtime::restart::RestartError::Unsupported)
+        ));
+        assert!(error.to_string().contains("os-resources"));
+        assert!(!dir.path().join("control").exists());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "os-resources"))]
+    #[test]
+    fn restart_commands_show_state_and_reject_unregistered_or_running_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let state: serde_json::Value =
+            serde_json::from_str(&restart_result(Some(root.clone()), false).unwrap()).unwrap();
+        assert_eq!(state["initialized"], false);
+        assert_eq!(state["last_process"], serde_json::Value::Null);
+        assert_eq!(state["last_15_minutes"], 0);
+        assert_eq!(state["last_hour"], 0);
+        assert_eq!(state["permit_pending"], false);
+        let error = restart_result(Some(root.clone()), true).unwrap_err();
+        assert!(error.to_string().contains("首次部署尚未登记"));
+        assert!(!root.join("control/restart-initialized").exists());
+        let budget = claw_runtime::restart::RestartBudget::open(&root).unwrap();
+        let _lease = budget.register_current_process().unwrap();
+        let record_path = root.join("control/restart-budget.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        record["permit_pending"] = serde_json::json!(true);
+        std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let before = std::fs::read(&record_path).unwrap();
+        let state: serde_json::Value =
+            serde_json::from_str(&restart_result(Some(root.clone()), false).unwrap()).unwrap();
+        assert_eq!(state["initialized"], true);
+        assert_eq!(state["last_process"]["pid"], std::process::id());
+        assert_eq!(state["permit_pending"], true);
+        assert_eq!(std::fs::read(&record_path).unwrap(), before);
+        assert!(restart_result(Some(root), true).is_err());
+        assert_eq!(std::fs::read(record_path).unwrap(), before);
+
+        let damaged = tempfile::tempdir().unwrap();
+        std::fs::create_dir(damaged.path().join("control")).unwrap();
+        let marker = damaged.path().join("control/restart-initialized");
+        std::fs::write(&marker, b"preserve").unwrap();
+        assert!(restart_result(Some(damaged.path().to_path_buf()), true).is_err());
+        assert_eq!(std::fs::read(marker).unwrap(), b"preserve");
+        assert!(!damaged.path().join("control/restart-budget.json").exists());
+    }
+
+    #[test]
+    fn status_storage_diagnostic_is_read_only_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = claw_config::Config::default();
+        config.workspace.memory_dir = dir.path().join("state");
+        config.memory.path = dir.path().join("memory.db");
+        let json: serde_json::Value =
+            serde_json::from_str(&storage_diagnostic_json(&config).unwrap()).unwrap();
+        assert!(
+            json["graph_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("graph-checkpoints.db")
+        );
+        assert!(json["graph_bytes"].is_null());
+        assert!(json["memory_bytes"].is_null());
+        assert!(!config.workspace.memory_dir.exists());
+        assert!(!config.memory.path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_default_directory_matches_runtime_normalization() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let external = dir.path().join("external");
+        std::fs::create_dir_all(workspace.join("state")).unwrap();
+        std::fs::create_dir(&external).unwrap();
+        std::os::unix::fs::symlink(&external, workspace.join("link")).unwrap();
+        let mut config = claw_config::Config::default();
+        config.workspace.memory_dir = workspace.join("link/../state");
+        config.memory.path = dir.path().join("memory.db");
+        assert_eq!(
+            configured_restart_directory(&config).unwrap(),
+            workspace.join("state").canonicalize().unwrap()
+        );
+        use std::os::unix::ffi::OsStringExt;
+        let non_utf8 = dir.path().join(std::ffi::OsString::from_vec(vec![0xff]));
+        std::fs::create_dir(&non_utf8).unwrap();
+        config.workspace.memory_dir = non_utf8;
+        assert!(
+            configured_restart_directory(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("--data-dir")
+        );
+    }
+
     #[test]
     fn test_action_kind_for_tool_maps_core_tools() {
         assert_eq!(action_kind_for_tool("shell"), ActionKind::Shell);
@@ -387,7 +568,9 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_services_keep_default_kernel_without_robot_config() {
-        let services = RuntimeServices::start(&claw_config::Config::default(), runtime_profile())
+        let root = tempfile::tempdir().unwrap();
+        let config = isolated_runtime_config(root.path());
+        let services = RuntimeServices::start(&config, runtime_profile())
             .await
             .unwrap();
 
@@ -399,35 +582,37 @@ mod tests {
                 .iter()
                 .any(|tool| tool.name == "file")
         );
+        services.shutdown().await.unwrap();
+        drop(services);
     }
 
     #[tokio::test]
     #[cfg(feature = "device-bridge")]
     async fn runtime_services_validate_configured_robot() {
-        let config = claw_config::Config {
-            robot: Some(claw_config::RobotConfig {
-                transport: claw_config::RobotTransportConfig::Tcp {
-                    addr: "127.0.0.1:9".parse().unwrap(),
-                },
-                owner: "claw".to_string(),
-                max_linear_mm_s: 0,
-                max_angular_mdeg_s: 180_000,
-                max_motion_duration_ms: 10_000,
-                lease_duration_ms: 5_000,
-                telemetry_timeout_ms: 1_000,
-                command_timeout_ms: 1_000,
-                assurance_mode: claw_api::RobotAssuranceMode::Legacy,
-                protocol_mode: claw_api::RobotProtocolMode::Auto,
-                max_acceleration_mm_s2: None,
-                max_deceleration_mm_s2: None,
-                max_jerk_mm_s3: None,
-                min_clearance_mm: None,
-                safety_margin_mm: None,
-                max_telemetry_age_ms: None,
-                max_device_timestamp_age_ms: None,
-            }),
-            ..claw_config::Config::default()
-        };
+        let root = tempfile::tempdir().unwrap();
+        let mut config = isolated_runtime_config(root.path());
+        config.robot = Some(claw_config::RobotConfig {
+            transport: claw_config::RobotTransportConfig::Tcp {
+                addr: "127.0.0.1:9".parse().unwrap(),
+            },
+            owner: "claw".to_string(),
+            robot_id: None,
+            max_linear_mm_s: 0,
+            max_angular_mdeg_s: 180_000,
+            max_motion_duration_ms: 10_000,
+            lease_duration_ms: 5_000,
+            telemetry_timeout_ms: 1_000,
+            command_timeout_ms: 1_000,
+            assurance_mode: claw_api::RobotAssuranceMode::Legacy,
+            protocol_mode: claw_api::RobotProtocolMode::Auto,
+            max_acceleration_mm_s2: None,
+            max_deceleration_mm_s2: None,
+            max_jerk_mm_s3: None,
+            min_clearance_mm: None,
+            safety_margin_mm: None,
+            max_telemetry_age_ms: None,
+            max_device_timestamp_age_ms: None,
+        });
 
         assert!(
             RuntimeServices::start(&config, runtime_profile())
@@ -441,8 +626,7 @@ mod tests {
     async fn runtime_services_expose_robot_tool_to_agents() {
         use tokio::io::AsyncReadExt;
 
-        let root =
-            std::env::temp_dir().join(format!("claw-command-robot-{}", uuid::Uuid::new_v4()));
+        let root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -451,13 +635,11 @@ mod tests {
             stream.read_to_end(&mut received).await.unwrap();
             received
         });
-        let mut config = claw_config::Config::default();
-        config.workspace.logs_dir = root.join("logs");
-        config.workspace.memory_dir = root.join("runtime");
-        config.memory.path = root.join("long-term.sqlite3");
+        let mut config = isolated_runtime_config(root.path());
         config.robot = Some(claw_config::RobotConfig {
             transport: claw_config::RobotTransportConfig::Tcp { addr },
             owner: "claw".to_string(),
+            robot_id: None,
             max_linear_mm_s: 1_000,
             max_angular_mdeg_s: 180_000,
             max_motion_duration_ms: 10_000,
@@ -481,12 +663,12 @@ mod tests {
         assert_eq!(services.agent_tools()[0].name(), "robot_control");
 
         services.shutdown().await.unwrap();
+        drop(services);
         let received = tokio::time::timeout(std::time::Duration::from_secs(1), server)
             .await
             .expect("robot transport server did not observe disconnect")
             .unwrap();
         assert!(!received.is_empty(), "shutdown must send a stop frame");
-        std::fs::remove_dir_all(root).ok();
     }
 
     // =========================================================================
@@ -494,17 +676,10 @@ mod tests {
     // =========================================================================
 
     #[test]
-    fn test_load_credentials_to_config_no_panic() {
-        // 使用默认配置调用，不应 panic（即使 CredentialStore 为空）
-        let mut config = claw_config::Config::default();
-        load_credentials_to_config(&mut config).unwrap();
-        // 验证默认配置的 provider 仍然正确
-        assert!(config.providers.anthropic.is_some());
-    }
-
-    #[test]
     fn test_load_credentials_to_config_preserves_existing_keys() {
         let mut config = claw_config::Config::default();
+        config.providers.openai = None;
+        config.providers.ollama = None;
         // 设置一个已有的 api_key
         if let Some(ref mut p) = config.providers.anthropic {
             p.api_key = Some("existing-key".to_string());
@@ -526,11 +701,13 @@ mod tests {
     #[test]
     fn test_load_credentials_to_config_no_op_for_none_providers() {
         let mut config = claw_config::Config::default();
-        // 将 openai 和 ollama 设为 None
+        // 不启用任何需要读取系统凭据的 provider
+        config.providers.anthropic = None;
         config.providers.openai = None;
         config.providers.ollama = None;
         load_credentials_to_config(&mut config).unwrap();
         // None 的 provider 仍然应为 None
+        assert!(config.providers.anthropic.is_none());
         assert!(config.providers.openai.is_none());
         assert!(config.providers.ollama.is_none());
     }

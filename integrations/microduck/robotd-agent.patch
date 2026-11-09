@@ -1,3 +1,5 @@
+diff --git a/robotd/src/main.rs b/robotd/src/main.rs
+index 762980b..53ce8ea 100644
 --- a/robotd/src/main.rs
 +++ b/robotd/src/main.rs
 @@ -18,6 +18,7 @@
@@ -8,18 +10,18 @@
  mod chorale;
  mod control;
  mod head_imu;
-@@ -235,6 +236,10 @@
-     /// Socket to serve the `robot.*` API on. `updaterd --robot-socket` must match.
+@@ -236,6 +237,10 @@ struct Args {
      #[arg(long, default_value = "/run/robotd.sock")]
      socket: PathBuf,
-+
+
 +    /// Experimental Agent endpoint, available only with --fake.
 +    #[arg(long, requires = "fake")]
 +    agent_socket: Option<PathBuf>,
-
++
      /// Params file. Defaults to `/etc/robot/robotd.toml`, which may be absent — an
      /// unprovisioned board comes up on defaults. A path given here must exist.
-@@ -1174,6 +1179,36 @@
+     #[arg(long)]
+@@ -1174,6 +1179,36 @@ async fn main() -> ExitCode {
      }
 
      let intents = Arc::new(Intents::new());
@@ -56,7 +58,7 @@
 
      start_head_imu(&state, &params, args.fake || args.sim.is_some());
 
-@@ -1243,6 +1278,13 @@
+@@ -1243,6 +1278,13 @@ async fn main() -> ExitCode {
      state.vetbook.save();
      // Bounded: an LED write that hangs on the expander must not hold the daemon up.
      let _ = tokio::time::timeout(Duration::from_secs(1), leds).await;
@@ -70,7 +72,15 @@
      let _ = std::fs::remove_file(&args.socket);
      code
  }
-@@ -2519,7 +2561,10 @@
+@@ -2461,6 +2503,7 @@ async fn control_loop<T: RobotIo>(
+     // republishes the last fresh sample, so it must republish that sample's read time too.
+     let mut sensors_read_ns = 0u64;
+     while !state.shutdown.load(Ordering::Relaxed) {
++        intents.agent.complete_manual(&intents);
+         ticker.tick().await;
+         let tick_start = Instant::now();
+
+@@ -2519,7 +2562,10 @@ async fn control_loop<T: RobotIo>(
          }
          state.fallen.store(safety.fallen(), Ordering::Relaxed);
 
@@ -82,7 +92,7 @@
          let (gated, deadman) = safety.gate(snapshot.command, snapshot.twist_age);
          let mut limits: Vec<duck_control::safety::Limit> = deadman.into_iter().collect();
 
-@@ -3908,10 +3953,18 @@
+@@ -3908,10 +3954,24 @@ async fn control_loop<T: RobotIo>(
              watch.commanded(&targets);
          }
 
@@ -95,8 +105,14 @@
 +            .apply(agent_generation, || {
 +                last_targets = targets;
 +                match safety.apply(targets, hold, gain) {
-+                    Ok(applied) => limits.extend(applied.limits),
-+                    Err(e) => tracing::warn!(error = %e, "bus write failed"),
++                    Ok(applied) => {
++                        limits.extend(applied.limits);
++                        true
++                    }
++                    Err(e) => {
++                        tracing::warn!(error = %e, "bus write failed");
++                        false
++                    }
 +                }
 +            })
 +            .is_none()
@@ -105,7 +121,7 @@
          }
 
          vettally.tick(&vetbook::Facts {
-@@ -4540,6 +4593,20 @@
+@@ -4540,14 +4600,47 @@ async fn handle(
              }
          };
 
@@ -116,7 +132,7 @@
 +                } else {
 +                    proto::Response::err(
 +                        Some(id),
-+                        proto::Error::new(proto::code::INTERNAL_ERROR, "unavailable"),
++                        proto::Error::new(proto::code::INTERNAL_ERROR, "busy"),
 +                    )
 +                };
 +                write_line(&mut write_half, &response).await?;
@@ -124,46 +140,50 @@
 +            continue;
 +        }
          let call = request.as_call();
++        if matches!(&call, Ok(proto::Call::RobotStop)) {
++            let accepted = intents.agent.stop(&intents);
++            if let Some(id) = request.id.clone() {
++                let response = if accepted {
++                    proto::Response::ok(Some(id), &proto::IntentResult::accepted())
++                } else {
++                    proto::Response::err(
++                        Some(id),
++                        proto::Error::new(proto::code::INTERNAL_ERROR, "unavailable"),
++                    )
++                };
++                write_line(&mut write_half, &response).await?;
++            }
++            continue;
++        }
 
          // Notifications get no reply, per the spec. Continuous intents arrive this way —
-@@ -4547,7 +4614,13 @@
+         // at 50 Hz a response per message would be pure overhead, and there is nothing
          // useful to say about a velocity that is superseded 20 ms later.
          let Some(id) = request.id.clone() else {
              if let Ok(call) = call {
 -                apply_intent(&state, &intents, &call);
 +                if manual_call(&call) {
-+                    let _ = intents
-+                        .agent
-+                        .manual(&intents, || apply_intent(&state, &intents, &call));
++                    agent::manual_notification(&state, &intents, &call);
 +                } else {
 +                    apply_intent(&state, &intents, &call);
 +                }
              }
              continue;
          };
-@@ -4577,11 +4650,51 @@
+@@ -4577,6 +4670,9 @@ async fn handle(
          }
 
          let response = match call {
-+            Ok(call) if manual_call(&call) => intents
-+                .agent
-+                .manual(&intents, || dispatch(&state, &intents, id.clone(), &call))
-+                .unwrap_or_else(|| {
-+                    if matches!(call, proto::Call::RobotStop) {
-+                        intents.stop();
-+                    }
-+                    proto::Response::err(
-+                        Some(id),
-+                        proto::Error::new(proto::code::INTERNAL_ERROR, "unavailable"),
-+                    )
-+                }),
++            Ok(call) if manual_call(&call) => {
++                agent::manual_request(Arc::clone(&state), Arc::clone(&intents), id, call).await
++            }
              Ok(call) => dispatch(&state, &intents, id, &call),
              Err(e) => proto::Response::err(Some(id), e),
          };
-         write_line(&mut write_half, &response).await?;
+@@ -4584,6 +4680,34 @@ async fn handle(
      }
-+}
-+
+ }
+
 +fn manual_call(call: &proto::Call) -> bool {
 +    matches!(
 +        call,
@@ -190,12 +210,16 @@
 +            | proto::Call::RobotSetSkill(_)
 +            | proto::Call::RobotRemoveSkill(_)
 +    )
- }
-
++}
++
  /// Answer one request.
+ ///
+ /// Synchronous and allocation-light on purpose: these answers must be available even when
+diff --git a/robotd/src/intents.rs b/robotd/src/intents.rs
+index 577fdf8..417ba27 100644
 --- a/robotd/src/intents.rs
 +++ b/robotd/src/intents.rs
-@@ -135,6 +135,7 @@
+@@ -135,6 +135,7 @@ pub enum WheeeHold {
  }
 
  pub struct Intents {
@@ -203,7 +227,7 @@
      /// Epoch for every stamp. `Instant` so the clock cannot run backwards under us.
      epoch: Instant,
      twist: ArcSwap<Stamped<[f64; 3]>>,
-@@ -266,6 +267,7 @@
+@@ -266,6 +267,7 @@ impl Intents {
          let epoch = Instant::now();
          Self {
              epoch,
@@ -211,16 +235,21 @@
              // Stamped at zero, so before any client connects the twist already reads as
              // maximally stale and the deadman holds the robot still. Starting "fresh" would
              // mean a robot that briefly believes it has a live driver.
+diff --git a/robotd/src/agent.rs b/robotd/src/agent.rs
+new file mode 100644
+index 0000000..b25b500
 --- /dev/null
 +++ b/robotd/src/agent.rs
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,1348 @@
++use std::collections::HashMap;
 +use std::io::Read;
 +use std::sync::{
-+    Mutex,
-+    atomic::{AtomicBool, Ordering},
++    Mutex, OnceLock,
++    atomic::{AtomicBool, AtomicU64, Ordering},
 +};
-+use std::time::Duration;
++use std::time::{Duration, Instant};
 +
++use arc_swap::ArcSwap;
 +use duck_ipc_proto as proto;
 +use serde_json::{Value, json};
 +use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -232,28 +261,67 @@
 +const MAX_AGE_MS: u64 = 250;
 +const LEASE_MS: u64 = 1000;
 +const MAX_LINE: usize = 65536;
++const PENDING: u64 = 1;
++const IN_FLIGHT: u64 = 2;
++const MANUAL: u64 = 4;
++const FAILED: u64 = 8;
++const DISCONNECTED: u64 = 16;
++const EVENT: u64 = 32;
++const DISCONNECTING_OWNER: u64 = u64::MAX;
++const FLAGS: u64 = EVENT - 1;
++
++struct ManualMotion {
++    sequence: u64,
++    twist: [f64; 3],
++    received: Instant,
++}
 +
 +#[derive(Default)]
 +struct State {
-+    session: String,
 +    generation: u64,
 +    owner: Option<u64>,
 +    lease: String,
 +    expires_ms: u64,
-+    manual: bool,
 +    sequence: u64,
 +    observation: u64,
-+    observation_owner: u64,
-+    captured_ms: u64,
++    observations: HashMap<u64, (u64, u64)>,
 +    command_deadline_ms: u64,
 +    command_observed_ms: u64,
++    command_action: String,
++    command_observation: u64,
++    applied: Option<Value>,
 +    active_command: bool,
 +}
 +
-+#[derive(Default)]
 +pub struct Arbitration {
 +    enabled: AtomicBool,
++    session: OnceLock<String>,
++    gate: AtomicU64,
++    // A disconnect reserves the owner slot until the matching state is revoked.
++    owner_connection: AtomicU64,
++    motion: ArcSwap<ManualMotion>,
++    available: tokio::sync::Notify,
++    manual_requests: Arc<tokio::sync::Semaphore>,
 +    state: Mutex<State>,
++}
++
++impl Default for Arbitration {
++    fn default() -> Self {
++        Self {
++            enabled: AtomicBool::new(false),
++            session: OnceLock::new(),
++            gate: AtomicU64::new(0),
++            owner_connection: AtomicU64::new(0),
++            motion: ArcSwap::from_pointee(ManualMotion {
++                sequence: 0,
++                twist: [0.0; 3],
++                received: Instant::now(),
++            }),
++            available: tokio::sync::Notify::new(),
++            manual_requests: Arc::new(tokio::sync::Semaphore::new(1)),
++            state: Mutex::new(State::default()),
++        }
++    }
 +}
 +
 +fn now_ms() -> u64 {
@@ -265,49 +333,169 @@
 +        let mut bytes = [0u8; 16];
 +        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
 +        let session: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-+        let mut state = self
-+            .state
-+            .lock()
-+            .map_err(|_| std::io::Error::other("agent lock poisoned"))?;
-+        state.session = session;
++        self.session
++            .set(session)
++            .map_err(|_| std::io::Error::other("agent session already initialized"))?;
 +        self.enabled.store(true, Ordering::Release);
 +        Ok(())
 +    }
 +
 +    fn revoke(state: &mut State, intents: &Intents) {
-+        if state.owner.take().is_some() {
++        if let Some(owner) = state.owner.take() {
++            let _ = intents.agent.owner_connection.compare_exchange(
++                owner,
++                0,
++                Ordering::SeqCst,
++                Ordering::SeqCst,
++            );
 +            state.generation = state.generation.saturating_add(1);
 +            state.active_command = false;
 +            intents.stop();
 +        }
 +    }
 +
-+    pub fn manual<F, T>(&self, intents: &Intents, f: F) -> Option<T>
-+    where
-+        F: FnOnce() -> T,
-+    {
++    fn publish_motion(&self, sequence: u64, twist: [f64; 3], received: Instant) {
++        let next = Arc::new(ManualMotion {
++            sequence,
++            twist,
++            received,
++        });
++        self.motion.rcu(|current| {
++            if current.sequence < sequence {
++                Arc::clone(&next)
++            } else {
++                Arc::clone(current)
++            }
++        });
++    }
++
++    fn motion_event(&self, twist: [f64; 3], stop: bool, expected: Option<u64>) -> bool {
++        let received = Instant::now();
++        loop {
++            let old = self.gate.load(Ordering::SeqCst);
++            if expected.is_some_and(|value| value != old) {
++                return false;
++            }
++            let Some(mut next) = old.checked_add(EVENT) else {
++                self.gate.fetch_or(PENDING | FAILED, Ordering::SeqCst);
++                return false;
++            };
++            next &= !DISCONNECTED;
++            if stop || old & MANUAL == 0 {
++                next |= PENDING;
++            }
++            if self
++                .gate
++                .compare_exchange(old, next, Ordering::SeqCst, Ordering::SeqCst)
++                .is_ok()
++            {
++                self.publish_motion(next & !FLAGS, twist, received);
++                return true;
++            }
++        }
++    }
++
++    pub fn stop(&self, intents: &Intents) -> bool {
 +        if !self.enabled.load(Ordering::Acquire) {
-+            return Some(f());
++            intents.stop();
++            return true;
 +        }
-+        let mut state = self.state.lock().ok()?;
-+        if !state.session.is_empty() {
++        self.motion_event([0.0; 3], true, None)
++    }
++
++    pub fn manual_move(&self, intents: &Intents, twist: [f64; 3], expected: Option<u64>) -> bool {
++        if !self.enabled.load(Ordering::Acquire) {
++            intents.set_twist(twist);
++            return true;
++        }
++        self.motion_event(twist, false, expected)
++    }
++
++    pub fn begin_manual(&self) -> bool {
++        if !self.enabled.load(Ordering::Acquire) {
++            return true;
++        }
++        loop {
++            let old = self.gate.load(Ordering::SeqCst);
++            if old & MANUAL != 0 || (old & PENDING != 0 && old & DISCONNECTED == 0) {
++                return true;
++            }
++            let Some(next) = old
++                .checked_add(EVENT)
++                .map(|value| (value | PENDING) & !DISCONNECTED)
++            else {
++                self.gate.fetch_or(PENDING | FAILED, Ordering::SeqCst);
++                return false;
++            };
++            if self
++                .gate
++                .compare_exchange(old, next, Ordering::SeqCst, Ordering::SeqCst)
++                .is_ok()
++            {
++                self.publish_motion(next & !FLAGS, [0.0; 3], Instant::now());
++                return true;
++            }
++        }
++    }
++
++    pub fn control(&self) -> Value {
++        let gate = self.gate.load(Ordering::SeqCst);
++        json!({
++            "session": self.session.get(),
++            "pending": gate & PENDING != 0,
++            "in_flight": gate & IN_FLIGHT != 0,
++            "manual": gate & (PENDING | MANUAL) == MANUAL,
++        })
++    }
++
++    pub fn complete_manual(&self, intents: &Intents) {
++        let gate = self.gate.load(Ordering::SeqCst);
++        if gate & (PENDING | IN_FLIGHT | FAILED) != PENDING
++            || self.motion.load().sequence != gate & !FLAGS
++        {
++            return;
++        }
++        let Ok(mut state) = self.state.try_lock() else {
++            return;
++        };
++        if self.gate.load(Ordering::SeqCst) == gate {
 +            Self::revoke(&mut state, intents);
-+            state.manual = true;
++            intents.stop();
++            let next = if gate & DISCONNECTED != 0 {
++                gate & !(PENDING | DISCONNECTED)
++            } else {
++                (gate & !PENDING) | MANUAL
++            };
++            let _ = self
++                .gate
++                .compare_exchange(gate, next, Ordering::SeqCst, Ordering::SeqCst);
 +        }
-+        Some(f())
++        drop(state);
++        self.available.notify_one();
 +    }
 +
 +    pub fn release_manual(&self, intents: &Intents) -> bool {
 +        if !self.enabled.load(Ordering::Acquire) {
 +            return false;
 +        }
-+        if let Ok(mut state) = self.state.lock() {
-+            state.manual = false;
++        let Ok(mut state) = self.state.try_lock() else {
++            return false;
++        };
++        let gate = self.gate.load(Ordering::SeqCst);
++        let released = if gate & (PENDING | IN_FLIGHT) != 0 {
++            false
++        } else if let Some(generation) = state.generation.checked_add(1) {
++            state.generation = generation;
 +            intents.stop();
-+            true
++            self.gate
++                .compare_exchange(gate, gate & !MANUAL, Ordering::SeqCst, Ordering::SeqCst)
++                .is_ok()
 +        } else {
 +            false
-+        }
++        };
++        drop(state);
++        self.available.notify_one();
++        released
 +    }
 +
 +    pub fn snapshot(&self, intents: &Intents) -> Option<(crate::intents::Snapshot, u64)> {
@@ -324,18 +512,30 @@
 +        {
 +            Self::revoke(&mut state, intents);
 +        }
-+        Some((intents.snapshot(), state.generation))
++        let mut snapshot = intents.snapshot();
++        if self.gate.load(Ordering::SeqCst) & (PENDING | MANUAL) == MANUAL {
++            let motion = self.motion.load();
++            snapshot.command.twist = motion.twist;
++            snapshot.twist_age = motion.received.elapsed();
++        }
++        let generation = state.generation;
++        drop(state);
++        self.available.notify_one();
++        Some((snapshot, generation))
 +    }
 +
 +    pub fn apply<F>(&self, generation: u64, f: F) -> Option<()>
 +    where
-+        F: FnOnce(),
++        F: FnOnce() -> bool,
 +    {
 +        if !self.enabled.load(Ordering::Acquire) {
 +            f();
 +            return Some(());
 +        }
-+        let state = self.state.lock().ok()?;
++        if self.gate.load(Ordering::SeqCst) & PENDING != 0 {
++            return None;
++        }
++        let mut state = self.state.lock().ok()?;
 +        let now = now_ms();
 +        if state.generation != generation
 +            || (state.owner.is_some()
@@ -344,17 +544,107 @@
 +                        && (now >= state.command_deadline_ms
 +                            || now.saturating_sub(state.command_observed_ms) > MAX_AGE_MS))))
 +        {
++            drop(state);
++            self.available.notify_one();
 +            return None;
 +        }
-+        f();
++        if self
++            .gate
++            .try_update(Ordering::SeqCst, Ordering::SeqCst, |gate| {
++                (gate & PENDING == 0).then_some(gate | IN_FLIGHT)
++            })
++            .is_err()
++        {
++            drop(state);
++            self.available.notify_one();
++            return None;
++        }
++        if f()
++            && state.active_command
++            && state.applied.as_ref().is_none_or(|record| {
++                record["lease"].as_str() != Some(&state.lease)
++                    || record["sequence"].as_u64() != Some(state.sequence)
++            })
++        {
++            state.applied = Some(json!({
++                "session": self.session.get(), "lease": state.lease,
++                "action_id": state.command_action, "sequence": state.sequence,
++                "observation": state.command_observation, "applied_ms": now_ms()
++            }));
++        }
++        self.gate.fetch_and(!IN_FLIGHT, Ordering::SeqCst);
++        drop(state);
++        self.available.notify_one();
 +        Some(())
 +    }
 +
-+    fn disconnect(&self, connection: u64, intents: &Intents) {
-+        if let Ok(mut state) = self.state.lock() {
-+            if state.owner == Some(connection) {
-+                Self::revoke(&mut state, intents);
++    fn register_disconnect(&self, connection: u64) -> bool {
++        if connection == 0
++            || connection == DISCONNECTING_OWNER
++            || self
++                .owner_connection
++                .compare_exchange(
++                    connection,
++                    DISCONNECTING_OWNER,
++                    Ordering::SeqCst,
++                    Ordering::SeqCst,
++                )
++                .is_err()
++        {
++            return false;
++        }
++        loop {
++            let old = self.gate.load(Ordering::SeqCst);
++            if old & MANUAL != 0 || (old & PENDING != 0 && old & DISCONNECTED == 0) {
++                break;
 +            }
++            let Some(next) = old
++                .checked_add(EVENT)
++                .map(|value| value | PENDING | DISCONNECTED)
++            else {
++                self.gate.fetch_or(PENDING | FAILED, Ordering::SeqCst);
++                break;
++            };
++            if self
++                .gate
++                .compare_exchange(old, next, Ordering::SeqCst, Ordering::SeqCst)
++                .is_ok()
++            {
++                self.publish_motion(next & !FLAGS, [0.0; 3], Instant::now());
++                break;
++            }
++        }
++        true
++    }
++
++    async fn disconnect(&self, connection: u64, intents: &Intents) {
++        let registered = self.register_disconnect(connection);
++        loop {
++            let done = match self.state.try_lock() {
++                Ok(mut state) => {
++                    state.observations.remove(&connection);
++                    if state.owner == Some(connection) {
++                        Self::revoke(&mut state, intents);
++                    }
++                    if registered && state.owner.is_none() {
++                        let _ = self.owner_connection.compare_exchange(
++                            DISCONNECTING_OWNER,
++                            0,
++                            Ordering::SeqCst,
++                            Ordering::SeqCst,
++                        );
++                    }
++                    drop(state);
++                    self.available.notify_one();
++                    true
++                }
++                Err(std::sync::TryLockError::Poisoned(_)) => true,
++                Err(std::sync::TryLockError::WouldBlock) => false,
++            };
++            if done {
++                return;
++            }
++            self.available.notified().await;
 +        }
 +    }
 +}
@@ -364,6 +654,89 @@
 +}
 +fn ok(id: Value, result: Value) -> Value {
 +    json!({"jsonrpc":"2.0", "id":id, "result":result})
++}
++
++fn busy(id: proto::Id) -> proto::Response {
++    proto::Response::err(
++        Some(id),
++        proto::Error::new(proto::code::INTERNAL_ERROR, "busy"),
++    )
++}
++
++pub fn manual_notification(state: &RobotState, intents: &Intents, call: &proto::Call) {
++    match call {
++        proto::Call::RobotStop => {
++            let _ = intents.agent.stop(intents);
++        }
++        proto::Call::RobotMove(p) => {
++            let _ = intents
++                .agent
++                .manual_move(intents, [p.vx, p.vy, p.vyaw], None);
++        }
++        _ if intents.agent.begin_manual() => {
++            crate::apply_intent(state, intents, call);
++        }
++        _ => {}
++    }
++}
++
++pub async fn manual_request(
++    state: Arc<RobotState>,
++    intents: Arc<Intents>,
++    id: proto::Id,
++    call: proto::Call,
++) -> proto::Response {
++    if !intents.agent.enabled.load(Ordering::Acquire) {
++        return crate::dispatch(&state, &intents, id, &call);
++    }
++    if !intents.agent.begin_manual() {
++        return proto::Response::err(
++            Some(id),
++            proto::Error::new(proto::code::INTERNAL_ERROR, "unavailable"),
++        );
++    }
++    let gate = intents.agent.gate.load(Ordering::SeqCst);
++    if gate & (PENDING | MANUAL) != MANUAL {
++        return busy(id);
++    }
++    let Ok(permit) = Arc::clone(&intents.agent.manual_requests).try_acquire_owned() else {
++        return busy(id);
++    };
++    let failed_id = id.clone();
++    match tokio::task::spawn_blocking(move || {
++        let _permit = permit;
++        let response = match intents.agent.state.try_lock() {
++            Ok(guard) => {
++                let response = if intents.agent.gate.load(Ordering::SeqCst) != gate {
++                    busy(id)
++                } else if let proto::Call::RobotMove(p) = &call {
++                    if intents
++                        .agent
++                        .manual_move(&intents, [p.vx, p.vy, p.vyaw], Some(gate))
++                    {
++                        proto::Response::ok(Some(id), &proto::IntentResult::accepted())
++                    } else {
++                        busy(id)
++                    }
++                } else {
++                    crate::dispatch(&state, &intents, id, &call)
++                };
++                drop(guard);
++                response
++            }
++            Err(_) => busy(id),
++        };
++        intents.agent.available.notify_one();
++        response
++    })
++    .await
++    {
++        Ok(response) => response,
++        Err(_) => proto::Response::err(
++            Some(failed_id),
++            proto::Error::new(proto::code::INTERNAL_ERROR, "unavailable"),
++        ),
++    }
 +}
 +
 +async fn line(stream: &mut UnixStream) -> std::io::Result<Option<Vec<u8>>> {
@@ -399,25 +772,36 @@
 +            }
 +            let method = request.get("method").and_then(Value::as_str).unwrap_or("");
 +            let params = request.get("params").unwrap_or(&Value::Null);
-+            let response = if method == "agent.observe" {
++            let response = if method == "agent.control" {
++                ok(id, intents.agent.control())
++            } else if method == "agent.observe" {
 +                match tokio::time::timeout(Duration::from_millis(MAX_AGE_MS), frames.recv()).await {
 +                    Ok(Ok(frame)) if frame.t_ns > 0 && now_ms().checked_sub(frame.t_ns / 1_000_000).is_some_and(|age| age <= MAX_AGE_MS) => {
-+                        match intents.agent.state.lock() {
++                        match intents.agent.state.try_lock() {
 +                            Ok(mut state) => {
 +                                state.observation = state.observation.saturating_add(1);
-+                                state.observation_owner = number;
-+                                state.captured_ms = frame.t_ns / 1_000_000;
-+                                ok(id, json!({"session":state.session,"observation":state.observation,"captured_ms":state.captured_ms,"state":frame}))
++                                let observation = state.observation;
++                                let captured_ms = frame.t_ns / 1_000_000;
++                                state.observations.insert(number, (observation, captured_ms));
++                                let response = ok(id, json!({"session":intents.agent.session.get(),"observation":observation,"captured_ms":captured_ms,"state":frame}));
++                                drop(state);
++                                intents.agent.available.notify_one();
++                                response
 +                            }
-+                            Err(_) => error(id, -32000, "unavailable"),
++                            Err(_) => error(id, -32000, "busy"),
 +                        }
 +                    }
 +                    _ => error(id, -32000, "observation unavailable"),
 +                }
 +            } else {
-+                match intents.agent.state.lock() {
-+                    Ok(mut state) => handle(&mut state, number, method, params, id, &intents),
-+                    Err(_) => error(id, -32000, "unavailable"),
++                match intents.agent.state.try_lock() {
++                    Ok(mut state) => {
++                        let response = handle(&mut state, number, method, params, id, &intents);
++                        drop(state);
++                        intents.agent.available.notify_one();
++                        response
++                    }
++                    Err(_) => error(id, -32000, "busy"),
 +                }
 +            };
 +            let mut response = serde_json::to_vec(&response)?;
@@ -427,7 +811,7 @@
 +        }
 +        Ok(())
 +    }.await;
-+    intents.agent.disconnect(number, &intents);
++    intents.agent.disconnect(number, &intents).await;
 +    result
 +}
 +
@@ -440,21 +824,51 @@
 +    intents: &Intents,
 +) -> Value {
 +    let now = now_ms();
++    let Some(session) = intents.agent.session.get() else {
++        return error(id, -32000, "unavailable");
++    };
 +    if state.owner.is_some() && now >= state.expires_ms {
 +        Arbitration::revoke(state, intents);
 +    }
++    if method == "agent.applied" {
++        return ok(id, json!({"applied":state.applied}));
++    }
 +    if method == "agent.acquire" {
-+        if state.manual || state.owner.is_some() {
++        let gate = intents.agent.gate.load(Ordering::SeqCst);
++        if gate & (PENDING | MANUAL) != 0
++            || state.owner.is_some()
++            || connection == 0
++            || connection == DISCONNECTING_OWNER
++            || intents
++                .agent
++                .owner_connection
++                .compare_exchange(0, connection, Ordering::SeqCst, Ordering::SeqCst)
++                .is_err()
++        {
++            return error(id, -32000, "control unavailable");
++        }
++        if intents
++            .agent
++            .gate
++            .compare_exchange(gate, gate, Ordering::SeqCst, Ordering::SeqCst)
++            .is_err()
++        {
++            let _ = intents.agent.owner_connection.compare_exchange(
++                connection,
++                0,
++                Ordering::SeqCst,
++                Ordering::SeqCst,
++            );
 +            return error(id, -32000, "control unavailable");
 +        }
 +        state.generation = state.generation.saturating_add(1);
 +        state.owner = Some(connection);
 +        state.sequence = 0;
-+        state.lease = format!("{}-{}", state.session, state.generation);
++        state.lease = format!("{}-{}", session, state.generation);
 +        state.expires_ms = now.saturating_add(LEASE_MS);
 +        return ok(
 +            id,
-+            json!({"session":state.session,"lease":state.lease,"expires_ms":state.expires_ms}),
++            json!({"session":session,"lease":state.lease,"expires_ms":state.expires_ms}),
 +        );
 +    }
 +    if method != "agent.move" && method != "agent.stop" {
@@ -473,9 +887,10 @@
 +    let Some(deadline) = p.get("deadline_ms").and_then(Value::as_u64) else {
 +        return error(id, -32602, "invalid deadline");
 +    };
-+    if state.manual
++    let gate = intents.agent.gate.load(Ordering::SeqCst);
++    if gate & (PENDING | MANUAL) != 0
 +        || state.owner != Some(connection)
-+        || p.get("session").and_then(Value::as_str) != Some(&state.session)
++        || p.get("session").and_then(Value::as_str) != Some(session)
 +        || p.get("lease").and_then(Value::as_str) != Some(&state.lease)
 +        || sequence <= state.sequence
 +        || deadline <= now
@@ -490,11 +905,15 @@
 +            p.get("vy").and_then(Value::as_f64),
 +            p.get("vyaw").and_then(Value::as_f64),
 +        ];
-+        if state.observation_owner != connection
-+            || observation != Some(state.observation)
-+            || state.observation == 0
++        let (observed, captured_ms) = state
++            .observations
++            .get(&connection)
++            .copied()
++            .unwrap_or((0, 0));
++        if observation != Some(observed)
++            || observed == 0
 +            || now
-+                .checked_sub(state.captured_ms)
++                .checked_sub(captured_ms)
 +                .is_none_or(|age| age > MAX_AGE_MS)
 +            || velocity
 +                .iter()
@@ -505,12 +924,31 @@
 +        let [Some(vx), Some(vy), Some(vyaw)] = velocity else {
 +            return error(id, -32602, "invalid velocity");
 +        };
++        if intents
++            .agent
++            .gate
++            .compare_exchange(gate, gate, Ordering::SeqCst, Ordering::SeqCst)
++            .is_err()
++        {
++            return error(id, -32000, "expired or invalid control");
++        }
++        state.generation = state.generation.saturating_add(1);
 +        intents.set_twist([vx, vy, vyaw]);
 +        state.sequence = sequence;
++        state.command_action = action.to_owned();
++        state.command_observation = observed;
 +        state.command_deadline_ms = deadline;
-+        state.command_observed_ms = state.captured_ms;
++        state.command_observed_ms = captured_ms;
 +        state.active_command = true;
 +    } else {
++        if intents
++            .agent
++            .gate
++            .compare_exchange(gate, gate, Ordering::SeqCst, Ordering::SeqCst)
++            .is_err()
++        {
++            return error(id, -32000, "expired or invalid control");
++        }
 +        Arbitration::revoke(state, intents);
 +    }
 +    ok(id, json!({"action_id":action,"accepted":true}))
@@ -526,6 +964,7 @@
 +        let (stream, _) = listener.accept().await?;
 +        number = number
 +            .checked_add(1)
++            .filter(|number| *number != DISCONNECTING_OWNER)
 +            .ok_or_else(|| std::io::Error::other("connection id exhausted"))?;
 +        let robot = Arc::clone(&robot);
 +        let intents = Arc::clone(&intents);
@@ -538,88 +977,379 @@
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++    use duck_control::io::{JointTargets, RobotIo};
++    use std::sync::mpsc;
++
++    fn setup() -> Arc<Intents> {
++        let intents = Arc::new(Intents::new());
++        intents
++            .agent
++            .session
++            .set("session".into())
++            .expect("session");
++        intents.agent.enabled.store(true, Ordering::Release);
++        intents
++    }
++
++    fn accept_move(intents: &Intents) -> Value {
++        let mut state = intents.agent.state.lock().expect("state");
++        state.observations.insert(1, (1, now_ms()));
++        let acquired = handle(
++            &mut state,
++            1,
++            "agent.acquire",
++            &json!({}),
++            json!(1),
++            intents,
++        );
++        let params = json!({"session":"session", "lease":acquired["result"]["lease"],
++            "sequence":1, "deadline_ms":now_ms()+200, "observation":1,
++            "action_id":"move-one", "vx":0.1, "vy":0.0, "vyaw":0.0});
++        assert_eq!(
++            handle(&mut state, 1, "agent.move", &params, json!(2), intents)["result"]["accepted"],
++            true
++        );
++        params
++    }
 +
 +    #[test]
-+    fn takeover_invalidates_snapshot_and_old_lease() {
-+        let intents = Intents::new();
-+        intents.agent.enabled.store(true, Ordering::Release);
++    fn stop_before_write_rejects_the_old_snapshot() {
++        let intents = setup();
++        let params = accept_move(&intents);
++        let (_, generation) = intents.agent.snapshot(&intents).expect("snapshot");
++        assert!(intents.agent.stop(&intents));
++        assert_eq!(intents.agent.control()["pending"], true);
++        assert!(!intents.agent.release_manual(&intents));
++        let mut called = false;
++        assert!(
++            intents
++                .agent
++                .apply(generation, || {
++                    called = true;
++                    true
++                })
++                .is_none()
++        );
++        assert!(!called);
 +        {
 +            let mut state = intents.agent.state.lock().expect("state");
-+            state.session = "test-session".into();
-+            let now = now_ms();
-+            state.observation = 1;
-+            state.observation_owner = 7;
-+            state.captured_ms = now;
-+            assert_eq!(
++            assert!(
 +                handle(
 +                    &mut state,
-+                    7,
++                    1,
++                    "agent.acquire",
++                    &json!({}),
++                    json!(3),
++                    &intents
++                )
++                .get("error")
++                .is_some()
++            );
++        }
++        intents.agent.complete_manual(&intents);
++        assert_eq!(intents.agent.control()["manual"], true);
++        assert!(intents.agent.apply(generation, || true).is_none());
++        assert!(intents.agent.release_manual(&intents));
++        let mut state = intents.agent.state.lock().expect("state");
++        let acquired = handle(
++            &mut state,
++            1,
++            "agent.acquire",
++            &json!({}),
++            json!(4),
++            &intents,
++        );
++        assert_ne!(acquired["result"]["lease"], params["lease"]);
++    }
++
++    #[test]
++    fn held_fake_write_reports_pending_until_the_cycle_finishes() {
++        let intents = setup();
++        let params = accept_move(&intents);
++        let (_, generation) = intents.agent.snapshot(&intents).expect("snapshot");
++        let (started_tx, started_rx) = mpsc::channel();
++        let (release_tx, release_rx) = mpsc::channel();
++        let worker = Arc::clone(&intents);
++        let thread = std::thread::spawn(move || {
++            let mut fake = duck_control::FakeIo::new();
++            worker
++                .agent
++                .apply(generation, || {
++                    started_tx.send(()).expect("started");
++                    release_rx.recv().expect("release");
++                    fake.write(&JointTargets::new([0.0; duck_control::NUM_JOINTS]))
++                        .is_ok()
++                })
++                .expect("apply");
++            fake.writes
++        });
++        started_rx
++            .recv_timeout(Duration::from_secs(2))
++            .expect("write started");
++        assert!(intents.agent.stop(&intents));
++        let control = intents.agent.control();
++        assert_eq!(control["pending"], true);
++        assert_eq!(control["in_flight"], true);
++        assert_eq!(control["manual"], false);
++        assert!(!intents.agent.release_manual(&intents));
++        intents.agent.complete_manual(&intents);
++        assert_eq!(intents.agent.control()["pending"], true);
++        release_tx.send(()).expect("release");
++        assert_eq!(thread.join().expect("worker"), 1);
++        let applied = intents
++            .agent
++            .state
++            .lock()
++            .expect("state")
++            .applied
++            .clone()
++            .expect("applied");
++        for key in ["session", "lease", "sequence", "observation", "action_id"] {
++            assert_eq!(applied[key], params[key]);
++        }
++        assert_eq!(intents.agent.control()["pending"], true);
++        intents.agent.complete_manual(&intents);
++        assert_eq!(intents.agent.control()["manual"], true);
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn owner_disconnect_fences_a_held_write_without_stopping_observers() {
++        use std::future::{Future, poll_fn};
++        use std::task::Poll;
++
++        for manual_event in 0..3 {
++            let intents = setup();
++            let params = accept_move(&intents);
++            let (_, generation) = intents.agent.snapshot(&intents).expect("snapshot");
++            let (started_tx, started_rx) = mpsc::channel();
++            let (release_tx, release_rx) = mpsc::channel();
++            let worker = Arc::clone(&intents);
++            let thread = std::thread::spawn(move || {
++                let mut fake = duck_control::FakeIo::new();
++                worker
++                    .agent
++                    .apply(generation, || {
++                        started_tx.send(()).expect("started");
++                        release_rx.recv().expect("release");
++                        fake.write(&JointTargets::new([0.0; duck_control::NUM_JOINTS]))
++                            .is_ok()
++                    })
++                    .expect("old write");
++                fake.writes
++            });
++            started_rx
++                .recv_timeout(Duration::from_secs(2))
++                .expect("write started");
++
++            let mut observer = Box::pin(intents.agent.disconnect(2, &intents));
++            assert!(poll_fn(|cx| Poll::Ready(observer.as_mut().poll(cx).is_pending())).await);
++            assert_eq!(intents.agent.control()["pending"], false);
++            assert_eq!(intents.agent.owner_connection.load(Ordering::SeqCst), 1);
++
++            let mut owner = Box::pin(intents.agent.disconnect(1, &intents));
++            assert!(poll_fn(|cx| Poll::Ready(owner.as_mut().poll(cx).is_pending())).await);
++            let control = intents.agent.control();
++            assert_eq!(control["pending"], true);
++            assert_eq!(control["in_flight"], true);
++            assert_eq!(
++                intents.agent.owner_connection.load(Ordering::SeqCst),
++                DISCONNECTING_OWNER
++            );
++            match manual_event {
++                1 => assert!(intents.agent.stop(&intents)),
++                2 => assert!(intents.agent.begin_manual()),
++                _ => {}
++            }
++            intents.agent.complete_manual(&intents);
++            assert_eq!(intents.agent.control()["pending"], true);
++            release_tx.send(()).expect("release");
++            assert_eq!(thread.join().expect("worker"), 1);
++            assert!(intents.agent.apply(generation, || true).is_none());
++            tokio::time::timeout(Duration::from_secs(2), async {
++                tokio::join!(owner, observer);
++            })
++            .await
++            .expect("disconnects finish");
++            let applied = intents
++                .agent
++                .state
++                .lock()
++                .expect("state")
++                .applied
++                .clone()
++                .expect("old write identity");
++            for key in ["session", "lease", "sequence", "observation", "action_id"] {
++                assert_eq!(applied[key], params[key]);
++            }
++            assert_eq!(intents.agent.control()["pending"], true);
++            {
++                let mut state = intents.agent.state.lock().expect("state");
++                assert!(
++                    handle(
++                        &mut state,
++                        3,
++                        "agent.acquire",
++                        &json!({}),
++                        json!(3),
++                        &intents
++                    )
++                    .get("error")
++                    .is_some()
++                );
++            }
++            intents.agent.complete_manual(&intents);
++            assert_eq!(intents.agent.control()["pending"], false);
++            assert_eq!(intents.agent.control()["manual"], manual_event != 0);
++            if manual_event != 0 {
++                assert!(intents.agent.release_manual(&intents));
++            }
++            let mut state = intents.agent.state.lock().expect("state");
++            let acquired = handle(
++                &mut state,
++                3,
++                "agent.acquire",
++                &json!({}),
++                json!(4),
++                &intents,
++            );
++            let new_lease = acquired["result"]["lease"].as_str().expect("new lease");
++            assert_ne!(new_lease, params["lease"].as_str().expect("old lease"));
++            let mut old_move = params.clone();
++            old_move["sequence"] = json!(2);
++            old_move["deadline_ms"] = json!(now_ms() + 200);
++            assert!(
++                handle(&mut state, 1, "agent.move", &old_move, json!(5), &intents)
++                    .get("error")
++                    .is_some()
++            );
++        }
++    }
++
++    #[tokio::test]
++    async fn late_old_disconnect_does_not_revoke_the_new_owner() {
++        let intents = setup();
++        let params = accept_move(&intents);
++        let replacement;
++        {
++            let mut state = intents.agent.state.lock().expect("state");
++            let stop = json!({
++                "session": params["session"], "lease": params["lease"],
++                "sequence": 2, "deadline_ms": now_ms() + 200, "action_id": "stop-old"
++            });
++            assert_eq!(
++                handle(&mut state, 1, "agent.stop", &stop, json!(3), &intents)["result"]["accepted"],
++                true
++            );
++            replacement = handle(
++                &mut state,
++                2,
++                "agent.acquire",
++                &json!({}),
++                json!(4),
++                &intents,
++            );
++            assert_ne!(replacement["result"]["lease"], params["lease"]);
++        }
++        intents.agent.disconnect(1, &intents).await;
++        assert_eq!(intents.agent.control()["pending"], false);
++        let state = intents.agent.state.lock().expect("state");
++        assert_eq!(state.owner, Some(2));
++        assert_eq!(
++            state.lease,
++            replacement["result"]["lease"].as_str().unwrap()
++        );
++        assert_eq!(intents.agent.owner_connection.load(Ordering::SeqCst), 2);
++    }
++
++    #[test]
++    fn disconnect_owner_claim_blocks_new_lease_until_revocation_finishes() {
++        let intents = setup();
++        accept_move(&intents);
++        assert!(
++            intents
++                .agent
++                .owner_connection
++                .compare_exchange(1, DISCONNECTING_OWNER, Ordering::SeqCst, Ordering::SeqCst,)
++                .is_ok()
++        );
++        let mut state = intents.agent.state.lock().expect("state");
++        Arbitration::revoke(&mut state, &intents);
++        assert!(state.owner.is_none());
++        assert_eq!(
++            intents.agent.owner_connection.load(Ordering::SeqCst),
++            DISCONNECTING_OWNER
++        );
++        assert!(
++            handle(
++                &mut state,
++                2,
++                "agent.acquire",
++                &json!({}),
++                json!(3),
++                &intents
++            )
++            .get("error")
++            .is_some()
++        );
++    }
++
++    #[test]
++    fn reserved_connection_ids_cannot_acquire_a_lease() {
++        let intents = setup();
++        let mut state = intents.agent.state.lock().expect("state");
++        for connection in [0, DISCONNECTING_OWNER] {
++            assert!(
++                handle(
++                    &mut state,
++                    connection,
 +                    "agent.acquire",
 +                    &json!({}),
 +                    json!(1),
 +                    &intents
-+                )["result"]["session"],
-+                "test-session"
-+            );
-+            let lease = state.lease.clone();
-+            let params = json!({"session":"test-session","lease":lease,"sequence":1,"deadline_ms":now + 200,"observation":1,"action_id":"one","vx":0.1,"vy":0.0,"vyaw":0.0});
-+            assert_eq!(
-+                handle(&mut state, 7, "agent.move", &params, json!(2), &intents)["result"]["accepted"],
-+                true
++                )
++                .get("error")
++                .is_some()
 +            );
 +        }
-+        let (_, generation) = intents.agent.snapshot(&intents).expect("snapshot");
-+        intents
-+            .agent
-+            .manual(&intents, || intents.set_twist([0.2, 0.0, 0.0]))
-+            .expect("manual");
-+        let mut wrote = false;
-+        assert!(intents.agent.apply(generation, || wrote = true).is_none());
-+        assert!(!wrote);
-+        let mut state = intents.agent.state.lock().expect("state");
-+        let response = handle(
-+            &mut state,
-+            7,
-+            "agent.acquire",
-+            &json!({}),
-+            json!(3),
-+            &intents,
++        assert_eq!(intents.agent.owner_connection.load(Ordering::SeqCst), 0);
++        assert!(state.owner.is_none());
++        assert!(
++            handle(
++                &mut state,
++                1,
++                "agent.acquire",
++                &json!({}),
++                json!(2),
++                &intents
++            )
++            .get("result")
++            .is_some()
 +        );
-+        assert!(response.get("error").is_some());
-+        drop(state);
-+        assert!(intents.agent.release_manual(&intents));
-+        assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
 +    }
 +
 +    #[test]
-+    fn write_holds_the_same_lock_as_takeover() {
-+        let intents = Intents::new();
-+        intents.agent.enabled.store(true, Ordering::Release);
-+        {
-+            let mut state = intents.agent.state.lock().expect("state");
-+            state.session = "session".into();
-+        }
++    fn failed_write_never_creates_applied_even_after_a_fake_write() {
++        let intents = setup();
++        accept_move(&intents);
 +        let (_, generation) = intents.agent.snapshot(&intents).expect("snapshot");
++        let mut fake = duck_control::FakeIo::new();
 +        intents
 +            .agent
 +            .apply(generation, || {
-+                assert!(
-+                    intents.agent.state.try_lock().is_err(),
-+                    "a takeover cannot acquire the lock while a write is in flight"
-+                );
++                fake.write(&JointTargets::new([0.0; duck_control::NUM_JOINTS]))
++                    .expect("fake write");
++                false
 +            })
 +            .expect("apply");
-+        assert!(intents.agent.manual(&intents, || ()).is_some());
++        assert_eq!(fake.writes, 1);
++        assert!(intents.agent.state.lock().expect("state").applied.is_none());
 +    }
 +
 +    #[test]
 +    fn old_session_observation_and_expired_deadline_are_refused() {
-+        let intents = Intents::new();
++        let intents = setup();
 +        let mut state = intents.agent.state.lock().expect("state");
-+        state.session = "current".into();
-+        state.observation = 2;
-+        state.observation_owner = 1;
-+        state.captured_ms = now_ms();
++        state.observations.insert(1, (2, now_ms()));
 +        let acquired = handle(
 +            &mut state,
 +            1,
@@ -628,11 +1358,8 @@
 +            json!(1),
 +            &intents,
 +        );
-+        let lease = acquired["result"]["lease"]
-+            .as_str()
-+            .expect("lease")
-+            .to_owned();
-+        let valid = json!({"session":"current","lease":lease,"sequence":1,"deadline_ms":now_ms()+200,"observation":2,"action_id":"one","vx":0.1,"vy":0.0,"vyaw":0.0});
++        let valid = json!({"session":"session", "lease":acquired["result"]["lease"], "sequence":1,
++            "deadline_ms":now_ms()+200, "observation":2, "action_id":"one", "vx":0.1, "vy":0.0, "vyaw":0.0});
 +        for (key, value) in [
 +            ("session", json!("old")),
 +            ("observation", json!(1)),
@@ -646,11 +1373,219 @@
 +                    .is_some()
 +            );
 +        }
-+        state.captured_ms = now_ms().saturating_sub(MAX_AGE_MS + 1);
++        state
++            .observations
++            .insert(1, (2, now_ms().saturating_sub(MAX_AGE_MS + 1)));
 +        assert!(
 +            handle(&mut state, 1, "agent.move", &valid, json!(3), &intents)
 +                .get("error")
 +                .is_some()
 +        );
++    }
++
++    #[test]
++    fn superseded_snapshot_cannot_create_an_applied_record() {
++        let intents = setup();
++        let mut params = accept_move(&intents);
++        let (_, generation) = intents.agent.snapshot(&intents).expect("snapshot");
++        {
++            let mut state = intents.agent.state.lock().expect("state");
++            params["sequence"] = json!(2);
++            params["action_id"] = json!("second");
++            assert_eq!(
++                handle(&mut state, 1, "agent.move", &params, json!(3), &intents)["result"]["accepted"],
++                true
++            );
++        }
++        assert!(intents.agent.apply(generation, || true).is_none());
++        let (_, current) = intents.agent.snapshot(&intents).expect("snapshot");
++        intents.agent.apply(current, || true).expect("write");
++        assert_eq!(
++            intents
++                .agent
++                .state
++                .lock()
++                .expect("state")
++                .applied
++                .as_ref()
++                .expect("record")["action_id"],
++            "second"
++        );
++    }
++
++    #[test]
++    fn latest_manual_event_wins_and_keeps_its_receipt_time() {
++        let intents = setup();
++        assert!(intents.agent.stop(&intents));
++        assert!(intents.agent.manual_move(&intents, [0.1, 0.0, 0.0], None));
++        let earlier = intents.agent.gate.load(Ordering::SeqCst) & !FLAGS;
++        assert!(intents.agent.stop(&intents));
++        intents
++            .agent
++            .publish_motion(earlier, [0.2, 0.0, 0.0], Instant::now());
++        assert_eq!(intents.agent.motion.load().twist, [0.0; 3]);
++        assert!(intents.agent.manual_move(&intents, [0.3, 0.0, 0.0], None));
++        let sequence = intents.agent.motion.load().sequence;
++        intents.agent.motion.store(Arc::new(ManualMotion {
++            sequence,
++            twist: [0.3, 0.0, 0.0],
++            received: Instant::now() - Duration::from_secs(1),
++        }));
++        intents.agent.complete_manual(&intents);
++        let (snapshot, _) = intents.agent.snapshot(&intents).expect("snapshot");
++        assert_eq!(snapshot.command.twist, [0.3, 0.0, 0.0]);
++        assert!(snapshot.twist_age >= Duration::from_secs(1));
++        let mut safety = duck_control::safety::Safety::new(
++            duck_control::FakeIo::new(),
++            duck_control::safety::SafetyConfig::default(),
++        );
++        let (gated, limit) = safety.gate(snapshot.command, snapshot.twist_age);
++        assert_eq!(gated.twist, [0.0; 3]);
++        assert_eq!(limit, Some(duck_control::safety::Limit::Deadman));
++    }
++
++    #[test]
++    fn exhausted_manual_sequence_stays_fail_closed() {
++        let intents = setup();
++        intents
++            .agent
++            .gate
++            .store(u64::MAX & !FLAGS, Ordering::SeqCst);
++        assert!(!intents.agent.stop(&intents));
++        intents.agent.complete_manual(&intents);
++        assert_eq!(intents.agent.control()["pending"], true);
++        assert!(!intents.agent.release_manual(&intents));
++    }
++
++    #[test]
++    fn chorale_notifications_keep_distinct_events() {
++        let intents = setup();
++        let robot = RobotState::new(
++            &crate::Params::default(),
++            std::path::Path::new("/test/robotd.toml"),
++            false,
++            false,
++        );
++        for id in [1, 2] {
++            let call = proto::Call::ChoraleHeard(proto::ChoraleHeard {
++                beacon: proto::ChoraleBeacon {
++                    piece: 1,
++                    beat: 1,
++                    register: 1,
++                    id,
++                    roster: Vec::new(),
++                },
++                from: id.to_string(),
++                age_us: 0,
++            });
++            manual_notification(&robot, &intents, &call);
++        }
++        let heard = intents.take_chorale_heard();
++        assert_eq!(heard.len(), 2);
++        assert_ne!(heard[0].beacon.id, heard[1].beacon.id);
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn busy_connections_do_not_block_the_stop_lane() {
++        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
++        let intents = setup();
++        let robot = Arc::new(RobotState::new(
++            &crate::Params::default(),
++            std::path::Path::new("/test/robotd.toml"),
++            false,
++            false,
++        ));
++        let (_, generation) = intents.agent.snapshot(&intents).expect("snapshot");
++        let (started_tx, started_rx) = mpsc::channel();
++        let (release_tx, release_rx) = mpsc::channel();
++        let worker = Arc::clone(&intents);
++        let thread = std::thread::spawn(move || {
++            let mut fake = duck_control::FakeIo::new();
++            worker
++                .agent
++                .apply(generation, || {
++                    started_tx.send(()).expect("started");
++                    release_rx.recv().expect("release");
++                    fake.write(&JointTargets::new([0.0; duck_control::NUM_JOINTS]))
++                        .is_ok()
++                })
++                .expect("apply");
++        });
++        started_rx
++            .recv_timeout(Duration::from_secs(2))
++            .expect("write started");
++        let mut clients = Vec::new();
++        for number in 1..=8 {
++            let (server, client) = UnixStream::pair().expect("agent pair");
++            tokio::spawn(connection(
++                server,
++                number,
++                Arc::clone(&robot),
++                Arc::clone(&intents),
++            ));
++            let mut client = BufReader::new(client);
++            client
++                .get_mut()
++                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"agent.acquire\"}\n")
++                .await
++                .expect("request");
++            let mut reply = String::new();
++            tokio::time::timeout(Duration::from_secs(1), client.read_line(&mut reply))
++                .await
++                .expect("busy response")
++                .expect("read");
++            assert_eq!(
++                serde_json::from_str::<Value>(&reply).expect("json")["error"]["message"],
++                "busy"
++            );
++            clients.push(client);
++        }
++        clients[0]
++            .get_mut()
++            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"agent.control\"}\n")
++            .await
++            .expect("control request");
++        let mut status = String::new();
++        tokio::time::timeout(Duration::from_secs(1), clients[0].read_line(&mut status))
++            .await
++            .expect("control response")
++            .expect("read");
++        assert_eq!(
++            serde_json::from_str::<Value>(&status).expect("json")["result"]["in_flight"],
++            true
++        );
++        let (server, client) = UnixStream::pair().expect("manual pair");
++        tokio::spawn(crate::handle(
++            Arc::clone(&robot),
++            Arc::clone(&intents),
++            server,
++        ));
++        let mut client = BufReader::new(client);
++        client.get_mut().write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"robot.move\",\"params\":{\"vx\":0.1,\"vy\":0.0,\"vyaw\":0.0}}\n{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"robot.stop\"}\n").await.expect("manual request");
++        let mut reply = String::new();
++        tokio::time::timeout(Duration::from_secs(1), client.read_line(&mut reply))
++            .await
++            .expect("stop response")
++            .expect("read");
++        assert_eq!(
++            serde_json::from_str::<Value>(&reply).expect("json")["result"]["accepted"],
++            true
++        );
++        assert_eq!(intents.agent.control()["in_flight"], true);
++        assert_eq!(intents.agent.control()["pending"], true);
++        release_tx.send(()).expect("release");
++        thread.join().expect("worker");
++        intents.agent.complete_manual(&intents);
++        assert_eq!(
++            intents
++                .agent
++                .snapshot(&intents)
++                .expect("snapshot")
++                .0
++                .command
++                .twist,
++            [0.0; 3]
++        );
++        drop(clients);
 +    }
 +}

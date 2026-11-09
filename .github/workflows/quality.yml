@@ -22,29 +22,22 @@ permissions:
 
 jobs:
   gateway-and-embodied:
-    name: Go gateway and Python embodied tools
+    name: Rust gateway and Python embodied tools
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v6
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
-          go-version: "1.27.3"
-          cache: false
+          components: clippy
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.13.7"
       - name: Install Python
         run: uv python install 3.15.2
-      - name: Test Go gateway
-        env:
-          GOTOOLCHAIN: go1.27.3
-          GOPROXY: "off"
-        run: go -C services/gateway test ./...
-      - name: Vet Go gateway
-        env:
-          GOTOOLCHAIN: go1.27.3
-          GOPROXY: "off"
-        run: go -C services/gateway vet ./...
+      - name: Test Rust gateway on Linux
+        run: cargo test --locked -p claw-gateway
+      - name: Lint Rust gateway on Linux
+        run: cargo clippy --locked -p claw-gateway --all-targets -- -D warnings
       - name: Check Python lock
         run: uv lock --locked --offline --no-python-downloads --project tools/embodied --python 3.15.2
       - name: Test Python embodied tools
@@ -131,6 +124,9 @@ jobs:
       - name: Enforce canonical instructions, no-stub, and GUI boundary rules
         shell: pwsh
         run: ./scripts/check-governance.ps1 -StrictGitState
+      - name: Test release candidate artifact validation
+        shell: pwsh
+        run: ./tests/release_candidate_artifact.ps1
 
   test:
     name: Test (${{ matrix.os }}, ${{ matrix.profile }})
@@ -168,6 +164,10 @@ jobs:
           restore-keys: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-test-
       - name: Run tests
         run: cargo test --locked ${{ matrix.cargo_args }}
+      - name: Test release candidate artifact validation on Windows
+        if: matrix.os == 'windows-latest' && matrix.profile == 'pc-agent'
+        shell: pwsh
+        run: ./tests/release_candidate_artifact.ps1
 
   recovery-contracts:
     name: Recovery Contracts
@@ -409,6 +409,23 @@ jobs:
           artifact_name="claw-${{ matrix.variant }}"
           cp -- "$BINARY_PATH" "$REPORT_DIR/$artifact_name"
           artifact_hash=$(sha256sum "$REPORT_DIR/$artifact_name" | cut -d ' ' -f 1)
+          runtime_package_file=''
+          runtime_package_hash=''
+          runtime_package_size=0
+          if [ "${{ matrix.variant }}" = linux-embedded-aarch64 ]; then
+            runtime_dir="$RUNNER_TEMP/microduck-linux-build/build/${{ matrix.target }}"
+            [ -f "$runtime_dir/bin/claw" ] && [ -f "$runtime_dir/bin/claw-gateway" ] \
+              && [ -f "$runtime_dir/lib/claw/libsqlite3.so.0" ] \
+              && [ -L "$runtime_dir/lib/claw/libsqlite3.so" ] \
+              && [ "$(readlink "$runtime_dir/lib/claw/libsqlite3.so")" = libsqlite3.so.0 ] \
+              && [ "$(sha256sum "$runtime_dir/bin/claw" | cut -d ' ' -f 1)" = "$artifact_hash" ] \
+              || { echo '::error::Microduck runtime package is incomplete or differs from the checked host'; exit 1; }
+            runtime_package_file=claw-linux-embedded-aarch64-runtime.tar.gz
+            tar -czf "$REPORT_DIR/$runtime_package_file" -C "$runtime_dir" \
+              bin/claw bin/claw-gateway lib/claw/libsqlite3.so.0 lib/claw/libsqlite3.so
+            runtime_package_hash=$(sha256sum "$REPORT_DIR/$runtime_package_file" | cut -d ' ' -f 1)
+            runtime_package_size=$(stat --printf='%s' "$REPORT_DIR/$runtime_package_file")
+          fi
           rust_version=$(rustc --version)
           if [[ "$rust_version" != "rustc $RUST_TOOLCHAIN "* ]]; then
             echo "::error::rustc is '$rust_version', expected $RUST_TOOLCHAIN"
@@ -440,6 +457,9 @@ jobs:
             --arg gui_lock_sha256 "$gui_lock" \
             --arg artifact_file "$artifact_name" \
             --arg artifact_sha256 "$artifact_hash" \
+            --arg runtime_package_file "$runtime_package_file" \
+            --arg runtime_package_sha256 "$runtime_package_hash" \
+            --argjson runtime_package_size "$runtime_package_size" \
             --argjson size_bytes "$size" \
             --argjson max_bytes "${{ matrix.max_bytes }}" \
             '{
@@ -480,7 +500,11 @@ jobs:
               artifactSha256: $artifact_sha256,
               sizeBytes: $size_bytes,
               maxBytes: $max_bytes
-            }' > "$REPORT_DIR/artifact-manifest.json"
+            } + (if $runtime_package_file == "" then {} else {
+              runtimePackageFile: $runtime_package_file,
+              runtimePackageSha256: $runtime_package_sha256,
+              runtimePackageSizeBytes: $runtime_package_size
+            } end)' > "$REPORT_DIR/artifact-manifest.json"
           {
             echo "### Binary Size: ${{ matrix.variant }}"
             echo
@@ -1133,12 +1157,71 @@ jobs:
               record_artifact_error "$evidence_name does not match its toolchain, commit, lockfiles, features, profile, binary, or architecture facts"
               entry_valid=false
             fi
+            local runtime_package_hash=missing
+            local runtime_package_size=-1
+            if [ "$expected_variant" = linux-embedded-aarch64 ]; then
+              local runtime_package_file=claw-linux-embedded-aarch64-runtime.tar.gz
+              local runtime_package="$evidence_dir/$runtime_package_file"
+              if [ ! -f "$runtime_package" ]; then
+                record_artifact_error "$evidence_name is missing $runtime_package_file"
+                entry_valid=false
+              else
+                runtime_package_hash=$(sha256sum "$runtime_package" | cut -d ' ' -f 1)
+                runtime_package_size=$(stat --printf='%s' "$runtime_package")
+                if ! jq -e --arg file "$runtime_package_file" --arg hash "$runtime_package_hash" \
+                  --argjson size "$runtime_package_size" \
+                  '.runtimePackageFile == $file and .runtimePackageSha256 == $hash
+                    and .runtimePackageSizeBytes == $size and $size > 0' "$manifest" >/dev/null; then
+                  record_artifact_error "$evidence_name runtime package hash or size does not match its manifest"
+                  entry_valid=false
+                fi
+                if ! python3 - "$runtime_package" "$actual_hash" <<'PY'
+          import hashlib
+          import sys
+          import tarfile
+
+          expected = {'bin/claw', 'bin/claw-gateway', 'lib/claw/libsqlite3.so.0', 'lib/claw/libsqlite3.so'}
+          try:
+              with tarfile.open(sys.argv[1], 'r:gz') as archive:
+                  members = archive.getmembers()
+                  entries = {member.name: member for member in members}
+                  if len(members) != len(expected) or set(entries) != expected:
+                      raise ValueError('unexpected, duplicate, or missing package paths')
+                  for name in expected - {'lib/claw/libsqlite3.so'}:
+                      if not entries[name].isfile() or entries[name].size <= 0:
+                          raise ValueError(f'{name} must be a non-empty regular file')
+                  for name in ('bin/claw', 'bin/claw-gateway'):
+                      if entries[name].mode & 0o111 != 0o111:
+                          raise ValueError(f'{name} must be executable')
+                  if entries['lib/claw/libsqlite3.so.0'].mode & 0o444 != 0o444:
+                      raise ValueError('SQLite must be readable')
+                  link = entries['lib/claw/libsqlite3.so']
+                  if not link.issym() or link.linkname != 'libsqlite3.so.0':
+                      raise ValueError('invalid SQLite linker symlink')
+                  digest = hashlib.sha256()
+                  with archive.extractfile(entries['bin/claw']) as host:
+                      for chunk in iter(lambda: host.read(1024 * 1024), b''):
+                          digest.update(chunk)
+                  if digest.hexdigest() != sys.argv[2]:
+                      raise ValueError('packaged host differs from the checked binary')
+          except (OSError, tarfile.TarError, ValueError) as error:
+              print(f'invalid runtime package: {error}', file=sys.stderr)
+              sys.exit(1)
+          PY
+                then
+                  record_artifact_error "$evidence_name runtime package contents are invalid"
+                  entry_valid=false
+                fi
+              fi
+            fi
             local entry
             entry=$(jq -c \
               --arg evidence_name "$evidence_name" \
               --arg manifest_sha256 "$manifest_sha256" \
               --arg downloaded_sha256 "$actual_hash" \
               --argjson downloaded_size "$actual_size" \
+              --arg runtime_package_hash "$runtime_package_hash" \
+              --argjson runtime_package_size "$runtime_package_size" \
               --argjson validated "$entry_valid" \
               '. + {
                 evidenceArtifact: $evidence_name,
@@ -1147,7 +1230,10 @@ jobs:
                 downloadedSha256: $downloaded_sha256,
                 downloadedSizeBytes: $downloaded_size,
                 validated: $validated
-              }' "$manifest")
+              } + (if .variant == "linux-embedded-aarch64" then {
+                downloadedRuntimePackageSha256: $runtime_package_hash,
+                downloadedRuntimePackageSizeBytes: $runtime_package_size
+              } else {} end)' "$manifest")
             artifacts_json=$(jq -c --argjson entry "$entry" '. + [$entry]' <<<"$artifacts_json")
           }
           validate_artifact binary-size-pc-agent pc-agent linux x86_64-unknown-linux-gnu release release claw-pc-agent 10485760 "--no-default-features --features pc-agent" "Advanced Micro Devices X86-64" "x86-64"

@@ -14,6 +14,7 @@ members = [
     "crates/claw-tui",
     "crates/claw-gui/src-tauri",
     "crates/claw-device-bridge",
+    "services/gateway-rust",
 ]
 
 [workspace.package]
@@ -49,7 +50,8 @@ thiserror = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 
 # Database
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "sqlite"] }
+libsqlite3-sys = { version = "=0.37.0", default-features = false }
 
 # TUI
 ratatui = { version = "0.30.1", default-features = false, features = ["std", "crossterm_0_28", "underline-color"] }
@@ -140,6 +142,7 @@ default = ["pc-agent"]
 # === High-level profiles ===
 # PC/desktop agent: full-featured with TUI, cloud providers, telegram, etc.
 pc-agent = [
+    "os-resources",
     "mimalloc",
     "cloud-providers",
     "network-tools",
@@ -164,6 +167,7 @@ win-dev = [
 
 # Linux x86_64 runtime: cloud/provider, process, network, SQLite, and device support
 linux-runtime = [
+    "os-resources",
     "mimalloc",
     "cloud-providers",
     "network-tools",
@@ -194,8 +198,9 @@ channels = ["dep:claw-channels"]
 sandbox = ["dep:claw-sandbox", "claw-tools/sandbox"]
 mimalloc = ["dep:mimalloc"]
 device-bridge = ["claw-runtime/robot", "claw-tools/robot"]
+os-resources = ["dep:claw-platform", "claw-runtime/os-resources"]
 minimal = ["claw-config/embedded"]
-headless = ["tokio/signal", "device-bridge"]
+headless = ["tokio/signal", "device-bridge", "os-resources"]
 
 [package]
 name = "claw"
@@ -206,6 +211,7 @@ repository.workspace = true
 
 [dependencies]
 claw-api = { path = "crates/claw-api" }
+claw-platform = { path = "crates/claw-platform", optional = true }
 claw-config = { path = "crates/claw-config", default-features = false }
 claw-runtime = { path = "crates/claw-runtime", default-features = false }
 claw-providers = { path = "crates/claw-providers", optional = true }

@@ -17,16 +17,22 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Commands {
-    /// Serve the headless agent over a private Unix socket.
+    /// 启动无界面宿主，通过私有 Unix socket 接收请求。
     #[cfg(all(unix, feature = "headless"))]
+    #[command(
+        after_help = "示例：claw serve --socket /tmp/claw-private/runtime.sock --principal operator --microduck-socket /tmp/claw-private/robotd.sock\n启动前请创建归当前用户所有、权限为 0700 的 /tmp/claw-private 目录。"
+    )]
     Serve {
+        /// 宿主 socket 的绝对路径；父目录须由当前用户持有且权限为 0700。
         #[arg(long)]
         socket: std::path::PathBuf,
+        /// 操作者身份（1 至 64 个 ASCII 字母、数字、点、下划线或连字符），须与 FSQ_GATEWAY_PRINCIPAL 一致。
         #[arg(long)]
         principal: String,
+        /// 可选模型转发 socket；省略后仅接受 microduck health。
         #[arg(long)]
         model_socket: Option<std::path::PathBuf>,
-        /// Enable inspection of this host-selected robotd socket.
+        /// 可选 robotd socket；仅接入健康查询，不启用运动控制。
         #[arg(long)]
         microduck_socket: Option<std::path::PathBuf>,
     },
@@ -39,6 +45,24 @@ pub(crate) enum Commands {
     },
     /// Show status
     Status,
+    /// 查看已登记宿主的重启次数和待使用许可（JSON）。
+    #[command(
+        after_help = "默认读取当前配置的 workspace.memory_dir；--data-dir 可指定数据根目录。读取时会在已有数据目录下创建 control 目录和锁文件，不授予许可，也不删除或重置记录。"
+    )]
+    RestartState {
+        /// 数据根目录；省略时使用当前配置。
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// 在确认旧宿主退出后申请一次重启许可（JSON）。
+    #[command(
+        after_help = "首次部署请先确认旧宿主已停止，再正常启动宿主完成登记；未登记时无法申请自动替换。记录损坏时请检查原因，不要删除或重置记录。"
+    )]
+    RestartPermit {
+        /// 数据根目录；省略时使用当前配置。
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
     /// Manage configuration
     Config {
         #[command(subcommand)]
@@ -117,6 +141,26 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    #[cfg(all(unix, feature = "headless"))]
+    #[test]
+    fn test_serve_help_describes_the_offline_setup() {
+        let error = match Cli::try_parse_from(["claw", "serve", "--help"]) {
+            Err(error) => error,
+            Ok(_) => panic!("Expected help output"),
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = error.to_string();
+        for required in [
+            "--socket",
+            "--principal",
+            "--microduck-socket",
+            "0700",
+            "microduck health",
+        ] {
+            assert!(help.contains(required), "missing {required} in help");
+        }
+    }
+
     #[cfg(feature = "cloud-providers")]
     #[test]
     fn test_cli_chat_command() {
@@ -145,6 +189,27 @@ mod tests {
     fn test_cli_status_command() {
         let cli = Cli::try_parse_from(["claw", "status"]).unwrap();
         assert!(matches!(cli.command, Commands::Status));
+    }
+
+    #[test]
+    fn test_restart_commands_parse_data_dir_and_describe_initial_setup() {
+        let cli = Cli::try_parse_from(["claw", "restart-state"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::RestartState { data_dir: None }
+        ));
+        let cli =
+            Cli::try_parse_from(["claw", "restart-permit", "--data-dir", "test-root"]).unwrap();
+        assert!(
+            matches!(cli.command, Commands::RestartPermit { data_dir: Some(path) } if path == std::path::Path::new("test-root"))
+        );
+        let help = Cli::try_parse_from(["claw", "restart-permit", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(help.contains("首次部署"));
+        assert!(help.contains("--data-dir"));
+        assert!(help.contains("未登记"));
     }
 
     #[test]

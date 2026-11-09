@@ -327,13 +327,20 @@ pub fn migrate_from_config(config: &mut Config) -> Result<usize, ClawError> {
 /// Returns `ClawError::CredentialError` if any keyring operation fails.
 pub fn load_credentials_to_config(config: &mut Config) -> Result<usize, ClawError> {
     let store = CredentialStore::new();
+    load_credentials_from(config, |provider| store.get(provider))
+}
+
+fn load_credentials_from(
+    config: &mut Config,
+    mut get: impl FnMut(&str) -> Result<String, ClawError>,
+) -> Result<usize, ClawError> {
     let mut loaded_count = 0;
 
     // 加载 Anthropic API key
     if let Some(ref mut anthropic) = config.providers.anthropic
         && anthropic.api_key.is_none()
     {
-        match store.get("anthropic") {
+        match get("anthropic") {
             Ok(key) => {
                 anthropic.api_key = Some(key);
                 loaded_count += 1;
@@ -346,7 +353,7 @@ pub fn load_credentials_to_config(config: &mut Config) -> Result<usize, ClawErro
     if let Some(ref mut openai) = config.providers.openai
         && openai.api_key.is_none()
     {
-        match store.get("openai") {
+        match get("openai") {
             Ok(key) => {
                 openai.api_key = Some(key);
                 loaded_count += 1;
@@ -359,7 +366,7 @@ pub fn load_credentials_to_config(config: &mut Config) -> Result<usize, ClawErro
     if let Some(ref mut ollama) = config.providers.ollama
         && ollama.api_key.is_none()
     {
-        match store.get("ollama") {
+        match get("ollama") {
             Ok(key) => {
                 ollama.api_key = Some(key);
                 loaded_count += 1;
@@ -453,10 +460,17 @@ mod tests {
 
     /// 测试 list_providers 方法
     #[test]
+    #[ignore = "requires a dedicated system keyring test environment"]
     fn test_list_providers() {
-        let store = CredentialStore::new();
+        let store = CredentialStore::with_service_name("claw-test");
         // 这个测试不会检查具体内容，因为依赖于系统状态
         let _providers = store.list_providers();
+    }
+
+    #[test]
+    fn test_list_providers_from_empty() {
+        let store = CredentialStore::new();
+        assert!(store.list_providers_from(&[]).is_empty());
     }
 
     /// 测试迁移函数（模拟场景）
@@ -473,8 +487,90 @@ mod tests {
     #[test]
     fn test_load_credentials_to_config_empty() {
         let mut config = Config::default();
-        let result = load_credentials_to_config(&mut config);
-        // 应该成功，但不会加载任何密钥
-        assert!(result.is_ok());
+        let mut requests = Vec::new();
+        let loaded = load_credentials_from(&mut config, |provider| {
+            requests.push(provider.to_string());
+            Err(ClawError::CredentialNotFound(provider.to_string()))
+        })
+        .unwrap();
+        assert_eq!(loaded, 0);
+        assert_eq!(requests, ["anthropic"]);
+        assert!(config.providers.anthropic.unwrap().api_key.is_none());
+    }
+
+    #[test]
+    fn test_load_credentials_to_config_fills_missing_key() {
+        let mut config = Config::default();
+        config.providers.openai = config.providers.anthropic.clone();
+        config.providers.ollama = Config::embedded_default().providers.ollama;
+        let mut requests = Vec::new();
+        let loaded = load_credentials_from(&mut config, |provider| {
+            requests.push(provider.to_string());
+            Ok(format!("{provider}-test-key"))
+        })
+        .unwrap();
+        assert_eq!(loaded, 3);
+        assert_eq!(requests, ["anthropic", "openai", "ollama"]);
+        assert_eq!(
+            config.providers.anthropic.unwrap().api_key.as_deref(),
+            Some("anthropic-test-key")
+        );
+        assert_eq!(
+            config.providers.openai.unwrap().api_key.as_deref(),
+            Some("openai-test-key")
+        );
+        assert_eq!(
+            config.providers.ollama.unwrap().api_key.as_deref(),
+            Some("ollama-test-key")
+        );
+    }
+
+    #[test]
+    fn test_load_credentials_to_config_preserves_existing_key() {
+        let mut config = Config::default();
+        config.providers.anthropic.as_mut().unwrap().api_key = Some("existing-key".to_string());
+        let loaded = load_credentials_from(&mut config, |_| {
+            panic!("existing keys must not be read from the credential store")
+        })
+        .unwrap();
+        assert_eq!(loaded, 0);
+        assert_eq!(
+            config.providers.anthropic.unwrap().api_key.as_deref(),
+            Some("existing-key")
+        );
+    }
+
+    #[test]
+    fn test_load_credentials_to_config_skips_absent_providers() {
+        let mut config = Config::default();
+        config.providers.anthropic = None;
+        config.providers.openai = None;
+        config.providers.ollama = None;
+        let loaded = load_credentials_from(&mut config, |_| {
+            panic!("absent providers must not be read from the credential store")
+        })
+        .unwrap();
+        assert_eq!(loaded, 0);
+        assert!(config.providers.anthropic.is_none());
+        assert!(config.providers.openai.is_none());
+        assert!(config.providers.ollama.is_none());
+    }
+
+    #[test]
+    fn test_load_credentials_to_config_propagates_read_failure() {
+        let mut config = Config::default();
+        config.providers.openai = config.providers.anthropic.clone();
+        let mut requests = Vec::new();
+        let error = load_credentials_from(&mut config, |provider| {
+            requests.push(provider.to_string());
+            Err(ClawError::CredentialError("test read failure".to_string()))
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, ClawError::CredentialError(message) if message == "test read failure")
+        );
+        assert_eq!(requests, ["anthropic"]);
+        assert!(config.providers.anthropic.unwrap().api_key.is_none());
+        assert!(config.providers.openai.unwrap().api_key.is_none());
     }
 }

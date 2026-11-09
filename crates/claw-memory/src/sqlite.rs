@@ -1,13 +1,15 @@
 #![cfg(feature = "sqlite")]
 
 use async_trait::async_trait;
-use claw_api::{Memory, MemoryEntry, MemoryMetadata, Result, SearchResult};
+use claw_api::{Memory, MemoryCapacityStatus, MemoryEntry, MemoryMetadata, Result, SearchResult};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Sqlite, SqlitePool};
+use sqlx::{AssertSqlSafe, Sqlite, SqliteConnection, SqlitePool};
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, warn};
@@ -15,6 +17,799 @@ use tracing::{debug, warn};
 /// 批量插入的记录类型
 type MemoryInsertTuple = (String, String, String, String, String, f64);
 const MAX_SEARCH_RESULTS: usize = 1_000;
+const WAL_SETTLEMENT_PENDING: &str = "WAL reservation settlement remains pending:";
+const MEMORY_SCHEMA: &[&str] = &[
+    r"
+    CREATE TABLE IF NOT EXISTS memories (
+        id TEXT PRIMARY KEY,
+        content TEXT NOT NULL,
+        metadata TEXT NOT NULL,
+        embedding BLOB,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        source TEXT DEFAULT '',
+        timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        importance REAL DEFAULT 0.0
+    )
+    ",
+    r"
+    CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+        content,
+        content='memories',
+        content_rowid='rowid'
+    )
+    ",
+    r"
+    CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+        INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+    END
+    ",
+    r"
+    CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+    END
+    ",
+    r"
+    CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+        INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+    END
+    ",
+];
+
+enum MemoryWriteFailure {
+    NotCommitted(claw_api::ClawError),
+    Unknown(claw_api::ClawError),
+}
+
+type MemoryWriteResult<T> = std::result::Result<T, MemoryWriteFailure>;
+
+struct RequestMemoryWait {
+    work: claw_api::WorkReservation,
+    finished: bool,
+}
+
+impl Drop for RequestMemoryWait {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.work.mark_retained();
+        }
+    }
+}
+
+/// SQLite transaction outcome established by the actual writer.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ManagedWalOutcome {
+    /// The writer observed a successful commit.
+    Committed,
+    /// The writer observed a successful rollback or proved no write began.
+    RolledBack,
+}
+
+struct ManagedWalEntry {
+    allocation_id: String,
+    guard: Box<dyn claw_api::storage_budget::StorageReservation>,
+    settled: bool,
+}
+
+/// Detect a confirmed SQLite outcome whose WAL receipt still needs settlement.
+#[doc(hidden)]
+#[must_use]
+pub fn is_managed_wal_settlement_pending(error: &claw_api::ClawError) -> bool {
+    matches!(error, claw_api::ClawError::Execution(message) if message.contains(WAL_SETTLEMENT_PENDING))
+}
+
+async fn discard_managed_connection(
+    connection: sqlx::pool::PoolConnection<Sqlite>,
+    reason: String,
+) -> claw_api::ClawError {
+    match connection.close().await {
+        Ok(()) => claw_api::ClawError::Execution(reason),
+        Err(error) => claw_api::ClawError::Execution(format!(
+            "{reason}; closing the SQLite connection failed: {error}"
+        )),
+    }
+}
+
+/// Own ledger guards and their VFS receipts for one SQLite transaction.
+#[doc(hidden)]
+pub struct ManagedWalReservation {
+    grant: Arc<crate::sqlite_vfs::WalGrant>,
+    entries: Vec<ManagedWalEntry>,
+    receipts: Option<crate::sqlite_vfs::WalReceipts>,
+    outcome: Option<ManagedWalOutcome>,
+    never_started: bool,
+}
+
+impl ManagedWalReservation {
+    /// Mark the first durable guard for VFS receipt settlement.
+    pub async fn new(
+        mut guard: Box<dyn claw_api::storage_budget::StorageReservation>,
+        database: claw_api::storage_budget::WalDatabase,
+        request_trace_id: Option<&str>,
+    ) -> Result<Self> {
+        let allocation = guard.wal_allocation().await?;
+        if allocation.database() != database || allocation.request_trace_id() != request_trace_id {
+            return Err(claw_api::ClawError::Execution(
+                "WAL allocation does not match its database or request owner".to_string(),
+            ));
+        }
+        let allocation_id = allocation.allocation_id().to_string();
+        let grant = crate::sqlite_vfs::WalGrant::new(allocation)?;
+        Ok(Self {
+            grant,
+            entries: vec![ManagedWalEntry {
+                allocation_id,
+                guard,
+                settled: false,
+            }],
+            receipts: None,
+            outcome: None,
+            never_started: false,
+        })
+    }
+
+    /// Add a second already-reserved guard before the SQLite write needs it.
+    pub async fn add(
+        &mut self,
+        mut guard: Box<dyn claw_api::storage_budget::StorageReservation>,
+    ) -> Result<()> {
+        if self.outcome.is_some() {
+            return Err(claw_api::ClawError::Execution(
+                "cannot add a WAL allocation after settlement started".to_string(),
+            ));
+        }
+        let allocation = guard.wal_allocation().await?;
+        let allocation_id = allocation.allocation_id().to_string();
+        self.grant.add_allocation(allocation)?;
+        self.entries.push(ManagedWalEntry {
+            allocation_id,
+            guard,
+            settled: false,
+        });
+        Ok(())
+    }
+
+    /// Return the grant that the same worker binds to its SQLite connection.
+    #[must_use]
+    pub fn grant(&self) -> Arc<crate::sqlite_vfs::WalGrant> {
+        Arc::clone(&self.grant)
+    }
+
+    /// Establish zero growth only when no SQLite worker ever claimed the grant.
+    pub fn finish_unbound(&mut self) -> Result<()> {
+        self.grant.finish_unbound()?;
+        self.never_started = true;
+        Ok(())
+    }
+
+    /// Settle after the writer stopped and the VFS detached its connection.
+    ///
+    /// Receipts and any unsettled guards remain available if this returns an
+    /// error, so the owner may retry the same confirmed outcome.
+    pub async fn settle(&mut self, outcome: ManagedWalOutcome) -> Result<()> {
+        if self.never_started && outcome == ManagedWalOutcome::Committed {
+            return Err(claw_api::ClawError::Execution(
+                "unstarted WAL transaction cannot be marked committed".to_string(),
+            ));
+        }
+        if self.outcome.is_some_and(|previous| previous != outcome) {
+            return Err(claw_api::ClawError::Execution(
+                "WAL transaction outcome changed during settlement".to_string(),
+            ));
+        }
+        self.outcome = Some(outcome);
+        if self.receipts.is_none() {
+            self.receipts = Some(self.grant.take_receipts()?);
+        }
+        let receipts = self.receipts.as_ref().ok_or_else(|| {
+            claw_api::ClawError::Execution("WAL receipts are unavailable".to_string())
+        })?;
+        if receipts.receipts.len() != self.entries.len()
+            || self
+                .entries
+                .iter()
+                .zip(&receipts.receipts)
+                .any(|(entry, receipt)| entry.allocation_id != receipt.allocation_id())
+        {
+            return Err(claw_api::ClawError::Execution(
+                "WAL receipts do not match their allocations".to_string(),
+            ));
+        }
+        for (entry, receipt) in self.entries.iter_mut().zip(&receipts.receipts) {
+            if entry.settled {
+                continue;
+            }
+            for attempt in 0..3 {
+                let result = match outcome {
+                    ManagedWalOutcome::Committed => {
+                        entry.guard.commit_with_wal_receipt(receipt).await
+                    }
+                    ManagedWalOutcome::RolledBack => {
+                        entry.guard.release_with_wal_receipt(receipt).await
+                    }
+                };
+                match result {
+                    Ok(()) => {
+                        entry.settled = true;
+                        break;
+                    }
+                    Err(claw_api::ClawError::Busy { scope, .. })
+                        if scope == "storage_accounting" && attempt < 2 =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(25 * (1_u64 << attempt))).await;
+                    }
+                    Err(error) => {
+                        return Err(claw_api::ClawError::Execution(format!(
+                            "{WAL_SETTLEMENT_PENDING} {error}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One pooled connection bound to one persisted WAL reservation.
+///
+/// The caller owns this guard, its SQLite transaction and any work permit in
+/// an existing owned task. `finish` requires a confirmed commit or rollback;
+/// an unknown outcome must use `discard` and retain the ledger allocation.
+#[doc(hidden)]
+pub struct ManagedWalConnection {
+    connection: Option<sqlx::pool::PoolConnection<Sqlite>>,
+    vfs: crate::sqlite_vfs::WalVfsDatabase,
+    reservation: ManagedWalReservation,
+}
+
+impl ManagedWalConnection {
+    /// Bind the reservation before beginning any SQLite transaction.
+    pub async fn bind(
+        pool: SqlitePool,
+        vfs: crate::sqlite_vfs::WalVfsDatabase,
+        mut reservation: ManagedWalReservation,
+    ) -> Result<Self> {
+        let connection = match pool.acquire().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                reservation.finish_unbound()?;
+                reservation.settle(ManagedWalOutcome::RolledBack).await?;
+                return Err(claw_api::ClawError::Database(error.to_string()));
+            }
+        };
+        let mut owner = Self {
+            connection: Some(connection),
+            vfs,
+            reservation,
+        };
+        let grant = owner.reservation.grant();
+        let result = match owner.connection.as_mut() {
+            Some(connection) => owner.vfs.bind(connection, grant).await,
+            None => Err(claw_api::ClawError::Execution(
+                "managed SQLite connection is unavailable".to_string(),
+            )),
+        };
+        if let Err(error) = result {
+            let reason = format!("could not bind managed WAL grant: {error}");
+            let error = match owner.connection.take() {
+                Some(connection) => discard_managed_connection(connection, reason).await,
+                None => claw_api::ClawError::Execution(reason),
+            };
+            if owner.reservation.finish_unbound().is_ok() {
+                owner
+                    .reservation
+                    .settle(ManagedWalOutcome::RolledBack)
+                    .await?;
+            }
+            return Err(error);
+        }
+        Ok(owner)
+    }
+
+    /// Borrow this connection and its reservation without changing ownership.
+    pub fn parts(&mut self) -> Result<(&mut SqliteConnection, &mut ManagedWalReservation)> {
+        let connection = self.connection.as_deref_mut().ok_or_else(|| {
+            claw_api::ClawError::Execution("managed SQLite connection is unavailable".to_string())
+        })?;
+        Ok((connection, &mut self.reservation))
+    }
+
+    /// Detach and settle after the actual transaction's outcome is confirmed.
+    pub async fn finish(mut self, outcome: ManagedWalOutcome) -> Result<()> {
+        let grant = self.reservation.grant();
+        let result = match self.connection.as_mut() {
+            Some(connection) => self.vfs.unbind(connection, grant).await,
+            None => Err(claw_api::ClawError::Execution(
+                "managed SQLite connection is unavailable".to_string(),
+            )),
+        };
+        if let Err(error) = result {
+            return Err(self.discard(error).await);
+        }
+        let result = self.reservation.settle(outcome).await;
+        // The transaction is finished and the grant is detached even if the
+        // ledger still needs settlement, so this connection is safe to reuse.
+        drop(self.connection.take());
+        result
+    }
+
+    /// Await connection closure and keep the allocation when outcome is unknown.
+    pub async fn discard(mut self, error: claw_api::ClawError) -> claw_api::ClawError {
+        match self.connection.take() {
+            Some(connection) => discard_managed_connection(connection, error.to_string()).await,
+            None => claw_api::ClawError::Execution(error.to_string()),
+        }
+    }
+}
+
+impl Drop for ManagedWalConnection {
+    fn drop(&mut self) {
+        // A caller must explicitly finish or discard. This is only a fallback
+        // if that owner itself is unexpectedly dropped.
+        if let Some(connection) = self.connection.as_mut() {
+            connection.close_on_drop();
+        }
+    }
+}
+
+/// Set WAL mode with a maintenance grant for the selected database.
+///
+/// The caller must keep its startup database reservation and lifecycle guard
+/// in the owned task until this operation and any required close finish.
+#[doc(hidden)]
+pub async fn set_managed_journal_mode(
+    pool: SqlitePool,
+    wal_vfs: crate::sqlite_vfs::WalVfsDatabase,
+    limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+    database: claw_api::storage_budget::WalDatabase,
+    transaction_growth_bytes: u64,
+) -> Result<()> {
+    use claw_api::storage_budget::{StorageClass, StorageDemand, WalDatabase};
+    let wal_class = match database {
+        WalDatabase::Memory => StorageClass::MemoryWal,
+        WalDatabase::Graph => StorageClass::GraphWal,
+    };
+    let guard = limiter
+        .reserve(&[StorageDemand {
+            class: wal_class,
+            bytes: transaction_growth_bytes,
+        }])
+        .await?;
+    let reservation = ManagedWalReservation::new(guard, database, None).await?;
+    let mut owner = ManagedWalConnection::bind(pool, wal_vfs, reservation).await?;
+    let mode = match owner.parts() {
+        Ok((connection, _)) => sqlx::query_scalar::<_, String>("PRAGMA journal_mode=WAL")
+            .fetch_one(connection)
+            .await
+            .map_err(|error| {
+                claw_api::ClawError::Execution(format!(
+                    "SQLite journal mode outcome is unknown: {error}"
+                ))
+            }),
+        Err(error) => Err(error),
+    };
+    match mode {
+        Ok(mode) => {
+            owner.finish(ManagedWalOutcome::Committed).await?;
+            if mode.eq_ignore_ascii_case("wal") {
+                Ok(())
+            } else {
+                Err(claw_api::ClawError::Database(format!(
+                    "SQLite did not enable WAL mode: {mode}"
+                )))
+            }
+        }
+        Err(error) => Err(owner.discard(error).await),
+    }
+}
+
+/// A trusted, compile-time schema statement or guarded column migration.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum ManagedSchemaStep {
+    /// Execute one static schema statement.
+    Statement(&'static str),
+    /// Check and add a column while the same SQLite transaction is held.
+    AddColumnIfMissing {
+        /// Table inspected through SQLite's schema metadata.
+        table: &'static str,
+        /// Column whose absence permits the statement.
+        column: &'static str,
+        /// Trusted ALTER statement for the missing column.
+        statement: &'static str,
+    },
+}
+
+/// Preserve whether the original schema transaction was deferred or immediate.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum ManagedSchemaBegin {
+    /// Match an original `BEGIN` transaction.
+    Deferred,
+    /// Match an original `BEGIN IMMEDIATE` transaction.
+    Immediate,
+}
+
+/// Execute one schema statement with its own managed SQLite transaction.
+///
+/// This is for the host's static initialization and migration statements;
+/// an existing multi-statement transaction must keep its original boundary.
+#[doc(hidden)]
+pub async fn execute_managed_schema_statement(
+    pool: SqlitePool,
+    vfs: crate::sqlite_vfs::WalVfsDatabase,
+    limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+    database: claw_api::storage_budget::WalDatabase,
+    transaction_growth_bytes: u64,
+    statement: &'static str,
+) -> Result<()> {
+    execute_managed_schema_transaction(
+        pool,
+        vfs,
+        limiter,
+        database,
+        transaction_growth_bytes,
+        ManagedSchemaBegin::Immediate,
+        vec![ManagedSchemaStep::Statement(statement)],
+    )
+    .await
+}
+
+/// Execute trusted, compile-time schema steps in one managed transaction.
+///
+/// Column checks and their ALTER statements use the same SQLite transaction.
+/// The owned worker retains the connection and reservation through completion.
+#[doc(hidden)]
+// Keep the database and original transaction boundary explicit at each caller.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_managed_schema_transaction(
+    pool: SqlitePool,
+    vfs: crate::sqlite_vfs::WalVfsDatabase,
+    limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+    database: claw_api::storage_budget::WalDatabase,
+    transaction_growth_bytes: u64,
+    begin: ManagedSchemaBegin,
+    steps: Vec<ManagedSchemaStep>,
+) -> Result<()> {
+    use claw_api::storage_budget::{StorageClass, StorageDemand, WalDatabase};
+    use sqlx::Connection;
+
+    if transaction_growth_bytes == 0
+        || steps.iter().any(|step| match step {
+            ManagedSchemaStep::Statement(statement)
+            | ManagedSchemaStep::AddColumnIfMissing { statement, .. } => {
+                statement.len() > 256 * 1024
+            }
+        })
+    {
+        return Err(claw_api::ClawError::ResourceLimit(
+            "invalid managed schema statement or WAL limit".to_string(),
+        ));
+    }
+    let (database_class, wal_class) = match database {
+        WalDatabase::Memory => (StorageClass::MemoryDatabase, StorageClass::MemoryWal),
+        WalDatabase::Graph => (StorageClass::GraphDatabase, StorageClass::GraphWal),
+    };
+    tokio::spawn(async move {
+        let guard = limiter
+            .reserve(&[
+                StorageDemand {
+                    class: database_class,
+                    bytes: 1024 * 1024,
+                },
+                StorageDemand {
+                    class: wal_class,
+                    bytes: transaction_growth_bytes,
+                },
+            ])
+            .await?;
+        let reservation = ManagedWalReservation::new(guard, database, None).await?;
+        let mut owner = ManagedWalConnection::bind(pool, vfs, reservation).await?;
+        use claw_api::storage_budget::StorageWriteOutcome;
+        let outcome = async {
+            let (connection, _) = match owner.parts() {
+                Ok(parts) => parts,
+                Err(error) => return StorageWriteOutcome::Uncertain(error),
+            };
+            let begin_sql = match begin {
+                ManagedSchemaBegin::Deferred => "BEGIN",
+                ManagedSchemaBegin::Immediate => "BEGIN IMMEDIATE",
+            };
+            let mut transaction = match connection.begin_with(begin_sql).await {
+                Ok(transaction) => transaction,
+                Err(error) => {
+                    return StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(
+                        format!("schema transaction outcome is unknown: {error}"),
+                    ));
+                }
+            };
+            let result: std::result::Result<(), sqlx::Error> = async {
+                for step in steps {
+                    match step {
+                        ManagedSchemaStep::Statement(statement) => {
+                            sqlx::query(statement).execute(&mut *transaction).await?;
+                        }
+                        ManagedSchemaStep::AddColumnIfMissing {
+                            table,
+                            column,
+                            statement,
+                        } => {
+                            let count: i64 = sqlx::query_scalar(
+                                "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
+                            )
+                            .bind(table)
+                            .bind(column)
+                            .fetch_one(&mut *transaction)
+                            .await?;
+                            if count == 0 {
+                                sqlx::query(statement).execute(&mut *transaction).await?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => match transaction.commit().await {
+                    Ok(()) => StorageWriteOutcome::Committed(()),
+                    Err(error) => StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(
+                        format!("schema commit outcome is unknown: {error}"),
+                    )),
+                },
+                Err(error) => {
+                    let full = error
+                        .as_database_error()
+                        .and_then(|error| error.code())
+                        .is_some_and(|code| code == "13");
+                    match transaction.rollback().await {
+                        Ok(()) if full => StorageWriteOutcome::RolledBack(
+                            claw_api::ClawError::ResourceLimit(error.to_string()),
+                        ),
+                        Ok(()) => StorageWriteOutcome::RolledBack(claw_api::ClawError::Database(
+                            error.to_string(),
+                        )),
+                        Err(rollback) => {
+                            StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(format!(
+                                "schema rollback outcome is unknown: {error}; {rollback}"
+                            )))
+                        }
+                    }
+                }
+            }
+        }
+        .await;
+        match outcome {
+            StorageWriteOutcome::Committed(()) => owner.finish(ManagedWalOutcome::Committed).await,
+            StorageWriteOutcome::RolledBack(error) => {
+                owner.finish(ManagedWalOutcome::RolledBack).await?;
+                Err(error)
+            }
+            StorageWriteOutcome::Uncertain(error) => Err(owner.discard(error).await),
+        }
+    })
+    .await
+    .map_err(|error| {
+        claw_api::ClawError::Execution(format!("schema SQLite worker failed: {error}"))
+    })?
+}
+
+fn memory_write_demands(payload_bytes: usize) -> [claw_api::storage_budget::StorageDemand; 2] {
+    use claw_api::storage_budget::{StorageClass, StorageDemand};
+    let payload = u64::try_from(payload_bytes).unwrap_or(u64::MAX);
+    [
+        StorageDemand {
+            class: StorageClass::MemoryDatabase,
+            bytes: payload.saturating_mul(4).saturating_add(256 * 1024),
+        },
+        StorageDemand {
+            class: StorageClass::MemoryWal,
+            bytes: payload.saturating_mul(8).saturating_add(512 * 1024),
+        },
+    ]
+}
+
+fn memory_metadata_size(metadata: &MemoryMetadata) -> Result<usize> {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("memory metadata size overflow"))?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, metadata)
+        .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+    Ok(counter.0)
+}
+
+fn memory_delete_payload<'a>(ids: impl IntoIterator<Item = &'a str>) -> Result<usize> {
+    let mut count = 0_usize;
+    let mut bytes = 0_usize;
+    for id in ids {
+        count = count.checked_add(1).ok_or_else(|| {
+            claw_api::ClawError::ResourceLimit("memory delete input is too large".to_string())
+        })?;
+        bytes = bytes.checked_add(id.len()).ok_or_else(|| {
+            claw_api::ClawError::ResourceLimit("memory delete input is too large".to_string())
+        })?;
+    }
+    let retained = count
+        .checked_mul(std::mem::size_of::<String>())
+        .and_then(|overhead| bytes.checked_add(overhead))
+        .ok_or_else(|| {
+            claw_api::ClawError::ResourceLimit("memory delete input is too large".to_string())
+        })?;
+    if retained > claw_api::ResourceLimits::default().max_retained_bytes {
+        return Err(claw_api::ClawError::ResourceLimit(
+            "memory delete input exceeds retained byte limit".to_string(),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn memory_write_outcome<T>(
+    result: MemoryWriteResult<T>,
+) -> claw_api::storage_budget::StorageWriteOutcome<T> {
+    use claw_api::storage_budget::StorageWriteOutcome;
+    match result {
+        Ok(value) => StorageWriteOutcome::Committed(value),
+        Err(MemoryWriteFailure::NotCommitted(error)) => StorageWriteOutcome::RolledBack(error),
+        Err(MemoryWriteFailure::Unknown(error)) => StorageWriteOutcome::Uncertain(error),
+    }
+}
+
+async fn rollback_memory_transaction(
+    tx: sqlx::Transaction<'_, Sqlite>,
+    error: claw_api::ClawError,
+) -> MemoryWriteFailure {
+    match tx.rollback().await {
+        Ok(()) => MemoryWriteFailure::NotCommitted(error),
+        Err(rollback) => MemoryWriteFailure::Unknown(claw_api::ClawError::Memory(format!(
+            "{error}; rollback failed: {rollback}"
+        ))),
+    }
+}
+
+async fn settle_memory_reservations(
+    mut base: Option<Box<dyn claw_api::storage_budget::StorageReservation>>,
+    mut extra: Option<Box<dyn claw_api::storage_budget::StorageReservation>>,
+    result: MemoryWriteResult<()>,
+) -> Result<()> {
+    use claw_api::storage_budget::{StorageWriteOutcome, settle_storage_write_outcome};
+    match result {
+        Ok(()) => {
+            let extra_result = if let Some(mut guard) = extra.take() {
+                let settled = settle_storage_write_outcome(
+                    Some(guard.as_mut()),
+                    StorageWriteOutcome::Committed(()),
+                )
+                .await;
+                drop(guard);
+                settled
+            } else {
+                Ok(())
+            };
+            let base_result = if let Some(mut guard) = base.take() {
+                let settled = settle_storage_write_outcome(
+                    Some(guard.as_mut()),
+                    StorageWriteOutcome::Committed(()),
+                )
+                .await;
+                drop(guard);
+                settled
+            } else {
+                Ok(())
+            };
+            match (extra_result, base_result) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+                (Err(extra), Err(base)) => Err(claw_api::ClawError::Execution(format!(
+                    "{extra}; base reservation settlement failed: {base}"
+                ))),
+            }
+        }
+        Err(MemoryWriteFailure::NotCommitted(error)) => {
+            let extra_result = if let Some(mut guard) = extra.take() {
+                let settled = settle_storage_write_outcome::<()>(
+                    Some(guard.as_mut()),
+                    StorageWriteOutcome::RolledBack(error),
+                )
+                .await;
+                drop(guard);
+                settled
+            } else {
+                Err(error)
+            };
+            let error = match extra_result {
+                Err(error) => error,
+                Ok(()) => {
+                    return Err(claw_api::ClawError::Execution(
+                        "rollback settlement unexpectedly returned success".to_string(),
+                    ));
+                }
+            };
+            if let Some(mut guard) = base.take() {
+                let settled = settle_storage_write_outcome(
+                    Some(guard.as_mut()),
+                    StorageWriteOutcome::RolledBack(error),
+                )
+                .await;
+                drop(guard);
+                settled
+            } else {
+                Err(error)
+            }
+        }
+        Err(MemoryWriteFailure::Unknown(error)) => {
+            settle_storage_write_outcome(None, StorageWriteOutcome::Uncertain(error)).await
+        }
+    }
+}
+
+/// Apply a live SQLite database size limit to one writer connection.
+///
+/// The limit covers database pages, not WAL or backup files. Every writer
+/// connection for the same database must apply the same limit.
+pub async fn enforce_database_page_limit(
+    connection: &mut SqliteConnection,
+    limit_bytes: u64,
+) -> std::result::Result<(), sqlx::Error> {
+    let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
+        .fetch_one(&mut *connection)
+        .await?;
+    let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
+        .fetch_one(&mut *connection)
+        .await?;
+    let page_size = u64::try_from(page_size)
+        .ok()
+        .filter(|size| *size != 0)
+        .ok_or_else(|| sqlx::Error::Configuration("invalid SQLite page size".into()))?;
+    let max_pages = limit_bytes / page_size;
+    let page_count = u64::try_from(page_count)
+        .map_err(|_| sqlx::Error::Configuration("invalid SQLite page count".into()))?;
+    if max_pages == 0 || page_count > max_pages {
+        return Err(sqlx::Error::Configuration(
+            "SQLite database exceeds its configured page limit".into(),
+        ));
+    }
+    let applied: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "PRAGMA max_page_count = {max_pages}"
+    )))
+    .fetch_one(&mut *connection)
+    .await?;
+    if u64::try_from(applied).ok() != Some(max_pages) {
+        return Err(sqlx::Error::Configuration(
+            "SQLite could not apply its configured page limit".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Keep the storage writer lease alive until SQLite closes the connection.
+///
+/// The private collation is never used by SQL. SQLite owns its closure until
+/// the real connection closes, even if an async query future is cancelled.
+/// shortcut: replace this holder when SQLx provides a connection lifetime hook.
+#[doc(hidden)]
+pub fn with_sqlite_lifetime_guard<T: Send + Sync + 'static + ?Sized>(
+    options: SqliteConnectOptions,
+    name: &'static str,
+    guard: Arc<T>,
+) -> SqliteConnectOptions {
+    options.collation(name, move |left, right| {
+        let _lifetime = &guard;
+        left.cmp(right)
+    })
+}
 
 /// `SQLite`-backed memory store with full-text search and batch operations.
 ///
@@ -24,7 +819,11 @@ pub struct SqliteMemory {
     pool: RwLock<Option<SqlitePool>>,
     #[cfg(windows)]
     database_path: Option<PathBuf>,
-    write_gate: Mutex<()>,
+    write_gate: Arc<Mutex<()>>,
+    max_entries: usize,
+    capacity_skips: AtomicU64,
+    storage_limiter: Option<Arc<dyn claw_api::storage_budget::StorageLimiter>>,
+    wal_vfs: Option<crate::sqlite_vfs::WalVfsDatabase>,
 }
 
 impl SqliteMemory {
@@ -73,86 +872,227 @@ impl SqliteMemory {
         Self::initialize(pool, Some(database_path)).await
     }
 
+    /// Open a file-backed store with a per-connection SQLite page limit.
+    pub async fn open_with_storage_limits(
+        database_path: &Path,
+        max_connections: u32,
+        limits: &claw_api::budget::StorageLimits,
+    ) -> Result<Self> {
+        Self::open_with_storage_limits_inner(database_path, max_connections, limits, None, None)
+            .await
+    }
+
+    async fn open_with_storage_limits_inner(
+        database_path: &Path,
+        max_connections: u32,
+        limits: &claw_api::budget::StorageLimits,
+        limiter: Option<Arc<dyn claw_api::storage_budget::StorageLimiter>>,
+        lifecycle_guard: Option<Arc<std::fs::File>>,
+    ) -> Result<Self> {
+        let pool = Self::connect_with_storage_limits(
+            database_path,
+            max_connections,
+            limits,
+            limiter,
+            lifecycle_guard,
+            None,
+        )
+        .await?;
+        Self::initialize(pool, Some(database_path)).await
+    }
+
+    async fn connect_with_storage_limits(
+        database_path: &Path,
+        max_connections: u32,
+        limits: &claw_api::budget::StorageLimits,
+        limiter: Option<Arc<dyn claw_api::storage_budget::StorageLimiter>>,
+        lifecycle_guard: Option<Arc<std::fs::File>>,
+        wal_vfs: Option<&crate::sqlite_vfs::WalVfsDatabase>,
+    ) -> Result<SqlitePool> {
+        limits.validate().map_err(claw_api::ClawError::Config)?;
+        let max_bytes = limits.memory_db_bytes;
+        let mut options = SqliteConnectOptions::new()
+            .filename(database_path)
+            .create_if_missing(true)
+            .busy_timeout(Duration::from_secs(5));
+        if let Some(limiter) = limiter {
+            options =
+                with_sqlite_lifetime_guard(options, "__claw_storage_writer_lifetime", limiter);
+        }
+        if let Some(guard) = lifecycle_guard {
+            options = with_sqlite_lifetime_guard(options, "__claw_database_lifetime", guard);
+        }
+        if let Some(wal_vfs) = wal_vfs {
+            options = wal_vfs.options(options);
+        }
+        SqlitePoolOptions::new()
+            .max_connections(max_connections.clamp(1, 2))
+            .after_connect(move |connection, _| {
+                Box::pin(enforce_database_page_limit(connection, max_bytes))
+            })
+            .connect_with(options)
+            .await
+            .map_err(|error| claw_api::ClawError::Memory(error.to_string()))
+    }
+
+    /// Open and initialize the database under the host's storage reservation.
+    pub async fn open_with_storage_limits_and_limiter(
+        database_path: &Path,
+        max_connections: u32,
+        limits: &claw_api::budget::StorageLimits,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+        lifecycle_guard: Arc<std::fs::File>,
+    ) -> Result<Self> {
+        Self::open_reserved(
+            database_path,
+            max_connections,
+            limits,
+            limiter,
+            lifecycle_guard,
+            None,
+        )
+        .await
+    }
+
+    /// Open with the host's storage limiter and its registered WAL VFS.
+    #[doc(hidden)]
+    pub async fn open_with_managed_storage(
+        database_path: &Path,
+        max_connections: u32,
+        limits: &claw_api::budget::StorageLimits,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+        lifecycle_guard: Arc<std::fs::File>,
+        wal_vfs: crate::sqlite_vfs::WalVfsDatabase,
+    ) -> Result<Self> {
+        Self::open_reserved(
+            database_path,
+            max_connections,
+            limits,
+            limiter,
+            lifecycle_guard,
+            Some(wal_vfs),
+        )
+        .await
+    }
+
+    async fn open_reserved(
+        database_path: &Path,
+        max_connections: u32,
+        limits: &claw_api::budget::StorageLimits,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+        lifecycle_guard: Arc<std::fs::File>,
+        wal_vfs: Option<crate::sqlite_vfs::WalVfsDatabase>,
+    ) -> Result<Self> {
+        use claw_api::storage_budget::{StorageClass, StorageDemand, WalDatabase};
+        limits.validate().map_err(claw_api::ClawError::Config)?;
+        let database_path = database_path.to_path_buf();
+        let limits = *limits;
+        tokio::spawn(async move {
+            let mut demands = vec![StorageDemand {
+                class: StorageClass::MemoryDatabase,
+                bytes: 1024 * 1024,
+            }];
+            if wal_vfs.is_none() {
+                demands.push(StorageDemand {
+                    class: StorageClass::MemoryWal,
+                    bytes: 1024 * 1024,
+                });
+            }
+            let mut startup = limiter.reserve(&demands).await?;
+            if let Some(wal_vfs) = wal_vfs {
+                let pool = Self::connect_with_storage_limits(
+                    &database_path,
+                    max_connections,
+                    &limits,
+                    Some(Arc::clone(&limiter)),
+                    Some(lifecycle_guard),
+                    Some(&wal_vfs),
+                )
+                .await
+                .map_err(|error| {
+                    claw_api::ClawError::Execution(format!(
+                        "memory startup connection outcome is unknown: {error}"
+                    ))
+                })?;
+                if let Err(error) = set_managed_journal_mode(
+                    pool.clone(),
+                    wal_vfs.clone(),
+                    Arc::clone(&limiter),
+                    WalDatabase::Memory,
+                    limits.wal_transaction_growth_bytes,
+                )
+                .await
+                {
+                    pool.close().await;
+                    return Err(error);
+                }
+                if let Err(error) =
+                    claw_api::storage_budget::commit_storage_reservation(startup.as_mut()).await
+                {
+                    pool.close().await;
+                    return Err(error);
+                }
+                let memory = Self::initialize_managed(
+                    pool,
+                    &database_path,
+                    wal_vfs,
+                    Arc::clone(&limiter),
+                    limits.wal_transaction_growth_bytes,
+                )
+                .await?;
+                Ok(memory.with_storage_limiter(limiter))
+            } else {
+                let result = Self::open_with_storage_limits_inner(
+                    &database_path,
+                    max_connections,
+                    &limits,
+                    Some(Arc::clone(&limiter)),
+                    Some(lifecycle_guard),
+                )
+                .await;
+                match result {
+                    Ok(memory) => {
+                        if let Err(error) =
+                            claw_api::storage_budget::commit_storage_reservation(startup.as_mut())
+                                .await
+                        {
+                            memory.close().await;
+                            return Err(error);
+                        }
+                        Ok(memory.with_storage_limiter(limiter))
+                    }
+                    Err(error) => Err(claw_api::ClawError::Execution(format!(
+                        "memory startup outcome is unknown: {error}"
+                    ))),
+                }
+            }
+        })
+        .await
+        .map_err(|error| {
+            claw_api::ClawError::Execution(format!("memory startup worker failed: {error}"))
+        })?
+    }
+
     async fn initialize(pool: SqlitePool, database_path: Option<&Path>) -> Result<Self> {
-        #[cfg(not(windows))]
-        let _ = database_path;
         let initialization: Result<()> = async {
             for pragma in [
-            "PRAGMA journal_mode=WAL",
-            "PRAGMA synchronous=FULL",
-            "PRAGMA busy_timeout=5000",
-            "PRAGMA foreign_keys=ON",
-        ] {
-            sqlx::query(pragma)
-                .execute(&pool)
-                .await
-                .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
-        }
+                "PRAGMA journal_mode=WAL",
+                "PRAGMA synchronous=FULL",
+                "PRAGMA busy_timeout=5000",
+                "PRAGMA foreign_keys=ON",
+            ] {
+                sqlx::query(pragma)
+                    .execute(&pool)
+                    .await
+                    .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
+            }
 
-        sqlx::query(
-            r"
-            CREATE TABLE IF NOT EXISTS memories (
-                id TEXT PRIMARY KEY,
-                content TEXT NOT NULL,
-                metadata TEXT NOT NULL,
-                embedding BLOB,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                source TEXT DEFAULT '',
-                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                importance REAL DEFAULT 0.0
-            )
-            ",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
-
-        sqlx::query(
-            r"
-            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-                content,
-                content='memories',
-                content_rowid='rowid'
-            )
-            ",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
-
-        sqlx::query(
-            r"
-            CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
-                INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
-            END
-            ",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
-
-        sqlx::query(
-            r"
-            CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
-                INSERT INTO memories_fts(memories_fts, rowid, content) VALUES('delete', old.rowid, old.content);
-            END
-            ",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
-
-        sqlx::query(
-            r"
-            CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
-                INSERT INTO memories_fts(memories_fts, rowid, content) VALUES('delete', old.rowid, old.content);
-                INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
-            END
-            ",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
+            for statement in MEMORY_SCHEMA {
+                sqlx::query(*statement)
+                    .execute(&pool)
+                    .await
+                    .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
+            }
 
             Self::run_migrations(&pool).await?;
             Ok(())
@@ -167,12 +1107,161 @@ impl SqliteMemory {
             return Err(error);
         }
 
-        Ok(Self {
+        Ok(Self::from_initialized_pool(pool, database_path, None))
+    }
+
+    async fn initialize_managed(
+        pool: SqlitePool,
+        database_path: &Path,
+        wal_vfs: crate::sqlite_vfs::WalVfsDatabase,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+        transaction_growth_bytes: u64,
+    ) -> Result<Self> {
+        use claw_api::storage_budget::WalDatabase;
+        let initialization: Result<()> = async {
+            for pragma in [
+                "PRAGMA synchronous=FULL",
+                "PRAGMA busy_timeout=5000",
+                "PRAGMA foreign_keys=ON",
+            ] {
+                sqlx::query(pragma)
+                    .execute(&pool)
+                    .await
+                    .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+            }
+            for statement in MEMORY_SCHEMA {
+                execute_managed_schema_statement(
+                    pool.clone(),
+                    wal_vfs.clone(),
+                    Arc::clone(&limiter),
+                    WalDatabase::Memory,
+                    transaction_growth_bytes,
+                    statement,
+                )
+                .await?;
+            }
+            for migration in crate::schema::MEMORY_MIGRATIONS {
+                match execute_managed_schema_statement(
+                    pool.clone(),
+                    wal_vfs.clone(),
+                    Arc::clone(&limiter),
+                    WalDatabase::Memory,
+                    transaction_growth_bytes,
+                    migration,
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(claw_api::ClawError::Database(error))
+                        if error.contains("duplicate column name") =>
+                    {
+                        debug!("列已存在，跳过迁移: {}", error);
+                    }
+                    Err(claw_api::ClawError::Database(error)) => {
+                        warn!("迁移警告: {}", error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            match execute_managed_schema_statement(
+                pool.clone(),
+                wal_vfs.clone(),
+                Arc::clone(&limiter),
+                WalDatabase::Memory,
+                transaction_growth_bytes,
+                crate::schema::MEMORY_BACKFILL,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(claw_api::ClawError::Database(error)) => {
+                    warn!("数据回填警告（非致命）: {}", error);
+                }
+                Err(error) => return Err(error),
+            }
+            for index in crate::schema::MEMORY_INDEXES {
+                match execute_managed_schema_statement(
+                    pool.clone(),
+                    wal_vfs.clone(),
+                    Arc::clone(&limiter),
+                    WalDatabase::Memory,
+                    transaction_growth_bytes,
+                    index,
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(claw_api::ClawError::Database(error)) => {
+                        debug!("索引创建跳过（可能已存在）: {}", error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = initialization {
+            pool.close().await;
+            return Err(error);
+        }
+        Ok(Self::from_initialized_pool(
+            pool,
+            Some(database_path),
+            Some(wal_vfs),
+        ))
+    }
+
+    fn from_initialized_pool(
+        pool: SqlitePool,
+        database_path: Option<&Path>,
+        wal_vfs: Option<crate::sqlite_vfs::WalVfsDatabase>,
+    ) -> Self {
+        #[cfg(not(windows))]
+        let _ = database_path;
+        Self {
             pool: RwLock::new(Some(pool)),
             #[cfg(windows)]
             database_path: database_path.map(Path::to_path_buf),
-            write_gate: Mutex::new(()),
-        })
+            write_gate: Arc::new(Mutex::new(())),
+            max_entries: usize::MAX,
+            capacity_skips: AtomicU64::new(0),
+            storage_limiter: None,
+            wal_vfs,
+        }
+    }
+
+    /// Limit new entries without removing or preventing updates to existing entries.
+    ///
+    /// A limit of zero rejects all new entries. Existing constructors retain
+    /// their previous behavior until this limit is explicitly configured.
+    #[must_use]
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries;
+        self
+    }
+
+    /// Bind the host's shared storage accounting before admitting writes.
+    #[must_use]
+    pub fn with_storage_limiter(
+        mut self,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+    ) -> Self {
+        self.storage_limiter = Some(limiter);
+        self
+    }
+
+    async fn with_write_reservation<T>(
+        &self,
+        payload_bytes: usize,
+        operation: impl std::future::Future<Output = MemoryWriteResult<T>>,
+    ) -> Result<T> {
+        let demands = memory_write_demands(payload_bytes);
+        claw_api::storage_budget::with_storage_reservation_outcome(
+            self.storage_limiter.as_deref(),
+            &demands,
+            async { memory_write_outcome(operation.await) },
+        )
+        .await
     }
 
     async fn active_pool(&self) -> Result<SqlitePool> {
@@ -181,6 +1270,71 @@ impl SqliteMemory {
             .await
             .clone()
             .ok_or_else(|| claw_api::ClawError::Memory("SQLite memory is closed".to_string()))
+    }
+
+    /// Share the host-owned pool with the runtime session ledger.
+    /// Closing any clone closes the pool for both owners.
+    #[doc(hidden)]
+    pub async fn runtime_shared_pool(&self) -> Result<SqlitePool> {
+        self.active_pool().await
+    }
+
+    /// Return the managed WAL registration associated with the shared pool.
+    ///
+    /// Unmanaged constructors have no registration and return `None`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn runtime_wal_vfs(&self) -> Option<crate::sqlite_vfs::WalVfsDatabase> {
+        self.wal_vfs.clone()
+    }
+
+    /// Read current entry and page capacity without changing stored memory.
+    pub async fn capacity_status(&self) -> Result<MemoryCapacityStatus> {
+        let pool = self.active_pool().await?;
+        let mut connection = pool
+            .acquire()
+            .await
+            .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+        let entries: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+        let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+        let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+        let free_pages: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+        let max_pages: i64 = sqlx::query_scalar("PRAGMA max_page_count")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+        let entries = usize::try_from(entries)
+            .map_err(|_| claw_api::ClawError::Memory("invalid memory count".to_string()))?;
+        let page_count = u64::try_from(page_count)
+            .map_err(|_| claw_api::ClawError::Memory("invalid SQLite page count".to_string()))?;
+        let page_size = u64::try_from(page_size)
+            .map_err(|_| claw_api::ClawError::Memory("invalid SQLite page size".to_string()))?;
+        let free_pages = u64::try_from(free_pages).map_err(|_| {
+            claw_api::ClawError::Memory("invalid SQLite free page count".to_string())
+        })?;
+        let max_pages = u64::try_from(max_pages)
+            .map_err(|_| claw_api::ClawError::Memory("invalid SQLite page limit".to_string()))?;
+        Ok(MemoryCapacityStatus {
+            entries,
+            max_entries: self.max_entries,
+            can_add: entries < self.max_entries && (page_count < max_pages || free_pages > 0),
+            page_count,
+            page_size,
+            free_pages,
+            max_pages,
+        })
     }
 
     /// Run SQLite's bounded integrity check.
@@ -234,6 +1388,7 @@ impl SqliteMemory {
         let _write_gate = self.write_gate.lock().await;
         if let Some(pool) = self.pool.write().await.take() {
             pool.close().await;
+            pool.set_connect_options(SqliteConnectOptions::new());
         }
         #[cfg(windows)]
         if let Some(path) = &self.database_path {
@@ -245,7 +1400,7 @@ impl SqliteMemory {
     /// 为现有表添加新的结构化列（如果不存在）
     async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         for migration in crate::schema::MEMORY_MIGRATIONS {
-            if let Err(e) = sqlx::query(migration).execute(pool).await {
+            if let Err(e) = sqlx::query(*migration).execute(pool).await {
                 if e.to_string().contains("duplicate column name") {
                     debug!("列已存在，跳过迁移: {}", e);
                 } else {
@@ -262,7 +1417,7 @@ impl SqliteMemory {
         }
 
         for index in crate::schema::MEMORY_INDEXES {
-            if let Err(e) = sqlx::query(index).execute(pool).await {
+            if let Err(e) = sqlx::query(*index).execute(pool).await {
                 debug!("索引创建跳过（可能已存在）: {}", e);
             }
         }
@@ -277,6 +1432,11 @@ impl SqliteMemory {
         let id = uuid::Uuid::new_v4().to_string();
         let metadata_json = serde_json::to_string(&metadata)
             .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
+        if content.len() > 256 * 1024 || metadata_json.len() > 256 * 1024 {
+            return Err(claw_api::ClawError::ResourceLimit(
+                "memory field exceeds 256 KiB".to_string(),
+            ));
+        }
 
         let source = metadata.source.clone();
         let timestamp = metadata.timestamp.to_rfc3339();
@@ -320,7 +1480,7 @@ impl SqliteMemory {
             "DELETE FROM memories WHERE id IN ({})",
             placeholders.join(",")
         );
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(AssertSqlSafe(sql));
         for id in chunk {
             query = query.bind(id);
         }
@@ -332,45 +1492,485 @@ impl SqliteMemory {
         Ok(())
     }
 
+    async fn clear_payload(tx: &mut sqlx::Transaction<'_, Sqlite>) -> Result<usize> {
+        let bytes: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(\
+             COALESCE(length(CAST(id AS BLOB)), 0) + \
+             COALESCE(length(CAST(content AS BLOB)), 0) + \
+             COALESCE(length(CAST(metadata AS BLOB)), 0) + \
+             COALESCE(length(embedding), 0) + \
+             COALESCE(length(CAST(created_at AS BLOB)), 0) + \
+             COALESCE(length(CAST(source AS BLOB)), 0) + \
+             COALESCE(length(CAST(timestamp AS BLOB)), 0) + \
+             COALESCE(length(CAST(importance AS BLOB)), 0) + 8), 0) FROM memories",
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+        usize::try_from(bytes).map_err(|_| {
+            claw_api::ClawError::ResourceLimit(
+                "memory clear size cannot be represented".to_string(),
+            )
+        })
+    }
+
     /// # Errors
     ///
-    /// Returns an error if the database transaction or insert operations fail.
+    /// Returns an error if the batch exceeds the configured limit or the
+    /// database transaction or insert operations fail.
     pub async fn batch_insert(&self, items: Vec<(String, MemoryMetadata)>) -> Result<Vec<String>> {
-        const CHUNK_SIZE: usize = 300;
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+        let payload = items
+            .iter()
+            .try_fold(0_usize, |size, (content, metadata)| {
+                let metadata = memory_metadata_size(metadata)?;
+                Ok::<_, claw_api::ClawError>(
+                    size.saturating_add(content.len()).saturating_add(metadata),
+                )
+            })?;
+        if self.wal_vfs.is_some() {
+            return self.managed_batch_insert(items, payload).await;
+        }
+        self.with_write_reservation(payload, self.batch_insert_inner(items))
+            .await
+    }
 
+    async fn managed_batch_insert(
+        &self,
+        items: Vec<(String, MemoryMetadata)>,
+        payload: usize,
+    ) -> Result<Vec<String>> {
+        use claw_api::storage_budget::{StorageWriteOutcome, WalDatabase};
+        use sqlx::Connection;
+
+        let limiter = self.storage_limiter.as_ref().cloned().ok_or_else(|| {
+            claw_api::ClawError::Execution("managed memory has no storage limiter".to_string())
+        })?;
+        let vfs = self.wal_vfs.clone().ok_or_else(|| {
+            claw_api::ClawError::Execution("managed memory has no WAL VFS".to_string())
+        })?;
+        let gate = Arc::clone(&self.write_gate).lock_owned().await;
+        let pool = self.active_pool().await?;
+        let max_entries = self.max_entries;
+        tokio::spawn(async move {
+            let _gate = gate;
+            let guard = limiter.reserve(&memory_write_demands(payload)).await?;
+            let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, None).await?;
+            let mut owner = ManagedWalConnection::bind(pool, vfs, reservation).await?;
+            let outcome = async {
+                let (connection, _) = match owner.parts() {
+                    Ok(parts) => parts,
+                    Err(error) => return StorageWriteOutcome::Uncertain(error),
+                };
+                let mut tx = match connection.begin_with("BEGIN IMMEDIATE").await {
+                    Ok(tx) => tx,
+                    Err(error) => {
+                        return StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(
+                            format!("memory batch transaction outcome is unknown: {error}"),
+                        ));
+                    }
+                };
+                let inserted = Self::insert_items(&mut tx, items, max_entries).await;
+                match inserted {
+                    Ok(ids) => match tx.commit().await {
+                        Ok(()) => StorageWriteOutcome::Committed(ids),
+                        Err(error) => {
+                            StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(format!(
+                                "memory batch commit outcome is unknown: {error}"
+                            )))
+                        }
+                    },
+                    Err(error) => match tx.rollback().await {
+                        Ok(()) => StorageWriteOutcome::RolledBack(error),
+                        Err(rollback) => {
+                            StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(format!(
+                                "memory batch rollback outcome is unknown: {error}; {rollback}"
+                            )))
+                        }
+                    },
+                }
+            }
+            .await;
+            match outcome {
+                StorageWriteOutcome::Committed(ids) => {
+                    owner.finish(ManagedWalOutcome::Committed).await?;
+                    Ok(ids)
+                }
+                StorageWriteOutcome::RolledBack(error) => {
+                    owner.finish(ManagedWalOutcome::RolledBack).await?;
+                    Err(error)
+                }
+                StorageWriteOutcome::Uncertain(error) => Err(owner.discard(error).await),
+            }
+        })
+        .await
+        .map_err(|error| {
+            claw_api::ClawError::Execution(format!("memory batch worker failed: {error}"))
+        })?
+    }
+
+    async fn managed_update(
+        &self,
+        id: &str,
+        content: String,
+        metadata: MemoryMetadata,
+    ) -> Result<()> {
+        use claw_api::storage_budget::{StorageWriteOutcome, WalDatabase};
+        use sqlx::Connection;
+
+        if id.len() > 256 * 1024
+            || content.len() > 256 * 1024
+            || metadata.source.len() > 256 * 1024
+            || metadata.tags.len() > 128 * 1024
+            || metadata
+                .tags
+                .iter()
+                .try_fold(metadata.source.len(), |size, tag| {
+                    size.checked_add(tag.len())
+                })
+                .is_none_or(|size| size > 256 * 1024)
+        {
+            return Err(claw_api::ClawError::ResourceLimit(
+                "memory field exceeds 256 KiB".to_string(),
+            ));
+        }
+        let limiter = self.storage_limiter.as_ref().cloned().ok_or_else(|| {
+            claw_api::ClawError::Execution("managed memory has no storage limiter".to_string())
+        })?;
+        let vfs = self.wal_vfs.clone().ok_or_else(|| {
+            claw_api::ClawError::Execution("managed memory has no WAL VFS".to_string())
+        })?;
+        let gate = Arc::clone(&self.write_gate).lock_owned().await;
+        let pool = self.active_pool().await?;
+        let metadata_json = serde_json::to_string(&metadata)
+            .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+        if metadata_json.len() > 256 * 1024 {
+            return Err(claw_api::ClawError::ResourceLimit(
+                "memory field exceeds 256 KiB".to_string(),
+            ));
+        }
+        let payload = id
+            .len()
+            .saturating_add(content.len())
+            .saturating_add(metadata_json.len());
+        let id = id.to_string();
+        let source = metadata.source;
+        let timestamp = metadata.timestamp.to_rfc3339();
+        let importance = f64::from(metadata.importance);
+        tokio::spawn(async move {
+            let _gate = gate;
+            let guard = limiter.reserve(&memory_write_demands(payload)).await?;
+            let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, None).await?;
+            let mut owner = ManagedWalConnection::bind(pool, vfs, reservation).await?;
+            let outcome = async {
+                let (connection, _) = match owner.parts() {
+                    Ok(parts) => parts,
+                    Err(error) => return StorageWriteOutcome::Uncertain(error),
+                };
+                let mut tx = match connection.begin_with("BEGIN IMMEDIATE").await {
+                    Ok(tx) => tx,
+                    Err(error) => {
+                        return StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(
+                            format!("memory update transaction outcome is unknown: {error}"),
+                        ));
+                    }
+                };
+                let update = sqlx::query("UPDATE memories SET content = ?, metadata = ?, source = ?, timestamp = ?, importance = ? WHERE id = ?")
+                    .bind(&content)
+                    .bind(&metadata_json)
+                    .bind(&source)
+                    .bind(&timestamp)
+                    .bind(importance)
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await;
+                match update {
+                    Ok(_) => match tx.commit().await {
+                        Ok(()) => StorageWriteOutcome::Committed(()),
+                        Err(error) => StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(
+                            format!("memory update commit outcome is unknown: {error}"),
+                        )),
+                    },
+                    Err(error) => match tx.rollback().await {
+                        Ok(()) => StorageWriteOutcome::RolledBack(claw_api::ClawError::Memory(
+                            error.to_string(),
+                        )),
+                        Err(rollback) => {
+                            StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(format!(
+                                "memory update rollback outcome is unknown: {error}; {rollback}"
+                            )))
+                        }
+                    },
+                }
+            }
+            .await;
+            match outcome {
+                StorageWriteOutcome::Committed(()) => owner.finish(ManagedWalOutcome::Committed).await,
+                StorageWriteOutcome::RolledBack(error) => {
+                    owner.finish(ManagedWalOutcome::RolledBack).await?;
+                    Err(error)
+                }
+                StorageWriteOutcome::Uncertain(error) => Err(owner.discard(error).await),
+            }
+        })
+        .await
+        .map_err(|error| {
+            claw_api::ClawError::Execution(format!("memory update worker failed: {error}"))
+        })?
+    }
+
+    async fn managed_clear(&self) -> Result<()> {
+        use claw_api::storage_budget::{StorageWriteOutcome, WalDatabase};
+        use sqlx::Connection;
+
+        let limiter = self.storage_limiter.as_ref().cloned().ok_or_else(|| {
+            claw_api::ClawError::Execution("managed memory has no storage limiter".to_string())
+        })?;
+        let vfs = self.wal_vfs.clone().ok_or_else(|| {
+            claw_api::ClawError::Execution("managed memory has no WAL VFS".to_string())
+        })?;
+        let gate = Arc::clone(&self.write_gate).lock_owned().await;
+        let pool = self.active_pool().await?;
+        tokio::spawn(async move {
+            let _gate = gate;
+            let base_demands = memory_write_demands(0);
+            let guard = limiter.reserve(&base_demands).await?;
+            let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, None).await?;
+            let mut owner = ManagedWalConnection::bind(pool, vfs, reservation).await?;
+            let outcome = async {
+                let (connection, reservation) = match owner.parts() {
+                    Ok(parts) => parts,
+                    Err(error) => return StorageWriteOutcome::Uncertain(error),
+                };
+                let mut tx = match connection.begin_with("BEGIN IMMEDIATE").await {
+                    Ok(tx) => tx,
+                    Err(error) => {
+                        return StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(
+                            format!("memory clear transaction outcome is unknown: {error}"),
+                        ));
+                    }
+                };
+                let deleted: Result<()> = async {
+                    let payload = Self::clear_payload(&mut tx).await?;
+                    if payload != 0 {
+                        let mut extra_demands = memory_write_demands(payload);
+                        for (extra, initial) in extra_demands.iter_mut().zip(base_demands) {
+                            extra.bytes = extra.bytes.saturating_sub(initial.bytes);
+                        }
+                        let extra = limiter.reserve(&extra_demands).await?;
+                        reservation.add(extra).await.map_err(|error| {
+                            claw_api::ClawError::Execution(format!(
+                                "memory clear extra allocation remains unsettled: {error}"
+                            ))
+                        })?;
+                    }
+                    sqlx::query("DELETE FROM memories")
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+                    Ok(())
+                }
+                .await;
+                match deleted {
+                    Ok(()) => match tx.commit().await {
+                        Ok(()) => StorageWriteOutcome::Committed(()),
+                        Err(error) => {
+                            StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(format!(
+                                "memory clear commit outcome is unknown: {error}"
+                            )))
+                        }
+                    },
+                    Err(error) => match tx.rollback().await {
+                        Ok(()) => StorageWriteOutcome::RolledBack(error),
+                        Err(rollback) => {
+                            StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(format!(
+                                "memory clear rollback outcome is unknown: {error}; {rollback}"
+                            )))
+                        }
+                    },
+                }
+            }
+            .await;
+            match outcome {
+                StorageWriteOutcome::Committed(()) => {
+                    owner.finish(ManagedWalOutcome::Committed).await
+                }
+                StorageWriteOutcome::RolledBack(error) => {
+                    owner.finish(ManagedWalOutcome::RolledBack).await?;
+                    Err(error)
+                }
+                StorageWriteOutcome::Uncertain(error) => Err(owner.discard(error).await),
+            }
+        })
+        .await
+        .map_err(|error| {
+            claw_api::ClawError::Execution(format!("memory clear worker failed: {error}"))
+        })?
+    }
+
+    async fn managed_delete_ids(&self, ids: &[String]) -> Result<()> {
+        let payload = memory_delete_payload(ids.iter().map(String::as_str))?;
+        let limiter = self.storage_limiter.as_ref().cloned().ok_or_else(|| {
+            claw_api::ClawError::Execution("managed memory has no storage limiter".to_string())
+        })?;
+        let vfs = self.wal_vfs.clone().ok_or_else(|| {
+            claw_api::ClawError::Execution("managed memory has no WAL VFS".to_string())
+        })?;
+        let gate = Arc::clone(&self.write_gate).lock_owned().await;
+        let pool = self.active_pool().await?;
+        let ids = ids.to_vec();
+        Self::managed_delete_owned(pool, limiter, vfs, gate, ids, payload).await
+    }
+
+    async fn managed_delete_one(&self, id: &str) -> Result<()> {
+        let payload = memory_delete_payload(std::iter::once(id))?;
+        let limiter = self.storage_limiter.as_ref().cloned().ok_or_else(|| {
+            claw_api::ClawError::Execution("managed memory has no storage limiter".to_string())
+        })?;
+        let vfs = self.wal_vfs.clone().ok_or_else(|| {
+            claw_api::ClawError::Execution("managed memory has no WAL VFS".to_string())
+        })?;
+        let gate = Arc::clone(&self.write_gate).lock_owned().await;
+        let pool = self.active_pool().await?;
+        let ids = vec![id.to_string()];
+        Self::managed_delete_owned(pool, limiter, vfs, gate, ids, payload).await
+    }
+
+    async fn managed_delete_owned(
+        pool: SqlitePool,
+        limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+        vfs: crate::sqlite_vfs::WalVfsDatabase,
+        gate: tokio::sync::OwnedMutexGuard<()>,
+        ids: Vec<String>,
+        payload: usize,
+    ) -> Result<()> {
+        use claw_api::storage_budget::{StorageWriteOutcome, WalDatabase};
+        use sqlx::Connection;
+
+        tokio::spawn(async move {
+            let _gate = gate;
+            let guard = limiter.reserve(&memory_write_demands(payload)).await?;
+            let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, None).await?;
+            let mut owner = ManagedWalConnection::bind(pool, vfs, reservation).await?;
+            let outcome = async {
+                let (connection, _) = match owner.parts() {
+                    Ok(parts) => parts,
+                    Err(error) => return StorageWriteOutcome::Uncertain(error),
+                };
+                let mut tx = match connection.begin().await {
+                    Ok(tx) => tx,
+                    Err(error) => {
+                        return StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(
+                            format!("memory delete transaction outcome is unknown: {error}"),
+                        ));
+                    }
+                };
+                let deleted: Result<()> = async {
+                    for chunk in ids.chunks(300) {
+                        Self::delete_chunk(&mut tx, chunk).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                match deleted {
+                    Ok(()) => match tx.commit().await {
+                        Ok(()) => StorageWriteOutcome::Committed(()),
+                        Err(error) => {
+                            StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(format!(
+                                "memory delete commit outcome is unknown: {error}"
+                            )))
+                        }
+                    },
+                    Err(error) => match tx.rollback().await {
+                        Ok(()) => StorageWriteOutcome::RolledBack(error),
+                        Err(rollback) => {
+                            StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(format!(
+                                "memory delete rollback outcome is unknown: {error}; {rollback}"
+                            )))
+                        }
+                    },
+                }
+            }
+            .await;
+            match outcome {
+                StorageWriteOutcome::Committed(()) => {
+                    owner.finish(ManagedWalOutcome::Committed).await
+                }
+                StorageWriteOutcome::RolledBack(error) => {
+                    owner.finish(ManagedWalOutcome::RolledBack).await?;
+                    Err(error)
+                }
+                StorageWriteOutcome::Uncertain(error) => Err(owner.discard(error).await),
+            }
+        })
+        .await
+        .map_err(|error| {
+            claw_api::ClawError::Execution(format!("memory delete worker failed: {error}"))
+        })?
+    }
+
+    async fn batch_insert_inner(
+        &self,
+        items: Vec<(String, MemoryMetadata)>,
+    ) -> MemoryWriteResult<Vec<String>> {
         if items.is_empty() {
             return Ok(vec![]);
         }
 
         let _write_gate = self.write_gate.lock().await;
-        let pool = self.active_pool().await?;
-        let mut tx = pool
-            .begin()
+        let pool = self
+            .active_pool()
             .await
-            .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
+            .map_err(MemoryWriteFailure::NotCommitted)?;
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| MemoryWriteFailure::Unknown(claw_api::ClawError::Memory(e.to_string())))?;
 
+        let result = Self::insert_items(&mut tx, items, self.max_entries).await;
+
+        match result {
+            Ok(ids) => tx.commit().await.map(|()| ids).map_err(|e| {
+                MemoryWriteFailure::Unknown(claw_api::ClawError::Memory(e.to_string()))
+            }),
+            Err(error) => Err(rollback_memory_transaction(tx, error).await),
+        }
+    }
+
+    async fn insert_items(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        items: Vec<(String, MemoryMetadata)>,
+        max_entries: usize,
+    ) -> Result<Vec<String>> {
+        const CHUNK_SIZE: usize = 300;
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM memories")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+        let count = usize::try_from(count)
+            .map_err(|_| claw_api::ClawError::Memory("invalid count".to_string()))?;
+        if items.len() > max_entries.saturating_sub(count) {
+            return Err(claw_api::ClawError::Memory(format!(
+                "memory capacity {max_entries} exceeded ({count} existing, {} requested)",
+                items.len()
+            )));
+        }
         let mut ids = Vec::with_capacity(items.len());
         let mut chunk = Vec::with_capacity(CHUNK_SIZE);
-
         for (content, metadata) in items {
             let entry = Self::prepare_insert_tuple(content, metadata)?;
             ids.push(entry.0.clone());
             chunk.push(entry);
-
             if chunk.len() == CHUNK_SIZE {
-                let full_chunk = std::mem::replace(&mut chunk, Vec::with_capacity(CHUNK_SIZE));
-                Self::insert_chunk(&mut tx, full_chunk).await?;
+                let full = std::mem::replace(&mut chunk, Vec::with_capacity(CHUNK_SIZE));
+                Self::insert_chunk(tx, full).await?;
             }
         }
-
         if !chunk.is_empty() {
-            Self::insert_chunk(&mut tx, chunk).await?;
+            Self::insert_chunk(tx, chunk).await?;
         }
-
-        tx.commit()
-            .await
-            .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
-
         Ok(ids)
     }
 
@@ -378,6 +1978,20 @@ impl SqliteMemory {
     ///
     /// Returns an error if the database transaction or delete operations fail.
     pub async fn batch_delete(&self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if self.wal_vfs.is_some() {
+            return self.managed_delete_ids(ids).await;
+        }
+        let payload = ids
+            .iter()
+            .fold(0_usize, |size, id| size.saturating_add(id.len()));
+        self.with_write_reservation(payload, self.batch_delete_inner(ids))
+            .await
+    }
+
+    async fn batch_delete_inner(&self, ids: &[String]) -> MemoryWriteResult<()> {
         const CHUNK_SIZE: usize = 300;
 
         if ids.is_empty() {
@@ -385,21 +1999,29 @@ impl SqliteMemory {
         }
 
         let _write_gate = self.write_gate.lock().await;
-        let pool = self.active_pool().await?;
+        let pool = self
+            .active_pool()
+            .await
+            .map_err(MemoryWriteFailure::NotCommitted)?;
         let mut tx = pool
             .begin()
             .await
-            .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
+            .map_err(|e| MemoryWriteFailure::Unknown(claw_api::ClawError::Memory(e.to_string())))?;
 
-        for chunk in ids.chunks(CHUNK_SIZE) {
-            Self::delete_chunk(&mut tx, chunk).await?;
+        let result: Result<()> = async {
+            for chunk in ids.chunks(CHUNK_SIZE) {
+                Self::delete_chunk(&mut tx, chunk).await?;
+            }
+            Ok(())
         }
+        .await;
 
-        tx.commit()
-            .await
-            .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
-
-        Ok(())
+        match result {
+            Ok(()) => tx.commit().await.map_err(|e| {
+                MemoryWriteFailure::Unknown(claw_api::ClawError::Memory(e.to_string()))
+            }),
+            Err(error) => Err(rollback_memory_transaction(tx, error).await),
+        }
     }
 }
 
@@ -437,29 +2059,160 @@ async fn wait_for_windows_file_release(path: &Path) {
 
 #[async_trait]
 impl Memory for SqliteMemory {
+    async fn capacity_status(&self) -> Result<Option<MemoryCapacityStatus>> {
+        Ok(Some(SqliteMemory::capacity_status(self).await?))
+    }
+
+    fn record_capacity_skip(&self) -> Option<u64> {
+        let previous = self
+            .capacity_skips
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                Some(count.saturating_add(1))
+            })
+            .unwrap_or(u64::MAX);
+        Some(previous.saturating_add(1))
+    }
+
     async fn store(&self, content: String, metadata: MemoryMetadata) -> Result<String> {
-        let _write_gate = self.write_gate.lock().await;
-        let id = uuid::Uuid::new_v4().to_string();
-        let metadata_json = serde_json::to_string(&metadata)
-            .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
+        self.batch_insert(vec![(content, metadata)])
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| claw_api::ClawError::Memory("memory insert returned no ID".to_string()))
+    }
 
-        let source = metadata.source.clone();
-        let timestamp = metadata.timestamp.to_rfc3339();
-        let importance = f64::from(metadata.importance);
+    async fn store_for_request(
+        &self,
+        trace_id: &str,
+        content: String,
+        metadata: MemoryMetadata,
+        work: Option<claw_api::WorkReservation>,
+    ) -> Result<String> {
+        use claw_api::storage_budget::WalDatabase;
+        use sqlx::Connection;
+
+        if trace_id.is_empty() || trace_id.len() > 256 {
+            return Err(claw_api::ClawError::ResourceLimit(
+                "invalid request trace for SQLite memory".to_string(),
+            ));
+        }
+        if content.len() > 256 * 1024
+            || metadata.source.len() > 256 * 1024
+            || metadata.tags.len() > 128 * 1024
+            || metadata
+                .tags
+                .iter()
+                .try_fold(metadata.source.len(), |size, tag| {
+                    size.checked_add(tag.len())
+                })
+                .is_none_or(|size| size > 256 * 1024)
+        {
+            return Err(claw_api::ClawError::ResourceLimit(
+                "memory field exceeds 256 KiB".to_string(),
+            ));
+        }
+        let limiter = self.storage_limiter.as_ref().cloned().ok_or_else(|| {
+            claw_api::ClawError::Execution(
+                "request-bound SQLite memory accounting is unavailable".to_string(),
+            )
+        })?;
+        let vfs = self.wal_vfs.clone().ok_or_else(|| {
+            claw_api::ClawError::Execution(
+                "request-bound SQLite memory accounting is unavailable".to_string(),
+            )
+        })?;
+        let work = work.ok_or_else(|| {
+            claw_api::ClawError::Execution(
+                "request-bound SQLite memory requires a work reservation".to_string(),
+            )
+        })?;
+        let gate = Arc::clone(&self.write_gate).lock_owned().await;
         let pool = self.active_pool().await?;
+        let entry = Self::prepare_insert_tuple(content, metadata)?;
+        let payload = entry.1.len().saturating_add(entry.2.len());
+        let trace_id = trace_id.to_string();
+        let max_entries = self.max_entries;
+        let mut waiter = RequestMemoryWait {
+            work: work.clone(),
+            finished: false,
+        };
 
-        sqlx::query("INSERT INTO memories (id, content, metadata, source, timestamp, importance) VALUES (?, ?, ?, ?, ?, ?)")
-            .bind(&id)
-            .bind(&content)
-            .bind(&metadata_json)
-            .bind(&source)
-            .bind(&timestamp)
-            .bind(importance)
-            .execute(&pool)
-            .await
-            .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
-
-        Ok(id)
+        let task =
+            tokio::spawn(async move {
+                let _gate = gate;
+                let _work = work;
+                let guard = limiter
+                    .reserve_request_write(&trace_id, &memory_write_demands(payload))
+                    .await?;
+                let reservation =
+                    ManagedWalReservation::new(guard, WalDatabase::Memory, Some(&trace_id)).await?;
+                let mut owner = ManagedWalConnection::bind(pool, vfs, reservation).await?;
+                use claw_api::storage_budget::StorageWriteOutcome;
+                let outcome = async {
+                let (connection, _) = match owner.parts() {
+                    Ok(parts) => parts,
+                    Err(error) => return StorageWriteOutcome::Uncertain(error),
+                };
+                let mut tx = match connection.begin_with("BEGIN IMMEDIATE").await {
+                    Ok(tx) => tx,
+                    Err(error) => {
+                        return StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(
+                            format!("request memory transaction outcome is unknown: {error}"),
+                        ));
+                    }
+                };
+                let inserted: Result<String> = async {
+                    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM memories")
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+                    let count = usize::try_from(count)
+                        .map_err(|_| claw_api::ClawError::Memory("invalid count".to_string()))?;
+                    if count >= max_entries {
+                        return Err(claw_api::ClawError::Memory(format!(
+                            "memory capacity {max_entries} exceeded ({count} existing, 1 requested)"
+                        )));
+                    }
+                    let id = entry.0.clone();
+                    Self::insert_chunk(&mut tx, vec![entry]).await?;
+                    Ok(id)
+                }
+                .await;
+                match inserted {
+                    Ok(id) => match tx.commit().await {
+                        Ok(()) => StorageWriteOutcome::Committed(id),
+                        Err(error) => StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(
+                            format!("request memory commit outcome is unknown: {error}"),
+                        )),
+                    },
+                    Err(error) => match tx.rollback().await {
+                        Ok(()) => StorageWriteOutcome::RolledBack(error),
+                        Err(rollback) => {
+                            StorageWriteOutcome::Uncertain(claw_api::ClawError::Execution(format!(
+                                "request memory rollback outcome is unknown: {error}; {rollback}"
+                            )))
+                        }
+                    },
+                }
+            }
+            .await;
+                match outcome {
+                    StorageWriteOutcome::Committed(id) => {
+                        owner.finish(ManagedWalOutcome::Committed).await?;
+                        Ok(id)
+                    }
+                    StorageWriteOutcome::RolledBack(error) => {
+                        owner.finish(ManagedWalOutcome::RolledBack).await?;
+                        Err(error)
+                    }
+                    StorageWriteOutcome::Uncertain(error) => Err(owner.discard(error).await),
+                }
+            });
+        let result = task.await;
+        waiter.finished = true;
+        result.map_err(|error| {
+            claw_api::ClawError::Execution(format!("request memory worker failed: {error}"))
+        })?
     }
 
     async fn search(&self, query: String, limit: usize) -> Result<Vec<SearchResult>> {
@@ -525,39 +2278,54 @@ impl Memory for SqliteMemory {
     }
 
     async fn delete(&self, id: &str) -> Result<()> {
-        let _write_gate = self.write_gate.lock().await;
-        let pool = self.active_pool().await?;
-        sqlx::query("DELETE FROM memories WHERE id = ?")
-            .bind(id)
-            .execute(&pool)
-            .await
-            .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
-
-        Ok(())
+        if self.wal_vfs.is_some() {
+            return self.managed_delete_one(id).await;
+        }
+        self.with_write_reservation(id.len(), async {
+            let _write_gate = self.write_gate.lock().await;
+            let pool = self
+                .active_pool()
+                .await
+                .map_err(MemoryWriteFailure::NotCommitted)?;
+            sqlx::query("DELETE FROM memories WHERE id = ?")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .map_err(|e| {
+                    MemoryWriteFailure::Unknown(claw_api::ClawError::Memory(e.to_string()))
+                })?;
+            Ok(())
+        })
+        .await
     }
 
     async fn update(&self, id: &str, content: String, metadata: MemoryMetadata) -> Result<()> {
-        let _write_gate = self.write_gate.lock().await;
+        if self.wal_vfs.is_some() {
+            return self.managed_update(id, content, metadata).await;
+        }
         let metadata_json = serde_json::to_string(&metadata)
             .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
+        if id.len() > 256 * 1024 || content.len() > 256 * 1024 || metadata_json.len() > 256 * 1024 {
+            return Err(claw_api::ClawError::ResourceLimit(
+                "memory field exceeds 256 KiB".to_string(),
+            ));
+        }
 
-        let source = metadata.source.clone();
-        let timestamp = metadata.timestamp.to_rfc3339();
-        let importance = f64::from(metadata.importance);
-        let pool = self.active_pool().await?;
-
-        sqlx::query("UPDATE memories SET content = ?, metadata = ?, source = ?, timestamp = ?, importance = ? WHERE id = ?")
-            .bind(&content)
-            .bind(&metadata_json)
-            .bind(&source)
-            .bind(&timestamp)
-            .bind(importance)
-            .bind(id)
-            .execute(&pool)
-            .await
-            .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
-
-        Ok(())
+        let payload = id
+            .len()
+            .saturating_add(content.len())
+            .saturating_add(metadata_json.len());
+        self.with_write_reservation(payload, async {
+            let _write_gate = self.write_gate.lock().await;
+            let source = metadata.source.clone();
+            let timestamp = metadata.timestamp.to_rfc3339();
+            let importance = f64::from(metadata.importance);
+            let pool = self.active_pool().await.map_err(MemoryWriteFailure::NotCommitted)?;
+            sqlx::query("UPDATE memories SET content = ?, metadata = ?, source = ?, timestamp = ?, importance = ? WHERE id = ?")
+                .bind(&content).bind(&metadata_json).bind(&source).bind(&timestamp).bind(importance).bind(id)
+                .execute(&pool).await.map_err(|e| MemoryWriteFailure::Unknown(claw_api::ClawError::Memory(e.to_string())))?;
+            Ok(())
+        }).await
     }
 
     async fn count(&self) -> Result<usize> {
@@ -571,14 +2339,72 @@ impl Memory for SqliteMemory {
     }
 
     async fn clear(&self) -> Result<()> {
+        if self.wal_vfs.is_some() {
+            return self.managed_clear().await;
+        }
+        let limiter = self.storage_limiter.as_deref();
+        let base_demands = memory_write_demands(0);
+        let base = match limiter {
+            Some(limiter) => Some(limiter.reserve(&base_demands).await?),
+            None => None,
+        };
         let _write_gate = self.write_gate.lock().await;
-        let pool = self.active_pool().await?;
-        sqlx::query("DELETE FROM memories")
-            .execute(&pool)
-            .await
-            .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
-
-        Ok(())
+        let pool = match self.active_pool().await {
+            Ok(pool) => pool,
+            Err(error) => {
+                return settle_memory_reservations(
+                    base,
+                    None,
+                    Err(MemoryWriteFailure::NotCommitted(error)),
+                )
+                .await;
+            }
+        };
+        let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => tx,
+            Err(error) => {
+                return settle_memory_reservations(
+                    base,
+                    None,
+                    Err(MemoryWriteFailure::Unknown(claw_api::ClawError::Memory(
+                        error.to_string(),
+                    ))),
+                )
+                .await;
+            }
+        };
+        let payload = match Self::clear_payload(&mut tx).await {
+            Ok(payload) => payload,
+            Err(error) => {
+                let failure = rollback_memory_transaction(tx, error).await;
+                return settle_memory_reservations(base, None, Err(failure)).await;
+            }
+        };
+        let mut extra_demands = memory_write_demands(payload);
+        for (extra, initial) in extra_demands.iter_mut().zip(base_demands) {
+            extra.bytes = extra.bytes.saturating_sub(initial.bytes);
+        }
+        let extra = match (limiter, payload) {
+            (Some(limiter), 1..) => match limiter.reserve(&extra_demands).await {
+                Ok(reservation) => Some(reservation),
+                Err(error) => {
+                    let failure = rollback_memory_transaction(tx, error).await;
+                    return settle_memory_reservations(base, None, Err(failure)).await;
+                }
+            },
+            _ => None,
+        };
+        let result = match sqlx::query("DELETE FROM memories").execute(&mut *tx).await {
+            Ok(_) => tx.commit().await.map_err(|error| {
+                MemoryWriteFailure::Unknown(claw_api::ClawError::Memory(error.to_string()))
+            }),
+            Err(error) => Err(rollback_memory_transaction(
+                tx,
+                claw_api::ClawError::Memory(error.to_string()),
+            )
+            .await),
+        };
+        settle_memory_reservations(base, extra, result).await
     }
 
     async fn store_batch(&self, items: Vec<(String, MemoryMetadata)>) -> Result<Vec<String>> {
@@ -697,7 +2523,7 @@ impl SqliteMemory {
 
         query.push_str(" ORDER BY timestamp DESC LIMIT ?");
 
-        let mut q = sqlx::query_as(&query);
+        let mut q = sqlx::query_as(AssertSqlSafe(query));
 
         if let Some(src) = source {
             q = q.bind(src);
@@ -738,6 +2564,393 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct ReservationCounts {
+        reserved: AtomicUsize,
+        committed: AtomicUsize,
+        released: AtomicUsize,
+        fail_reserve_at: AtomicUsize,
+        block_reserve_at: AtomicUsize,
+        reserve_entered: tokio::sync::Notify,
+        reserve_release: tokio::sync::Notify,
+        demands: std::sync::Mutex<Vec<Vec<claw_api::storage_budget::StorageDemand>>>,
+    }
+
+    struct TestLimiter(Arc<ReservationCounts>);
+    struct TestReservation(Arc<ReservationCounts>);
+
+    #[derive(Default)]
+    struct ReceiptCounts {
+        reserved: AtomicUsize,
+        attempts: AtomicUsize,
+        settled: AtomicUsize,
+        committed: AtomicUsize,
+        released: AtomicUsize,
+        net_growth: AtomicU64,
+        settled_notify: tokio::sync::Notify,
+    }
+
+    struct ReceiptTestGuard {
+        id: String,
+        allocation: Option<claw_api::storage_budget::WalAllocation>,
+        counts: Arc<ReceiptCounts>,
+        failed_attempts: usize,
+        failure_scope: &'static str,
+    }
+
+    #[async_trait]
+    impl claw_api::storage_budget::StorageReservation for ReceiptTestGuard {
+        async fn commit(&mut self) -> Result<()> {
+            Err(claw_api::ClawError::Execution("receipt required".into()))
+        }
+
+        async fn release(&mut self) -> Result<()> {
+            Err(claw_api::ClawError::Execution("receipt required".into()))
+        }
+
+        async fn wal_allocation(&mut self) -> Result<claw_api::storage_budget::WalAllocation> {
+            self.allocation
+                .take()
+                .ok_or_else(|| claw_api::ClawError::Execution("allocation already issued".into()))
+        }
+
+        async fn commit_with_wal_receipt(
+            &mut self,
+            receipt: &claw_api::storage_budget::WalAllocationReceipt,
+        ) -> Result<()> {
+            self.record_receipt(receipt, true)
+        }
+
+        async fn release_with_wal_receipt(
+            &mut self,
+            receipt: &claw_api::storage_budget::WalAllocationReceipt,
+        ) -> Result<()> {
+            self.record_receipt(receipt, false)
+        }
+    }
+
+    impl ReceiptTestGuard {
+        fn record_receipt(
+            &mut self,
+            receipt: &claw_api::storage_budget::WalAllocationReceipt,
+            committed: bool,
+        ) -> Result<()> {
+            if receipt.allocation_id() != self.id {
+                return Err(claw_api::ClawError::Execution("wrong receipt".into()));
+            }
+            let previous = self.counts.attempts.fetch_add(1, Ordering::SeqCst);
+            if previous < self.failed_attempts {
+                return Err(claw_api::ClawError::Busy {
+                    scope: self.failure_scope.into(),
+                    limit: 1,
+                    active: 1,
+                });
+            }
+            self.counts.settled.fetch_add(1, Ordering::SeqCst);
+            if committed {
+                self.counts.committed.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.counts.released.fetch_add(1, Ordering::SeqCst);
+            }
+            self.counts
+                .net_growth
+                .fetch_add(receipt.net_growth_bytes(), Ordering::SeqCst);
+            self.counts.settled_notify.notify_one();
+            Ok(())
+        }
+    }
+
+    struct RequestTestLimiter {
+        counts: Arc<ReceiptCounts>,
+        traces: std::sync::Mutex<Vec<String>>,
+        block_first: std::sync::atomic::AtomicBool,
+        reserve_entered: tokio::sync::Notify,
+        reserve_release: tokio::sync::Notify,
+    }
+
+    static NEXT_SCHEMA_TEST_ID: AtomicUsize = AtomicUsize::new(0);
+
+    struct SchemaTestLimiter {
+        counts: Arc<ReceiptCounts>,
+        failed_attempts: usize,
+    }
+
+    struct GraphJournalTestLimiter {
+        counts: Arc<ReceiptCounts>,
+        classes: std::sync::Mutex<Vec<claw_api::storage_budget::StorageClass>>,
+    }
+
+    #[async_trait]
+    impl claw_api::storage_budget::StorageLimiter for GraphJournalTestLimiter {
+        async fn reserve(
+            &self,
+            demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>> {
+            use claw_api::storage_budget::{StorageClass, WalAllocation, WalDatabase};
+            let [demand] = demands else {
+                return Err(claw_api::ClawError::Execution(
+                    "expected one WAL demand".into(),
+                ));
+            };
+            self.classes.lock().unwrap().push(demand.class);
+            if demand.class != StorageClass::GraphWal {
+                return Err(claw_api::ClawError::Execution("wrong WAL database".into()));
+            }
+            let id = format!(
+                "graph-journal-{}",
+                NEXT_SCHEMA_TEST_ID.fetch_add(1, Ordering::SeqCst)
+            );
+            Ok(Box::new(ReceiptTestGuard {
+                allocation: Some(WalAllocation::from_persisted(
+                    id.clone(),
+                    WalDatabase::Graph,
+                    demand.bytes,
+                    2 * 1024 * 1024,
+                )?),
+                id,
+                counts: Arc::clone(&self.counts),
+                failed_attempts: 0,
+                failure_scope: "storage_accounting",
+            }))
+        }
+    }
+
+    #[derive(Default)]
+    struct OpenTestCounts {
+        database_active: AtomicUsize,
+        database_peak: AtomicUsize,
+        receipts: AtomicUsize,
+    }
+
+    struct OpenTestLimiter(Arc<OpenTestCounts>);
+
+    struct OpenTestGuard {
+        counts: Arc<OpenTestCounts>,
+        allocation: Option<claw_api::storage_budget::WalAllocation>,
+        allocation_id: Option<String>,
+        database_reserved: bool,
+        finished: bool,
+    }
+
+    impl OpenTestGuard {
+        fn finish(&mut self) -> Result<()> {
+            if self.finished {
+                return Err(claw_api::ClawError::Execution(
+                    "reservation already settled".into(),
+                ));
+            }
+            self.finished = true;
+            if self.database_reserved {
+                self.counts.database_active.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl claw_api::storage_budget::StorageLimiter for OpenTestLimiter {
+        async fn reserve(
+            &self,
+            demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>> {
+            use claw_api::storage_budget::{StorageClass, WalAllocation, WalDatabase};
+            let database_reserved = demands
+                .iter()
+                .any(|demand| demand.class == StorageClass::MemoryDatabase && demand.bytes != 0);
+            let wal = demands
+                .iter()
+                .find(|demand| demand.class == StorageClass::MemoryWal && demand.bytes != 0);
+            let allocation_id = wal.map(|_| {
+                format!(
+                    "open-{}",
+                    NEXT_SCHEMA_TEST_ID.fetch_add(1, Ordering::SeqCst)
+                )
+            });
+            let allocation = match (wal, allocation_id.as_ref()) {
+                (Some(wal), Some(id)) => Some(WalAllocation::from_persisted(
+                    id.clone(),
+                    WalDatabase::Memory,
+                    wal.bytes,
+                    2 * 1024 * 1024,
+                )?),
+                _ => None,
+            };
+            if database_reserved {
+                let active = self.0.database_active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.0.database_peak.fetch_max(active, Ordering::SeqCst);
+            }
+            Ok(Box::new(OpenTestGuard {
+                counts: Arc::clone(&self.0),
+                allocation,
+                allocation_id,
+                database_reserved,
+                finished: false,
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl claw_api::storage_budget::StorageReservation for OpenTestGuard {
+        async fn commit(&mut self) -> Result<()> {
+            if self.allocation_id.is_some() {
+                return Err(claw_api::ClawError::Execution("receipt required".into()));
+            }
+            self.finish()
+        }
+
+        async fn release(&mut self) -> Result<()> {
+            if self.allocation_id.is_some() {
+                return Err(claw_api::ClawError::Execution("receipt required".into()));
+            }
+            self.finish()
+        }
+
+        async fn wal_allocation(&mut self) -> Result<claw_api::storage_budget::WalAllocation> {
+            self.allocation
+                .take()
+                .ok_or_else(|| claw_api::ClawError::Execution("allocation unavailable".into()))
+        }
+
+        async fn commit_with_wal_receipt(
+            &mut self,
+            receipt: &claw_api::storage_budget::WalAllocationReceipt,
+        ) -> Result<()> {
+            self.record_receipt(receipt)
+        }
+
+        async fn release_with_wal_receipt(
+            &mut self,
+            receipt: &claw_api::storage_budget::WalAllocationReceipt,
+        ) -> Result<()> {
+            self.record_receipt(receipt)
+        }
+    }
+
+    impl OpenTestGuard {
+        fn record_receipt(
+            &mut self,
+            receipt: &claw_api::storage_budget::WalAllocationReceipt,
+        ) -> Result<()> {
+            if self.allocation_id.as_deref() != Some(receipt.allocation_id()) {
+                return Err(claw_api::ClawError::Execution("wrong WAL receipt".into()));
+            }
+            self.finish()?;
+            self.counts.receipts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl claw_api::storage_budget::StorageLimiter for SchemaTestLimiter {
+        async fn reserve(
+            &self,
+            demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>> {
+            use claw_api::storage_budget::{StorageClass, WalAllocation, WalDatabase};
+            self.counts.reserved.fetch_add(1, Ordering::SeqCst);
+            let bytes = demands
+                .iter()
+                .find(|demand| demand.class == StorageClass::MemoryWal)
+                .ok_or_else(|| claw_api::ClawError::Execution("missing memory WAL".into()))?
+                .bytes;
+            let id = format!(
+                "schema-{}",
+                NEXT_SCHEMA_TEST_ID.fetch_add(1, Ordering::SeqCst)
+            );
+            Ok(Box::new(ReceiptTestGuard {
+                allocation: Some(WalAllocation::from_persisted(
+                    id.clone(),
+                    WalDatabase::Memory,
+                    bytes,
+                    2 * 1024 * 1024,
+                )?),
+                id,
+                counts: Arc::clone(&self.counts),
+                failed_attempts: self.failed_attempts,
+                failure_scope: "storage_accounting",
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl claw_api::storage_budget::StorageLimiter for RequestTestLimiter {
+        async fn reserve(
+            &self,
+            _demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>> {
+            Err(claw_api::ClawError::Execution(
+                "request test requires a trace".into(),
+            ))
+        }
+
+        async fn reserve_request_write(
+            &self,
+            trace_id: &str,
+            demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>> {
+            use claw_api::storage_budget::{StorageClass, WalAllocation, WalDatabase};
+            let bytes = demands
+                .iter()
+                .find(|demand| demand.class == StorageClass::MemoryWal)
+                .ok_or_else(|| claw_api::ClawError::Execution("missing memory WAL".into()))?
+                .bytes;
+            self.traces.lock().unwrap().push(trace_id.to_string());
+            let id = format!("memory-request-{}", self.traces.lock().unwrap().len());
+            if self.block_first.swap(false, Ordering::SeqCst) {
+                self.reserve_entered.notify_one();
+                self.reserve_release.notified().await;
+            }
+            Ok(Box::new(ReceiptTestGuard {
+                allocation: Some(WalAllocation::from_persisted_request(
+                    id.clone(),
+                    WalDatabase::Memory,
+                    bytes,
+                    2 * 1024 * 1024,
+                    trace_id.to_string(),
+                )?),
+                id,
+                counts: Arc::clone(&self.counts),
+                failed_attempts: 0,
+                failure_scope: "storage_accounting",
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl claw_api::storage_budget::StorageLimiter for TestLimiter {
+        async fn reserve(
+            &self,
+            demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>> {
+            let count = self.0.reserved.fetch_add(1, Ordering::SeqCst) + 1;
+            self.0.demands.lock().unwrap().push(demands.to_vec());
+            if self.0.fail_reserve_at.load(Ordering::SeqCst) == count {
+                return Err(claw_api::ClawError::ResourceLimit(
+                    "test reservation refused".to_string(),
+                ));
+            }
+            if self.0.block_reserve_at.load(Ordering::SeqCst) == count {
+                self.0.reserve_entered.notify_one();
+                self.0.reserve_release.notified().await;
+            }
+            Ok(Box::new(TestReservation(Arc::clone(&self.0))))
+        }
+    }
+
+    #[async_trait]
+    impl claw_api::storage_budget::StorageReservation for TestReservation {
+        async fn commit(&mut self) -> Result<()> {
+            self.0.committed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn release(&mut self) -> Result<()> {
+            self.0.released.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
 
     fn test_metadata(source: &str) -> MemoryMetadata {
         MemoryMetadata {
@@ -752,6 +2965,1280 @@ mod tests {
         SqliteMemory::new("sqlite::memory:")
             .await
             .expect("failed to create in-memory db")
+    }
+
+    #[tokio::test]
+    async fn managed_wal_receipt_stays_available_after_settlement_failure() {
+        use claw_api::storage_budget::{WalAllocation, WalDatabase};
+        let counts = Arc::new(ReceiptCounts::default());
+        let guard = ReceiptTestGuard {
+            id: "retry-allocation".into(),
+            allocation: Some(
+                WalAllocation::from_persisted(
+                    "retry-allocation".into(),
+                    WalDatabase::Memory,
+                    1024 * 1024,
+                    2 * 1024 * 1024,
+                )
+                .unwrap(),
+            ),
+            counts: Arc::clone(&counts),
+            failed_attempts: 3,
+            failure_scope: "storage_accounting",
+        };
+        let mut reservation =
+            ManagedWalReservation::new(Box::new(guard), WalDatabase::Memory, None)
+                .await
+                .unwrap();
+        assert!(
+            reservation
+                .settle(ManagedWalOutcome::RolledBack)
+                .await
+                .is_err()
+        );
+        reservation.finish_unbound().unwrap();
+        assert!(
+            reservation
+                .settle(ManagedWalOutcome::Committed)
+                .await
+                .is_err()
+        );
+        assert_eq!(counts.attempts.load(Ordering::SeqCst), 0);
+        let error = reservation
+            .settle(ManagedWalOutcome::RolledBack)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            &error,
+            claw_api::ClawError::Execution(message) if message.contains("remains pending")
+        ));
+        assert_eq!(counts.attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(counts.settled.load(Ordering::SeqCst), 0);
+        reservation
+            .settle(ManagedWalOutcome::RolledBack)
+            .await
+            .unwrap();
+        assert_eq!(counts.attempts.load(Ordering::SeqCst), 4);
+        assert_eq!(counts.settled.load(Ordering::SeqCst), 1);
+        assert!(
+            reservation
+                .settle(ManagedWalOutcome::Committed)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_wal_does_not_retry_unrelated_busy() {
+        use claw_api::storage_budget::{WalAllocation, WalDatabase};
+        let counts = Arc::new(ReceiptCounts::default());
+        let guard = ReceiptTestGuard {
+            id: "unrelated-busy".into(),
+            allocation: Some(
+                WalAllocation::from_persisted(
+                    "unrelated-busy".into(),
+                    WalDatabase::Memory,
+                    1024 * 1024,
+                    2 * 1024 * 1024,
+                )
+                .unwrap(),
+            ),
+            counts: Arc::clone(&counts),
+            failed_attempts: 1,
+            failure_scope: "runtime_outstanding",
+        };
+        let mut reservation =
+            ManagedWalReservation::new(Box::new(guard), WalDatabase::Memory, None)
+                .await
+                .unwrap();
+        reservation.finish_unbound().unwrap();
+        let error = reservation
+            .settle(ManagedWalOutcome::RolledBack)
+            .await
+            .unwrap_err();
+        assert!(is_managed_wal_settlement_pending(&error));
+        assert_eq!(counts.attempts.load(Ordering::SeqCst), 1);
+        reservation
+            .settle(ManagedWalOutcome::RolledBack)
+            .await
+            .unwrap();
+        assert_eq!(counts.attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn managed_wal_reservation_uses_real_sqlite_receipt() {
+        use claw_api::storage_budget::{WalAllocation, WalDatabase};
+        use sqlx::Connection;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("memory.sqlite3");
+        let vfs = crate::sqlite_vfs::WalVfsDatabase::register(
+            &path,
+            WalDatabase::Memory,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let counts = Arc::new(ReceiptCounts::default());
+        let guard = ReceiptTestGuard {
+            id: "real-allocation".into(),
+            allocation: Some(
+                WalAllocation::from_persisted(
+                    "real-allocation".into(),
+                    WalDatabase::Memory,
+                    2 * 1024 * 1024,
+                    2 * 1024 * 1024,
+                )
+                .unwrap(),
+            ),
+            counts: Arc::clone(&counts),
+            failed_attempts: 0,
+            failure_scope: "storage_accounting",
+        };
+        let mut reservation =
+            ManagedWalReservation::new(Box::new(guard), WalDatabase::Memory, None)
+                .await
+                .unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let (options, bootstrap) = vfs.bootstrap_options(options, reservation.grant()).unwrap();
+        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+        sqlx::query("PRAGMA journal_mode=WAL")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("CREATE TABLE receipt_test (value TEXT)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        vfs.unbind(&mut connection, reservation.grant())
+            .await
+            .unwrap();
+        reservation
+            .settle(ManagedWalOutcome::Committed)
+            .await
+            .unwrap();
+        assert_eq!(counts.settled.load(Ordering::SeqCst), 1);
+        assert!(counts.net_growth.load(Ordering::SeqCst) > 0);
+        drop(bootstrap);
+        connection.close().await.unwrap();
+        root.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_schema_statements_settle_each_real_transaction() {
+        use claw_api::storage_budget::WalDatabase;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("memory.sqlite3");
+        let original = SqliteMemory::open(&path, 1).await.unwrap();
+        original.close().await;
+        let vfs = crate::sqlite_vfs::WalVfsDatabase::register(
+            &path,
+            WalDatabase::Memory,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(vfs.options(SqliteConnectOptions::new().filename(&path)))
+            .await
+            .unwrap();
+        let counts = Arc::new(ReceiptCounts::default());
+        let limiter: Arc<dyn claw_api::storage_budget::StorageLimiter> =
+            Arc::new(SchemaTestLimiter {
+                counts: Arc::clone(&counts),
+                failed_attempts: 0,
+            });
+        execute_managed_schema_statement(
+            pool.clone(),
+            vfs.clone(),
+            Arc::clone(&limiter),
+            WalDatabase::Memory,
+            2 * 1024 * 1024,
+            "CREATE TABLE schema_test (value TEXT)",
+        )
+        .await
+        .unwrap();
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 1);
+        assert!(counts.net_growth.load(Ordering::SeqCst) > 0);
+        let error = execute_managed_schema_statement(
+            pool.clone(),
+            vfs.clone(),
+            Arc::clone(&limiter),
+            WalDatabase::Memory,
+            2 * 1024 * 1024,
+            "ALTER TABLE schema_test ADD COLUMN value TEXT",
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("duplicate column"));
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 1);
+        let columns: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('schema_test')")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(columns, 1);
+        let error = execute_managed_schema_transaction(
+            pool.clone(),
+            vfs.clone(),
+            Arc::clone(&limiter),
+            WalDatabase::Memory,
+            2 * 1024 * 1024,
+            ManagedSchemaBegin::Immediate,
+            vec![
+                ManagedSchemaStep::Statement("CREATE TABLE schema_atomic (value TEXT)"),
+                ManagedSchemaStep::AddColumnIfMissing {
+                    table: "schema_atomic",
+                    column: "added",
+                    statement: "ALTER TABLE schema_atomic ADD COLUMN added TEXT",
+                },
+                ManagedSchemaStep::Statement(
+                    "CREATE INDEX schema_bad_index ON schema_atomic(nonexistent)",
+                ),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("no such column"));
+        assert_eq!(counts.released.load(Ordering::SeqCst), 2);
+        let rolled_back: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_atomic'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rolled_back, 0, "all schema steps must roll back together");
+
+        for _ in 0..2 {
+            execute_managed_schema_transaction(
+                pool.clone(),
+                vfs.clone(),
+                Arc::clone(&limiter),
+                WalDatabase::Memory,
+                2 * 1024 * 1024,
+                ManagedSchemaBegin::Deferred,
+                vec![
+                    ManagedSchemaStep::Statement(
+                        "CREATE TABLE IF NOT EXISTS schema_legacy (value TEXT)",
+                    ),
+                    ManagedSchemaStep::AddColumnIfMissing {
+                        table: "schema_legacy",
+                        column: "added",
+                        statement: "ALTER TABLE schema_legacy ADD COLUMN added TEXT",
+                    },
+                    ManagedSchemaStep::Statement(
+                        "CREATE INDEX IF NOT EXISTS schema_legacy_added ON schema_legacy(added)",
+                    ),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        let columns: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('schema_legacy')")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(columns, 2);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 3);
+        let transient_counts = Arc::new(ReceiptCounts::default());
+        let transient_limiter: Arc<dyn claw_api::storage_budget::StorageLimiter> =
+            Arc::new(SchemaTestLimiter {
+                counts: Arc::clone(&transient_counts),
+                failed_attempts: 1,
+            });
+        execute_managed_schema_statement(
+            pool.clone(),
+            vfs.clone(),
+            transient_limiter,
+            WalDatabase::Memory,
+            2 * 1024 * 1024,
+            "CREATE TABLE schema_busy_once (value TEXT)",
+        )
+        .await
+        .unwrap();
+        assert_eq!(transient_counts.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(transient_counts.committed.load(Ordering::SeqCst), 1);
+        let busy_counts = Arc::new(ReceiptCounts::default());
+        let busy_limiter: Arc<dyn claw_api::storage_budget::StorageLimiter> =
+            Arc::new(SchemaTestLimiter {
+                counts: Arc::clone(&busy_counts),
+                failed_attempts: 3,
+            });
+        let error = execute_managed_schema_statement(
+            pool.clone(),
+            vfs.clone(),
+            busy_limiter,
+            WalDatabase::Memory,
+            2 * 1024 * 1024,
+            "CREATE TABLE schema_once (value TEXT)",
+        )
+        .await
+        .unwrap_err();
+        assert!(is_managed_wal_settlement_pending(&error));
+        assert_eq!(busy_counts.attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(busy_counts.settled.load(Ordering::SeqCst), 0);
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_once'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            tables, 1,
+            "SQL commit must not be repeated during settlement"
+        );
+        let denied_counts = Arc::new(ReceiptCounts::default());
+        let denied_limiter: Arc<dyn claw_api::storage_budget::StorageLimiter> =
+            Arc::new(SchemaTestLimiter {
+                counts: Arc::clone(&denied_counts),
+                failed_attempts: 0,
+            });
+        let error = execute_managed_schema_statement(
+            pool.clone(),
+            vfs.clone(),
+            denied_limiter,
+            WalDatabase::Memory,
+            1,
+            "CREATE TABLE schema_denied (value TEXT)",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, claw_api::ClawError::Execution(_)));
+        assert_eq!(denied_counts.settled.load(Ordering::SeqCst), 0);
+        let denied: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_denied'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(denied, 0);
+        let recovered_counts = Arc::new(ReceiptCounts::default());
+        let recovered_limiter: Arc<dyn claw_api::storage_budget::StorageLimiter> =
+            Arc::new(SchemaTestLimiter {
+                counts: Arc::clone(&recovered_counts),
+                failed_attempts: 0,
+            });
+        execute_managed_schema_statement(
+            pool.clone(),
+            vfs,
+            recovered_limiter,
+            WalDatabase::Memory,
+            2 * 1024 * 1024,
+            "CREATE TABLE schema_after_close (value TEXT)",
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered_counts.committed.load(Ordering::SeqCst), 1);
+        pool.close().await;
+        pool.set_connect_options(SqliteConnectOptions::new());
+        root.close().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_schema_waiter_keeps_transaction_and_reservation() {
+        use claw_api::storage_budget::WalDatabase;
+        use sqlx::Connection;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("memory.sqlite3");
+        let original = SqliteMemory::open(&path, 1).await.unwrap();
+        let initial_pool = original.active_pool().await.unwrap();
+        sqlx::query("CREATE TABLE schema_seed (value TEXT)")
+            .execute(&initial_pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO schema_seed(value) VALUES ('a'), ('b')")
+            .execute(&initial_pool)
+            .await
+            .unwrap();
+        original.close().await;
+        let vfs = crate::sqlite_vfs::WalVfsDatabase::register(
+            &path,
+            WalDatabase::Memory,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let options = vfs.options(SqliteConnectOptions::new().filename(&path));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let mut peer = SqliteConnection::connect_with(&options).await.unwrap();
+        {
+            let mut handle = peer.lock_handle().await.unwrap();
+            handle
+                .create_collation("__claw_schema_hold", |left, right| left.cmp(right))
+                .unwrap();
+        }
+        let mut connection = pool.acquire().await.unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let entered = std::sync::atomic::AtomicBool::new(false);
+        {
+            let mut handle = connection.lock_handle().await.unwrap();
+            handle
+                .create_collation("__claw_schema_hold", move |left, right| {
+                    if !entered.swap(true, Ordering::SeqCst) {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv();
+                    }
+                    left.cmp(right)
+                })
+                .unwrap();
+        }
+        drop(connection);
+        let counts = Arc::new(ReceiptCounts::default());
+        let limiter: Arc<dyn claw_api::storage_budget::StorageLimiter> =
+            Arc::new(SchemaTestLimiter {
+                counts: Arc::clone(&counts),
+                failed_attempts: 0,
+            });
+        let waiter = tokio::spawn(execute_managed_schema_transaction(
+            pool.clone(),
+            vfs.clone(),
+            limiter,
+            WalDatabase::Memory,
+            2 * 1024 * 1024,
+            ManagedSchemaBegin::Immediate,
+            vec![
+                ManagedSchemaStep::Statement("CREATE TABLE schema_held (value TEXT)"),
+                ManagedSchemaStep::Statement(
+                    "CREATE INDEX schema_held_index ON schema_seed(value COLLATE __claw_schema_hold)",
+                ),
+            ],
+        ));
+        let entered = tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await
+        .unwrap();
+        if let Err(error) = entered {
+            let _ = release_tx.send(());
+            waiter.abort();
+            panic!("schema transaction did not reach SQLite: {error}");
+        }
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert_eq!(counts.settled.load(Ordering::SeqCst), 0);
+        let before = tokio::time::timeout(
+            Duration::from_secs(5),
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_held'",
+            )
+            .fetch_one(&mut peer),
+        )
+        .await;
+        if before.is_err() {
+            let _ = release_tx.send(());
+            panic!("schema peer read did not finish");
+        }
+        let before = before.unwrap().unwrap();
+        assert_eq!(before, 0, "partial schema must not be visible");
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), counts.settled_notify.notified())
+            .await
+            .expect("schema worker did not settle");
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 0);
+        let after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_held'",
+        )
+        .fetch_one(&mut peer)
+        .await
+        .unwrap();
+        assert_eq!(after, 1);
+        peer.close().await.unwrap();
+        pool.close().await;
+        pool.set_connect_options(SqliteConnectOptions::new());
+        drop(vfs);
+        root.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_memory_writes_preserve_atomicity_and_bounds() {
+        use claw_api::storage_budget::WalDatabase;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("memory.sqlite3");
+        let original = SqliteMemory::open(&path, 1).await.unwrap();
+        let initial_pool = original.active_pool().await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_managed_update BEFORE UPDATE ON memories \
+             WHEN NEW.content = 'reject' BEGIN SELECT RAISE(ABORT, 'update refused'); END",
+        )
+        .execute(&initial_pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_managed_delete BEFORE DELETE ON memories \
+             WHEN OLD.content = 'managed second' BEGIN SELECT RAISE(ABORT, 'delete refused'); END",
+        )
+        .execute(&initial_pool)
+        .await
+        .unwrap();
+        original.close().await;
+        let vfs = crate::sqlite_vfs::WalVfsDatabase::register(
+            &path,
+            WalDatabase::Memory,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(vfs.options(SqliteConnectOptions::new().filename(&path)))
+            .await
+            .unwrap();
+        let counts = Arc::new(ReceiptCounts::default());
+        let limiter: Arc<dyn claw_api::storage_budget::StorageLimiter> =
+            Arc::new(SchemaTestLimiter {
+                counts: Arc::clone(&counts),
+                failed_attempts: 0,
+            });
+        let db = SqliteMemory {
+            pool: RwLock::new(Some(pool)),
+            #[cfg(windows)]
+            database_path: Some(path),
+            write_gate: Arc::new(Mutex::new(())),
+            max_entries: usize::MAX,
+            capacity_skips: AtomicU64::new(0),
+            storage_limiter: Some(limiter),
+            wal_vfs: Some(vfs),
+        };
+        let ids = db
+            .store_batch(vec![
+                ("managed first".into(), test_metadata("test")),
+                ("managed second".into(), test_metadata("test")),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(db.count().await.unwrap(), 2);
+        assert_eq!(
+            db.get(&ids[0]).await.unwrap().unwrap().content,
+            "managed first"
+        );
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 1);
+        db.update(&ids[0], "updated managed".into(), test_metadata("test"))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get(&ids[0]).await.unwrap().unwrap().content,
+            "updated managed"
+        );
+        assert_eq!(db.search("updated".into(), 10).await.unwrap().len(), 1);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 2);
+        let error = db
+            .update(&ids[0], "reject".into(), test_metadata("test"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("update refused"));
+        assert_eq!(
+            db.get(&ids[0]).await.unwrap().unwrap().content,
+            "updated managed"
+        );
+        assert_eq!(counts.released.load(Ordering::SeqCst), 1);
+
+        let mut invalid = (0..300)
+            .map(|index| (format!("rollback {index}"), test_metadata("test")))
+            .collect::<Vec<_>>();
+        invalid.push(("x".repeat(256 * 1024 + 1), test_metadata("test")));
+        let error = db.store_batch(invalid).await.unwrap_err();
+        assert!(matches!(error, claw_api::ClawError::ResourceLimit(_)));
+        assert_eq!(db.count().await.unwrap(), 2);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 2);
+        let error = db.delete_batch(&ids).await.unwrap_err();
+        assert!(error.to_string().contains("delete refused"));
+        assert_eq!(db.count().await.unwrap(), 2);
+        assert_eq!(
+            db.get(&ids[0]).await.unwrap().unwrap().content,
+            "updated managed"
+        );
+        assert_eq!(counts.released.load(Ordering::SeqCst), 3);
+        db.update(&ids[1], "unlocked".into(), test_metadata("test"))
+            .await
+            .unwrap();
+        db.delete_batch(&[ids[1].clone()]).await.unwrap();
+        db.delete("missing-id").await.unwrap();
+        assert_eq!(db.count().await.unwrap(), 1);
+        assert!(db.get(&ids[1]).await.unwrap().is_none());
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 5);
+        let metadata_only_count = claw_api::ResourceLimits::default().max_retained_bytes
+            / std::mem::size_of::<String>()
+            + 1;
+        let empty_ids = vec![String::new(); metadata_only_count];
+        let before_large_delete = counts.reserved.load(Ordering::SeqCst);
+        let error = db.delete_batch(&empty_ids).await.unwrap_err();
+        assert!(matches!(error, claw_api::ClawError::ResourceLimit(_)));
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), before_large_delete);
+        assert_eq!(db.count().await.unwrap(), 1);
+        let reserved_before = counts.reserved.load(Ordering::SeqCst);
+        db.clear().await.unwrap();
+        assert_eq!(counts.reserved.load(Ordering::SeqCst) - reserved_before, 2);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 7);
+        assert_eq!(db.count().await.unwrap(), 0);
+        assert!(db.search("updated".into(), 10).await.unwrap().is_empty());
+        db.close().await;
+        drop(db);
+        root.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_memory_open_reserves_startup_and_schema_in_sequence() {
+        use claw_api::storage_budget::WalDatabase;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("memory.sqlite3");
+        let limits = claw_api::budget::StorageLimits::default();
+        let vfs = crate::sqlite_vfs::WalVfsDatabase::register(
+            &path,
+            WalDatabase::Memory,
+            limits.wal_per_database_hard_bytes,
+        )
+        .unwrap();
+        let lifetime = Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(root.path().join("lifetime.lock"))
+                .unwrap(),
+        );
+        let counts = Arc::new(OpenTestCounts::default());
+        let limiter: Arc<dyn claw_api::storage_budget::StorageLimiter> =
+            Arc::new(OpenTestLimiter(Arc::clone(&counts)));
+        let db = SqliteMemory::open_with_managed_storage(
+            &path,
+            2,
+            &limits,
+            Arc::clone(&limiter),
+            Arc::clone(&lifetime),
+            vfs.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(db.runtime_wal_vfs().is_some());
+        assert_eq!(counts.database_peak.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.database_active.load(Ordering::SeqCst), 0);
+        assert!(counts.receipts.load(Ordering::SeqCst) > 0);
+        let id = db
+            .store("managed startup".into(), test_metadata("test"))
+            .await
+            .unwrap();
+        db.close().await;
+        drop(db);
+
+        let reopened =
+            SqliteMemory::open_with_managed_storage(&path, 2, &limits, limiter, lifetime, vfs)
+                .await
+                .unwrap();
+        assert_eq!(
+            reopened.get(&id).await.unwrap().unwrap().content,
+            "managed startup"
+        );
+        assert_eq!(counts.database_peak.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.database_active.load(Ordering::SeqCst), 0);
+        reopened.close().await;
+        drop(reopened);
+        root.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_graph_journal_uses_graph_wal_reservation() {
+        use claw_api::storage_budget::{StorageClass, WalDatabase};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("graph.sqlite3");
+        let vfs = crate::sqlite_vfs::WalVfsDatabase::register(
+            &path,
+            WalDatabase::Graph,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                vfs.options(
+                    SqliteConnectOptions::new()
+                        .filename(&path)
+                        .create_if_missing(true),
+                ),
+            )
+            .await
+            .unwrap();
+        let counts = Arc::new(ReceiptCounts::default());
+        let limiter = Arc::new(GraphJournalTestLimiter {
+            counts: Arc::clone(&counts),
+            classes: std::sync::Mutex::new(Vec::new()),
+        });
+        let storage: Arc<dyn claw_api::storage_budget::StorageLimiter> = limiter.clone();
+        set_managed_journal_mode(
+            pool.clone(),
+            vfs.clone(),
+            storage,
+            WalDatabase::Graph,
+            2 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            limiter.classes.lock().unwrap().as_slice(),
+            &[StorageClass::GraphWal]
+        );
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 1);
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        pool.close().await;
+        pool.set_connect_options(SqliteConnectOptions::new());
+        drop(vfs);
+        root.close().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn request_store_worker_keeps_trace_and_reservation_after_waiter_cancel() {
+        use claw_api::storage_budget::WalDatabase;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("memory.sqlite3");
+        let original = SqliteMemory::open(&path, 1).await.unwrap();
+        let pool = original.active_pool().await.unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        {
+            let mut handle = connection.lock_handle().await.unwrap();
+            handle
+                .create_collation("__claw_request_hold", |left, right| left.cmp(right))
+                .unwrap();
+        }
+        sqlx::query(
+            "CREATE TRIGGER test_hold_request BEFORE INSERT ON memories \
+             WHEN NEW.content COLLATE __claw_request_hold < 'z' BEGIN SELECT 1; END",
+        )
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        drop(connection);
+        original.close().await;
+
+        let vfs = crate::sqlite_vfs::WalVfsDatabase::register(
+            &path,
+            WalDatabase::Memory,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let options = vfs.options(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .busy_timeout(Duration::from_secs(5)),
+        );
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let entered = std::sync::atomic::AtomicBool::new(false);
+        {
+            let mut handle = connection.lock_handle().await.unwrap();
+            handle
+                .create_collation("__claw_request_hold", move |left, right| {
+                    if !entered.swap(true, Ordering::SeqCst) {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv();
+                    }
+                    left.cmp(right)
+                })
+                .unwrap();
+        }
+        drop(connection);
+        let counts = Arc::new(ReceiptCounts::default());
+        let limiter = Arc::new(RequestTestLimiter {
+            counts: Arc::clone(&counts),
+            traces: std::sync::Mutex::new(Vec::new()),
+            block_first: std::sync::atomic::AtomicBool::new(true),
+            reserve_entered: tokio::sync::Notify::new(),
+            reserve_release: tokio::sync::Notify::new(),
+        });
+        let db = Arc::new(SqliteMemory {
+            pool: RwLock::new(Some(pool)),
+            #[cfg(windows)]
+            database_path: Some(path),
+            write_gate: Arc::new(Mutex::new(())),
+            max_entries: 1,
+            capacity_skips: AtomicU64::new(0),
+            storage_limiter: Some(limiter.clone()),
+            wal_vfs: Some(vfs),
+        });
+        let budget = claw_api::TaskBudget::new(
+            claw_api::ResourceLimits::default(),
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let work = budget
+            .try_begin_work(claw_api::BudgetPhase::Ordinary)
+            .unwrap();
+        let writer = Arc::clone(&db);
+        let waiter = tokio::spawn(async move {
+            writer
+                .store_for_request(
+                    "original-trace",
+                    "blocked".into(),
+                    test_metadata("test"),
+                    Some(work),
+                )
+                .await
+        });
+        if tokio::time::timeout(Duration::from_secs(5), limiter.reserve_entered.notified())
+            .await
+            .is_err()
+        {
+            limiter.reserve_release.notify_one();
+            let _ = release_tx.send(());
+            waiter.abort();
+            panic!("request writer did not enter reservation");
+        }
+        assert_eq!(
+            limiter.traces.lock().unwrap().as_slice(),
+            &["original-trace"]
+        );
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert_eq!(budget.snapshot().active_work, 1);
+        assert_eq!(budget.snapshot().retained_work, 1);
+        assert_eq!(counts.settled.load(Ordering::SeqCst), 0);
+        assert!(db.write_gate.try_lock().is_err());
+        limiter.reserve_release.notify_one();
+        let entered = tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await
+        .unwrap();
+        if let Err(error) = entered {
+            let _ = release_tx.send(());
+            panic!("request writer did not enter SQLite: {error}");
+        }
+        assert_eq!(budget.snapshot().active_work, 1);
+        assert_eq!(budget.snapshot().retained_work, 1);
+        assert_eq!(counts.settled.load(Ordering::SeqCst), 0);
+        assert!(db.write_gate.try_lock().is_err());
+        release_tx.send(()).unwrap();
+        let gate = tokio::time::timeout(Duration::from_secs(5), db.write_gate.lock())
+            .await
+            .expect("request worker did not finish");
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 0);
+        assert_eq!(budget.snapshot().active_work, 0);
+        assert_eq!(budget.snapshot().retained_work, 0);
+        assert!(counts.net_growth.load(Ordering::SeqCst) > 0);
+        assert_eq!(db.count().await.unwrap(), 1);
+        drop(gate);
+        let work = budget
+            .try_begin_work(claw_api::BudgetPhase::Ordinary)
+            .unwrap();
+        let error = db
+            .store_for_request(
+                "original-trace",
+                "second".into(),
+                test_metadata("test"),
+                Some(work),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("memory capacity 1 exceeded"));
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 1);
+        assert_eq!(db.count().await.unwrap(), 1);
+        db.close().await;
+        drop(db);
+        root.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_memory_requires_accounting_before_writing() {
+        let db = setup_db().await;
+        let error = db
+            .store_for_request(
+                "original-trace",
+                "request content".into(),
+                test_metadata("test"),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("accounting is unavailable"));
+        assert_eq!(db.count().await.unwrap(), 0);
+
+        db.store("standalone content".into(), test_metadata("test"))
+            .await
+            .unwrap();
+        assert_eq!(db.count().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn batch_failure_rolls_back_before_releasing_reservation() {
+        let counts = Arc::new(ReservationCounts::default());
+        let db = setup_db()
+            .await
+            .with_storage_limiter(Arc::new(TestLimiter(Arc::clone(&counts))));
+        let mut items = (0..300)
+            .map(|index| (format!("entry {index}"), test_metadata("test")))
+            .collect::<Vec<_>>();
+        items.push(("x".repeat(256 * 1024 + 1), test_metadata("test")));
+
+        let error = db.batch_insert(items).await.unwrap_err();
+        assert!(matches!(error, claw_api::ClawError::ResourceLimit(_)));
+        assert_eq!(db.count().await.unwrap(), 0);
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn batch_delete_failure_restores_entries_and_fts_before_release() {
+        let db = setup_db().await;
+        let mut items = (0..300)
+            .map(|index| (format!("findme {index}"), test_metadata("test")))
+            .collect::<Vec<_>>();
+        items.push(("reject findme".into(), test_metadata("test")));
+        let ids = db.store_batch(items).await.unwrap();
+        let pool = db.active_pool().await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER test_reject_delete BEFORE DELETE ON memories \
+             WHEN OLD.content = 'reject findme' \
+             BEGIN SELECT RAISE(ABORT, 'test delete failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let counts = Arc::new(ReservationCounts::default());
+        let db = db.with_storage_limiter(Arc::new(TestLimiter(Arc::clone(&counts))));
+
+        let error = db.batch_delete(&ids).await.unwrap_err();
+        assert!(error.to_string().contains("test delete failure"));
+        assert_eq!(db.count().await.unwrap(), 301);
+        let fts_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH 'findme'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(fts_count, 301);
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn clear_reserves_existing_data_before_deleting() {
+        use claw_api::storage_budget::StorageClass;
+        let db = setup_db().await;
+        let content = "x".repeat(2048);
+        db.store(content.clone(), test_metadata("test"))
+            .await
+            .unwrap();
+        let counts = Arc::new(ReservationCounts::default());
+        let db = db.with_storage_limiter(Arc::new(TestLimiter(Arc::clone(&counts))));
+
+        db.clear().await.unwrap();
+        assert_eq!(db.count().await.unwrap(), 0);
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 0);
+        let demands = counts.demands.lock().unwrap();
+        assert_eq!(demands[0][1].class, StorageClass::MemoryWal);
+        assert_eq!(demands[0][1].bytes, 512 * 1024);
+        assert_eq!(demands[1][1].class, StorageClass::MemoryWal);
+        assert!(demands[1][1].bytes >= u64::try_from(content.len()).unwrap() * 8);
+        assert_eq!(demands[1][0].class, StorageClass::MemoryDatabase);
+        assert!(demands[1][0].bytes >= u64::try_from(content.len()).unwrap() * 4);
+    }
+
+    #[tokio::test]
+    async fn clear_counts_legacy_blob_in_importance() {
+        let db = setup_db().await;
+        let content = "legacy content";
+        let id = db
+            .store(content.into(), test_metadata("legacy"))
+            .await
+            .unwrap();
+        let importance = vec![7_u8; 4096];
+        let pool = db.active_pool().await.unwrap();
+        sqlx::query("UPDATE memories SET importance = ? WHERE id = ?")
+            .bind(&importance)
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let counts = Arc::new(ReservationCounts::default());
+        let db = db.with_storage_limiter(Arc::new(TestLimiter(Arc::clone(&counts))));
+
+        db.clear().await.unwrap();
+        assert_eq!(db.count().await.unwrap(), 0);
+        let demands = counts.demands.lock().unwrap();
+        assert_eq!(demands.len(), 2);
+        assert!(
+            demands[1][1].bytes >= u64::try_from(importance.len() + content.len()).unwrap() * 8
+        );
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn clear_refused_extra_reservation_rolls_back_and_preserves_rows() {
+        let db = SqliteMemory::with_pool_size("sqlite::memory:", 1)
+            .await
+            .unwrap();
+        db.store("saved content".into(), test_metadata("test"))
+            .await
+            .unwrap();
+        let counts = Arc::new(ReservationCounts::default());
+        counts.fail_reserve_at.store(2, Ordering::SeqCst);
+        let db = db.with_storage_limiter(Arc::new(TestLimiter(Arc::clone(&counts))));
+
+        let error = db.clear().await.unwrap_err();
+        assert!(matches!(error, claw_api::ClawError::ResourceLimit(_)));
+        assert_eq!(db.count().await.unwrap(), 1);
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 1);
+        let pool = db.active_pool().await.unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn clear_holds_sqlite_writer_lock_while_reserving_existing_rows() {
+        use sqlx::Connection;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("memory.sqlite3");
+        let db = SqliteMemory::open(&path, 1).await.unwrap();
+        db.store("saved content".into(), test_metadata("test"))
+            .await
+            .unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .busy_timeout(Duration::ZERO);
+        let mut peer = SqliteConnection::connect_with(&options).await.unwrap();
+        let counts = Arc::new(ReservationCounts::default());
+        counts.block_reserve_at.store(2, Ordering::SeqCst);
+        let db = Arc::new(db.with_storage_limiter(Arc::new(TestLimiter(Arc::clone(&counts)))));
+        let writer = Arc::clone(&db);
+        let task = tokio::spawn(async move { writer.clear().await });
+        if tokio::time::timeout(Duration::from_secs(5), counts.reserve_entered.notified())
+            .await
+            .is_err()
+        {
+            counts.reserve_release.notify_one();
+            task.abort();
+            panic!("clear did not reach its second reservation");
+        }
+        let busy = sqlx::query("BEGIN IMMEDIATE").execute(&mut peer).await;
+        if busy.is_ok() {
+            sqlx::query("ROLLBACK").execute(&mut peer).await.unwrap();
+            counts.reserve_release.notify_one();
+            task.await.unwrap().unwrap();
+            panic!("another writer acquired SQLite while clear was reserving");
+        }
+        counts.reserve_release.notify_one();
+        task.await.unwrap().unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut peer)
+            .await
+            .unwrap();
+        sqlx::query("ROLLBACK").execute(&mut peer).await.unwrap();
+        assert_eq!(db.count().await.unwrap(), 0);
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 2);
+        peer.close().await.unwrap();
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_error_retains_reservation_when_outcome_is_unknown() {
+        let db = setup_db().await;
+        let id = db
+            .store("before".into(), test_metadata("test"))
+            .await
+            .unwrap();
+        let pool = db.active_pool().await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER test_reject_update BEFORE UPDATE ON memories \
+             BEGIN SELECT RAISE(ABORT, 'test update failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let counts = Arc::new(ReservationCounts::default());
+        let db = db.with_storage_limiter(Arc::new(TestLimiter(Arc::clone(&counts))));
+
+        let error = db
+            .update(&id, "after".into(), test_metadata("test"))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            &error,
+            claw_api::ClawError::Execution(message)
+                if message.contains("write outcome is uncertain")
+                    && message.contains("test update failure")
+        ));
+        assert_eq!(db.get(&id).await.unwrap().unwrap().content, "before");
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelling_blocked_sqlite_write_keeps_reservation() {
+        let db = SqliteMemory::with_pool_size("sqlite::memory:", 1)
+            .await
+            .unwrap();
+        let pool = db.active_pool().await.unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let entered = std::sync::atomic::AtomicBool::new(false);
+        {
+            let mut handle = connection.lock_handle().await.unwrap();
+            handle
+                .create_collation("__claw_test_hold", move |left, right| {
+                    if !entered.swap(true, Ordering::SeqCst) {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv();
+                    }
+                    left.cmp(right)
+                })
+                .unwrap();
+        }
+        sqlx::query(
+            "CREATE TRIGGER test_hold_insert BEFORE INSERT ON memories \
+             WHEN NEW.content COLLATE __claw_test_hold < 'z' BEGIN SELECT 1; END",
+        )
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        drop(connection);
+
+        let counts = Arc::new(ReservationCounts::default());
+        let db = Arc::new(db.with_storage_limiter(Arc::new(TestLimiter(Arc::clone(&counts)))));
+        let writer = Arc::clone(&db);
+        let task =
+            tokio::spawn(
+                async move { writer.store("blocked".into(), test_metadata("test")).await },
+            );
+        let entered = tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await
+        .unwrap();
+        if let Err(error) = entered {
+            let _ = release_tx.send(());
+            task.abort();
+            panic!("SQLite writer did not enter the held operation: {error}");
+        }
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 0);
+        release_tx.send(()).unwrap();
+        assert_eq!(db.count().await.unwrap(), 0);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelling_clear_keeps_both_reservations_until_recovery() {
+        let db = SqliteMemory::with_pool_size("sqlite::memory:", 1)
+            .await
+            .unwrap();
+        db.store("blocked".into(), test_metadata("test"))
+            .await
+            .unwrap();
+        let pool = db.active_pool().await.unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let entered = std::sync::atomic::AtomicBool::new(false);
+        {
+            let mut handle = connection.lock_handle().await.unwrap();
+            handle
+                .create_collation("__claw_test_clear_hold", move |left, right| {
+                    if !entered.swap(true, Ordering::SeqCst) {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv();
+                    }
+                    left.cmp(right)
+                })
+                .unwrap();
+        }
+        sqlx::query(
+            "CREATE TRIGGER test_hold_clear BEFORE DELETE ON memories \
+             WHEN OLD.content COLLATE __claw_test_clear_hold < 'z' BEGIN SELECT 1; END",
+        )
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        drop(connection);
+
+        let counts = Arc::new(ReservationCounts::default());
+        let db = Arc::new(db.with_storage_limiter(Arc::new(TestLimiter(Arc::clone(&counts)))));
+        let writer = Arc::clone(&db);
+        let task = tokio::spawn(async move { writer.clear().await });
+        let entered = tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await
+        .unwrap();
+        if let Err(error) = entered {
+            let _ = release_tx.send(());
+            task.abort();
+            panic!("SQLite clear did not enter the held operation: {error}");
+        }
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(counts.reserved.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.committed.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 0);
+        release_tx.send(()).unwrap();
+        assert_eq!(db.count().await.unwrap(), 1);
+        assert_eq!(counts.released.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn sqlite_uses_locked_version_and_required_options() {
+        let db = setup_db().await;
+        let pool = db.active_pool().await.unwrap();
+        let (version, source_id, fts5, unlock_notify): (String, String, i64, i64) =
+            sqlx::query_as(
+                "SELECT sqlite_version(), sqlite_source_id(), sqlite_compileoption_used('ENABLE_FTS5'), sqlite_compileoption_used('ENABLE_UNLOCK_NOTIFY')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(version, "3.51.3");
+        assert_eq!(
+            source_id,
+            "2026-03-13 10:38:09 737ae4a34738ffa0c3ff7f9bb18df914dd1cad163f28fd6b6e114a344fe6d618"
+        );
+        assert_eq!((fts5, unlock_notify), (1, 1));
     }
 
     #[tokio::test]
@@ -837,6 +4324,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capacity_rejects_new_entries_and_batches_without_changing_fts() {
+        let db = setup_db().await.with_max_entries(2);
+        let first = db
+            .store("existingneedle".to_string(), test_metadata("test"))
+            .await
+            .unwrap();
+
+        let batch = vec![
+            ("rejectedone".to_string(), test_metadata("test")),
+            ("rejectedtwo".to_string(), test_metadata("test")),
+        ];
+        let error = db.store_batch(batch).await.unwrap_err();
+        assert!(error.to_string().contains("memory capacity"));
+        assert_eq!(db.count().await.unwrap(), 1);
+        assert!(
+            db.search("rejectedone".to_string(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.search("existingneedle".to_string(), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        db.store("secondneedle".to_string(), test_metadata("test"))
+            .await
+            .unwrap();
+        let error = db
+            .store("overflowneedle".to_string(), test_metadata("test"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("memory capacity"));
+        assert_eq!(db.count().await.unwrap(), 2);
+        assert!(db.get(&first).await.unwrap().is_some());
+        assert!(
+            db.search("overflowneedle".to_string(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_capacity_preserves_existing_entries_and_allows_updates() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("memory.sqlite3");
+        let original = SqliteMemory::open(&path, 2).await.unwrap();
+        let id = original
+            .store("oldneedle".to_string(), test_metadata("test"))
+            .await
+            .unwrap();
+        original
+            .store("otherneedle".to_string(), test_metadata("test"))
+            .await
+            .unwrap();
+        original.close().await;
+
+        let db = SqliteMemory::open(&path, 2)
+            .await
+            .unwrap()
+            .with_max_entries(0);
+        assert_eq!(db.count().await.unwrap(), 2);
+        assert_eq!(db.get(&id).await.unwrap().unwrap().content, "oldneedle");
+        db.update(&id, "updatedneedle".to_string(), test_metadata("updated"))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.search("updatedneedle".to_string(), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            db.search("oldneedle".to_string(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let error = db
+            .store("newneedle".to_string(), test_metadata("test"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("memory capacity"));
+        assert_eq!(db.count().await.unwrap(), 2);
+        db.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn capacity_is_atomic_across_independent_connections() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("memory.sqlite3");
+        let first = Arc::new(
+            SqliteMemory::open(&path, 2)
+                .await
+                .unwrap()
+                .with_max_entries(1),
+        );
+        let second = Arc::new(
+            SqliteMemory::open(&path, 2)
+                .await
+                .unwrap()
+                .with_max_entries(1),
+        );
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let tasks: Vec<_> = [Arc::clone(&first), Arc::clone(&second)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, db)| {
+                let barrier = Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    db.store(format!("race{index}"), test_metadata("race"))
+                        .await
+                })
+            })
+            .collect();
+        barrier.wait().await;
+        let mut successes = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(_) => successes += 1,
+                Err(error) => assert!(error.to_string().contains("memory capacity")),
+            }
+        }
+        assert_eq!(successes, 1);
+        assert_eq!(first.count().await.unwrap(), 1);
+        let found = first.search("race0".to_string(), 10).await.unwrap().len()
+            + first.search("race1".to_string(), 10).await.unwrap().len();
+        assert_eq!(found, 1);
+        first.close().await;
+        second.close().await;
+    }
+
+    #[tokio::test]
     async fn test_batch_delete_empty() {
         let db = setup_db().await;
         db.batch_delete(&[]).await.unwrap();
@@ -861,6 +4487,28 @@ mod tests {
         for id in &ids[3..] {
             assert!(db.get(id).await.unwrap().is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn filtered_query_binds_source_and_importance() {
+        let db = setup_db().await;
+        let source = "provider' OR 1=1 --";
+        db.store("wanted".to_string(), test_metadata(source))
+            .await
+            .unwrap();
+        db.store("other".to_string(), test_metadata("other"))
+            .await
+            .unwrap();
+
+        let entries = db.get_filtered(Some(source), Some(0.5), 10).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].content, "wanted");
+        assert!(
+            db.get_filtered(Some(source), Some(0.6), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

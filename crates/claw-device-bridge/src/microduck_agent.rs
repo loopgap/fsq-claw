@@ -114,6 +114,25 @@ pub struct Accepted {
     pub accepted: bool,
 }
 
+/// A fake control-cycle write associated with a move action.
+///
+/// This does not prove that the requested velocity affected the joint targets.
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct Applied {
+    /// Daemon session identifier.
+    pub session: String,
+    /// Lease associated with the action.
+    pub lease: String,
+    /// Action identifier.
+    pub action_id: String,
+    /// Action sequence.
+    pub sequence: u64,
+    /// Observation sequence on which the action was based.
+    pub observation: u64,
+    /// Control-cycle write time in daemon monotonic milliseconds.
+    pub applied_ms: u64,
+}
+
 /// Failure while communicating with the Agent socket.
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -193,6 +212,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AgentClient<S> {
             ));
         }
         Ok(observation)
+    }
+
+    /// Read the latest fake control-cycle write, if one is retained.
+    ///
+    /// A missing or overwritten record cannot prove an action was applied.
+    /// This endpoint is available only on a compatible fake daemon.
+    ///
+    /// # Errors
+    /// Returns a communication, protocol, or daemon refusal error.
+    pub async fn applied(&mut self) -> Result<Option<Applied>, AgentError> {
+        #[derive(Deserialize)]
+        struct Response {
+            applied: Option<Applied>,
+        }
+        let response: Response = self.request("agent.applied", json!({}), None).await?;
+        Ok(response.applied)
     }
 
     /// Acquire a lease bound to this connection.
@@ -494,6 +529,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn applied_reports_only_the_retained_fake_write() {
+        let (mut client, mut server) = client();
+        let fake = async {
+            respond(
+                &mut server,
+                1,
+                "agent.applied",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"applied\":null}}\n",
+            )
+            .await;
+            respond(
+                &mut server,
+                2,
+                "agent.applied",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"applied\":{\"session\":\"s\",\"lease\":\"l\",\"action_id\":\"move-1\",\"sequence\":3,\"observation\":4,\"applied_ms\":10}}}\n",
+            )
+            .await;
+        };
+        let caller = async {
+            assert_eq!(client.applied().await.unwrap(), None);
+            assert_eq!(
+                client.applied().await.unwrap(),
+                Some(Applied {
+                    session: "s".into(),
+                    lease: "l".into(),
+                    action_id: "move-1".into(),
+                    sequence: 3,
+                    observation: 4,
+                    applied_ms: 10,
+                })
+            );
+        };
+        tokio::join!(fake, caller);
+    }
+
+    #[tokio::test]
     async fn invalid_ack_disconnect_and_oversized_frame_are_uncertain_without_retry() {
         let mut oversized = " ".repeat(MAX_FRAME);
         oversized.push('\n');
@@ -664,6 +735,7 @@ mod tests {
         let deadline_ms = observation.captured_ms.checked_add(200).unwrap();
         let lease = client.acquire().await.expect("acquire fake lease");
         assert_eq!(lease.session, observation.session);
+        let lease_id = lease.lease.clone();
         let moved = client
             .move_action(MoveAction {
                 action_id: "fake-smoke-move".into(),
@@ -678,11 +750,29 @@ mod tests {
             .expect("queue fake move");
         assert_eq!(moved.action_id, "fake-smoke-move");
         assert!(moved.accepted);
+        let mut applied = None;
+        for _ in 0..10 {
+            if let Some(record) = client.applied().await.expect("read fake write")
+                && record.action_id == "fake-smoke-move"
+            {
+                applied = Some(record);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let applied = applied.expect("fake control-cycle write must be observed");
+        assert_eq!(applied.session, observation.session);
+        assert_eq!(applied.lease, lease_id);
+        assert_eq!(applied.sequence, 1);
+        assert_eq!(applied.observation, observation.observation);
+        assert!(applied.applied_ms >= observation.captured_ms);
+        let stop_observation = client.observe().await.expect("observe before fake stop");
+        let stop_deadline_ms = stop_observation.captured_ms.checked_add(200).unwrap();
         let stopped = client
             .stop(StopAction {
                 action_id: "fake-smoke-stop".into(),
                 sequence: 2,
-                deadline_ms,
+                deadline_ms: stop_deadline_ms,
             })
             .await
             .expect("queue fake stop");

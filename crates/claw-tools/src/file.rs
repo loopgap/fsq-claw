@@ -689,12 +689,46 @@ impl Tool for FileTool {
             _ => ToolSemantics::default(),
         }
     }
+
+    fn recovery_capabilities_for(&self, _arguments: &Value) -> claw_api::ToolRecoveryCapabilities {
+        claw_api::ToolRecoveryCapabilities {
+            local_work: claw_api::ToolLocalWorkLifetime::FutureOwnsWork,
+            completion: claw_api::ToolCompletionEvidence::ExecutionFinished,
+            ..claw_api::ToolRecoveryCapabilities::default()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn registered_file_and_search_tools_report_only_verified_local_lifetimes() {
+        let registry = crate::default_registry(crate::ToolProfile::EmbeddedAgent);
+        for (name, arguments) in [
+            ("file", json!({"action":"read"})),
+            ("file", json!({"action":"write"})),
+            ("grep", json!({})),
+            ("glob", json!({})),
+        ] {
+            let tool = registry.get(name).expect("registered builtin");
+            let capabilities = tool.recovery_capabilities_for(&arguments);
+            assert_eq!(
+                capabilities.local_work,
+                claw_api::ToolLocalWorkLifetime::FutureOwnsWork
+            );
+            assert_eq!(
+                capabilities.completion,
+                claw_api::ToolCompletionEvidence::ExecutionFinished
+            );
+            assert!(!capabilities.cancel_running);
+            assert!(capabilities.query.is_none());
+            assert!(capabilities.deduplication.is_none());
+            assert!(!tool.health_probe_supported());
+        }
+    }
 
     #[test]
     fn test_file_tool_name() {

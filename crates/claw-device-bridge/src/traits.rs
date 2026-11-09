@@ -1,6 +1,7 @@
 //! Core device abstraction trait and message types.
 
 use async_trait::async_trait;
+use claw_api::ToolLocalWorkLifetime;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -90,6 +91,15 @@ pub trait Device: Send + Sync {
 
     /// Whether the device is currently connected.
     fn is_connected(&self) -> bool;
+
+    /// Whether read and write futures own their local work until they return.
+    ///
+    /// A backend with detached work, including after a timeout or error, must
+    /// return Unknown. This does not prove cancellation or a remote outcome;
+    /// a trusted host must verify the backend before relying on its declaration.
+    fn local_work_lifetime(&self) -> ToolLocalWorkLifetime {
+        ToolLocalWorkLifetime::Unknown
+    }
 
     /// Get device info (name, transport, connection status).
     fn info(&self) -> DeviceInfo;

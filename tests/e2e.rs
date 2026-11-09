@@ -143,6 +143,27 @@ impl Tool for MockTool {
     async fn execute(&self, _arguments: serde_json::Value) -> ClawResult<String> {
         Ok(self.result.clone())
     }
+
+    fn semantics(&self) -> claw_api::ToolSemantics {
+        claw_api::ToolSemantics {
+            read_only: true,
+            idempotent: true,
+            destructive: false,
+            external_side_effect: false,
+            safety_action: false,
+        }
+    }
+
+    fn recovery_capabilities_for(
+        &self,
+        _: &serde_json::Value,
+    ) -> claw_api::ToolRecoveryCapabilities {
+        claw_api::ToolRecoveryCapabilities {
+            local_work: claw_api::ToolLocalWorkLifetime::FutureOwnsWork,
+            completion: claw_api::ToolCompletionEvidence::ExecutionFinished,
+            ..Default::default()
+        }
+    }
 }
 
 /// Mock Memory - 基于 Vec 的内存存储

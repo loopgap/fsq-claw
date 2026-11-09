@@ -3,6 +3,19 @@
 use crate::error::Result;
 use crate::types::{ChatRequest, Response, StreamChunk};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use std::time::Instant;
+
+/// Trusted request limits and identity passed to a provider adapter.
+#[derive(Debug, Clone)]
+pub struct ProviderRequestContext {
+    pub call_id: String,
+    pub trace_id: String,
+    pub deadline: Instant,
+    pub deadline_utc: DateTime<Utc>,
+    pub max_request_bytes: usize,
+    pub max_response_bytes: usize,
+}
 
 /// Stable reasons for capabilities that are not available.
 ///
@@ -268,6 +281,17 @@ pub trait Provider: Send + Sync {
     /// Get the provider name
     fn name(&self) -> &'static str;
 
+    /// Stable host-selected isolation key; never derived from model output.
+    fn resource_identity(&self) -> String {
+        format!("provider:{}", self.name())
+    }
+
+    /// Identify the trusted resource used by this already-built request.
+    /// The default groups all requests under the provider's stable identity.
+    fn resource_identity_for(&self, _request: &ChatRequest) -> String {
+        self.resource_identity()
+    }
+
     /// Return the explicitly supported protocol feature set.
     ///
     /// The default is conservative so third-party providers cannot silently
@@ -288,17 +312,42 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// Whether the adapter enforces `ProviderRequestContext` limits as request
+    /// and response content is accepted and retained. Transient network-stack
+    /// buffers require a separate operating-system memory limit.
+    fn supports_bounded_io(&self) -> bool {
+        false
+    }
+
     /// Check if the provider is available
     async fn is_available(&self) -> bool;
 
     /// Send a chat completion request
     async fn chat(&self, request: &ChatRequest) -> Result<Response>;
 
+    /// Execute with the trusted parent identity and deadline.
+    async fn chat_with_context(
+        &self,
+        request: &ChatRequest,
+        _context: &ProviderRequestContext,
+    ) -> Result<Response> {
+        self.chat(request).await
+    }
+
     /// Send a streaming chat completion request
     async fn stream_chat(
         &self,
         request: &ChatRequest,
     ) -> Result<Box<dyn futures::Stream<Item = Result<StreamChunk>> + Send + Unpin>>;
+
+    /// Stream with the trusted parent identity and deadline.
+    async fn stream_chat_with_context(
+        &self,
+        request: &ChatRequest,
+        _context: &ProviderRequestContext,
+    ) -> Result<Box<dyn futures::Stream<Item = Result<StreamChunk>> + Send + Unpin>> {
+        self.stream_chat(request).await
+    }
 
     /// Warm up the provider connection
     async fn warmup(&self) -> Result<()>;

@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use claw_api::{
-    ClawError, Result, Tool, ToolExecutionContext, ToolOutput, ToolPolicyHint, ToolRisk,
-    ToolSemantics,
+    ClawError, Result, Tool, ToolCompletionEvidence, ToolExecutionContext, ToolOutput,
+    ToolPolicyHint, ToolRecoveryCapabilities, ToolRisk, ToolSemantics,
 };
 use claw_device_bridge::{
     RobotAckStage, RobotAssuranceMode, RobotCommand, RobotCommandEnvelope, RobotController,
@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 pub struct RobotTool {
     controller: Arc<RobotController>,
     fallback_owner: String,
+    robot_id: Option<String>,
     /// Keep context allocation and V2 exchange in sequence order. The bridge
     /// owns the sequence counter; this bounded lock prevents two tool calls
     /// from reserving adjacent sequences and sending them out of order.
@@ -29,8 +30,40 @@ impl RobotTool {
         Self {
             controller,
             fallback_owner: owner.into(),
+            robot_id: None,
             v2_command_lock: Mutex::new(()),
         }
+    }
+
+    /// Bind the tool to a stable physical identity registered by the host.
+    ///
+    /// # Errors
+    /// Returns an error when the identity is empty, malformed, or too long.
+    pub fn with_host_binding(
+        controller: Arc<RobotController>,
+        owner: impl Into<String>,
+        robot_id: String,
+    ) -> Result<Self> {
+        Self::validate_host_robot_id(&robot_id)?;
+        Ok(Self {
+            robot_id: Some(robot_id),
+            ..Self::new(controller, owner)
+        })
+    }
+
+    /// Validate a host-registered identity before opening a device connection.
+    ///
+    /// # Errors
+    /// Returns an error when the identity is empty, malformed, or too long.
+    pub fn validate_host_robot_id(robot_id: &str) -> Result<()> {
+        if robot_id.is_empty()
+            || robot_id.len() > 128
+            || robot_id.trim() != robot_id
+            || robot_id.chars().any(char::is_control)
+        {
+            return Err(ClawError::Tool("invalid host robot identity".to_string()));
+        }
+        Ok(())
     }
 
     fn action(arguments: &Value) -> Result<&str> {
@@ -311,6 +344,29 @@ impl Tool for RobotTool {
 
     fn policy_hint(&self) -> ToolPolicyHint {
         ToolPolicyHint::Device
+    }
+
+    fn physical_resource(&self) -> Option<&str> {
+        self.robot_id.as_deref()
+    }
+
+    fn recovery_capabilities_for(&self, arguments: &Value) -> ToolRecoveryCapabilities {
+        let completion = match arguments.get("action").and_then(Value::as_str) {
+            // Acquiring the lease only updates the controller's local state.
+            Some("acquire") => ToolCompletionEvidence::ExecutionFinished,
+            Some("stop" | "emergency_stop")
+                if self.controller.protocol_mode() == RobotProtocolMode::V2
+                    && self.controller.safe_stop_ack_proves_completion() =>
+            {
+                ToolCompletionEvidence::ExecutionFinished
+            }
+            _ => ToolCompletionEvidence::Unknown,
+        };
+        ToolRecoveryCapabilities {
+            local_work: self.controller.local_work_lifetime(),
+            completion,
+            ..ToolRecoveryCapabilities::default()
+        }
     }
 
     fn required_capabilities(&self) -> Vec<&'static str> {

@@ -18,11 +18,10 @@ use claw_config::Config;
 #[cfg(feature = "robot")]
 use claw_config::{RobotConfig, RobotTransportConfig};
 use claw_runtime::{
-    Agent, AgentConfig, AgentToolProfile, CheckpointStore, ExecutionKernel, GraphCommand,
-    GraphOutcome, GraphRunner, Interrupt, RequestIdentity, RequestStart, RuntimeController,
-    RuntimeFacade, RuntimeProfile, RuntimeServices, SessionManager, SqliteCheckpointStore,
+    Agent, AgentConfig, AgentToolProfile, CheckpointStore, GraphCommand, GraphOutcome, Interrupt,
+    RequestIdentity, RequestStart, RuntimeController, RuntimeFacade, RuntimeProfile,
+    RuntimeServices, SessionManager, SqliteCheckpointStore,
 };
-use claw_tools::{PolicyGate, ToolRegistry};
 use futures::future::join_all;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
@@ -37,6 +36,7 @@ struct ConfirmationProvider {
 struct BlockingProvider {
     started: Arc<Notify>,
     release: Arc<Notify>,
+    calls: Arc<AtomicUsize>,
 }
 
 /// Provider used by the cross-process recovery test. The first logical call
@@ -64,6 +64,50 @@ impl UncertainProvider {
 struct EffectfulUncertainTool {
     marker: PathBuf,
     calls: Arc<AtomicUsize>,
+}
+
+struct ConfirmedEffectTool {
+    marker: PathBuf,
+}
+
+#[async_trait]
+impl Tool for ConfirmedEffectTool {
+    fn name(&self) -> &str {
+        "confirmed-effect"
+    }
+    fn description(&self) -> &str {
+        "test-only confirmed external effect"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+    fn requires_confirmation(&self) -> bool {
+        true
+    }
+    async fn execute(&self, _arguments: serde_json::Value) -> claw_api::Result<String> {
+        append_bounded_marker(&self.marker, "effect");
+        Ok("effect committed".into())
+    }
+    fn semantics(&self) -> ToolSemantics {
+        ToolSemantics {
+            read_only: false,
+            idempotent: false,
+            destructive: false,
+            external_side_effect: true,
+            safety_action: false,
+        }
+    }
+
+    fn recovery_capabilities_for(
+        &self,
+        _: &serde_json::Value,
+    ) -> claw_api::ToolRecoveryCapabilities {
+        claw_api::ToolRecoveryCapabilities {
+            local_work: claw_api::ToolLocalWorkLifetime::FutureOwnsWork,
+            completion: claw_api::ToolCompletionEvidence::ExecutionFinished,
+            ..Default::default()
+        }
+    }
 }
 
 impl EffectfulUncertainTool {
@@ -104,6 +148,16 @@ impl Tool for EffectfulUncertainTool {
             destructive: false,
             external_side_effect: true,
             safety_action: false,
+        }
+    }
+
+    fn recovery_capabilities_for(
+        &self,
+        _: &serde_json::Value,
+    ) -> claw_api::ToolRecoveryCapabilities {
+        claw_api::ToolRecoveryCapabilities {
+            local_work: claw_api::ToolLocalWorkLifetime::FutureOwnsWork,
+            ..Default::default()
         }
     }
 }
@@ -155,6 +209,65 @@ struct ToolThenTextProvider {
 
 /// Provider that never requests a tool, so the cycle contains no action at all.
 struct TextOnlyProvider;
+
+struct RetentionProvider {
+    calls: AtomicUsize,
+    path: String,
+}
+
+#[async_trait]
+impl Provider for RetentionProvider {
+    fn name(&self) -> &'static str {
+        "retention-provider"
+    }
+
+    async fn is_available(&self) -> bool {
+        true
+    }
+
+    async fn chat(&self, _request: &ChatRequest) -> Result<Response, ClawError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+            Ok(Response {
+                content: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "read-input".to_string(),
+                    function: FunctionCall {
+                        name: "file".to_string(),
+                        arguments: serde_json::json!({"action": "read", "path": self.path})
+                            .to_string(),
+                    },
+                }]),
+                finish_reason: Some("tool_calls".to_string()),
+                usage: None,
+            })
+        } else {
+            Ok(Response {
+                content: Some("done".to_string()),
+                tool_calls: None,
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+            })
+        }
+    }
+
+    async fn stream_chat(
+        &self,
+        _request: &ChatRequest,
+    ) -> Result<
+        Box<dyn futures::Stream<Item = Result<StreamChunk, ClawError>> + Send + Unpin>,
+        ClawError,
+    > {
+        Err(ClawError::Provider("streaming is not used".to_string()))
+    }
+
+    async fn warmup(&self) -> Result<(), ClawError> {
+        Ok(())
+    }
+
+    async fn models(&self) -> Result<Vec<String>, ClawError> {
+        Ok(vec!["retention".to_string()])
+    }
+}
 
 #[async_trait]
 impl Provider for TextOnlyProvider {
@@ -277,6 +390,17 @@ impl Tool for DeviceAckTool {
             destructive: false,
             external_side_effect: true,
             safety_action: false,
+        }
+    }
+
+    fn recovery_capabilities_for(
+        &self,
+        _: &serde_json::Value,
+    ) -> claw_api::ToolRecoveryCapabilities {
+        claw_api::ToolRecoveryCapabilities {
+            local_work: claw_api::ToolLocalWorkLifetime::FutureOwnsWork,
+            completion: claw_api::ToolCompletionEvidence::ExecutionFinished,
+            ..Default::default()
         }
     }
 }
@@ -408,6 +532,7 @@ impl Provider for BlockingProvider {
     }
 
     async fn chat(&self, _request: &ChatRequest) -> Result<Response, ClawError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.started.notify_one();
         self.release.notified().await;
         Ok(Response {
@@ -624,7 +749,7 @@ async fn an_unresolvable_tool_is_a_failure_not_a_confirmation() {
 async fn runtime_services_create_the_shared_audit_log() {
     let root = std::env::temp_dir().join(format!("claw-runtime-services-{}", uuid::Uuid::new_v4()));
     let mut config = Config::default();
-    config.workspace.logs_dir = root.clone();
+    config.workspace.logs_dir = root.join("logs");
     config.workspace.memory_dir = root.join("memory");
     config.memory.path = root.join("long-term.sqlite3");
 
@@ -632,7 +757,7 @@ async fn runtime_services_create_the_shared_audit_log() {
         .await
         .expect("shared runtime should start");
 
-    assert!(root.join("audit.jsonl").is_file());
+    assert!(root.join("logs").join("audit.jsonl").is_file());
     assert!(!services.kernel().tool_names().is_empty());
     services
         .log_manager()
@@ -675,7 +800,7 @@ async fn runtime_services_create_the_shared_audit_log() {
 async fn confirmation_rejection_uses_the_shared_hashed_audit_log() {
     let root = std::env::temp_dir().join(format!("claw-runtime-audit-{}", uuid::Uuid::new_v4()));
     let mut config = Config::default();
-    config.workspace.logs_dir = root.clone();
+    config.workspace.logs_dir = root.join("logs");
     config.workspace.memory_dir = root.join("memory");
     config.memory.path = root.join("long-term.sqlite3");
     let services = RuntimeServices::start(&config, RuntimeProfile::PcAgent)
@@ -698,7 +823,7 @@ async fn confirmation_rejection_uses_the_shared_hashed_audit_log() {
         .unwrap();
     drop(services);
 
-    let audit = std::fs::read_to_string(root.join("audit.jsonl")).unwrap();
+    let audit = std::fs::read_to_string(root.join("logs").join("audit.jsonl")).unwrap();
     assert!(audit.contains("confirmation_rejected"));
     assert!(!audit.contains("audit-secret"));
     std::fs::remove_dir_all(root).ok();
@@ -777,23 +902,54 @@ async fn runtime_binding_keeps_tools_policy_and_recovery_coherent() {
     config.workspace.logs_dir = root.join("logs");
     config.workspace.memory_dir = root.join("memory");
     config.memory.path = root.join("long-term.sqlite3");
-    let services = RuntimeServices::start(&config, RuntimeProfile::PcAgent)
-        .await
-        .expect("shared runtime should start");
+    let services = Arc::new(
+        RuntimeServices::start(&config, RuntimeProfile::PcAgent)
+            .await
+            .expect("shared runtime should start"),
+    );
 
     let advertised = Arc::new(Mutex::new(Vec::new()));
     let provider: Arc<dyn Provider> = Arc::new(RecordingProvider(Arc::clone(&advertised)));
-    let mut agent = services
-        .bind_agent(Agent::new(provider, Vec::new(), AgentConfig::default()))
+    let factory_provider = Arc::clone(&provider);
+    let controller = Arc::new(RuntimeController::new(
+        root.join("config.toml"),
+        config,
+        provider,
+        services.runtime_bindings(),
+        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+    ));
+    let facade = RuntimeFacade::new(controller, Arc::clone(&services));
+    facade.initialize().await.unwrap();
+    services
+        .session_manager()
+        .ensure_session("binding-thread", "Binding")
+        .await
         .unwrap();
-    assert!(agent.has_durable_runtime());
-    assert!(agent.has_memory());
-    let trace_id = "runtime-binding-request";
-    assert_eq!(
-        agent.process_with_trace(trace_id, "hello").await.unwrap(),
-        "done"
-    );
-    assert!(agent.acknowledge_completed(trace_id).await.unwrap());
+    let mut events = facade.subscribe();
+    let accepted = facade
+        .start(claw_api::CommandRequest {
+            thread_id: "binding-thread".to_string(),
+            request_id: "runtime-binding-request".to_string(),
+            user_message: "hello".to_string(),
+            snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+            agent_id: None,
+            input_parts: Vec::new(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.run_id.as_deref() == Some(accepted.run_id.as_str())
+                && matches!(event.kind, claw_api::RuntimeEventKind::Completed { .. })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the request should complete through the shared runtime");
+    facade.acknowledge(&accepted.run_id).await.unwrap();
     assert_eq!(services.memory().count().await.unwrap(), 1);
 
     let mut expected = services.kernel().tool_names();
@@ -802,8 +958,120 @@ async fn runtime_binding_keeps_tools_policy_and_recovery_coherent() {
     actual.sort();
     assert_eq!(actual, expected);
 
-    services.shutdown().await.expect("runtime should stop");
+    facade.shutdown().await.expect("runtime should stop");
     std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn facade_retention_bounds_acknowledged_tool_graphs() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("input.txt"), "retention test").unwrap();
+    let mut config = Config::default();
+    config.workspace.root = root.path().to_path_buf();
+    config.workspace.logs_dir = root.path().join("logs");
+    config.workspace.memory_dir = root.path().join("runtime");
+    config.workspace.temp_dir = root.path().join("tmp");
+    config.memory.path = root.path().join("memory.sqlite3");
+    config.security.allowed_paths = vec![root.path().to_path_buf()];
+    config.agent.stream = false;
+    config.runtime.max_terminal_requests = 2;
+    config.memory.max_entries = 2;
+    let services = Arc::new(
+        RuntimeServices::start(&config, RuntimeProfile::PcAgent)
+            .await
+            .unwrap(),
+    );
+    let provider: Arc<dyn Provider> = Arc::new(RetentionProvider {
+        calls: AtomicUsize::new(0),
+        path: root.path().join("input.txt").to_string_lossy().into_owned(),
+    });
+    let factory_provider = Arc::clone(&provider);
+    let controller = Arc::new(RuntimeController::new(
+        root.path().join("config.toml"),
+        config.clone(),
+        provider,
+        services.runtime_bindings(),
+        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+    ));
+    let facade = RuntimeFacade::new(controller, Arc::clone(&services));
+    facade.initialize().await.unwrap();
+    services
+        .session_manager()
+        .ensure_session("retention-thread", "Retention")
+        .await
+        .unwrap();
+    let fingerprint = facade.current_snapshot().fingerprint.clone();
+    let mut events = facade.subscribe();
+    for index in 0..8 {
+        let request = claw_api::CommandRequest {
+            thread_id: "retention-thread".to_string(),
+            request_id: format!("retention-{index}"),
+            user_message: format!("read input {index}"),
+            snapshot_fingerprint: fingerprint.clone(),
+            agent_id: None,
+            input_parts: Vec::new(),
+        };
+        let run = facade.start(request.clone()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.run_id.as_deref() == Some(run.run_id.as_str()) {
+                    match event.kind {
+                        claw_api::RuntimeEventKind::Completed { .. } => break,
+                        kind @ (claw_api::RuntimeEventKind::Failed { .. }
+                        | claw_api::RuntimeEventKind::ConfirmationRequired { .. }
+                        | claw_api::RuntimeEventKind::RecoveryRequired { .. }) => {
+                            panic!("unexpected retention run event: {kind:?}");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        facade.acknowledge(&run.run_id).await.unwrap();
+        let expected_memories = (index + 1).min(2);
+        assert_eq!(services.memory().count().await.unwrap(), expected_memories);
+        let replay = facade.start(request).await.unwrap();
+        assert!(replay.replay);
+        assert_eq!(replay.run_id, run.run_id);
+        assert_eq!(services.memory().count().await.unwrap(), expected_memories);
+    }
+    let graph_path = config.workspace.memory_dir.join("graph-checkpoints.db");
+    let options = SqliteConnectOptions::new()
+        .filename(&graph_path)
+        .read_only(true);
+    let mut connection = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    let (runs, completed, actions, committed): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM graph_runs), (SELECT COUNT(*) FROM graph_runs WHERE json_extract(CAST(data AS TEXT), '$.status') = 'completed'), (SELECT COUNT(*) FROM tool_actions), (SELECT COUNT(*) FROM tool_actions WHERE json_extract(CAST(data AS TEXT), '$.phase') = 'committed')",
+    ).fetch_one(&mut connection).await.unwrap();
+    assert_eq!((runs, completed, actions, committed), (2, 2, 2, 2));
+    let (orphan_steps, orphan_actions, graphs_without_steps): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM graph_steps s WHERE NOT EXISTS (SELECT 1 FROM graph_runs g WHERE g.run_id = s.run_id)), (SELECT COUNT(*) FROM tool_actions a WHERE NOT EXISTS (SELECT 1 FROM graph_runs g WHERE g.run_id = a.run_id)), (SELECT COUNT(*) FROM graph_runs g WHERE NOT EXISTS (SELECT 1 FROM graph_steps s WHERE s.run_id = g.run_id))",
+    ).fetch_one(&mut connection).await.unwrap();
+    assert_eq!(
+        (orphan_steps, orphan_actions, graphs_without_steps),
+        (0, 0, 0)
+    );
+    connection.close().await.unwrap();
+    let memory_options = SqliteConnectOptions::new()
+        .filename(&config.memory.path)
+        .read_only(true);
+    let mut memory_connection = sqlx::SqliteConnection::connect_with(&memory_options)
+        .await
+        .unwrap();
+    let (requests, memories): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM runtime_requests), (SELECT COUNT(*) FROM memories)",
+    )
+    .fetch_one(&mut memory_connection)
+    .await
+    .unwrap();
+    assert_eq!((requests, memories), (2, 2));
+    memory_connection.close().await.unwrap();
+    facade.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -890,13 +1158,21 @@ async fn facade_acknowledgement_flushes_terminal_events_and_checkpoint() {
     assert!(!snapshot.ack_required);
     let durable_events = services
         .session_manager()
-        .runtime_events_since("runtime", &accepted.thread_id, &accepted.request_id, 0)
+        .runtime_events_page(
+            "runtime",
+            &accepted.thread_id,
+            &accepted.request_id,
+            0,
+            (64, 512 * 1024),
+        )
         .await
         .expect("runtime event query should remain readable");
     assert!(
-        durable_events.is_empty(),
+        durable_events.events.is_empty(),
         "ACK must remove presentation events while retaining the request tombstone"
     );
+    assert!(durable_events.resync_required);
+    assert_eq!(durable_events.next_sequence, 0);
     let tombstone = services
         .session_manager()
         .get_request("runtime", &accepted.thread_id, &accepted.request_id)
@@ -1435,6 +1711,7 @@ async fn facade_rejects_at_capacity_without_claim_and_reclaims_slot() {
     config.memory.path = root.join("memory.sqlite3");
     config.agent.stream = false;
     config.agent.max_concurrent_runs = 1;
+    config.runtime.resources.waiting_tasks = 0;
 
     let services = Arc::new(
         RuntimeServices::start(&config, RuntimeProfile::PcAgent)
@@ -1443,9 +1720,11 @@ async fn facade_rejects_at_capacity_without_claim_and_reclaims_slot() {
     );
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
     let provider: Arc<dyn Provider> = Arc::new(BlockingProvider {
         started: Arc::clone(&started),
         release: Arc::clone(&release),
+        calls: Arc::clone(&calls),
     });
     let factory_provider = Arc::clone(&provider);
     let controller = Arc::new(RuntimeController::new(
@@ -1483,12 +1762,20 @@ async fn facade_rejects_at_capacity_without_claim_and_reclaims_slot() {
         .expect("first request should be accepted");
     started.notified().await;
 
-    let replay = facade
-        .start(first_request)
+    let replay_busy = facade
+        .start(first_request.clone())
         .await
-        .expect("duplicate request should replay while busy");
-    assert!(replay.replay);
-    assert_eq!(replay.run_id, first.run_id);
+        .expect_err("the bounded entry rejects duplicates while full");
+    assert!(matches!(
+        replay_busy,
+        claw_runtime::RuntimeFacadeError::Claw(ClawError::Busy {
+            scope, limit: 1, active: 1
+        }) if scope == "runtime_tasks"
+    ));
+    let running = facade.get_run_snapshot(&first.run_id).await.unwrap();
+    assert_eq!(running.run_id, first.run_id);
+    assert_eq!(running.request_id, first_request.request_id);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     let busy = facade
         .start(claw_api::CommandRequest {
@@ -1503,13 +1790,13 @@ async fn facade_rejects_at_capacity_without_claim_and_reclaims_slot() {
         .expect_err("second request should be rejected at capacity");
     assert!(matches!(
         busy,
-        claw_runtime::RuntimeFacadeError::Busy {
+        claw_runtime::RuntimeFacadeError::Claw(ClawError::Busy {
             scope,
             limit: 1,
             active: 1
-        } if scope == "runtime_runs"
+        }) if scope == "runtime_tasks"
     ));
-    assert_eq!(facade.run_capacity(), (1, 1, 0, 1));
+    assert_eq!(facade.run_capacity(), (1, 1, 0, 2));
     if std::env::var_os("FSQ_STRESS_METRICS").is_some() {
         let (_, _, _, rejected) = facade.run_capacity();
         println!(
@@ -1548,6 +1835,22 @@ async fn facade_rejects_at_capacity_without_claim_and_reclaims_slot() {
         .acknowledge(&first.run_id)
         .await
         .expect("first request should acknowledge");
+    let replay = facade
+        .start(first_request.clone())
+        .await
+        .expect("the original request should replay after capacity returns");
+    assert!(replay.replay);
+    assert_eq!(replay.run_id, first.run_id);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let mut conflict = first_request;
+    conflict.user_message = "different content".to_string();
+    assert!(matches!(
+        facade.start(conflict).await,
+        Err(claw_runtime::RuntimeFacadeError::Claw(
+            ClawError::IdempotencyConflict { .. }
+        ))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     let second = facade
         .start(claw_api::CommandRequest {
@@ -1723,11 +2026,8 @@ async fn facade_completes_and_reclaims_many_concurrent_runs() {
     } else {
         configured_concurrency
     };
-    let admission_capacity = if stress_mode {
-        configured_concurrency
-    } else {
-        run_count
-    };
+    let admission_capacity = configured_concurrency.min(8);
+    let uses_batches = stress_mode || run_count > admission_capacity;
     let root = std::env::temp_dir().join(format!(
         "claw-runtime-facade-concurrent-{}",
         uuid::Uuid::new_v4()
@@ -1772,7 +2072,7 @@ async fn facade_completes_and_reclaims_many_concurrent_runs() {
     let mut events = facade.subscribe();
     let fingerprint = facade.current_snapshot().fingerprint.clone();
     let mut accepted = Vec::with_capacity(run_count);
-    if stress_mode {
+    if uses_batches {
         // Exercise the requested iteration budget in bounded batches.  Each
         // batch is admitted concurrently up to the configured capacity, then
         // completed and acknowledged before the next batch starts.  This
@@ -1874,7 +2174,7 @@ async fn facade_completes_and_reclaims_many_concurrent_runs() {
         );
     }
 
-    if !stress_mode {
+    if !uses_batches {
         tokio::time::timeout(Duration::from_secs(15), async {
             let mut completed = HashSet::new();
             while completed.len() < expected_runs.len() {
@@ -1977,14 +2277,278 @@ async fn long_term_memory_is_shared_backed_up_and_restored() {
     drop(services);
 
     std::fs::write(&config.memory.path, b"not a sqlite database").unwrap();
+    let pending = Arc::new(
+        RuntimeServices::start(&config, RuntimeProfile::EmbeddedAgent)
+            .await
+            .expect("restored databases should expose read-only diagnostics"),
+    );
+    assert!(pending.reconciliation_required());
+    assert!(pending.kernel().recovery_status().effects_unavailable);
+    assert_eq!(pending.memory().count().await.unwrap(), 1);
+    let provider: Arc<dyn Provider> = Arc::new(RecordingProvider(Arc::new(Mutex::new(Vec::new()))));
+    let factory_provider = Arc::clone(&provider);
+    let controller = Arc::new(RuntimeController::new(
+        root.join("config.toml"),
+        config.clone(),
+        provider,
+        pending.runtime_bindings(),
+        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+    ));
+    let facade = RuntimeFacade::new(controller, Arc::clone(&pending));
+    facade.initialize().await.unwrap();
+    let rejected = facade
+        .start(claw_api::CommandRequest {
+            thread_id: "recovery-thread".to_string(),
+            request_id: "recovery-request".to_string(),
+            user_message: "do not dispatch before reconciliation".to_string(),
+            snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+            agent_id: None,
+            input_parts: Vec::new(),
+        })
+        .await;
+    assert!(matches!(
+        rejected,
+        Err(claw_runtime::RuntimeFacadeError::Claw(
+            ClawError::Execution(_)
+        ))
+    ));
+    facade.shutdown().await.unwrap();
+    drop(facade);
+    drop(pending);
+    for directory in ["memory-backups", "backups"] {
+        let marker = std::fs::read_dir(config.workspace.memory_dir.join(directory))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("recovery-required-")
+            })
+            .expect("each restored database must retain its reconciliation marker");
+        let mut review: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(review["status"], "pending");
+        review["status"] = "reconciled".into();
+        review["reconciled_by"] = "test operator".into();
+        review["reconciliation_note"] = "verified stored memory and external effects".into();
+        std::fs::write(&marker, serde_json::to_vec(&review).unwrap()).unwrap();
+    }
     let recovered = RuntimeServices::start(&config, RuntimeProfile::EmbeddedAgent)
         .await
-        .expect("latest valid memory snapshot should be restored");
+        .expect("manually reconciled memory snapshot should start");
+    assert!(!recovered.reconciliation_required());
     assert_eq!(recovered.memory().count().await.unwrap(), 1);
     recovered.shutdown().await.unwrap();
     drop(recovered);
 
     std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn old_backups_and_interrupted_restore_block_duplicate_effects() {
+    fn latest_pair(directory: &Path) -> PathBuf {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().ends_with(".pair.json"))
+            .max()
+            .expect("a complete paired backup must exist")
+    }
+
+    async fn open_confirmed_runtime(
+        config: &Config,
+        marker: &Path,
+        calls: Arc<AtomicUsize>,
+    ) -> (Arc<RuntimeServices>, Arc<RuntimeFacade>) {
+        let services = Arc::new(
+            RuntimeServices::start_with_tools(
+                config,
+                RuntimeProfile::PcAgent,
+                vec![Arc::new(ConfirmedEffectTool {
+                    marker: marker.to_path_buf(),
+                })],
+            )
+            .await
+            .unwrap(),
+        );
+        let provider: Arc<dyn Provider> = Arc::new(ToolThenTextProvider {
+            calls,
+            tool_name: "confirmed-effect".into(),
+        });
+        let factory_provider = Arc::clone(&provider);
+        let controller = Arc::new(RuntimeController::new(
+            config.workspace.root.join("config.toml"),
+            config.clone(),
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        ));
+        let facade = RuntimeFacade::new(controller, Arc::clone(&services));
+        facade.initialize().await.unwrap();
+        (services, facade)
+    }
+
+    for restored_graph in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let config = restart_config(root.path());
+        let graph_path = config.workspace.memory_dir.join("graph-checkpoints.db");
+        let graph_backups = config.workspace.memory_dir.join("backups");
+        let memory_backups = config.workspace.memory_dir.join("memory-backups");
+        let effect_marker = root.path().join("effect.txt");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (services, facade) =
+            open_confirmed_runtime(&config, &effect_marker, Arc::clone(&calls)).await;
+        let initial_pair = latest_pair(&graph_backups);
+        services
+            .session_manager()
+            .ensure_session("rollback-thread", "Rollback")
+            .await
+            .unwrap();
+        let mut events = facade.subscribe();
+        let accepted = facade
+            .start(claw_api::CommandRequest {
+                thread_id: "rollback-thread".into(),
+                request_id: "rollback-request".into(),
+                user_message: "perform the confirmed effect".into(),
+                snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+                agent_id: None,
+                input_parts: Vec::new(),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.run_id.as_deref() == Some(accepted.run_id.as_str())
+                    && matches!(
+                        event.kind,
+                        claw_api::RuntimeEventKind::ConfirmationRequired { .. }
+                    )
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let graph_run_id = facade
+            .get_run_snapshot(&accepted.run_id)
+            .await
+            .unwrap()
+            .pending_action
+            .unwrap()
+            .run_id;
+        facade.shutdown().await.unwrap();
+        drop(facade);
+        drop(services);
+        let waiting_pair = latest_pair(&graph_backups);
+        assert_ne!(waiting_pair, initial_pair);
+
+        let (services, facade) =
+            open_confirmed_runtime(&config, &effect_marker, Arc::clone(&calls)).await;
+        let mut events = facade.subscribe();
+        facade.resume(&accepted.run_id, true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.run_id.as_deref() == Some(accepted.run_id.as_str())
+                    && matches!(event.kind, claw_api::RuntimeEventKind::Completed { .. })
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(read_marker_lines(&effect_marker), ["effect"]);
+        facade.shutdown().await.unwrap();
+        drop(facade);
+        drop(services);
+
+        let selected_pair = if restored_graph {
+            waiting_pair
+        } else {
+            initial_pair
+        };
+        let pair: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&selected_pair).unwrap()).unwrap();
+        let (database, backup_dir, manifest_key) = if restored_graph {
+            (&graph_path, &graph_backups, "graph_manifest")
+        } else {
+            (&config.memory.path, &memory_backups, "memory_manifest")
+        };
+        let manifest_path = PathBuf::from(pair[manifest_key].as_str().unwrap());
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+        let snapshot = backup_dir.join(manifest["database_file"].as_str().unwrap());
+        for entry in std::fs::read_dir(&graph_backups).unwrap() {
+            let path = entry.unwrap().path();
+            if path.to_string_lossy().ends_with(".pair.json") && path != selected_pair {
+                std::fs::rename(&path, path.with_extension("disabled")).unwrap();
+            }
+        }
+        let parent = database.parent().unwrap();
+        std::fs::rename(database, parent.join("state-corrupt-interrupted.sqlite3")).unwrap();
+        std::fs::copy(&snapshot, parent.join(".state-restore-interrupted.tmp")).unwrap();
+        let (pending, facade) =
+            open_confirmed_runtime(&config, &effect_marker, Arc::clone(&calls)).await;
+        assert!(pending.reconciliation_required());
+        assert!(pending.kernel().recovery_status().effects_unavailable);
+        if restored_graph {
+            let options = SqliteConnectOptions::new()
+                .filename(&graph_path)
+                .read_only(true);
+            let mut connection = sqlx::SqliteConnection::connect_with(&options)
+                .await
+                .unwrap();
+            let (data,): (Vec<u8>,) =
+                sqlx::query_as("SELECT data FROM graph_runs WHERE run_id = ?")
+                    .bind(&graph_run_id)
+                    .fetch_one(&mut connection)
+                    .await
+                    .unwrap();
+            connection.close().await.unwrap();
+            let old: claw_runtime::GraphCheckpoint = serde_json::from_slice(&data).unwrap();
+            assert_eq!(old.status, claw_runtime::RunStatus::Waiting);
+            assert_eq!(old.current_node, claw_runtime::NodeId::AwaitConfirmation);
+            assert!(facade.resume(&accepted.run_id, true).await.is_err());
+        } else {
+            assert!(
+                pending
+                    .session_manager()
+                    .get_request("runtime", "rollback-thread", "rollback-request")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                facade
+                    .start(claw_api::CommandRequest {
+                        thread_id: "rollback-thread".into(),
+                        request_id: "rollback-request".into(),
+                        user_message: "perform the confirmed effect".into(),
+                        snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+                        agent_id: None,
+                        input_parts: Vec::new(),
+                    })
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(read_marker_lines(&effect_marker), ["effect"]);
+        facade.shutdown().await.unwrap();
+        drop(facade);
+        drop(pending);
+        let again = RuntimeServices::start(&config, RuntimeProfile::PcAgent)
+            .await
+            .unwrap();
+        assert!(again.reconciliation_required());
+        assert!(again.kernel().recovery_status().effects_unavailable);
+        assert_eq!(read_marker_lines(&effect_marker), ["effect"]);
+        again.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2007,12 +2571,11 @@ async fn shutdown_is_concurrent_and_idempotent() {
             .unwrap()
             .filter_map(Result::ok)
             .filter_map(|entry| {
-                (entry
-                    .path()
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    == Some("json"))
-                .then(|| entry.file_name())
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.ends_with(".manifest.json"))
+                    .then(|| entry.file_name())
             })
             .collect::<Vec<_>>();
         names.sort();
@@ -2020,6 +2583,17 @@ async fn shutdown_is_concurrent_and_idempotent() {
     };
     let checkpoint_before = manifest_names(&checkpoint_backups);
     let memory_before = manifest_names(&memory_backups);
+    let pair_names = || {
+        let mut names = std::fs::read_dir(&checkpoint_backups)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.to_string_lossy().ends_with(".pair.json"))
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let pairs_before = pair_names();
 
     let (first, second) = tokio::join!(services.shutdown(), services.shutdown());
     first.expect("first shutdown should succeed");
@@ -2028,6 +2602,17 @@ async fn shutdown_is_concurrent_and_idempotent() {
     let memory_after = manifest_names(&memory_backups);
     assert_eq!(checkpoint_after.len(), checkpoint_before.len() + 1);
     assert_eq!(memory_after.len(), memory_before.len() + 1);
+    let pairs_after = pair_names();
+    assert_eq!(pairs_after.len(), pairs_before.len() + 1);
+    let pair_path = pairs_after
+        .iter()
+        .find(|path| !pairs_before.contains(path))
+        .expect("shutdown should publish one paired manifest");
+    let pair: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(pair_path).unwrap()).unwrap();
+    for key in ["memory_manifest", "graph_manifest"] {
+        assert!(Path::new(pair[key].as_str().unwrap()).is_file());
+    }
 
     services
         .shutdown()
@@ -2035,6 +2620,7 @@ async fn shutdown_is_concurrent_and_idempotent() {
         .expect("repeat shutdown is a no-op");
     assert_eq!(manifest_names(&checkpoint_backups), checkpoint_after);
     assert_eq!(manifest_names(&memory_backups), memory_after);
+    assert_eq!(pair_names(), pairs_after);
 
     drop(services);
     std::fs::remove_dir_all(root).ok();
@@ -2068,7 +2654,7 @@ async fn shutdown_releases_every_database_handle_before_returning() {
 }
 
 #[tokio::test]
-async fn shutdown_aggregates_backup_failures_and_retries_after_repair() {
+async fn shutdown_retries_a_failed_paired_backup_after_repair() {
     let root = std::env::temp_dir().join(format!(
         "claw-runtime-shutdown-errors-{}",
         uuid::Uuid::new_v4()
@@ -2088,8 +2674,17 @@ async fn shutdown_aggregates_backup_failures_and_retries_after_repair() {
     std::fs::write(&memory_backups, b"block backup directory").unwrap();
 
     let first_error = services.shutdown().await.unwrap_err().to_string();
-    assert!(first_error.contains("graph checkpoint backup failed"));
-    assert!(first_error.contains("long-term memory backup failed"));
+    assert!(
+        first_error.contains("paired backup failed"),
+        "{first_error}"
+    );
+    assert!(checkpoint_backups.is_file());
+    assert!(memory_backups.is_file());
+    services
+        .memory()
+        .count()
+        .await
+        .expect("the failed backup must leave the database open");
     std::fs::remove_file(&checkpoint_backups).unwrap();
     std::fs::remove_file(&memory_backups).unwrap();
     services
@@ -2119,6 +2714,7 @@ async fn non_hardware_startup_failure_happens_before_robot_connection() {
             addr: listener.local_addr().unwrap(),
         },
         owner: "runtime-test".to_string(),
+        robot_id: None,
         max_linear_mm_s: 1_000,
         max_angular_mdeg_s: 180_000,
         max_motion_duration_ms: 10_000,
@@ -2175,6 +2771,7 @@ async fn invalid_robot_config_fails_before_creating_runtime_state() {
             addr: "127.0.0.1:9".parse().unwrap(),
         },
         owner: String::new(),
+        robot_id: None,
         max_linear_mm_s: 1_000,
         max_angular_mdeg_s: 180_000,
         max_motion_duration_ms: 10_000,
@@ -2224,6 +2821,7 @@ async fn robot_connection_failure_releases_all_open_database_handles() {
             addr: unavailable_addr,
         },
         owner: "runtime-test".to_string(),
+        robot_id: None,
         max_linear_mm_s: 1_000,
         max_angular_mdeg_s: 180_000,
         max_motion_duration_ms: 10_000,
@@ -2271,7 +2869,7 @@ const RESTART_TOOL_MARKER: &str = "tool-invocations.log";
 const RESTART_TOOL_NAME: &str = "restart-uncertain-tool";
 const RESTART_UNCERTAIN_ACTION: &str = "restart-uncertain-action";
 const RESTART_IDENTITY_MARKER: &str = "phase1-identity.txt";
-const RESTART_CANCELLED_MARKER: &str = "phase2-identity.txt";
+const RESTART_RECHECK_MARKER: &str = "phase2-identity.txt";
 
 struct RestartRootGuard {
     path: PathBuf,
@@ -2311,46 +2909,17 @@ fn restart_config(root: &Path) -> Config {
 
 async fn open_restart_runtime(root: &Path) -> (Arc<RuntimeServices>, Arc<RuntimeFacade>) {
     let config = restart_config(root);
-    let mut services = RuntimeServices::start(&config, RuntimeProfile::PcAgent)
+    let services = Arc::new(
+        RuntimeServices::start_with_tools(
+            &config,
+            RuntimeProfile::PcAgent,
+            vec![Arc::new(EffectfulUncertainTool::new(
+                &root.join(RESTART_TOOL_MARKER),
+            ))],
+        )
         .await
-        .expect("restart helper runtime should start");
-
-    // RuntimeServices intentionally has no production tool-registration
-    // mutation API. For this integration test, replace only its public kernel
-    // and graph runner with a registry containing the bounded effectful test
-    // tool, while retaining the Services-owned checkpoint/session stores.
-    // Agents still bind through RuntimeBindings and therefore use the same
-    // Agent -> GraphRunner -> ExecutionKernel -> ToolRegistry path.
-    let mut registry = ToolRegistry::new();
-    registry
-        .register(EffectfulUncertainTool::new(&root.join(RESTART_TOOL_MARKER)))
-        .expect("effectful restart tool should register");
-    let policy = PolicyGate::from_config(&config).with_capabilities(
-        RuntimeProfile::PcAgent
-            .tool_profile()
-            .capabilities()
-            .iter()
-            .copied(),
+        .expect("restart helper runtime should start"),
     );
-    let kernel = Arc::new(ExecutionKernel::for_profile_with_registry(
-        RuntimeProfile::PcAgent,
-        policy,
-        registry,
-    ));
-    let graph_database = config.workspace.memory_dir.join("graph-checkpoints.db");
-    let graph_url = format!(
-        "sqlite://{}",
-        graph_database.to_string_lossy().replace('\\', "/")
-    );
-    let graph_store = Arc::new(
-        SqliteCheckpointStore::new(&graph_url)
-            .await
-            .expect("restart graph store should open"),
-    );
-    let graph_runner = Arc::new(GraphRunner::new(Arc::clone(&kernel), graph_store));
-    services.kernel = kernel;
-    services.graph_runner = graph_runner;
-    let services = Arc::new(services);
     let provider: Arc<dyn Provider> =
         Arc::new(UncertainProvider::new(&root.join(RESTART_PROVIDER_MARKER)));
     let factory_provider = Arc::clone(&provider);
@@ -2595,23 +3164,39 @@ async fn restart_phase_reconcile(root: &Path) {
     );
     assert_single_tool_invocation(root);
 
-    facade
-        .cancel(&run_id, "operator reconciled uncertain effect")
-        .await
-        .expect("facade cancellation should reconcile the original graph run");
+    let cancellation = facade
+        .cancel(&run_id, "operator requests cancellation")
+        .await;
     assert!(matches!(
-        facade.resume_tool(graph_run_id.clone(), true).await,
-        GraphOutcome::Cancelled
+        cancellation,
+        Err(claw_runtime::RuntimeFacadeError::Claw(ClawError::RecoveryRequired {
+            trace_id: ref original_trace,
+            run_id: ref original_run,
+            action_id: ref original_action,
+            tool_name: ref original_tool,
+        })) if original_trace == &snapshot.trace_id
+            && original_run == &graph_run_id
+            && original_action == &action_id
+            && original_tool == RESTART_TOOL_NAME
     ));
-    let cancelled =
-        wait_for_restart_record(&services, &run_id, claw_api::RunLifecycleState::Cancelled).await;
-    assert!(cancelled.last_sequence > phase1_sequence);
-    assert!(!cancelled.ack_required);
+    let record = wait_for_restart_record(
+        &services,
+        &run_id,
+        claw_api::RunLifecycleState::RecoveryRequired,
+    )
+    .await;
+    assert!(record.last_sequence >= phase1_sequence);
+    assert!(!record.ack_required);
+    assert_eq!(
+        record.recovery_action.as_ref().unwrap().run_id,
+        graph_run_id
+    );
+    assert_single_tool_invocation(root);
     write_bounded_marker(
-        &root.join(RESTART_CANCELLED_MARKER),
+        &root.join(RESTART_RECHECK_MARKER),
         &format!(
             "{}\n{}\n{}\n{}",
-            cancelled.run_id, cancelled.snapshot_fingerprint, graph_run_id, cancelled.last_sequence
+            record.run_id, record.snapshot_fingerprint, graph_run_id, record.last_sequence
         ),
     );
 
@@ -2623,9 +3208,9 @@ async fn restart_phase_reconcile(root: &Path) {
     drop(services);
 }
 
-async fn restart_phase_terminal(root: &Path) {
+async fn restart_phase_verify(root: &Path) {
     let phase1 = read_marker_lines(&root.join(RESTART_IDENTITY_MARKER));
-    let phase2 = read_marker_lines(&root.join(RESTART_CANCELLED_MARKER));
+    let phase2 = read_marker_lines(&root.join(RESTART_RECHECK_MARKER));
     assert_eq!(phase1.len(), 4, "phase one marker must stay compact");
     assert_eq!(phase2.len(), 4, "phase two marker must stay compact");
     let run_id = phase1[0].clone();
@@ -2634,34 +3219,43 @@ async fn restart_phase_terminal(root: &Path) {
     let snapshot = facade
         .get_run_snapshot(&run_id)
         .await
-        .expect("cancelled request should survive another process restart");
-    assert_eq!(snapshot.state, claw_api::RunLifecycleState::Cancelled);
+        .expect("unresolved request should survive another process restart");
+    assert_eq!(
+        snapshot.state,
+        claw_api::RunLifecycleState::RecoveryRequired
+    );
     assert_eq!(snapshot.run_id, phase2[0]);
     assert!(snapshot.sequence >= phase2[3].parse().expect("phase two sequence"));
+    let pending = snapshot.pending_action.as_ref().unwrap();
+    assert_eq!(pending.run_id, graph_run_id);
+    assert_eq!(pending.action_id, phase1[2]);
 
     let replay = facade
         .start(restart_request(
             facade.current_snapshot().fingerprint.clone(),
         ))
         .await
-        .expect("cancelled request should remain replayable");
+        .expect("unresolved request should remain replayable");
     assert!(replay.replay);
     assert_eq!(replay.run_id, run_id);
     assert_eq!(
         provider_attempt_count(&root.join(RESTART_PROVIDER_MARKER)),
         1,
-        "terminal replay must not call the provider"
+        "unresolved replay must not call the provider"
     );
     assert_single_tool_invocation(root);
     assert!(matches!(
         facade.resume_tool(graph_run_id, true).await,
-        GraphOutcome::Cancelled
+        GraphOutcome::Interrupted(Interrupt::UncertainSideEffect {
+            action_id: ref actual_action,
+            tool_name: ref actual_tool,
+        }) if actual_action == &phase1[2] && actual_tool == RESTART_TOOL_NAME
     ));
 
     facade
         .shutdown()
         .await
-        .expect("terminal verification process should shut down cleanly");
+        .expect("recovery verification process should shut down cleanly");
     drop(facade);
     drop(services);
 }
@@ -2674,7 +3268,7 @@ async fn restart_helper_entry() {
     match phase.as_str() {
         "seed" => restart_phase_seed(&root).await,
         "reconcile" => restart_phase_reconcile(&root).await,
-        "terminal" => restart_phase_terminal(&root).await,
+        "verify" => restart_phase_verify(&root).await,
         other => panic!("unknown restart helper phase '{other}'"),
     }
 }
@@ -2728,7 +3322,7 @@ async fn facade_reconstructs_uncertain_run_across_process_boundary() {
     assert_eq!(provider_attempt_count(&provider_marker), 1);
     run_restart_helper(&root.path, "reconcile");
     assert_eq!(provider_attempt_count(&provider_marker), 1);
-    run_restart_helper(&root.path, "terminal");
+    run_restart_helper(&root.path, "verify");
     assert_eq!(provider_attempt_count(&provider_marker), 1);
     assert_single_tool_invocation(&root.path);
     assert_eq!(
@@ -2736,7 +3330,7 @@ async fn facade_reconstructs_uncertain_run_across_process_boundary() {
         4
     );
     assert_eq!(
-        read_marker_lines(&root.path.join(RESTART_CANCELLED_MARKER)).len(),
+        read_marker_lines(&root.path.join(RESTART_RECHECK_MARKER)).len(),
         4
     );
 }

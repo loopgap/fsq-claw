@@ -1,20 +1,24 @@
 //! Execution kernel for authorized, observable tool dispatch.
 
 use chrono::{DateTime, Utc};
+use claw_api::budget::{BudgetPhase, ResourceLimits, TaskBudget, WorkReservation};
 use claw_api::{
     ActionPlan, ClawError, ExecutionEvent, ExecutionRequest, ExecutionResult, ExecutionState,
-    ExecutionStep, PolicyDecision, Tool,
+    ExecutionStep, PolicyDecision, Tool, ToolActionQuery, ToolCompletionEvidence,
+    ToolExecutionContext, ToolLocalWorkLifetime, ToolPolicyHint,
 };
 use claw_tools::{PolicyGate, ToolProfile, ToolRegistry};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast, watch};
 
 const SAFETY_ACTION_LANE_CAPACITY: usize = 1;
+const RECOVERY_STABLE_TIME: Duration = Duration::from_secs(60);
+const RECOVERY_MAX_PROBE_GAP: Duration = Duration::from_secs(10);
 
 /// Runtime profile for deployment-specific defaults.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,10 +89,193 @@ pub struct KernelHealth {
     pub active_sessions: usize,
 }
 
-/// Owned global and per-tool permits for one dispatch.
+struct PhysicalResource {
+    slot: Arc<Semaphore>,
+    unresolved: StdMutex<Option<ToolExecutionContext>>,
+}
+
+struct ToolHealth {
+    isolated: AtomicBool,
+    isolation_persisted: AtomicBool,
+    active: AtomicUsize,
+    probes: AtomicU64,
+    failures: AtomicU64,
+    timeouts: AtomicU64,
+    restored: AtomicU64,
+    healthy: StdMutex<Option<(Instant, Instant)>>,
+    unresolved_effect: StdMutex<Option<ToolExecutionContext>>,
+    effect_slot: Arc<Semaphore>,
+}
+
+impl Default for ToolHealth {
+    fn default() -> Self {
+        Self {
+            isolated: AtomicBool::new(false),
+            isolation_persisted: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+            probes: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
+            restored: AtomicU64::new(0),
+            healthy: StdMutex::new(None),
+            unresolved_effect: StdMutex::new(None),
+            effect_slot: Arc::new(Semaphore::new(1)),
+        }
+    }
+}
+
+impl ToolHealth {
+    fn isolate(&self) {
+        match self.healthy.lock() {
+            Ok(mut healthy) => {
+                self.isolated.store(true, Ordering::Release);
+                *healthy = None;
+            }
+            Err(_) => self.isolated.store(true, Ordering::Release),
+        }
+    }
+
+    fn probe_succeeded(&self, now: Instant) {
+        let Ok(mut healthy) = self.healthy.lock() else {
+            return;
+        };
+        match *healthy {
+            Some((start, last))
+                if now.saturating_duration_since(last) <= RECOVERY_MAX_PROBE_GAP =>
+            {
+                *healthy = Some((start, now));
+                if now.saturating_duration_since(start) >= RECOVERY_STABLE_TIME
+                    && self.isolation_persisted.load(Ordering::Acquire)
+                {
+                    self.isolated.store(false, Ordering::Release);
+                    self.restored.fetch_add(1, Ordering::AcqRel);
+                    *healthy = None;
+                }
+            }
+            _ => *healthy = Some((now, now)),
+        }
+    }
+}
+
+struct ActiveToolWork(Arc<ToolHealth>);
+
+impl ActiveToolWork {
+    fn new(health: Arc<ToolHealth>) -> Self {
+        health.active.fetch_add(1, Ordering::AcqRel);
+        Self(health)
+    }
+}
+
+impl Drop for ActiveToolWork {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Directly observed tool-fault and recovery counts for this kernel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolRecoveryStatus {
+    pub isolated_tools: usize,
+    pub isolated_physical_resources: usize,
+    /// Nonphysical effectful tools whose previous action remains unresolved.
+    pub isolated_effect_tools: usize,
+    pub physical_unavailable: bool,
+    /// Global quarantine of new non-safety side effects.
+    pub effects_unavailable: bool,
+    pub probes: u64,
+    pub failures: u64,
+    pub timeouts: u64,
+    pub restored: u64,
+}
+
+/// Durable isolation state for a registered optional tool.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolRecoveryCheckpoint {
+    pub tool_name: String,
+    pub isolated: bool,
+}
+
+/// Host-owned persistence for tool isolation transitions.
+#[async_trait::async_trait]
+pub trait ToolRecoveryStore: Send + Sync {
+    async fn save_tool_recovery(&self, checkpoint: &ToolRecoveryCheckpoint)
+    -> claw_api::Result<()>;
+}
+
+struct RetainOnDrop {
+    work: Option<WorkReservation>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl RetainOnDrop {
+    fn completed(&mut self) {
+        self.work.take();
+    }
+
+    fn retained(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(work) = &self.work {
+            work.mark_retained();
+        }
+    }
+}
+
+impl Drop for RetainOnDrop {
+    fn drop(&mut self) {
+        self.retained();
+    }
+}
+
+impl PhysicalResource {
+    fn new() -> Self {
+        Self {
+            slot: Arc::new(Semaphore::new(1)),
+            unresolved: StdMutex::new(None),
+        }
+    }
+}
+
+/// Owned global, per-tool and physical permits for one dispatch.
 pub(crate) struct ToolPermit {
     _global: OwnedSemaphorePermit,
     _per_tool: OwnedSemaphorePermit,
+    _physical: Option<OwnedSemaphorePermit>,
+    _effect: Option<OwnedSemaphorePermit>,
+    physical: Option<Arc<PhysicalResource>>,
+    health: Option<Arc<ToolHealth>>,
+    effectful: bool,
+    _active: Option<ActiveToolWork>,
+    expected_recovery: Option<crate::graph::ToolRecoverySnapshot>,
+}
+
+impl ToolPermit {
+    pub(crate) fn expect_recovery(&mut self, snapshot: crate::graph::ToolRecoverySnapshot) {
+        self.expected_recovery = Some(snapshot);
+    }
+
+    fn mark_started(&self, identity: &ToolExecutionContext) -> claw_api::Result<()> {
+        if self.effectful {
+            let state = if let Some(resource) = &self.physical {
+                &resource.unresolved
+            } else if let Some(health) = &self.health {
+                &health.unresolved_effect
+            } else {
+                return Err(ClawError::ResourceLimit(
+                    "tool resource state unavailable".to_string(),
+                ));
+            };
+            let mut unresolved = state.lock().map_err(|_| {
+                ClawError::ResourceLimit("execution resource state unavailable".to_string())
+            })?;
+            if unresolved.is_some() {
+                return Err(ClawError::ResourceLimit(
+                    "execution resource is isolated".to_string(),
+                ));
+            }
+            *unresolved = Some(identity.clone());
+        }
+        Ok(())
+    }
 }
 
 /// Kernel that owns tool authorization, dispatch, sessions, and events.
@@ -96,6 +283,7 @@ pub(crate) struct ToolPermit {
 pub struct ExecutionKernel {
     registry: Arc<ToolRegistry>,
     policy: PolicyGate,
+    admission: Arc<crate::budget::AdmissionBudget>,
     sessions: Arc<DashMap<String, RunSession>>,
     events: broadcast::Sender<ExecutionEvent>,
     dispatch_count: Arc<AtomicU64>,
@@ -111,10 +299,19 @@ pub struct ExecutionKernel {
     dispatch_gate: Arc<RwLock<()>>,
     tool_global_slots: Arc<Semaphore>,
     tool_slots: Arc<DashMap<String, Arc<Semaphore>>>,
+    tool_wait_slots: Arc<Semaphore>,
+    tool_resources: Arc<HashMap<String, String>>,
+    physical_resources: Arc<HashMap<String, Arc<PhysicalResource>>>,
+    physical_unavailable: Arc<AtomicBool>,
+    effects_unavailable: Arc<StdMutex<bool>>,
+    recovery_query_slots: Arc<Semaphore>,
+    tool_health: Arc<HashMap<String, Arc<ToolHealth>>>,
+    recovery_store: Arc<StdMutex<Option<Weak<dyn ToolRecoveryStore>>>>,
     /// One reserved lane for actions whose only purpose is reducing physical
     /// risk (for example, a robot stop).  Ordinary tools never acquire this
     /// semaphore, so a saturated normal lane cannot starve a safety action.
     safety_action_slots: Arc<Semaphore>,
+    safety_wait_slots: Arc<Semaphore>,
     /// Per-tool permits for the reserved safety lane.  The map is populated
     /// from the fixed registry at construction time; it is never keyed by
     /// request IDs and therefore cannot grow with dispatch volume.
@@ -147,8 +344,13 @@ impl ExecutionKernel {
         let default_tool_limit = policy.default_limits().max_concurrency.max(1);
         let tool_slots = Arc::new(DashMap::new());
         let safety_tool_slots = Arc::new(DashMap::new());
+        let mut tool_resources = HashMap::new();
+        let mut physical_resources = HashMap::new();
+        let mut tool_health = HashMap::new();
+        let mut invalid_resource = false;
         for name in registry.names() {
             if let Some(tool) = registry.get(&name) {
+                tool_health.insert(name.clone(), Arc::new(ToolHealth::default()));
                 tool_slots.insert(
                     name.clone(),
                     Arc::new(Semaphore::new(tool.limits().max_concurrency.max(1))),
@@ -159,6 +361,17 @@ impl ExecutionKernel {
                 // semaphore-map growth.
                 safety_tool_slots
                     .insert(name, Arc::new(Semaphore::new(SAFETY_ACTION_LANE_CAPACITY)));
+                if let Some(resource) = tool.physical_resource() {
+                    if resource.trim().is_empty() {
+                        invalid_resource = true;
+                    } else {
+                        let resource = resource.to_string();
+                        physical_resources
+                            .entry(resource.clone())
+                            .or_insert_with(|| Arc::new(PhysicalResource::new()));
+                        tool_resources.insert(tool.name().to_string(), resource);
+                    }
+                }
             }
         }
 
@@ -220,6 +433,13 @@ impl ExecutionKernel {
         Self {
             registry: Arc::new(registry),
             policy,
+            admission: Arc::new(
+                crate::budget::AdmissionBudget::new(
+                    ResourceLimits::default().active_tasks,
+                    ResourceLimits::default().waiting_tasks,
+                )
+                .unwrap_or_else(|_| crate::budget::AdmissionBudget::closed()),
+            ),
             sessions,
             events,
             dispatch_count: Arc::new(AtomicU64::new(0)),
@@ -231,7 +451,16 @@ impl ExecutionKernel {
             dispatch_gate: Arc::new(RwLock::new(())),
             tool_global_slots: Arc::new(Semaphore::new(default_tool_limit)),
             tool_slots,
+            tool_wait_slots: Arc::new(Semaphore::new(ResourceLimits::default().waiting_tasks)),
+            tool_resources: Arc::new(tool_resources),
+            physical_resources: Arc::new(physical_resources),
+            physical_unavailable: Arc::new(AtomicBool::new(invalid_resource)),
+            effects_unavailable: Arc::new(StdMutex::new(false)),
+            recovery_query_slots: Arc::new(Semaphore::new(1)),
+            tool_health: Arc::new(tool_health),
+            recovery_store: Arc::new(StdMutex::new(None)),
             safety_action_slots: Arc::new(Semaphore::new(SAFETY_ACTION_LANE_CAPACITY)),
+            safety_wait_slots: Arc::new(Semaphore::new(1)),
             safety_tool_slots,
             _cleanup_stop: cleanup_stop,
         }
@@ -317,12 +546,194 @@ impl ExecutionKernel {
         }
         self.tool_slots = capped;
         self.safety_action_slots = Arc::new(Semaphore::new(SAFETY_ACTION_LANE_CAPACITY));
+        self.safety_wait_slots = Arc::new(Semaphore::new(1));
         let safety_capped = Arc::new(DashMap::new());
         for name in self.registry.names() {
             safety_capped.insert(name, Arc::new(Semaphore::new(SAFETY_ACTION_LANE_CAPACITY)));
         }
         self.safety_tool_slots = safety_capped;
         self
+    }
+
+    /// Share the trusted host's admission boundary with all kernel clones.
+    #[must_use]
+    pub fn with_admission(mut self, admission: Arc<crate::budget::AdmissionBudget>) -> Self {
+        self.admission = admission;
+        self
+    }
+
+    /// Return the admission boundary used by direct and graph dispatch.
+    #[must_use]
+    pub fn admission_budget(&self) -> Arc<crate::budget::AdmissionBudget> {
+        Arc::clone(&self.admission)
+    }
+
+    /// Block new non-safety side effects until the host reconciles durable state.
+    /// Reads, probes, and policy-authorized safety actions remain available.
+    /// This quarantine is sticky for this kernel's lifetime.
+    pub fn restore_global_effect_quarantine(&self) {
+        match self.effects_unavailable.lock() {
+            Ok(mut unavailable) => *unavailable = true,
+            Err(poisoned) => *poisoned.into_inner() = true,
+        }
+    }
+
+    /// Attach host-owned persistence without creating a reference cycle.
+    pub fn set_tool_recovery_store(
+        &self,
+        store: Weak<dyn ToolRecoveryStore>,
+    ) -> claw_api::Result<()> {
+        let mut configured = self.recovery_store.lock().map_err(|_| {
+            ClawError::ResourceLimit("tool recovery store state unavailable".to_string())
+        })?;
+        *configured = Some(store);
+        Ok(())
+    }
+
+    /// Restore one stored isolation state before admitting requests.
+    pub fn restore_tool_recovery(
+        &self,
+        checkpoint: &ToolRecoveryCheckpoint,
+    ) -> claw_api::Result<()> {
+        let health = self.tool_health.get(&checkpoint.tool_name).ok_or_else(|| {
+            ClawError::ResourceLimit("unknown tool in recovery checkpoint".to_string())
+        })?;
+        if checkpoint.isolated {
+            health.isolate();
+            health.isolation_persisted.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Isolate a tool found in an unfinished durable action until its state is saved.
+    pub fn restore_unfinished_tool(&self, name: &str) -> claw_api::Result<()> {
+        let health = self.tool_health.get(name).ok_or_else(|| {
+            ClawError::ResourceLimit("unknown tool in unfinished action".to_string())
+        })?;
+        health.isolate();
+        Ok(())
+    }
+
+    async fn persist_tool_recovery(&self, name: &str, isolated: bool) -> claw_api::Result<()> {
+        let store = self
+            .recovery_store
+            .lock()
+            .map_err(|_| {
+                ClawError::ResourceLimit("tool recovery store state unavailable".to_string())
+            })?
+            .as_ref()
+            .map(|store| {
+                store.upgrade().ok_or_else(|| {
+                    ClawError::ResourceLimit("tool recovery store unavailable".to_string())
+                })
+            })
+            .transpose()?;
+        if let Some(store) = store {
+            store
+                .save_tool_recovery(&ToolRecoveryCheckpoint {
+                    tool_name: name.to_string(),
+                    isolated,
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn persist_tool_isolation(
+        &self,
+        name: &str,
+        budget: &TaskBudget,
+    ) -> claw_api::Result<()> {
+        let health = self
+            .tool_health
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ClawError::Tool(format!("tool '{name}' not found")))?;
+        if health.isolation_persisted.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let remaining = budget.remaining(BudgetPhase::Recovery);
+        if remaining.is_zero() {
+            return Err(ClawError::ResourceLimit(
+                "isolation persistence budget expired".to_string(),
+            ));
+        }
+        let permit = Arc::clone(&self.recovery_query_slots)
+            .try_acquire_owned()
+            .map_err(|_| ClawError::ResourceLimit("isolation persistence is busy".to_string()))?;
+        let work = budget
+            .try_begin_work(BudgetPhase::Recovery)
+            .map_err(|error| ClawError::ResourceLimit(error.to_string()))?;
+        let mut waiting = RetainOnDrop {
+            work: Some(work.clone()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let kernel = self.clone();
+        let name = name.to_string();
+        let worker_health = Arc::clone(&health);
+        let worker = tokio::spawn(async move {
+            let _permit = permit;
+            let _work = work;
+            kernel.persist_tool_recovery(&name, true).await?;
+            worker_health
+                .isolation_persisted
+                .store(true, Ordering::Release);
+            Ok::<(), ClawError>(())
+        });
+        match tokio::time::timeout(remaining, worker).await {
+            Ok(Ok(result)) => {
+                waiting.completed();
+                result
+            }
+            Ok(Err(error)) => {
+                waiting.completed();
+                Err(ClawError::Execution(format!(
+                    "isolation persistence worker failed: {error}"
+                )))
+            }
+            Err(_) => {
+                waiting.retained();
+                Err(ClawError::Timeout(
+                    "isolation persistence timed out".to_string(),
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn tool_isolation_persisted(&self, name: &str) -> bool {
+        self.tool_health.get(name).is_none_or(|health| {
+            !health.isolated.load(Ordering::Acquire)
+                || health.isolation_persisted.load(Ordering::Acquire)
+        })
+    }
+
+    pub(crate) async fn ensure_admission(
+        &self,
+        budget: &TaskBudget,
+        phase: BudgetPhase,
+    ) -> claw_api::Result<Option<Arc<crate::budget::ActivePermit>>> {
+        if budget.has_work_lifetime() {
+            return Ok(None);
+        }
+        let waiting = self.admission.try_enter()?;
+        let remaining = budget.remaining(phase);
+        if remaining.is_zero() {
+            return Err(ClawError::ResourceLimit(
+                "task budget expired before admission".to_string(),
+            ));
+        }
+        let active = tokio::time::timeout(remaining, waiting.start())
+            .await
+            .map_err(|_| {
+                ClawError::ResourceLimit(
+                    "task budget expired while waiting for admission".to_string(),
+                )
+            })??;
+        let active = Arc::new(active);
+        budget
+            .attach_work_lifetime(Arc::clone(&active) as Arc<dyn Send + Sync>)
+            .map_err(|error| ClawError::ResourceLimit(error.to_string()))?;
+        Ok(Some(active))
     }
 
     /// Subscribe to execution events.
@@ -383,6 +794,407 @@ impl ExecutionKernel {
             })
     }
 
+    pub(crate) fn recovery_snapshot_for(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> Option<crate::graph::ToolRecoverySnapshot> {
+        self.registry
+            .get(name)
+            .map(|tool| crate::graph::ToolRecoverySnapshot {
+                physical_resource: self.tool_resources.get(name).cloned(),
+                capabilities: tool.recovery_capabilities_for(arguments),
+                prepared_at: Utc::now(),
+            })
+    }
+
+    /// Restore isolation from a durable action before accepting physical work.
+    ///
+    /// A legacy action without a trusted snapshot blocks all physical resources.
+    /// Unknown or conflicting resource identities also fail closed.
+    pub fn restore_resource_quarantine(
+        &self,
+        run_id: &str,
+        request: &ExecutionRequest,
+        snapshot: Option<&crate::graph::ToolRecoverySnapshot>,
+    ) -> claw_api::Result<()> {
+        let Some(snapshot) = snapshot else {
+            self.physical_unavailable.store(true, Ordering::Release);
+            if !self.tool_resources.contains_key(&request.action.name)
+                && self.registry.get(&request.action.name).is_some_and(|tool| {
+                    let semantics = tool.semantics_for(&request.action.arguments);
+                    semantics.external_side_effect
+                        && !semantics.read_only
+                        && !semantics.safety_action
+                })
+            {
+                let health = self.tool_health.get(&request.action.name).ok_or_else(|| {
+                    ClawError::ResourceLimit("unknown tool in recovery record".to_string())
+                })?;
+                let identity = self.registry.execution_context(request, Some(run_id));
+                let mut unresolved = health.unresolved_effect.lock().map_err(|_| {
+                    ClawError::ResourceLimit("tool resource state unavailable".to_string())
+                })?;
+                if unresolved
+                    .as_ref()
+                    .is_some_and(|previous| previous != &identity)
+                {
+                    return Err(ClawError::ResourceLimit(
+                        "conflicting tool recovery records".to_string(),
+                    ));
+                }
+                *unresolved = Some(identity);
+            }
+            return Ok(());
+        };
+        if self.tool_resources.get(&request.action.name) != snapshot.physical_resource.as_ref() {
+            self.physical_unavailable.store(true, Ordering::Release);
+            return Err(ClawError::ResourceLimit(
+                "physical resource registration changed".to_string(),
+            ));
+        }
+        let Some(resource_id) = &snapshot.physical_resource else {
+            if self.registry.get(&request.action.name).is_some_and(|tool| {
+                let semantics = tool.semantics_for(&request.action.arguments);
+                semantics.external_side_effect && !semantics.read_only && !semantics.safety_action
+            }) {
+                let health = self.tool_health.get(&request.action.name).ok_or_else(|| {
+                    ClawError::ResourceLimit("unknown tool in recovery record".to_string())
+                })?;
+                let identity = self.registry.execution_context(request, Some(run_id));
+                let mut unresolved = health.unresolved_effect.lock().map_err(|_| {
+                    ClawError::ResourceLimit("tool resource state unavailable".to_string())
+                })?;
+                if unresolved
+                    .as_ref()
+                    .is_some_and(|previous| previous != &identity)
+                {
+                    return Err(ClawError::ResourceLimit(
+                        "conflicting tool recovery records".to_string(),
+                    ));
+                }
+                *unresolved = Some(identity);
+            }
+            return Ok(());
+        };
+        let Some(resource) = self.physical_resources.get(resource_id) else {
+            self.physical_unavailable.store(true, Ordering::Release);
+            return Err(ClawError::ResourceLimit(
+                "unknown physical resource in recovery record".to_string(),
+            ));
+        };
+        let identity = self.registry.execution_context(request, Some(run_id));
+        let mut unresolved = resource.unresolved.lock().map_err(|_| {
+            self.physical_unavailable.store(true, Ordering::Release);
+            ClawError::ResourceLimit("physical resource state unavailable".to_string())
+        })?;
+        if unresolved
+            .as_ref()
+            .is_some_and(|previous| previous != &identity)
+        {
+            self.physical_unavailable.store(true, Ordering::Release);
+            return Err(ClawError::ResourceLimit(
+                "conflicting physical recovery records".to_string(),
+            ));
+        }
+        *unresolved = Some(identity);
+        Ok(())
+    }
+
+    pub(crate) fn release_reconciled_resource(
+        &self,
+        run_id: &str,
+        request: &ExecutionRequest,
+        snapshot: &crate::graph::ToolRecoverySnapshot,
+    ) -> claw_api::Result<()> {
+        self.release_resource(request, Some(run_id), snapshot)
+    }
+
+    fn release_resource(
+        &self,
+        request: &ExecutionRequest,
+        run_id: Option<&str>,
+        snapshot: &crate::graph::ToolRecoverySnapshot,
+    ) -> claw_api::Result<()> {
+        let Some(resource_id) = &snapshot.physical_resource else {
+            let Some(health) = self.tool_health.get(&request.action.name) else {
+                return Err(ClawError::ResourceLimit(
+                    "unknown tool in recovery record".to_string(),
+                ));
+            };
+            let identity = self.registry.execution_context(request, run_id);
+            let mut unresolved = health.unresolved_effect.lock().map_err(|_| {
+                ClawError::ResourceLimit("tool resource state unavailable".to_string())
+            })?;
+            if unresolved.as_ref() != Some(&identity) {
+                return Err(ClawError::ResourceLimit(
+                    "tool recovery identity mismatch".to_string(),
+                ));
+            }
+            *unresolved = None;
+            return Ok(());
+        };
+        let resource = self.physical_resources.get(resource_id).ok_or_else(|| {
+            ClawError::ResourceLimit("unknown physical resource in recovery record".to_string())
+        })?;
+        let identity = self.registry.execution_context(request, run_id);
+        let mut unresolved = resource.unresolved.lock().map_err(|_| {
+            ClawError::ResourceLimit("physical resource state unavailable".to_string())
+        })?;
+        if unresolved.as_ref() != Some(&identity) {
+            return Err(ClawError::ResourceLimit(
+                "physical recovery identity mismatch".to_string(),
+            ));
+        }
+        *unresolved = None;
+        Ok(())
+    }
+
+    pub(crate) fn charge_recovery_query(&self, budget: &TaskBudget) -> claw_api::Result<()> {
+        budget
+            .charge_tool(BudgetPhase::Recovery)
+            .map_err(|error| ClawError::ResourceLimit(error.to_string()))
+    }
+
+    pub(crate) fn can_query_original_action(
+        &self,
+        request: &ExecutionRequest,
+        snapshot: &crate::graph::ToolRecoverySnapshot,
+    ) -> bool {
+        let Some(tool) = self.registry.get(&request.action.name) else {
+            return false;
+        };
+        let current = tool.recovery_capabilities_for(&request.action.arguments);
+        let Some(window) = snapshot.capabilities.query.as_ref() else {
+            return false;
+        };
+        let age = Utc::now()
+            .signed_duration_since(snapshot.prepared_at)
+            .num_milliseconds();
+        !window.scope.trim().is_empty()
+            && window.retention_ms > 0
+            && age >= 0
+            && u64::try_from(age).unwrap_or(u64::MAX) <= window.retention_ms
+            && snapshot.capabilities.query_independent
+            && current.query_independent
+            && current.query.as_ref() == Some(window)
+            && matches!(
+                snapshot.capabilities.local_work,
+                ToolLocalWorkLifetime::FutureOwnsWork
+            )
+            && matches!(current.local_work, ToolLocalWorkLifetime::FutureOwnsWork)
+            && self.tool_resources.get(&request.action.name) == snapshot.physical_resource.as_ref()
+    }
+
+    pub(crate) async fn query_original_action(
+        &self,
+        run_id: &str,
+        request: &ExecutionRequest,
+        snapshot: &crate::graph::ToolRecoverySnapshot,
+        budget: &TaskBudget,
+    ) -> claw_api::Result<ToolActionQuery> {
+        let Some(tool) = self.registry.get(&request.action.name) else {
+            return Ok(ToolActionQuery::Unknown);
+        };
+        if !self.can_query_original_action(request, snapshot) {
+            return Ok(ToolActionQuery::Unknown);
+        }
+        let remaining = budget.remaining(BudgetPhase::Recovery);
+        if remaining.is_zero() {
+            return Err(ClawError::ResourceLimit(
+                "recovery budget expired".to_string(),
+            ));
+        }
+        let permit = Arc::clone(&self.recovery_query_slots)
+            .try_acquire_owned()
+            .map_err(|_| ClawError::ResourceLimit("recovery query busy".to_string()))?;
+        let identity = self.registry.execution_context(request, Some(run_id));
+        let worker_identity = identity.clone();
+        let work = budget
+            .try_begin_work(BudgetPhase::Recovery)
+            .map_err(|error| ClawError::ResourceLimit(error.to_string()))?;
+        let mut waiting = RetainOnDrop {
+            work: Some(work.clone()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let worker = tokio::spawn(async move {
+            let _permit = permit;
+            let _work = work;
+            tool.query_action(&worker_identity).await
+        });
+        match tokio::time::timeout(remaining, worker).await {
+            Ok(Ok(result)) => {
+                waiting.completed();
+                match result? {
+                    ToolActionQuery::Pending { identity: found } if found == identity => {
+                        Ok(ToolActionQuery::Pending { identity: found })
+                    }
+                    ToolActionQuery::Finished {
+                        identity: found,
+                        output,
+                    } if found == identity => Ok(ToolActionQuery::Finished {
+                        identity: found,
+                        output,
+                    }),
+                    _ => Ok(ToolActionQuery::Unknown),
+                }
+            }
+            Ok(Err(error)) => {
+                waiting.completed();
+                Err(ClawError::Execution(format!(
+                    "recovery query worker failed: {error}"
+                )))
+            }
+            Err(_) => {
+                waiting.retained();
+                Err(ClawError::Timeout(
+                    "recovery query timed out; work may still run".to_string(),
+                ))
+            }
+        }
+    }
+
+    /// Return counters observed by the kernel's real execution and probe paths.
+    #[must_use]
+    pub fn recovery_status(&self) -> ToolRecoveryStatus {
+        let mut status = ToolRecoveryStatus {
+            physical_unavailable: self.physical_unavailable.load(Ordering::Acquire),
+            effects_unavailable: self.effects_unavailable.lock().map_or(true, |value| *value),
+            ..ToolRecoveryStatus::default()
+        };
+        for health in self.tool_health.values() {
+            status.isolated_tools += usize::from(health.isolated.load(Ordering::Acquire));
+            if health.effect_slot.available_permits() > 0
+                && health
+                    .unresolved_effect
+                    .lock()
+                    .map_or(true, |value| value.is_some())
+            {
+                status.isolated_effect_tools += 1;
+            }
+            status.probes = status
+                .probes
+                .saturating_add(health.probes.load(Ordering::Acquire));
+            status.failures = status
+                .failures
+                .saturating_add(health.failures.load(Ordering::Acquire));
+            status.timeouts = status
+                .timeouts
+                .saturating_add(health.timeouts.load(Ordering::Acquire));
+            status.restored = status
+                .restored
+                .saturating_add(health.restored.load(Ordering::Acquire));
+        }
+        for resource in self.physical_resources.values() {
+            if resource
+                .unresolved
+                .lock()
+                .map_or(true, |value| value.is_some())
+            {
+                status.isolated_physical_resources += 1;
+            }
+        }
+        status
+    }
+
+    /// Probe one isolated tool without changing any physical action state.
+    ///
+    /// Returns true only after observed successful probes cover 60 seconds.
+    pub async fn probe_tool(&self, name: &str, budget: TaskBudget) -> claw_api::Result<bool> {
+        let health = self
+            .tool_health
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ClawError::Tool(format!("tool '{name}' not found")))?;
+        if !health.isolated.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let tool = self
+            .registry
+            .get(name)
+            .ok_or_else(|| ClawError::Tool(format!("tool '{name}' not found")))?;
+        if !tool.health_probe_supported() || health.active.load(Ordering::Acquire) != 0 {
+            return Err(ClawError::ResourceLimit(
+                "tool probe is unavailable while work is active".to_string(),
+            ));
+        }
+        self.persist_tool_isolation(name, &budget).await?;
+        self.charge_recovery_query(&budget)?;
+        let remaining = budget
+            .remaining(BudgetPhase::Recovery)
+            .min(Duration::from_millis(tool.limits().timeout_ms));
+        if remaining.is_zero() {
+            return Err(ClawError::ResourceLimit("probe budget expired".to_string()));
+        }
+        let permit = Arc::clone(&self.recovery_query_slots)
+            .try_acquire_owned()
+            .map_err(|_| ClawError::ResourceLimit("recovery probe busy".to_string()))?;
+        let work = budget
+            .try_begin_work(BudgetPhase::Recovery)
+            .map_err(|error| ClawError::ResourceLimit(error.to_string()))?;
+        let mut waiting = RetainOnDrop {
+            work: Some(work.clone()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let worker_health = Arc::clone(&health);
+        let worker = tokio::spawn(async move {
+            let _permit = permit;
+            let _work = work;
+            worker_health.probes.fetch_add(1, Ordering::AcqRel);
+            let result = tool.probe_health().await;
+            if result.is_err() {
+                worker_health.failures.fetch_add(1, Ordering::AcqRel);
+                worker_health.isolate();
+            }
+            result
+        });
+        match tokio::time::timeout(remaining, worker).await {
+            Ok(Ok(Ok(()))) => {
+                waiting.completed();
+                health.probe_succeeded(Instant::now());
+                Ok(!health.isolated.load(Ordering::Acquire))
+            }
+            Ok(Ok(Err(error))) => {
+                waiting.completed();
+                Err(error)
+            }
+            Ok(Err(error)) => {
+                waiting.completed();
+                health.isolate();
+                Err(ClawError::Execution(format!(
+                    "probe worker failed: {error}"
+                )))
+            }
+            Err(_) => {
+                waiting.retained();
+                health.timeouts.fetch_add(1, Ordering::AcqRel);
+                health.isolate();
+                Err(ClawError::Timeout(
+                    "tool probe timed out; work may still run".to_string(),
+                ))
+            }
+        }
+    }
+
+    /// Probe isolated tools from the fixed catalog within a bounded budget.
+    pub async fn recovery_tick(&self, budget: TaskBudget) -> ToolRecoveryStatus {
+        let mut names: Vec<_> = self.tool_health.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            if budget.remaining(BudgetPhase::Recovery).is_zero() {
+                break;
+            }
+            if self
+                .tool_health
+                .get(&name)
+                .is_some_and(|health| health.isolated.load(Ordering::Acquire))
+            {
+                let _ = self.probe_tool(&name, budget.clone()).await;
+            }
+        }
+        self.recovery_status()
+    }
+
     /// Get registered tool metadata for UI/CLI presentation.
     #[must_use]
     pub fn tool_catalog(&self) -> Vec<claw_tools::ToolDescriptor> {
@@ -415,14 +1227,85 @@ impl ExecutionKernel {
     /// trusted presentation-layer confirmation before using
     /// [`Self::dispatch_confirmed`].
     pub async fn dispatch(&self, request: ExecutionRequest) -> ExecutionResult {
-        self.dispatch_inner(request, false, None).await
+        match TaskBudget::new(ResourceLimits::default(), Instant::now()) {
+            Ok(budget) => self.dispatch_with_budget(request, budget).await,
+            Err(error) => ExecutionResult::denied(
+                request.trace_id,
+                request.action.id,
+                request.action.name,
+                error.to_string(),
+            ),
+        }
+    }
+
+    /// Dispatch using the trusted parent task's shared budget.
+    pub async fn dispatch_with_budget(
+        &self,
+        request: ExecutionRequest,
+        budget: TaskBudget,
+    ) -> ExecutionResult {
+        let safety = self
+            .tool_semantics_for(&request.action.name, &request.action.arguments)
+            .safety_action;
+        let _admission = if safety {
+            None
+        } else {
+            match self.ensure_admission(&budget, BudgetPhase::Ordinary).await {
+                Ok(admission) => admission,
+                Err(error) => {
+                    return ExecutionResult::denied(
+                        request.trace_id,
+                        request.action.id,
+                        request.action.name,
+                        error.to_string(),
+                    );
+                }
+            }
+        };
+        self.dispatch_inner(request, false, None, budget, None)
+            .await
     }
 
     /// Dispatch one request after a trusted presentation layer confirmed it.
     ///
     /// The policy is always re-evaluated immediately before execution.
     pub async fn dispatch_confirmed(&self, request: ExecutionRequest) -> ExecutionResult {
-        self.dispatch_inner(request, true, None).await
+        match TaskBudget::new(ResourceLimits::default(), Instant::now()) {
+            Ok(budget) => self.dispatch_confirmed_with_budget(request, budget).await,
+            Err(error) => ExecutionResult::denied(
+                request.trace_id,
+                request.action.id,
+                request.action.name,
+                error.to_string(),
+            ),
+        }
+    }
+
+    /// Dispatch a confirmed action within the trusted parent budget.
+    pub async fn dispatch_confirmed_with_budget(
+        &self,
+        request: ExecutionRequest,
+        budget: TaskBudget,
+    ) -> ExecutionResult {
+        let safety = self
+            .tool_semantics_for(&request.action.name, &request.action.arguments)
+            .safety_action;
+        let _admission = if safety {
+            None
+        } else {
+            match self.ensure_admission(&budget, BudgetPhase::Ordinary).await {
+                Ok(admission) => admission,
+                Err(error) => {
+                    return ExecutionResult::denied(
+                        request.trace_id,
+                        request.action.id,
+                        request.action.name,
+                        error.to_string(),
+                    );
+                }
+            }
+        };
+        self.dispatch_inner(request, true, None, budget, None).await
     }
 
     /// Acquire permits using argument-sensitive recovery semantics.  This is
@@ -434,32 +1317,82 @@ impl ExecutionKernel {
         &self,
         tool_name: &str,
         arguments: &serde_json::Value,
+        budget: &TaskBudget,
     ) -> claw_api::Result<ToolPermit> {
-        let tool = self
-            .registry
-            .get(tool_name)
-            .ok_or_else(|| ClawError::Tool(format!("tool '{tool_name}' not found")))?;
-        self.acquire_tool_permit_inner(tool_name, tool.semantics_for(arguments).safety_action)
+        self.acquire_tool_permit_inner(tool_name, arguments, budget)
             .await
     }
 
     async fn acquire_tool_permit_inner(
         &self,
         tool_name: &str,
-        safety_action: bool,
+        arguments: &serde_json::Value,
+        budget: &TaskBudget,
     ) -> claw_api::Result<ToolPermit> {
         let tool = self
             .registry
             .get(tool_name)
             .ok_or_else(|| ClawError::Tool(format!("tool '{tool_name}' not found")))?;
-        let global = if safety_action {
+        let semantics = tool.semantics_for(arguments);
+        let safety_action = semantics.safety_action;
+        if budget.is_read_only() && (!semantics.read_only || semantics.external_side_effect) {
+            return Err(ClawError::ResourceLimit(
+                "read-only task budget forbids side effects".to_string(),
+            ));
+        }
+        if !safety_action
+            && (!semantics.read_only || semantics.external_side_effect)
+            && self.effects_unavailable.lock().map_or(true, |value| *value)
+        {
+            return Err(ClawError::ResourceLimit(
+                "side effects are globally isolated".to_string(),
+            ));
+        }
+        if !safety_action
+            && self
+                .tool_health
+                .get(tool_name)
+                .is_some_and(|health| health.isolated.load(Ordering::Acquire))
+        {
+            return Err(ClawError::ResourceLimit(
+                "tool capability is isolated".to_string(),
+            ));
+        }
+        if semantics.external_side_effect
+            && !semantics.read_only
+            && matches!(
+                tool.recovery_capabilities_for(arguments).local_work,
+                ToolLocalWorkLifetime::Unknown
+            )
+        {
+            return Err(ClawError::ResourceLimit(
+                "tool local work lifetime is unknown".to_string(),
+            ));
+        }
+        let physical = self
+            .tool_resources
+            .get(tool_name)
+            .and_then(|id| self.physical_resources.get(id))
+            .cloned();
+        if matches!(tool.policy_hint(), ToolPolicyHint::Device)
+            && semantics.external_side_effect
+            && !semantics.read_only
+            && physical.is_none()
+        {
+            return Err(ClawError::ResourceLimit(
+                "device action has no trusted physical resource identity".to_string(),
+            ));
+        }
+        if physical.is_some() && self.physical_unavailable.load(Ordering::Acquire) {
+            return Err(ClawError::ResourceLimit(
+                "physical resources are isolated".to_string(),
+            ));
+        }
+        let global_slots = if safety_action {
             Arc::clone(&self.safety_action_slots)
         } else {
             Arc::clone(&self.tool_global_slots)
-        }
-        .acquire_owned()
-        .await
-        .map_err(|_| ClawError::ResourceLimit("tool concurrency gate closed".to_string()))?;
+        };
         let per_tool = if safety_action {
             // `entry().or_insert_with()` writes the lane back, so every safety
             // invocation of this tool shares one semaphore. A `get()`-then-build
@@ -475,13 +1408,181 @@ impl ExecutionKernel {
                 .or_insert_with(|| Arc::new(Semaphore::new(tool.limits().max_concurrency.max(1))))
                 .clone()
         };
-        let tool_permit = per_tool
-            .acquire_owned()
+        let effect_health = if semantics.external_side_effect
+            && !semantics.read_only
+            && !safety_action
+            && physical.is_none()
+        {
+            Some(self.tool_health.get(tool_name).cloned().ok_or_else(|| {
+                ClawError::ResourceLimit("tool resource state unavailable".to_string())
+            })?)
+        } else {
+            None
+        };
+        let (global, tool_permit, physical_permit, effect_permit) = if let Some(resource) =
+            &physical
+        {
+            if resource
+                .unresolved
+                .lock()
+                .map_err(|_| {
+                    ClawError::ResourceLimit("physical resource state unavailable".to_string())
+                })?
+                .is_some()
+            {
+                return Err(ClawError::ResourceLimit(
+                    "physical resource is isolated".to_string(),
+                ));
+            }
+            let global = global_slots
+                .try_acquire_owned()
+                .map_err(|_| ClawError::ResourceLimit("tool concurrency busy".to_string()))?;
+            let per_tool = per_tool
+                .try_acquire_owned()
+                .map_err(|_| ClawError::ResourceLimit("tool concurrency busy".to_string()))?;
+            let physical = Arc::clone(&resource.slot)
+                .try_acquire_owned()
+                .map_err(|_| ClawError::ResourceLimit("physical resource busy".to_string()))?;
+            (global, per_tool, Some(physical), None)
+        } else if safety_action {
+            let _waiting = Arc::clone(&self.safety_wait_slots)
+                .try_acquire_owned()
+                .map_err(|_| {
+                    ClawError::ResourceLimit("safety waiting capacity exhausted".to_string())
+                })?;
+            let remaining = budget.remaining(BudgetPhase::Recovery);
+            if remaining.is_zero() {
+                return Err(ClawError::ResourceLimit(
+                    "task budget expired while waiting for safety action".to_string(),
+                ));
+            }
+            let (global, per_tool) = tokio::time::timeout(remaining, async {
+                let global = global_slots.acquire_owned().await.map_err(|_| {
+                    ClawError::ResourceLimit("safety action gate closed".to_string())
+                })?;
+                let per_tool = per_tool.acquire_owned().await.map_err(|_| {
+                    ClawError::ResourceLimit("safety action gate closed".to_string())
+                })?;
+                Ok::<_, ClawError>((global, per_tool))
+            })
             .await
-            .map_err(|_| ClawError::ResourceLimit("tool concurrency gate closed".to_string()))?;
+            .map_err(|_| {
+                ClawError::ResourceLimit(
+                    "task budget expired while waiting for safety action".to_string(),
+                )
+            })??;
+            (global, per_tool, None, None)
+        } else {
+            let _waiting = Arc::clone(&self.tool_wait_slots)
+                .try_acquire_owned()
+                .map_err(|_| {
+                    ClawError::ResourceLimit("tool waiting capacity exhausted".to_string())
+                })?;
+            let remaining = budget.remaining(BudgetPhase::Ordinary);
+            if remaining.is_zero() {
+                return Err(ClawError::ResourceLimit(
+                    "task budget expired while waiting for tool".to_string(),
+                ));
+            }
+            let (global, per_tool, effect) = tokio::time::timeout(remaining, async {
+                let global = global_slots.acquire_owned().await.map_err(|_| {
+                    ClawError::ResourceLimit("tool concurrency gate closed".to_string())
+                })?;
+                let per_tool = per_tool.acquire_owned().await.map_err(|_| {
+                    ClawError::ResourceLimit("tool concurrency gate closed".to_string())
+                })?;
+                let effect = if let Some(health) = &effect_health {
+                    Some(
+                        Arc::clone(&health.effect_slot)
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| {
+                                ClawError::ResourceLimit("tool resource gate closed".to_string())
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                Ok::<_, ClawError>((global, per_tool, effect))
+            })
+            .await
+            .map_err(|_| {
+                ClawError::ResourceLimit("task budget expired while waiting for tool".to_string())
+            })??;
+            (global, per_tool, None, effect)
+        };
+        if let Some(health) = &effect_health
+            && health
+                .unresolved_effect
+                .lock()
+                .map_or(true, |state| state.is_some())
+        {
+            return Err(ClawError::ResourceLimit(
+                "tool resource is isolated".to_string(),
+            ));
+        }
+        if !safety_action
+            && self
+                .tool_health
+                .get(tool_name)
+                .is_some_and(|health| health.isolated.load(Ordering::Acquire))
+        {
+            return Err(ClawError::ResourceLimit(
+                "tool capability is isolated".to_string(),
+            ));
+        }
+        if let Some(resource) = &physical
+            && (self.physical_unavailable.load(Ordering::Acquire)
+                || resource
+                    .unresolved
+                    .lock()
+                    .map_err(|_| {
+                        ClawError::ResourceLimit("physical resource state unavailable".to_string())
+                    })?
+                    .is_some())
+        {
+            return Err(ClawError::ResourceLimit(
+                "physical resource is isolated".to_string(),
+            ));
+        }
+        let phase = if safety_action {
+            BudgetPhase::Recovery
+        } else {
+            BudgetPhase::Ordinary
+        };
+        budget
+            .charge_tool(phase)
+            .map_err(|error| ClawError::ResourceLimit(error.to_string()))?;
+        let active = self
+            .tool_health
+            .get(tool_name)
+            .cloned()
+            .map(ActiveToolWork::new);
+        let effectful = semantics.external_side_effect
+            && !semantics.read_only
+            && (physical.is_some() || !safety_action);
         Ok(ToolPermit {
             _global: global,
             _per_tool: tool_permit,
+            _physical: physical_permit,
+            _effect: effect_permit,
+            physical,
+            health: self.tool_health.get(tool_name).cloned(),
+            effectful,
+            _active: active,
+            expected_recovery: None,
+        })
+    }
+
+    pub(crate) fn recovery_snapshot_matches(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+        snapshot: &crate::graph::ToolRecoverySnapshot,
+    ) -> bool {
+        self.registry.get(name).is_some_and(|tool| {
+            self.tool_resources.get(name) == snapshot.physical_resource.as_ref()
+                && tool.recovery_capabilities_for(arguments) == snapshot.capabilities
         })
     }
 
@@ -490,8 +1591,11 @@ impl ExecutionKernel {
         request: ExecutionRequest,
         confirmed: bool,
         permit: ToolPermit,
+        budget: TaskBudget,
+        graph: (Arc<crate::graph::RunCancellation>, String),
     ) -> ExecutionResult {
-        self.dispatch_inner(request, confirmed, Some(permit)).await
+        self.dispatch_inner(request, confirmed, Some(permit), budget, Some(graph))
+            .await
     }
 
     /// Stop admitting work and wait until every admitted dispatch has finished.
@@ -554,8 +1658,14 @@ impl ExecutionKernel {
         request: ExecutionRequest,
         confirmed: bool,
         permit: Option<ToolPermit>,
+        budget: TaskBudget,
+        graph: Option<(Arc<crate::graph::RunCancellation>, String)>,
     ) -> ExecutionResult {
-        let _dispatch_guard = self.dispatch_gate.read().await;
+        let (cancellation, run_id) = match graph {
+            Some((cancellation, run_id)) => (Some(cancellation), Some(run_id)),
+            None => (None, None),
+        };
+        let dispatch_guard = Arc::clone(&self.dispatch_gate).read_owned().await;
         // Ensure session exists and evict LRU sessions in a single lock acquisition.
         self.ensure_session_and_evict(&request).await;
         self.dispatch_count.fetch_add(1, Ordering::Relaxed);
@@ -589,10 +1699,29 @@ impl ExecutionKernel {
                 at: Utc::now(),
             });
 
+            let semantics =
+                self.tool_semantics_for(&request.action.name, &request.action.arguments);
+            let health = self.tool_health.get(&request.action.name).cloned();
+            if permit.is_none()
+                && self.tool_resources.contains_key(&request.action.name)
+                && semantics.external_side_effect
+                && !semantics.read_only
+            {
+                return ExecutionResult::denied(
+                    trace_id,
+                    action_id,
+                    request.action.name,
+                    "physical side effects require durable GraphRunner dispatch",
+                );
+            }
             let permit = match permit {
                 Some(permit) => permit,
                 None => match self
-                    .acquire_tool_permit_for(&request.action.name, &request.action.arguments)
+                    .acquire_tool_permit_for(
+                        &request.action.name,
+                        &request.action.arguments,
+                        &budget,
+                    )
                     .await
                 {
                     Ok(permit) => permit,
@@ -619,22 +1748,296 @@ impl ExecutionKernel {
                     }
                 },
             };
-            // A Started event is a proof that both global and per-tool
-            // permits were acquired. This ordering prevents a consumer from
-            // observing an execution that has not yet been admitted.
-            self.emit(ExecutionEvent::Started {
-                trace_id: trace_id.clone(),
-                action_id: action_id.clone(),
-                tool_name: request.action.name.clone(),
-                at: Utc::now(),
-            });
-            let started_at = Utc::now();
-            // Pass by reference — no deep clone of the full request.
-            let result = self
-                .registry
-                .dispatch_with_decision(&request, decision.clone(), confirmed, &self.policy)
-                .await;
-            drop(permit);
+            let phase = if self
+                .tool_semantics_for(&request.action.name, &request.action.arguments)
+                .safety_action
+            {
+                BudgetPhase::Recovery
+            } else {
+                BudgetPhase::Ordinary
+            };
+            let remaining = budget.remaining(phase);
+            if remaining.is_zero() {
+                let mut result = ExecutionResult::denied(
+                    trace_id,
+                    action_id,
+                    request.action.name,
+                    "task budget expired before execution",
+                );
+                if budget.is_cancelled() {
+                    result.state = ExecutionState::Cancelled;
+                    result.decision = decision.clone();
+                }
+                return result;
+            }
+            let (worker, mut waiting, limit, started_at) = {
+                // Serialize the final work claim with startup quarantine.
+                let effects_guard = if !semantics.safety_action
+                    && (!semantics.read_only || semantics.external_side_effect)
+                {
+                    match self.effects_unavailable.lock() {
+                        Ok(guard) if !*guard => Some(guard),
+                        _ => {
+                            return ExecutionResult::denied(
+                                trace_id,
+                                action_id,
+                                request.action.name,
+                                "side effects are globally isolated",
+                            );
+                        }
+                    }
+                } else {
+                    None
+                };
+                let cancellation_guard = match cancellation.as_ref() {
+                    Some(state) => match state.cancelled.lock() {
+                        Ok(guard) => Some(guard),
+                        Err(_) => {
+                            return ExecutionResult::denied(
+                                trace_id,
+                                action_id,
+                                request.action.name,
+                                "cancellation state unavailable",
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                if cancellation_guard.as_deref().copied().unwrap_or(false) {
+                    let mut result = ExecutionResult::denied(
+                        trace_id,
+                        action_id,
+                        request.action.name,
+                        "cancelled before tool work started",
+                    );
+                    result.state = ExecutionState::Cancelled;
+                    result.decision = decision.clone();
+                    return result;
+                }
+                if !semantics.safety_action
+                    && health
+                        .as_ref()
+                        .is_some_and(|health| health.isolated.load(Ordering::Acquire))
+                {
+                    return ExecutionResult::denied(
+                        trace_id,
+                        action_id,
+                        request.action.name,
+                        "tool capability is isolated",
+                    );
+                }
+                if permit.expected_recovery.as_ref().is_some_and(|snapshot| {
+                    !self.recovery_snapshot_matches(
+                        &request.action.name,
+                        &request.action.arguments,
+                        snapshot,
+                    )
+                }) {
+                    return ExecutionResult::denied(
+                        trace_id,
+                        action_id,
+                        request.action.name,
+                        "tool recovery declaration changed before execution",
+                    );
+                }
+                if permit.physical.is_some() && self.physical_unavailable.load(Ordering::Acquire) {
+                    return ExecutionResult::denied(
+                        trace_id,
+                        action_id,
+                        request.action.name,
+                        "physical resources are isolated",
+                    );
+                }
+                let work = match budget.try_begin_tool_work(
+                    phase,
+                    semantics.read_only && !semantics.external_side_effect,
+                ) {
+                    Ok(work) => work,
+                    Err(error) => {
+                        let mut result = ExecutionResult::denied(
+                            trace_id,
+                            action_id,
+                            request.action.name,
+                            error.to_string(),
+                        );
+                        if budget.is_cancelled() {
+                            result.state = ExecutionState::Cancelled;
+                            result.decision = decision.clone();
+                        }
+                        return result;
+                    }
+                };
+                let identity = self.registry.execution_context(&request, run_id.as_deref());
+                if let Err(error) = permit.mark_started(&identity) {
+                    return ExecutionResult::denied(
+                        trace_id,
+                        action_id,
+                        request.action.name,
+                        error.to_string(),
+                    );
+                }
+                self.emit(ExecutionEvent::Started {
+                    trace_id: trace_id.clone(),
+                    action_id: action_id.clone(),
+                    tool_name: request.action.name.clone(),
+                    at: Utc::now(),
+                });
+                let started_at = Utc::now();
+                let limit = self
+                    .registry
+                    .execution_timeout(&request.action.name, &self.policy)
+                    .unwrap_or(remaining)
+                    .min(remaining);
+                let worker_registry = Arc::clone(&self.registry);
+                let worker_request = request.clone();
+                let worker_policy = self.policy.clone();
+                let worker_decision = decision.clone();
+                let worker_budget = budget.clone();
+                let worker_kernel = self.clone();
+                let worker_run_id = run_id.clone();
+                let worker_snapshot =
+                    self.recovery_snapshot_for(&request.action.name, &request.action.arguments);
+                let worker_health = health.clone();
+                let read_only = semantics.read_only;
+                let direct_effect = run_id.is_none()
+                    && semantics.external_side_effect
+                    && !semantics.read_only
+                    && !semantics.safety_action;
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let waiting = RetainOnDrop {
+                    work: Some(work.clone()),
+                    cancelled: Arc::clone(&cancelled),
+                };
+                let worker = tokio::spawn(async move {
+                    let _dispatch_guard = dispatch_guard;
+                    let _permit = permit;
+                    let _work = work;
+                    let transient_failures = AtomicUsize::new(0);
+                    let mut result = worker_registry
+                        .dispatch_with_decision_unbounded(
+                            &worker_request,
+                            worker_decision,
+                            confirmed,
+                            &worker_policy,
+                            &worker_budget,
+                            &cancelled,
+                            &transient_failures,
+                            worker_run_id.as_deref(),
+                        )
+                        .await;
+                    if read_only && let Some(health) = &worker_health {
+                        let failures = transient_failures.load(Ordering::Acquire);
+                        health.failures.fetch_add(
+                            u64::try_from(failures).unwrap_or(u64::MAX),
+                            Ordering::AcqRel,
+                        );
+                        if failures >= 2 && result.state != ExecutionState::Succeeded {
+                            health.isolate();
+                            if let Err(error) = worker_kernel
+                                .persist_tool_isolation(&worker_request.action.name, &worker_budget)
+                                .await
+                            {
+                                result.error = Some(format!(
+                                    "{}; isolation persistence failed: {error}",
+                                    result.error.as_deref().unwrap_or("tool failed")
+                                ));
+                            }
+                        }
+                    }
+                    if let Err(error) = worker_budget.charge_output(result.output.len()) {
+                        result.state = ExecutionState::Failed;
+                        result.error = Some(error.to_string());
+                        result.output.clear();
+                        result.output_summary = error.to_string();
+                    }
+                    if direct_effect && result.state == ExecutionState::Succeeded {
+                        let complete = worker_snapshot.as_ref().is_some_and(|snapshot| {
+                            snapshot.physical_resource.is_none()
+                                && !matches!(
+                                    snapshot.capabilities.completion,
+                                    ToolCompletionEvidence::Unknown
+                                )
+                                && worker_kernel.recovery_snapshot_matches(
+                                    &worker_request.action.name,
+                                    &worker_request.action.arguments,
+                                    snapshot,
+                                )
+                        });
+                        let released = complete
+                            && worker_snapshot.as_ref().is_some_and(|snapshot| {
+                                worker_kernel
+                                    .release_resource(&worker_request, None, snapshot)
+                                    .is_ok()
+                            });
+                        if !released {
+                            result.state = ExecutionState::Failed;
+                            result.error = Some(
+                                "tool completion remains unconfirmed; capability is isolated"
+                                    .to_string(),
+                            );
+                            result.output_summary =
+                                "tool completion remains unconfirmed; capability is isolated"
+                                    .to_string();
+                        }
+                    }
+                    result
+                });
+                drop(cancellation_guard);
+                drop(effects_guard);
+                (worker, waiting, limit, started_at)
+            };
+            let result = match tokio::time::timeout(limit, worker).await {
+                Ok(Ok(result)) => {
+                    waiting.completed();
+                    result
+                }
+                Ok(Err(error)) => {
+                    waiting.completed();
+                    ExecutionResult {
+                        trace_id: trace_id.clone(),
+                        action_id: action_id.clone(),
+                        tool_name: request.action.name.clone(),
+                        state: ExecutionState::Failed,
+                        decision: decision.clone(),
+                        output: String::new(),
+                        output_summary: format!("tool worker failed: {error}"),
+                        raw_output_truncated: false,
+                        error: Some(format!("tool worker failed: {error}")),
+                        metrics: claw_api::ToolMetrics::default(),
+                        next_steps: Vec::new(),
+                    }
+                }
+                Err(_) => {
+                    waiting.retained();
+                    let mut detail =
+                        "tool wait timed out; underlying work may still run".to_string();
+                    if semantics.read_only
+                        && let Some(health) = &health
+                    {
+                        health.timeouts.fetch_add(1, Ordering::AcqRel);
+                        health.isolate();
+                        if let Err(error) = self
+                            .persist_tool_isolation(&request.action.name, &budget)
+                            .await
+                        {
+                            detail.push_str(&format!("; isolation persistence failed: {error}"));
+                        }
+                    }
+                    ExecutionResult {
+                        trace_id: trace_id.clone(),
+                        action_id: action_id.clone(),
+                        tool_name: request.action.name.clone(),
+                        state: ExecutionState::TimedOut,
+                        decision: decision.clone(),
+                        output: String::new(),
+                        output_summary: detail.clone(),
+                        raw_output_truncated: false,
+                        error: Some(detail),
+                        metrics: claw_api::ToolMetrics::default(),
+                        next_steps: Vec::new(),
+                    }
+                }
+            };
             let completed_at = Utc::now();
 
             self.record_step(&request, started_at, completed_at, &result)
@@ -743,6 +2146,49 @@ impl ExecutionKernel {
 
     /// Execute every action in a plan sequentially.
     pub async fn run_plan(&self, plan: ActionPlan) -> Vec<ExecutionResult> {
+        let budget = match TaskBudget::new(ResourceLimits::default(), Instant::now()) {
+            Ok(budget) => budget,
+            Err(error) => {
+                return plan
+                    .actions
+                    .first()
+                    .map(|action| {
+                        vec![ExecutionResult::denied(
+                            plan.id.clone(),
+                            action.id.clone(),
+                            action.name.clone(),
+                            error.to_string(),
+                        )]
+                    })
+                    .unwrap_or_default();
+            }
+        };
+        self.run_plan_with_budget(plan, budget).await
+    }
+
+    /// Execute a plan with one shared task budget and admission permit.
+    pub async fn run_plan_with_budget(
+        &self,
+        plan: ActionPlan,
+        budget: TaskBudget,
+    ) -> Vec<ExecutionResult> {
+        let _admission = match self.ensure_admission(&budget, BudgetPhase::Ordinary).await {
+            Ok(admission) => admission,
+            Err(error) => {
+                return plan
+                    .actions
+                    .first()
+                    .map(|action| {
+                        vec![ExecutionResult::denied(
+                            plan.id.clone(),
+                            action.id.clone(),
+                            action.name.clone(),
+                            error.to_string(),
+                        )]
+                    })
+                    .unwrap_or_default();
+            }
+        };
         self.emit(ExecutionEvent::Planned {
             trace_id: plan.id.clone(),
             goal: plan.goal.clone(),
@@ -752,7 +2198,7 @@ impl ExecutionKernel {
         let mut results = Vec::with_capacity(plan.actions.len());
         for action in plan.actions {
             let request = ExecutionRequest::new(plan.id.clone(), plan.goal.clone(), action);
-            let result = self.dispatch(request).await;
+            let result = self.dispatch_with_budget(request, budget.clone()).await;
             let should_stop = matches!(
                 result.state,
                 ExecutionState::Failed | ExecutionState::TimedOut | ExecutionState::Denied
@@ -959,8 +2405,76 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
 
+    macro_rules! owned_test_work {
+        () => {
+            fn recovery_capabilities_for(
+                &self,
+                _arguments: &Value,
+            ) -> claw_api::ToolRecoveryCapabilities {
+                claw_api::ToolRecoveryCapabilities {
+                    local_work: ToolLocalWorkLifetime::FutureOwnsWork,
+                    completion: ToolCompletionEvidence::ExecutionFinished,
+                    ..claw_api::ToolRecoveryCapabilities::default()
+                }
+            }
+        };
+    }
+
+    #[test]
+    fn probe_recovery_requires_continuous_sixty_second_observation() {
+        let health = ToolHealth::default();
+        health.isolate();
+        health.isolation_persisted.store(true, Ordering::Release);
+        let start = Instant::now();
+        for tick in 0..12 {
+            health.probe_succeeded(start + Duration::from_secs(tick * 5));
+            assert!(health.isolated.load(Ordering::Acquire));
+        }
+        health.probe_succeeded(start + Duration::from_secs(60));
+        assert!(!health.isolated.load(Ordering::Acquire));
+        assert_eq!(health.restored.load(Ordering::Acquire), 1);
+
+        health.isolate();
+        health.probe_succeeded(start + Duration::from_secs(65));
+        health.probe_succeeded(start + Duration::from_secs(76));
+        health.probe_succeeded(start + Duration::from_secs(125));
+        assert!(
+            health.isolated.load(Ordering::Acquire),
+            "a gap resets the observed stable interval"
+        );
+    }
+
+    #[test]
+    fn probe_failure_restarts_the_sixty_second_observation() {
+        let health = ToolHealth::default();
+        health.isolate();
+        health.isolation_persisted.store(true, Ordering::Release);
+        let start = Instant::now();
+        for seconds in (0..=30).step_by(5) {
+            health.probe_succeeded(start + Duration::from_secs(seconds));
+        }
+        health.isolate();
+        assert!(health.healthy.lock().unwrap().is_none());
+        for seconds in (35..=90).step_by(5) {
+            health.probe_succeeded(start + Duration::from_secs(seconds));
+            assert!(health.isolated.load(Ordering::Acquire));
+        }
+        health.probe_succeeded(start + Duration::from_secs(95));
+        assert!(!health.isolated.load(Ordering::Acquire));
+        assert_eq!(health.restored.load(Ordering::Acquire), 1);
+    }
+
     #[async_trait]
     impl Tool for EchoTool {
+        owned_test_work!();
+        fn semantics(&self) -> ToolSemantics {
+            ToolSemantics {
+                read_only: true,
+                idempotent: true,
+                external_side_effect: false,
+                ..ToolSemantics::default()
+            }
+        }
         fn name(&self) -> &'static str {
             "echo"
         }
@@ -984,6 +2498,7 @@ mod tests {
 
     #[async_trait]
     impl Tool for ConfirmTool {
+        owned_test_work!();
         fn name(&self) -> &'static str {
             "confirm_tool"
         }
@@ -1007,6 +2522,7 @@ mod tests {
 
     #[async_trait]
     impl Tool for BlockingTool {
+        owned_test_work!();
         fn name(&self) -> &'static str {
             "blocking"
         }
@@ -1035,6 +2551,15 @@ mod tests {
 
     #[async_trait]
     impl Tool for SaturatingTool {
+        owned_test_work!();
+        fn semantics(&self) -> ToolSemantics {
+            ToolSemantics {
+                read_only: true,
+                idempotent: true,
+                external_side_effect: false,
+                ..ToolSemantics::default()
+            }
+        }
         fn name(&self) -> &'static str {
             "saturating"
         }
@@ -1068,6 +2593,7 @@ mod tests {
 
     #[async_trait]
     impl Tool for SafetyTool {
+        owned_test_work!();
         fn name(&self) -> &'static str {
             "safety"
         }
@@ -1095,6 +2621,7 @@ mod tests {
 
     #[async_trait]
     impl Tool for BlockingSafetyTool {
+        owned_test_work!();
         fn name(&self) -> &'static str {
             "blocking_safety"
         }
@@ -1127,6 +2654,7 @@ mod tests {
 
     #[async_trait]
     impl Tool for FailingSafetyTool {
+        owned_test_work!();
         fn name(&self) -> &'static str {
             "failing_safety"
         }
@@ -1165,6 +2693,7 @@ mod tests {
         ExecutionKernel {
             registry: Arc::new(ToolRegistry::with_tools(vec![Arc::new(EchoTool)])),
             policy: PolicyGate::default(),
+            admission: Arc::new(crate::budget::AdmissionBudget::new(8, 16).unwrap()),
             sessions: Arc::new(DashMap::new()),
             events: broadcast::channel(256).0,
             dispatch_count: Arc::new(AtomicU64::new(0)),
@@ -1176,7 +2705,16 @@ mod tests {
             dispatch_gate: Arc::new(RwLock::new(())),
             tool_global_slots: Arc::new(Semaphore::new(4)),
             tool_slots: Arc::new(DashMap::new()),
+            tool_wait_slots: Arc::new(Semaphore::new(16)),
+            tool_resources: Arc::new(HashMap::new()),
+            physical_resources: Arc::new(HashMap::new()),
+            physical_unavailable: Arc::new(AtomicBool::new(false)),
+            effects_unavailable: Arc::new(StdMutex::new(false)),
+            recovery_query_slots: Arc::new(Semaphore::new(1)),
+            tool_health: Arc::new(HashMap::new()),
+            recovery_store: Arc::new(StdMutex::new(None)),
             safety_action_slots: Arc::new(Semaphore::new(1)),
+            safety_wait_slots: Arc::new(Semaphore::new(1)),
             safety_tool_slots: Arc::new(DashMap::new()),
             _cleanup_stop: tokio::sync::watch::channel(()).0,
         }
@@ -1470,6 +3008,7 @@ mod tests {
 
     #[async_trait]
     impl Tool for ConcurrencyProbeSafetyTool {
+        owned_test_work!();
         fn name(&self) -> &'static str {
             "probe_safety"
         }
@@ -1592,7 +3131,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn safety_permit_is_released_when_dispatch_is_aborted() {
+    async fn safety_permit_is_held_until_aborted_dispatch_work_finishes() {
         let started = Arc::new(Notify::new());
         let release = Arc::new(Semaphore::new(0));
         let kernel = Arc::new(ExecutionKernel::with_tools(
@@ -1628,15 +3167,22 @@ mod tests {
             first.await.is_err(),
             "aborted dispatch unexpectedly completed"
         );
+        assert_eq!(kernel.safety_action_slots.available_permits(), 0);
 
         let second_kernel = Arc::clone(&kernel);
         let second =
             tokio::spawn(
                 async move { second_kernel.dispatch(request("trace-2", "action-2")).await },
             );
+        tokio::task::yield_now().await;
+        assert!(
+            !second.is_finished(),
+            "the still-running action must retain its permit"
+        );
+        release.add_permits(1);
         tokio::time::timeout(Duration::from_secs(1), started.notified())
             .await
-            .expect("safety permit was not released after dispatch abort");
+            .expect("safety permit was not released after the first work ended");
         release.add_permits(1);
         assert_eq!(
             second.await.expect("second safety task").state,
@@ -1738,6 +3284,7 @@ mod tests {
         let kernel = ExecutionKernel {
             registry: Arc::new(registry),
             policy: PolicyGate::default(),
+            admission: Arc::new(crate::budget::AdmissionBudget::new(8, 16).unwrap()),
             sessions: Arc::clone(&sessions),
             events,
             dispatch_count: Arc::new(AtomicU64::new(0)),
@@ -1749,7 +3296,16 @@ mod tests {
             dispatch_gate: Arc::new(RwLock::new(())),
             tool_global_slots: Arc::new(Semaphore::new(4)),
             tool_slots: Arc::new(DashMap::new()),
+            tool_wait_slots: Arc::new(Semaphore::new(16)),
+            tool_resources: Arc::new(HashMap::new()),
+            physical_resources: Arc::new(HashMap::new()),
+            physical_unavailable: Arc::new(AtomicBool::new(false)),
+            effects_unavailable: Arc::new(StdMutex::new(false)),
+            recovery_query_slots: Arc::new(Semaphore::new(1)),
+            tool_health: Arc::new(HashMap::new()),
+            recovery_store: Arc::new(StdMutex::new(None)),
             safety_action_slots: Arc::new(Semaphore::new(1)),
+            safety_wait_slots: Arc::new(Semaphore::new(1)),
             safety_tool_slots: Arc::new(DashMap::new()),
             _cleanup_stop: tokio::sync::watch::channel(()).0,
         };

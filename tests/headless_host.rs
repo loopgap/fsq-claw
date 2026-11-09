@@ -1,11 +1,10 @@
-#![cfg(all(unix, feature = "headless"))]
+#![cfg(all(target_os = "linux", feature = "headless"))]
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -21,21 +20,29 @@ impl Drop for Server {
     }
 }
 
-fn start(root: &Path, socket: &Path, model: &Path) -> Server {
+fn start(root: &Path, socket: &Path, model: &Path, robotd: &Path) -> Server {
     let child = Command::new(env!("CARGO_BIN_EXE_claw"))
         .current_dir(root)
         .args(["serve", "--principal", "operator", "--socket"])
         .arg(socket)
         .arg("--model-socket")
         .arg(model)
+        .arg("--microduck-socket")
+        .arg(robotd)
+        .env("FSQ_RESOURCE_PROFILE", "diagnostic")
         .stdout(Stdio::null())
         .spawn()
         .expect("start the headless Claw executable");
+    wait_for_server(child, socket)
+}
+
+fn wait_for_server(child: Child, socket: &Path) -> Server {
     let mut server = Server(child);
     let deadline = Instant::now() + TEST_TIMEOUT;
-    while !std::fs::metadata(socket)
-        .is_ok_and(|metadata| metadata.permissions().mode() & 0o777 == 0o600)
-    {
+    let control = claw_api::host::control_socket_path(socket).expect("control socket path");
+    while ![socket, control.as_path()].iter().all(|path| {
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o777 == 0o600)
+    }) {
         assert!(
             server.0.try_wait().unwrap().is_none(),
             "headless host exited during startup"
@@ -72,41 +79,138 @@ fn rpc(socket: &Path, request: Value) -> Value {
 }
 
 #[test]
+fn pending_recovery_exposes_only_static_diagnostics_without_opening_databases() {
+    let temp = tempfile::tempdir().expect("create isolated diagnostic root");
+    let root = temp.path();
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.join("claw.sock");
+    let control = claw_api::host::control_socket_path(&socket).unwrap();
+    let mut config = claw_config::Config::default();
+    config.workspace.root = root.to_path_buf();
+    config.workspace.memory_dir = root.join("runtime");
+    config.workspace.logs_dir = root.join("logs");
+    config.workspace.temp_dir = root.join("temp");
+    config.memory.path = root.join("memory.sqlite");
+    std::fs::create_dir_all(root.join("runtime/backups")).unwrap();
+    std::fs::write(
+        root.join("runtime/backups/recovery-required-test.json"),
+        b"{}",
+    )
+    .unwrap();
+    config.save(&root.join("config.toml")).unwrap();
+
+    let child = Command::new(env!("CARGO_BIN_EXE_claw"))
+        .current_dir(root)
+        .args(["serve", "--principal", "operator", "--socket"])
+        .arg(&socket)
+        .env("FSQ_RESOURCE_PROFILE", "diagnostic")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _server = wait_for_server(child, &socket);
+    for path in [&socket, &control] {
+        let runtime = rpc(path, request("runtime", "", Value::Null));
+        assert_eq!(runtime["type"], "result", "{runtime}");
+        assert_eq!(runtime["data"]["mode"], "storage_recovery");
+        assert_eq!(runtime["data"]["reconciliation_required"], true);
+        assert_eq!(
+            runtime["data"]["storage_diagnostic"]["reconciliation_required"],
+            true
+        );
+        assert!(
+            !runtime["data"]["storage_diagnostic"]["errors"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(runtime["data"].get("snapshot_fingerprint").is_none());
+        assert!(runtime["data"].get("thread_id").is_none());
+        assert!(runtime["data"].get("microduck").is_none());
+    }
+    let requested = rpc(
+        &control,
+        request("runtime", "", json!({"include_storage": true})),
+    );
+    assert_eq!(requested["type"], "result", "{requested}");
+    assert_eq!(requested["data"]["mode"], "storage_recovery");
+    assert!(requested["data"].get("storage_status").is_none());
+    let invalid = rpc(
+        &control,
+        request("runtime", "", json!({"include_storage": true, "extra": 1})),
+    );
+    assert_eq!(invalid["data"]["code"], "invalid_request");
+    let rejected = rpc(&socket, request("start", "", json!({})));
+    assert_eq!(rejected["data"]["code"], "recovery_required");
+    assert_eq!(rejected["data"]["recovery_required"], true);
+    assert!(!root.join("memory.sqlite").exists());
+    assert!(!root.join("runtime/graph-checkpoints.db").exists());
+    assert!(!root.join("runtime/control").exists());
+}
+
+#[test]
+fn damaged_storage_without_backup_returns_static_startup_error() {
+    let temp = tempfile::tempdir().expect("create isolated damaged-store root");
+    let root = temp.path();
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.join("claw.sock");
+    let control = claw_api::host::control_socket_path(&socket).unwrap();
+    let mut config = claw_config::Config::default();
+    config.workspace.root = root.to_path_buf();
+    config.workspace.memory_dir = root.join("runtime");
+    config.workspace.logs_dir = root.join("logs");
+    config.workspace.temp_dir = root.join("temp");
+    config.memory.path = root.join("memory.sqlite");
+    let damaged = b"this is not a sqlite database";
+    std::fs::write(&config.memory.path, damaged).unwrap();
+    config.save(&root.join("config.toml")).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_claw"))
+        .current_dir(root)
+        .args(["serve", "--principal", "operator", "--socket"])
+        .arg(&socket)
+        .env("FSQ_RESOURCE_PROFILE", "diagnostic")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _server = wait_for_server(child, &socket);
+    let runtime = rpc(&control, request("runtime", "", Value::Null));
+    assert_eq!(runtime["type"], "result", "{runtime}");
+    assert_eq!(runtime["data"]["mode"], "storage_recovery");
+    assert_eq!(runtime["data"]["reconciliation_required"], true);
+    assert!(
+        runtime["data"]["startup_error"]
+            .as_str()
+            .unwrap()
+            .contains("paired backup")
+    );
+    assert_eq!(std::fs::read(&config.memory.path).unwrap(), damaged);
+    let rejected = rpc(&socket, request("start", "", json!({})));
+    assert_eq!(rejected["data"]["code"], "recovery_required");
+}
+
+#[test]
 fn private_host_projects_runs_and_replays_after_restart() {
     let temp = tempfile::tempdir().expect("create isolated runtime");
     let root = temp.path();
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let socket = root.join("claw.sock");
     let model = root.join("model.sock");
-    let listener = UnixListener::bind(&model).unwrap();
-    let (slow_entered, slow_call) = mpsc::channel();
-    let (slow_dropped, slow_disconnect) = mpsc::channel();
-    std::thread::spawn(move || {
+    let robotd = root.join("robotd.sock");
+    let model_listener = UnixListener::bind(&model).unwrap();
+    model_listener.set_nonblocking(true).unwrap();
+    let listener = UnixListener::bind(&robotd).unwrap();
+    let robotd_thread = std::thread::spawn(move || {
         for connection in listener.incoming().flatten() {
             let mut stream = BufReader::new(connection);
             let mut line = String::new();
             if stream.read_line(&mut line).unwrap_or(0) == 0 {
                 continue;
             }
-            let model_request: Value = serde_json::from_str(&line).unwrap();
-            let messages = model_request["body"]["messages"].as_array().unwrap();
-            if messages
-                .iter()
-                .any(|message| message["content"] == "slow model")
-            {
-                slow_entered.send(()).unwrap();
-                stream
-                    .get_ref()
-                    .set_read_timeout(Some(TEST_TIMEOUT))
-                    .unwrap();
-                let mut next = String::new();
-                slow_dropped
-                    .send(stream.read_line(&mut next).unwrap_or(1) == 0)
-                    .unwrap();
-                continue;
+            if line.trim() == "stop" {
+                break;
             }
-            let response =
-                json!({"type":"result","data":{"content":"observed","finish_reason":"stop"}});
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "robot.health");
+            let response = json!({"jsonrpc":"2.0","id":1,"result":{"healthy":true}});
             if writeln!(stream.get_mut(), "{response}").is_err() {
                 break;
             }
@@ -123,23 +227,142 @@ fn private_host_projects_runs_and_replays_after_restart() {
         .save(&root.join("config.toml"))
         .expect("write isolated configuration");
 
-    let server = start(root, &socket, &model);
+    let server = start(root, &socket, &model, &robotd);
     assert_eq!(
         std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
         0o600
     );
     let runtime = rpc(&socket, request("runtime", "", Value::Null));
     assert_eq!(runtime["type"], "result", "{runtime}");
+    assert!(runtime["data"].get("storage_status").is_none());
+    assert_eq!(runtime["data"]["resource_status"]["profile"], "diagnostic");
+    assert_eq!(runtime["data"]["resource_status"]["online_allowed"], false);
+    assert!(runtime["data"]["resource_status"]["memory_limit_bytes"].is_null());
+    assert!(
+        runtime["data"]["maintenance"]["attempts"]
+            .as_u64()
+            .is_some()
+    );
+    assert!(
+        runtime["data"]["maintenance"]["completed"]
+            .as_u64()
+            .is_some()
+    );
+    assert_eq!(
+        runtime["data"]["configuration"]["runtime"]["max_terminal_requests"],
+        json!(config.runtime.max_terminal_requests)
+    );
+    assert_eq!(
+        runtime["data"]["configuration"]["runtime"]["terminal_retention_days"],
+        json!(config.runtime.terminal_retention_days)
+    );
+    assert_eq!(
+        runtime["data"]["configuration"]["memory"]["max_entries"],
+        json!(config.memory.max_entries)
+    );
+    assert_eq!(
+        runtime["data"]["configuration"]["agent"]["max_concurrent_runs"],
+        json!(config.agent.max_concurrent_runs)
+    );
+    let control = claw_api::host::control_socket_path(&socket).expect("control socket path");
+    let sentinel = root.join("runtime/storage-observation-test.bin");
+    std::fs::write(&sentinel, b"measured-storage-test").unwrap();
+    let measured = rpc(
+        &control,
+        request("runtime", "", json!({"include_storage": true})),
+    );
+    assert_eq!(measured["type"], "result", "{measured}");
+    assert!(
+        measured["data"]["storage_status"]["unknown_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes >= b"measured-storage-test".len() as u64)
+    );
+    let without_scan = rpc(
+        &control,
+        request("runtime", "", json!({"include_storage": false})),
+    );
+    assert!(without_scan["data"].get("storage_status").is_none());
+    let invalid = rpc(
+        &control,
+        request("runtime", "", json!({"include_storage": "true"})),
+    );
+    assert_eq!(invalid["data"]["code"], "invalid_request");
+
+    let link = root.join("runtime/storage-observation-test-link");
+    std::os::unix::fs::symlink(".", &link).unwrap();
+    let normal = rpc(&control, request("runtime", "", Value::Null));
+    assert_eq!(normal["type"], "result", "{normal}");
+    assert!(normal["data"].get("storage_status").is_none());
+    let failed = rpc(
+        &control,
+        request("runtime", "", json!({"include_storage": true})),
+    );
+    assert_eq!(failed["type"], "error", "{failed}");
+    assert_eq!(failed["data"]["code"], "config");
+    assert!(
+        failed["data"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unaccounted symlink"))
+    );
+    std::fs::remove_file(link).unwrap();
+    let mut stalled = Vec::new();
+    for _ in 0..32 {
+        let mut stream = UnixStream::connect(&socket).expect("connect ordinary socket");
+        stream.write_all(b"{").expect("write partial request");
+        stalled.push(stream);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        rpc(&control, request("runtime", "", Value::Null))["type"],
+        "result"
+    );
+    drop(stalled);
+    let release_deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        let recovered = UnixStream::connect(&socket).ok().and_then(|mut stream| {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .ok()?;
+            writeln!(stream, "{}", request("runtime", "", Value::Null)).ok()?;
+            let mut line = String::new();
+            (BufReader::new(stream).read_line(&mut line).ok()? > 0)
+                .then(|| serde_json::from_str::<Value>(&line).ok())
+                .flatten()
+        });
+        if recovered.is_some_and(|reply| reply["type"] == "result") {
+            break;
+        }
+        assert!(
+            Instant::now() < release_deadline,
+            "ordinary slots were not released"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let mut command = json!({
         "thread_id":runtime["data"]["thread_id"],
         "request_id":"inspect-1",
-        "user_message":"inspect fixture",
+        "user_message":"microduck health",
         "snapshot_fingerprint":runtime["data"]["snapshot_fingerprint"],
         "agent_id":null
     });
     let mut forbidden = request("start", "", command.clone());
     forbidden["principal"] = json!("other");
     assert_eq!(rpc(&socket, forbidden)["data"]["code"], "forbidden");
+    assert_eq!(
+        rpc(&control, request("start", "", command.clone()))["data"]["code"],
+        "forbidden"
+    );
+    let clock = claw_platform::resource::read_boot_clock().expect("boot clock");
+    let received = clock.uptime_ms.saturating_sub(5_000);
+    let mut invalid_budget = json!({
+        "version":2,"principal":"operator","op":"start","body":command.clone(),
+        "budget":{"boot_id":"other-boot","received_uptime_ms":received,
+                  "deadline_uptime_ms":received + 35_000}
+    });
+    assert_eq!(
+        rpc(&socket, invalid_budget.clone())["data"]["code"],
+        "invalid_request"
+    );
     let accepted = rpc(&socket, request("start", "", command.clone()));
     assert_eq!(accepted["type"], "result", "{accepted}");
     let id = accepted["data"]["run_id"].as_str().unwrap();
@@ -165,46 +388,79 @@ fn private_host_projects_runs_and_replays_after_restart() {
         rpc(&socket, request("snapshot", id, Value::Null))["data"]["state"],
         "completed"
     );
+    command["request_id"] = json!("inspect-v2");
+    invalid_budget["body"] = command.clone();
+    invalid_budget["budget"]["boot_id"] = json!(clock.boot_id);
+    let accepted_v2 = rpc(&socket, invalid_budget);
+    assert_eq!(accepted_v2["type"], "result", "{accepted_v2}");
+    let id_v2 = accepted_v2["data"]["run_id"].as_str().unwrap();
+    let mut events_v2 = connect(&socket, &request("events", id_v2, Value::Null));
+    loop {
+        let event = frame(&mut events_v2);
+        let state = &event["data"]["state"];
+        assert_ne!(state, "failed", "{event}");
+        if state == "completed_pending_ack" {
+            break;
+        }
+    }
+    assert_eq!(
+        rpc(&socket, request("ack", id_v2, Value::Null))["type"],
+        "result"
+    );
+    command["request_id"] = json!("inspect-1");
     drop(server);
-    if socket.exists() {
-        std::fs::remove_file(&socket).expect("remove socket after confirmed process exit");
+    for path in [&socket, &control] {
+        if path.exists() {
+            std::fs::remove_file(path).expect("remove socket after confirmed process exit");
+        }
     }
 
-    let _restarted = start(root, &socket, &model);
+    let mut denied_child = Command::new(env!("CARGO_BIN_EXE_claw"))
+        .current_dir(root)
+        .args(["serve", "--principal", "operator", "--socket"])
+        .arg(&socket)
+        .arg("--microduck-socket")
+        .arg(&robotd)
+        .env("FSQ_RESOURCE_PROFILE", "diagnostic")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start without a restart permit");
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while denied_child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = denied_child.kill();
+            let _ = denied_child.wait();
+            panic!("host without a restart permit did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let denied = denied_child
+        .wait_with_output()
+        .expect("collect denied host error");
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("重启登记失败"));
+    assert!(!socket.exists());
+    let restart_budget = claw_runtime::restart::RestartBudget::open(&root.join("runtime"))
+        .expect("open restart budget");
+    restart_budget
+        .request_restart()
+        .expect("grant restart after old process exited");
+
+    let _restarted = start(root, &socket, &model, &robotd);
     let replay = rpc(&socket, request("start", "", command.clone()));
     assert_eq!(replay["data"]["run_id"], id, "{replay}");
     assert_eq!(replay["data"]["replay"], true);
 
     command["request_id"] = json!("inspect-2");
-    command["user_message"] = json!("slow model");
-    let accepted = rpc(&socket, request("start", "", command));
-    assert_eq!(accepted["type"], "result", "{accepted}");
-    let id = accepted["data"]["run_id"].as_str().unwrap();
-    slow_call
-        .recv_timeout(TEST_TIMEOUT)
-        .expect("model is in flight");
-    let cancelled = rpc(
-        &socket,
-        request("cancel", id, json!({"reason":"test cancellation"})),
+    command["user_message"] = json!("online model request");
+    let rejected = rpc(&socket, request("start", "", command));
+    assert_eq!(rejected["data"]["code"], "unavailable", "{rejected}");
+    assert_eq!(
+        model_listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
     );
-    assert_eq!(cancelled["type"], "result", "{cancelled}");
-    assert!(
-        slow_disconnect
-            .recv_timeout(TEST_TIMEOUT)
-            .expect("model connection closed")
-    );
-    let mut events = connect(&socket, &request("events", id, Value::Null));
-    loop {
-        let event = frame(&mut events);
-        if event["data"]["state"] == "cancelled" {
-            break;
-        }
-        assert!(
-            matches!(
-                event["data"]["state"].as_str(),
-                Some("accepted" | "running" | "cancelling")
-            ),
-            "{event}"
-        );
-    }
+    let mut stop = UnixStream::connect(&robotd).expect("connect fixture");
+    stop.write_all(b"stop\n").expect("stop fixture");
+    robotd_thread.join().expect("fixture thread");
 }

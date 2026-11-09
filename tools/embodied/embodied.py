@@ -44,32 +44,60 @@ def read_events(path):
 
 def evaluate(events):
     runs = {}
+    cursors = {}
+    seen = {}
     for event in events:
         key = (event["thread_id"], event["request_id"])
         run = runs.setdefault(key, {
             "thread_id": key[0], "request_id": key[1], "trace_id": event["trace_id"],
+            "run_id": None, "agent_id": None,
             "snapshot_fingerprint": event["snapshot_fingerprint"], "last_sequence": 0,
-            "gaps": [], "out_of_order": [], "actions": [], "snapshots": 0,
+            "gaps": [], "out_of_order": [], "duplicates": [], "actions": [], "snapshots": 0,
         })
         if (event["trace_id"] != run["trace_id"] or
                 event["snapshot_fingerprint"] != run["snapshot_fingerprint"]):
             raise ValueError(f"inconsistent identity for thread {key[0]!r}, request {key[1]!r}")
+        for field in ("run_id", "agent_id"):
+            if event[field] is not None:
+                if run[field] is not None and event[field] != run[field]:
+                    raise ValueError(f"inconsistent identity for thread {key[0]!r}, request {key[1]!r}")
+                run[field] = event[field]
         sequence = event["sequence"]
         kind = event["kind"]
-        if kind["type"] == "snapshot":
+        cursor = cursors.get(key, 0)
+        is_snapshot = kind["type"] == "snapshot"
+        if is_snapshot:
             # Snapshots are transport projections, not durable ledger entries.
             run["snapshots"] += 1
-        elif sequence > run["last_sequence"]:
-            if sequence > run["last_sequence"] + 1:
-                run["gaps"].append([run["last_sequence"] + 1, sequence - 1])
-            run["last_sequence"] = sequence
         else:
-            run["out_of_order"].append(sequence)
-        if kind["type"] in {"tool_started", "tool_completed", "confirmation_required", "recovery_required"}:
-            run["actions"].append({**kind, "sequence": sequence})
-        run["state"] = event["state"]
-        run["state_observed_at_sequence"] = sequence
-        run["terminal"] = event["state"] in TERMINAL
+            event_sequences = seen.setdefault(key, set())
+            if sequence in event_sequences:
+                run["duplicates"].append(sequence)
+            elif kind["type"] in {"tool_started", "tool_completed", "confirmation_required", "recovery_required"}:
+                run["actions"].append({**kind, "sequence": sequence})
+            event_sequences.add(sequence)
+            if sequence <= cursor:
+                run["out_of_order"].append(sequence)
+            elif sequence > cursor + 1:
+                run["gaps"].append([cursor + 1, sequence - 1])
+            run["last_sequence"] = max(run["last_sequence"], sequence)
+        cursors[key] = max(cursor, sequence)
+
+        previous_sequence = run.get("state_observed_at_sequence", -1)
+        previous_state = run.get("state")
+        next_state = event["state"]
+        terminal_transition = (previous_state not in TERMINAL or next_state == previous_state or
+                               (previous_state == "completed_pending_ack" and next_state == "completed"))
+        same_snapshot_transition = (is_snapshot and sequence == previous_sequence and
+                                    (next_state == previous_state or
+                                     (previous_state not in TERMINAL and next_state in TERMINAL | {"recovery_required"}) or
+                                     (previous_state == "completed_pending_ack" and next_state == "completed")))
+        if terminal_transition and (sequence > previous_sequence or same_snapshot_transition):
+            run["state"] = next_state
+            run["state_observed_at_sequence"] = sequence
+            run["terminal"] = next_state in TERMINAL
+    for run in runs.values():
+        run["actions"].sort(key=lambda action: action["sequence"])
     return {"runs": list(runs.values()), "device_safety": "unknown"}
 
 

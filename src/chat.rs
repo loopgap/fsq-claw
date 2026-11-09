@@ -625,7 +625,10 @@ pub(crate) async fn run(config: claw_config::Config, model: Option<String>) -> a
             std::io::stdout().flush()?;
 
             let mut input = String::new();
-            std::io::BufRead::read_line(&mut stdin, &mut input)?;
+            if std::io::BufRead::read_line(&mut stdin, &mut input)? == 0 {
+                println!("Goodbye!");
+                break;
+            }
             let input = input.trim().to_string();
 
             if input.is_empty() {
@@ -1219,7 +1222,7 @@ mod tests {
             &self,
             _request: &claw_api::ChatRequest,
         ) -> Result<claw_api::Response, claw_api::ClawError> {
-            self.entered.notify_waiters();
+            self.entered.notify_one();
             self.release.notified().await;
             Ok(claw_api::Response {
                 content: Some("late answer".to_string()),
@@ -1299,25 +1302,13 @@ mod tests {
         (facade, release, entered, directory)
     }
 
-    /// FC1 regression, driven through the real consumer loop.
-    ///
-    /// `cancel_control` publishes `kind = Cancelled` with `state = Cancelling`
-    /// while the provider call is still in flight
-    /// (`facade.rs:1796-1803`), and only `spawn_agent_run` writes the terminal
-    /// `state = Cancelled` once the in-flight task returns
-    /// (`facade.rs:3737-3746`). The CLI matched on `kind` alone, so it
-    /// reported "run cancelled" from the progress event and never observed the
-    /// terminal outcome.
-    ///
-    /// The load-bearing assertion is the *pending* one: while the provider
-    /// call is still blocked, the runtime has already published `Cancelling`,
-    /// so a loop that returns on the first `kind = Cancelled` settles here. No
-    /// amount of classifier coverage can fake that, because it is a property of
-    /// the loop, not of a helper.
+    /// Drive real cancellation events through the CLI while keeping the
+    /// provider blocked. Terminal cancellation may end the CLI wait, but it
+    /// must not release the actual provider work's admission slot.
     #[tokio::test]
     async fn the_cli_loop_keeps_waiting_through_cancelling_until_the_run_settles() {
         let (facade, release, entered, _directory) = blocking_facade().await;
-        let events = facade.subscribe();
+        let mut events = facade.subscribe();
         let accepted = facade
             .start(claw_api::CommandRequest {
                 thread_id: "cli-session".to_string(),
@@ -1340,29 +1331,98 @@ mod tests {
             .await
             .expect("cancel should be granted");
 
-        // Nobody answers the prompt, so a `ConfirmationRequired` could never
-        // let this test pass by accident.
+        // Hold back the real terminal event until the consumer has seen the
+        // real progress events. No lifecycle state is synthesized by the test.
+        let (forward, forwarded) = tokio::sync::broadcast::channel(64);
         let mut stdin = std::io::Cursor::new(b"".as_slice());
-        let mut turn = Box::pin(consume_facade_run(&facade, &accepted, events, &mut stdin));
-
+        let mut turn = Box::pin(consume_facade_run(
+            &facade, &accepted, forwarded, &mut stdin,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let event = events
+                    .recv()
+                    .await
+                    .expect("runtime event should be readable");
+                let cancelling = event.state == claw_api::RunLifecycleState::Cancelling
+                    && matches!(&event.kind, claw_api::RuntimeEventKind::Cancelled { .. });
+                if cancelling {
+                    assert!(
+                        matches!(classify_event(&event), ConsumeDecision::Continue),
+                        "a real Cancelling event must remain progress"
+                    );
+                }
+                forward.send(event).expect("CLI receiver should be open");
+                if cancelling {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the runtime must publish cancellation progress");
+        tokio::task::yield_now().await;
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), &mut turn)
-                .await
-                .is_err(),
-            "the CLI must not settle the run while the provider call is still in flight"
+            futures::poll!(turn.as_mut()).is_pending(),
+            "the CLI must keep waiting after cancellation progress"
         );
 
-        // Release the in-flight provider call; only now can the runtime settle
-        // the durable run and publish the terminal cancellation.
-        release.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let event = events
+                    .recv()
+                    .await
+                    .expect("runtime event should be readable");
+                let terminal = event.state == claw_api::RunLifecycleState::Cancelled
+                    && matches!(&event.kind, claw_api::RuntimeEventKind::Cancelled { .. });
+                forward.send(event).expect("CLI receiver should be open");
+                if terminal {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the runtime must publish terminal cancellation");
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), turn)
             .await
-            .expect("the run must settle once the provider call returns")
+            .expect("the CLI must observe terminal cancellation")
             .expect_err("a settled cancellation must end the run with an error");
         assert!(
             matches!(&result, claw_api::ClawError::Agent(message)
                 if message == "run cancelled: operator cancelled from the CLI"),
             "the terminal cancellation must be reported, got {result:?}"
+        );
+
+        assert_eq!(
+            facade.resource_snapshot().active,
+            1,
+            "a blocked provider must retain its execution slot after cancellation"
+        );
+        let dependency = facade
+            .services()
+            .session_manager()
+            .dependency_work_for_resource("provider:cli-blocking")
+            .await
+            .expect("provider dependency should be readable")
+            .expect("blocked provider dependency must remain unresolved");
+        assert_eq!(dependency.owner.request_id, "cli-cancel-regression");
+
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while facade.resource_snapshot().active != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("provider completion must release its execution slot");
+        assert!(
+            facade
+                .services()
+                .session_manager()
+                .dependency_work_for_resource("provider:cli-blocking")
+                .await
+                .expect("provider dependency should be readable")
+                .is_none(),
+            "completed provider work must clear its unresolved dependency"
         );
         facade.shutdown().await.expect("facade should shut down");
     }

@@ -70,6 +70,44 @@ async fn partial_frame_survives_a_read_timeout() {
 }
 
 #[tokio::test]
+async fn timed_out_read_does_not_keep_a_detached_reader() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (prefix_tx, prefix_rx) = oneshot::channel();
+    let (remainder_tx, remainder_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(&9_u32.to_be_bytes()).await.unwrap();
+        stream.write_all(b"te").await.unwrap();
+        prefix_tx.send(()).unwrap();
+        remainder_rx.await.unwrap();
+        stream.write_all(b"lemetry").await.unwrap();
+    });
+    let mut device = TcpDevice::new(TcpDeviceConfig {
+        addr,
+        name: "robot".to_string(),
+    });
+    device.connect().await.unwrap();
+    assert_eq!(
+        device.local_work_lifetime(),
+        claw_api::ToolLocalWorkLifetime::FutureOwnsWork
+    );
+    prefix_rx.await.unwrap();
+    let timeout = Duration::from_millis(50);
+    assert!(matches!(
+        device.read(timeout).await,
+        Err(DeviceError::TimedOut(value)) if value == timeout
+    ));
+    remainder_tx.send(()).unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(2), device.read(Duration::from_secs(1)))
+        .await
+        .expect("the timed-out reader must not retain the stream")
+        .unwrap();
+    assert_eq!(message.payload, b"telemetry");
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn maximum_read_timeout_does_not_overflow_the_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

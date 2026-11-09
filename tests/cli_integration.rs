@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    process::Stdio,
+    process::{Child, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
 };
 
 static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
@@ -291,23 +293,111 @@ fn spawn_fake_ollama(reply: &'static str) -> String {
     base_url
 }
 
-/// Drive one `claw chat` session against a local fake provider.
-///
-/// Covers the whole CLI chat path the integration suite was missing: start,
-/// token rendering, durable terminal state, acknowledgement, and a clean
-/// shutdown. The durable run must reach a terminal state before the process
-/// exits, which is exactly what the `Cancelling`-as-terminal bug broke.
-#[test]
 #[cfg(feature = "cloud-providers")]
-fn test_claw_chat_renders_a_response_and_settles_the_durable_run() {
-    let base_url = spawn_fake_ollama("answer from the fake provider");
-    let root = std::env::temp_dir().join(format!(
-        "claw-cli-chat-{}-{}",
-        std::process::id(),
-        NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&root).expect("create isolated CLI runtime directory");
+struct ChatChild(Child);
 
+#[cfg(feature = "cloud-providers")]
+impl Drop for ChatChild {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+        }
+    }
+}
+
+#[cfg(feature = "cloud-providers")]
+fn capture_chat_output<R: Read + Send + 'static>(
+    reader: R,
+) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    const MAX_OUTPUT: usize = 64 * 1024;
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = reader.take((MAX_OUTPUT + 1) as u64).read_to_end(&mut bytes);
+        let result = result.and_then(|_| {
+            if bytes.len() > MAX_OUTPUT {
+                Err(std::io::Error::other("chat output exceeded 64 KiB"))
+            } else {
+                Ok(bytes)
+            }
+        });
+        let _ = send.send(result);
+    });
+    receive
+}
+
+#[cfg(feature = "cloud-providers")]
+fn bounded_chat_output(child: &mut ChatChild) -> Output {
+    let stdout = capture_chat_output(child.0.stdout.take().expect("chat stdout is piped"));
+    let stderr = capture_chat_output(child.0.stderr.take().expect("chat stderr is piped"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("poll chat child") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let pid = child.0.id();
+            child.0.kill().expect("terminate timed-out chat child");
+            let reap_deadline = Instant::now() + Duration::from_secs(5);
+            while child.0.try_wait().expect("poll terminated child").is_none() {
+                assert!(
+                    Instant::now() < reap_deadline,
+                    "chat child {pid} did not exit after termination"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("chat child {pid} exceeded the 20-second deadline and was terminated");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = stdout
+        .recv_timeout(Duration::from_secs(5))
+        .expect("chat stdout did not close")
+        .expect("capture bounded chat stdout");
+    let stderr = stderr
+        .recv_timeout(Duration::from_secs(5))
+        .expect("chat stderr did not close")
+        .expect("capture bounded chat stderr");
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+#[cfg(feature = "cloud-providers")]
+fn run_chat_with_input(input: &[u8]) -> Output {
+    let directory = tempfile::Builder::new()
+        .prefix("claw-cli-chat-")
+        .tempdir()
+        .expect("create isolated CLI runtime directory");
+    let root = directory.path().to_path_buf();
+
+    let global = claw_config::Config::standard_paths(&root).global;
+    assert!(
+        !global.try_exists().expect("check global config presence"),
+        "chat test requires an isolated global configuration directory"
+    );
+    if let Some(parent) = global.parent() {
+        match std::fs::read_dir(parent) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.expect("inspect global config backup candidate");
+                    assert!(
+                        !entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".config.toml.claw-backup-"),
+                        "chat test requires no global config backups"
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("cannot verify global config backups: {error}"),
+        }
+    }
+
+    let base_url = spawn_fake_ollama("answer from the fake provider");
     let mut config = claw_config::Config::default();
     config.workspace.root = root.clone();
     config.workspace.memory_dir = root.join("runtime");
@@ -315,12 +405,30 @@ fn test_claw_chat_renders_a_response_and_settles_the_durable_run() {
     config.workspace.temp_dir = root.join("temp");
     config.memory.path = root.join("long-term.sqlite3");
     config.agent.model = "fake-model".to_string();
-    // Non-streaming keeps the fake provider protocol to one JSON response.
     config.agent.stream = false;
-    // `Config::default()` leaves `providers.ollama` unset, and the provider
-    // factory refuses a non-`claude*`/`gpt*` model without it.
+    config.security.allowed_commands.clear();
+    config.security.policy_mode = "read_only".to_string();
+    config.extensions.skills.clear();
+    for provider in [
+        &mut config.providers.anthropic,
+        &mut config.providers.openai,
+        &mut config.providers.google,
+        &mut config.providers.azure,
+        &mut config.providers.groq,
+        &mut config.providers.deepseek,
+        &mut config.providers.together,
+        &mut config.providers.fireworks,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        provider.api_key = Some("dummy-local-only".to_string());
+        provider.base_url = Some(base_url.clone());
+        provider.enabled = false;
+    }
+    config.providers.custom.clear();
     config.providers.ollama = Some(claw_config::OllamaProviderConfig {
-        api_key: None,
+        api_key: Some("dummy-local-only".to_string()),
         base_url: Some(base_url),
         model: "fake-model".to_string(),
         enabled: true,
@@ -331,24 +439,35 @@ fn test_claw_chat_renders_a_response_and_settles_the_durable_run() {
         .save(&root.join("config.toml"))
         .expect("write isolated CLI configuration");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claw"))
-        .current_dir(&root)
-        .args(["chat"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn claw chat");
-
+    let mut child = ChatChild(
+        Command::new(env!("CARGO_BIN_EXE_claw"))
+            .current_dir(&root)
+            .args(["chat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn claw chat"),
+    );
     child
+        .0
         .stdin
         .as_mut()
         .expect("chat stdin is piped")
-        .write_all(b"hello\nexit\n")
+        .write_all(input)
         .expect("write chat input");
-    drop(child.stdin.take());
+    drop(child.0.stdin.take());
+    bounded_chat_output(&mut child)
+}
 
-    let output = child.wait_with_output().expect("claw chat should exit");
+/// Drive one `claw chat` session against a local fake provider.
+///
+/// Checks response rendering, runtime errors, and clean shutdown. The
+/// RuntimeServices contract tests cover durable acknowledgement separately.
+#[test]
+#[cfg(feature = "cloud-providers")]
+fn test_claw_chat_renders_a_response_and_settles_the_durable_run() {
+    let output = run_chat_with_input(b"hello\nquit\n");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -361,15 +480,32 @@ fn test_claw_chat_renders_a_response_and_settles_the_durable_run() {
         "the assistant response must be rendered\nstdout: {stdout}\nstderr: {stderr}"
     );
     assert!(
+        !stderr.contains("[Chat error:"),
+        "chat should not report a run or acknowledgement error\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
         stdout.contains("Goodbye!"),
         "the session must exit through the normal shutdown path\nstdout: {stdout}"
     );
-    // A completed run must be acknowledged, not left pending. An unacked
-    // terminal run would resurface as a startup reconcile prompt next time.
+    // This checks for a recovery prompt on startup, before the new turn.
     assert!(
         !stdout.contains("durable CLI run"),
-        "a finished chat turn must not leave a run needing startup recovery\nstdout: {stdout}"
+        "chat should not start with a pending durable run\nstdout: {stdout}"
     );
+}
 
-    std::fs::remove_dir_all(&root).ok();
+#[test]
+#[cfg(feature = "cloud-providers")]
+fn test_claw_chat_exits_cleanly_on_stdin_eof() {
+    let output = run_chat_with_input(b"");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "chat should exit on EOF\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("Goodbye!"),
+        "EOF should use the normal shutdown path\nstdout: {stdout}"
+    );
 }

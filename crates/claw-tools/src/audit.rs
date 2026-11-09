@@ -10,10 +10,11 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
+use claw_api::storage_budget::{StorageClass, StorageDemand, StorageLimiter, StorageReservation};
 use claw_api::{ClawError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -78,6 +79,8 @@ struct AuditState {
     segment_first_hash: Option<String>,
     failed: Option<String>,
     bytes: u64,
+    pending_commit: Option<Box<dyn StorageReservation>>,
+    settling: bool,
 }
 
 /// 审计日志记录器
@@ -89,6 +92,7 @@ struct AuditState {
 pub struct AuditLogger {
     state: Mutex<AuditState>,
     log_path: PathBuf,
+    limiter: Option<Arc<dyn StorageLimiter>>,
 }
 
 impl AuditLogger {
@@ -101,6 +105,22 @@ impl AuditLogger {
     ///
     /// Returns an error if the log cannot be opened or its existing chain is invalid.
     pub fn new(log_path: PathBuf) -> Result<Self> {
+        Self::new_inner(log_path, None)
+    }
+
+    /// Open the audit chain using the shared logs and audit storage limit.
+    pub fn new_with_limiter(log_path: PathBuf, limiter: Arc<dyn StorageLimiter>) -> Result<Self> {
+        let bytes = audit_manifest_growth_bound(&log_path)?;
+        let mut reservation = limiter.reserve_blocking(&[StorageDemand {
+            class: StorageClass::LogsAndAudit,
+            bytes,
+        }])?;
+        let logger = Self::new_inner(log_path, Some(limiter))?;
+        reservation.commit_blocking()?;
+        Ok(logger)
+    }
+
+    fn new_inner(log_path: PathBuf, limiter: Option<Arc<dyn StorageLimiter>>) -> Result<Self> {
         if let Some(parent) = log_path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
                 ClawError::Io(format!("无法创建审计日志目录: {}: {e}", parent.display()))
@@ -219,8 +239,11 @@ impl AuditLogger {
                 segment_first_hash: (bytes > 0).then_some(segment_prev_hash),
                 failed: None,
                 bytes,
+                pending_commit: None,
+                settling: false,
             }),
             log_path,
+            limiter,
         };
         if legacy_head.is_some() {
             let state = logger
@@ -251,6 +274,27 @@ impl AuditLogger {
             .state
             .lock()
             .map_err(|e| ClawError::Internal(format!("获取审计日志锁失败: {e}")))?;
+        if state.settling {
+            return Err(ClawError::Busy {
+                scope: "audit_storage_settlement".to_string(),
+                limit: 1,
+                active: 1,
+            });
+        }
+        if let Some(mut reservation) = state.pending_commit.take() {
+            state.settling = true;
+            drop(state);
+            let result = reservation.commit_blocking();
+            state = self
+                .state
+                .lock()
+                .map_err(|e| ClawError::Internal(format!("获取审计日志锁失败: {e}")))?;
+            state.settling = false;
+            if let Err(error) = result {
+                state.pending_commit = Some(reservation);
+                return Err(error);
+            }
+        }
         if let Some(reason) = &state.failed {
             return Err(ClawError::Io(format!(
                 "审计日志记录器已进入失败状态: {reason}"
@@ -282,6 +326,17 @@ impl AuditLogger {
             state.failed = Some(reason.clone());
             return Err(ClawError::Io(reason));
         }
+        let mut reservation = match &self.limiter {
+            Some(limiter) => {
+                let bytes =
+                    record_bytes.saturating_add(audit_manifest_growth_bound(&self.log_path)?);
+                Some(limiter.reserve_blocking(&[StorageDemand {
+                    class: StorageClass::LogsAndAudit,
+                    bytes,
+                }])?)
+            }
+            None => None,
+        };
         if state.bytes.saturating_add(record_bytes) > SEGMENT_MAX_BYTES {
             if let Err(error) = rotate_segment(&mut state, &self.log_path) {
                 let reason = format!("审计日志分段失败: {error}");
@@ -330,6 +385,20 @@ impl AuditLogger {
             state.failed = Some(reason.clone());
             return Err(ClawError::Io(reason));
         }
+        if let Some(mut reservation) = reservation.take() {
+            state.settling = true;
+            drop(state);
+            let result = reservation.commit_blocking();
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|e| ClawError::Internal(format!("获取审计日志锁失败: {e}")))?;
+            state.settling = false;
+            if let Err(error) = result {
+                state.pending_commit = Some(reservation);
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
@@ -373,6 +442,46 @@ struct AuditManifestSegment {
     head_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tail_hash: Option<String>,
+}
+
+// A rotation can publish one manifest and then publish another after the
+// append. Account for both temporary payloads, including escaped filenames,
+// timestamps, sizes and hashes, before either write begins.
+fn audit_manifest_growth_bound(log_path: &Path) -> Result<u64> {
+    fn segment_bound(name: &str) -> Result<u64> {
+        let encoded = serde_json::to_vec(name)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        Ok(u64::try_from(encoded.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(512))
+    }
+
+    let parent = log_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let prefix = segment_prefix(log_path);
+    let mut bound = 2_048_u64;
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(ClawError::Io(format!("inspect audit segments: {error}"))),
+    };
+    if let Some(entries) = entries {
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| ClawError::Io(format!("inspect audit segment: {error}")))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(&prefix) && name.ends_with(".jsonl") {
+                bound = bound.saturating_add(segment_bound(name)?);
+            }
+        }
+    }
+    bound = bound.saturating_add(segment_bound(&current_segment_name(log_path))?);
+    let next = format!("{prefix}{}-{}.jsonl", u128::MAX, u32::MAX);
+    bound = bound.saturating_add(segment_bound(&next)?);
+    Ok(bound.saturating_mul(2))
 }
 
 fn manifest_path(log_path: &Path) -> PathBuf {
@@ -1071,7 +1180,70 @@ pub fn hash_input(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tempfile::{NamedTempFile, tempdir};
+
+    #[derive(Default)]
+    struct SettlementState {
+        fail_next_commit: AtomicBool,
+        unfinished_drops: AtomicUsize,
+        release_calls: AtomicUsize,
+    }
+
+    #[derive(Default)]
+    struct SettlementLimiter(Arc<SettlementState>);
+
+    struct SettlementReservation {
+        state: Arc<SettlementState>,
+        finished: bool,
+    }
+
+    impl Drop for SettlementReservation {
+        fn drop(&mut self) {
+            if !self.finished {
+                self.state.unfinished_drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageReservation for SettlementReservation {
+        async fn commit(&mut self) -> Result<()> {
+            self.commit_blocking()
+        }
+        async fn release(&mut self) -> Result<()> {
+            self.release_blocking()
+        }
+        fn commit_blocking(&mut self) -> Result<()> {
+            if self.state.fail_next_commit.swap(false, Ordering::SeqCst) {
+                return Err(ClawError::Busy {
+                    scope: "test_storage".to_string(),
+                    limit: 1,
+                    active: 1,
+                });
+            }
+            self.finished = true;
+            Ok(())
+        }
+        fn release_blocking(&mut self) -> Result<()> {
+            self.state.release_calls.fetch_add(1, Ordering::SeqCst);
+            self.finished = true;
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageLimiter for SettlementLimiter {
+        async fn reserve(&self, demands: &[StorageDemand]) -> Result<Box<dyn StorageReservation>> {
+            self.reserve_blocking(demands)
+        }
+        fn reserve_blocking(&self, _: &[StorageDemand]) -> Result<Box<dyn StorageReservation>> {
+            Ok(Box::new(SettlementReservation {
+                state: Arc::clone(&self.0),
+                finished: false,
+            }))
+        }
+    }
 
     fn entry(action: &str) -> AuditEntry {
         AuditEntry {
@@ -1083,6 +1255,34 @@ mod tests {
             duration_ms: 10,
             error: None,
         }
+    }
+
+    #[test]
+    fn pending_audit_settlement_retries_without_rewriting_record() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("audit.jsonl");
+        let limiter = Arc::new(SettlementLimiter::default());
+        let logger = AuditLogger::new_with_limiter(path.clone(), limiter.clone()).unwrap();
+        limiter.0.fail_next_commit.store(true, Ordering::SeqCst);
+        assert!(logger.log(&entry("first")).is_err());
+        assert_eq!(limiter.0.unfinished_drops.load(Ordering::SeqCst), 0);
+        logger.log(&entry("second")).unwrap();
+        assert_eq!(limiter.0.unfinished_drops.load(Ordering::SeqCst), 0);
+        let records = fs::read_to_string(path).unwrap();
+        assert_eq!(records.lines().count(), 2);
+        assert_eq!(records.matches("\"action\":\"first\"").count(), 1);
+    }
+
+    #[test]
+    fn audit_initialization_reports_failed_settlement_without_releasing_it() {
+        let directory = tempdir().unwrap();
+        let limiter = Arc::new(SettlementLimiter::default());
+        limiter.0.fail_next_commit.store(true, Ordering::SeqCst);
+        let result =
+            AuditLogger::new_with_limiter(directory.path().join("audit.jsonl"), limiter.clone());
+        assert!(result.is_err());
+        assert_eq!(limiter.0.release_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(limiter.0.unfinished_drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]

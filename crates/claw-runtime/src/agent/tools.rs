@@ -2,6 +2,7 @@
 
 use crate::execution::ExecutionKernel;
 use crate::{GraphCommand, GraphOutcome, GraphRunner, Interrupt};
+use claw_api::budget::{ResourceLimits, TaskBudget};
 use claw_api::{Action, ClawError};
 #[cfg(test)]
 use claw_api::{ExecutionRequest, ExecutionState};
@@ -115,13 +116,20 @@ impl Agent {
                 self.tool_profile.id
             )));
         }
-        let result = Self::execute_tool_with_runtime(
+        let budget = match &self.task_budget {
+            Some(budget) => budget.clone(),
+            None => TaskBudget::new(ResourceLimits::default(), std::time::Instant::now())
+                .map_err(|error| ClawError::ResourceLimit(error.to_string()))?,
+        };
+        let result = Self::execute_tool_with_runtime_and_budget(
             &self.kernel,
             self.graph_runner.as_ref(),
             self.visible_tool_names.as_ref(),
             &format!("scheduled-{operation_id}"),
             &tool_call,
             self.snapshot_fingerprint.as_deref(),
+            None,
+            budget,
         )
         .await?;
         if result.starts_with("Tool not found:")
@@ -189,14 +197,17 @@ impl Agent {
         }
     }
 
-    /// Execute a provider tool call through the agent's single graph path.
-    pub(super) async fn execute_tool_with_runtime(
+    /// Execute the same graph path while sharing the trusted parent budget.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn execute_tool_with_runtime_and_budget(
         kernel: &ExecutionKernel,
         graph_runner: &GraphRunner,
         visible_tool_names: &std::collections::BTreeSet<String>,
         trace_id: &str,
         tool_call: &claw_api::ToolCall,
         snapshot_fingerprint: Option<&str>,
+        owner: Option<crate::GraphOwner>,
+        budget: TaskBudget,
     ) -> Result<String, ClawError> {
         let tool_name = &tool_call.function.name;
         if kernel.get_tool(tool_name).is_some() && !visible_tool_names.contains(tool_name) {
@@ -232,7 +243,10 @@ impl Agent {
                 action,
             },
         };
-        match graph_runner.command(command).await {
+        match graph_runner
+            .command_with_owner_and_budget(command, owner, budget)
+            .await
+        {
             GraphOutcome::Completed(result) => Ok(result.output),
             GraphOutcome::Recovered(output) => Ok(output),
             GraphOutcome::Interrupted(interrupt) => Err(Self::interrupt_error(run_id, interrupt)),
@@ -260,22 +274,24 @@ impl Agent {
                 "confirmation recovery requires a durable agent runtime".to_string(),
             ));
         }
+        let budget = self.task_budget.clone().ok_or_else(|| {
+            ClawError::ResourceLimit("confirmation has no trusted parent task budget".to_string())
+        })?;
         let graph_runner = self.graph_runner.as_ref();
-        let outcome = if approved {
-            graph_runner
-                .command(GraphCommand::Resume {
-                    run_id: run_id.to_string(),
-                    approved: true,
-                })
-                .await
+        let command = if approved {
+            GraphCommand::Resume {
+                run_id: run_id.to_string(),
+                approved: true,
+            }
         } else {
-            graph_runner
-                .command(GraphCommand::Cancel {
-                    run_id: run_id.to_string(),
-                    reason: "user rejected confirmation".to_string(),
-                })
-                .await
+            GraphCommand::Cancel {
+                run_id: run_id.to_string(),
+                reason: "user rejected confirmation".to_string(),
+            }
         };
+        let outcome = graph_runner
+            .command_with_owner_and_budget(command, self.graph_owner.clone(), budget)
+            .await;
         match outcome {
             GraphOutcome::Completed(_) | GraphOutcome::Recovered(_) | GraphOutcome::Cancelled => {
                 Ok(())

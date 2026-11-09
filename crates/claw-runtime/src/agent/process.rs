@@ -28,7 +28,9 @@
 //! ```
 
 use claw_api::{
-    ClawError, ContentPart, MemoryMetadata, Message, Role, RunBudgetExceeded, StepEvent, ToolCall,
+    BudgetError, BudgetPhase, ChatRequest, ClawError, ContentPart, MemoryMetadata, Message,
+    ProviderRequestContext, ResourceLimits, Response, Role, RunBudgetExceeded, StepEvent,
+    TaskBudget, ToolCall, WorkReservation,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -47,6 +49,101 @@ pub(super) const MIN_PROVIDER_HEADROOM_TOKENS: usize = 256;
 pub(super) const PROVIDER_HEADROOM_DIVISOR: usize = 20;
 pub(super) const TOOL_DEFINITION_PROTOCOL_OVERHEAD_TOKENS: usize = 32;
 
+pub(super) fn budget_error(error: BudgetError) -> ClawError {
+    match error {
+        BudgetError::Exceeded(error) => ClawError::RunBudgetExceeded(error),
+        BudgetError::Cancelled => ClawError::Agent("run cancelled".to_string()),
+        other => ClawError::ResourceLimit(other.to_string()),
+    }
+}
+
+type DependencyRecord = (Arc<crate::SessionManager>, crate::GraphOwner, String);
+
+/// Marks detached work as retained even if its caller future is dropped.
+struct ProviderWait {
+    work: WorkReservation,
+    dependency: Option<DependencyRecord>,
+    finished: bool,
+}
+
+impl Drop for ProviderWait {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.work.mark_retained();
+        if let (Some((ledger, owner, call_id)), Ok(handle)) = (
+            self.dependency.clone(),
+            tokio::runtime::Handle::try_current(),
+        ) {
+            let work = self.work.clone();
+            handle.spawn(async move {
+                // Prepared already blocks this resource if this write fails.
+                let _ = ledger
+                    .mark_dependency_uncertain_for_owner(&owner, &call_id, work)
+                    .await;
+            });
+        }
+    }
+}
+
+struct LimitedSize {
+    size: usize,
+    limit: usize,
+}
+
+impl std::io::Write for LimitedSize {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.size = self
+            .size
+            .checked_add(buf.len())
+            .ok_or_else(|| std::io::Error::other("serialized item exceeds byte limit"))?;
+        if self.size > self.limit {
+            return Err(std::io::Error::other("serialized item exceeds byte limit"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_size<T: serde::Serialize>(value: &T, limit: usize) -> Result<usize, ClawError> {
+    let mut writer = LimitedSize { size: 0, limit };
+    serde_json::to_writer(&mut writer, value)
+        .map_err(|error| ClawError::ResourceLimit(error.to_string()))?;
+    Ok(writer.size)
+}
+
+struct PreparedProvider {
+    context: ProviderRequestContext,
+    dependency: Option<DependencyRecord>,
+    work: WorkReservation,
+    _request_bytes: claw_api::ByteReservation,
+    _response_bytes: claw_api::ByteReservation,
+}
+
+async fn finish_dependency(
+    record: &Option<DependencyRecord>,
+    complete: bool,
+    work: &WorkReservation,
+) -> Result<(), ClawError> {
+    if let Some((ledger, owner, call_id)) = record {
+        if complete {
+            ledger
+                .complete_dependency_work_for_owner(owner, call_id, work.clone())
+                .await
+        } else {
+            ledger
+                .mark_dependency_uncertain_for_owner(owner, call_id, work.clone())
+                .await
+        }
+    } else {
+        Ok(())
+    }
+}
+
 struct CompletionInput<'a> {
     trace_id: &'a str,
     message: &'a str,
@@ -60,6 +157,304 @@ struct CompletionInput<'a> {
 }
 
 impl Agent {
+    fn task_budget_for_trace(
+        &mut self,
+        trace_id: &str,
+        resumed: bool,
+        received_at: Instant,
+    ) -> Result<TaskBudget, ClawError> {
+        let different_implicit_trace = self
+            .implicit_budget_trace
+            .as_deref()
+            .is_some_and(|previous| previous != trace_id);
+        if resumed && (self.task_budget.is_none() || different_implicit_trace) {
+            return Err(ClawError::Execution(
+                "durable continuation requires the original task budget".to_string(),
+            ));
+        }
+        if self.task_budget.is_none() || different_implicit_trace {
+            let budget =
+                TaskBudget::new(ResourceLimits::default(), received_at).map_err(budget_error)?;
+            self.task_budget = Some(budget);
+            self.implicit_budget_trace = Some(trace_id.to_string());
+        }
+        self.task_budget
+            .clone()
+            .ok_or_else(|| ClawError::Execution("provider call requires a task budget".to_string()))
+    }
+
+    async fn admit_task_budget(
+        &self,
+        budget: &TaskBudget,
+    ) -> Result<Option<Arc<crate::budget::ActivePermit>>, ClawError> {
+        if budget.active_work() != 0 {
+            return Err(ClawError::ResourceLimit(
+                "previous task work is still active".to_string(),
+            ));
+        }
+        self.kernel
+            .ensure_admission(budget, BudgetPhase::Ordinary)
+            .await
+    }
+
+    async fn prepare_provider(
+        &self,
+        trace_id: &str,
+        request: &mut ChatRequest,
+        budget: &TaskBudget,
+    ) -> Result<PreparedProvider, ClawError> {
+        if self.config.embedded && !self.provider.supports_bounded_io() {
+            return Err(ClawError::Provider(
+                "unavailable: provider does not enforce request and response content limits"
+                    .to_string(),
+            ));
+        }
+        let start = Instant::now();
+        let remaining = budget.remaining(BudgetPhase::Ordinary);
+        if remaining < Duration::from_secs(1) {
+            return Err(ClawError::ResourceLimit(
+                "less than one second remains for a provider call".to_string(),
+            ));
+        }
+        let deadline = start.checked_add(remaining).ok_or_else(|| {
+            ClawError::ResourceLimit("provider deadline is out of range".to_string())
+        })?;
+        let checkpoint = budget.checkpoint().map_err(budget_error)?;
+        let reserved_ms = i64::try_from(checkpoint.limits.recovery_reserved_ms).map_err(|_| {
+            ClawError::ResourceLimit("provider deadline is out of range".to_string())
+        })?;
+        let reserved = chrono::Duration::try_milliseconds(reserved_ms).ok_or_else(|| {
+            ClawError::ResourceLimit("provider deadline is out of range".to_string())
+        })?;
+        let deadline_utc = checkpoint
+            .deadline_utc
+            .checked_sub_signed(reserved)
+            .ok_or_else(|| {
+                ClawError::ResourceLimit("provider deadline is out of range".to_string())
+            })?;
+        let seconds = remaining.as_secs();
+        request.request_timeout_secs = Some(match request.request_timeout_secs {
+            Some(configured) if configured > 0 => configured.min(seconds),
+            _ => seconds,
+        });
+        request.max_retries = Some(0);
+        let max_bytes = checkpoint.limits.max_item_bytes;
+        let request_size = serialized_size(request, max_bytes)?;
+        let request_bytes = budget.reserve_bytes(request_size).map_err(budget_error)?;
+        let response_bytes = budget.reserve_bytes(max_bytes).map_err(budget_error)?;
+        budget.charge_provider().map_err(budget_error)?;
+        let work = budget
+            .try_begin_work(BudgetPhase::Ordinary)
+            .map_err(budget_error)?;
+        let call_id = uuid::Uuid::new_v4().to_string();
+        let dependency = match (&self.request_ledger, &self.graph_owner) {
+            (Some(ledger), Some(owner)) if owner.trace_id == trace_id => {
+                let checkpoint = budget.checkpoint().map_err(budget_error)?;
+                ledger
+                    .update_request_budget_for_owner(owner, &checkpoint, work.clone())
+                    .await?;
+                ledger
+                    .begin_dependency_work_for_owner(
+                        owner,
+                        &call_id,
+                        &self.provider.resource_identity_for(request),
+                        &checkpoint,
+                        work.clone(),
+                    )
+                    .await?;
+                Some((Arc::clone(ledger), owner.clone(), call_id.clone()))
+            }
+            (None, None) if !self.durable_runtime_bound => None,
+            _ => {
+                return Err(ClawError::Execution(
+                    "durable provider work requires its request identity and ledger".to_string(),
+                ));
+            }
+        };
+        if deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(1)
+            || budget.is_cancelled()
+        {
+            finish_dependency(&dependency, false, &work).await?;
+            return Err(ClawError::ResourceLimit(
+                "provider work was cancelled or its deadline is too close".to_string(),
+            ));
+        }
+        Ok(PreparedProvider {
+            context: ProviderRequestContext {
+                call_id,
+                trace_id: trace_id.to_string(),
+                deadline,
+                deadline_utc,
+                max_request_bytes: max_bytes,
+                max_response_bytes: max_bytes,
+            },
+            dependency,
+            work,
+            _request_bytes: request_bytes,
+            _response_bytes: response_bytes,
+        })
+    }
+
+    pub(super) async fn managed_provider_chat(
+        &self,
+        trace_id: &str,
+        mut request: ChatRequest,
+        budget: TaskBudget,
+    ) -> Result<Response, ClawError> {
+        let prepared = self
+            .prepare_provider(trace_id, &mut request, &budget)
+            .await?;
+        let deadline = prepared.context.deadline;
+        let mut wait = ProviderWait {
+            work: prepared.work.clone(),
+            dependency: prepared.dependency.clone(),
+            finished: false,
+        };
+        let provider = Arc::clone(&self.provider);
+        let mut worker = tokio::spawn(async move {
+            let work = prepared.work;
+            let _request_bytes = prepared._request_bytes;
+            let _response_bytes = prepared._response_bytes;
+            let result = provider
+                .chat_with_context(&request, &prepared.context)
+                .await;
+            let finished = finish_dependency(&prepared.dependency, result.is_ok(), &work).await;
+            let response = finished.and(result)?;
+            serialized_size(&response, prepared.context.max_response_bytes)?;
+            Ok::<_, ClawError>(response)
+        });
+        if let Some(slot) = &self.provider_worker_abort
+            && let Ok(mut current) = slot.lock()
+        {
+            *current = Some(worker.abort_handle());
+        }
+        let result = await_provider(
+            self.provider_cancellation.clone(),
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), &mut worker),
+        )
+        .await?
+        .map_err(|_| ClawError::ResourceLimit("provider deadline expired".to_string()))?
+        .map_err(|error| ClawError::Execution(format!("provider task failed: {error}")))?;
+        wait.finished = true;
+        result
+    }
+
+    async fn managed_provider_stream<F>(
+        &self,
+        trace_id: &str,
+        mut request: ChatRequest,
+        budget: TaskBudget,
+        mut on_content: F,
+    ) -> Result<String, ClawError>
+    where
+        F: FnMut(String),
+    {
+        use futures::StreamExt;
+        let prepared = self
+            .prepare_provider(trace_id, &mut request, &budget)
+            .await?;
+        let deadline = prepared.context.deadline;
+        let mut wait = ProviderWait {
+            work: prepared.work.clone(),
+            dependency: prepared.dependency.clone(),
+            finished: false,
+        };
+        let provider = Arc::clone(&self.provider);
+        let (send, mut receive) = tokio::sync::mpsc::channel::<Result<String, ClawError>>(4);
+        let worker = tokio::spawn(async move {
+            let work = prepared.work;
+            let _request_bytes = prepared._request_bytes;
+            let _response_bytes = prepared._response_bytes;
+            let mut stream = match provider
+                .stream_chat_with_context(&request, &prepared.context)
+                .await
+            {
+                Ok(stream) => stream,
+                Err(error) => {
+                    finish_dependency(&prepared.dependency, false, &work).await?;
+                    return Err(error);
+                }
+            };
+            let mut terminal = false;
+            let mut total = 0usize;
+            let mut delivering = true;
+            while let Some(chunk) = stream.next().await {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        finish_dependency(&prepared.dependency, false, &work).await?;
+                        return Err(error);
+                    }
+                };
+                terminal |= chunk.finish_reason.is_some();
+                if delivering
+                    && chunk
+                        .delta
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|calls| !calls.is_empty())
+                {
+                    let _ = send
+                        .send(Err(ClawError::Agent(
+                            "streamed tool calls require the durable non-streaming path"
+                                .to_string(),
+                        )))
+                        .await;
+                    delivering = false;
+                }
+                if let Some(content) = chunk.delta.content {
+                    total = total.saturating_add(content.len());
+                    if delivering && total > prepared.context.max_response_bytes {
+                        let _ = send
+                            .send(Err(ClawError::ResourceLimit(
+                                "streamed response exceeds byte limit".to_string(),
+                            )))
+                            .await;
+                        delivering = false;
+                    } else if delivering
+                        && !content.is_empty()
+                        && send.send(Ok(content)).await.is_err()
+                    {
+                        delivering = false;
+                    }
+                }
+                if terminal {
+                    break;
+                }
+            }
+            finish_dependency(&prepared.dependency, terminal, &work).await?;
+            if terminal {
+                Ok(())
+            } else {
+                Err(ClawError::Provider(
+                    "provider stream ended without a terminal response".to_string(),
+                ))
+            }
+        });
+        let consume = async {
+            let mut response = String::new();
+            while let Some(content) = receive.recv().await {
+                let content = content?;
+                on_content(content.clone());
+                response.push_str(&content);
+            }
+            worker.await.map_err(|error| {
+                ClawError::Execution(format!("provider task failed: {error}"))
+            })??;
+            Ok::<_, ClawError>(response)
+        };
+        let result = await_provider(
+            self.provider_cancellation.clone(),
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), consume),
+        )
+        .await?
+        .map_err(|_| ClawError::ResourceLimit("provider deadline expired".to_string()))?;
+        if result.is_ok() {
+            wait.finished = true;
+        }
+        result
+    }
+
     /// Process a user message.
     ///
     /// Runs the iterative LLM → tool → feedback loop described in the module
@@ -174,6 +569,7 @@ impl Agent {
     {
         use futures::stream::{self, StreamExt};
 
+        let run_started = Instant::now();
         info!("Processing task");
 
         for part in input_parts {
@@ -193,8 +589,6 @@ impl Agent {
 
         let run_budget = self.config.run_budget;
         run_budget.validate().map_err(ClawError::Config)?;
-        let run_started = Instant::now();
-
         let trace_id = trace_id.to_string();
 
         // ── Checkpoint resume ──
@@ -264,6 +658,11 @@ impl Agent {
                 (0, 0, Vec::new(), false)
             };
 
+        let task_budget = self.task_budget_for_trace(&trace_id, resumed, run_started)?;
+        // Keep the same execution slot across all provider and graph steps.
+        // Real workers retain their own copy if the caller stops waiting.
+        let _admission = self.admit_task_budget(&task_budget).await?;
+
         let mut budget_usage = run_budget.usage();
         budget_usage.provider_calls = start_iteration;
         budget_usage.tool_calls = tool_calls_received;
@@ -306,6 +705,7 @@ impl Agent {
 
         // Maybe compress context before processing
         if self.maybe_compress() {
+            task_budget.charge_compaction().map_err(budget_error)?;
             budget_usage.record_compaction(&run_budget)?;
         }
 
@@ -322,24 +722,9 @@ impl Agent {
         // response is checkpointed below.
         if self.config.stream && self.cached_tool_defs.is_empty() && pending_tool_calls.is_empty() {
             budget_usage.consume_provider_call(&run_budget)?;
-            let elapsed_ms = u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let remaining_ms = run_budget.max_duration_ms.saturating_sub(elapsed_ms).max(1);
-            let response = tokio::time::timeout(
-                Duration::from_millis(remaining_ms),
-                self.stream_provider_text(&trace_id, message, start_iteration, on_event),
-            )
-            .await
-            .map_err(|_| {
-                ClawError::RunBudgetExceeded(RunBudgetExceeded {
-                    dimension: claw_api::RunBudgetDimension::Duration,
-                    limit: run_budget.max_duration_ms,
-                    used: run_started
-                        .elapsed()
-                        .as_millis()
-                        .try_into()
-                        .unwrap_or(u64::MAX),
-                })
-            })??;
+            let response = self
+                .stream_provider_text(&trace_id, message, start_iteration, on_event)
+                .await?;
             return self
                 .complete_text_response(
                     CompletionInput {
@@ -390,32 +775,10 @@ impl Agent {
                 }
 
                 let request = self.build_request()?;
-                let elapsed_ms =
-                    u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let remaining_ms = run_budget.max_duration_ms.saturating_sub(elapsed_ms).max(1);
-                let response = await_provider(
-                    self.provider_cancellation.clone(),
-                    tokio::time::timeout(
-                        Duration::from_millis(remaining_ms),
-                        self.provider.chat(&request),
-                    ),
-                )
-                .await?
-                .map_err(|_| {
-                    ClawError::RunBudgetExceeded(RunBudgetExceeded {
-                        dimension: claw_api::RunBudgetDimension::Duration,
-                        limit: run_budget.max_duration_ms,
-                        used: run_started
-                            .elapsed()
-                            .as_millis()
-                            .try_into()
-                            .unwrap_or(u64::MAX),
-                    })
-                })?
-                .map_err(|error| {
-                    error!("Provider call failed: {error}");
-                    ClawError::Agent(error.to_string())
-                })?;
+                let response = self
+                    .managed_provider_chat(&trace_id, request, task_budget.clone())
+                    .await;
+                let response = response?;
 
                 match response.tool_calls {
                     Some(tool_calls) if !tool_calls.is_empty() => {
@@ -488,12 +851,16 @@ impl Agent {
             let graph_runner = self.graph_runner.clone();
             let visible_tool_names = self.visible_tool_names.clone();
             let snapshot_fingerprint = self.snapshot_fingerprint.clone();
+            let graph_owner = self.graph_owner.clone();
+            let task_budget = task_budget.clone();
             let tool_results = stream::iter(tool_calls)
                 .map(|tool_call| {
                     let kernel = kernel.clone();
                     let graph_runner = graph_runner.clone();
                     let visible_tool_names = visible_tool_names.clone();
                     let snapshot_fingerprint = snapshot_fingerprint.clone();
+                    let graph_owner = graph_owner.clone();
+                    let task_budget = task_budget.clone();
                     let trace_id = trace_id.clone();
                     async move {
                         let tool_span = tracing::debug_span!(
@@ -504,13 +871,15 @@ impl Agent {
                         let _guard = tool_span.enter();
                         drop(_guard);
                         let started = std::time::Instant::now();
-                        let result = Self::execute_tool_with_runtime(
+                        let result = Self::execute_tool_with_runtime_and_budget(
                             &kernel,
                             graph_runner.as_ref(),
                             visible_tool_names.as_ref(),
                             &trace_id,
                             &tool_call,
                             snapshot_fingerprint.as_deref(),
+                            graph_owner,
+                            task_budget,
                         )
                         .await;
                         let duration_ms =
@@ -598,6 +967,7 @@ impl Agent {
 
             pending_tool_calls.clear();
             if self.maybe_compress() {
+                task_budget.charge_compaction().map_err(budget_error)?;
                 budget_usage.record_compaction(&run_budget)?;
             }
             let evicted = self.context.compress_to_fit();
@@ -643,8 +1013,6 @@ impl Agent {
     where
         F: FnMut(StepEvent),
     {
-        use futures::StreamExt;
-
         if let Err(error) = self
             .save_agent_checkpoint(trace_id, message, iteration, 0, &[])
             .await
@@ -655,41 +1023,17 @@ impl Agent {
         let mut request = self.build_request()?;
         request.tools = None;
         request.stream = Some(true);
-        let mut stream = await_provider(
-            self.provider_cancellation.clone(),
-            self.provider.stream_chat(&request),
-        )
-        .await?
-        .map_err(|error| ClawError::Agent(error.to_string()))?;
-        let mut response = String::new();
-        while let Some(chunk) =
-            await_provider(self.provider_cancellation.clone(), stream.next()).await?
-        {
-            let chunk = chunk.map_err(|error| ClawError::Agent(error.to_string()))?;
-            if chunk
-                .delta
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| !calls.is_empty())
-            {
-                self.clear_checkpoint(trace_id).await;
-                return Err(ClawError::Agent(
-                    "provider returned tool calls while no durable streamed tool contract is active"
-                        .to_string(),
-                ));
-            }
-            if let Some(content) = chunk.delta.content
-                && !content.is_empty()
-            {
-                on_event(StepEvent::TextDelta {
-                    trace_id: trace_id.to_string(),
-                    content: content.clone(),
-                    at: chrono::Utc::now(),
-                });
-                response.push_str(&content);
-            }
-        }
-        Ok(response)
+        let budget = self.task_budget.clone().ok_or_else(|| {
+            ClawError::Execution("provider call requires a task budget".to_string())
+        })?;
+        self.managed_provider_stream(trace_id, request, budget, |content| {
+            on_event(StepEvent::TextDelta {
+                trace_id: trace_id.to_string(),
+                content,
+                at: chrono::Utc::now(),
+            });
+        })
+        .await
     }
 
     /// Apply the single durable terminal boundary shared by streamed and
@@ -788,7 +1132,12 @@ impl Agent {
         // an explicit human decision. Pending candidates stay excluded from
         // memory recall.
         let candidate_reference = self
-            .store_memory(input.message, &final_content, learning_candidate.as_ref())
+            .store_memory(
+                input.trace_id,
+                input.message,
+                &final_content,
+                learning_candidate.as_ref(),
+            )
             .await
             .map(|memory_id| format!("memory:{memory_id}"));
         on_ecc(ecc, candidate_reference);
@@ -1086,26 +1435,32 @@ impl Agent {
         } else {
             AgentCheckpointPhase::ToolsPending
         };
-        manager
-            .save(&AgentCheckpoint {
-                version: AGENT_CHECKPOINT_VERSION,
-                trace_id: trace_id.to_string(),
-                user_message: user_message.to_string(),
-                input_parts: self
-                    .pending_input_parts
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_default(),
-                messages: self.context.messages(),
-                iteration,
-                tool_calls_received,
-                phase,
-                pending_tool_calls: pending_tool_calls.to_vec(),
-                final_response: None,
-                saved_at: chrono::Utc::now().to_rfc3339(),
-                estimated_tokens: self.context.estimated_tokens(),
-            })
-            .await
+        let checkpoint = AgentCheckpoint {
+            version: AGENT_CHECKPOINT_VERSION,
+            trace_id: trace_id.to_string(),
+            user_message: user_message.to_string(),
+            input_parts: self
+                .pending_input_parts
+                .as_deref()
+                .cloned()
+                .unwrap_or_default(),
+            messages: self.context.messages(),
+            iteration,
+            tool_calls_received,
+            phase,
+            pending_tool_calls: pending_tool_calls.to_vec(),
+            final_response: None,
+            saved_at: chrono::Utc::now().to_rfc3339(),
+            estimated_tokens: self.context.estimated_tokens(),
+        };
+        match &self.task_budget {
+            Some(budget) => {
+                manager
+                    .save_for_request(&checkpoint, budget, self.provider_cancellation.clone())
+                    .await
+            }
+            None => manager.save(&checkpoint).await,
+        }
     }
 
     async fn save_completed_checkpoint(
@@ -1119,26 +1474,32 @@ impl Agent {
         let Some(manager) = &self.checkpoint_manager else {
             return Ok(());
         };
-        manager
-            .save(&AgentCheckpoint {
-                version: AGENT_CHECKPOINT_VERSION,
-                trace_id: trace_id.to_string(),
-                user_message: user_message.to_string(),
-                input_parts: self
-                    .pending_input_parts
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_default(),
-                messages: self.context.messages(),
-                iteration,
-                tool_calls_received,
-                phase: AgentCheckpointPhase::Completed,
-                pending_tool_calls: Vec::new(),
-                final_response: Some(final_response.to_string()),
-                saved_at: chrono::Utc::now().to_rfc3339(),
-                estimated_tokens: self.context.estimated_tokens(),
-            })
-            .await
+        let checkpoint = AgentCheckpoint {
+            version: AGENT_CHECKPOINT_VERSION,
+            trace_id: trace_id.to_string(),
+            user_message: user_message.to_string(),
+            input_parts: self
+                .pending_input_parts
+                .as_deref()
+                .cloned()
+                .unwrap_or_default(),
+            messages: self.context.messages(),
+            iteration,
+            tool_calls_received,
+            phase: AgentCheckpointPhase::Completed,
+            pending_tool_calls: Vec::new(),
+            final_response: Some(final_response.to_string()),
+            saved_at: chrono::Utc::now().to_rfc3339(),
+            estimated_tokens: self.context.estimated_tokens(),
+        };
+        match &self.task_budget {
+            Some(budget) => {
+                manager
+                    .save_for_request(&checkpoint, budget, self.provider_cancellation.clone())
+                    .await
+            }
+            None => manager.save(&checkpoint).await,
+        }
     }
 
     /// Acknowledge that a terminal response has reached the host boundary.
@@ -1165,12 +1526,82 @@ impl Agent {
     /// Store a conversation summary in memory
     async fn store_memory(
         &self,
+        trace_id: &str,
         user_message: &str,
         assistant_response: &str,
         learning_candidate: Option<&LearningCandidate>,
     ) -> Option<String> {
         let Some(memory) = &self.memory else {
             return None;
+        };
+        match memory.capacity_status().await {
+            Ok(Some(status)) if !status.can_add => {
+                if let Some(count) = memory.record_capacity_skip()
+                    && count.is_power_of_two()
+                {
+                    warn!(
+                        skipped = count,
+                        "Automatic memory saves skipped because capacity is full"
+                    );
+                }
+                return None;
+            }
+            Err(error) => {
+                warn!(%error, "Could not check memory capacity");
+                return None;
+            }
+            _ => {}
+        }
+        let request_bound = match (&self.request_ledger, &self.graph_owner) {
+            (Some(_), Some(owner)) if owner.trace_id == trace_id => true,
+            (None, None) if !self.durable_runtime_bound => false,
+            _ => {
+                warn!("Automatic memory save has no matching durable request identity");
+                return None;
+            }
+        };
+        let work = if request_bound {
+            let Some(budget) = &self.task_budget else {
+                warn!("Automatic memory save has no request work budget");
+                return None;
+            };
+            let content_bytes = "User: "
+                .len()
+                .checked_add(user_message.len())
+                .and_then(|size| size.checked_add("\nAssistant: ".len()))
+                .and_then(|size| size.checked_add(assistant_response.len()))
+                .and_then(|size| match learning_candidate {
+                    Some(candidate) => size
+                        .checked_add("\n\n".len())
+                        .and_then(|size| size.checked_add(candidate.content.len())),
+                    None => Some(size),
+                });
+            let tag_bytes = learning_candidate.map_or(Some(0_usize), |candidate| {
+                candidate.tags.iter().try_fold(0_usize, |size, tag| {
+                    size.checked_add(tag.len())
+                        .and_then(|size| size.checked_add(std::mem::size_of::<String>()))
+                })
+            });
+            let (Some(content_bytes), Some(tag_bytes)) = (content_bytes, tag_bytes) else {
+                warn!("Automatic memory save exceeds its request input limit");
+                return None;
+            };
+            if let Err(error) = budget
+                .check_item_bytes(content_bytes)
+                .and_then(|()| budget.check_item_bytes(tag_bytes))
+            {
+                warn!(%error, "Automatic memory save exceeds its request input limit");
+                return None;
+            }
+            match budget.try_begin_work(BudgetPhase::Ordinary) {
+                Ok(work) => Some(work),
+                Err(error) => {
+                    warn!(%error, "Automatic memory save could not obtain request work");
+                    return None;
+                }
+            }
+        } else {
+            None
         };
         let is_review_candidate = learning_candidate.is_some();
 
@@ -1196,7 +1627,15 @@ impl Agent {
             importance,
         };
 
-        match memory.store(entry_content, metadata).await {
+        let saved = match work {
+            Some(work) => {
+                memory
+                    .store_for_request(trace_id, entry_content, metadata, Some(work))
+                    .await
+            }
+            None => memory.store(entry_content, metadata).await,
+        };
+        match saved {
             Ok(memory_id) => {
                 debug!(%memory_id, "Conversation stored in memory");
                 is_review_candidate.then_some(memory_id)
@@ -1273,8 +1712,13 @@ impl Agent {
     where
         F: FnMut(String),
     {
-        use futures::StreamExt;
-
+        let received_at = Instant::now();
+        let resumed = match &self.checkpoint_manager {
+            Some(manager) => manager.load(trace_id).await?.is_some(),
+            None => false,
+        };
+        let budget = self.task_budget_for_trace(trace_id, resumed, received_at)?;
+        let _admission = self.admit_task_budget(&budget).await?;
         self.recall_memories(message).await;
         self.context.add_message(Message {
             role: Role::User,
@@ -1293,29 +1737,9 @@ impl Agent {
 
         let mut request = self.build_request()?;
         request.stream = Some(true);
-        let mut stream = await_provider(
-            self.provider_cancellation.clone(),
-            self.provider.stream_chat(&request),
-        )
-        .await?
-        .map_err(|error| ClawError::Agent(error.to_string()))?;
-        let mut response = String::new();
-        while let Some(chunk) =
-            await_provider(self.provider_cancellation.clone(), stream.next()).await?
-        {
-            let chunk = chunk.map_err(|error| ClawError::Agent(error.to_string()))?;
-            if chunk.delta.tool_calls.is_some() {
-                self.clear_checkpoint(trace_id).await;
-                return Err(ClawError::Agent(
-                    "streaming tool calls must use the durable non-streaming agent path"
-                        .to_string(),
-                ));
-            }
-            if let Some(content) = chunk.delta.content {
-                on_token(content.clone());
-                response.push_str(&content);
-            }
-        }
+        let response = self
+            .managed_provider_stream(trace_id, request, budget, &mut on_token)
+            .await?;
         self.context.add_message(Message {
             role: Role::Assistant,
             content: response.clone(),
@@ -1325,7 +1749,7 @@ impl Agent {
         });
         self.save_completed_checkpoint(trace_id, message, 0, 0, &response)
             .await?;
-        self.store_memory(message, &response, None).await;
+        self.store_memory(trace_id, message, &response, None).await;
         Ok(response)
     }
 
@@ -1535,5 +1959,1345 @@ fn truncate_tool_result(content: &str) -> String {
         format!("{}...[TRUNCATED]...{}", head, tail)
     } else {
         content.to_string()
+    }
+}
+
+#[cfg(test)]
+mod managed_budget_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use claw_api::Provider;
+    use claw_api::storage_budget::StorageLimiter;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct BlockingProvider {
+        started: Notify,
+        finish: Notify,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Provider for BlockingProvider {
+        fn name(&self) -> &'static str {
+            "blocking-budget-test"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn chat(&self, request: &ChatRequest) -> Result<Response, ClawError> {
+            assert_eq!(request.max_retries, Some(0));
+            assert!(
+                request
+                    .request_timeout_secs
+                    .is_some_and(|seconds| seconds > 0)
+            );
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+            self.finish.notified().await;
+            Ok(Response {
+                content: Some("ok".into()),
+                tool_calls: None,
+                finish_reason: Some("stop".into()),
+                usage: None,
+            })
+        }
+        async fn stream_chat(
+            &self,
+            _: &ChatRequest,
+        ) -> Result<
+            Box<
+                dyn futures::Stream<Item = Result<claw_api::StreamChunk, ClawError>> + Send + Unpin,
+            >,
+            ClawError,
+        > {
+            Err(ClawError::Provider("unused".into()))
+        }
+        async fn warmup(&self) -> Result<(), ClawError> {
+            Ok(())
+        }
+        async fn models(&self) -> Result<Vec<String>, ClawError> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_resume_waits_for_real_work_and_reuses_the_budget() {
+        let provider = Arc::new(BlockingProvider {
+            started: Notify::new(),
+            finish: Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let mut agent = Agent::new(
+            provider.clone(),
+            vec![],
+            super::super::AgentConfig::default(),
+        );
+        let admission = agent.kernel.admission_budget();
+        let mut first = Box::pin(agent.process_with_trace("same-trace", "hello"));
+        tokio::select! {
+            () = provider.started.notified() => {}
+            result = &mut first => panic!("provider ended early: {result:?}"),
+        }
+        drop(first);
+
+        let budget = agent.task_budget.clone().unwrap();
+        let deadline = budget.checkpoint().unwrap().deadline_utc;
+        assert_eq!(budget.snapshot().retained_work, 1);
+        assert_eq!(admission.snapshot().active, 1);
+        let error = agent
+            .process_with_trace("same-trace", "hello")
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("previous task work is still active")
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+
+        provider.finish.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while budget.active_work() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(admission.snapshot().active, 0);
+        provider.finish.notify_one();
+        assert_eq!(
+            agent
+                .process_with_trace("same-trace", "hello")
+                .await
+                .unwrap(),
+            "ok"
+        );
+        let checkpoint = budget.checkpoint().unwrap();
+        assert_eq!(checkpoint.deadline_utc, deadline);
+        assert_eq!(checkpoint.usage.provider_calls, 2);
+        assert_eq!(admission.snapshot().active, 0);
+    }
+
+    #[tokio::test]
+    async fn already_attached_admission_is_not_acquired_twice() {
+        let provider = Arc::new(BlockingProvider {
+            started: Notify::new(),
+            finish: Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let mut agent = Agent::new(
+            provider.clone(),
+            vec![],
+            super::super::AgentConfig::default(),
+        )
+        .with_task_budget(budget.clone());
+        let admission = agent.kernel.admission_budget();
+        let permit = Arc::new(admission.try_enter().unwrap().start().await.unwrap());
+        budget
+            .attach_work_lifetime(permit.clone() as Arc<dyn Send + Sync>)
+            .unwrap();
+        let mut call = Box::pin(agent.process_with_trace("attached", "hello"));
+        tokio::select! {
+            () = provider.started.notified() => {}
+            result = &mut call => panic!("provider ended early: {result:?}"),
+        }
+        assert_eq!(admission.snapshot().active, 1);
+        provider.finish.notify_one();
+        assert_eq!(call.await.unwrap(), "ok");
+        assert_eq!(admission.snapshot().active, 1);
+        drop(permit);
+        assert_eq!(admission.snapshot().active, 0);
+    }
+
+    #[tokio::test]
+    async fn dropped_waiter_retains_provider_work_until_it_really_exits() {
+        let provider = Arc::new(BlockingProvider {
+            started: Notify::new(),
+            finish: Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let agent = Agent::new(
+            provider.clone(),
+            vec![],
+            super::super::AgentConfig::default(),
+        )
+        .with_task_budget(budget.clone());
+        let request = agent.build_request().unwrap();
+        let mut call = Box::pin(agent.managed_provider_chat("test", request, budget.clone()));
+        tokio::select! {
+            () = provider.started.notified() => {}
+            result = &mut call => panic!("provider ended early: {result:?}"),
+        }
+        drop(call);
+        assert_eq!(budget.snapshot().active_work, 1);
+        assert_eq!(budget.snapshot().retained_work, 1);
+        provider.finish.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while budget.active_work() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(budget.snapshot().retained_work, 0);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn provider_attempts_are_shared_by_multiple_agents() {
+        let provider = Arc::new(BlockingProvider {
+            started: Notify::new(),
+            finish: Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        for _ in 0..2 {
+            let agent = Agent::new(
+                provider.clone(),
+                vec![],
+                super::super::AgentConfig::default(),
+            )
+            .with_task_budget(budget.clone());
+            provider.finish.notify_one();
+            agent
+                .managed_provider_chat("test", agent.build_request().unwrap(), budget.clone())
+                .await
+                .unwrap();
+        }
+        let agent = Agent::new(
+            provider.clone(),
+            vec![],
+            super::super::AgentConfig::default(),
+        )
+        .with_task_budget(budget.clone());
+        assert!(
+            agent
+                .managed_provider_chat("test", agent.build_request().unwrap(), budget.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(budget.snapshot().usage.provider_calls, 2);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    }
+
+    struct BlockingStreamProvider {
+        started: Arc<Notify>,
+        finish: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Provider for BlockingStreamProvider {
+        fn name(&self) -> &'static str {
+            "blocking-stream-budget-test"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn chat(&self, _: &ChatRequest) -> Result<Response, ClawError> {
+            Err(ClawError::Provider("unused".into()))
+        }
+        async fn stream_chat(
+            &self,
+            _: &ChatRequest,
+        ) -> Result<
+            Box<
+                dyn futures::Stream<Item = Result<claw_api::StreamChunk, ClawError>> + Send + Unpin,
+            >,
+            ClawError,
+        > {
+            use futures::StreamExt;
+            let started = self.started.clone();
+            let finish = self.finish.clone();
+            let stream = futures::stream::once(async move {
+                started.notify_one();
+                finish.notified().await;
+                Ok(claw_api::StreamChunk {
+                    delta: claw_api::Delta {
+                        content: Some("done".into()),
+                        tool_calls: None,
+                    },
+                    finish_reason: Some("stop".into()),
+                })
+            })
+            .boxed();
+            Ok(Box::new(stream))
+        }
+        async fn warmup(&self) -> Result<(), ClawError> {
+            Ok(())
+        }
+        async fn models(&self) -> Result<Vec<String>, ClawError> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_stream_waiter_keeps_polling_until_terminal_chunk() {
+        let provider = Arc::new(BlockingStreamProvider {
+            started: Arc::new(Notify::new()),
+            finish: Arc::new(Notify::new()),
+        });
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let agent = Agent::new(
+            provider.clone(),
+            vec![],
+            super::super::AgentConfig::default(),
+        )
+        .with_task_budget(budget.clone());
+        let mut call = Box::pin(agent.managed_provider_stream(
+            "test",
+            agent.build_request().unwrap(),
+            budget.clone(),
+            |_| {},
+        ));
+        tokio::select! {
+            () = provider.started.notified() => {}
+            result = &mut call => panic!("stream ended early: {result:?}"),
+        }
+        drop(call);
+        assert_eq!(budget.snapshot().retained_work, 1);
+        provider.finish.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while budget.active_work() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(budget.snapshot().retained_work, 0);
+    }
+
+    #[tokio::test]
+    async fn restored_budget_never_renews_provider_attempts_or_deadline() {
+        let provider = Arc::new(BlockingProvider {
+            started: Notify::new(),
+            finish: Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let budget = TaskBudget::new(
+            ResourceLimits::default(),
+            Instant::now() - Duration::from_secs(29),
+        )
+        .unwrap();
+        budget.charge_provider().unwrap();
+        let checkpoint = budget.checkpoint().unwrap();
+        let restored = TaskBudget::from_checkpoint(
+            checkpoint.clone(),
+            Instant::now(),
+            checkpoint.checkpointed_at_utc + chrono::Duration::seconds(1),
+        )
+        .unwrap();
+        let agent = Agent::new(
+            provider.clone(),
+            vec![],
+            super::super::AgentConfig::default(),
+        )
+        .with_task_budget(restored.clone());
+        assert!(
+            agent
+                .managed_provider_chat("test", agent.build_request().unwrap(), restored.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(restored.snapshot().usage.provider_calls, 1);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn embedded_agent_rejects_provider_without_bounded_reads() {
+        let provider = Arc::new(BlockingProvider {
+            started: Notify::new(),
+            finish: Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let agent = Agent::new(
+            provider.clone(),
+            vec![],
+            super::super::AgentConfig::for_embedded(),
+        )
+        .with_task_budget(budget.clone());
+        let error = agent
+            .managed_provider_chat("test", agent.build_request().unwrap(), budget.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("unavailable"));
+        assert_eq!(budget.snapshot().usage.provider_calls, 0);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[derive(Default)]
+    struct FullMemory {
+        stores: AtomicUsize,
+        skipped: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl claw_api::Memory for FullMemory {
+        async fn capacity_status(
+            &self,
+        ) -> Result<Option<claw_api::MemoryCapacityStatus>, ClawError> {
+            Ok(Some(claw_api::MemoryCapacityStatus {
+                entries: 1,
+                max_entries: 1,
+                can_add: false,
+                page_count: 1,
+                page_size: 4096,
+                free_pages: 0,
+                max_pages: 1,
+            }))
+        }
+        fn record_capacity_skip(&self) -> Option<u64> {
+            Some((self.skipped.fetch_add(1, Ordering::SeqCst) + 1) as u64)
+        }
+        async fn store(&self, _: String, _: MemoryMetadata) -> Result<String, ClawError> {
+            self.stores.fetch_add(1, Ordering::SeqCst);
+            Ok("unexpected".into())
+        }
+        async fn search(
+            &self,
+            _: String,
+            _: usize,
+        ) -> Result<Vec<claw_api::SearchResult>, ClawError> {
+            Ok(vec![])
+        }
+        async fn get(&self, _: &str) -> Result<Option<claw_api::MemoryEntry>, ClawError> {
+            Ok(None)
+        }
+        async fn delete(&self, _: &str) -> Result<(), ClawError> {
+            Ok(())
+        }
+        async fn update(&self, _: &str, _: String, _: MemoryMetadata) -> Result<(), ClawError> {
+            Ok(())
+        }
+        async fn count(&self) -> Result<usize, ClawError> {
+            Ok(1)
+        }
+        async fn clear(&self) -> Result<(), ClawError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn full_memory_skips_automatic_save_and_counts_across_agents() {
+        let memory = Arc::new(FullMemory::default());
+        let provider = Arc::new(BlockingProvider {
+            started: Notify::new(),
+            finish: Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        for _ in 0..3 {
+            let agent = Agent::new(
+                provider.clone(),
+                vec![],
+                super::super::AgentConfig::default(),
+            )
+            .with_memory(memory.clone());
+            assert!(
+                agent
+                    .store_memory("trace", "question", "answer", None)
+                    .await
+                    .is_none()
+            );
+        }
+        assert_eq!(memory.stores.load(Ordering::SeqCst), 0);
+        assert_eq!(memory.skipped.load(Ordering::SeqCst), 3);
+    }
+
+    #[derive(Default)]
+    struct RequestMemory {
+        legacy_calls: AtomicUsize,
+        work_calls: AtomicUsize,
+        traces: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl claw_api::Memory for RequestMemory {
+        async fn store(&self, _: String, _: MemoryMetadata) -> Result<String, ClawError> {
+            self.legacy_calls.fetch_add(1, Ordering::SeqCst);
+            Ok("legacy-memory".into())
+        }
+
+        async fn store_for_request(
+            &self,
+            trace_id: &str,
+            _: String,
+            _: MemoryMetadata,
+            work: Option<WorkReservation>,
+        ) -> Result<String, ClawError> {
+            if work.is_some() {
+                self.work_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            self.traces.lock().unwrap().push(trace_id.to_string());
+            Ok("request-memory".into())
+        }
+
+        async fn search(
+            &self,
+            _: String,
+            _: usize,
+        ) -> Result<Vec<claw_api::SearchResult>, ClawError> {
+            Ok(vec![])
+        }
+
+        async fn get(&self, _: &str) -> Result<Option<claw_api::MemoryEntry>, ClawError> {
+            Ok(None)
+        }
+
+        async fn delete(&self, _: &str) -> Result<(), ClawError> {
+            Ok(())
+        }
+
+        async fn update(&self, _: &str, _: String, _: MemoryMetadata) -> Result<(), ClawError> {
+            Ok(())
+        }
+
+        async fn count(&self) -> Result<usize, ClawError> {
+            Ok(0)
+        }
+
+        async fn clear(&self) -> Result<(), ClawError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_memory_uses_original_trace_and_work_for_durable_request() {
+        let memory = Arc::new(RequestMemory::default());
+        let provider = Arc::new(BlockingProvider {
+            started: Notify::new(),
+            finish: Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let ledger = Arc::new(crate::SessionManager::new("sqlite::memory:").await.unwrap());
+        let mut agent = Agent::new(
+            provider.clone(),
+            vec![],
+            super::super::AgentConfig::default(),
+        )
+        .with_memory(memory.clone())
+        .with_task_budget(budget.clone())
+        .with_request_ledger(ledger);
+        agent.durable_runtime_bound = true;
+        agent.set_graph_owner(crate::GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "thread".into(),
+            request_id: "request".into(),
+            trace_id: "original-trace".into(),
+        });
+        agent
+            .store_memory("original-trace", "question", "answer", None)
+            .await;
+        assert_eq!(memory.work_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(memory.legacy_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            memory.traces.lock().unwrap().as_slice(),
+            &["original-trace"]
+        );
+        assert_eq!(budget.active_work(), 0);
+
+        agent
+            .store_memory("different-trace", "question", "answer", None)
+            .await;
+        budget.cancel();
+        agent
+            .store_memory("original-trace", "question", "answer", None)
+            .await;
+        assert_eq!(memory.work_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(memory.traces.lock().unwrap().len(), 1);
+
+        let standalone = Agent::new(provider, vec![], super::super::AgentConfig::default())
+            .with_memory(memory.clone());
+        standalone
+            .store_memory("standalone", "question", "answer", None)
+            .await;
+        assert_eq!(memory.legacy_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn request_checkpoint_preserves_trace_and_completion_cancellation() {
+        let provider = Arc::new(BlockingProvider {
+            started: Notify::new(),
+            finish: Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let manager = Arc::new(
+            crate::CheckpointManager::new("sqlite::memory:")
+                .await
+                .unwrap(),
+        );
+        let mut agent = Agent::new(provider, vec![], super::super::AgentConfig::default())
+            .with_task_budget(budget);
+        agent.checkpoint_manager = Some(Arc::clone(&manager));
+        let (cancel, receiver) = tokio::sync::watch::channel(false);
+        agent.provider_cancellation = Some(receiver);
+        agent
+            .save_agent_checkpoint("original-trace", "question", 0, 0, &[])
+            .await
+            .unwrap();
+        let before = manager.load("original-trace").await.unwrap().unwrap();
+        assert_eq!(before.trace_id, "original-trace");
+        assert_eq!(before.phase, AgentCheckpointPhase::BeforeProvider);
+        cancel.send_replace(true);
+        let error = agent
+            .save_completed_checkpoint("original-trace", "question", 0, 0, "answer")
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, ClawError::Agent(message) if message == "run cancelled"));
+        let after = manager.load("original-trace").await.unwrap().unwrap();
+        assert_eq!(after.phase, AgentCheckpointPhase::BeforeProvider);
+        manager.close().await;
+    }
+
+    struct DependencyTestLimiter {
+        inner: Arc<crate::storage_budget::StorageBudget>,
+        block_ordinary: std::sync::atomic::AtomicBool,
+        ordinary_reserved: Notify,
+        release_ordinary: Notify,
+    }
+
+    #[async_trait]
+    impl claw_api::storage_budget::StorageLimiter for DependencyTestLimiter {
+        async fn reserve(
+            &self,
+            demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>, ClawError> {
+            self.inner.reserve(demands).await
+        }
+
+        async fn reserve_request_tail_and_write(
+            &self,
+            trace_id: &str,
+            tail: claw_api::storage_budget::RequestWalTail,
+            demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>, ClawError> {
+            self.inner
+                .reserve_request_tail_and_write(trace_id, tail, demands)
+                .await
+        }
+
+        async fn reserve_request_write(
+            &self,
+            trace_id: &str,
+            demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>, ClawError> {
+            let guard = self.inner.reserve_request_write(trace_id, demands).await?;
+            if self.block_ordinary.swap(false, Ordering::AcqRel) {
+                self.ordinary_reserved.notify_one();
+                self.release_ordinary.notified().await;
+            }
+            Ok(guard)
+        }
+
+        async fn request_tail_status(
+            &self,
+            trace_id: &str,
+        ) -> Result<Option<claw_api::storage_budget::RequestWalTailStatus>, ClawError> {
+            self.inner.request_tail_status(trace_id).await
+        }
+
+        async fn consume_request_tail_with_top_up(
+            &self,
+            trace_id: &str,
+            tail: claw_api::storage_budget::RequestWalTail,
+            top_up: claw_api::storage_budget::RequestWalTail,
+            demands: &[claw_api::storage_budget::StorageDemand],
+        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>, ClawError> {
+            self.inner
+                .consume_request_tail_with_top_up(trace_id, tail, top_up, demands)
+                .await
+        }
+
+        async fn release_request_tail(&self, trace_id: &str) -> Result<(), ClawError> {
+            self.inner.release_request_tail(trace_id).await
+        }
+    }
+
+    struct DependencyFixture {
+        _directory: tempfile::TempDir,
+        manager: Arc<crate::SessionManager>,
+        limiter: Arc<DependencyTestLimiter>,
+        budget: TaskBudget,
+        owner: crate::GraphOwner,
+        admission: crate::budget::AdmissionBudget,
+        permit: Option<Arc<crate::budget::ActivePermit>>,
+    }
+
+    async fn dependency_fixture() -> DependencyFixture {
+        dependency_fixture_with_limits(claw_api::budget::StorageLimits::default()).await
+    }
+
+    /// Same fixture with caller-pinned storage limits so a test can make the
+    /// shared-tail cap (min(32 MiB, wal_reserve_bytes)) reachable.
+    async fn dependency_fixture_with_limits(
+        limits: claw_api::budget::StorageLimits,
+    ) -> DependencyFixture {
+        use claw_api::budget::BudgetPhase;
+        use claw_api::storage_budget::WalDatabase;
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let memory_path = root.join("memory.sqlite3");
+        let graph_path = root.join("graph.sqlite3");
+        std::fs::File::create(&graph_path).unwrap();
+        for name in ["memory-backups", "graph-backups", "logs"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        let legacy = crate::SessionManager::open(&memory_path).await.unwrap();
+        legacy.close().await;
+        drop(legacy);
+        let bootstrap = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&memory_path))
+            .await
+            .unwrap();
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
+            .fetch_one(&bootstrap)
+            .await
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        bootstrap.close().await;
+
+        let inner = crate::storage_budget::StorageBudget::new(
+            root,
+            &memory_path,
+            &graph_path,
+            &root.join("memory-backups"),
+            &root.join("graph-backups"),
+            &root.join("logs"),
+            limits,
+        )
+        .unwrap();
+        let limiter = Arc::new(DependencyTestLimiter {
+            inner,
+            block_ordinary: std::sync::atomic::AtomicBool::new(false),
+            ordinary_reserved: Notify::new(),
+            release_ordinary: Notify::new(),
+        });
+        let vfs = claw_memory::sqlite_vfs::WalVfsDatabase::register(
+            &memory_path,
+            WalDatabase::Memory,
+            limits.wal_per_database_hard_bytes,
+        )
+        .unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(vfs.options(SqliteConnectOptions::new().filename(&memory_path)))
+            .await
+            .unwrap();
+        let bound_limiter: Arc<dyn StorageLimiter> = limiter.clone();
+        let manager = Arc::new(
+            crate::SessionManager::from_shared_pool(
+                pool.clone(),
+                &limits,
+                bound_limiter,
+                Some(vfs),
+            )
+            .await
+            .unwrap(),
+        );
+        manager.bind_storage_limits(limits, 30).await.unwrap();
+        let managed_journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(managed_journal_mode.to_ascii_lowercase(), "wal");
+        let resources = ResourceLimits {
+            active_tasks: 1,
+            storage: limits,
+            ..ResourceLimits::default()
+        };
+        let budget = TaskBudget::new(resources, Instant::now()).unwrap();
+        let admission = crate::budget::AdmissionBudget::new(1, 0).unwrap();
+        let permit = Arc::new(admission.try_enter().unwrap().start().await.unwrap());
+        budget
+            .attach_work_lifetime(permit.clone() as Arc<dyn Send + Sync>)
+            .unwrap();
+        let owner = crate::GraphOwner {
+            namespace: "runtime".to_string(),
+            thread_id: "provider-thread".to_string(),
+            request_id: "provider-request".to_string(),
+            trace_id: "original-provider-trace".to_string(),
+        };
+        let checkpoint = budget.checkpoint().unwrap();
+        let claim_work = budget.try_begin_work(BudgetPhase::Ordinary).unwrap();
+        let result = manager
+            .begin_request_with_task_budget(
+                crate::session::RequestIdentity {
+                    namespace: &owner.namespace,
+                    thread_id: &owner.thread_id,
+                    request_id: &owner.request_id,
+                    trace_id: &owner.trace_id,
+                    snapshot_fingerprint: "provider-snapshot",
+                },
+                "hello",
+                "default-agent",
+                "agent:original-provider-trace",
+                &crate::AgentToolProfile::all(),
+                &[],
+                None,
+                &checkpoint,
+                budget.clone(),
+                claim_work,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, crate::session::RequestStart::Created(_)));
+        DependencyFixture {
+            _directory: directory,
+            manager,
+            limiter,
+            budget,
+            owner,
+            admission,
+            permit: Some(permit),
+        }
+    }
+
+    fn dependency_agent(provider: Arc<BlockingProvider>, fixture: &DependencyFixture) -> Agent {
+        let mut agent = Agent::new(provider, vec![], super::super::AgentConfig::default())
+            .with_task_budget(fixture.budget.clone())
+            .with_request_ledger(fixture.manager.clone());
+        agent.set_graph_owner(fixture.owner.clone());
+        agent
+    }
+
+    fn blocking_provider() -> Arc<BlockingProvider> {
+        Arc::new(BlockingProvider {
+            started: Notify::new(),
+            finish: Notify::new(),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    #[tokio::test]
+    async fn managed_dependency_cancel_during_budget_write_retains_original_work() {
+        let mut fixture = dependency_fixture().await;
+        let provider = blocking_provider();
+        let agent = dependency_agent(provider.clone(), &fixture);
+        fixture
+            .limiter
+            .block_ordinary
+            .store(true, Ordering::Release);
+        let mut call = Box::pin(agent.managed_provider_chat(
+            &fixture.owner.trace_id,
+            agent.build_request().unwrap(),
+            fixture.budget.clone(),
+        ));
+        tokio::select! {
+            () = fixture.limiter.ordinary_reserved.notified() => {}
+            result = &mut call => panic!("budget write ended before the barrier: {result:?}"),
+        }
+        drop(call);
+        drop(fixture.permit.take());
+        assert_eq!(fixture.budget.active_work(), 1);
+        assert_eq!(fixture.budget.snapshot().retained_work, 1);
+        assert_eq!(fixture.admission.snapshot().active, 1);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        fixture.limiter.release_ordinary.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fixture.budget.active_work() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(fixture.admission.snapshot().active, 0);
+        assert_eq!(fixture.budget.snapshot().retained_work, 0);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        assert!(
+            fixture
+                .manager
+                .dependency_work_for_resource("provider:blocking-budget-test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let stored = fixture
+            .manager
+            .get_request(
+                &fixture.owner.namespace,
+                &fixture.owner.thread_id,
+                &fixture.owner.request_id,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.trace_id, fixture.owner.trace_id);
+        assert_eq!(stored.budget.unwrap().usage.provider_calls, 1);
+        fixture.manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_dependency_cancel_retains_provider_work_and_blocks_replay() {
+        use claw_api::budget::BudgetPhase;
+        let mut fixture = dependency_fixture().await;
+        let provider = blocking_provider();
+        let agent = dependency_agent(provider.clone(), &fixture);
+        let mut call = Box::pin(agent.managed_provider_chat(
+            &fixture.owner.trace_id,
+            agent.build_request().unwrap(),
+            fixture.budget.clone(),
+        ));
+        tokio::select! {
+            () = provider.started.notified() => {}
+            result = &mut call => panic!("provider ended early: {result:?}"),
+        }
+        let record = fixture
+            .manager
+            .dependency_work_for_resource("provider:blocking-budget-test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.owner, fixture.owner);
+        assert!(!record.uncertain);
+        drop(call);
+        drop(fixture.permit.take());
+        assert_eq!(fixture.budget.active_work(), 1);
+        assert_eq!(fixture.budget.snapshot().retained_work, 1);
+        assert_eq!(fixture.admission.snapshot().active, 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = fixture
+                    .manager
+                    .dependency_work_for_resource("provider:blocking-budget-test")
+                    .await
+                    .unwrap();
+                if current.is_some_and(|value| value.uncertain) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        provider.finish.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fixture.budget.active_work() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(fixture.admission.snapshot().active, 0);
+        assert!(
+            fixture
+                .manager
+                .dependency_work_for_resource("provider:blocking-budget-test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let permit = Arc::new(
+            fixture
+                .admission
+                .try_enter()
+                .unwrap()
+                .start()
+                .await
+                .unwrap(),
+        );
+        fixture
+            .budget
+            .attach_work_lifetime(permit.clone() as Arc<dyn Send + Sync>)
+            .unwrap();
+        let work = fixture
+            .budget
+            .try_begin_work(BudgetPhase::Ordinary)
+            .unwrap();
+        let checkpoint = fixture
+            .manager
+            .get_request(
+                &fixture.owner.namespace,
+                &fixture.owner.thread_id,
+                &fixture.owner.request_id,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .budget
+            .unwrap();
+        let replay = fixture
+            .manager
+            .begin_dependency_work_for_owner(
+                &fixture.owner,
+                &record.call_id,
+                "provider:blocking-budget-test",
+                &checkpoint,
+                work,
+            )
+            .await;
+        assert!(matches!(replay, Err(ClawError::Busy { scope, .. }) if scope == "dependency_call"));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        fixture.manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn provider_tail_exhaustion_keeps_prepared_and_does_not_dispatch_again() {
+        use claw_api::storage_budget::RequestWalTail;
+        // Pin wal_reserve_bytes below wal_soft so the shared-tail cap
+        // (min(32 MiB, wal_reserve_bytes) = 4 MiB here) is reachable while the
+        // retry's own ordinary reserve still fits: one competitor tail puts
+        // the committed total between (cap - growth) and cap, so the recovery
+        // finish-write's top-up trips the tail cap and the retry reaches the
+        // dependency_resource admission check (storage_budget
+        // request_tail_shared_limit_respects_smaller_wal_reserve precedent).
+        let fixture = dependency_fixture_with_limits(claw_api::budget::StorageLimits {
+            wal_reserve_bytes: 4 * 1024 * 1024,
+            ..claw_api::budget::StorageLimits::default()
+        })
+        .await;
+        let provider = blocking_provider();
+        let agent = dependency_agent(provider.clone(), &fixture);
+        let mut call = Box::pin(agent.managed_provider_chat(
+            &fixture.owner.trace_id,
+            agent.build_request().unwrap(),
+            fixture.budget.clone(),
+        ));
+        tokio::select! {
+            () = provider.started.notified() => {}
+            result = &mut call => panic!("provider ended early: {result:?}"),
+        }
+        let before = fixture
+            .manager
+            .dependency_work_for_resource("provider:blocking-budget-test")
+            .await
+            .unwrap()
+            .unwrap();
+        let remaining = fixture
+            .limiter
+            .inner
+            .request_tail_status(&fixture.owner.trace_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .remaining
+            .memory_bytes;
+        let transaction_limit = fixture
+            .budget
+            .checkpoint()
+            .unwrap()
+            .limits
+            .storage
+            .wal_transaction_growth_bytes;
+        // Frozen contract: the claim seeds min(wal_transaction_growth_bytes,
+        // 256 KiB) per database and the provider BEGIN write reserves against
+        // ordinary demand without consuming that seed.
+        assert_eq!(remaining, 256 * 1024);
+        fixture
+            .limiter
+            .inner
+            .reserve_request_tail(
+                "competing-request-trace",
+                RequestWalTail {
+                    memory_bytes: transaction_limit,
+                    graph_bytes: 0,
+                },
+            )
+            .await
+            .unwrap();
+        let mut held = fixture
+            .limiter
+            .inner
+            .consume_request_tail(
+                &fixture.owner.trace_id,
+                RequestWalTail {
+                    memory_bytes: remaining,
+                    graph_bytes: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture
+                .limiter
+                .inner
+                .request_tail_status(&fixture.owner.trace_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .remaining
+                .memory_bytes,
+            0
+        );
+        provider.finish.notify_one();
+        assert!(
+            matches!(call.await, Err(ClawError::ResourceLimit(message)) if message.contains("shared budget"))
+        );
+        let after = fixture
+            .manager
+            .dependency_work_for_resource("provider:blocking-budget-test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.owner, before.owner);
+        assert_eq!(after.call_id, before.call_id);
+        assert!(!after.uncertain);
+        let retry = agent
+            .managed_provider_chat(
+                &fixture.owner.trace_id,
+                agent.build_request().unwrap(),
+                fixture.budget.clone(),
+            )
+            .await;
+        assert!(
+            matches!(retry, Err(ClawError::Busy { scope, .. }) if scope == "dependency_resource")
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        held.release().await.unwrap();
+        fixture
+            .limiter
+            .inner
+            .release_request_tail("competing-request-trace")
+            .await
+            .unwrap();
+        fixture.manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_budget_write_rejects_wrong_trace_and_cannot_clear_restrictions() {
+        use claw_api::budget::BudgetPhase;
+        use claw_api::storage_budget::RequestWalTail;
+
+        let fixture = dependency_fixture().await;
+        let original = fixture.budget.checkpoint().unwrap();
+        assert!(matches!(
+            fixture.manager.update_request_budget(
+                &fixture.owner.namespace, &fixture.owner.thread_id, &fixture.owner.request_id, &original,
+            ).await,
+            Err(ClawError::Execution(message)) if message.contains("unavailable")
+        ));
+        assert!(matches!(
+            fixture.manager.begin_dependency_work(&fixture.owner, "no-work", "provider:test", &original).await,
+            Err(ClawError::Execution(message)) if message.contains("unavailable")
+        ));
+        assert!(matches!(
+            fixture.manager.mark_dependency_uncertain(&fixture.owner, "no-work").await,
+            Err(ClawError::Execution(message)) if message.contains("unavailable")
+        ));
+        assert!(matches!(
+            fixture.manager.complete_dependency_work(&fixture.owner, "no-work").await,
+            Err(ClawError::Execution(message)) if message.contains("unavailable")
+        ));
+        let mut wrong_owner = fixture.owner.clone();
+        wrong_owner.trace_id = "other-existing-trace".to_string();
+        fixture
+            .limiter
+            .inner
+            .reserve_request_tail(
+                &wrong_owner.trace_id,
+                RequestWalTail {
+                    memory_bytes: fixture
+                        .budget
+                        .checkpoint()
+                        .unwrap()
+                        .limits
+                        .storage
+                        .wal_transaction_growth_bytes,
+                    graph_bytes: 0,
+                },
+            )
+            .await
+            .unwrap();
+        let checkpoint = fixture.budget.checkpoint().unwrap();
+        let work = fixture
+            .budget
+            .try_begin_work(BudgetPhase::Ordinary)
+            .unwrap();
+        assert!(matches!(
+            fixture.manager.update_request_budget_for_owner(&wrong_owner, &checkpoint, work).await,
+            Err(ClawError::Execution(message)) if message.contains("identity mismatch")
+        ));
+        fixture
+            .limiter
+            .inner
+            .release_request_tail(&wrong_owner.trace_id)
+            .await
+            .unwrap();
+
+        fixture.budget.restrict_to_read_only();
+        let readonly = fixture.budget.checkpoint().unwrap();
+        let work = fixture
+            .budget
+            .try_begin_work(BudgetPhase::Ordinary)
+            .unwrap();
+        fixture
+            .manager
+            .update_request_budget_for_owner(&fixture.owner, &readonly, work)
+            .await
+            .unwrap();
+        let mut regressed = readonly.clone();
+        regressed.read_only = false;
+        let work = fixture
+            .budget
+            .try_begin_work(BudgetPhase::Ordinary)
+            .unwrap();
+        assert!(matches!(
+            fixture.manager.update_request_budget_for_owner(&fixture.owner, &regressed, work).await,
+            Err(ClawError::Execution(message)) if message.contains("reset")
+        ));
+        let before = fixture
+            .limiter
+            .inner
+            .request_tail_status(&fixture.owner.trace_id)
+            .await
+            .unwrap()
+            .unwrap();
+        // Frozen contract: the claim seed per database.
+        assert_eq!(before.remaining.memory_bytes, 256 * 1024);
+        fixture.budget.cancel();
+        let cancelled = fixture.budget.checkpoint().unwrap();
+        let work = fixture
+            .budget
+            .try_begin_work(BudgetPhase::Recovery)
+            .unwrap();
+        fixture
+            .manager
+            .update_request_budget_for_owner(&fixture.owner, &cancelled, work)
+            .await
+            .unwrap();
+        let after = fixture
+            .limiter
+            .inner
+            .request_tail_status(&fixture.owner.trace_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after.in_flight.is_empty());
+        // The approved accounting recharges the trace margin to its own
+        // transaction growth ceiling (top_up as needed) and the settle refunds
+        // the unused margin, so remaining is bounded by
+        // wal_transaction_growth_bytes rather than by the pre-write value.
+        assert!(
+            after.remaining.memory_bytes
+                <= fixture
+                    .budget
+                    .checkpoint()
+                    .unwrap()
+                    .limits
+                    .storage
+                    .wal_transaction_growth_bytes
+        );
+        assert_eq!(after.remaining.graph_bytes, before.remaining.graph_bytes);
+        let stored = fixture
+            .manager
+            .get_request(
+                &fixture.owner.namespace,
+                &fixture.owner.thread_id,
+                &fixture.owner.request_id,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = stored.budget.unwrap();
+        assert!(stored.read_only);
+        assert!(stored.cancelled);
+        fixture.manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn acknowledged_request_rejects_new_provider_prepared_write() {
+        use claw_api::budget::BudgetPhase;
+        use claw_api::{RunLifecycleState, RuntimeEvent, RuntimeEventKind};
+
+        let fixture = dependency_fixture().await;
+        let event = RuntimeEvent {
+            thread_id: fixture.owner.thread_id.clone(),
+            request_id: fixture.owner.request_id.clone(),
+            trace_id: fixture.owner.trace_id.clone(),
+            run_id: Some("agent:original-provider-trace".to_string()),
+            agent_id: Some("default-agent".to_string()),
+            sequence: 1,
+            snapshot_fingerprint: "provider-snapshot".to_string(),
+            state: RunLifecycleState::CompletedPendingAck,
+            kind: RuntimeEventKind::AckRequired,
+        };
+        let recovery_work = fixture
+            .budget
+            .try_begin_work(BudgetPhase::Recovery)
+            .unwrap();
+        fixture
+            .manager
+            .persist_runtime_event_with_work(
+                &fixture.owner.namespace,
+                crate::session::RuntimeEventPersistence {
+                    event: &event,
+                    messages: &[],
+                    recovery_action: None,
+                    ack_required: true,
+                    ecc: None,
+                },
+                &recovery_work,
+                None,
+            )
+            .await
+            .unwrap();
+        drop(recovery_work);
+        let acknowledged = fixture
+            .manager
+            .acknowledge_request_with_control(
+                crate::session::RequestLifecycleUpdate {
+                    namespace: &fixture.owner.namespace,
+                    thread_id: &fixture.owner.thread_id,
+                    request_id: &fixture.owner.request_id,
+                    lifecycle_state: RunLifecycleState::Completed,
+                    sequence: 1,
+                    messages: &[],
+                    ack_required: false,
+                    recovery_action: None,
+                },
+                &fixture.owner.trace_id,
+                fixture.permit.as_ref().unwrap().as_ref(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(acknowledged.lifecycle_state, RunLifecycleState::Completed);
+        assert!(!acknowledged.ack_required);
+        let checkpoint = acknowledged.budget.unwrap();
+        let work = fixture
+            .budget
+            .try_begin_work(BudgetPhase::Ordinary)
+            .unwrap();
+        let result = fixture
+            .manager
+            .begin_dependency_work_for_owner(
+                &fixture.owner,
+                "late-call",
+                "provider:blocking-budget-test",
+                &checkpoint,
+                work,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(ClawError::Execution(message)) if message.contains("request is not active"))
+        );
+        assert!(
+            fixture
+                .manager
+                .dependency_work_for_resource("provider:blocking-budget-test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let stored = fixture
+            .manager
+            .get_request(
+                &fixture.owner.namespace,
+                &fixture.owner.thread_id,
+                &fixture.owner.request_id,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.lifecycle_state, RunLifecycleState::Completed);
+        assert!(!stored.ack_required);
+        fixture.manager.close().await;
     }
 }

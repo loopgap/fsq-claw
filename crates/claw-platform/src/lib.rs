@@ -14,11 +14,13 @@
 //! - [`shell`] — Shell executable detection and command wrapping
 //! - [`mod@env`] — Runtime environment detection
 //! - [`perm`] — File permission checking (Unix mode bits / Windows ACL stubs)
+//! - [`resource`] — Read-only operating-system resource group limits
 
 pub mod env;
 pub mod path;
 pub mod perm;
 pub mod process;
+pub mod resource;
 pub mod shell;
 pub mod signal;
 

@@ -126,6 +126,14 @@ impl Tool for GlobTool {
             safety_action: false,
         }
     }
+
+    fn recovery_capabilities_for(&self, _arguments: &Value) -> claw_api::ToolRecoveryCapabilities {
+        claw_api::ToolRecoveryCapabilities {
+            local_work: claw_api::ToolLocalWorkLifetime::FutureOwnsWork,
+            completion: claw_api::ToolCompletionEvidence::ExecutionFinished,
+            ..claw_api::ToolRecoveryCapabilities::default()
+        }
+    }
 }
 
 fn collect_matches(

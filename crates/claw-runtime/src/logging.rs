@@ -6,6 +6,7 @@
 //! performs retention cleanup only for files created by this module.
 
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
+use claw_api::storage_budget::{StorageClass, StorageDemand, StorageLimiter, StorageReservation};
 use claw_api::{ClawError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -83,6 +84,39 @@ impl RuntimeLogManager {
         cleanup_interval_hours: u32,
         queue_capacity: usize,
     ) -> Result<Arc<Self>> {
+        Self::open_inner(
+            directory,
+            retention_days,
+            cleanup_interval_hours,
+            queue_capacity,
+            None,
+        )
+    }
+
+    /// Start the writer with the shared logs and audit storage limit.
+    pub fn open_with_limiter(
+        directory: PathBuf,
+        retention_days: u32,
+        cleanup_interval_hours: u32,
+        queue_capacity: usize,
+        limiter: Arc<dyn StorageLimiter>,
+    ) -> Result<Arc<Self>> {
+        Self::open_inner(
+            directory,
+            retention_days,
+            cleanup_interval_hours,
+            queue_capacity,
+            Some(limiter),
+        )
+    }
+
+    fn open_inner(
+        directory: PathBuf,
+        retention_days: u32,
+        cleanup_interval_hours: u32,
+        queue_capacity: usize,
+        limiter: Option<Arc<dyn StorageLimiter>>,
+    ) -> Result<Arc<Self>> {
         if retention_days == 0 {
             return Err(ClawError::Config(
                 "diagnostic log retention must be at least one day".to_string(),
@@ -125,6 +159,7 @@ impl RuntimeLogManager {
                     cleanup_interval_hours,
                     receiver,
                     worker_state,
+                    limiter,
                 );
             })
             .map_err(|error| ClawError::Io(format!("start diagnostic log writer: {error}")))?;
@@ -295,14 +330,19 @@ fn run_writer(
     cleanup_interval_hours: u32,
     receiver: Receiver<LogCommand>,
     state: Arc<LogState>,
+    limiter: Option<Arc<dyn StorageLimiter>>,
 ) {
     let cleanup_interval = Duration::from_secs(u64::from(cleanup_interval_hours) * 3_600);
     let mut next_cleanup = Instant::now() + cleanup_interval;
     let mut current_date = None;
     let mut writer: Option<BufWriter<File>> = None;
     let mut dirty = false;
+    let mut pending_commits: Vec<Box<dyn StorageReservation>> = Vec::new();
+    let mut pending_releases: Vec<Box<dyn StorageReservation>> = Vec::new();
 
     loop {
+        retry_log_commits(&mut pending_commits, &state);
+        retry_log_releases(&mut pending_releases, &state);
         match receiver.recv_timeout(WORKER_TICK) {
             Ok(LogCommand::Record {
                 timestamp,
@@ -311,6 +351,40 @@ fn run_writer(
                 message,
             }) => {
                 let date = timestamp.date_naive();
+                let entry = RuntimeLogEntry {
+                    timestamp: timestamp.to_rfc3339(),
+                    level,
+                    target,
+                    message,
+                    file: file_name(date),
+                };
+                let bytes = match serde_json::to_vec(&entry) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        state.dropped_records.fetch_add(1, Ordering::Relaxed);
+                        set_last_error(&state, error.to_string());
+                        continue;
+                    }
+                };
+                let mut reservation = match &limiter {
+                    Some(limiter) => {
+                        let bytes = u64::try_from(bytes.len())
+                            .unwrap_or(u64::MAX)
+                            .saturating_add(1);
+                        match limiter.reserve_blocking(&[StorageDemand {
+                            class: StorageClass::LogsAndAudit,
+                            bytes,
+                        }]) {
+                            Ok(reservation) => Some(reservation),
+                            Err(error) => {
+                                state.dropped_records.fetch_add(1, Ordering::Relaxed);
+                                set_last_error(&state, error.to_string());
+                                continue;
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 if current_date != Some(date) {
                     if let Some(mut current) = writer.take() {
                         let _ = current.flush();
@@ -323,25 +397,48 @@ fn run_writer(
                         Err(error) => {
                             set_last_error(&state, error.to_string());
                             current_date = None;
+                            state.dropped_records.fetch_add(1, Ordering::Relaxed);
+                            if let Some(mut reservation) = reservation.take()
+                                && let Err(error) = reservation.release_blocking()
+                            {
+                                set_last_error(&state, error.to_string());
+                                pending_releases.push(reservation);
+                            }
+                            continue;
                         }
                     }
                 }
                 if let Some(current) = writer.as_mut() {
-                    let entry = RuntimeLogEntry {
-                        timestamp: timestamp.to_rfc3339(),
-                        level,
-                        target,
-                        message,
-                        file: file_name(date),
-                    };
-                    match serde_json::to_vec(&entry)
-                        .map_err(|error| std::io::Error::other(error.to_string()))
-                        .and_then(|bytes| {
-                            current.write_all(&bytes)?;
-                            current.write_all(b"\n")
-                        }) {
-                        Ok(()) => dirty = true,
-                        Err(error) => set_last_error(&state, error.to_string()),
+                    let result = current
+                        .write_all(&bytes)
+                        .and_then(|()| current.write_all(b"\n"))
+                        .and_then(|()| {
+                            if reservation.is_some() {
+                                current.flush()
+                            } else {
+                                Ok(())
+                            }
+                        });
+                    match result {
+                        Ok(()) => {
+                            dirty = reservation.is_none();
+                            if let Some(mut reservation) = reservation
+                                && let Err(error) = reservation.commit_blocking()
+                            {
+                                set_last_error(&state, error.to_string());
+                                pending_commits.push(reservation);
+                            }
+                        }
+                        Err(error) => {
+                            set_last_error(&state, error.to_string());
+                            state.dropped_records.fetch_add(1, Ordering::Relaxed);
+                            // Closing the buffer may attempt a final flush. The
+                            // reservation remains held through that attempt;
+                            // an unknown partial write is never released.
+                            drop(writer.take());
+                            current_date = None;
+                            dirty = false;
+                        }
                     }
                 }
             }
@@ -364,7 +461,17 @@ fn run_writer(
                 next_cleanup = Instant::now() + cleanup_interval;
             }
             Ok(LogCommand::Shutdown(reply)) => {
-                let result = flush_writer(&mut writer, dirty).map_err(|error| error.to_string());
+                retry_log_commits(&mut pending_commits, &state);
+                retry_log_releases(&mut pending_releases, &state);
+                let result = flush_writer(&mut writer, dirty)
+                    .map_err(|error| error.to_string())
+                    .and_then(|()| {
+                        if pending_commits.is_empty() && pending_releases.is_empty() {
+                            Ok(())
+                        } else {
+                            Err("diagnostic log storage settlement remains pending".to_string())
+                        }
+                    });
                 let _ = reply.send(result);
                 return;
             }
@@ -385,6 +492,36 @@ fn run_writer(
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn retry_log_commits(pending: &mut Vec<Box<dyn StorageReservation>>, state: &LogState) {
+    let mut index = 0;
+    while index < pending.len() {
+        match pending[index].commit_blocking() {
+            Ok(()) => {
+                drop(pending.swap_remove(index));
+            }
+            Err(error) => {
+                set_last_error(state, error.to_string());
+                index += 1;
+            }
+        }
+    }
+}
+
+fn retry_log_releases(pending: &mut Vec<Box<dyn StorageReservation>>, state: &LogState) {
+    let mut index = 0;
+    while index < pending.len() {
+        match pending[index].release_blocking() {
+            Ok(()) => {
+                drop(pending.swap_remove(index));
+            }
+            Err(error) => {
+                set_last_error(state, error.to_string());
+                index += 1;
+            }
         }
     }
 }
@@ -509,6 +646,165 @@ fn set_last_error(state: &LogState, error: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct CommitState {
+        fail_next: AtomicBool,
+        unfinished_drops: AtomicUsize,
+        successful_commits: AtomicUsize,
+    }
+
+    #[derive(Default)]
+    struct CommitLimiter(Arc<CommitState>);
+
+    struct CommitReservation {
+        state: Arc<CommitState>,
+        finished: bool,
+    }
+
+    impl Drop for CommitReservation {
+        fn drop(&mut self) {
+            if !self.finished {
+                self.state.unfinished_drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageReservation for CommitReservation {
+        async fn commit(&mut self) -> Result<()> {
+            self.commit_blocking()
+        }
+        async fn release(&mut self) -> Result<()> {
+            self.release_blocking()
+        }
+        fn commit_blocking(&mut self) -> Result<()> {
+            if self.state.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(ClawError::Busy {
+                    scope: "test_storage".to_string(),
+                    limit: 1,
+                    active: 1,
+                });
+            }
+            self.finished = true;
+            self.state.successful_commits.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn release_blocking(&mut self) -> Result<()> {
+            self.finished = true;
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageLimiter for CommitLimiter {
+        async fn reserve(&self, demands: &[StorageDemand]) -> Result<Box<dyn StorageReservation>> {
+            self.reserve_blocking(demands)
+        }
+        fn reserve_blocking(
+            &self,
+            demands: &[StorageDemand],
+        ) -> Result<Box<dyn StorageReservation>> {
+            assert_eq!(demands.len(), 1);
+            assert_eq!(demands[0].class, StorageClass::LogsAndAudit);
+            Ok(Box::new(CommitReservation {
+                state: Arc::clone(&self.0),
+                finished: false,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn log_writer_retries_settlement_without_losing_or_rewriting_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let limiter = Arc::new(CommitLimiter::default());
+        limiter.0.fail_next.store(true, Ordering::SeqCst);
+        let manager = RuntimeLogManager::open_with_limiter(
+            directory.path().to_path_buf(),
+            30,
+            24,
+            64,
+            limiter.clone(),
+        )
+        .unwrap();
+        manager.record("info", "test", "one record");
+        manager.flush().await.unwrap();
+        assert_eq!(limiter.0.unfinished_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(limiter.0.successful_commits.load(Ordering::SeqCst), 1);
+        let records = manager.read(None, 10).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].message, "one record");
+        manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_and_diagnostics_share_the_limit_and_report_rejection() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let memory = root.join("memory.db");
+        let graph = root.join("graph.db");
+        fs::write(&memory, []).unwrap();
+        fs::write(&graph, []).unwrap();
+        for name in ["memory-backups", "graph-backups", "logs"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        let mib = 1024 * 1024;
+        let limits = claw_api::StorageLimits {
+            volume_bytes: 16 * mib,
+            memory_db_bytes: mib,
+            graph_db_bytes: mib,
+            wal_soft_bytes: mib,
+            wal_reserve_bytes: mib,
+            wal_per_database_soft_bytes: mib,
+            wal_per_database_hard_bytes: 2 * mib,
+            backup_temp_bytes: 4 * mib,
+            logs_bytes: 16 * 1024,
+            reserve_bytes: 2 * mib,
+            max_dedup_entries: 32,
+            ..claw_api::StorageLimits::default()
+        };
+        let limiter = crate::storage_budget::StorageBudget::new(
+            root,
+            &memory,
+            &graph,
+            &root.join("memory-backups"),
+            &root.join("graph-backups"),
+            &root.join("logs"),
+            limits,
+        )
+        .unwrap();
+        let audit = claw_tools::AuditLogger::new_with_limiter(
+            root.join("logs/audit.jsonl"),
+            limiter.clone(),
+        )
+        .unwrap();
+        let audit_entry = || claw_tools::AuditEntry {
+            timestamp: Utc::now(),
+            tool: "fixture".to_string(),
+            action: "check".to_string(),
+            input_hash: claw_tools::hash_input("fixture"),
+            success: true,
+            duration_ms: 0,
+            error: None,
+        };
+        audit.log(&audit_entry()).unwrap();
+        let logs =
+            RuntimeLogManager::open_with_limiter(root.join("logs"), 30, 24, 64, limiter).unwrap();
+        logs.record("info", "test", &"x".repeat(10_000));
+        logs.flush().await.unwrap();
+        assert_eq!(logs.status().dropped_records, 0);
+        logs.record("info", "test", &"y".repeat(8_000));
+        logs.flush().await.unwrap();
+        let status = logs.status();
+        assert_eq!(status.dropped_records, 1);
+        assert!(status.last_error.is_some());
+        assert!(matches!(
+            audit.log(&audit_entry()),
+            Err(ClawError::ResourceLimit(_))
+        ));
+        logs.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn bounded_writer_reads_recent_records_and_excludes_unknown_files() {

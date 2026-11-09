@@ -1,24 +1,100 @@
 # 离线事件回放
 
-使用 Python 3.15.2；无需第三方包。输入是本地 NDJSON 文件，每行一个由 `claw_api::RuntimeEvent` 序列化的事件。程序不会连接设备或远程服务。
+使用 Python 3.15.2；无需第三方包。先按[开发规范](../../docs/DEV.md#开发工具链)创建 `.tmp/venv-claw-dev`，以下命令从 `tools/embodied` 目录执行。输入是本地 NDJSON 文件，每行一个由 `claw_api::RuntimeEvent` 序列化的事件。程序不会连接设备或远程服务。`microduck_rl` 使用独立的 Python 3.12.16 环境，不要混用。
 
 ```powershell
-python embodied.py replay ../../tests/fixtures/embodied/events.ndjson
-python embodied.py evaluate ../../tests/fixtures/embodied/events.ndjson
-python embodied.py skill-draft ../../tests/fixtures/embodied/events.ndjson --device "Microduck" --version "robotd version" --result-source "bench observation"
-python -B -m unittest discover -s tests
+$python = '../../.tmp/venv-claw-dev/Scripts/python.exe'
+& $python -B embodied.py replay ../../tests/fixtures/embodied/events.ndjson
+& $python -B embodied.py evaluate ../../tests/fixtures/embodied/events.ndjson
+& $python -B embodied.py skill-draft ../../tests/fixtures/embodied/events.ndjson --device "Microduck" --version "robotd version" --result-source "bench observation"
+& $python -B -m unittest discover -s tests
 ```
 
-`replay` 按输入顺序显示完整事件和评测；`evaluate` 按 thread/request 汇总动作、观察到的序列缺口、重复或乱序，以及最后观察到的运行状态。缺口按输入顺序记录，不证明事件在其他地方不存在。`snapshot` 是传输快照，不当作持久事件补齐缺口。`cancelling` 和 `recovery_required` 不是结束状态；即使运行结束，设备安全状态仍为未知。输出含原始工具结果，保存或分享前应自行检查内容。
+找不到文件时先确认当前目录为 `tools/embodied`；Python 版本不对时运行 `& $python --version`，并按开发规范检查对应环境。
 
-输入校验覆盖事件信封的身份、序列、状态和 `kind.type`，以及同一 thread/request 的 trace 与 fingerprint 一致性；不验证各类 `kind` 的全部字段，也不替代 Rust 的 serde 校验。
+`replay` 按输入顺序显示完整事件和评测；`evaluate` 按 thread/request 汇总动作、观察到的序列缺口、重复或乱序，以及最新序号对应的运行状态。动作按序号排列，重复事件不重复计入；迟到事件不会回退状态。`out_of_order` 包含重复和迟到的事件，`duplicates` 单独列出已见过的事件序号。缺口按输入顺序记录，后到事件和快照不会抹去记录，也不证明事件在其他地方不存在。`snapshot` 不是持久事件，但会为后续事件建立序号基准；同序号快照可反映确认后的状态变化。`last_sequence` 只统计事件，不包含快照。`cancelling` 和 `recovery_required` 不是结束状态；即使运行结束，设备安全状态仍为未知。输出含原始工具结果，保存或分享前应自行检查内容。
+
+输入校验覆盖事件信封的身份、序列、状态和 `kind.type`，以及同一 thread/request 的 trace、fingerprint 和非 null run/agent 身份一致性；旧记录中的 null 身份可以由后续记录补充。不验证各类 `kind` 的全部字段，也不替代 Rust 的 serde 校验。
+
+后续 Python 推理实验可以复用 `evaluate` 命令和 `embodied.evaluate` 汇总运行事件，并用上述 unittest 命令回归；`embodied.py` 只处理已有事件，设备动作的成功判据由 Rust 执行层与观测负责。
 
 `skill-draft` 输出到标准输出，不自动安装或写入 Skill 目录。设备、版本和结果来源由使用者提供，并不由程序验证。`review_required` 位于正文：现有加载器拒绝 frontmatter 中的额外字段，也不会把正文中的标记作为审批机制。请人工核对来源、结果和设备观察后再决定是否使用草稿。
 
-## Go、Rust 与官方仿真联调
+`openai_bridge.py` 供真实模型测试驱动使用：它将 Claw 请求转换为 OpenAI Responses，处理工具名称映射，并在有界的进程内缓存中保留续传状态。Sol/Terra 的真实模型回归使用该桥和模拟健康工具；生产 `OpenAIProvider` 的原生 Responses 接入仍待实施。桥的缓存随进程退出而消失，生产配置与凭据管理仍由宿主负责。普通离线回放、评测和仿真测试无需 API key。
 
-在 Linux 隔离环境中提供三个可执行文件的绝对路径。脚本占用本地端口 18585，启动模型替身和两个 `robotd --fake --no-policy` 进程，并在结束时关闭进程。它检查在线模型转发、离线巡检、SSE、ACK 和请求重放。
+## Rust 网关与官方仿真联调
+
+在 Linux 隔离环境中，从 `tools/embodied` 目录提供三个可执行文件的绝对路径。脚本占用本地端口 18585，启动模型替身和两个 `robotd --fake --no-policy` 进程，并在结束时关闭进程。它检查在线模型转发、离线巡检、SSE、ACK 和请求重放。以下命令使用已按开发规范创建的 Linux Python 环境。
 
 ```bash
-uv run --locked --python 3.15.2 python -B smoke_gateway.py /path/to/claw /path/to/gateway /path/to/robotd
+../../.tmp/venv-claw-dev/bin/python -B smoke_gateway.py /path/to/claw /path/to/claw-gateway /path/to/robotd
 ```
+
+用相同产物执行长程验证。输出目录必须不存在，两套实例就绪后计时。脚本记录健康与强制不健康、ACK、重放、RSS、累计 CPU、数据库及 WAL 大小和请求延迟分位数。设备周期耗时另行测量。
+
+```bash
+../../.tmp/venv-claw-dev/bin/python -B soak_microduck.py /path/to/claw /path/to/claw-gateway /path/to/robotd /path/to/output --duration 3600 --interval 10
+```
+
+## 共享预算与模拟语音短测
+
+`resource_suite.py` 通过标准输入连接 Rust `resource_probe`。该测试入口使用实际 `RuntimeServices`、`RuntimeController` 和 `RuntimeFacade`；模型和音频是替身。probe 的压力配置显式设为 8 个执行、16 个等待，生产默认仍可采用更严格的 4 个执行。先为当前源码构建 `cargo build --locked -p claw-runtime --example resource_probe`，然后从仓库根目录执行，输出目录必须是 `.tmp` 内不存在的目录：
+
+```bash
+python -B tools/embodied/resource_suite.py smoke --binary /path/to/resource_probe --output .tmp/resource-smoke
+python -B tools/embodied/resource_suite.py voice --binary /path/to/resource_probe --output .tmp/resource-voice
+python -B tools/embodied/resource_suite.py overload --binary /path/to/resource_probe --output .tmp/resource-overload
+python -B tools/embodied/resource_suite.py restart --binary /path/to/resource_probe --output .tmp/resource-restart
+```
+
+短测记录 Rust 返回的请求身份和状态，并检查模拟语音分段、旧回合和分别确认播放停止。模拟音频不代表真实识别、合成、麦克风或扬声器性能。probe 只有一个标准输入通道，不能用它证明实际独立控制通道在拥塞时可用。输出保留首错和 probe 的标准错误；失败目录不可复用。
+
+`recovery` 子命令注入替身读故障，检查同一 Rust kernel 的实际隔离和周期探测；稳定过程中再注入一次探测故障，确认命中后从第二次解除起等待至少 60 秒，恢复后再次执行并核对重放。用 `--fixture queryable` 或 `--fixture unqueryable` 分别选择两种替身。它不能代替 24 小时测试。
+
+`restart` 在不连接设备的替身上记录一次模拟副作用，强杀测试 probe，再重新打开同一个测试根，检查原请求身份和持久效果日志。`--fixture queryable` 和 `--fixture unqueryable` 可分别测试两种替身；当前两者重启后都无法查询旧动作。独占锁防止两个 probe 同时写入，日志不会截断；这些日志只证明模拟副作用发生，不证明动作已完成。
+
+`load` 固定每秒提交一次、持续十分钟，需提供冻结源码清单及对应的 Cargo.lock、`.tmp` 下的本地控制 socket、控制 daemon 的摘要，以及能将 probe 直接放入独立 cgroup 的启动器；先按部署环境建立相应 cgroup。控制进程身份从 Unix socket 的 peer credentials 获取，不能手填 PID。示例中的路径和组名需替换为实际值：
+
+```bash
+FSQ_PROBE_STORAGE_VOLUME_BYTES=1003896832 FSQ_PROBE_STORAGE_BACKUP_BYTES=467025920 python -B tools/embodied/resource_suite.py load --binary /path/to/resource_probe --output .tmp/resource-load --data-root .tmp/actor/run --fs-nonce <actor-fs-nonce> --storage-volume-bytes 1003896832 --storage-backup-bytes 467025920 --manifest /path/to/source-manifest.json --lock /path/to/frozen/Cargo.lock --control-socket .tmp/robotd.sock --control-sha256 <daemon-sha256> --profile full --launcher-json '["cgexec","-g","cpu,memory:claw-agent"]'
+```
+
+程序读取实际 cgroup 和父组的约束，CPU 或内存组未隔离、有效内存上限不符合配置时不开始负载。`restricted` 对应 128 MiB，`full` 对应 256 MiB。三组基线与候选运行结束后，用 `compare --baseline` 和 `--candidate` 各提供三个 `summary.json` 路径进行配对比较。相对检查失败时总体为 `failed`；相对检查通过但缺少已冻结的绝对 p99 目标时，总体为 `unverified`。
+
+报告保留实际运行实例返回的存储配置，旧版本未提供的字段不补默认值。当前负载只检查原有容量预算，不验证逐库 WAL 限额或备份读写限制是否生效；摘要将这两项执行证据标为 `unknown`。
+
+历史版没有 probe 和资源投影时，使用两版共有的 HTTP 健康巡检做性能对照。分别预启动基线和候选的真实宿主、网关与正常 FakeIo daemon，准备新实例目录；两边的 `config.toml` 均设置上面的 8 个 Agent 并发、请求保留 2/30 天和记忆上限 2，分别记录文件摘要。候选可根据实际文件系统收紧存储预算，不把这些旧版没有的字段补成虚假的观测值。PID JSON 只包含三个不同的正整数，键为 `host`、`gateway`、`robotd`，由启动程序产生；驱动会重新核对进程可执行文件摘要、工作目录、socket peer 和资源组。两版使用同一驱动、同一 daemon 和相同 cgroup 限制；旧版不提供的运行时预算和维护字段记录为 null，不推断它们的值。
+
+```bash
+python -B tools/embodied/resource_suite.py http600 --role baseline --pids-json .tmp/baseline-pids.json --data-root .tmp/baseline-instance --fs-nonce <baseline-fs-nonce> --port 18585 --host-sha256 <baseline-host-sha256> --gateway-sha256 <baseline-gateway-sha256> --robotd-sha256 <daemon-sha256> --manifest /path/to/baseline-manifest.json --lock /path/to/baseline-Cargo.lock --profile full --output .tmp/baseline-load-1
+python -B tools/embodied/resource_suite.py http600 --role candidate --pids-json .tmp/candidate-pids.json --data-root .tmp/candidate-instance --fs-nonce <candidate-fs-nonce> --storage-volume-bytes 1003896832 --storage-backup-bytes 467025920 --port 18585 --host-sha256 <candidate-host-sha256> --gateway-sha256 <candidate-gateway-sha256> --robotd-sha256 <daemon-sha256> --manifest /path/to/candidate-manifest.json --lock /path/to/candidate-Cargo.lock --profile full --output .tmp/candidate-load-1
+python -B tools/embodied/resource_suite.py compare-http --baseline .tmp/baseline-load-{1,2,3}/summary.json --candidate .tmp/candidate-load-{1,2,3}/summary.json
+```
+
+各运行独立持续 600 秒，每秒到达一个请求，至少 570 个须受理并完成、确认和同身份重放；不得把旧闭环 soak 结果当作固定到达的基线。比较器分别检查提交、从提交到终态可见、确认和重放四段的精确 p99，每组候选不得超过对应基线的 110%。当前尚无可读取且已冻结的绝对 p99 目标；相对检查通过时总体为 `unverified`，相对检查失败时为 `failed`，两者均为 `passed=false`。两版的源码清单、锁文件和宿主摘要分别留证，锁文件允许不同；这只说明共同 HTTP 巡检路径，不代表模型或语音延迟。上述命令只是显式启动方式，默认不会运行十分钟测试。
+
+使用 Docker 时，让控制器、假控制服务和 Agent 分别处于独立容器；仅 Agent 设置 `--memory 256m --memory-swap 256m --cpus 1 --pids-limit 64`（`restricted` 将两处内存值改为 `128m`）。控制器和 Agent 使用 `--pid host --cgroupns host`，并把同一个新测试卷挂在相同的 `/work` 路径；卷内只放这次脚本、锁文件、probe 与独立 `.tmp` 数据。控制器只读挂载准备好的 Linux Docker CLI，并挂载本机 Docker socket。启动参数示例为 `--launcher-json '["docker","--host","unix:///var/run/docker.sock","exec","-i","<agent-container-id>"]' --agent-container-id <agent-container-id>`，其中 ID 是 `docker inspect` 给出的完整 64 位 ID。驱动会将 Rust ready 中的 PID 与容器、`/proc` 可执行文件摘要、启动时间和 cgroup 核对；强杀使用该进程的 pidfd，不把 Docker 客户端 PID 算作 Agent。实际资源组不具备 1 CPU、64 进程、零 swap 和对应内存上限时，测试会拒绝运行。
+
+每轮实验 trace 流式写入测试输出目录中的 `events.jsonl.gz`，正常轮询只保留状态或身份变化，同时累计全部轮询次数和延迟。trace 压缩上限为 16 MiB，另有受限子进程输出、摘要和效果日志；触顶即失败并保留首错。摘要包含 trace 的 SHA-256；把摘要和必要首错复制到证据目录，完整 trace 保留在测试卷。正常音频数据不会写入 trace。
+
+`recovery24` 使用与 `load` 相同的隔离、源码和控制进程参数，显式调用后才开始真实 24 小时测试。计划以种子 47 预先排列两类读依赖替身，各注入 3 次故障；每次核对实际命中、至少 60 秒稳定及恢复后的新请求，并在每两次恢复后按 Rust RestartBudget 执行一次受限重启。故障命中、恢复和重启分别计数；任何未命中、恢复不完整、许可拒绝、采样缺失或时钟不足 24 小时都会失败。该入口目前不覆盖完整的正常负载、过载和维护阶段，即使读依赖恢复全部通过，总体仍为 `unverified`。它不证明物理动作恢复。
+
+1,000 次确定性交错与 24 小时真实墙钟分开登记；当前没有对应的执行入口，不能把计划当作结果。计划函数接受种子 4701 和 4702 排列替身，单次 `recovery` 仍通过 `--fixture` 显式选择；这不表示已经运行种子测试。正式长测尚未运行。
+
+`soak1h` 驱动预先启动的两组真实 Rust 宿主和网关，每组每秒提交一次巡检请求，持续一小时；同时每分钟建立一次缓慢读取的 SSE 订阅，并核对重连快照。该检查证明缓慢订阅和快照恢复，不能单凭少量读取证明 TCP 发送缓冲已被填满。每十秒记录两套假控制服务的原始健康状态、周期频率、进程资源和数据库大小；结束时要求实际维护完成次数增长，实时库中的长期记忆、请求和图运行各有两行。实际负载与慢订阅仍需在冻结产物上验收。
+
+先在控制服务所在组外的独立进程中启动模型替身，准备新的 `.tmp` 目录：
+
+```bash
+python -B tools/embodied/resource_suite.py model-stub --port 18200 --output .tmp/resource-model-stub
+```
+
+启动两组使用 FakeIo 的 robotd、宿主和网关。宿主与网关各自在受限资源组中，robotd、模型替身和驱动位于资源组外；各宿主应加载 `agent.max_concurrent_runs=8`、`runtime.resources.active_tasks=8`、`runtime.resources.waiting_tasks=16`、`runtime.max_terminal_requests=2`、`runtime.terminal_retention_days=30` 和 `memory.max_entries=2`。让网关的 `FSQ_GATEWAY_MODEL_URL` 指向 `http://127.0.0.1:18200/model`，`FSQ_GATEWAY_MODEL_SOCKET` 与其宿主的 `--model-socket` 指向同一个私有 Unix socket。使用现有格式的 PID JSON，包含 `normal`、`unhealthy` 两组各自的 `robotd`、`host`、`gateway` 进程；各假控制服务的 socket 位于对应实例数据目录下的 `robot.sock`。正常实例健康值须为 true，强制异常实例为 false，两者原始周期频率均须至少 45 Hz。
+
+```bash
+python -B tools/embodied/resource_suite.py soak1h --pids-json .tmp/resource-pids.json --data-root .tmp/resource-instances --normal-fs-nonce <normal-fs-nonce> --unhealthy-fs-nonce <unhealthy-fs-nonce> --storage-volume-bytes 1003896832 --storage-backup-bytes 467025920 --normal-port 18100 --unhealthy-port 18101 --model-port 18200 --host-sha256 <host-sha256> --gateway-sha256 <gateway-sha256> --robotd-sha256 <robotd-sha256> --manifest /path/to/source-manifest.json --lock /path/to/frozen/Cargo.lock --profile full --output .tmp/resource-soak1h
+```
+
+脚本会核对当前进程、实际加载的配置、源码清单与锁文件、cgroup 和维护计数；任一检查失败即保留首错并停止提交新请求。已有请求在退出前等待结果。`full` 和 `restricted` 分别要求实际组上限 256 MiB 和 128 MiB；无法确认隔离时不会开始正式负载。所有数据均来自替身，不代表设备上的语音识别、语音合成或板端性能。
+
+正式负载的 Actor 数据根须位于带 nonce 标记的独立 1 GiB ext4 文件系统；控制器 trace 和编译缓存位于文件系统外。一小时的两个 Actor 各用独立文件系统。上面的数值来自一次实测可用空间，重新格式化新文件后必须重新测量；只可收紧 volume 和 backup/temp 上限，并保留实际至少 128 MiB。`FSQ_PROBE_STORAGE_*` 必须设置在真正启动 probe 的 Agent 环境中；脚本核对 ready 中的实际值、分类总和和文件系统，并每分钟按需读取同实例账本。忙时明确记录 busy，不把它写成零值。

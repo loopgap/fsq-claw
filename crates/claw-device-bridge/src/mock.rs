@@ -72,6 +72,10 @@ impl Device for MockDevice {
         self.connected.load(Ordering::SeqCst)
     }
 
+    fn local_work_lifetime(&self) -> claw_api::ToolLocalWorkLifetime {
+        claw_api::ToolLocalWorkLifetime::FutureOwnsWork
+    }
+
     fn info(&self) -> DeviceInfo {
         DeviceInfo {
             name: self.name.clone(),
@@ -145,6 +149,30 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].payload, b"hello");
         assert_eq!(sent[0].direction, Direction::Tx);
+    }
+
+    #[tokio::test]
+    async fn mock_write_future_owns_work_while_the_record_lock_is_busy() {
+        let mut device = MockDevice::new("test");
+        device.connect().await.unwrap();
+        assert_eq!(
+            device.local_work_lifetime(),
+            claw_api::ToolLocalWorkLifetime::FutureOwnsWork
+        );
+        let sent = device.sent.lock().await;
+        let message = DeviceMessage::tx(b"stop");
+        let mut write = Box::pin(device.write(&message, Duration::from_secs(1)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), write.as_mut())
+                .await
+                .is_err()
+        );
+        assert!(sent.is_empty());
+        drop(sent);
+        write.await.unwrap();
+        let recorded = device.sent_messages().await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].payload, b"stop");
     }
 
     #[tokio::test]

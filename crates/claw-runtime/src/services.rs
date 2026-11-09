@@ -1,7 +1,9 @@
 //! Shared runtime assembly for all presentation layers.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::RwLock;
 #[cfg(feature = "robot")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -21,8 +23,11 @@ use tokio::sync::Mutex;
 
 use crate::backup::BackupStatus;
 use crate::controller::RuntimeBindings;
+use crate::file_lock::{FileLock, LockKind, MaintenanceGate};
 use crate::logging::{RuntimeLogEntry, RuntimeLogManager, RuntimeLogStatus};
 use crate::session::SessionManager;
+use crate::storage_budget::StorageBudget;
+pub use crate::storage_budget::StorageStatus;
 use crate::{
     Agent, CheckpointManager, ExecutionKernel, GraphRunner, RuntimeProfile, SqliteCheckpointStore,
     StateBackupManager,
@@ -55,6 +60,8 @@ pub enum RuntimeServiceError {
     Session(claw_api::ClawError),
     #[error("runtime state recovery failed: {0}")]
     State(String),
+    #[error("storage recovery requires attention: {0}")]
+    RecoveryRequired(String),
     #[error("required extension failed: {0}")]
     Extension(String),
 }
@@ -64,6 +71,33 @@ pub enum RuntimeServiceError {
 pub struct RuntimeRecoveryStatus {
     pub checkpoint: BackupStatus,
     pub memory: BackupStatus,
+    /// Execution remains restricted until the recorded restore is reconciled.
+    #[serde(default)]
+    pub reconciliation_required: bool,
+}
+
+/// Observable results from one bounded maintenance attempt.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MaintenanceReport {
+    pub removed_requests: usize,
+    pub probes_attempted: u64,
+    pub busy: bool,
+    pub deferred: bool,
+}
+
+/// File-only diagnostics available even when the runtime cannot open its stores.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StorageStartupDiagnostic {
+    pub memory_path: String,
+    pub graph_path: String,
+    pub memory_bytes: Option<u64>,
+    pub graph_bytes: Option<u64>,
+    pub memory_wal_bytes: Option<u64>,
+    pub graph_wal_bytes: Option<u64>,
+    pub reconciliation_required: bool,
+    pub memory_backup_manifests: Option<usize>,
+    pub graph_backup_manifests: Option<usize>,
+    pub errors: Vec<String>,
 }
 
 #[cfg(feature = "robot")]
@@ -83,9 +117,15 @@ pub struct RuntimeServices {
     backup_manager: Arc<StateBackupManager>,
     memory: Arc<dyn Memory>,
     sqlite_memory: Arc<SqliteMemory>,
+    memory_lifecycle_guard: Mutex<Option<Arc<File>>>,
     session_manager: Arc<SessionManager>,
     memory_backup_manager: Arc<StateBackupManager>,
     logs: Arc<RuntimeLogManager>,
+    data_root: PathBuf,
+    storage: Arc<StorageBudget>,
+    maintenance: MaintenanceGate,
+    retention_settings: RwLock<(u32, usize)>,
+    reconciliation_required: bool,
     config: Config,
     workspace_root: Arc<std::sync::RwLock<PathBuf>>,
     profile: RuntimeProfile,
@@ -106,6 +146,79 @@ pub struct RuntimeServices {
 }
 
 impl RuntimeServices {
+    /// Inspect existing storage files without opening a database or creating files.
+    pub fn inspect_storage_read_only(
+        config: &Config,
+    ) -> Result<StorageStartupDiagnostic, RuntimeServiceError> {
+        let root = resolve_runtime_path(&config.workspace.memory_dir)?;
+        let root = if root.exists() {
+            std::fs::canonicalize(root)?
+        } else {
+            root
+        };
+        let memory_path = resolve_runtime_path(&config.memory.path)?;
+        let memory_path = if memory_path.exists() {
+            std::fs::canonicalize(memory_path)?
+        } else {
+            memory_path
+        };
+        let graph_path = root.join("graph-checkpoints.db");
+        let memory = StateBackupManager::new(memory_path.clone(), root.join("memory-backups"), 3);
+        let graph = StateBackupManager::new(graph_path.clone(), root.join("backups"), 3);
+        let mut errors = Vec::new();
+        let mut reconciliation_required = false;
+        for manager in [&memory, &graph] {
+            if let Err(error) = manager.check_recovery_reviews() {
+                reconciliation_required = true;
+                errors.push(error.to_string());
+            }
+        }
+        let mut size = |path: &Path| -> Option<u64> {
+            match std::fs::metadata(path) {
+                Ok(metadata) if metadata.is_file() => Some(metadata.len()),
+                Ok(_) => {
+                    errors.push(format!("{} is not a regular file", path.display()));
+                    None
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    errors.push(format!("inspect {}: {error}", path.display()));
+                    None
+                }
+            }
+        };
+        let memory_bytes = size(&memory_path);
+        let graph_bytes = size(&graph_path);
+        let memory_wal_bytes = size(&sqlite_sidecar_path(&memory_path, "-wal"));
+        let graph_wal_bytes = size(&sqlite_sidecar_path(&graph_path, "-wal"));
+        let memory_backup_manifests = match memory.status() {
+            Ok(status) => Some(status.available_manifests),
+            Err(error) => {
+                errors.push(error.to_string());
+                None
+            }
+        };
+        let graph_backup_manifests = match graph.status() {
+            Ok(status) => Some(status.available_manifests),
+            Err(error) => {
+                errors.push(error.to_string());
+                None
+            }
+        };
+        Ok(StorageStartupDiagnostic {
+            memory_path: memory_path.display().to_string(),
+            graph_path: graph_path.display().to_string(),
+            memory_bytes,
+            graph_bytes,
+            memory_wal_bytes,
+            graph_wal_bytes,
+            reconciliation_required,
+            memory_backup_manifests,
+            graph_backup_manifests,
+            errors,
+        })
+    }
+
     /// Load the standard global/project configuration and assemble the runtime.
     pub async fn load(profile: RuntimeProfile) -> Result<Self, RuntimeServiceError> {
         let current_dir = std::env::current_dir()?;
@@ -120,7 +233,17 @@ impl RuntimeServices {
         config: &Config,
         profile: RuntimeProfile,
     ) -> Result<Self, RuntimeServiceError> {
-        Self::start_inner(config, profile, None).await
+        Self::start_inner(config, profile, None, Vec::new()).await
+    }
+
+    /// Register host-selected tools through the same policy, registry and audit.
+    /// This does not grant capabilities or allow replacing built-in tools.
+    pub async fn start_with_tools(
+        config: &Config,
+        profile: RuntimeProfile,
+        tools: Vec<Arc<dyn claw_api::Tool>>,
+    ) -> Result<Self, RuntimeServiceError> {
+        Self::start_inner(config, profile, None, tools).await
     }
 
     /// Assemble a runtime with read-only health access to a host-selected Microduck socket.
@@ -147,14 +270,21 @@ impl RuntimeServices {
         let socket = socket.canonicalize().map_err(|error| {
             RuntimeServiceError::State(format!("cannot resolve Microduck socket: {error}"))
         })?;
-        Self::start_inner(config, profile, Some(socket)).await
+        Self::start_inner(config, profile, Some(socket), Vec::new()).await
     }
 
     async fn start_inner(
         config: &Config,
         profile: RuntimeProfile,
         microduck_socket: Option<PathBuf>,
+        host_tools: Vec<Arc<dyn claw_api::Tool>>,
     ) -> Result<Self, RuntimeServiceError> {
+        config
+            .runtime
+            .resources
+            .validate()
+            .map_err(claw_api::ClawError::Config)
+            .map_err(RuntimeServiceError::Config)?;
         #[cfg(not(all(feature = "robot", unix)))]
         let _ = &microduck_socket;
         #[cfg(not(feature = "robot"))]
@@ -213,6 +343,10 @@ impl RuntimeServices {
         }
         let (registry, workspace_root_handle) =
             default_registry_for_workspace(profile.tool_profile(), workspace_root);
+        let mut registry = registry;
+        for tool in host_tools {
+            registry.register_arc_with_source(tool, "host")?;
+        }
         #[cfg(all(feature = "robot", unix))]
         let registry = {
             let mut registry = registry;
@@ -316,18 +450,13 @@ impl RuntimeServices {
         });
         let runtime_memory_dir = resolve_runtime_path(&config.workspace.memory_dir)?;
         std::fs::create_dir_all(&runtime_memory_dir)?;
-        let checkpoint_path = runtime_memory_dir.join("graph-checkpoints.db");
-        if !checkpoint_path.exists() {
-            std::fs::File::create(&checkpoint_path)?;
-        }
-        let checkpoint_security_path = std::fs::canonicalize(&checkpoint_path)?;
+        let runtime_memory_dir = std::fs::canonicalize(runtime_memory_dir)?;
+        let checkpoint_path =
+            normalize_database_path(&runtime_memory_dir.join("graph-checkpoints.db"))?;
+        let checkpoint_security_path = checkpoint_path.clone();
         let state_backup_dir = runtime_memory_dir.join("backups");
         std::fs::create_dir_all(&state_backup_dir)?;
         let state_backup_dir = std::fs::canonicalize(state_backup_dir)?;
-        let checkpoint_url = format!(
-            "sqlite://{}",
-            checkpoint_path.to_string_lossy().replace('\\', "/")
-        );
         let memory_path = normalize_database_path(&config.memory.path)?;
         if memory_path == checkpoint_security_path {
             return Err(RuntimeServiceError::State(
@@ -345,78 +474,180 @@ impl RuntimeServices {
         }
         let memory_backup_manager = Arc::new(StateBackupManager::new(
             memory_path.clone(),
-            memory_backup_dir,
+            memory_backup_dir.clone(),
             3,
         ));
         let backup_manager = Arc::new(StateBackupManager::new(
-            checkpoint_path,
+            checkpoint_path.clone(),
             state_backup_dir,
             3,
         ));
         let logs_dir = resolve_runtime_path(&config.workspace.logs_dir)?;
-        let logs = RuntimeLogManager::open(
+        std::fs::create_dir_all(&logs_dir)?;
+        let storage = StorageBudget::new(
+            &runtime_memory_dir,
+            &memory_path,
+            &checkpoint_path,
+            &memory_backup_dir,
+            backup_manager.backup_directory(),
+            &logs_dir,
+            config.runtime.resources.storage,
+        )
+        .map_err(RuntimeServiceError::Session)?;
+        let limiter: Arc<dyn claw_api::storage_budget::StorageLimiter> = storage.clone();
+        let maintenance = MaintenanceGate::for_database(&checkpoint_path)
+            .map_err(RuntimeServiceError::Checkpoint)?;
+        let (memory_lifecycle_guard, graph_lifecycle_guard, reconciliation_required) =
+            prepare_database_pair(
+                &memory_backup_manager,
+                &backup_manager,
+                Arc::clone(&limiter),
+            )
+            .await?;
+        let audit = Arc::new(AuditLogger::new_with_limiter(
+            logs_dir.join("audit.jsonl"),
+            Arc::clone(&limiter),
+        )?);
+        let logs = RuntimeLogManager::open_with_limiter(
             logs_dir.clone(),
             config.workspace.log_retention_days,
             config.workspace.log_cleanup_interval_hours,
             config.workspace.log_queue_capacity,
+            Arc::clone(&limiter),
         )
         .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
-        logs.record("info", "runtime", "diagnostic log manager started");
-        let audit = Arc::new(AuditLogger::new(logs_dir.join("audit.jsonl"))?);
 
-        let checkpoint_manager =
-            Arc::new(open_checkpoint_manager(&checkpoint_url, &backup_manager).await?);
-        let checkpoint_store = match SqliteCheckpointStore::new(&checkpoint_url).await {
-            Ok(store) => Arc::new(store),
-            Err(error) => {
-                close_startup_databases(checkpoint_manager, None, None, None).await;
-                return Err(RuntimeServiceError::Checkpoint(error));
-            }
+        let graph_identity = checkpoint_security_path.to_str().ok_or_else(|| {
+            RuntimeServiceError::State("graph database path is not UTF-8".to_string())
+        })?;
+        // Request-bound memory accounting (store_for_request) requires the
+        // private WAL VFS, so the shared production memory must open through
+        // the managed storage path; the legacy constructor leaves the backend
+        // without accounting and every automatic save would fail.
+        let memory_wal_vfs = claw_memory::sqlite_vfs::WalVfsDatabase::register(
+            &memory_path,
+            claw_api::storage_budget::WalDatabase::Memory,
+            config.runtime.resources.storage.wal_per_database_hard_bytes,
+        )
+        .map_err(RuntimeServiceError::Memory)?;
+        let sqlite_memory = match SqliteMemory::open_with_managed_storage(
+            &memory_path,
+            2,
+            &config.runtime.resources.storage,
+            Arc::clone(&limiter),
+            Arc::clone(&memory_lifecycle_guard),
+            memory_wal_vfs,
+        )
+        .await
+        {
+            Ok(memory) => Arc::new(memory.with_max_entries(config.memory.max_entries)),
+            Err(error) => return Err(RuntimeServiceError::Memory(error)),
         };
-        if let Err(error) = backup_manager.create(checkpoint_manager.as_ref()).await {
-            close_startup_databases(checkpoint_manager, Some(checkpoint_store), None, None).await;
-            return Err(RuntimeServiceError::State(error.to_string()));
-        }
-
-        let pool_size = match profile {
-            // SQLite serializes writes; four connections preserve read
-            // concurrency without creating ten idle handles and excess WAL
-            // contention for the common desktop workload.
-            RuntimeProfile::PcAgent => 4,
-            RuntimeProfile::EmbeddedAgent => 2,
-        };
-        let sqlite_memory =
-            match open_sqlite_memory(&memory_path, pool_size, &memory_backup_manager).await {
-                Ok(memory) => Arc::new(memory),
-                Err(error) => {
-                    close_startup_databases(checkpoint_manager, Some(checkpoint_store), None, None)
-                        .await;
-                    return Err(error);
-                }
-            };
-        if let Err(error) = memory_backup_manager.create(sqlite_memory.as_ref()).await {
-            close_startup_databases(
-                checkpoint_manager,
-                Some(checkpoint_store),
-                Some(sqlite_memory),
-                None,
-            )
-            .await;
-            return Err(RuntimeServiceError::State(error.to_string()));
-        }
-        let session_manager = match SessionManager::open(&memory_path).await {
+        let memory_pool = sqlite_memory
+            .runtime_shared_pool()
+            .await
+            .map_err(RuntimeServiceError::Memory)?;
+        let session_manager = match SessionManager::from_shared_pool(
+            memory_pool,
+            &config.runtime.resources.storage,
+            Arc::clone(&limiter),
+            sqlite_memory.runtime_wal_vfs(),
+        )
+        .await
+        {
             Ok(manager) => Arc::new(manager),
             Err(error) => {
-                close_startup_databases(
-                    checkpoint_manager,
-                    Some(checkpoint_store),
-                    Some(sqlite_memory),
-                    None,
-                )
-                .await;
+                sqlite_memory.close().await;
                 return Err(RuntimeServiceError::Session(error));
             }
         };
+        if let Err(error) = session_manager
+            .bind_storage_limits(
+                config.runtime.resources.storage,
+                config.runtime.terminal_retention_days,
+            )
+            .await
+        {
+            session_manager.close().await;
+            sqlite_memory.close().await;
+            return Err(RuntimeServiceError::Session(error));
+        }
+        if let Err(error) = session_manager
+            .bind_storage_layout(graph_identity, &memory_backup_dir)
+            .await
+        {
+            session_manager.close().await;
+            sqlite_memory.close().await;
+            return Err(RuntimeServiceError::Session(error));
+        }
+        let checkpoint_manager = match CheckpointManager::open_path_with_limits_and_limiter(
+            &checkpoint_path,
+            &config.runtime.resources.storage,
+            Arc::clone(&limiter),
+        )
+        .await
+        {
+            Ok(manager) => Arc::new(manager),
+            Err(error) => {
+                session_manager.close().await;
+                sqlite_memory.close().await;
+                return Err(RuntimeServiceError::Checkpoint(error));
+            }
+        };
+        drop(graph_lifecycle_guard);
+        let checkpoint_store = match SqliteCheckpointStore::from_shared_pool(
+            checkpoint_manager.shared_pool(),
+            &checkpoint_path,
+            &config.runtime.resources.storage,
+            Arc::clone(&limiter),
+            checkpoint_manager.runtime_wal_vfs(),
+        )
+        .await
+        {
+            Ok(store) => Arc::new(store),
+            Err(error) => {
+                close_startup_databases(
+                    checkpoint_manager,
+                    None,
+                    Some(sqlite_memory),
+                    Some(session_manager),
+                )
+                .await;
+                return Err(RuntimeServiceError::Checkpoint(error));
+            }
+        };
+        let mut effects_restricted = reconciliation_required;
+        if !reconciliation_required {
+            match StateBackupManager::create_pair(
+                Arc::clone(&memory_backup_manager),
+                Arc::clone(&backup_manager),
+                config.runtime.resources.storage,
+                Arc::clone(&limiter),
+            )
+            .await
+            {
+                Ok(Some(report)) => {
+                    tracing::info!(manifest = %report.manifest.display(), memory_bytes = report.memory.size_bytes, graph_bytes = report.graph.size_bytes, "paired startup backup published");
+                }
+                Ok(None) | Err(claw_api::ClawError::Busy { .. }) => {
+                    tracing::warn!("paired startup backup deferred while maintenance is busy");
+                }
+                Err(claw_api::ClawError::ResourceLimit(error)) => {
+                    effects_restricted = true;
+                    tracing::warn!(%error, "storage capacity prevents a paired backup; effects are isolated");
+                }
+                Err(error) => {
+                    close_startup_databases(
+                        checkpoint_manager,
+                        Some(checkpoint_store),
+                        Some(sqlite_memory),
+                        Some(session_manager),
+                    )
+                    .await;
+                    return Err(RuntimeServiceError::State(error.to_string()));
+                }
+            }
+        }
         #[cfg(feature = "robot")]
         let robot = match config.robot.as_ref() {
             Some(robot_config) => match RobotRuntime::connect(robot_config).await {
@@ -459,13 +690,45 @@ impl RuntimeServices {
         };
         let memory: Arc<dyn Memory> = sqlite_memory.clone();
         let registry = registry.with_audit_logger(audit);
-        let kernel = Arc::new(ExecutionKernel::for_profile_with_registry(
-            profile, policy, registry,
-        ));
+        let admission = Arc::new(
+            crate::budget::AdmissionBudget::new(
+                config
+                    .agent
+                    .max_concurrent_runs
+                    .max(1)
+                    .min(config.runtime.resources.active_tasks),
+                config.runtime.resources.waiting_tasks,
+            )
+            .map_err(RuntimeServiceError::Session)?,
+        );
+        let kernel = Arc::new(
+            ExecutionKernel::for_profile_with_registry(profile, policy, registry)
+                .with_admission(admission),
+        );
+        if effects_restricted {
+            kernel.restore_global_effect_quarantine();
+        }
+        let recovery_store: Arc<dyn crate::execution::ToolRecoveryStore> = session_manager.clone();
+        kernel
+            .set_tool_recovery_store(Arc::downgrade(&recovery_store))
+            .map_err(RuntimeServiceError::Session)?;
+        if let Err(error) =
+            restore_startup_quarantine(&kernel, &session_manager, &checkpoint_store).await
+        {
+            kernel.restore_global_effect_quarantine();
+            tracing::error!(%error, "startup recovery scan failed; effects are isolated");
+        }
         let graph_runner = Arc::new(GraphRunner::new(
             Arc::clone(&kernel),
             checkpoint_store.clone(),
         ));
+        session_manager
+            .bind_retention(
+                Arc::clone(&graph_runner),
+                Arc::clone(&checkpoint_store),
+                Arc::clone(&memory_backup_manager),
+            )
+            .map_err(RuntimeServiceError::Session)?;
 
         let services = Self {
             kernel,
@@ -475,9 +738,18 @@ impl RuntimeServices {
             backup_manager,
             memory,
             sqlite_memory,
+            memory_lifecycle_guard: Mutex::new(Some(memory_lifecycle_guard)),
             session_manager,
             memory_backup_manager,
             logs,
+            data_root: runtime_memory_dir,
+            storage,
+            maintenance,
+            retention_settings: RwLock::new((
+                config.runtime.terminal_retention_days,
+                config.runtime.max_terminal_requests,
+            )),
+            reconciliation_required,
             config: config.clone(),
             workspace_root: workspace_root_handle,
             profile,
@@ -498,6 +770,14 @@ impl RuntimeServices {
         };
         #[cfg(feature = "robot")]
         services.install_robot_safety_dispatcher();
+        services
+            .logs
+            .record("info", "runtime", "diagnostic log manager started");
+        services
+            .logs
+            .flush()
+            .await
+            .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
         Ok(services)
     }
 
@@ -525,6 +805,20 @@ impl RuntimeServices {
     #[must_use]
     pub fn session_manager(&self) -> &Arc<SessionManager> {
         &self.session_manager
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_session_manager_for_test(
+        &mut self,
+        manager: Arc<SessionManager>,
+    ) -> Result<(), claw_api::ClawError> {
+        manager.bind_retention(
+            Arc::clone(&self.graph_runner),
+            Arc::clone(&self.checkpoint_store),
+            Arc::clone(&self.memory_backup_manager),
+        )?;
+        self.session_manager = manager;
+        Ok(())
     }
 
     /// Attach the complete host execution boundary to an agent.
@@ -630,6 +924,102 @@ impl RuntimeServices {
         Ok(RuntimeRecoveryStatus {
             checkpoint: self.backup_manager.status()?,
             memory: self.memory_backup_manager.status()?,
+            reconciliation_required: self.reconciliation_required,
+        })
+    }
+
+    /// The canonical directory shared by storage and restart coordination.
+    #[must_use]
+    pub fn data_root(&self) -> &Path {
+        &self.data_root
+    }
+
+    /// Whether an operator must reconcile a restored database pair.
+    #[must_use]
+    pub fn reconciliation_required(&self) -> bool {
+        self.reconciliation_required
+    }
+
+    /// Share the same accounting source with the log and audit writers.
+    #[must_use]
+    pub fn storage_limiter(&self) -> Arc<dyn claw_api::storage_budget::StorageLimiter> {
+        self.storage.clone()
+    }
+
+    /// Read actual file sizes and outstanding reservations.
+    pub async fn storage_status(&self) -> Result<StorageStatus, claw_api::ClawError> {
+        self.storage.status().await
+    }
+
+    /// Apply retention settings only to later request admissions and maintenance.
+    pub fn set_retention_limits(
+        &self,
+        days: u32,
+        max_terminal_requests: usize,
+    ) -> Result<(), claw_api::ClawError> {
+        if max_terminal_requests == 0 {
+            return Err(claw_api::ClawError::Config(
+                "terminal request limit must be positive".to_string(),
+            ));
+        }
+        let mut settings = self.retention_settings.write().map_err(|_| {
+            claw_api::ClawError::Execution("retention settings lock is poisoned".to_string())
+        })?;
+        self.session_manager
+            .set_terminal_retention_days_for_new_requests(days)?;
+        *settings = (days, max_terminal_requests);
+        Ok(())
+    }
+
+    /// Run one non-queued maintenance attempt. Its task owns the lock even if
+    /// the caller stops waiting for the result.
+    pub async fn maintenance_once(
+        self: &Arc<Self>,
+    ) -> Result<MaintenanceReport, claw_api::ClawError> {
+        let services = Arc::clone(self);
+        tokio::spawn(async move { services.maintenance_inner().await })
+            .await
+            .map_err(|error| {
+                claw_api::ClawError::Execution(format!("maintenance task failed: {error}"))
+            })?
+    }
+
+    async fn maintenance_inner(&self) -> Result<MaintenanceReport, claw_api::ClawError> {
+        let Some(guard) = self.maintenance.try_start().await? else {
+            return Ok(MaintenanceReport {
+                removed_requests: 0,
+                probes_attempted: 0,
+                busy: true,
+                deferred: false,
+            });
+        };
+        let (days, maximum) = *self.retention_settings.read().map_err(|_| {
+            claw_api::ClawError::Execution("retention settings lock is poisoned".to_string())
+        })?;
+        let outcome = if self.reconciliation_required {
+            crate::session::RetentionOutcome::default()
+        } else {
+            self.session_manager
+                .maintain_runtime_retention_guarded("runtime", days, maximum, Arc::clone(&guard))
+                .await?
+        };
+        let before = self.kernel.recovery_status().probes;
+        let budget = claw_api::budget::TaskBudget::new(
+            self.config.runtime.resources.clone(),
+            std::time::Instant::now(),
+        )
+        .map_err(|error| claw_api::ClawError::Config(error.to_string()))?;
+        // A timed-out probe can keep running after this maintenance call returns.
+        budget
+            .attach_work_lifetime(Arc::clone(&guard) as Arc<dyn Send + Sync>)
+            .map_err(|error| claw_api::ClawError::Execution(error.to_string()))?;
+        let after = self.kernel.recovery_tick(budget).await;
+        drop(guard);
+        Ok(MaintenanceReport {
+            removed_requests: outcome.deleted,
+            probes_attempted: after.probes.saturating_sub(before),
+            busy: outcome.busy,
+            deferred: outcome.deferred,
         })
     }
 
@@ -828,19 +1218,21 @@ impl RuntimeServices {
             }
         }
 
-        if let Err(error) = self
-            .backup_manager
-            .create(self.checkpoint_manager.as_ref())
+        if !self.reconciliation_required {
+            match StateBackupManager::create_pair(
+                Arc::clone(&self.memory_backup_manager),
+                Arc::clone(&self.backup_manager),
+                self.config.runtime.resources.storage,
+                self.storage.clone(),
+            )
             .await
-        {
-            errors.push(format!("graph checkpoint backup failed: {error}"));
-        }
-        if let Err(error) = self
-            .memory_backup_manager
-            .create(self.sqlite_memory.as_ref())
-            .await
-        {
-            errors.push(format!("long-term memory backup failed: {error}"));
+            {
+                Ok(Some(report)) => {
+                    tracing::info!(manifest = %report.manifest.display(), memory_bytes = report.memory.size_bytes, graph_bytes = report.graph.size_bytes, "paired shutdown backup published");
+                }
+                Ok(None) => errors.push("paired backup is busy; retry shutdown".to_string()),
+                Err(error) => errors.push(format!("paired backup failed: {error}")),
+            }
         }
         // Keep the stores open when a durable backup fails. The facade must
         // remain quiescing and retryable rather than closing the database and
@@ -850,6 +1242,7 @@ impl RuntimeServices {
         }
         self.session_manager.close().await;
         self.sqlite_memory.close().await;
+        self.memory_lifecycle_guard.lock().await.take();
         self.checkpoint_store.close().await;
         self.checkpoint_manager.close().await;
         if let Err(error) = self.logs.shutdown().await {
@@ -923,6 +1316,12 @@ fn resolve_runtime_path(path: &Path) -> Result<PathBuf, RuntimeServiceError> {
     Ok(normalized)
 }
 
+fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
 fn normalize_database_path(path: &Path) -> Result<PathBuf, RuntimeServiceError> {
     let path = resolve_runtime_path(path)?;
     let parent = path.parent().ok_or_else(|| {
@@ -941,96 +1340,1198 @@ fn normalize_database_path(path: &Path) -> Result<PathBuf, RuntimeServiceError> 
     }
 }
 
+async fn prepare_database_pair(
+    memory: &Arc<StateBackupManager>,
+    graph: &Arc<StateBackupManager>,
+    limiter: Arc<dyn claw_api::storage_budget::StorageLimiter>,
+) -> Result<(Arc<File>, Arc<File>, bool), RuntimeServiceError> {
+    for _ in 0..2 {
+        let memory_guard = Arc::new(
+            FileLock::for_database(memory.database_path(), LockKind::Lifecycle)
+                .map_err(RuntimeServiceError::Memory)?
+                .shared()
+                .await
+                .map_err(RuntimeServiceError::Memory)?,
+        );
+        let graph_guard = Arc::new(
+            FileLock::for_database(graph.database_path(), LockKind::Lifecycle)
+                .map_err(RuntimeServiceError::Checkpoint)?
+                .shared()
+                .await
+                .map_err(RuntimeServiceError::Checkpoint)?,
+        );
+        verify_existing_memory_layout(
+            memory.database_path(),
+            graph.database_path(),
+            memory.backup_directory(),
+            Arc::clone(&memory_guard),
+        )
+        .await?;
+        let pending = [memory, graph]
+            .into_iter()
+            .find_map(|manager| manager.check_recovery_reviews().err());
+        let memory_health =
+            inspect_live_database(memory.database_path(), Arc::clone(&memory_guard)).await?;
+        let graph_health =
+            inspect_live_database(graph.database_path(), Arc::clone(&graph_guard)).await?;
+        if let Some(error) = pending {
+            if memory_health == Some(true) && graph_health == Some(true) {
+                tracing::warn!(%error, "reconciliation is pending; effects remain isolated");
+                return Ok((memory_guard, graph_guard, true));
+            }
+            return Err(RuntimeServiceError::RecoveryRequired(format!(
+                "reconciliation is pending and a live database is unavailable; use read-only storage diagnostics: {error}"
+            )));
+        }
+        let memory_evidence = memory
+            .has_recovery_evidence()
+            .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+        let graph_evidence = graph
+            .has_recovery_evidence()
+            .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+        let memory_missing_with_graph_history = memory_health.is_none()
+            && graph_health == Some(true)
+            && graph_has_history(graph.database_path(), Arc::clone(&graph_guard)).await?;
+        let graph_missing_with_memory_history = graph_health.is_none()
+            && memory_health == Some(true)
+            && memory_has_runtime_history(memory.database_path(), Arc::clone(&memory_guard))
+                .await?;
+        let needs_restore = memory_health == Some(false)
+            || graph_health == Some(false)
+            || (memory_health.is_none() && (memory_evidence || memory_missing_with_graph_history))
+            || (graph_health.is_none() && (graph_evidence || graph_missing_with_memory_history));
+        if !needs_restore {
+            return Ok((memory_guard, graph_guard, false));
+        }
+        drop(graph_guard);
+        drop(memory_guard);
+        match StateBackupManager::restore_damaged_pair(Arc::clone(memory), Arc::clone(graph), Arc::clone(&limiter)).await {
+            Ok(Some(report)) => {
+                tracing::warn!(manifest = %report.manifest.display(), memory = %report.memory.restored_from.display(), graph = %report.graph.restored_from.display(), "paired recovery completed and requires reconciliation");
+                continue;
+            }
+            Ok(None) => return Err(RuntimeServiceError::RecoveryRequired(
+                "a live database is missing or damaged and no valid paired backup is available; use read-only storage diagnostics".to_string(),
+            )),
+            Err(error) => return Err(RuntimeServiceError::RecoveryRequired(format!("paired recovery failed: {error}"))),
+        }
+    }
+    Err(RuntimeServiceError::RecoveryRequired(
+        "paired recovery did not produce readable databases".to_string(),
+    ))
+}
+
+async fn inspect_live_database(
+    path: &Path,
+    guard: Arc<File>,
+) -> Result<Option<bool>, RuntimeServiceError> {
+    use sqlx::Connection;
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .busy_timeout(std::time::Duration::ZERO);
+    let options =
+        claw_memory::sqlite::with_sqlite_lifetime_guard(options, "__claw_database_lifetime", guard);
+    let mut connection = match sqlx::SqliteConnection::connect_with(&options).await {
+        Ok(connection) => connection,
+        Err(error) if sqlite_damage(&error) => return Ok(Some(false)),
+        Err(error) => {
+            return Err(RuntimeServiceError::State(format!(
+                "inspect {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    let result: Result<(String,), _> = sqlx::query_as("PRAGMA quick_check")
+        .fetch_one(&mut connection)
+        .await;
+    connection
+        .close()
+        .await
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+    match result {
+        Ok((status,)) => Ok(Some(status.eq_ignore_ascii_case("ok"))),
+        Err(error) if sqlite_damage(&error) => Ok(Some(false)),
+        Err(error) => Err(RuntimeServiceError::State(format!(
+            "inspect {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+async fn verify_existing_memory_layout(
+    memory_path: &Path,
+    graph_path: &Path,
+    memory_backups: &Path,
+    guard: Arc<File>,
+) -> Result<(), RuntimeServiceError> {
+    use sqlx::Connection;
+    if !memory_path.try_exists()? {
+        return Ok(());
+    }
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(memory_path)
+        .read_only(true)
+        .busy_timeout(std::time::Duration::ZERO);
+    let options =
+        claw_memory::sqlite::with_sqlite_lifetime_guard(options, "__claw_database_lifetime", guard);
+    let mut connection = match sqlx::SqliteConnection::connect_with(&options).await {
+        Ok(connection) => connection,
+        Err(error) if sqlite_damage(&error) => return Ok(()),
+        Err(error) => {
+            return Err(RuntimeServiceError::State(format!(
+                "inspect memory layout: {error}"
+            )));
+        }
+    };
+    let exists: Result<(i64,), _> = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_storage_layout')")
+        .fetch_one(&mut connection).await;
+    let (exists,) = match exists {
+        Ok(value) => value,
+        Err(error) if sqlite_damage(&error) => return Ok(()),
+        Err(error) => {
+            return Err(RuntimeServiceError::State(format!(
+                "inspect memory layout: {error}"
+            )));
+        }
+    };
+    if exists != 0 {
+        let layout: Option<(String, String)> = sqlx::query_as(
+            "SELECT graph_database, memory_backups FROM runtime_storage_layout WHERE id=1",
+        )
+        .fetch_optional(&mut connection)
+        .await
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+        let graph = graph_path
+            .to_str()
+            .ok_or_else(|| RuntimeServiceError::State("graph path is not UTF-8".to_string()))?;
+        let backups = memory_backups
+            .to_str()
+            .ok_or_else(|| RuntimeServiceError::State("backup path is not UTF-8".to_string()))?;
+        if layout
+            .as_ref()
+            .is_some_and(|(old_graph, old_backups)| old_graph != graph || old_backups != backups)
+        {
+            return Err(RuntimeServiceError::State("memory.path is already bound to a different workspace.memory_dir; use the original workspace or a separate memory database".to_string()));
+        }
+    }
+    connection
+        .close()
+        .await
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+    Ok(())
+}
+
+fn sqlite_damage(error: &sqlx::Error) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("not a database") || message.contains("database disk image is malformed")
+}
+
+async fn graph_has_history(path: &Path, guard: Arc<File>) -> Result<bool, RuntimeServiceError> {
+    use sqlx::Connection;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true);
+    let options =
+        claw_memory::sqlite::with_sqlite_lifetime_guard(options, "__claw_database_lifetime", guard);
+    let mut connection = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+    for (table, query) in [
+        ("graph_runs", "SELECT EXISTS(SELECT 1 FROM graph_runs)"),
+        ("tool_actions", "SELECT EXISTS(SELECT 1 FROM tool_actions)"),
+        ("checkpoints", "SELECT EXISTS(SELECT 1 FROM checkpoints)"),
+    ] {
+        let (exists,): (i64,) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+        )
+        .bind(table)
+        .fetch_one(&mut connection)
+        .await
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+        if exists != 0 {
+            let (history,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(query))
+                .fetch_one(&mut connection)
+                .await
+                .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+            if history != 0 {
+                connection
+                    .close()
+                    .await
+                    .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+                return Ok(true);
+            }
+        }
+    }
+    connection
+        .close()
+        .await
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+    Ok(false)
+}
+
+async fn memory_has_runtime_history(
+    path: &Path,
+    guard: Arc<File>,
+) -> Result<bool, RuntimeServiceError> {
+    use sqlx::Connection;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true);
+    let options =
+        claw_memory::sqlite::with_sqlite_lifetime_guard(options, "__claw_database_lifetime", guard);
+    let mut connection = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+    let (layout,): (i64,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_storage_layout')")
+        .fetch_one(&mut connection).await.map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+    let (tracked,): (i64,) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('runtime_requests') WHERE name='graph_gc')",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+    let mut has_history = layout != 0;
+    if tracked != 0 {
+        let (requests,): (i64,) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE graph_gc IS NOT NULL)",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+        has_history |= requests != 0;
+    }
+    connection
+        .close()
+        .await
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+    Ok(has_history)
+}
+
+async fn restore_startup_quarantine(
+    kernel: &ExecutionKernel,
+    sessions: &SessionManager,
+    store: &SqliteCheckpointStore,
+) -> Result<(), claw_api::ClawError> {
+    let _operation =
+        store
+            .try_collection_lock()
+            .await?
+            .ok_or_else(|| claw_api::ClawError::Busy {
+                scope: "startup_recovery".to_string(),
+                limit: 1,
+                active: 1,
+            })?;
+    let mut cursor: Option<(String, String)> = None;
+    for index in 0..4096 {
+        let page = store
+            .pending_action_page(
+                cursor
+                    .as_ref()
+                    .map(|(run, action)| (run.as_str(), action.as_str())),
+                16,
+                1024 * 1024,
+            )
+            .await?;
+        for (graph, action) in page.records {
+            let request = crate::graph::request_for_checkpoint(&graph);
+            let quarantine = kernel.restore_resource_quarantine(
+                &graph.run_id,
+                &request,
+                action.recovery.as_ref(),
+            );
+            match (&graph.owner, graph.state.snapshot_fingerprint.as_deref()) {
+                (Some(owner), Some(snapshot)) if graph.thread_id == owner.trace_id => {
+                    let record = sessions
+                        .get_request(&owner.namespace, &owner.thread_id, &owner.request_id)
+                        .await?;
+                    match record {
+                        Some(record)
+                            if record.trace_id == owner.trace_id
+                                && record.snapshot_fingerprint == snapshot =>
+                        {
+                            if !record.lifecycle_state.is_terminal() {
+                                let summary = claw_api::ActionSummary {
+                                    run_id: graph.run_id.clone(),
+                                    action_id: action.action_id.clone(),
+                                    tool_name: action.tool_name.clone(),
+                                    reason: format!(
+                                        "action was {:?} at interruption (read_only={}, idempotent={}, external_side_effect={})",
+                                        action.phase,
+                                        action.semantics.read_only,
+                                        action.semantics.idempotent,
+                                        action.semantics.external_side_effect,
+                                    ),
+                                };
+                                sessions
+                                    .restore_request_recovery(owner, snapshot, &summary)
+                                    .await?;
+                            }
+                        }
+                        _ => {
+                            kernel.restore_global_effect_quarantine();
+                            tracing::warn!(run_id = %graph.run_id, "interrupted graph has no matching durable request");
+                        }
+                    }
+                }
+                _ => {
+                    kernel.restore_global_effect_quarantine();
+                    tracing::warn!(run_id = %graph.run_id, "interrupted graph has no trusted request identity");
+                }
+            }
+            quarantine?;
+        }
+        if !page.has_more {
+            break;
+        }
+        cursor = Some(page.next_cursor.ok_or_else(|| {
+            claw_api::ClawError::Serialization("missing action recovery cursor".to_string())
+        })?);
+        if index == 4095 {
+            return Err(claw_api::ClawError::ResourceLimit(
+                "too many action recovery pages".to_string(),
+            ));
+        }
+    }
+    let mut cursor: Option<String> = None;
+    for index in 0..4096 {
+        let page = sessions
+            .tool_recovery_page(cursor.as_deref(), 64, 1024 * 1024)
+            .await?;
+        for checkpoint in page.records {
+            kernel.restore_tool_recovery(&checkpoint)?;
+        }
+        if !page.has_more {
+            return Ok(());
+        }
+        cursor = Some(page.next_cursor.ok_or_else(|| {
+            claw_api::ClawError::Serialization("missing tool recovery cursor".to_string())
+        })?);
+        if index == 4095 {
+            return Err(claw_api::ClawError::ResourceLimit(
+                "too many tool recovery pages".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+async fn guard_database_before_open(
+    backup_manager: &StateBackupManager,
+    operation_lock: &FileLock,
+    graph_database: Option<&str>,
+) -> Result<File, RuntimeServiceError> {
+    let path = backup_manager.database_path();
+    let lifecycle = FileLock::for_database(path, LockKind::Lifecycle)
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+    let mut guard = lifecycle
+        .shared()
+        .await
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+    backup_manager
+        .check_recovery_reviews()
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+    if !path.try_exists()?
+        && backup_manager
+            .has_recovery_evidence()
+            .map_err(|error| RuntimeServiceError::State(error.to_string()))?
+    {
+        drop(guard);
+        if !recover_database(backup_manager, operation_lock, graph_database).await? {
+            return Err(RuntimeServiceError::State(format!(
+                "database {} is missing and recovery evidence exists, but no valid backup is available",
+                path.display()
+            )));
+        }
+        guard = lifecycle
+            .shared()
+            .await
+            .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+        if !path.try_exists()? {
+            return Err(RuntimeServiceError::State(format!(
+                "database {} is still missing after recovery",
+                path.display()
+            )));
+        }
+    }
+    Ok(guard)
+}
+
+#[cfg(test)]
 async fn open_sqlite_memory(
     database_path: &Path,
     pool_size: u32,
+    max_entries: usize,
     backup_manager: &StateBackupManager,
-) -> Result<SqliteMemory, RuntimeServiceError> {
+    operation_lock: &FileLock,
+    graph_database: &str,
+) -> Result<(SqliteMemory, File), RuntimeServiceError> {
+    let lifecycle = FileLock::for_database(database_path, LockKind::Lifecycle)
+        .map_err(RuntimeServiceError::Memory)?;
+    let mut guard =
+        guard_database_before_open(backup_manager, operation_lock, Some(graph_database)).await?;
     let memory = match SqliteMemory::open(database_path, pool_size).await {
         Ok(memory) => memory,
         Err(open_error) => {
-            let restored = backup_manager
-                .restore_latest()
-                .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
-            if restored.is_none() {
+            drop(guard);
+            if !recover_database(backup_manager, operation_lock, Some(graph_database)).await? {
                 return Err(RuntimeServiceError::State(format!(
                     "long-term memory open failed: {open_error}; no valid backup is available"
                 )));
             }
+            guard = lifecycle
+                .shared()
+                .await
+                .map_err(RuntimeServiceError::Memory)?;
             SqliteMemory::open(database_path, pool_size)
                 .await
                 .map_err(RuntimeServiceError::Memory)?
         }
-    };
+    }
+    .with_max_entries(max_entries);
 
     if let Err(integrity_error) = memory.quick_check().await {
         memory.close().await;
         drop(memory);
-        let restored = backup_manager
-            .restore_latest()
-            .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
-        if restored.is_none() {
+        drop(guard);
+        if !recover_database(backup_manager, operation_lock, Some(graph_database)).await? {
             return Err(RuntimeServiceError::State(format!(
                 "{integrity_error}; no valid long-term memory backup is available"
             )));
         }
-        let restored = SqliteMemory::open(database_path, pool_size)
+        let guard = lifecycle
+            .shared()
             .await
             .map_err(RuntimeServiceError::Memory)?;
+        let restored = SqliteMemory::open(database_path, pool_size)
+            .await
+            .map_err(RuntimeServiceError::Memory)?
+            .with_max_entries(max_entries);
         restored
             .quick_check()
             .await
             .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
-        return Ok(restored);
+        return Ok((restored, guard));
     }
-    Ok(memory)
+    Ok((memory, guard))
 }
 
-async fn open_checkpoint_manager(
-    database_url: &str,
+#[cfg(test)]
+async fn recover_database(
     backup_manager: &StateBackupManager,
-) -> Result<CheckpointManager, RuntimeServiceError> {
-    let manager = match CheckpointManager::new(database_url).await {
-        Ok(manager) => manager,
-        Err(open_error) => {
-            let restored = backup_manager
-                .restore_latest()
-                .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
-            if restored.is_none() {
-                return Err(RuntimeServiceError::Checkpoint(open_error));
-            }
-            CheckpointManager::new(database_url)
-                .await
-                .map_err(RuntimeServiceError::Checkpoint)?
-        }
+    operation_lock: &FileLock,
+    graph_database: Option<&str>,
+) -> Result<bool, RuntimeServiceError> {
+    use sqlx::Connection;
+
+    let path = backup_manager.database_path();
+    let lifecycle = FileLock::for_database(path, LockKind::Lifecycle)
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+    let Some(_lifecycle) = lifecycle
+        .try_exclusive()
+        .await
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?
+    else {
+        return Err(RuntimeServiceError::State(format!(
+            "database recovery busy: {} has open runtime pools",
+            path.display()
+        )));
+    };
+    let Some(_operation) = operation_lock
+        .try_exclusive()
+        .await
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?
+    else {
+        return Err(RuntimeServiceError::State(format!(
+            "database recovery busy: graph operations are active for {}",
+            path.display()
+        )));
     };
 
-    if let Err(integrity_error) = manager.quick_check().await {
-        manager.close().await;
-        drop(manager);
-        let restored = backup_manager
-            .restore_latest()
-            .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
-        if restored.is_none() {
-            return Err(RuntimeServiceError::State(format!(
-                "{integrity_error}; no valid backup is available"
-            )));
+    backup_manager
+        .check_recovery_reviews()
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true);
+    if let Ok(mut connection) = sqlx::SqliteConnection::connect_with(&options).await {
+        let checked: Result<Vec<(String,)>, _> = sqlx::query_as("PRAGMA quick_check")
+            .fetch_all(&mut connection)
+            .await;
+        let closed = connection.close().await;
+        if closed.is_ok()
+            && checked.is_ok_and(|rows| rows.len() == 1 && rows[0].0.eq_ignore_ascii_case("ok"))
+        {
+            return Ok(true);
         }
-        let restored = CheckpointManager::new(database_url)
-            .await
-            .map_err(RuntimeServiceError::Checkpoint)?;
-        restored
-            .quick_check()
+    }
+    if let Some(graph_database) = graph_database {
+        backup_manager
+            .verify_memory_restore_layout(graph_database)
             .await
             .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
-        return Ok(restored);
     }
-    Ok(manager)
+    match backup_manager
+        .restore_latest()
+        .map_err(|error| RuntimeServiceError::State(error.to_string()))?
+    {
+        Some(_) => Err(RuntimeServiceError::State(format!(
+            "database {} restored; manual reconciliation is required before runtime startup",
+            path.display()
+        ))),
+        None => Ok(false),
+    }
 }
+
+#[cfg(test)]
+mod checkpoint_space_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn managed_memory_uses_real_ledger_and_reconnects_without_unaccounted_wal() {
+        use claw_api::budget::{BudgetPhase, ResourceLimits, StorageLimits, TaskBudget};
+        use claw_api::storage_budget::{RequestWalTail, StorageLimiter, WalDatabase};
+
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().unwrap();
+        let memory_path = root.path().join("memory.db");
+        let graph_path = root.path().join("graph.db");
+        let memory_backups = root.path().join("memory-backups");
+        let graph_backups = root.path().join("graph-backups");
+        let logs = root.path().join("logs");
+        for directory in [&memory_backups, &graph_backups, &logs] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        let limits = StorageLimits {
+            memory_db_bytes: 8 * MIB,
+            graph_db_bytes: 8 * MIB,
+            wal_soft_bytes: 4 * MIB,
+            wal_reserve_bytes: 4 * MIB,
+            wal_per_database_soft_bytes: 2 * MIB,
+            wal_per_database_hard_bytes: 4 * MIB,
+            wal_transaction_growth_bytes: 256 * 1024,
+            ..StorageLimits::default()
+        };
+        let storage = StorageBudget::new(
+            root.path(),
+            &memory_path,
+            &graph_path,
+            &memory_backups,
+            &graph_backups,
+            &logs,
+            limits,
+        )
+        .unwrap();
+        let limiter: Arc<dyn StorageLimiter> = storage.clone();
+        let lifecycle = Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(root.path().join("managed-memory.lifecycle.lock"))
+                .unwrap(),
+        );
+        lifecycle.lock_shared().unwrap();
+        let vfs = claw_memory::sqlite_vfs::WalVfsDatabase::register(
+            &memory_path,
+            WalDatabase::Memory,
+            limits.wal_per_database_hard_bytes,
+        )
+        .unwrap();
+        let memory = SqliteMemory::open_with_managed_storage(
+            &memory_path,
+            2,
+            &limits,
+            Arc::clone(&limiter),
+            Arc::clone(&lifecycle),
+            vfs.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(memory.runtime_wal_vfs().is_some());
+        assert_eq!(storage.status().await.unwrap().reservations, 0);
+
+        let trace = "managed-ledger-trace";
+        let tail = RequestWalTail {
+            memory_bytes: 512 * 1024,
+            graph_bytes: 0,
+        };
+        limiter.reserve_request_tail(trace, tail).await.unwrap();
+        let budget = TaskBudget::new(
+            ResourceLimits {
+                storage: limits,
+                ..ResourceLimits::default()
+            },
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let work = budget.try_begin_work(BudgetPhase::Ordinary).unwrap();
+        let id = memory
+            .store_for_request(
+                trace,
+                "actual ledger and WAL receipt".to_string(),
+                claw_api::MemoryMetadata {
+                    source: "managed-ledger-test".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    tags: vec!["offline-test".to_string()],
+                    importance: 0.5,
+                },
+                Some(work),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            memory.get(&id).await.unwrap().unwrap().content,
+            "actual ledger and WAL receipt"
+        );
+        let written = storage.status().await.unwrap();
+        assert_eq!(written.reservations, 1);
+        assert_eq!(written.reserved_bytes, tail.memory_bytes);
+        assert!(written.memory_wal_bytes <= limits.wal_per_database_hard_bytes);
+        limiter.release_request_tail(trace).await.unwrap();
+        assert_eq!(storage.status().await.unwrap().reservations, 0);
+        memory.close().await;
+        drop(memory);
+
+        let reopened = SqliteMemory::open_with_managed_storage(
+            &memory_path,
+            2,
+            &limits,
+            Arc::clone(&limiter),
+            Arc::clone(&lifecycle),
+            vfs,
+        )
+        .await
+        .unwrap();
+        assert!(reopened.get(&id).await.unwrap().is_some());
+        let pool = reopened.runtime_shared_pool().await.unwrap();
+        let main_before = std::fs::read(&memory_path).unwrap();
+        let wal_path = memory_path.with_extension("db-wal");
+        let journal_path = memory_path.with_extension("db-journal");
+        let read_optional = |path: &Path| match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("read managed fixture {}: {error}", path.display()),
+        };
+        let wal_before = read_optional(&wal_path);
+        let journal_before = read_optional(&journal_path);
+        let mut first = pool.acquire().await.unwrap();
+        let mut second = pool.acquire().await.unwrap();
+        for connection in [&mut first, &mut second] {
+            let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
+                .fetch_one(&mut **connection)
+                .await
+                .unwrap();
+            let max_pages: i64 = sqlx::query_scalar("PRAGMA max_page_count")
+                .fetch_one(&mut **connection)
+                .await
+                .unwrap();
+            assert_eq!(
+                u64::try_from(max_pages).unwrap(),
+                limits.memory_db_bytes / u64::try_from(page_size).unwrap()
+            );
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+                .fetch_one(&mut **connection)
+                .await
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+        assert_eq!(std::fs::read(&memory_path).unwrap(), main_before);
+        assert_eq!(read_optional(&wal_path), wal_before);
+        assert_eq!(read_optional(&journal_path), journal_before);
+        assert_eq!(storage.status().await.unwrap().reservations, 0);
+        drop(first);
+        drop(second);
+        drop(pool);
+        reopened.close().await;
+    }
+
+    struct BlockingHealthProbe {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl claw_api::Tool for BlockingHealthProbe {
+        fn name(&self) -> &str {
+            "maintenance_blocking_probe"
+        }
+
+        fn description(&self) -> &str {
+            "A health probe that remains active until the test releases it"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        async fn execute(&self, _: serde_json::Value) -> claw_api::Result<String> {
+            Err(claw_api::ClawError::Execution(
+                "not used by this test".to_string(),
+            ))
+        }
+
+        fn semantics(&self) -> claw_api::ToolSemantics {
+            claw_api::ToolSemantics {
+                read_only: true,
+                idempotent: true,
+                external_side_effect: false,
+                ..Default::default()
+            }
+        }
+
+        fn limits(&self) -> claw_api::ToolLimits {
+            claw_api::ToolLimits {
+                timeout_ms: 30,
+                ..Default::default()
+            }
+        }
+
+        fn health_probe_supported(&self) -> bool {
+            true
+        }
+
+        async fn probe_health(&self) -> claw_api::Result<()> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+
+    fn isolated_config(root: &Path) -> Config {
+        let mut config = Config::default();
+        config.workspace.root = root.to_path_buf();
+        config.workspace.logs_dir = root.join("logs");
+        config.workspace.memory_dir = root.join("runtime");
+        config.workspace.temp_dir = root.join("tmp");
+        config.memory.path = root.join("memory.sqlite3");
+        config
+    }
+
+    #[tokio::test]
+    async fn timed_out_probe_keeps_maintenance_locked_until_work_finishes() {
+        let root = tempfile::tempdir().unwrap();
+        let config = isolated_config(root.path());
+        let probe = Arc::new(BlockingHealthProbe {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let first = Arc::new(
+            RuntimeServices::start_with_tools(
+                &config,
+                RuntimeProfile::EmbeddedAgent,
+                vec![probe.clone()],
+            )
+            .await
+            .unwrap(),
+        );
+        let second = Arc::new(
+            RuntimeServices::start(&config, RuntimeProfile::EmbeddedAgent)
+                .await
+                .unwrap(),
+        );
+        first
+            .kernel()
+            .restore_tool_recovery(&crate::ToolRecoveryCheckpoint {
+                tool_name: "maintenance_blocking_probe".to_string(),
+                isolated: true,
+            })
+            .unwrap();
+        let running = {
+            let first = Arc::clone(&first);
+            tokio::spawn(async move { first.maintenance_once().await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), probe.started.notified())
+            .await
+            .expect("the health probe must start");
+        let report = tokio::time::timeout(std::time::Duration::from_secs(5), running)
+            .await
+            .expect("the timed-out maintenance call must return")
+            .unwrap()
+            .unwrap();
+        assert!(!report.busy);
+        assert_eq!(report.probes_attempted, 1);
+        let during_probe = second.maintenance_once().await.unwrap();
+
+        let lock_path = config
+            .workspace
+            .memory_dir
+            .join("graph-checkpoints.db.claw-maintenance.lock");
+        let (released_tx, released_rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let result = (|| -> std::io::Result<()> {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(lock_path)?;
+                file.lock()?;
+                drop(file);
+                Ok(())
+            })();
+            let _ = released_tx.send(result);
+        });
+        probe.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), released_rx)
+            .await
+            .expect("the maintenance lock must be released after the probe exits")
+            .unwrap()
+            .unwrap();
+        assert!(
+            during_probe.busy,
+            "maintenance must remain locked while the probe runs"
+        );
+        assert!(!second.maintenance_once().await.unwrap().busy);
+        second.shutdown().await.unwrap();
+        first.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn read_only_startup_diagnostics_do_not_create_missing_data() {
+        let root = tempfile::tempdir().unwrap();
+        let config = isolated_config(root.path());
+        let diagnostics = RuntimeServices::inspect_storage_read_only(&config).unwrap();
+        assert!(diagnostics.memory_bytes.is_none());
+        assert!(diagnostics.graph_bytes.is_none());
+        assert!(!config.memory.path.exists());
+        assert!(!config.workspace.memory_dir.exists());
+        assert!(!config.workspace.logs_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn interrupted_pair_restore_keeps_effects_isolated_and_evidence_intact() {
+        for missing_memory in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let config = isolated_config(root.path());
+            let first = RuntimeServices::start(&config, RuntimeProfile::EmbeddedAgent)
+                .await
+                .unwrap();
+            first.session_manager().create("keep").await.unwrap();
+            first.shutdown().await.unwrap();
+            let database = if missing_memory {
+                config.memory.path.clone()
+            } else {
+                config.workspace.memory_dir.join("graph-checkpoints.db")
+            };
+            let parent = database.parent().unwrap();
+            let quarantined = parent.join("state-corrupt-interrupted.sqlite3");
+            let temporary = parent.join(".state-restore-interrupted.tmp");
+            std::fs::rename(&database, &quarantined).unwrap();
+            std::fs::write(&temporary, b"interrupted restore").unwrap();
+            let restarted = Arc::new(
+                RuntimeServices::start(&config, RuntimeProfile::EmbeddedAgent)
+                    .await
+                    .unwrap(),
+            );
+            assert!(restarted.reconciliation_required());
+            assert!(restarted.kernel().recovery_status().effects_unavailable);
+            assert_eq!(restarted.session_manager().count().await.unwrap(), 1);
+            assert_eq!(
+                restarted.maintenance_once().await.unwrap().removed_requests,
+                0
+            );
+            assert!(quarantined.exists());
+            assert!(temporary.exists());
+            let diagnostic = RuntimeServices::inspect_storage_read_only(&config).unwrap();
+            assert!(diagnostic.reconciliation_required);
+            restarted.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_marks_only_the_matching_interrupted_request() {
+        use crate::{CheckpointStore, GraphCheckpoint, GraphOwner, GraphState, GraphStep};
+
+        let root = tempfile::tempdir().unwrap();
+        let config = isolated_config(root.path());
+        let services = RuntimeServices::start(&config, RuntimeProfile::EmbeddedAgent)
+            .await
+            .unwrap();
+        let sessions = services.session_manager();
+        let store = &services.checkpoint_store;
+        let cases = [
+            ("prepared", crate::ToolActionPhase::Prepared),
+            ("uncertain", crate::ToolActionPhase::Uncertain),
+            ("wrong_trace", crate::ToolActionPhase::Prepared),
+            ("wrong_snapshot", crate::ToolActionPhase::Prepared),
+            ("legacy", crate::ToolActionPhase::Prepared),
+            ("terminal", crate::ToolActionPhase::Prepared),
+        ];
+        for (name, phase) in cases {
+            let trace = format!("trace-{name}");
+            let run_id = format!("agent:{trace}:tool:call");
+            sessions
+                .test_permitted_claim(
+                    crate::RequestIdentity {
+                        namespace: "runtime",
+                        thread_id: "thread",
+                        request_id: name,
+                        trace_id: if name == "wrong_trace" {
+                            "other-trace"
+                        } else {
+                            &trace
+                        },
+                        snapshot_fingerprint: "snapshot",
+                    },
+                    "input",
+                    "default-agent",
+                    &format!("request-{name}"),
+                    &crate::AgentToolProfile::all(),
+                    None,
+                    config.runtime.resources.clone(),
+                )
+                .await
+                .unwrap();
+            sessions
+                .test_permitted_lifecycle(crate::RequestLifecycleUpdate {
+                    namespace: "runtime",
+                    thread_id: "thread",
+                    request_id: name,
+                    lifecycle_state: if name == "terminal" {
+                        claw_api::RunLifecycleState::Failed
+                    } else {
+                        claw_api::RunLifecycleState::Running
+                    },
+                    sequence: 1,
+                    messages: &[],
+                    ack_required: false,
+                    recovery_action: None,
+                })
+                .await
+                .unwrap();
+            let now = chrono::Utc::now();
+            let graph = GraphCheckpoint {
+                graph_version: crate::GRAPH_VERSION,
+                run_id: run_id.clone(),
+                thread_id: trace.clone(),
+                status: crate::RunStatus::Running,
+                current_node: crate::NodeId::ExecuteTool,
+                sequence: 1,
+                state: GraphState {
+                    goal: "agent tool dispatch".to_string(),
+                    action: claw_api::Action::new(
+                        "call",
+                        claw_api::ActionKind::Custom("test".to_string()),
+                        "test",
+                        serde_json::json!({}),
+                    ),
+                    parent_namespace: Vec::new(),
+                    confirmation_granted: false,
+                    snapshot_fingerprint: Some(
+                        if name == "wrong_snapshot" {
+                            "other-snapshot"
+                        } else {
+                            "snapshot"
+                        }
+                        .to_string(),
+                    ),
+                    budget: None,
+                },
+                interrupt: None,
+                updated_at: now,
+                owner: if name == "legacy" {
+                    None
+                } else {
+                    Some(GraphOwner {
+                        namespace: "runtime".to_string(),
+                        thread_id: "thread".to_string(),
+                        request_id: name.to_string(),
+                        trace_id: trace,
+                    })
+                },
+                collected: false,
+            };
+            let step = GraphStep {
+                run_id: run_id.clone(),
+                sequence: 1,
+                node: crate::NodeId::ExecuteTool,
+                status: crate::RunStatus::Running,
+                action_id: "call".to_string(),
+                idempotency_key: format!("{run_id}:call"),
+                committed: false,
+                created_at: now,
+            };
+            store.save(&graph, &step, None).await.unwrap();
+            store
+                .save_action(&crate::ToolActionRecord {
+                    run_id: run_id.clone(),
+                    action_id: "call".to_string(),
+                    tool_name: "test".to_string(),
+                    idempotency_key: format!("{run_id}:call"),
+                    semantics: claw_api::ToolSemantics::default(),
+                    phase,
+                    output: None,
+                    error: None,
+                    updated_at: now,
+                    recovery: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        restore_startup_quarantine(services.kernel(), sessions, store)
+            .await
+            .unwrap();
+        for (name, phase) in cases {
+            let record = sessions
+                .get_request("runtime", "thread", name)
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(name, "prepared" | "uncertain") {
+                assert_eq!(
+                    record.lifecycle_state,
+                    claw_api::RunLifecycleState::RecoveryRequired
+                );
+                assert_eq!(record.last_sequence, 1);
+                let action = record.recovery_action.unwrap();
+                assert_eq!(action.run_id, format!("agent:trace-{name}:tool:call"));
+                assert_eq!(action.action_id, "call");
+                assert_eq!(action.tool_name, "test");
+                assert!(action.reason.contains(&format!("{phase:?}")));
+                assert!(action.reason.contains("external_side_effect=true"));
+            } else {
+                assert_eq!(
+                    record.lifecycle_state,
+                    if name == "terminal" {
+                        claw_api::RunLifecycleState::Failed
+                    } else {
+                        claw_api::RunLifecycleState::Running
+                    }
+                );
+                assert!(record.recovery_action.is_none());
+            }
+            let saved = store
+                .load_action(&format!("agent:trace-{name}:tool:call"), "call")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.phase, phase);
+        }
+        assert!(services.kernel().recovery_status().effects_unavailable);
+        services.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_sqlite_actor_keeps_storage_lock_after_services_drop() {
+        use claw_api::storage_budget::{StorageClass, StorageDemand, StorageLimiter};
+        struct Closed(std::sync::mpsc::Sender<()>);
+        impl Drop for Closed {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let config = isolated_config(root.path());
+        let services = RuntimeServices::start(&config, RuntimeProfile::EmbeddedAgent)
+            .await
+            .unwrap();
+        // Keep only the memory SQLite actor outstanding at the cancellation point.
+        services.checkpoint_store.close().await;
+        services.checkpoint_manager.close().await;
+        let storage = Arc::clone(&services.storage);
+        let used = storage.status().await.unwrap().memory_database_bytes;
+        let remaining = config.runtime.resources.storage.memory_db_bytes - used;
+        assert!(remaining > 8192);
+        let reservation = storage
+            .reserve_blocking(&[StorageDemand {
+                class: StorageClass::MemoryDatabase,
+                bytes: remaining - 4096,
+            }])
+            .unwrap();
+        let pool = services.sqlite_memory.runtime_shared_pool().await.unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let entered = std::sync::atomic::AtomicBool::new(false);
+        let closed = Closed(closed_tx);
+        {
+            let mut handle = connection.lock_handle().await.unwrap();
+            handle
+                .create_collation("__claw_test_block", move |left, right| {
+                    let _closed = &closed;
+                    if !entered.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        entered_tx.send(()).unwrap();
+                        release_rx.lock().unwrap().recv().unwrap();
+                    }
+                    left.cmp(right)
+                })
+                .unwrap();
+        }
+        let task = tokio::spawn(async move {
+            let _reservation = reservation;
+            sqlx::query("SELECT 'a' COLLATE __claw_test_block < 'b'")
+                .fetch_one(&mut *connection)
+                .await
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        drop(pool);
+        drop(services);
+        drop(storage);
+        let graph_path = config.workspace.memory_dir.join("graph-checkpoints.db");
+        let peer = StorageBudget::new(
+            &config.workspace.memory_dir,
+            &config.memory.path,
+            &graph_path,
+            &config.workspace.memory_dir.join("memory-backups"),
+            &config.workspace.memory_dir.join("backups"),
+            &config.workspace.logs_dir,
+            config.runtime.resources.storage,
+        )
+        .unwrap();
+        assert!(peer.status().await.unwrap().reservations >= 1);
+        assert!(matches!(
+            peer.reserve_blocking(&[StorageDemand {
+                class: StorageClass::MemoryDatabase,
+                bytes: 4097
+            }]),
+            Err(claw_api::ClawError::ResourceLimit(_))
+        ));
+        drop(peer);
+        release_tx.send(()).unwrap();
+        tokio::task::spawn_blocking(move || {
+            closed_rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let reopened = StorageBudget::new(
+            &config.workspace.memory_dir,
+            &config.memory.path,
+            &graph_path,
+            &config.workspace.memory_dir.join("memory-backups"),
+            &config.workspace.memory_dir.join("backups"),
+            &config.workspace.logs_dir,
+            config.runtime.resources.storage,
+        )
+        .unwrap();
+        // Actor shutdown proves the lock is free, not the cancelled write's outcome.
+        assert_eq!(reopened.status().await.unwrap().reservations, 1);
+        assert!(matches!(
+            reopened.reserve_blocking(&[StorageDemand {
+                class: StorageClass::MemoryDatabase,
+                bytes: 4097
+            }]),
+            Err(claw_api::ClawError::ResourceLimit(_))
+        ));
+    }
 
     #[test]
     fn relative_database_paths_are_resolved_with_a_real_parent() {
@@ -1047,8 +2548,18 @@ mod tests {
         let database = root.join("memory.sqlite3");
         std::fs::write(&database, b"not a sqlite database").unwrap();
         let backups = StateBackupManager::new(database.clone(), root.join("backups"), 2);
+        let operation_lock = FileLock::for_database(&database, LockKind::Operations).unwrap();
 
-        let error = match open_sqlite_memory(&database, 1, &backups).await {
+        let error = match open_sqlite_memory(
+            &database,
+            1,
+            usize::MAX,
+            &backups,
+            &operation_lock,
+            "test-graph",
+        )
+        .await
+        {
             Ok(_) => panic!("corrupt memory without a backup must not be replaced silently"),
             Err(error) => error,
         };
@@ -1056,5 +2567,73 @@ mod tests {
         assert_eq!(std::fs::read(&database).unwrap(), b"not a sqlite database");
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn recovery_refuses_to_replace_a_database_with_an_open_pool() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("graph.sqlite3");
+        std::fs::File::create(&database).unwrap();
+        let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
+        let manager = CheckpointManager::new(&url).await.unwrap();
+        let backups = StateBackupManager::new(database.clone(), root.path().join("backups"), 3);
+        let operation = FileLock::for_database(&database, LockKind::Operations).unwrap();
+        let error = recover_database(&backups, &operation, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("busy"));
+        assert!(database.exists());
+        assert!(!std::fs::read_dir(root.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("state-corrupt-")
+        }));
+        manager.close().await;
+        assert!(recover_database(&backups, &operation, None).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn shared_memory_accepts_canonical_layout_and_rejects_a_different_one() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        #[cfg(windows)]
+        let runtime_dir = "runtime # space";
+        #[cfg(not(windows))]
+        let runtime_dir = "runtime # space ?";
+        config.workspace.root = root.path().to_path_buf();
+        config.workspace.logs_dir = root.path().join("logs");
+        config.workspace.memory_dir = root.path().join(runtime_dir);
+        config.workspace.temp_dir = root.path().join("tmp");
+        config.memory.path = root.path().join("memory.sqlite3");
+        let first = RuntimeServices::start(&config, RuntimeProfile::PcAgent)
+            .await
+            .unwrap();
+
+        std::fs::create_dir(root.path().join("alias")).unwrap();
+        let mut alias = config.clone();
+        alias.workspace.memory_dir = root.path().join("alias").join("..").join(runtime_dir);
+        let second = RuntimeServices::start(&alias, RuntimeProfile::PcAgent)
+            .await
+            .unwrap();
+
+        let mut conflict = config;
+        conflict.workspace.memory_dir = root.path().join("other-runtime");
+        let error = match RuntimeServices::start(&conflict, RuntimeProfile::PcAgent).await {
+            Ok(_) => panic!("shared memory must reject a different graph and backup layout"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("memory.path"));
+        let backup_dir = conflict.workspace.memory_dir.join("memory-backups");
+        assert_eq!(std::fs::read_dir(backup_dir).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_dir(conflict.workspace.memory_dir.join("backups"))
+                .unwrap()
+                .count(),
+            0
+        );
+        second.shutdown().await.unwrap();
+        first.shutdown().await.unwrap();
     }
 }

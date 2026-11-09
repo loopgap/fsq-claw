@@ -2,16 +2,32 @@
 
 use crate::audit::{AuditEntry, AuditLogger, hash_input};
 use crate::file::PathSandbox;
+use claw_api::budget::{BudgetPhase, ResourceLimits, TaskBudget, WorkReservation};
 use claw_api::{
     ExecutionRequest, ExecutionResult, ExecutionState, PolicyDecision, Tool, ToolExecutionContext,
-    ToolLimits, ToolMetrics, ToolPolicyHint, ToolRisk, ToolSemantics,
+    ToolLimits, ToolLocalWorkLifetime, ToolMetrics, ToolPolicyHint, ToolRisk, ToolSemantics,
 };
 use claw_config::{Config, SecurityConfig};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
+
+struct StandaloneWait {
+    work: Option<WorkReservation>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for StandaloneWait {
+    fn drop(&mut self) {
+        if let Some(work) = &self.work {
+            self.cancelled.store(true, Ordering::Release);
+            work.mark_retained();
+        }
+    }
+}
 
 /// Execution context made available to tool dispatch.
 #[derive(Debug, Clone)]
@@ -542,6 +558,7 @@ impl Default for PolicyGate {
 pub struct ToolRegistry {
     tools: HashMap<String, RegisteredTool>,
     audit_logger: Option<Arc<AuditLogger>>,
+    standalone_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for ToolRegistry {
@@ -557,6 +574,7 @@ impl ToolRegistry {
         Self {
             tools: HashMap::new(),
             audit_logger: None,
+            standalone_slots: Arc::new(tokio::sync::Semaphore::new(8)),
         }
     }
 
@@ -739,7 +757,7 @@ impl ToolRegistry {
         };
 
         let decision = policy.evaluate(tool.as_ref(), &request.action.arguments);
-        self.dispatch_inner(request, decision, false, policy, &tool)
+        self.dispatch_standalone(request, decision, false, policy, tool)
             .await
     }
 
@@ -764,14 +782,212 @@ impl ToolRegistry {
             );
         };
 
-        self.dispatch_inner(request, decision, confirmation_granted, policy, &tool)
+        self.dispatch_standalone(request, decision, confirmation_granted, policy, tool)
             .await
+    }
+
+    async fn dispatch_standalone(
+        &self,
+        request: &ExecutionRequest,
+        decision: PolicyDecision,
+        confirmed: bool,
+        policy: &PolicyGate,
+        tool: Arc<dyn Tool>,
+    ) -> ExecutionResult {
+        if !decision.is_allowed()
+            && !(confirmed && matches!(&decision, PolicyDecision::Confirm { .. }))
+        {
+            return self
+                .dispatch_inner(
+                    request, decision, confirmed, policy, &tool, true, None, None, None,
+                )
+                .await;
+        }
+        let semantics = tool.semantics_for(&request.action.arguments);
+        if !semantics.read_only
+            || tool.physical_resource().is_some()
+            || !matches!(
+                tool.recovery_capabilities_for(&request.action.arguments)
+                    .local_work,
+                ToolLocalWorkLifetime::FutureOwnsWork
+            )
+        {
+            return self.standalone_denied(
+                request,
+                "standalone registry only permits declared, nonphysical read-only work",
+            );
+        }
+        let permit = match Arc::clone(&self.standalone_slots).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return self.standalone_denied(request, "standalone registry is busy"),
+        };
+        let budget = match TaskBudget::new(ResourceLimits::default(), Instant::now()) {
+            Ok(budget) => budget,
+            Err(error) => return self.standalone_denied(request, &error.to_string()),
+        };
+        if let Err(error) = budget.charge_tool(BudgetPhase::Ordinary) {
+            return self.standalone_denied(request, &error.to_string());
+        }
+        let work = match budget.try_begin_work(BudgetPhase::Ordinary) {
+            Ok(work) => work,
+            Err(error) => return self.standalone_denied(request, &error.to_string()),
+        };
+        let limit = std::time::Duration::from_millis(
+            merge_limits(policy.default_limits(), tool.limits()).timeout_ms,
+        )
+        .min(budget.remaining(BudgetPhase::Ordinary));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut waiting = StandaloneWait {
+            work: Some(work.clone()),
+            cancelled: Arc::clone(&cancelled),
+        };
+        let registry = self.clone();
+        let worker_request = request.clone();
+        let worker_policy = policy.clone();
+        let worker_decision = decision.clone();
+        let worker = tokio::spawn(async move {
+            let _permit = permit;
+            let _work = work;
+            let transient_failures = AtomicUsize::new(0);
+            let mut result = registry
+                .dispatch_inner(
+                    &worker_request,
+                    worker_decision,
+                    confirmed,
+                    &worker_policy,
+                    &tool,
+                    false,
+                    Some((&budget, &cancelled)),
+                    Some(&transient_failures),
+                    None,
+                )
+                .await;
+            if let Err(error) = budget.charge_output(result.output.len()) {
+                result.state = ExecutionState::Failed;
+                result.error = Some(error.to_string());
+                result.output.clear();
+                result.output_summary = error.to_string();
+            }
+            result
+        });
+        match tokio::time::timeout(limit, worker).await {
+            Ok(Ok(result)) => {
+                waiting.work.take();
+                result
+            }
+            Ok(Err(error)) => {
+                waiting.work.take();
+                non_running_result(
+                    request,
+                    ExecutionState::Failed,
+                    decision,
+                    format!("standalone worker failed: {error}"),
+                )
+            }
+            Err(_) => non_running_result(
+                request,
+                ExecutionState::TimedOut,
+                decision,
+                "standalone wait timed out; underlying work may still run".to_string(),
+            ),
+        }
+    }
+
+    fn standalone_denied(&self, request: &ExecutionRequest, reason: &str) -> ExecutionResult {
+        let mut result = non_running_result(
+            request,
+            ExecutionState::Denied,
+            PolicyDecision::Deny {
+                reason: reason.to_string(),
+            },
+            reason.to_string(),
+        );
+        if let Err(error) = self.emit_audit(
+            &request.action.name,
+            "dispatch",
+            &hash_input(&request.action.arguments.to_string()),
+            false,
+            0,
+            result.error.as_deref(),
+        ) {
+            attach_audit_failure(&mut result, error);
+        }
+        result
+    }
+
+    /// Run an authorized invocation without dropping it at the registry timeout.
+    ///
+    /// The caller must own and retain all execution permits until this future
+    /// returns, and may separately stop waiting when its deadline expires.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_with_decision_unbounded(
+        &self,
+        request: &ExecutionRequest,
+        decision: PolicyDecision,
+        confirmation_granted: bool,
+        policy: &PolicyGate,
+        budget: &TaskBudget,
+        cancelled: &AtomicBool,
+        transient_failures: &AtomicUsize,
+        run_id: Option<&str>,
+    ) -> ExecutionResult {
+        let Some(tool) = self.get(&request.action.name) else {
+            return non_running_result(
+                request,
+                ExecutionState::Denied,
+                PolicyDecision::Deny {
+                    reason: format!("tool '{}' not found", request.action.name),
+                },
+                format!("tool '{}' not found", request.action.name),
+            );
+        };
+        self.dispatch_inner(
+            request,
+            decision,
+            confirmation_granted,
+            policy,
+            &tool,
+            false,
+            Some((budget, cancelled)),
+            Some(transient_failures),
+            run_id,
+        )
+        .await
+    }
+
+    /// Host-authenticated identity used for execution and original-action lookup.
+    #[must_use]
+    pub fn execution_context(
+        &self,
+        request: &ExecutionRequest,
+        run_id: Option<&str>,
+    ) -> ToolExecutionContext {
+        ToolExecutionContext::new(request.trace_id.clone(), request.action.id.clone())
+            .with_run_id(run_id.map(str::to_string))
+            .with_snapshot_fingerprint(request.snapshot_fingerprint.clone())
+            .with_action_fingerprint(action_fingerprint(&request.action))
+    }
+
+    /// Effective policy and tool timeout for a registered invocation.
+    #[must_use]
+    pub fn execution_timeout(
+        &self,
+        name: &str,
+        policy: &PolicyGate,
+    ) -> Option<std::time::Duration> {
+        self.get(name).map(|tool| {
+            std::time::Duration::from_millis(
+                merge_limits(policy.default_limits(), tool.limits()).timeout_ms,
+            )
+        })
     }
 
     /// Shared dispatch logic after tool lookup and policy decision.
     ///
     /// Records an `AuditEntry` for every execution when an audit logger is attached.
     /// Only the argument hash is logged, never the raw arguments.
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_inner(
         &self,
         request: &ExecutionRequest,
@@ -779,6 +995,10 @@ impl ToolRegistry {
         confirmation_granted: bool,
         policy: &PolicyGate,
         tool: &Arc<dyn Tool>,
+        enforce_timeout: bool,
+        retry: Option<(&TaskBudget, &AtomicBool)>,
+        transient_failures: Option<&AtomicUsize>,
+        run_id: Option<&str>,
     ) -> ExecutionResult {
         let tool_name = request.action.name.clone();
         let input_hash = hash_input(&request.action.arguments.to_string());
@@ -830,16 +1050,50 @@ impl ToolRegistry {
 
         let limits = merge_limits(policy.default_limits(), tool.limits());
         let start = Instant::now();
-        let action_fingerprint = action_fingerprint(&request.action);
-        let execution_context =
-            ToolExecutionContext::new(request.trace_id.clone(), request.action.id.clone())
-                .with_snapshot_fingerprint(request.snapshot_fingerprint.clone())
-                .with_action_fingerprint(action_fingerprint);
-        let execution = tokio::time::timeout(
-            std::time::Duration::from_millis(limits.timeout_ms),
-            tool.execute_output_with_context(request.action.arguments.clone(), &execution_context),
-        )
-        .await;
+        let execution_context = self.execution_context(request, run_id);
+        let semantics = tool.semantics_for(&request.action.arguments);
+        let retryable = semantics.read_only
+            && matches!(
+                tool.recovery_capabilities_for(&request.action.arguments)
+                    .local_work,
+                ToolLocalWorkLifetime::FutureOwnsWork
+            );
+        let mut attempts = 0;
+        let execution = loop {
+            let invocation = tool
+                .execute_output_with_context(request.action.arguments.clone(), &execution_context);
+            let execution = if enforce_timeout {
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(limits.timeout_ms),
+                    invocation,
+                )
+                .await
+            } else {
+                Ok(invocation.await)
+            };
+            let transient = matches!(
+                &execution,
+                Ok(Err(claw_api::ClawError::Timeout(_)
+                    | claw_api::ClawError::Io(_)
+                    | claw_api::ClawError::RateLimit(_)))
+            );
+            if transient && let Some(counter) = transient_failures {
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+            let Some((budget, cancelled)) = retry else {
+                break execution;
+            };
+            if !retryable
+                || !transient
+                || attempts >= 2
+                || cancelled.load(Ordering::Acquire)
+                || budget.is_cancelled()
+                || budget.charge_tool(BudgetPhase::Ordinary).is_err()
+            {
+                break execution;
+            }
+            attempts += 1;
+        };
 
         let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -1263,8 +1517,143 @@ mod tests {
         seen_action: Arc<Mutex<Option<String>>>,
     }
 
+    struct StandaloneBlockingTool {
+        calls: Arc<AtomicUsize>,
+        release: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait]
+    impl Tool for StandaloneBlockingTool {
+        fn name(&self) -> &str {
+            "standalone_blocking"
+        }
+        fn description(&self) -> &str {
+            "bounded standalone read"
+        }
+        fn parameters(&self) -> Value {
+            serde_json::json!({"type":"object"})
+        }
+        fn semantics(&self) -> ToolSemantics {
+            ToolSemantics {
+                read_only: true,
+                idempotent: true,
+                external_side_effect: false,
+                ..ToolSemantics::default()
+            }
+        }
+        fn recovery_capabilities_for(
+            &self,
+            _arguments: &Value,
+        ) -> claw_api::ToolRecoveryCapabilities {
+            claw_api::ToolRecoveryCapabilities {
+                local_work: ToolLocalWorkLifetime::FutureOwnsWork,
+                ..Default::default()
+            }
+        }
+        fn limits(&self) -> ToolLimits {
+            ToolLimits {
+                timeout_ms: 80,
+                ..ToolLimits::default()
+            }
+        }
+        async fn execute(&self, _arguments: Value) -> claw_api::Result<String> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            let permit = self
+                .release
+                .acquire()
+                .await
+                .map_err(|_| claw_api::ClawError::ResourceLimit("fixture closed".into()))?;
+            drop(permit);
+            Ok("done".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_timeout_keeps_slots_until_work_exits() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let registry = Arc::new(ToolRegistry::with_tools(vec![Arc::new(
+            StandaloneBlockingTool {
+                calls: Arc::clone(&calls),
+                release: Arc::clone(&release),
+            },
+        )]));
+        let request = || {
+            ExecutionRequest::new(
+                "trace",
+                "read",
+                claw_api::Action::new(
+                    "action",
+                    claw_api::ActionKind::Custom("standalone_blocking".into()),
+                    "standalone_blocking",
+                    serde_json::json!({}),
+                ),
+            )
+        };
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            let registry = Arc::clone(&registry);
+            workers.push(tokio::spawn(async move {
+                registry.dispatch(&request(), &PolicyGate::default()).await
+            }));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while calls.load(Ordering::Acquire) != 8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("standalone workers did not start");
+        for worker in workers {
+            assert_eq!(worker.await.unwrap().state, ExecutionState::TimedOut);
+        }
+        assert_eq!(
+            registry
+                .dispatch(&request(), &PolicyGate::default())
+                .await
+                .state,
+            ExecutionState::Denied
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 8);
+        release.add_permits(8);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while registry.standalone_slots.available_permits() != 8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("standalone work did not release permits");
+        release.add_permits(1);
+        assert_eq!(
+            registry
+                .dispatch(&request(), &PolicyGate::default())
+                .await
+                .state,
+            ExecutionState::Succeeded
+        );
+    }
+
     #[async_trait]
     impl Tool for ContextTool {
+        fn semantics(&self) -> ToolSemantics {
+            ToolSemantics {
+                read_only: true,
+                idempotent: true,
+                external_side_effect: false,
+                ..ToolSemantics::default()
+            }
+        }
+
+        fn recovery_capabilities_for(
+            &self,
+            _arguments: &Value,
+        ) -> claw_api::ToolRecoveryCapabilities {
+            claw_api::ToolRecoveryCapabilities {
+                local_work: ToolLocalWorkLifetime::FutureOwnsWork,
+                ..Default::default()
+            }
+        }
+
         fn name(&self) -> &'static str {
             "context"
         }
@@ -1295,6 +1684,25 @@ mod tests {
 
     #[async_trait]
     impl Tool for EchoTool {
+        fn semantics(&self) -> ToolSemantics {
+            ToolSemantics {
+                read_only: true,
+                idempotent: true,
+                external_side_effect: false,
+                ..ToolSemantics::default()
+            }
+        }
+
+        fn recovery_capabilities_for(
+            &self,
+            _arguments: &Value,
+        ) -> claw_api::ToolRecoveryCapabilities {
+            claw_api::ToolRecoveryCapabilities {
+                local_work: ToolLocalWorkLifetime::FutureOwnsWork,
+                ..Default::default()
+            }
+        }
+
         fn name(&self) -> &'static str {
             "echo"
         }

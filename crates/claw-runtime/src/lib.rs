@@ -2,23 +2,29 @@
 
 pub mod agent;
 pub mod backup;
+pub mod budget;
 pub mod capabilities;
 pub mod checkpoint;
 pub mod context;
 pub mod controller;
 pub mod facade;
+mod file_lock;
 pub mod intelligence;
 pub mod logging;
 #[cfg(all(feature = "robot", unix))]
 mod microduck_health;
 pub mod orchestrator;
 pub mod projection;
+pub mod restart;
 pub mod scheduler;
+mod storage_budget;
 
 pub mod heartbeat;
 pub mod services;
 pub mod session;
 pub mod sop;
+mod sqlite_backup;
+pub mod voice;
 pub mod watchdog;
 
 pub mod delay;
@@ -31,6 +37,7 @@ pub mod task_pool;
 
 pub use agent::*;
 pub use backup::*;
+pub use budget::*;
 pub use capabilities::*;
 pub use checkpoint::*;
 pub use context::*;
@@ -54,3 +61,6 @@ pub use session::*;
 pub use sop::*;
 pub use task_pool::*;
 pub use watchdog::*;
+
+#[cfg(all(feature = "robot", unix))]
+pub use claw_device_bridge::microduck::exchange_health;

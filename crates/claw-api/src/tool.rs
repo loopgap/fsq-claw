@@ -77,6 +77,76 @@ impl Default for ToolSemantics {
     }
 }
 
+/// The scope and lifetime of an executor's original-action records.
+///
+/// The scope must identify the executor session that supplies the guarantee;
+/// it must not be selected by model-controlled arguments.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolRecoveryWindow {
+    /// Stable executor/session scope for the guarantee.
+    pub scope: String,
+    /// Minimum duration for which the executor retains the guarantee.
+    pub retention_ms: u64,
+}
+
+/// What a successful tool return establishes about the underlying work.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCompletionEvidence {
+    /// A return or acknowledgment does not establish that work ended.
+    #[default]
+    Unknown,
+    /// The executor reports that this execution ended.
+    ExecutionFinished,
+    /// The executor additionally reports that the physical target was observed.
+    PhysicalTargetObserved,
+}
+
+/// Whether the tool future remains alive until its local work has exited.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolLocalWorkLifetime {
+    /// Detached work may remain after the tool future returns.
+    #[default]
+    Unknown,
+    /// Returning from the future proves that its local work has ended.
+    FutureOwnsWork,
+}
+
+/// Executor guarantees used when a result is lost or a caller stops waiting.
+///
+/// The default makes no claim about cancellation, lookup, deduplication or
+/// completion. An adapter may only declare guarantees it actually enforces.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ToolRecoveryCapabilities {
+    /// Whether the invocation future owns its actual local work until exit.
+    pub local_work: ToolLocalWorkLifetime,
+    /// Whether an in-flight operation can be cancelled with confirmation.
+    pub cancel_running: bool,
+    /// How long and within what scope the original action can be queried.
+    pub query: Option<ToolRecoveryWindow>,
+    /// Lookup remains safe while the original execution is still running.
+    pub query_independent: bool,
+    /// How long and within what scope duplicate action identities are deduplicated.
+    pub deduplication: Option<ToolRecoveryWindow>,
+    /// Evidence established by a successful return.
+    pub completion: ToolCompletionEvidence,
+}
+
+/// Result of looking up the original action, not a request to execute it again.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolActionQuery {
+    Unknown,
+    Pending {
+        identity: ToolExecutionContext,
+    },
+    Finished {
+        identity: ToolExecutionContext,
+        output: ToolOutput,
+    },
+}
+
 /// Policy hint that tools return to tell `PolicyGate` which
 /// evaluation path to use. Removes hardcoded tool-name matching.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +176,8 @@ pub enum ToolPolicyHint {
 pub struct ToolExecutionContext {
     pub trace_id: String,
     pub action_id: String,
+    /// Durable graph run selected by the trusted runtime, when available.
+    pub run_id: Option<String>,
     /// Immutable runtime snapshot identity supplied by the host runtime.
     ///
     /// This is not serialized into plugin wire requests by the compatibility
@@ -124,9 +196,17 @@ impl ToolExecutionContext {
         Self {
             trace_id: trace_id.into(),
             action_id: action_id.into(),
+            run_id: None,
             snapshot_fingerprint: None,
             action_fingerprint: None,
         }
+    }
+
+    /// Bind this invocation to its original durable graph run.
+    #[must_use]
+    pub fn with_run_id(mut self, run_id: Option<String>) -> Self {
+        self.run_id = run_id;
+        self
     }
 
     /// Attach the host-authenticated runtime snapshot identity.
@@ -262,6 +342,38 @@ pub trait Tool: Send + Sync {
     fn semantics_for(&self, _arguments: &Value) -> ToolSemantics {
         self.semantics()
     }
+
+    /// Stable host-selected identity of a shared physical execution resource.
+    ///
+    /// This value is captured at registration and must not depend on request
+    /// arguments. Tools for the same physical resource must return the same ID.
+    fn physical_resource(&self) -> Option<&str> {
+        None
+    }
+
+    /// Recovery guarantees for this invocation. Unknown is the safe default.
+    fn recovery_capabilities_for(&self, _arguments: &Value) -> ToolRecoveryCapabilities {
+        ToolRecoveryCapabilities::default()
+    }
+
+    /// Look up an existing action using its original host-authenticated identity.
+    ///
+    /// The default makes no inference about whether the action occurred.
+    async fn query_action(&self, _identity: &ToolExecutionContext) -> Result<ToolActionQuery> {
+        Ok(ToolActionQuery::Unknown)
+    }
+
+    /// Whether the tool has a side-effect-free probe that owns its local work.
+    fn health_probe_supported(&self) -> bool {
+        false
+    }
+
+    /// Probe this capability without performing an action.
+    async fn probe_health(&self) -> Result<()> {
+        Err(crate::ClawError::ResourceLimit(
+            "tool health probe unavailable".to_string(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -372,6 +484,7 @@ mod tests {
     #[test]
     fn tool_execution_context_keeps_legacy_constructor_compatible() {
         let legacy = ToolExecutionContext::new("trace", "action");
+        assert!(legacy.run_id.is_none());
         assert!(legacy.snapshot_fingerprint.is_none());
         assert!(legacy.action_fingerprint.is_none());
         let trusted = legacy.with_snapshot_fingerprint(Some("snapshot-abc".to_string()));
@@ -381,5 +494,7 @@ mod tests {
         );
         let trusted = trusted.with_action_fingerprint("action-hash");
         assert_eq!(trusted.action_fingerprint.as_deref(), Some("action-hash"));
+        let trusted = trusted.with_run_id(Some("graph-run".to_string()));
+        assert_eq!(trusted.run_id.as_deref(), Some("graph-run"));
     }
 }

@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use claw_api::ToolLocalWorkLifetime;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -686,6 +687,8 @@ pub struct RobotController {
     device: Arc<dyn Device>,
     limits: RobotLimits,
     options: RobotControllerOptions,
+    local_work_lifetime: ToolLocalWorkLifetime,
+    safe_stop_ack_proves_completion: bool,
     state: Mutex<RobotState>,
     write_lock: Mutex<()>,
     /// Serializes all protocol reads so telemetry cannot consume a V2 ACK.
@@ -721,11 +724,48 @@ impl RobotController {
             device,
             limits,
             options,
+            local_work_lifetime: ToolLocalWorkLifetime::Unknown,
+            safe_stop_ack_proves_completion: false,
             state: Mutex::new(RobotState::default()),
             write_lock: Mutex::new(()),
             protocol_io_lock: Mutex::new(()),
             pending_protocol_frames: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Bind guarantees independently verified by the trusted host.
+    ///
+    /// The host must inspect the actual backend rather than trust its declaration,
+    /// a preloaded response, or a remote peer's claim. A SafeState ACK is not a
+    /// physical measurement. The proof is retained only for a verified local
+    /// lifetime and V2 protocol.
+    #[must_use]
+    pub fn with_host_verified_backend(
+        device: Arc<dyn Device>,
+        limits: RobotLimits,
+        options: RobotControllerOptions,
+        safe_stop_ack_proves_completion: bool,
+    ) -> Self {
+        let local_work_lifetime = device.local_work_lifetime();
+        let safe_stop_ack_proves_completion = safe_stop_ack_proves_completion
+            && local_work_lifetime == ToolLocalWorkLifetime::FutureOwnsWork
+            && options.protocol_mode == RobotProtocolMode::V2;
+        let mut controller = Self::with_options(device, limits, options);
+        controller.local_work_lifetime = local_work_lifetime;
+        controller.safe_stop_ack_proves_completion = safe_stop_ack_proves_completion;
+        controller
+    }
+
+    /// Return the host-verified local work lifetime, or Unknown.
+    #[must_use]
+    pub fn local_work_lifetime(&self) -> ToolLocalWorkLifetime {
+        self.local_work_lifetime
+    }
+
+    /// Whether a matching V2 SafeState ACK proves the host-verified stop outcome.
+    #[must_use]
+    pub fn safe_stop_ack_proves_completion(&self) -> bool {
+        self.safe_stop_ack_proves_completion
     }
 
     /// Construct a controller that will remain fail-closed until a valid V2

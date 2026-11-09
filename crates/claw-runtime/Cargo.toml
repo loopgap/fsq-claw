@@ -6,11 +6,13 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = []
+default = ["os-resources"]
+os-resources = ["dep:claw-platform"]
 robot = ["dep:claw-device-bridge", "claw-tools/robot"]
 
 [dependencies]
 claw-api = { path = "../claw-api" }
+claw-platform = { path = "../claw-platform", optional = true }
 claw-config = { path = "../claw-config", default-features = false }
 claw-device-bridge = { path = "../claw-device-bridge", optional = true }
 claw-memory = { path = "../claw-memory", default-features = false, features = ["sqlite"] }
@@ -23,6 +25,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
 sqlx = { workspace = true }
+libsqlite3-sys = { workspace = true }
 toml = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }

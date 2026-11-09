@@ -157,6 +157,10 @@ impl Device for TcpDevice {
         self.connected.load(Ordering::SeqCst)
     }
 
+    fn local_work_lifetime(&self) -> claw_api::ToolLocalWorkLifetime {
+        claw_api::ToolLocalWorkLifetime::FutureOwnsWork
+    }
+
     fn info(&self) -> DeviceInfo {
         DeviceInfo {
             name: self.config.name.clone(),
