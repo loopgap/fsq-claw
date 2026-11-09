@@ -2,7 +2,7 @@
 
 param(
     [string]$Root = ".",
-    [int]$ExpectedWorkspacePackageCount = 14
+    [int]$ExpectedWorkspacePackageCount = 15
 )
 
 $ErrorActionPreference = "Stop"

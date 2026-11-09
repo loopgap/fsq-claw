@@ -2,6 +2,8 @@
 
 2026-11-04。目标平台是 Linux x86_64 和 Linux AArch64。Windows x64 用于现有项目开发和协议单测。首个设备是官方 Pollen Robotics Microduck，板卡、系统镜像和运行中的 `robotd` 版本在联调时以实物为准。
 
+后续网关迁移、Python 实验、子代理分工和验收顺序见 [Rust 生产后端与 Python 验证层重构方案](2026-11-05-rust-backend-python-validation.md)。
+
 ## 代码如何归属
 
 | 位置 | 负责的工作 |

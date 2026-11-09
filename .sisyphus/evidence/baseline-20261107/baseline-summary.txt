@@ -1,0 +1,9 @@
+# 基线登记 baseline-20261107（2026-11-10 提交版）
+生成时间: 2026-11-10 07:47:03 +0800
+HEAD: 844592549460cbf3801ba79d23ea61ec5ac6993c（main，8445925 Refactor Claw for headless Microduck integration）
+dirty 计数: modified=84 / deleted=6 / untracked=50（git status --porcelain=v1 共 140 条，本次实测）
+Cargo.lock SHA-256: 1e02344108241979d1b6485967574ed7d4e5f6343477aa65af34d02d4c6947c7
+门禁结果摘要: 红区 25 项定向门禁失败数 0（2026-11-09 手术工作流，run-red25 真实退出码）；win-gate-run 五阶段 0；严格 clippy 全工作区全目标退出码 0（2026-11-10 实测）；quality-check -Stage all 最终轮 40/45，其后网络恢复补齐：gui-audit 与 gui-audit-production 退出码 0（官方注册表经代理可达）、python-embodied-lock/test 退出码 0（解释器钉 3.15.0b1——3.15.2 在 uv 发行源不存在，79 项测试通过）；governance-contract 因未跟踪源码属提交前必然红，随本系列提交转绿
+清单: source-manifest.sha256 覆盖 git -c core.quotepath=false ls-files 列出 501 项中仍存在的 495 项并排除清单自身，共 494 项；全量复验见下一行
+工作区已删除未计入: 6 项（services/gateway/ 6 个 Go 文件等）
+说明: 本版对应 25 项红区清零 + 两个生产缺陷修复（provider_abort 槽位、shutdown 过期分支有界等待与接管补偿）+ 严格 clippy 三处最小修复 + gui-audit 注册表修正 + python 解释器钉 3.15.0b1 之后、两笔收口提交之前的最终源码树。HEAD、dirty 计数、Cargo.lock 哈希与清单为本会话实际运行所得。

@@ -53,9 +53,11 @@ flowchart LR
 
 CLI、TUI 与 GUI 的 Agent 对话都应从 `RuntimeFacade` 进入，由 facade 为请求取得 `RuntimeController` lease。Tauri 新 UI 使用 `start_run` 作为 canonical 启动命令，`stream_message` 仅是旧客户端兼容适配器。展示层只负责输入、状态呈现和明确的人工决策，不应复制 provider→tool 循环、直接切换 Agent model 或维护平行 provider/config 事实源。非对话命令若尚未有 facade projection，只能以明确的 `Unavailable` 暴露，不能自行创建第二套 policy/registry。
 
-Linux `claw serve` 也使用 `RuntimeFacade`。一个宿主绑定一个操作者身份和持久线程，socket 目录仅限其所有者访问。Go 网关核对 HTTP 凭据后转发身份，Rust 核对同 UID 的 Unix 对端和运行所属线程。确认时还核对当前等待动作的快照指纹及事件序号，然后恢复原 `run_id`。每次订阅先发送快照，遇到序号缺口时重新读取快照。
+Linux `claw serve` 也使用 `RuntimeFacade`。一个宿主绑定一个操作者身份和持久线程，socket 目录仅限其所有者访问。可选 Rust 网关核对 HTTP 凭据后转发身份，宿主核对同 UID 的 Unix 对端和运行所属线程。确认时还核对当前等待动作的快照指纹及事件序号，然后恢复原 `run_id`。每次订阅先发送快照，遇到序号缺口时重新读取快照。
 
 Microduck 巡检通过受信宿主指定 `robotd` socket 来启用。`RuntimeServices` 注册只读 `microduck_health`，并把规范化的 socket 路径加入新快照的指纹。工具仍由 `ExecutionKernel` 校验并审计。动作接管协议使用独立的 `robotd` 仿真补丁，生产宿主的巡检模式只授予 `device-read`。[开发说明](DEV.md#linux-无界面宿主) · [Microduck 仿真补丁](../integrations/microduck/README.md)
+
+已绑定 Microduck 的快照通过 `GET /v1/runtime` 提供 `microduck` 描述。描述列出健康工具的 RPC、权限名称、超时、帧限制和参数要求，并区分固定源码、FakeIo 和实机证据。API 47 是固定上游的参考版本。设备停止仍由 `robotd` 负责，`robot.stop` 的语义限于清除速度意图。实机运动限制未知，宿主的运动能力关闭。描述与已注册工具共享约束，旧版只读快照的指纹算法继续适用。[HTTP 契约](specs/claw-http-v1.openapi.json)
 
 ## 2.1 Runtime snapshot 与配置切换
 
@@ -175,6 +177,12 @@ RuntimeServices 启动时必须成功创建或验证审计链。每个 dispatch 
 
 数据库恢复先把损坏 primary 与 WAL/SHM 隔离，再激活已校验快照。配置解析失败时使用验证过的 preimage，但保留损坏 primary。没有有效恢复源时返回显式错误，不用空数据库替代已有损坏数据。
 
+替换数据库前先在原备份目录持久写入 `recovery-required-*.json`。恢复完成也不会自动恢复执行；启动时发现待核对、损坏或未知版本的记录就明确失败。人工核对外部效果后，将记录标记为 `reconciled` 并保留身份及说明，才能再次启动。这避免旧 graph 备份回退确认点，或旧 memory 备份丢失请求身份后重复非幂等动作。live 文件缺失但仍有备份或替换现场时走同一恢复检查，不能创建空库掩盖中断。
+
+每个记忆数据库还持久绑定规范化的图库路径与记忆备份目录；启动先检查该布局，再打开或恢复图库并发布备份。同一布局允许多个宿主，冲突布局不会自动迁移或重新认领。
+
+新 graph checkpoint 的请求归属由受信 facade 首次绑定，查询使用复合索引。ACK 请求超过既有保留条件后，每次最多处理 16 条；旧无归属记录、未决 ECC、恢复事项、`Prepared`、`Uncertain` 和备份仍引用未确认状态的记录均保留。回收先持久保存精确图清单，在图库事务中核对归属与完成动作并标记已回收，再持久记录请求进度、删除对应图标记，最后删除请求账本。跨库提交中断后按清单重试，不将 WAL 下的多库操作视为原子事务。图命令和备份持共享操作锁，回收尝试独占；数据库连接另持生命周期锁，替换前关闭连接池并取得独占访问。
+
 ## 4. Agent 请求与续跑状态机
 
 ```mermaid
@@ -200,7 +208,7 @@ stateDiagram-v2
     Cancelled --> BeforeProvider: cancellation result continues
 ```
 
-Agent checkpoint schema v3 的关键字段包括 `trace_id`、消息、iteration、累计 tool call 数、`BeforeProvider | ToolsPending | Completed` phase、pending calls 与可选 final response。最终文本先作为 `Completed` 回执持久化；终态不会出现在面向操作者的 pending discovery 中，但相同 namespace/message 的恢复查找仍会命中原 trace 并直接返回已保存结果，不调用 provider 或工具。只有宿主在安装、flush 或持久保存响应后调用显式 ACK，终态回执才会被删除；ACK 拒绝删除任何非 `Completed` 状态。终态墓碑同时受 `terminal_retention_days=30` 和 `max_terminal_requests=10000` 约束，清理前先压缩对应 presentation events；非终态 operator backlog 不自动删除，并受 `runtime.max_outstanding_runs=256` 准入上限保护，避免失联宿主造成无界增长。Graph run 使用由 trace 和 tool call id 派生的稳定 `run_id` 作为持久化/幂等键；稳定 `thread_id` 则作为工具执行上下文和机器人 lease 身份，并保存 action id、工具语义、阶段和输出。
+Agent checkpoint schema v3 的关键字段包括 `trace_id`、消息、iteration、累计 tool call 数、`BeforeProvider | ToolsPending | Completed` phase、pending calls 与可选 final response。最终文本先作为 `Completed` 回执持久化；终态不会出现在面向操作者的 pending discovery 中，但相同 namespace/message 的恢复查找仍会命中原 trace 并直接返回已保存结果，不调用 provider 或工具。只有宿主在安装、flush 或持久保存响应后调用显式 ACK，终态回执才会被删除；ACK 拒绝删除任何非 `Completed` 状态。终态细节按 `terminal_retention_days` 和 `max_terminal_requests` 回收；ACK 前的 Completed 回执不自动删除，ACK 后仍保留原请求的固定去重期限与摘要，期限内回执容量满则拒绝新请求，不提前淘汰身份。清理前先压缩对应 presentation events；非终态 operator backlog 不自动删除，并受 `runtime.max_outstanding_runs=256` 准入上限保护，避免失联宿主造成无界增长。Graph run 使用由 trace 和 tool call id 派生的稳定 `run_id` 作为持久化/幂等键；稳定 `thread_id` 则作为工具执行上下文和机器人 lease 身份，并保存 action id、工具语义、阶段和输出。
 
 确认流程返回结构化 `ConfirmationRequired { trace_id, run_id, tool_name, reason }`。批准或拒绝解析该 `run_id`，随后用原 `trace_id` 继续 Agent；不会重新请求 provider 以生成另一组工具调用。
 
@@ -342,14 +350,10 @@ Fetch 仅接受 HTTP/HTTPS，过滤非公网地址和 metadata/localhost 名称�
 CI 使用：
 
 ```bash
-cargo build --locked -p claw \
-  --target aarch64-unknown-linux-gnu \
-  --profile embedded-release \
-  --no-default-features \
-  --features linux-embedded
+sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu
 ```
 
-随后用 `readelf -h` 检查 `Machine: AArch64`，记录 SHA-256、toolchain、Cargo.lock 与 feature dependency tree，并拒绝超过 5 MiB 的产物。该步骤必须使用 AArch64 GNU linker，不能把 host-only `cargo check` 当成替代。
+脚本使用 AArch64 GNU linker，构建宿主、网关和同一锁定源码的私有 SQLite，核对实际加载路径与 GLIBC 要求，并通过 `readelf -h` 检查 `Machine: AArch64`。记录 SHA-256、toolchain、Cargo.lock 与 feature dependency tree，宿主超过 5 MiB 时失败，库和网关单独计量。完整运行目录包含 `bin/` 与 `lib/claw/`；host-only `cargo check` 不能替代这些检查。
 
 ### 阶段 5：文件系统与掉电测试
 
@@ -382,7 +386,7 @@ cargo build --locked -p claw \
 ## 10. 明确残余风险
 
 1. 非幂等外部动作无法仅靠本地 checkpoint 达成分布式恰好一次；需要外部事务/幂等键或人工对账。
-2. `Completed` 回执通过稳定 request/trace id 与显式宿主 ACK 覆盖本地交付窗口，但未 ACK 回执仍受 `terminal_retention_days=30` 与 `max_terminal_requests=10000` 双限约束；回执淘汰后本地重放保证结束，端到端恰好一次仍需要外部幂等或事务协议。
+2. `Completed` 回执通过稳定 request/trace id 与显式宿主 ACK 覆盖本地交付窗口，但未 ACK 回执保留；ACK 后明细可以回收，固定期限内的去重摘要仍保留，期限届满后本地重放保证结束，端到端恰好一次仍需要外部幂等或事务协议。
 3. 审计链与备份 manifest 无密钥，不能抵抗拥有同账户写权限的攻击者重算或删除。
 4. SQLite 快照只在启停边界生成，恢复可能丢失快照后的记忆和 checkpoint 更新。
 5. 进程 containment 不限制文件系统、网络与 syscall；恶意任意代码需要外层 VM/container/OS sandbox。
@@ -396,3 +400,9 @@ cargo build --locked -p claw \
 ## 11. 验证入口
 
 本地分阶段门禁见 [开发规范](DEV.md)。安全边界与部署要求见 [SECURITY.md](../SECURITY.md)。CI 的 AArch64 build metadata 是迁移证据的一部分，但必须与设备测试报告分开保存，避免把“能构建”误写成“能部署”。
+
+## 共享资源限制的候选实现
+
+生产装配继续从 `RuntimeServices` 创建一个 Kernel、两库连接池和共同存储限制器；Facade 与 Kernel 共用普通执行准入，可信本地只读诊断另留一个不排队的位置。`TaskBudget` 固定原任务期限与消耗量，取消和实际领取按同一原子状态排序；等待方停止等待后，真实后台工作仍持有原许可。周期维护每五秒尝试一次，不补发积压，状态投影只返回该实例的实际计数。
+
+资源配置、OS 分组与存储恢复规则见[重构方案的当前实施节](specs/2026-11-05-rust-backend-python-validation.md#共享资源预算与恢复实施)。该节中的新预算替代历史提议；尚未冻结全部源码和验收证据，不能据此宣称完整门禁、长测、ARM64 或真机通过。

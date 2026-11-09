@@ -256,7 +256,11 @@ function Write-AuditJson {
 
 $guiRoot = Join-Path (Join-Path (Join-Path $PSScriptRoot "..") "crates") "claw-gui"
 $guiRoot = [IO.Path]::GetFullPath($guiRoot)
-$auditArgs = @("audit", "--audit-level=moderate", "--json")
+# The advisory lookup must hit a registry that implements /-/npm/v1/security/*.
+# Mirror registries (e.g. npmmirror.com) return 404 for that endpoint, so pin
+# the audit query to the official registry; package installs keep using the
+# configured mirror.
+$auditArgs = @("audit", "--audit-level=moderate", "--json", "--registry=https://registry.npmjs.org")
 if ($Production) { $auditArgs += "--omit=dev" }
 
 $npmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue

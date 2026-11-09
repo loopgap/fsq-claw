@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+export LC_ALL=C
 
 cd "$(dirname "$0")/.."
 output=${MICRODUCK_BUILD_DIR:-"$PWD/.tmp/microduck-linux-build"}
@@ -15,6 +16,67 @@ case "$#:$*" in
     0:) targets='x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu' ;;
     1:x86_64-unknown-linux-gnu|1:aarch64-unknown-linux-gnu) targets=$1 ;;
     *) echo 'Usage: check-microduck-linux.sh [x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu]' >&2; exit 2 ;;
+esac
+
+arm_qemu=${MICRODUCK_AARCH64_QEMU:-qemu-aarch64}
+arm_qemu_prefix=/usr/aarch64-linux-gnu
+arm_compiler=aarch64-linux-gnu-gcc
+arm_ar=aarch64-linux-gnu-ar
+private_tool_dir=
+case " $targets " in
+    *' aarch64-unknown-linux-gnu '*)
+        if [ -n "${MICRODUCK_AARCH64_SDK:-}" ] || [ -n "${MICRODUCK_AARCH64_RUST_SYSROOT:-}" ]; then
+            [ -n "${MICRODUCK_AARCH64_SDK:-}" ] && [ -n "${MICRODUCK_AARCH64_RUST_SYSROOT:-}" ] || {
+                echo 'Set both MICRODUCK_AARCH64_SDK and MICRODUCK_AARCH64_RUST_SYSROOT' >&2; exit 2;
+            }
+            case "$MICRODUCK_AARCH64_SDK" in /*) ;; *) echo 'Private SDK must be an absolute path' >&2; exit 2 ;; esac
+            case "$MICRODUCK_AARCH64_RUST_SYSROOT" in /*) ;; *) echo 'Rust sysroot must be an absolute path' >&2; exit 2 ;; esac
+            if [ "${CARGO_ENCODED_RUSTFLAGS+x}" = x ]; then
+                separator=$(printf '\037')
+                case "$MICRODUCK_AARCH64_RUST_SYSROOT" in
+                    *"$separator"*) echo 'Rust sysroot contains a flag separator' >&2; exit 2 ;;
+                esac
+            else
+                case "$MICRODUCK_AARCH64_RUST_SYSROOT" in
+                    *[[:space:]]*) echo 'Rust sysroot with whitespace requires CARGO_ENCODED_RUSTFLAGS' >&2; exit 2 ;;
+                esac
+            fi
+            [ -x "$MICRODUCK_AARCH64_SDK/usr/bin/aarch64-linux-gnu-gcc-10" ] && \
+            [ -x "$MICRODUCK_AARCH64_SDK/usr/bin/aarch64-linux-gnu-ar" ] && \
+            [ -d "$MICRODUCK_AARCH64_SDK/usr/lib/gcc-cross/aarch64-linux-gnu/10/include" ] && \
+            [ -d "$MICRODUCK_AARCH64_SDK/usr/aarch64-linux-gnu/include" ] && \
+            [ -r "$MICRODUCK_AARCH64_SDK/usr/aarch64-linux-gnu/lib/libc.so.6" ] && \
+            [ -d "$MICRODUCK_AARCH64_RUST_SYSROOT/lib/rustlib/aarch64-unknown-linux-gnu/lib" ] || {
+                echo 'Private AArch64 SDK or Rust target libraries are unavailable' >&2; exit 2;
+            }
+            private_tool_dir=$(mktemp -d "$output/.aarch64-toolchain.XXXXXXXX")
+            trap 'rm -f -- "$private_tool_dir/cc" "$private_tool_dir/ar"; rmdir -- "$private_tool_dir"' EXIT
+            export MICRODUCK_AARCH64_SDK
+            cat > "$private_tool_dir/cc" <<'EOF'
+#!/bin/sh
+set -eu
+sdk=$MICRODUCK_AARCH64_SDK
+target=$sdk/usr/aarch64-linux-gnu
+gcclib=$sdk/usr/lib/gcc-cross/aarch64-linux-gnu/10
+export LD_LIBRARY_PATH="$sdk/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$sdk/usr/bin/aarch64-linux-gnu-gcc-10" --sysroot="$sdk" -B"$gcclib/" -B"$target/bin/" -B"$target/lib/" \
+    -nostdinc -isystem "$gcclib/include" -isystem "$target/include" -L"$target/lib" "$@"
+EOF
+            cat > "$private_tool_dir/ar" <<'EOF'
+#!/bin/sh
+set -eu
+sdk=$MICRODUCK_AARCH64_SDK
+export LD_LIBRARY_PATH="$sdk/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$sdk/usr/bin/aarch64-linux-gnu-ar" "$@"
+EOF
+            chmod 700 "$private_tool_dir/cc" "$private_tool_dir/ar"
+            arm_compiler=$private_tool_dir/cc
+            arm_ar=$private_tool_dir/ar
+            arm_qemu_prefix=$MICRODUCK_AARCH64_SDK/usr/aarch64-linux-gnu
+            printf 'AArch64 SDK: %s\nAArch64 Rust sysroot: %s\nAArch64 QEMU root: %s\n' \
+                "$MICRODUCK_AARCH64_SDK" "$MICRODUCK_AARCH64_RUST_SYSROOT" "$arm_qemu_prefix"
+        fi
+        ;;
 esac
 
 rustc --version
@@ -35,39 +97,58 @@ check_elf() {
     readelf -d "$elf" | grep NEEDED
 }
 
+run_clean() {
+    if [ "$target" = aarch64-unknown-linux-gnu ]; then
+        env -i PATH=/usr/bin:/bin LC_ALL=C "$arm_qemu" -L "$arm_qemu_prefix" "$@"
+    else
+        env -i PATH=/usr/bin:/bin LC_ALL=C "$@"
+    fi
+}
+
 for target in $targets; do
     cargo fetch --locked --target "$target"
+done
+
+archive=
+for candidate in "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/libsqlite3-sys-0.37.0.crate; do
+    if [ -f "$candidate" ]; then
+        [ -z "$archive" ] || { echo 'Multiple locked SQLite archives found' >&2; exit 1; }
+        archive=$candidate
+    fi
+done
+[ -n "$archive" ] || { echo 'Locked SQLite archive not found' >&2; exit 1; }
+checksum=$(awk '
+    /^name = "libsqlite3-sys"$/ { found = 1; next }
+    found && /^version = / { if ($3 != "\"0.37.0\"") exit 1; next }
+    found && /^checksum = / { gsub(/"/, "", $3); print $3; exit }
+    /^\[\[package\]\]$/ { found = 0 }
+' Cargo.lock)
+[ -n "$checksum" ] || { echo 'Locked SQLite checksum not found' >&2; exit 1; }
+printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c -
+mkdir -p "$output/sqlite-source"
+tar -xzf "$archive" -C "$output/sqlite-source" --strip-components=1 \
+    libsqlite3-sys-0.37.0/sqlite3/sqlite3.c libsqlite3-sys-0.37.0/sqlite3/sqlite3.h
+sqlite_src="$output/sqlite-source/sqlite3"
+grep -Eq '^#define SQLITE_VERSION +"3\.51\.3"' "$sqlite_src/sqlite3.h"
+
+for target in $targets; do
+    case "$target" in
+        x86_64-unknown-linux-gnu) compiler=gcc; machine='Advanced Micro Devices X86-64' ;;
+        aarch64-unknown-linux-gnu) compiler=$arm_compiler; machine=AArch64 ;;
+    esac
+    package="$output/$target"
+    mkdir -p "$package/bin" "$package/lib/claw"
     cargo tree --locked -p claw --target "$target" --no-default-features \
         --features linux-embedded > "$output/tree-$target.txt"
-    if [ "$target" = x86_64-unknown-linux-gnu ]; then
-        (
-            unset LIBSQLITE3_SYS_USE_PKG_CONFIG SQLITE3_LIB_DIR SQLITE3_INCLUDE_DIR SQLITE3_STATIC
-            cargo build --locked -p claw --target "$target" --profile embedded-release \
-                --no-default-features --features linux-embedded
-        )
-        check_elf "$CARGO_TARGET_DIR/$target/embedded-release/claw" 'Advanced Micro Devices X86-64'
-        continue
-    fi
-
-    # These SQLite flags correspond to the locked libsqlite3-sys version and features.
     cargo tree --locked -p claw --target "$target" --no-default-features \
-        --features linux-embedded -e features -i libsqlite3-sys@0.30.1 > "$output/sqlite-features.txt"
-    if grep -Eq 'libsqlite3-sys feature "(preupdate_hook|session|sqlcipher|bundled-sqlcipher|with-asan|loadable_extension)"' "$output/sqlite-features.txt"; then
+        --features linux-embedded -e features -i libsqlite3-sys@0.37.0 > "$output/sqlite-features-$target.txt"
+    grep -F 'libsqlite3-sys feature "unlock_notify"' "$output/sqlite-features-$target.txt"
+    if grep -Eq 'libsqlite3-sys feature "(preupdate_hook|session|sqlcipher|bundled-sqlcipher|with-asan|loadable_extension)"' "$output/sqlite-features-$target.txt"; then
         echo 'Review SQLite compilation flags for the enabled features' >&2; exit 1
     fi
-    archive=
-    for candidate in "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/libsqlite3-sys-0.30.1.crate; do
-        if [ -f "$candidate" ]; then
-            [ -z "$archive" ] || { echo 'Multiple locked SQLite archives found' >&2; exit 1; }
-            archive=$candidate
-        fi
-    done
-    [ -n "$archive" ] || { echo 'Locked SQLite archive not found' >&2; exit 1; }
-    mkdir -p "$output/sqlite-source" "$output/sqlite-link-only"
-    tar -xzf "$archive" -C "$output/sqlite-source" --strip-components=1 \
-        libsqlite3-sys-0.30.1/sqlite3/sqlite3.c libsqlite3-sys-0.30.1/sqlite3/sqlite3.h
-    sqlite_src="$output/sqlite-source/sqlite3"
-    aarch64-linux-gnu-gcc -Os -fPIC -shared -Wl,-soname,libsqlite3.so.0 \
+
+    # Match the flags used by the locked libsqlite3-sys bundled build.
+    "$compiler" -Os -fPIC -shared -Wl,-soname,libsqlite3.so.0 \
         -DSQLITE_CORE -DSQLITE_DEFAULT_FOREIGN_KEYS=1 -DSQLITE_ENABLE_API_ARMOR \
         -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_DBSTAT_VTAB \
         -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_FTS5 \
@@ -76,20 +157,73 @@ for target in $targets; do
         -DSQLITE_SOUNDEX -DSQLITE_THREADSAFE=1 -DSQLITE_USE_URI -DHAVE_USLEEP=1 \
         -DHAVE_ISNAN -DHAVE_LOCALTIME_R -DSQLITE_ENABLE_UNLOCK_NOTIFY \
         -D_POSIX_THREAD_SAFE_FUNCTIONS "$sqlite_src/sqlite3.c" \
-        -lm -ldl -lpthread -o "$output/sqlite-link-only/libsqlite3.so.0"
-    ln -sf libsqlite3.so.0 "$output/sqlite-link-only/libsqlite3.so"
+        -lm -ldl -lpthread -o "$package/lib/claw/libsqlite3.so.0"
+    ln -sf libsqlite3.so.0 "$package/lib/claw/libsqlite3.so"
+    nm -D --defined-only "$package/lib/claw/libsqlite3.so.0" > "$output/sqlite-symbols-$target.txt"
+    for symbol in sqlite3_libversion sqlite3_sourceid sqlite3_unlock_notify sqlite3_serialize sqlite3_deserialize; do
+        grep -Eq "[[:space:]]$symbol$" "$output/sqlite-symbols-$target.txt"
+    done
+    "$compiler" -std=c11 -Wall -Wextra -Werror integrations/microduck/test_sqlite_compat.c -I"$sqlite_src" -L"$package/lib/claw" \
+        "-Wl,-rpath,\$ORIGIN/$target/lib/claw" -lsqlite3 -ldl -o "$output/sqlite-probe-$target"
+    if [ "$target" = aarch64-unknown-linux-gnu ]; then
+        "$arm_qemu" -L "$arm_qemu_prefix" "$output/sqlite-probe-$target" "$package/lib/claw/libsqlite3.so.0"
+    else
+        "$output/sqlite-probe-$target" "$package/lib/claw/libsqlite3.so.0"
+    fi
+
     (
-        export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-        export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
-        export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
         export LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_STATIC=0
-        export SQLITE3_LIB_DIR="$output/sqlite-link-only" SQLITE3_INCLUDE_DIR="$sqlite_src"
-        cargo build --locked -p claw --target "$target" --profile embedded-release \
-            --no-default-features --features linux-embedded
+        export SQLITE3_LIB_DIR="$package/lib/claw" SQLITE3_INCLUDE_DIR="$sqlite_src"
+        if [ "$target" = aarch64-unknown-linux-gnu ]; then
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$arm_compiler"
+            export CC_aarch64_unknown_linux_gnu="$arm_compiler"
+            export AR_aarch64_unknown_linux_gnu="$arm_ar"
+            if [ -n "$private_tool_dir" ]; then
+                if [ "${CARGO_ENCODED_RUSTFLAGS+x}" = x ]; then
+                    CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$separator}--sysroot${separator}$MICRODUCK_AARCH64_RUST_SYSROOT"
+                    export CARGO_ENCODED_RUSTFLAGS
+                else
+                    existing_flags=${RUSTFLAGS-${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS-${CARGO_BUILD_RUSTFLAGS-}}}
+                    RUSTFLAGS="${existing_flags:+$existing_flags }--sysroot=$MICRODUCK_AARCH64_RUST_SYSROOT"
+                    export RUSTFLAGS
+                fi
+            fi
+        fi
+        cargo rustc --locked -p claw --bin claw --target "$target" --profile embedded-release \
+            --no-default-features --features linux-embedded -- -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/claw'
+        cargo build --locked -p claw-gateway --target "$target" --profile embedded-release
     )
-    arm="$CARGO_TARGET_DIR/$target/embedded-release/claw"
-    check_elf "$arm" AArch64
-    readelf -d "$arm" | grep -F 'libsqlite3.so.0'
-    [ "$(stat -c %s "$arm")" -le 5242880 ] || { echo 'AArch64 executable exceeds 5 MiB' >&2; exit 1; }
-    check_elf "$output/sqlite-link-only/libsqlite3.so.0" AArch64
+    install -m 755 "$CARGO_TARGET_DIR/$target/embedded-release/claw" "$package/bin/claw"
+    install -m 755 "$CARGO_TARGET_DIR/$target/embedded-release/claw-gateway" "$package/bin/claw-gateway"
+    check_elf "$package/bin/claw" "$machine"
+    check_elf "$package/bin/claw-gateway" "$machine"
+    check_elf "$package/lib/claw/libsqlite3.so.0" "$machine"
+    readelf -d "$package/bin/claw" | grep -F 'libsqlite3.so.0'
+    readelf -d "$package/bin/claw" | grep -F 'Library runpath: [$ORIGIN/../lib/claw]'
+    if [ "$target" = aarch64-unknown-linux-gnu ]; then
+        [ "$(stat -c %s "$package/bin/claw")" -le 5242880 ] || { echo 'AArch64 executable exceeds 5 MiB' >&2; exit 1; }
+    fi
+    (
+        unset LD_LIBRARY_PATH LD_PRELOAD
+        if [ "$target" = aarch64-unknown-linux-gnu ]; then
+            "$arm_qemu" -L "$arm_qemu_prefix" -E LD_DEBUG=libs "$package/bin/claw" --version
+        else
+            LD_DEBUG=libs "$package/bin/claw" --version
+        fi
+    ) 2> "$output/loader-$target.txt"
+    loaded=$(sed -n 's/.*calling init: \(.*libsqlite3\.so\.0\).*/\1/p' "$output/loader-$target.txt" | head -n 1)
+    [ -n "$loaded" ] && [ "$(realpath "$loaded")" = "$(realpath "$package/lib/claw/libsqlite3.so.0")" ] || {
+        echo 'Host did not load the packaged SQLite library' >&2; exit 1;
+    }
+    echo "Host loaded: $(realpath "$loaded")"
+    run_clean "$package/bin/claw" serve --help > "$output/serve-help-$target.txt"
+    run_clean "$package/bin/claw-gateway" --help > "$output/gateway-help-$target.txt"
+    run_clean "$package/bin/claw-gateway" --version > "$output/gateway-version-$target.txt"
+    for option in --socket --principal --microduck-socket; do
+        grep -F -- "$option" "$output/serve-help-$target.txt" >/dev/null
+    done
+    for variable in FSQ_GATEWAY_SOCKET FSQ_GATEWAY_PRINCIPAL FSQ_GATEWAY_TOKEN; do
+        grep -F -- "$variable" "$output/gateway-help-$target.txt" >/dev/null
+    done
+    grep -F 'claw-gateway ' "$output/gateway-version-$target.txt"
 done

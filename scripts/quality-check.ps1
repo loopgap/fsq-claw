@@ -1,4 +1,4 @@
-# Evidence-producing Claw quality gate.
+﻿# Evidence-producing Claw quality gate.
 #
 # A release is VERIFIED only when every hard gate runs and passes against a
 # clean commit. Partial stages remain useful locally, but cannot attest a
@@ -19,6 +19,7 @@ param(
     [switch]$QuietAudit,
     [string]$CargoTargetDir = "",
     [switch]$CleanupCargoTarget,
+    [switch]$ReuseCargoTarget,
     [string]$LogDir = ".tmp\quality",
     [int]$LogTailLines = 80,
     [ValidateRange(1, 200)]
@@ -217,24 +218,24 @@ function Get-StepDefinitions {
         New-Step "test-providers" "core" "Software" @("cargo", "test", "--locked", "-p", "claw-providers") -RequireTestExecution $true
         New-Step "test-root" "core" "Software" @("cargo", "test", "--locked", "-p", "claw") -RequireTestExecution $true
 
+        # Native workspace tests embed the frontend through tauri::generate_context!.
+        New-Step "gui-install" "gui" "Software" @(
+            $npm, "--prefix", "crates/claw-gui", "ci", "--ignore-scripts"
+        )
+        New-Step "gui-build" "gui" "Software" @(
+            $npm, "--prefix", "crates/claw-gui", "run", "build"
+        )
+
         New-Step "check-workspace" "workspace" "Software" @(
             "cargo", "check", "--locked", "--workspace", "--all-targets"
         )
         New-Step "clippy-workspace-strict" "workspace" "Maintainability" (Get-StrictClippyCommand)
-        New-Step "test-workspace" "workspace" "Software" @("cargo", "test", "--locked", "--workspace") -RequireTestExecution $true
-        New-Step "go-gateway-test" "workspace" "Software" @(
-            "pwsh", "-NoProfile", "-Command",
-            '& { $ErrorActionPreference = ''Stop''; $env:GOTOOLCHAIN = ''go1.27.3''; $env:GOPROXY = ''off''; go -C services/gateway test ./...; exit $LASTEXITCODE }'
-        )
-        New-Step "go-gateway-vet" "workspace" "Software" @(
-            "pwsh", "-NoProfile", "-Command",
-            '& { $ErrorActionPreference = ''Stop''; $env:GOTOOLCHAIN = ''go1.27.3''; $env:GOPROXY = ''off''; go -C services/gateway vet ./...; exit $LASTEXITCODE }'
-        )
+        New-Step "test-workspace" "workspace" "Software" @("cargo", "test", "--locked", "--workspace", "--no-fail-fast") -RequireTestExecution $true
         New-Step "python-embodied-lock" "workspace" "Software" @(
-            "uv", "lock", "--locked", "--offline", "--no-python-downloads", "--project", "tools/embodied", "--python", "3.15.2"
+            "uv", "lock", "--locked", "--offline", "--no-python-downloads", "--project", "tools/embodied", "--python", "3.15.0b1"
         )
         New-Step "python-embodied-test" "workspace" "Software" @(
-            "uv", "run", "--no-project", "--offline", "--no-python-downloads", "--python", "3.15.2",
+            "uv", "run", "--no-project", "--offline", "--no-python-downloads", "--python", "3.15.0b1",
             "python", "-B", "-m", "unittest", "discover", "-s", "tools/embodied/tests"
         )
 
@@ -306,9 +307,6 @@ function Get-StepDefinitions {
             "cargo", "test", "--locked", "-p", "claw-tools", "--features", "robot", "--test", "robot_tool"
         ) -RequireTestExecution $true
 
-        New-Step "gui-install" "gui" "Software" @(
-            $npm, "--prefix", "crates/claw-gui", "ci", "--ignore-scripts"
-        )
         New-Step "gui-typecheck" "gui" "Software" @(
             $npm, "--prefix", "crates/claw-gui", "run", "typecheck"
         )
@@ -317,9 +315,6 @@ function Get-StepDefinitions {
         )
         New-Step "gui-test" "gui" "Software" @(
             $npm, "--prefix", "crates/claw-gui", "test", "--", "--run"
-        )
-        New-Step "gui-build" "gui" "Software" @(
-            $npm, "--prefix", "crates/claw-gui", "run", "build"
         )
         New-Step "gui-audit" "gui" "Security" @(
             "pwsh", "-NoProfile", "-File", "scripts/gui-audit.ps1"
@@ -337,6 +332,9 @@ function Get-StepDefinitions {
 
         New-Step "diff-whitespace" "hygiene" "Maintainability" @("git", "diff", "--check")
         New-Step "diff-staged-whitespace" "hygiene" "Maintainability" @("git", "diff", "--cached", "--check")
+        New-Step "cargo-target-reuse-contract" "hygiene" "Maintainability" @(
+            "pwsh", "-NoProfile", "-File", "tests/quality_target_reuse.ps1"
+        )
         New-Step "root-hygiene" "hygiene" "Maintainability" @(
             "pwsh", "-NoProfile", "-File", "scripts/check-root-hygiene.ps1"
         )
@@ -702,6 +700,7 @@ function Get-LockEvidence {
 
 $script:CargoTargetTaskId = "fsq-claw-action-software"
 $script:CargoTargetMarkerName = ".fsq-claw-cargo-target-owner.json"
+$script:MaxCargoTargetBytes = 8GB
 
 function Resolve-ExternalCargoTarget {
     param(
@@ -754,6 +753,44 @@ function Resolve-ExternalCargoTarget {
         }
     }
     return $resolved
+}
+
+function Get-CargoTargetBytes {
+    param([Parameter(Mandatory = $true)][string]$TargetPath)
+
+    $root = Get-Item -LiteralPath $TargetPath -Force -ErrorAction Stop
+    if (-not $root.PSIsContainer -or
+        (($root.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "Cargo target must be a non-reparse directory: $TargetPath"
+    }
+    $pending = [System.Collections.Generic.Stack[string]]::new()
+    $pending.Push($TargetPath)
+    $total = [int64]0
+    while ($pending.Count -gt 0) {
+        foreach ($item in Get-ChildItem -LiteralPath ($pending.Pop()) -Force -ErrorAction Stop) {
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Cargo target contains a reparse point: $($item.FullName)"
+            }
+            if ($item.PSIsContainer) {
+                $pending.Push($item.FullName)
+                continue
+            }
+            $length = [int64]$item.Length
+            if ($length -gt ([int64]::MaxValue - $total)) {
+                throw "Cargo target size overflow: $TargetPath"
+            }
+            $total += $length
+        }
+    }
+    return $total
+}
+
+function Assert-CargoTargetBudget {
+    param([int64]$Bytes, [int64]$BudgetBytes)
+
+    if ($Bytes -gt $BudgetBytes) {
+        throw "Cargo target uses $Bytes logical bytes, exceeding the $BudgetBytes-byte budget."
+    }
 }
 
 function Read-CargoTargetMarker {
@@ -843,7 +880,7 @@ function Assert-CargoTargetRunMarker {
     }
     if ([string]$Marker.initialHead -cne $InitialHead -or
         [string]$Marker.cargoLockSha256 -cne $CargoLockHash) {
-        throw "Cargo target marker is from a different HEAD or Cargo.lock; rerun with -CleanupCargoTarget to explicitly replace the owned target: $TargetPath"
+        throw "Cargo target inputs changed. Use -ReuseCargoTarget to retain this repository's owned cache, or -CleanupCargoTarget to rebuild it: $TargetPath"
     }
 }
 
@@ -872,9 +909,11 @@ function Initialize-OwnedCargoTarget {
         [Parameter(Mandatory = $true)][string]$TaskId,
         [Parameter(Mandatory = $true)][string]$InitialHead,
         [Parameter(Mandatory = $true)][string]$CargoLockHash,
-        [switch]$Cleanup
+        [switch]$Cleanup,
+        [switch]$Reuse
     )
 
+    if ($Cleanup -and $Reuse) { throw "Choose either -ReuseCargoTarget or -CleanupCargoTarget, not both." }
     $existed = Test-Path -LiteralPath $TargetPath
     if ($existed) {
         $targetItem = Get-Item -LiteralPath $TargetPath -ErrorAction Stop
@@ -889,8 +928,29 @@ function Initialize-OwnedCargoTarget {
             $existed = $false
         }
         else {
+            $previousMarker = $null
+            if ($Reuse) {
+                Assert-CargoTargetRunMarker -Marker $existingMarker -TargetPath $TargetPath -RepositoryRoot $RepositoryRoot -TaskId $TaskId -InitialHead ([string]$existingMarker.initialHead) -CargoLockHash ([string]$existingMarker.cargoLockSha256)
+                if ([string]$existingMarker.initialHead -cne $InitialHead -or [string]$existingMarker.cargoLockSha256 -cne $CargoLockHash) {
+                    $markerPath = Join-Path $TargetPath $script:CargoTargetMarkerName
+                    $beforeHash = (Get-FileHash -LiteralPath $markerPath -Algorithm SHA256).Hash
+                    $previousMarker = $existingMarker | ConvertTo-Json -Depth 4 | ConvertFrom-Json
+                    $existingMarker.initialHead = $InitialHead
+                    $existingMarker.cargoLockSha256 = $CargoLockHash
+                    Assert-CargoTargetRunMarker -Marker $existingMarker -TargetPath $TargetPath -RepositoryRoot $RepositoryRoot -TaskId $TaskId -InitialHead $InitialHead -CargoLockHash $CargoLockHash
+                    $temporaryMarkerPath = Join-Path $TargetPath (".{0}.{1}.tmp" -f $script:CargoTargetMarkerName, [Guid]::NewGuid().ToString("N"))
+                    try {
+                        [System.IO.File]::WriteAllText($temporaryMarkerPath, ($existingMarker | ConvertTo-Json -Depth 4), [System.Text.UTF8Encoding]::new($false))
+                        if ((Get-FileHash -LiteralPath $markerPath -Algorithm SHA256).Hash -cne $beforeHash) { throw "Cargo target marker changed during cache handoff." }
+                        [System.IO.File]::Move($temporaryMarkerPath, $markerPath, $true)
+                    }
+                    finally {
+                        if (Test-Path -LiteralPath $temporaryMarkerPath) { Remove-Item -LiteralPath $temporaryMarkerPath -Force }
+                    }
+                }
+            }
             Assert-CargoTargetRunMarker -Marker $existingMarker -TargetPath $TargetPath -RepositoryRoot $RepositoryRoot -TaskId $TaskId -InitialHead $InitialHead -CargoLockHash $CargoLockHash
-            return [pscustomobject]@{ Path = $TargetPath; MarkerPath = (Join-Path $TargetPath $script:CargoTargetMarkerName) }
+            return [pscustomobject]@{ Path = $TargetPath; MarkerPath = (Join-Path $TargetPath $script:CargoTargetMarkerName); PreviousMarker = $previousMarker }
         }
     }
     if (-not $existed) {
@@ -928,7 +988,7 @@ function Initialize-OwnedCargoTarget {
             Remove-Item -LiteralPath $temporaryMarkerPath -Force -ErrorAction SilentlyContinue
         }
     }
-    return [pscustomobject]@{ Path = $TargetPath; MarkerPath = $markerPath }
+    return [pscustomobject]@{ Path = $TargetPath; MarkerPath = $markerPath; PreviousMarker = $null }
 }
 
 function Get-RepositorySnapshot {
@@ -1235,7 +1295,7 @@ function Show-Stages {
     $descriptions = [ordered]@{
         quick     = "Fast runtime and TUI compile checks."
         core      = "Quick checks plus core package tests."
-        workspace = "Whole-workspace check, strict clippy, Rust tests, Go gateway tests/vet, and locked Python tests."
+        workspace = "Whole-workspace check, strict clippy, Rust tests, and locked Python tests. Run the gateway tests on Linux for Unix socket coverage."
         recovery  = "Idempotency, uncertain-effect, checkpoint, backup, and configuration recovery contracts."
         security  = "Path, SSRF, policy, audit-chain, and sandbox boundary contracts."
         profiles  = "Minimal and linux-embedded profile checks."
@@ -1337,7 +1397,8 @@ $cargoTargetOwnership = Initialize-OwnedCargoTarget `
     -TaskId $script:CargoTargetTaskId `
     -InitialHead $commit `
     -CargoLockHash $initialCargoLockEvidence.Sha256 `
-    -Cleanup:$CleanupCargoTarget
+    -Cleanup:$CleanupCargoTarget `
+    -Reuse:$ReuseCargoTarget
 $cargoTargetMarkerPath = Normalize-QualityPath $cargoTargetOwnership.MarkerPath
 $cargoTargetMarker = Read-CargoTargetMarker -TargetPath $cargoTargetDir
 Assert-CargoTargetRunMarker `
@@ -1351,7 +1412,15 @@ $cargoTargetMarkerSha256 = (Get-FileHash -LiteralPath $cargoTargetMarkerPath -Al
 $previousCargoTargetDir = $env:CARGO_TARGET_DIR
 $env:CARGO_TARGET_DIR = $cargoTargetDir
 $script:QualityExitCode = 1
+$initialCargoTargetBytes = $null
+$finalCargoTargetBytes = $null
+$cargoTargetBudgetCheckFailed = $true
 try {
+
+$null = Resolve-ExternalCargoTarget -RepositoryRoot $repositoryRoot -RequestedPath $cargoTargetDir
+$initialCargoTargetBytes = Get-CargoTargetBytes -TargetPath $cargoTargetDir
+Assert-CargoTargetBudget -Bytes $initialCargoTargetBytes -BudgetBytes $script:MaxCargoTargetBytes
+$cargoTargetBudgetCheckFailed = $false
 
 $npm = Get-NpmCommand
 $fmtStep = @($allSteps | Where-Object { $_.Name -eq "fmt-check" })[0]
@@ -1429,6 +1498,12 @@ foreach ($step in $allSteps) {
     }
     $results.Add((Invoke-Step $step))
 }
+
+$cargoTargetBudgetCheckFailed = $true
+$null = Resolve-ExternalCargoTarget -RepositoryRoot $repositoryRoot -RequestedPath $cargoTargetDir
+$finalCargoTargetBytes = Get-CargoTargetBytes -TargetPath $cargoTargetDir
+Assert-CargoTargetBudget -Bytes $finalCargoTargetBytes -BudgetBytes $script:MaxCargoTargetBytes
+$cargoTargetBudgetCheckFailed = $false
 
 # Reserve same-directory temporary evidence paths before the closing repository
 # probe. This keeps a caller-supplied, non-ignored managed ReportDir visible to
@@ -1596,6 +1671,10 @@ $evidence = [ordered]@{
             finalMarkerSha256    = $finalCargoTargetMarkerSha256
             markerStable         = $cargoTargetMarkerStable
             marker               = $cargoTargetMarker
+            previousMarker       = $cargoTargetOwnership.PreviousMarker
+            initialBytes         = $initialCargoTargetBytes
+            finalBytes           = $finalCargoTargetBytes
+            budgetBytes          = $script:MaxCargoTargetBytes
         }
     }
     repository      = [ordered]@{
@@ -1663,6 +1742,7 @@ $markdown.Add("- Resolved report directory: $(ConvertTo-MarkdownCell $ReportDir)
 $markdown.Add("- Resolved log directory: $(ConvertTo-MarkdownCell $LogDir)")
 $markdown.Add("- Resolved Cargo target: $(ConvertTo-MarkdownCell $cargoTargetDir)")
 $markdown.Add("- Cargo target marker SHA-256: $cargoTargetMarkerSha256")
+$markdown.Add("- Cargo target logical bytes (initial/final/budget): $initialCargoTargetBytes / $finalCargoTargetBytes / $script:MaxCargoTargetBytes")
 $markdown.Add(("- Required Rust version: " + [char]96 + $requiredRustVersion + [char]96))
 $markdown.Add("- Rust version probes match required version: **$rustVersionMatches**")
 if ($rustVersionReason) {
@@ -1794,8 +1874,12 @@ catch {
     # The report directory is created further down, so an abort before that point
     # would otherwise lose the receipt to a missing-directory error.
     New-Item -ItemType Directory -Force -Path $ReportDir -ErrorAction SilentlyContinue | Out-Null
+    $abortReason = $_.Exception.Message
+    if ($null -ne $initialCargoTargetBytes -or $null -ne $finalCargoTargetBytes) {
+        $abortReason += " (Cargo target logical bytes: initial=$initialCargoTargetBytes, final=$finalCargoTargetBytes, budget=$script:MaxCargoTargetBytes)"
+    }
     Write-AbortedRunRecord -ReportDir $ReportDir -RunId $script:QualityRunId -Stage $Stage `
-        -StartedUtc $runStartedUtc -Reason $_.Exception.Message -Gates $partialGates
+        -StartedUtc $runStartedUtc -Reason $abortReason -Gates $partialGates
     $script:QualityExitCode = 1
     throw
 }
@@ -1815,7 +1899,7 @@ finally {
     else {
         $env:CARGO_TARGET_DIR = $previousCargoTargetDir
     }
-    if ($CleanupCargoTarget -and $null -ne $cargoTargetOwnership) {
+    if ($CleanupCargoTarget -and $null -ne $cargoTargetOwnership -and -not $cargoTargetBudgetCheckFailed) {
         Remove-OwnedCargoTarget -TargetPath $cargoTargetDir -RepositoryRoot $repositoryRoot -TaskId $script:CargoTargetTaskId
     }
 }

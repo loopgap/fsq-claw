@@ -17,18 +17,18 @@ Claw 采用 Windows-first、profile-driven 的开发方式。实现细节必须�
 - 新宿主应使用 `Config::try_load_with_fallback` 或 `RuntimeServices::load`。宽松 `load_with_fallback` 只用于明确允许默认配置的兼容路径。
 - 不要把 process containment 描述成文件系统/网络/syscall sandbox；不要把 cross build 描述成设备验证。
 
+新增宿主和 Python 实验入口继续调用 `RuntimeFacade`。旧 `AgentPool::chat` 与 `acknowledge_completed` 在绑定持久运行资源时会直接拒绝，以免绕过请求去重、确认、ACK 和恢复记录；它的非持久对话接口仍保留。不要用旧 AgentPool 承接设备动作或代替 Facade。
+
 ## 开发工具链
 
 仓库根的 `rust-toolchain.toml` 固定稳定 Rust。CI、发布候选和本地门禁使用同一版本。升级时一起检查构建、缓存键和证据里的版本。Linux 交叉构建需要与设备镜像兼容的 GNU 链接器和 sysroot。
 
+Windows x64 的 `claw` 主程序由根 `build.rs` 设置 2 MiB 主线程栈预留，以容纳调试构建的异步调用；只给该可执行文件传递链接参数，不增加运行线程。MSVC 构建已检查 PE 预留和实际聊天，GNU 分支仍需对应工具链验证。Linux 和 AArch64 构建不输出该参数，板端资源与性能另按冻结的 Linux 产物验收。
+
 ```powershell
 rustup show active-toolchain
 rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
-$env:GOTOOLCHAIN = 'go1.27.3'
-go version
 ```
-
-Go 网关使用 Go 1.27.3。上述环境变量只作用于当前 PowerShell 会话。开发机优先从一个 Go 安装目录启动，`GOPATH` 与 `GOROOT` 应分开。
 
 Claw 自有验证脚本用 uv 0.13.7 和 Python 3.15.2。虚拟环境放在 `.tmp`，用其中的解释器运行本仓脚本。
 
@@ -43,20 +43,43 @@ Microduck 的仿真与训练依赖在独立的 `microduck_rl` checkout 中安装
 
 ### Linux 无界面宿主
 
-先在开发机启动 `robotd --fake`，再为 Claw 创建同一账户拥有的私有 socket 目录。以下命令使用已有的 `robotd` socket。两个进程可共享账户，并分别使用自己的运行时目录。
+先在开发机启动 `robotd --fake`，再为 Claw 创建同一账户拥有的私有 socket 目录。以下示例在 x86_64 Linux 开发机使用已有的 `robotd` socket。两个进程可共享账户，并分别使用自己的运行时目录。
 
 ```bash
-cargo build --locked --profile embedded-release -p claw --no-default-features --features linux-embedded
+sh scripts/check-microduck-linux.sh x86_64-unknown-linux-gnu
 install -d -m 0700 "$XDG_RUNTIME_DIR/claw"
-./target/embedded-release/claw serve \
+./.tmp/microduck-linux-build/x86_64-unknown-linux-gnu/bin/claw serve \
   --socket "$XDG_RUNTIME_DIR/claw/runtime.sock" \
   --principal operator \
   --microduck-socket /run/robotd.sock
 ```
 
-离线请求使用 `microduck health`。配置可选的 `--model-socket` 后，Rust 把模型请求交给 Go。运行 Go 网关时，`FSQ_GATEWAY_SOCKET` 指向 Rust socket，`FSQ_GATEWAY_PRINCIPAL` 与宿主一致，HTTP 客户端使用 `FSQ_GATEWAY_TOKEN`。先取 `GET /v1/runtime` 取得当前的线程和快照指纹，再提交请求。事件断流后从快照重新同步。[Go 网关说明](../services/gateway/README.md)
+离线请求使用 `microduck health`。配置可选的 `--model-socket` 后，宿主把模型请求交给网关。用同一运行目录里的 `bin/claw-gateway` 启动网关。`FSQ_GATEWAY_SOCKET` 指向宿主 socket，`FSQ_GATEWAY_PRINCIPAL` 与宿主一致，HTTP 客户端使用 `FSQ_GATEWAY_TOKEN`。先取 `GET /v1/runtime` 取得当前的线程和快照指纹，再提交请求。事件断流后从快照重新同步。[Rust 网关说明](../services/gateway-rust/README.md)
+
+首次部署可直接跟随 [README 的离线示例](../README.md#microduck-离线入门)。构建脚本在开发机运行；构建 ARM64 包时将目标参数替换为 `aarch64-unknown-linux-gnu`，在匹配架构的系统运行。复制时保留完整的 `bin/` 与 `lib/claw/` 相对目录及 SQLite 软链接，不能只复制宿主。Linux 包使用同一锁定源码构建的私有 SQLite，程序通过相对 RUNPATH 查找它；开发机自行运行 Cargo 时也须提供兼容的 SQLite 开发库。
+
+`memory.path` 与 `workspace.memory_dir` 应始终指向同一组持久数据。记忆数据库首次启动会记录规范化的图库和记忆备份路径；其他宿主共用该库时必须使用相同布局。冲突时先停止相关宿主并核对配置，不要用新路径重新认领原数据。
+
+`memory.max_entries` 在存储器启动时固定，修改后需重启相关宿主。达到上限时新增和批量新增返回容量错误，已有记忆仍可读取和更新；设为 `0` 表示拒绝新增，不表示无限制。该约束不自动删除旧数据，原库已超额时也会保留。Agent 的自动记忆失败沿现有诊断日志报告，正常回复仍可能成功；显式记忆命令会返回错误。多个宿主写同一库时应使用相同上限，并一起升级和重启，旧进程或直接 SQL 不受新写入检查约束。
+
+恢复旧数据库可能丢失快照之后的请求与动作记录。恢复前，备份目录会写入 `recovery-required-*.json`；恢复后及后续重启均暂停启动，等待人工核对已产生的外部效果。保持全部宿主停止，核对记录中的数据库、备份摘要、隔离原件和外部动作结果，再将对应记录的 `status` 改为 `reconciled`，填写非空 `reconciled_by` 与 `reconciliation_note`，保留文件并重新启动。无法确定结果时继续保留 `pending`。损坏或不完整的记录同样阻止启动；不要删除记录来绕过核对。
 
 `--microduck-socket` 只接入 `robot.health`。接管补丁在 `robotd --fake` 中验证，动作客户端尚未进入生产宿主的工具目录。[Microduck 兼容补丁](../integrations/microduck/README.md)
+
+### Microduck API 47 离线验证
+
+使用固定官方提交 `d13be2c1a2f4b1e0b0e499b08b92f870518b1384` 构建 `robotd`，先核对归档、补丁和 ELF 哈希。所有设备测试在无网络的 Linux 容器运行，脚本自行启动 `robotd --fake --no-policy`。分别验证共享能力声明、设备 socket、HTTP/SSE 和进程关闭。容器中的回环连接只用于该次测试。
+
+```bash
+cargo clippy --locked --offline -p claw-gateway --all-targets -- -D warnings
+cargo clippy --locked --offline -p claw --no-default-features --features linux-embedded --all-targets -- -D warnings
+cargo test --locked --offline -p claw-runtime --features robot --lib microduck
+python3 -B integrations/microduck/test_fake_socket.py /absolute/path/to/robotd
+python3 -B integrations/microduck/test_api47_seeded.py /absolute/path/to/robotd
+python3 -B tools/embodied/smoke_gateway.py /absolute/path/to/claw /absolute/path/to/claw-gateway /absolute/path/to/robotd
+```
+
+无绑定的 `GET /v1/runtime` 省略 `microduck`，有绑定时返回固定参考版本、健康查询限值和分层证据。调试时先保存首个失败的种子、动作 ID、daemon 会话、序号、阶段、退出码和对应日志，再用同一输入复现。记录应区分请求接受、FakeIo 周期写入、后续观测及 `Uncertain`。长程验证从两套实例均就绪后计时，保存采样量、进程资源和延迟分位数。完整质量门禁用 `-Stage all -StrictGitState`，报告需要标明受测候选的提交、工作树、锁文件和产物哈希。[离线实验方案](specs/2026-11-05-rust-backend-python-validation.md#长程离线实验)
 
 ## 临时文件管理
 
@@ -68,6 +91,14 @@ install -d -m 0700 "$XDG_RUNTIME_DIR/claw"
 ├── clippy/      # clippy 检查输出
 ├── test/        # 测试输出、覆盖率报告
 └── reports/     # 质量报告、优化报告
+```
+
+### 空间预算（2026-11-07 起生效）
+
+- `.tmp/` 目录总量预算上限为 300 MB。接近预算线时按精确路径清理最旧的可再生项；独有失败证据先移入 `.sisyphus/evidence/` 再清理，不得静默删除。
+- npm 等包管理缓存不得放在工作区 `.tmp/` 内，使用用户主目录下的默认缓存位置。
+- `.tmp/optimization-20261106`（约 303 MB，工具链与构建产物）与 `.tmp/codegraph-plan-*`（约 135 MB，规划中间产物）在当前平台验收轮次结束后立即清理。
+- 编译型探针可执行文件只保留最新一版，旧版本随做随删。
 ```
 
 ### 命名规范
@@ -93,19 +124,19 @@ quality_report.md
 
 | 目录 | 用途 | 可清理 |
 |------|------|--------|
-| `/target` | Rust 构建产物 | ✅ |
-| `.tmp/` | 所有临时输出 | ✅ |
-| `.sisyphus/evidence/` | Sisyphus 证据 | ✅ |
-| `.sisyphus/notepads/` | Sisyphus 笔记 | ✅ |
+| `/target` | Rust 构建产物 | 无消费者时按精确路径清理 |
+| `.tmp/` | 临时输出，也可能包含故障副本与恢复记录 | 逐项核对来源和保留要求 |
+| `.sisyphus/evidence/` | 质量与协作证据 | 按证据保留规则管理 |
+| `.sisyphus/notepads/` | 实施记录与交接笔记 | 确认记录不再需要后处理 |
 | `scripts/` | 项目脚本 | ❌ |
 | `docs/` | 项目文档 | ❌ |
 | `src/` | 源代码 | ❌ |
 | `crates/` | 工作空间 crates | ❌ |
-| `services/gateway/` | Go 网关和模型转发 | ❌ |
+| `services/gateway-rust/` | 可选 Rust 网关和模型转发 | ❌ |
 | `tools/embodied/` | Python 回放、评测和 Skill 草稿 | ❌ |
 | `skills/` | 运行时可加载的 Skill 模板 | ❌ |
 | `integrations/microduck/` | 固定上游版本的兼容补丁和复现说明 | ❌ |
-| `tests/fixtures/embodied/` | Rust、Go 和 Python 共用协议样本 | ❌ |
+| `tests/fixtures/embodied/` | Rust 和 Python 共用协议样本 | ❌ |
 
 ## 脚本管理
 
@@ -196,11 +227,15 @@ pwsh -NoProfile -File scripts/quality-check.ps1 -Stage hygiene -AdvisoryFormat
 
 `all` **不含** `quick`/`core`：脚本把这两个 stage 的步骤排除在 release-required 之外（`New-Step` 中 `$releaseRequired = $Required -and $Stage -ne "quick" -and $Stage -ne "core"`），所以 `-Stage all` 不执行它们，它们报告为 `NotRun`。需要它们的快速反馈时显式加 `-Stage quick` 或 `-Stage core`。
 
+`-Stage all` 先锁定安装并构建 GUI 前端，供 Tauri 的 workspace 测试嵌入 `dist`。单独运行 `-Stage workspace` 时，先生成 `crates/claw-gui/dist`。
+
+整仓测试使用 Cargo 的 `--no-fail-fast`：某个测试目标失败后，其他目标继续运行，最终退出码仍失败。这样一轮即可收集不同包的问题，避免为补齐未运行的目标反复执行整仓测试。
+
 `profiles` 阶段同时覆盖 `minimal` 与 `linux-embedded`：`check-minimal-profile`、`test-minimal-profile`、`minimal-dependency-boundary`，以及 `check-linux-embedded-profile`、`test-linux-embedded-profile`、`embedded-dependency-boundary`。这六个步骤都属于 `PortabilitySize` 类别且默认 required —— `minimal` 是该类别的必需一半，不能只按 `linux-embedded` 理解这个阶段。
 
 ### 当前门禁与证据边界
 
-本节不固定日期或计数。当前证据的解析规则与 `docs/QUALITY_GATES.md` 相同：以[质量证据目录](../.sisyphus/evidence/)中 `runStartedUtc` 最新的 `quality-check-*.json` 为准，`stage` 字段决定覆盖面，报告自身的 `status`/`score`/锁文件 hash/`repository.cleanStateStable` 是唯一可引用的事实；`dirty=true` 或 `cleanStateStable=false` 的报告（含全部历史 `VERIFIED` 报告）只能作历史上下文。当前 HEAD 上尚无干净树完整报告，因此不得宣称 `VERIFIED`。`releaseEligible=false` 与 `embeddedReleaseEligible=false`（HIL 为 `NotRun`）是本地/嵌入式的固有边界；匹配 CI artifacts、原生分发 smoke、签名、SBOM 和 HIL 不能由本地分数推断。
+质量报告由门禁生成到 `.sisyphus/evidence/`。按 `runStartedUtc` 找到本次报告，再核对 `stage`、提交、锁文件哈希、`status` 和 `repository.cleanStateStable`。候选只有在干净工作树上通过完整门禁后才可使用 `VERIFIED`。本地报告、CI 产物、原生分发、签名、SBOM 和 HIL 各有独立证据要求。报告解析规则见 [质量门禁](QUALITY_GATES.md)。
 
 说明：
 
@@ -260,7 +295,7 @@ sh scripts/check-microduck-linux.sh
 sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu
 ```
 
-CI 检查 ELF 架构、动态依赖、最高 glibc 符号版本、SHA-256 和 AArch64 可执行文件 5 MiB 上限。AArch64 产物运行时使用 Debian 13 的 `libsqlite3.so.0`。构建时由锁定源码生成的共享库仅供链接。Go 网关单独构建和计量。设备发布前还需设备镜像和硬件在环测试，覆盖掉电恢复、存储耗尽、网络乱序和断开、看门狗、急停及长时间运行。
+CI 检查宿主 ELF 架构、动态依赖、最高 glibc 符号版本、SHA-256 和 AArch64 可执行文件 5 MiB 上限。两种架构均随包携带由锁定源码构建的私有 SQLite，宿主通过相对 RUNPATH 加载 `lib/claw/libsqlite3.so.0`；复制时保留完整运行目录。可选 Rust 网关和私有库单独计量。设备发布前还需设备镜像和硬件在环测试，覆盖掉电恢复、存储耗尽、网络乱序和断开、看门狗、急停及长时间运行。
 
 新增可选 feature 时至少验证：
 
@@ -280,7 +315,6 @@ cargo tree --locked -p claw --no-default-features --features linux-embedded -e f
 
 ```powershell
 pwsh -NoProfile -File scripts/check-root-hygiene.ps1 -Root .
-cargo clean
 ```
 
 `check-root-hygiene.ps1` 只报告预算和 reparse-point 风险，不自动删除 `.tmp` 或受保护状态。不要对未解析的变量、workspace root、用户目录或广泛 glob 执行递归删除；若要清理 `.tmp`，必须先确认没有 cargo/npm/CodeGraph 消费者，再针对已确认的具体子目录执行可恢复的人工操作。数据库损坏现场、`.claw-backup-*`、`state-corrupt-*`、审计日志和 CI metadata 不属于普通临时文件，清理前必须确认恢复与留证需求。
@@ -302,3 +336,35 @@ cargo clean
 - SQLite 快照只发生在启停边界，不写成连续备份或零数据丢失。
 - 机器人 TCP 与通用 UDP telemetry 写成可信 transport 假设，不能写成安全通道；UDP 不得进入执行器命令配置。
 - 架构或安全边界变更时，同一修改必须同步更新 [架构文档](CLAW_RUNTIME_ARCHITECTURE.md) 与 [安全文档](../SECURITY.md)。
+
+## Microduck 资源与恢复验证
+
+本轮共享预算与恢复候选的命令、退出码、来源和产物绑定记录在 `.sisyphus/evidence/shared-budget-20261105/`。测试器使用 `.tmp` 内自己的数据根及 TEMP/TMP，不借用运行数据；按文件所有权协调短测，冻结源码后再依次运行 Linux 严格 Clippy、完整门禁、双架构与正式性能/长测。已运行的旧候选不得代替新产物测试。
+
+首次部署与 Python 实验入口保持分开：`claw status` 可以不打开数据库而报告已有文件、备份清单与待核对标记；`restart-state` 读取真实重启记录，`restart-permit` 仅申请次数，不终止或启动进程。后两者会在已存在的数据根创建必要的控制锁文件，不能当作纯文件读取。Linux `minimal` 不包含 OS 资源/重启功能；完整宿主启用 `os-resources`，不通过放宽 minimal 的依赖门禁实现它。
+
+## 测试空间与缓存复用
+
+开发验证共用一个已经确认归属的 Cargo target，不为普通、诊断、回归或每个子代理再建一套依赖缓存。Cargo 按架构和 profile 分开保存产物，详见[官方缓存说明](https://doc.rust-lang.org/cargo/reference/build-cache.html)。原有 `profile.dev.incremental=false` 保持不变。跨 HEAD 或锁文件继续使用同一仓库、同一任务的 target 时，可以运行：
+
+```powershell
+pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all -StrictGitState -CargoTargetDir <已登记的缓存目录> -ReuseCargoTarget
+```
+
+`-ReuseCargoTarget` 只在原 marker 的仓库、任务和路径均匹配时更新输入记录，保留旧记录到本次质量报告；Cargo 仍按源码、feature、工具链与锁文件校验依赖。它不接受无归属或其他仓库的目录，也不能与 `-CleanupCargoTarget` 同用。缓存复用不改变产物哈希校验、锁定构建或干净树要求。删除旧编译中间文件前确认没有编译和测试消费者，保留固定源码、锁文件、正式产物与故障现场。
+
+使用外置 target 时，同时盘点仓库内遗留的 target，避免长期保存两套完整 debug 缓存。清理前逐项确认绝对路径、生成入口、链接和运行进程；可重建的编译中间文件直接清理，不再为它们创建完整备份。记录清理前后的磁盘可用空间，不能把逻辑文件大小当作实际释放量。
+
+质量门禁在确认外置 target 的路径和归属后，分别在执行命令前和全部命令结束后统计普通文件的逻辑字节，并在报告中记录两次结果和固定的 8 GiB 上限。目录内出现链接、扫描出错或超额时停止，不自动清理；即使指定了 `-CleanupCargoTarget`，容量检查失败时也保留该目录，其他情况下该选项的清理行为不变。这只是两个时点的检查，不是文件系统配额，不能阻止构建中途的峰值或其他进程并发写入；逻辑字节也不等于磁盘实际分配空间。
+
+本地构建与普通回归复用一个已登记的构建容器和共享缓存，不按子代理、用例或轮次新建容器。确需不同 cgroup 的隔离试验时，先固定容器数量和职责，跨轮复用；只读检查使用现有 Docker 或 WSL 命令，不启动诊断容器。现有环境不可用时先停止测试并核对原因，不自动创建同名替代环境。
+
+启动前先用 `docker volume inspect` 核对所有命名卷已经存在及其归属；缺失时停止，不能让 `docker run --mount type=volume` 自动生成同名空卷后继续。镜像、卷和缓存分别计量，不把镜像的虚拟大小重复加到每个容器上。清理只针对已核对归属且无使用者的具体对象；卷显示 `0B` 不足以证明数据可删除，不执行全局 prune。
+
+有本地运行数据时，在已核对源码清单的独立验证副本中运行 Cargo 测试。Cargo 会把测试进程的工作目录设为对应包目录；只设置 `TEMP` 不能隔离 `Config::default()` 的相对数据库路径。夹具必须显式配置独立的数据库、记忆、日志和临时目录，结束时关闭连接。验证副本的系统临时目录也设到其 `.tmp`；需要回环连接的测试须在允许本机 socket 的环境运行。系统凭据测试使用专用测试账户和凭据名，普通回归不访问开发者的凭据。
+
+变异测试不能只凭不同的 Cargo path PackageID 假设输出文件名不同。本轮已观察到相同 workspace crate 覆盖同名缓存产物；反例保存在独立文件，结束后对受影响的 workspace 包做定向 clean 并从正式源码重建，不删除整套第三方缓存，不把变异缓存当正式通过证据。
+
+长测事件使用 `resource_suite.py` 的流式 gzip，正常轮询只保留状态变化，同时累计全部样本的实际次数和延迟。每轮压缩 trace 的正常事件最多 14 MiB，另留 2 MiB 保存首错，合计 16 MiB；probe 子进程输出合计 2 MiB，摘要和替身效果日志各有独立上限。预启动服务的控制台也须限量采集；本轮启动器的验收要求是每个角色压缩日志最多 2 MiB、原始输入最多 64 MiB，由资源组外的控制端保存字节数和哈希。语音回放记录大小、身份和结果，跳过音频载荷。触顶使该轮失败并保存首错，不能截断后继续宣称通过。所有轮次的 DB、WAL、备份和日志另行实测，不把事件上限称为整个试验空间上限。`.sisyphus/evidence` 保留摘要、来源与日志哈希以及必要首错，完整受限 trace 放在测试卷或 `.tmp`，不再复制多份；审计、未决动作和恢复副本按各自保留规则管理。Docker 卷内删除量、Windows 文件逻辑大小和宿主实际可用空间分别记录，不据此声称虚拟磁盘已经缩小。Python 字节码是生成物，不纳入源码快照；正式命令可设置 `PYTHONDONTWRITEBYTECODE=1`。
+
+测试夹具结束时先关闭实际工作任务、连接池和文件句柄，再清理自己创建的临时数据库。复验使用同一个构建缓存；同一缺陷不重复复制完整现场，保留一份可复现原件、对应源码摘要和各次结果即可。来源不明文件、未决恢复记录及唯一失败现场不自动清理。备份容量与有效代次需要单独验收：配置里出现 `retention` 不能证明生产路径已回收旧代，也不能靠扩大预算维持测试通过。

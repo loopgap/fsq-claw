@@ -1,0 +1,726 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Claw task HTTP API",
+    "version": "1.0.0",
+    "description": "Gateway for a configured headless host. Mutations apply to that host and its authenticated principal. The device and provider sockets are private."
+  },
+  "security": [
+    {
+      "Bearer": []
+    }
+  ],
+  "paths": {
+    "/v1/runtime": {
+      "get": {
+        "summary": "Read the configured runtime and thread",
+        "parameters": [
+          {
+            "name": "storage",
+            "in": "query",
+            "required": false,
+            "schema": {"type": "string"},
+            "description": "Use storage=1 to request measured storage usage from the running host. Other values do not request a scan."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Read the configured runtime and thread",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {"$ref": "#/components/schemas/Runtime"},
+                    {"$ref": "#/components/schemas/StorageRecoveryDiagnostic"}
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/runs": {
+      "post": {
+        "summary": "Submit or replay one run request",
+        "responses": {
+          "200": {
+            "description": "Submit or replay one run request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunRequest"
+              }
+            }
+          }
+        },
+        "description": "Repeat the same request_id and request body to recover the existing run. A conflicting reuse of the request_id is an error."
+      }
+    },
+    "/v1/runs/{run_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/RunId"
+        }
+      ],
+      "get": {
+        "summary": "Read the current run snapshot",
+        "responses": {
+          "200": {
+            "description": "Read the current run snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunSnapshot"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/runs/{run_id}/confirm": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/RunId"
+        }
+      ],
+      "post": {
+        "summary": "Resolve the pending confirmation on the original run",
+        "responses": {
+          "200": {
+            "description": "Resolve the pending confirmation on the original run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Confirmation"
+              }
+            }
+          }
+        },
+        "description": "The fingerprint and sequence must still match the pending action in the current snapshot."
+      }
+    },
+    "/v1/runs/{run_id}/cancel": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/RunId"
+        }
+      ],
+      "post": {
+        "summary": "Request cancellation",
+        "responses": {
+          "200": {
+            "description": "Request cancellation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Cancellation"
+              }
+            }
+          }
+        },
+        "description": "Acceptance of cancellation is separate from the final run and device outcomes."
+      }
+    },
+    "/v1/runs/{run_id}/ack": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/RunId"
+        }
+      ],
+      "post": {
+        "summary": "Acknowledge the terminal run result",
+        "responses": {
+          "200": {
+            "description": "Acknowledge the terminal run result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/runs/{run_id}/events": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/RunId"
+        }
+      ],
+      "get": {
+        "summary": "Subscribe to run events",
+        "description": "The stream starts with a snapshot. The snapshot and event types carry RunSnapshot and RuntimeEvent JSON respectively. The event ID is the sequence. A gap is followed by a fresh snapshot or a reconnect. Each reconnect starts from a fresh snapshot. A snapshot can acknowledge a state change at the same sequence. Comment lines are heartbeats.",
+        "responses": {
+          "200": {
+            "description": "Server-sent events. Treat sequences as exact integers.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "Bearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "parameters": {
+      "RunId": {
+        "name": "run_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "Structured runtime or gateway error. Common statuses are 400, 401, 403, 404, 409, 413, 429, 502, 503 and 504.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Runtime": {
+        "type": "object",
+        "required": [
+          "thread_id",
+          "snapshot_fingerprint"
+        ],
+        "properties": {
+          "thread_id": {
+            "type": "string"
+          },
+          "snapshot_fingerprint": {
+            "type": "string"
+          },
+          "microduck": {
+            "$ref": "#/components/schemas/MicroduckManifest"
+          },
+          "resource_limits": {
+            "type": "object",
+            "description": "Optional limits from the host configuration snapshot; absence does not imply that resource limits are active."
+          },
+          "resource_status": {
+            "type": "object",
+            "description": "Observed profile and group checks. Null values mean unavailable; online_allowed is false until the required checks pass."
+          },
+          "resource_usage": {
+            "type": "object",
+            "required": ["active", "waiting", "available_active", "available_waiting"],
+            "properties": {
+              "active": {"type": "integer", "minimum": 0},
+              "waiting": {"type": "integer", "minimum": 0},
+              "available_active": {"type": "integer", "minimum": 0},
+              "available_waiting": {"type": "integer", "minimum": 0}
+            }
+          },
+          "maintenance": {
+            "type": "object",
+            "description": "Actual maintenance counters from this running host instance.",
+            "required": ["attempts", "completed", "removed_requests", "probes_attempted", "busy", "deferred", "failures", "last_error"],
+            "properties": {
+              "attempts": {"type": "integer", "minimum": 0},
+              "completed": {"type": "integer", "minimum": 0},
+              "removed_requests": {"type": "integer", "minimum": 0},
+              "probes_attempted": {"type": "integer", "minimum": 0},
+              "busy": {"type": "integer", "minimum": 0},
+              "deferred": {"type": "integer", "minimum": 0},
+              "failures": {"type": "integer", "minimum": 0},
+              "last_error": {"type": ["string", "null"]}
+            }
+          },
+          "storage_status": {
+            "type": ["object", "null"],
+            "description": "Only requested with storage=1. Actual measured bytes and outstanding reservations from this host; null means an older host did not provide the measurement. A failed measurement returns an error instead.",
+            "required": ["memory_database_bytes", "graph_database_bytes", "memory_wal_bytes", "graph_wal_bytes", "backup_temp_bytes", "logs_bytes", "unknown_bytes", "reserved_bytes", "reservations"],
+            "properties": {
+              "memory_database_bytes": {"type": "integer", "minimum": 0},
+              "graph_database_bytes": {"type": "integer", "minimum": 0},
+              "memory_wal_bytes": {"type": "integer", "minimum": 0},
+              "graph_wal_bytes": {"type": "integer", "minimum": 0},
+              "backup_temp_bytes": {"type": "integer", "minimum": 0},
+              "logs_bytes": {"type": "integer", "minimum": 0},
+              "unknown_bytes": {"type": "integer", "minimum": 0},
+              "reserved_bytes": {"type": "integer", "minimum": 0},
+              "reservations": {"type": "integer", "minimum": 0}
+            }
+          },
+          "configuration": {
+            "type": "object",
+            "description": "Non-secret values from this host's active configuration snapshot.",
+            "required": ["runtime", "memory", "agent"],
+            "properties": {
+              "runtime": {
+                "type": "object",
+                "required": ["max_terminal_requests", "terminal_retention_days"],
+                "properties": {
+                  "max_terminal_requests": {"type": "integer", "minimum": 0},
+                  "terminal_retention_days": {"type": "integer", "minimum": 0}
+                }
+              },
+              "memory": {
+                "type": "object",
+                "required": ["max_entries"],
+                "properties": {"max_entries": {"type": "integer", "minimum": 0}}
+              },
+              "agent": {
+                "type": "object",
+                "required": ["max_concurrent_runs"],
+                "properties": {"max_concurrent_runs": {"type": "integer", "minimum": 0}}
+              }
+            }
+          }
+        }
+      },
+      "StorageRecoveryDiagnostic": {
+        "type": "object",
+        "description": "File-only diagnostic when storage needs recovery; no run, thread, health or maintenance state is synthesized.",
+        "required": ["mode", "reconciliation_required", "storage_diagnostic"],
+        "properties": {
+          "mode": {"const": "storage_recovery"},
+          "reconciliation_required": {"const": true},
+          "startup_error": {"type": "string"},
+          "storage_diagnostic": {
+            "type": "object",
+            "required": ["memory_path", "graph_path", "memory_bytes", "graph_bytes", "memory_wal_bytes", "graph_wal_bytes", "reconciliation_required", "memory_backup_manifests", "graph_backup_manifests", "errors"],
+            "properties": {
+              "memory_path": {"type": "string"},
+              "graph_path": {"type": "string"},
+              "memory_bytes": {"type": ["integer", "null"], "minimum": 0},
+              "graph_bytes": {"type": ["integer", "null"], "minimum": 0},
+              "memory_wal_bytes": {"type": ["integer", "null"], "minimum": 0},
+              "graph_wal_bytes": {"type": ["integer", "null"], "minimum": 0},
+              "reconciliation_required": {"type": "boolean"},
+              "memory_backup_manifests": {"type": ["integer", "null"], "minimum": 0},
+              "graph_backup_manifests": {"type": ["integer", "null"], "minimum": 0},
+              "errors": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        }
+      },
+      "MicroduckManifest": {
+        "type": "object",
+        "description": "Read-only binding metadata for a configured Microduck socket. The reference describes the source checked for this build. It does not report the connected device's negotiated version.",
+        "required": [
+          "reference_commit",
+          "reference_api_version",
+          "health",
+          "motion_available",
+          "physical_motion_limits",
+          "stop",
+          "evidence"
+        ],
+        "properties": {
+          "reference_commit": { "type": "string" },
+          "reference_api_version": { "type": "integer" },
+          "health": {
+            "type": "object",
+            "required": ["tool", "method", "capability", "timeout_ms", "max_response_frame_bytes", "arguments"],
+            "properties": {
+              "tool": { "type": "string" },
+              "method": { "type": "string" },
+              "capability": { "type": "string" },
+              "timeout_ms": { "type": "integer", "minimum": 1 },
+              "max_response_frame_bytes": { "type": "integer", "minimum": 1 },
+              "arguments": { "type": "string" }
+            }
+          },
+          "motion_available": { "const": false },
+          "physical_motion_limits": { "type": "null" },
+          "stop": { "type": "string" },
+          "evidence": {
+            "type": "object",
+            "required": ["source", "fake_io", "physical"],
+            "properties": {
+              "source": { "type": "string" },
+              "fake_io": { "type": "string" },
+              "physical": { "type": "string" }
+            }
+          }
+        }
+      },
+      "RunRequest": {
+        "type": "object",
+        "required": [
+          "thread_id",
+          "request_id",
+          "user_message",
+          "snapshot_fingerprint"
+        ],
+        "properties": {
+          "thread_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string",
+            "description": "Client-assigned ID. Maximum 96 UTF-8 bytes."
+          },
+          "user_message": {
+            "type": "string"
+          },
+          "snapshot_fingerprint": {
+            "type": "string"
+          },
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input_parts": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "RunAccepted": {
+        "type": "object",
+        "required": [
+          "thread_id",
+          "request_id",
+          "trace_id",
+          "snapshot_fingerprint",
+          "run_id",
+          "agent_id",
+          "replay"
+        ],
+        "properties": {
+          "thread_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "trace_id": {
+            "type": "string"
+          },
+          "snapshot_fingerprint": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "agent_id": {
+            "type": "string"
+          },
+          "replay": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Confirmation": {
+        "type": "object",
+        "required": [
+          "approved",
+          "snapshot_fingerprint",
+          "sequence"
+        ],
+        "properties": {
+          "approved": {
+            "type": "boolean"
+          },
+          "snapshot_fingerprint": {
+            "type": "string"
+          },
+          "sequence": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "Cancellation": {
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Nonblank reason of at most 512 UTF-8 bytes."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RunSnapshot": {
+        "type": "object",
+        "required": [
+          "thread_id",
+          "request_id",
+          "trace_id",
+          "snapshot_fingerprint",
+          "run_id",
+          "agent_id",
+          "state",
+          "sequence",
+          "messages",
+          "pending_action",
+          "error",
+          "recovery_required",
+          "ack_required",
+          "ecc"
+        ],
+        "properties": {
+          "thread_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "trace_id": {
+            "type": "string"
+          },
+          "snapshot_fingerprint": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "agent_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "running",
+              "waiting_confirmation",
+              "recovery_required",
+              "cancelling",
+              "cancelled",
+              "completed_pending_ack",
+              "completed",
+              "failed"
+            ]
+          },
+          "sequence": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "pending_action": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Error"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recovery_required": {
+            "type": "boolean"
+          },
+          "ack_required": {
+            "type": "boolean"
+          },
+          "ecc": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "RuntimeEvent": {
+        "type": "object",
+        "required": [
+          "thread_id",
+          "request_id",
+          "trace_id",
+          "snapshot_fingerprint",
+          "run_id",
+          "agent_id",
+          "state",
+          "sequence",
+          "kind"
+        ],
+        "properties": {
+          "thread_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "trace_id": {
+            "type": "string"
+          },
+          "snapshot_fingerprint": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "running",
+              "waiting_confirmation",
+              "recovery_required",
+              "cancelling",
+              "cancelled",
+              "completed_pending_ack",
+              "completed",
+              "failed"
+            ]
+          },
+          "sequence": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "retryable",
+          "recovery_required",
+          "audit_reference"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "retryable": {
+            "type": "boolean"
+          },
+          "recovery_required": {
+            "type": "boolean"
+          },
+          "audit_reference": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Empty": {
+        "type": "null"
+      }
+    }
+  }
+}

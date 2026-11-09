@@ -259,6 +259,56 @@ function Compare-Value($Actual, $Expected, [string]$Context) {
     }
 }
 
+function Assert-RuntimePackage([string]$Path, [string]$PackageHash, [long]$PackageSize, [string]$HostHash) {
+    $file = Require-File $Path "AArch64 runtime package"
+    Compare-Value (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() $PackageHash "runtime package SHA-256"
+    Compare-Value ([long](Get-Item -LiteralPath $file).Length) $PackageSize "runtime package size"
+    if ($PackageSize -le 0) { Fail "runtime package must not be empty" }
+    $names = @("bin/claw", "bin/claw-gateway", "lib/claw/libsqlite3.so.0", "lib/claw/libsqlite3.so")
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $fileStream = [System.IO.File]::OpenRead($file)
+    $gzipStream = $null
+    $reader = $null
+    try {
+        $gzipStream = [System.IO.Compression.GZipStream]::new($fileStream, [System.IO.Compression.CompressionMode]::Decompress)
+        $reader = [System.Formats.Tar.TarReader]::new($gzipStream)
+        while ($null -ne ($entry = $reader.GetNextEntry())) {
+            if ($entry.Name -cnotin $names -or -not $seen.Add($entry.Name)) {
+                Fail "runtime package contains an unexpected or duplicate path: $($entry.Name)"
+            }
+            if ($entry.Name -ceq "lib/claw/libsqlite3.so") {
+                if ($entry.EntryType -ne [System.Formats.Tar.TarEntryType]::SymbolicLink -or $entry.LinkName -cne "libsqlite3.so.0") {
+                    Fail "runtime package contains an invalid SQLite linker symlink"
+                }
+                continue
+            }
+            if ($entry.EntryType -notin @([System.Formats.Tar.TarEntryType]::RegularFile, [System.Formats.Tar.TarEntryType]::V7RegularFile) -or $entry.Length -le 0) {
+                Fail "runtime package $($entry.Name) must be a non-empty regular file"
+            }
+            if ($entry.Name -clike "bin/*" -and (([int]$entry.Mode -band 73) -ne 73)) {
+                Fail "runtime package $($entry.Name) must be executable"
+            }
+            if ($entry.Name -ceq "lib/claw/libsqlite3.so.0" -and (([int]$entry.Mode -band 292) -ne 292)) {
+                Fail "runtime package SQLite library must be readable"
+            }
+            if ($entry.Name -ceq "bin/claw") {
+                $hasher = [System.Security.Cryptography.SHA256]::Create()
+                try {
+                    $hostHashInPackage = ([System.BitConverter]::ToString($hasher.ComputeHash($entry.DataStream))).Replace("-", "").ToLowerInvariant()
+                } finally {
+                    $hasher.Dispose()
+                }
+                Compare-Value $hostHashInPackage $HostHash "runtime package host SHA-256"
+            }
+        }
+        if ($seen.Count -ne $names.Count) { Fail "runtime package is missing required paths" }
+    } finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $gzipStream) { $gzipStream.Dispose() }
+        $fileStream.Dispose()
+    }
+}
+
 function Validate-QualityProvenance($Summary, [string]$Commit, [string]$RunId) {
     $context = "quality summary.provenance"
     $provenance = Require-Object $Summary "provenance" "quality summary"
@@ -511,6 +561,17 @@ function Validate-QualityEvidence([string]$QualityRoot, [string]$BinaryRoot, [st
         Compare-Value (Require-Integer $manifest "sizeBytes" $context) $actualSize "$context.sizeBytes"
         Compare-Value (Require-Integer $manifest "maxBytes" $context) $spec.MaxBytes "$context.maxBytes"
         if ($actualSize -gt $spec.MaxBytes) { Fail "$context binary exceeds $($spec.MaxBytes) bytes" }
+        $runtimePackagePath = $null
+        $runtimePackageHash = $null
+        $runtimePackageSize = $null
+        if ($spec.Variant -eq "linux-embedded-aarch64") {
+            $runtimePackageFile = "claw-linux-embedded-aarch64-runtime.tar.gz"
+            Compare-Value (Require-String $manifest "runtimePackageFile" $context) $runtimePackageFile "$context.runtimePackageFile"
+            $runtimePackageHash = Require-Sha256 (Require-String $manifest "runtimePackageSha256" $context) "$context.runtimePackageSha256"
+            $runtimePackageSize = Require-Integer $manifest "runtimePackageSizeBytes" $context
+            $runtimePackagePath = Join-Path $dir $runtimePackageFile
+            Assert-RuntimePackage $runtimePackagePath $runtimePackageHash $runtimePackageSize $actualHash
+        }
         $summaryEntry = @($summaryArtifacts | Where-Object { $_.evidenceArtifact -eq $spec.EvidenceName })
         if ($summaryEntry.Count -ne 1) { Fail "quality summary has no unique $($spec.EvidenceName) artifact entry" }
         $entry = $summaryEntry[0]
@@ -527,6 +588,14 @@ function Validate-QualityEvidence([string]$QualityRoot, [string]$BinaryRoot, [st
         Compare-Value (Require-Sha256 ([string]$entry.artifactSha256) "quality summary.$($spec.EvidenceName).artifactSha256") $actualHash "quality summary.$($spec.EvidenceName).artifactSha256"
         Compare-Value (Require-Sha256 ([string]$entry.downloadedSha256) "quality summary.$($spec.EvidenceName).downloadedSha256") $actualHash "quality summary.$($spec.EvidenceName).downloadedSha256"
         Compare-Value (Require-Integer $entry "downloadedSizeBytes" "quality summary.$($spec.EvidenceName)") $actualSize "quality summary.$($spec.EvidenceName).downloadedSizeBytes"
+        if ($spec.Variant -eq "linux-embedded-aarch64") {
+            $entryContext = "quality summary.$($spec.EvidenceName)"
+            Compare-Value (Require-String $entry "runtimePackageFile" $entryContext) $runtimePackageFile "$entryContext.runtimePackageFile"
+            Compare-Value (Require-Sha256 (Require-String $entry "runtimePackageSha256" $entryContext) "$entryContext.runtimePackageSha256") $runtimePackageHash "$entryContext.runtimePackageSha256"
+            Compare-Value (Require-Sha256 (Require-String $entry "downloadedRuntimePackageSha256" $entryContext) "$entryContext.downloadedRuntimePackageSha256") $runtimePackageHash "$entryContext.downloadedRuntimePackageSha256"
+            Compare-Value (Require-Integer $entry "runtimePackageSizeBytes" $entryContext) $runtimePackageSize "$entryContext.runtimePackageSizeBytes"
+            Compare-Value (Require-Integer $entry "downloadedRuntimePackageSizeBytes" $entryContext) $runtimePackageSize "$entryContext.downloadedRuntimePackageSizeBytes"
+        }
         if (-not (Require-Boolean $entry "validated" "quality summary.$($spec.EvidenceName)")) { Fail "quality summary.$($spec.EvidenceName).validated must be true" }
         $records += [pscustomobject]@{
             Spec = $spec
@@ -536,6 +605,9 @@ function Validate-QualityEvidence([string]$QualityRoot, [string]$BinaryRoot, [st
             BinaryPath = $binaryPath
             SourceHash = $actualHash
             SourceSize = [long]$actualSize
+            RuntimePackagePath = $runtimePackagePath
+            RuntimePackageHash = $runtimePackageHash
+            RuntimePackageSize = $runtimePackageSize
         }
     }
     return [pscustomobject]@{
@@ -571,22 +643,28 @@ function Get-PeInfo([string]$Path) {
 
 function Add-Archive([pscustomobject]$Record, [string]$Root, [string]$StagingRoot) {
     $spec = $Record.Spec
-    $dir = Join-Path $StagingRoot $spec.EvidenceName
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    Copy-Item -LiteralPath $Record.BinaryPath -Destination (Join-Path $dir $spec.ArtifactFile) -Force
-    Copy-Item -LiteralPath $Record.ManifestPath -Destination (Join-Path $dir "artifact-manifest.json") -Force
     $packageName = "claw-$($spec.Variant)-$($spec.Target)$($spec.PackageExtension)"
     $packagePath = Join-Path $Root $packageName
-    if ($spec.Platform -eq "linux") {
-        $tar = Get-Command tar -ErrorAction SilentlyContinue
-        if ($null -eq $tar) { Fail "tar is required to create Linux CLI package $packageName" }
-        & $tar.Source -czf $packagePath -C $dir .
-        if ($LASTEXITCODE -ne 0) { Fail "tar failed while creating $packageName" }
+    if ($spec.Variant -eq "linux-embedded-aarch64") {
+        Copy-Item -LiteralPath $Record.RuntimePackagePath -Destination $packagePath -Force
+        Compare-Value (Get-FileHash -LiteralPath $packagePath -Algorithm SHA256).Hash.ToLowerInvariant() $Record.RuntimePackageHash "runtime package copy SHA-256"
+        Compare-Value ([long](Get-Item -LiteralPath $packagePath).Length) $Record.RuntimePackageSize "runtime package copy size"
     } else {
-        Compress-Archive -Path (Join-Path $dir "*") -DestinationPath $packagePath -CompressionLevel Optimal -Force
+        $dir = Join-Path $StagingRoot $spec.EvidenceName
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Copy-Item -LiteralPath $Record.BinaryPath -Destination (Join-Path $dir $spec.ArtifactFile) -Force
+        Copy-Item -LiteralPath $Record.ManifestPath -Destination (Join-Path $dir "artifact-manifest.json") -Force
+        if ($spec.Platform -eq "linux") {
+            $tar = Get-Command tar -ErrorAction SilentlyContinue
+            if ($null -eq $tar) { Fail "tar is required to create Linux CLI package $packageName" }
+            & $tar.Source -czf $packagePath -C $dir .
+            if ($LASTEXITCODE -ne 0) { Fail "tar failed while creating $packageName" }
+        } else {
+            Compress-Archive -Path (Join-Path $dir "*") -DestinationPath $packagePath -CompressionLevel Optimal -Force
+        }
     }
     $package = Get-Item -LiteralPath $packagePath -Force
-    if ($package.Length -gt $spec.MaxBytes) { Fail "$packageName exceeds its $($spec.MaxBytes)-byte CLI budget" }
+    if ($spec.Variant -ne "linux-embedded-aarch64" -and $package.Length -gt $spec.MaxBytes) { Fail "$packageName exceeds its $($spec.MaxBytes)-byte CLI budget" }
     return [pscustomobject]@{
         Name = $packageName
         Path = $package.FullName

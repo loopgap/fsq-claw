@@ -11,7 +11,10 @@
 /.claw/.config.toml.claw-backup-*
 /.omo/
 /.playwright-cli/
-/.sisyphus/evidence/
+# Generated per-run evidence stays local; the hand-curated frozen baseline
+# (baseline-20261107) is version-controlled with the closeout.
+/.sisyphus/evidence/*
+!/.sisyphus/evidence/baseline-20261107/
 /.sisyphus/drafts/
 /.sisyphus/notepads/
 /.sisyphus/plans/
@@ -59,6 +62,8 @@ test_output.txt
 
 # Cache directories
 .cache/
+__pycache__/
+*.pyc
 
 # GUI dependencies
 /crates/claw-gui/node_modules/
@@ -73,6 +78,7 @@ onnxruntime/
 memory.db
 memory.db-shm
 memory.db-wal
+memory.db.claw-lifecycle.lock
 
 # Runtime state created relative to the current process directory
 /logs/

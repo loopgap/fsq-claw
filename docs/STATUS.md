@@ -4,18 +4,22 @@
 
 本文件不手工维护"更新时间"、门禁计数或测试/性能数字。证据的解析规则是：
 
-- 当前证据 = [`.sisyphus/evidence/`](../.sisyphus/evidence/) 中 `runStartedUtc` 最新的 `quality-check-*.json`；`stage` 字段决定它覆盖的阶段范围，partial stage 不是全量证据。
+- 当前证据 = `.sisyphus/evidence/` 中 `runStartedUtc` 最新的 `quality-check-*.json`；`stage` 字段决定它覆盖的阶段范围，partial stage 不是全量证据。
 - 报告的 `repository.commit` / `repository.dirty` / `repository.cleanStateStable` 决定它能证明什么。`dirty=true` 或 `cleanStateStable=false` 的报告只能作为历史上下文。
 - 当前 HEAD 上不存在干净树的完整报告，因此本文件不引用、也不得推出任何 `VERIFIED` 结论。
 - 历史基线提交（如 `732ed08`）的提交记录中列出的"已知偏差"只描述**该提交自身**的状态；已被后续提交修复的偏差必须按后续提交的代码与测试判断，不得据历史提交记录推断当前仍有该偏差。
 
 ## 当前结论
 
-最近一次完整门禁报告属于历史提交；本轮运行时可靠性改动尚未完成全量门禁，当前不能标记 `VERIFIED`。
+当前候选采用 Rust 生产后端与 Python 实验、回放和验证层；Go 网关的对照记录保留在历史证据中，候选源码已改为可选 Rust 网关。Microduck 生产宿主只开放健康读取，接管与动作恢复使用固定官方 API 47 的 FakeIo，默认不连接真实设备。
+
+本批在修复 SQLite 依赖、请求与图库的保留、备份恢复和仿真接管，补充官方 Face Board V1 文件系统的 ARM64 兼容检查、分段计时及首次部署示例。前批执行登记和实际结果在 `.sisyphus/evidence/core-repair-20261105/`；本轮共享预算、恢复与易用性增量的证据在 `.sisyphus/evidence/shared-budget-20261105/`，重构范围见 [现有方案](specs/2026-11-05-rust-backend-python-validation.md)。该目录的最终摘要应与源码清单、锁和产物哈希一起核对，不能用预构建或旧失败记录代替最终结果。
+
+工作树含未提交和未跟踪候选，当前不能标记 `VERIFIED`。官方 rootfs 与用户态仿真只证明功能和 ABI，RK3566 的物理周期、温度、媒体并发和停止结果仍须设备实测。Web 和手机端当前交付协议，界面开发继续延后。
 
 ## 当前质量证据与体积规则
 
-- 最近一次 `stage: all` 的完整本地报告按上述规则解析为 [质量报告](../.sisyphus/evidence/quality-check-20261005-002652763-cada699d5704413ea65dacda5c604de2.md) 与 [机器可读记录](../.sisyphus/evidence/quality-check-20261005-002652763-cada699d5704413ea65dacda5c604de2.json)。它绑定的是更早的 HEAD `f0a74e708bbd822b84a6777207263e6f5bf88ada`，初始 `dirty=false`，但门禁结束时工作树已变脏，`cleanStateStable=false`，因此其 `status` 为 `UNVERIFIED`、`score` 为 `null`。该报告与本文件提到的所有更早 `VERIFIED` 报告都只能作为历史上下文；不得用它或它们覆盖当前状态。
+- 2026-10-05 的历史完整报告在本地证据中使用 `quality-check-20261005-002652763-cada699d5704413ea65dacda5c604de2` 作为 Markdown 和 JSON 的文件名。它绑定的是更早的 HEAD `f0a74e708bbd822b84a6777207263e6f5bf88ada`，初始 `dirty=false`，但门禁结束时工作树已变脏，`cleanStateStable=false`，因此其 `status` 为 `UNVERIFIED`、`score` 为 `null`。该报告与本文件提到的所有更早 `VERIFIED` 报告都只能作为历史上下文；不得用它或它们覆盖当前状态。
 - root-hygiene 只维护静态预算，不在本文件记录会随构建变化的占用快照：`target` 7,168 MiB、`.tmp` 1,024 MiB、`crates/claw-gui/node_modules` 512 MiB、`crates/claw-gui/dist` 64 MiB、`.sisyphus/evidence` 64 MiB，managed total 8,192 MiB。前五项是生成/临时 scope；logs、memory、output、audit、checkpoint、backup、recovery/quarantine 等运行时受保护状态不计入。
 - 历史失败报告、文档对齐重跑以及全部 `status=VERIFIED` 的历史报告仍保留在 `.sisyphus/evidence/`，但**产物本身没有历史标记**：报告 JSON 无 `historical`/`archived` 字段，`.md` 报告头也没有标记，该目录没有索引或 manifest。历史性只由本文件的这句散文声明。历史报告中的 GUI、shell 或计数摘要不得当作当前状态；`status=VERIFIED` 只对报告自身绑定的那个 HEAD 有效。
 - governance 现在还包含 `scripts/check-release-metadata.ps1`：它校验 Rust workspace 的版本/repository 元数据，并对齐 GUI `package.json`、`package-lock.json` 与 Tauri 配置，同时检查根 `LICENSE`、NSIS 打包契约、release-candidate workflow 和 SBOM 工具固定版本；这些是门禁输入检查，不构成外部发布证据。
@@ -93,12 +97,12 @@ root-hygiene 的安全清单与 [`docs/DEV.md`](DEV.md) 保持一致：canonical
 - `npm run build`
 - `pwsh -NoProfile -File scripts/check-ui-ux.ps1 -Root .`
 - `cargo test --locked -p claw-tui --lib`
-- 历史完整本地质量证据：[质量证据目录](../.sisyphus/evidence/) 中标记 `VERIFIED` 的 Markdown/JSON 报告；其得分、门禁计数、commit、锁哈希和日志 SHA-256 只能从该报告自身的 JSON 读取，不能代表当前工作树，也不得手工复制到本文件。
+- 历史完整本地质量证据：`.sisyphus/evidence/` 中标记 `VERIFIED` 的 Markdown/JSON 报告；其得分、门禁计数、commit、锁哈希和日志 SHA-256 只能从该报告自身的 JSON 读取，不能代表当前工作树，也不得手工复制到本文件。
 - targeted shell fail-closed 证据：`cargo test --locked -p claw-tools --features shell --lib test_windows_fail_closed_for_posix_injection_shapes` 通过；security anti-regression 证据：`cargo test --locked -p claw --test anti_regression_test security` 通过。
 - GUI `npm ci --ignore-scripts`、`npm run typecheck`、`npm run lint`、`npm test -- --run`、`npm run build`
 - `cargo test --locked -p claw-runtime --all-targets` 与 `cargo clippy -p claw-runtime --all-targets -- -D warnings`
 - 本轮 `cargo fmt --all -- --check`、`cargo check --locked --workspace --all-targets`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 与 `cargo test --locked --workspace` 曾通过；runtime facade/session、GUI store、Provider contract、audit chain 和 admission stress 的定向回归也曾通过。由于之后仍有脚本和文档修改，以上仅是局部基线，需在归属并清理工作树后重新生成同 HEAD 最终证据。
-- 最近一次 PASS 的 dirty-tree targeted `-RobotSimulation` run（报告时间戳 `2026-09-10T16:31:41Z`，HEAD `a43f1b76…`，dirty=true）已生成 [256×32 RobotSimulation 软件证据](../.sisyphus/evidence/stress-test-20260910-163141537-85f66b876db74a82a6d9e34723237fe5.md)：8,448 条 mock transport 命令全部 `Applied`，普通/safety 峰值为 4/1，物理动作 256 次，permit 泄漏和 safety starvation 均为 0。evidence 目录中时间戳更新的 `stress-test-*.md` 为 `status: FAIL` 的负向运行，不构成更新的正面证据。该结果只证明 `ExecutionKernel → ToolRegistry → RobotTool → RobotController` 软件子路径；`simulation_host_latency_*` 不代表停止时间或 HIL。Busy/replay、GUI/store ring 和 SQLite token/raw-telemetry 仍由各自 targeted tests 证明，不合成延迟、容量或 HIL 数字。
+- 历史 PASS 的 dirty-tree targeted `-RobotSimulation` run（报告时间戳 `2026-09-10T16:31:41Z`，HEAD `a43f1b76…`，dirty=true）已生成 `stress-test-20260910-163141537-85f66b876db74a82a6d9e34723237fe5.md`：8,448 条 mock transport 命令全部 `Applied`，普通/safety 峰值为 4/1，物理动作 256 次，permit 泄漏和 safety starvation 均为 0。evidence 目录中时间戳更新的 `stress-test-*.md` 为 `status: FAIL` 的负向运行，不构成更新的正面证据。该结果只证明 `ExecutionKernel → ToolRegistry → RobotTool → RobotController` 软件子路径；`simulation_host_latency_*` 不代表停止时间或 HIL。Busy/replay、GUI/store ring 和 SQLite token/raw-telemetry 仍由各自 targeted tests 证明，不合成延迟、容量或 HIL 数字。
 - 当前候选没有绑定同一提交的原生 Windows Tauri 启动/窗口交互证据；旧日志或静态 UI scorecard 不能替代该人工/原生证据。
 - 历史完整质量报告保存在 `.sisyphus/evidence/`，并绑定其各自执行时的 HEAD、锁文件 hash 和 dirty 状态；这些报告不覆盖后续提交的状态。新文档或代码变更后必须重新生成适用 evidence。
 

@@ -161,6 +161,8 @@ Claw 将自动生成与自动生效严格分开。任何 prompt、model、permis
 
 两个数据库使用独立 SQLite 文件，均启用 WAL、`synchronous=FULL`、busy timeout 和 foreign keys。`RuntimeServices` 在启动时执行 `PRAGMA quick_check`，并在正常启动与关闭边界通过 `VACUUM INTO` 创建一致的独立快照。每个快照带大小和 SHA-256 manifest，各保留最近 3 份。
 
+快照不保证包含最近的外部副作用。数据库替换前必须持久写入待核对记录，恢复完成和再次重启都不能自动执行请求；只有人工核对动作并在原记录填写身份、说明和 `reconciled` 状态后才允许启动。缺失 live 文件且存在旧备份或替换现场时也不初始化空库。操作锁协调 graph、备份与回收，生命周期锁防止其他连接仍使用数据库时替换文件；这些文件锁要求各宿主遵守同一目录布局，不能防御同账户绕过程序直接改写文件。[恢复操作](docs/DEV.md#linux-无界面宿主)
+
 当数据库无法打开或 quick check 失败时，运行时从新到旧选择 checksum 有效的快照。损坏 live DB 以及现有 WAL/SHM 会被隔离，不会直接删除；恢复文件在激活前再次校验。Windows rename 的短暂 sharing violation 会有限重试。没有有效快照时启动明确失败。
 
 ### 限制
@@ -185,7 +187,7 @@ Claw 将自动生成与自动生效严格分开。任何 prompt、model、permis
 
 ## 分发与供应链边界
 
-完整本地质量证据保存在[质量证据目录](.sisyphus/evidence/)。本文件不固定日期、得分或门禁计数：当前证据是该目录中 `runStartedUtc` 最新的 `quality-check-*.json`，其 `status`、`score`、`applicableGates`、commit、锁文件 hash 与 `repository.cleanStateStable` 只能从报告自身读取，解析规则见 [`docs/STATUS.md`](docs/STATUS.md)。历史 `VERIFIED` 报告只对它自身绑定的那个提交有效。本地 attestation 的 `releaseEligible=false` 只证明源码与本地门禁输入一致，不证明外部发布。治理阶段的 `scripts/check-release-metadata.ps1` 还 fail-closed 校验根目录 MIT `LICENSE`、Rust workspace 与 GUI 清单的版本/repository 元数据、NSIS 打包契约、release-candidate workflow 和 SBOM 工具版本固定。`scripts/generate-release-compliance.ps1` 提供离线本地 SBOM/第三方许可证材料生成入口，但不安装工具或联网，且要求 cargo-cyclonedx 0.5.9、cyclonedx-npm 6.0.0、cargo-about 0.9.1 已预装或缓存；当前候选尚未执行 generator。`.github/workflows/release-candidate.yml` 是手动触发的未发布候选流程，必须绑定同提交 CI `quality_run_id`，并在实际运行时构建 unsigned Windows x64 NSIS、执行安装/启动/终止/卸载 smoke；当前真实 CI、该 workflow、NSIS smoke、WebView2 原生运行时验证、签名、SBOM/许可证 generator 和 HIL 均未执行。上述检查与生成入口不等于外部发布，外部发布仍需要维护者明确版权主体、渠道、目标平台、密钥策略和匹配的 artifact/HIL 证据。
+完整本地质量证据保存在 `.sisyphus/evidence/` 。本文件不固定日期、得分或门禁计数：当前证据是该目录中 `runStartedUtc` 最新的 `quality-check-*.json`，其 `status`、`score`、`applicableGates`、commit、锁文件 hash 与 `repository.cleanStateStable` 只能从报告自身读取，解析规则见 [`docs/STATUS.md`](docs/STATUS.md)。历史 `VERIFIED` 报告只对它自身绑定的那个提交有效。本地 attestation 的 `releaseEligible=false` 只证明源码与本地门禁输入一致，不证明外部发布。治理阶段的 `scripts/check-release-metadata.ps1` 还 fail-closed 校验根目录 MIT `LICENSE`、Rust workspace 与 GUI 清单的版本/repository 元数据、NSIS 打包契约、release-candidate workflow 和 SBOM 工具版本固定。`scripts/generate-release-compliance.ps1` 提供离线本地 SBOM/第三方许可证材料生成入口，但不安装工具或联网，且要求 cargo-cyclonedx 0.5.9、cyclonedx-npm 6.0.0、cargo-about 0.9.1 已预装或缓存；当前候选尚未执行 generator。`.github/workflows/release-candidate.yml` 是手动触发的未发布候选流程，必须绑定同提交 CI `quality_run_id`，并在实际运行时构建 unsigned Windows x64 NSIS、执行安装/启动/终止/卸载 smoke；当前真实 CI、该 workflow、NSIS smoke、WebView2 原生运行时验证、签名、SBOM/许可证 generator 和 HIL 均未执行。上述检查与生成入口不等于外部发布，外部发布仍需要维护者明确版权主体、渠道、目标平台、密钥策略和匹配的 artifact/HIL 证据。
 
 ## 仓库体积守卫与证据安全
 
@@ -214,3 +216,9 @@ Claw 将自动生成与自动生效严格分开。任何 prompt、model、permis
 `linux-embedded` / `minimal` 通过 feature graph 移除 shell、云 provider、TUI、网络工具、进程 sandbox 与 keyring，并收紧默认并发、会话和输出限制。CI 对 `linux-embedded` 使用 AArch64 GNU linker 构建、检查 ELF machine，并执行 5 MiB 二进制门禁；`minimal` 则分别在 Linux x86_64 与 Windows x86_64 上执行 5 MiB 门禁，并额外验证不引入 platform 或 device bridge。
 
 这不是目标设备认证或 HIL 证明，也不验证内核配置、驱动、闪存掉电行为、实时性、热设计或电气安全。参见 [运行时架构中的迁移门禁](docs/CLAW_RUNTIME_ARCHITECTURE.md#9-windowsembedded-linux-迁移路径)。
+
+## Microduck 共享资源候选的保证范围
+
+任务限制由 Rust 运行时校验，OS 服务组由部署者安装并由宿主读取实际限制；配置文件中的内存数值不代表内核已执行。只读诊断没有副作用工具资格，恢复在线准入不恢复旧任务的取消资格。存储待核对时仅提供现有文件的真实诊断，不启动新对话，不用空库伪装正常。数据库与工作线程真正退出前保留资源占额，自动恢复不重放不明非幂等动作。
+
+本机 socket 的身份、权限和进程活性检查用于受信宿主与官方 daemon，假设它们不向其他进程转交 socket；恶意同 UID 程序或 root 不在该进程观测保证范围。机器人 capability、PolicyGate、daemon 会话/租约及人工停止仍分别校验，不以 OS 资源检查替代动作授权。新候选的离线测量也不能证明 RK3566 的实时性、热余量或物理停止效果。

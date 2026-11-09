@@ -11,10 +11,109 @@ Claw 是一个面向桌面和嵌入式 Linux 的 Rust Agent 运行时。无界�
 - 记忆降权：召回内容作为不可信的 `User` 数据进入上下文，不获得系统指令权限。
 - 统一执行边界：工具能力、风险分级、确认、超时、输出上限和审计由内核集中执行。
 - 持久续跑：核心 Agent 工具入口共用 graph；Agent checkpoint 与工具 graph run 记录确认点、已提交结果、不确定副作用和最终响应终态；续跑使用原 `trace_id` / `run_id`，最终响应在宿主明确 ACK 后才清除。GUI 的完整收口状态以 [STATUS.md](docs/STATUS.md) 为准。
-- 分层恢复：配置保留 5 份 preimage；文件覆盖保留相邻 preimage；checkpoint 与长期记忆数据库各保留 3 份带 SHA-256 manifest 的一致性快照。
+- 分层恢复：配置保留 5 份 preimage；文件覆盖保留相邻 preimage；checkpoint 与长期记忆数据库生成带 SHA-256 manifest 的成对一致性快照。成对备份的自动保留与回收尚未接通，空间不足时报告容量错误并保留旧备份。
 - Windows 进程约束：清理继承环境、限制时间和输出，并使用 Job Object 约束内存及进程树；Unix 使用进程组和 `rlimit`。
 - 嵌入式 profile：默认不编入 shell、云 provider、TUI、网络工具、进程沙箱和 keyring。
-- Linux 无界面宿主通过私有 Unix socket 使用同一个运行时。可选 Go 网关提供 HTTP、SSE 和模型转发，Microduck 首个 Skill 读取 `robotd` 健康状态。[启动说明](docs/DEV.md#linux-无界面宿主)
+- Linux 无界面宿主通过私有 Unix socket 使用同一个运行时。可选 Rust 网关提供 HTTP、SSE 和模型转发，Microduck 首个 Skill 读取 `robotd` 健康状态。[启动说明](docs/DEV.md#linux-无界面宿主)
+
+## Microduck 离线入门
+
+下面使用 Linux、Python 标准库和官方 `robotd` 的 FakeIo，不连接设备，也不启用运动。先准备同架构的 `bin/claw`、`bin/claw-gateway` 及其所需动态库，并按 [Microduck 构建说明](integrations/microduck/README.md) 准备 `robotd`。在包含 `bin/` 的目录运行，替换 `ROBOTD` 为该程序的绝对路径。这里的 socket 目录是临时的，运行记录和已有配置仍按 Claw 的配置路径保存。
+
+```bash
+ROBOTD=/absolute/path/to/robotd
+CLAW_DIR="$(mktemp -d /tmp/claw.XXXXXXXX)"
+export FSQ_GATEWAY_SOCKET="$CLAW_DIR/runtime.sock"
+export FSQ_GATEWAY_PRINCIPAL=operator
+read -r -s -p '设置网关 Bearer token：' FSQ_GATEWAY_TOKEN; printf '\n'
+export FSQ_GATEWAY_TOKEN
+
+"$ROBOTD" --fake --no-policy --socket "$CLAW_DIR/robotd.sock" &
+robotd_pid=$!
+for _ in {1..100}; do
+  [ -S "$CLAW_DIR/robotd.sock" ] && break
+  kill -0 "$robotd_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if [ -S "$CLAW_DIR/robotd.sock" ] && kill -0 "$robotd_pid" 2>/dev/null; then
+  ./bin/claw serve --socket "$FSQ_GATEWAY_SOCKET" --principal "$FSQ_GATEWAY_PRINCIPAL" \
+    --microduck-socket "$CLAW_DIR/robotd.sock" &
+  claw_pid=$!
+  env -u FSQ_GATEWAY_MODEL_SOCKET -u FSQ_GATEWAY_MODEL_URL -u FSQ_GATEWAY_MODEL_TOKEN \
+    FSQ_GATEWAY_LISTEN=127.0.0.1:8080 ./bin/claw-gateway &
+  gateway_pid=$!
+else
+  printf 'robotd 未就绪；检查 ROBOTD 路径和进程输出。\n' >&2
+fi
+```
+
+在同一终端运行下面的示例。它先检查 `/v1/runtime`，再提交 `microduck health`、读取最终结果，最后发送 ACK。`completed_pending_ack` 表示结果等待接收确认，不代表设备健康；请查看结果里的 `healthy` 和 `reason`。
+
+```bash
+python3 - <<'PY'
+import json, os, time, urllib.error, urllib.request, uuid
+
+def request(path, body=None, method=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(
+        'http://127.0.0.1:8080/v1/' + path, data=data, method=method,
+        headers={'Authorization': 'Bearer ' + os.environ['FSQ_GATEWAY_TOKEN'],
+                 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=5) as response:
+        return json.load(response)
+
+try:
+    robotd_socket = os.path.join(os.path.dirname(os.environ['FSQ_GATEWAY_SOCKET']), 'robotd.sock')
+    if not os.path.exists(robotd_socket):
+        raise SystemExit('找不到 robotd socket；检查 ROBOTD 路径和进程输出。')
+
+    for _ in range(100):
+        try:
+            runtime = request('runtime')
+            break
+        except urllib.error.HTTPError as error:
+            if error.code != 502:
+                raise
+        except urllib.error.URLError:
+            pass
+        time.sleep(0.1)
+    else:
+        raise SystemExit('无法连接宿主；检查三个进程、socket 路径和网关日志。')
+
+    print('宿主信息：', json.dumps(runtime, ensure_ascii=False))
+    if 'microduck' not in runtime:
+        raise SystemExit('宿主未绑定 Microduck；检查 --microduck-socket。')
+    command = {'thread_id': runtime['thread_id'], 'request_id': str(uuid.uuid4()),
+               'user_message': 'microduck health',
+               'snapshot_fingerprint': runtime['snapshot_fingerprint'], 'agent_id': None}
+    print('提交内容：', json.dumps(command, ensure_ascii=False), flush=True)
+    run_id = request('runs', command)['run_id']
+    print('run_id：', run_id, flush=True)
+    for _ in range(300):
+        result = request('runs/' + run_id)
+        if result['state'] == 'completed_pending_ack':
+            messages = result.get('messages') or []
+            if not messages:
+                raise SystemExit('没有可读取的最终回复：' + json.dumps(result, ensure_ascii=False))
+            print('最终结果：', messages[-1]['content'], flush=True)
+            request('runs/' + run_id + '/ack', method='POST')
+            print('已发送 ACK；请根据结果中的 healthy 和 reason 判断健康状态。')
+            break
+        if result['state'] in ('failed', 'cancelled', 'waiting_confirmation', 'recovery_required'):
+            raise SystemExit('运行未完成：' + json.dumps(result, ensure_ascii=False))
+        time.sleep(0.1)
+    else:
+        raise SystemExit('等待超时；用上面的 run_id 查询状态，不要直接新建请求。')
+except urllib.error.HTTPError as error:
+    raise SystemExit(f'网关返回 HTTP {error.code}：{error.read().decode(errors="replace")}')
+except urllib.error.URLError as error:
+    raise SystemExit(f'无法连接网关：{error.reason}')
+except TimeoutError:
+    raise SystemExit('请求超时；请保留已显示的请求内容和 run_id 以便查询或重试。')
+PY
+```
+
+重复提交同一次请求时必须保留原 `request_id` 和全部请求内容。HTTP 401 请核对 token；403 请核对操作者身份；502 请核对宿主进程、socket 和两个进程的账户。示例结束后，可在确认进程仍运行时执行 `kill "$gateway_pid" "$claw_pid" "$robotd_pid"`；不要把临时 socket 目录当作运行记录的备份。更多参数见 `./bin/claw serve --help`、`./bin/claw-gateway --help` 和 [网关说明](services/gateway-rust/README.md)。FakeIo 结果不能作为真机验收。
 
 ## 快速开始
 
@@ -115,7 +214,7 @@ pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all
 
 `-Stage all` 是证据型全量门禁，会覆盖 workspace、恢复、安全、profile、硬件、GUI、治理和仓库卫生阶段。GUI 阶段包含锁定安装、TypeScript、ESLint、Vitest、构建、依赖审计和 UI/UX scorecard；`crates/claw-gui` 的 `npm run build` 还会执行 `check:tailwind4`，验证 Tailwind CSS 4 生成物。治理阶段还会调用 `scripts/check-release-metadata.ps1`，从 `cargo metadata --locked --no-deps` 与 GUI 清单读取版本/仓库元数据，并要求 workspace 包、`package.json`、`package-lock.json` 与 Tauri 配置保持一致。当前锁文件固定 `tailwindcss` 与 `@tailwindcss/vite` 为 4.3.3，并以 `@import "tailwindcss"` 作为入口。
 
-UI/UX scorecard 的最低分（默认 90）只是可重复的交互与可访问性门禁，不等于发布资格。本文件不固定门禁计数、得分或日期：当前证据是[质量证据目录](.sisyphus/evidence/)中 `runStartedUtc` 最新的 `quality-check-*.json`，其 `status`、`score`、`applicableGates`、commit、锁文件 hash 与 `repository.cleanStateStable` 是唯一可引用的事实（`docs/STATUS.md` 有同一解析规则）。任何标记 `VERIFIED` 的报告只对它自身绑定的那个提交有效，历史全量报告保留在同一目录仅供追溯，不能作为当前状态。`releaseEligible=false` 是本地 attestation 的预期结果，不能替代匹配的 CI artifact 证据。
+UI/UX scorecard 的最低分（默认 90）只是可重复的交互与可访问性门禁，不等于发布资格。本文件不固定门禁计数、得分或日期：当前证据是 `.sisyphus/evidence/` 中 `runStartedUtc` 最新的 `quality-check-*.json`，其 `status`、`score`、`applicableGates`、commit、锁文件 hash 与 `repository.cleanStateStable` 是唯一可引用的事实（`docs/STATUS.md` 有同一解析规则）。任何标记 `VERIFIED` 的报告只对它自身绑定的那个提交有效，历史全量报告保留在同一目录仅供追溯，不能作为当前状态。`releaseEligible=false` 是本地 attestation 的预期结果，不能替代匹配的 CI artifact 证据。
 
 root-hygiene 只管理生成/临时状态，不在文档中固化会随构建变化的当前占用。受管 scope 和预算如下；每个 scope 先检查单项上限，再检查合计上限：
 
