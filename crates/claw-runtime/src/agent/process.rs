@@ -39,6 +39,7 @@ use tracing::{debug, error, info, instrument, warn};
 use super::{Agent, await_provider};
 use crate::checkpoint::{AGENT_CHECKPOINT_VERSION, AgentCheckpoint, AgentCheckpointPhase};
 use crate::context::TokenEstimator;
+use crate::facade::ProviderWorkerTeardown;
 use crate::intelligence::{
     EccActionEvidence, EccActionOutcome, EccClosure, EccLoop, EccObservation, LearningCandidate,
     MemoryRouter, ModelCapabilities, PromptAssembler, SelfEvolutionPolicy,
@@ -63,6 +64,7 @@ type DependencyRecord = (Arc<crate::SessionManager>, crate::GraphOwner, String);
 struct ProviderWait {
     work: WorkReservation,
     dependency: Option<DependencyRecord>,
+    slot: Option<crate::facade::ProviderWorkerTeardownSlot>,
     finished: bool,
 }
 
@@ -77,12 +79,18 @@ impl Drop for ProviderWait {
             tokio::runtime::Handle::try_current(),
         ) {
             let work = self.work.clone();
-            handle.spawn(async move {
+            let marker = handle.spawn(async move {
                 // Prepared already blocks this resource if this write fails.
                 let _ = ledger
                     .mark_dependency_uncertain_for_owner(&owner, &call_id, work)
                     .await;
             });
+            if let Some(slot) = self.slot.as_ref()
+                && let Ok(mut current) = slot.lock()
+                && let Some(teardown) = current.as_mut()
+            {
+                teardown.marker = Some(marker);
+            }
         }
     }
 }
@@ -308,10 +316,13 @@ impl Agent {
         let mut wait = ProviderWait {
             work: prepared.work.clone(),
             dependency: prepared.dependency.clone(),
+            slot: self.provider_worker_abort.clone(),
             finished: false,
         };
         let provider = Arc::clone(&self.provider);
+        let (death_sender, death_receiver) = tokio::sync::oneshot::channel();
         let mut worker = tokio::spawn(async move {
+            let _death = death_sender;
             let work = prepared.work;
             let _request_bytes = prepared._request_bytes;
             let _response_bytes = prepared._response_bytes;
@@ -326,7 +337,11 @@ impl Agent {
         if let Some(slot) = &self.provider_worker_abort
             && let Ok(mut current) = slot.lock()
         {
-            *current = Some(worker.abort_handle());
+            let marker = current.take().and_then(|previous| previous.marker);
+            *current = Some(ProviderWorkerTeardown {
+                worker: Some((worker.abort_handle(), death_receiver)),
+                marker,
+            });
         }
         let result = await_provider(
             self.provider_cancellation.clone(),
@@ -357,11 +372,14 @@ impl Agent {
         let mut wait = ProviderWait {
             work: prepared.work.clone(),
             dependency: prepared.dependency.clone(),
+            slot: self.provider_worker_abort.clone(),
             finished: false,
         };
         let provider = Arc::clone(&self.provider);
         let (send, mut receive) = tokio::sync::mpsc::channel::<Result<String, ClawError>>(4);
+        let (death_sender, death_receiver) = tokio::sync::oneshot::channel();
         let worker = tokio::spawn(async move {
+            let _death = death_sender;
             let work = prepared.work;
             let _request_bytes = prepared._request_bytes;
             let _response_bytes = prepared._response_bytes;
@@ -431,6 +449,15 @@ impl Agent {
                 ))
             }
         });
+        if let Some(slot) = &self.provider_worker_abort
+            && let Ok(mut current) = slot.lock()
+        {
+            let marker = current.take().and_then(|previous| previous.marker);
+            *current = Some(ProviderWorkerTeardown {
+                worker: Some((worker.abort_handle(), death_receiver)),
+                marker,
+            });
+        }
         let consume = async {
             let mut response = String::new();
             while let Some(content) = receive.recv().await {

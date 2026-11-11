@@ -200,6 +200,7 @@ impl ProviderCapabilities {
     /// A feature is advertised only when every possible backend preserves it.
     /// This prevents presentation layers from enabling a feature that may be
     /// routed to a less capable fallback backend.
+    #[cfg(test)] // 生产代码未调用（failover 能力合并未接线），仅本文件测试使用
     #[must_use]
     pub fn conservative_intersection<I>(capabilities: I) -> Self
     where

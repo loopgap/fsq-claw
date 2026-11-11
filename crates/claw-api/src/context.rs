@@ -64,6 +64,7 @@ impl ContextItem {
     }
 
     /// Whether this item may participate in the pinned/system lane.
+    #[cfg(test)] // 生产代码未调用，仅本文件测试断言使用
     #[must_use]
     pub fn may_be_pinned(&self) -> bool {
         !matches!(

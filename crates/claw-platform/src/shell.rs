@@ -1,6 +1,7 @@
 //! Shell executable detection and command wrapping.
 
 /// The shell executable for the current platform.
+#[cfg(test)] // 生产代码未调用，仅本文件测试使用
 #[must_use]
 pub fn shell_executable() -> &'static str {
     if cfg!(target_os = "windows") {
@@ -14,6 +15,7 @@ pub fn shell_executable() -> &'static str {
 ///
 /// On Windows: `["/C", command]`
 /// On Unix: `["-c", command]`
+#[cfg(test)] // 生产代码未调用，仅本文件测试使用
 #[must_use]
 pub fn shell_args(command: &str) -> Vec<String> {
     if cfg!(target_os = "windows") {
@@ -24,6 +26,7 @@ pub fn shell_args(command: &str) -> Vec<String> {
 }
 
 /// Script file extension for the platform shell.
+#[cfg(test)] // 生产代码未调用，仅本文件测试使用
 #[must_use]
 pub fn script_extension() -> &'static str {
     if cfg!(target_os = "windows") {

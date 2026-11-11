@@ -303,6 +303,7 @@ impl OpenAIProvider {
     }
 
     /// Create a new `OpenAI` provider with custom base URL
+    #[cfg(test)] // 生产代码未调用（生产用 try_new/try_with_base_url），仅本文件测试使用
     #[must_use]
     pub fn with_base_url(api_key: String, base_url: String) -> Self {
         Self {

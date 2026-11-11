@@ -9,6 +9,7 @@ use claw_api::ClawError;
 use keyring::Entry;
 #[cfg(feature = "keyring")]
 use tracing::debug;
+#[cfg(test)] // 仅 migrate_from_config（测试专用）使用
 use tracing::info;
 
 /// 密钥环服务名称
@@ -45,6 +46,7 @@ impl CredentialStore {
     /// # Arguments
     ///
     /// * `service_name` - 自定义的密钥环服务名称
+    #[cfg(test)] // 生产代码未调用，仅本文件测试使用
     pub fn with_service_name(service_name: impl Into<String>) -> Self {
         Self {
             service_name: service_name.into(),
@@ -215,6 +217,7 @@ impl CredentialStore {
     /// # Returns
     ///
     /// 返回已存储密钥的 provider 名称列表
+    #[cfg(test)] // 生产代码未调用，仅本文件测试使用
     #[must_use]
     pub fn list_providers(&self) -> Vec<String> {
         self.list_providers_from(&["anthropic", "openai", "ollama"])
@@ -223,6 +226,7 @@ impl CredentialStore {
     /// 从指定的 provider 名称列表中筛选出已存储密钥的条目。
     ///
     /// 新增 provider 时只需将名称加入调用方的列表，无需修改此模块。
+    #[cfg(test)] // 生产代码未调用，仅 list_providers（同为测试）与本文件测试使用
     #[must_use]
     pub fn list_providers_from(&self, candidates: &[&str]) -> Vec<String> {
         candidates
@@ -258,13 +262,14 @@ impl Default for CredentialStore {
 ///
 /// # Examples
 ///
-/// ```rust,no_run
+/// ```ignore
 /// use claw_config::{Config, migrate_from_config};
 ///
 /// let mut config = Config::default();
 /// let migrated = migrate_from_config(&mut config).unwrap();
 /// println!("Migrated {} providers", migrated);
 /// ```
+#[cfg(test)] // 生产代码未调用（明文密钥迁移入口未接线），仅本文件测试使用
 pub fn migrate_from_config(config: &mut Config) -> Result<usize, ClawError> {
     let store = CredentialStore::new();
     let mut migrated_count = 0;

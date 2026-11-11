@@ -281,6 +281,8 @@ impl RobotOperatingState {
     }
 
     /// Whether this projected state permits a motion command.
+    #[cfg(test)]
+    // 生产代码未调用（仅同文件 RobotDiagnostics::allows_motion 测试实现与测试使用）
     #[must_use]
     pub const fn allows_motion(self) -> bool {
         matches!(self, Self::Armed)
@@ -411,6 +413,7 @@ impl RobotDiagnostics {
     /// Whether the complete projected Guarded contract currently permits a
     /// motion request. This is diagnostic only; the device controller repeats
     /// the checks immediately before the network write.
+    #[cfg(test)] // 生产代码未调用（Guarded 契约设备端仍独立复检），仅本文件测试使用
     #[must_use]
     pub fn allows_motion(&self) -> bool {
         self.assurance_mode == RobotAssuranceMode::Guarded

@@ -210,6 +210,7 @@ pub struct FunctionCall {
 }
 
 /// Tool result
+#[cfg(test)] // 生产代码未引用，仅本文件 serde 往返测试使用
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResult {
     pub tool_call_id: String,

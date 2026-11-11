@@ -293,6 +293,8 @@ $snapshotOwnedFields = @(
 # The complete set of production functions allowed to write the live snapshot.
 $snapshotOwnerFunctions = @(
     "acknowledge",
+    "acknowledge_managed",
+    "finish_acknowledged_control",
     "enter_event_recovery",
     "persist_runtime_event",
     "shutdown_control_after_grace",

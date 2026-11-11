@@ -2,7 +2,7 @@
 
 use crate::startup::SetupWizard;
 use crate::welcome::WelcomeActionKind;
-use claw_api::{Action, ActionKind, ClawError, EccCycleProjection, EccReviewDecision, RunSnapshot};
+use claw_api::{Action, ActionKind, ClawError, EccReviewDecision, RunSnapshot};
 use claw_runtime::{RuntimeFacade, RuntimeFacadeError};
 use std::sync::Arc;
 

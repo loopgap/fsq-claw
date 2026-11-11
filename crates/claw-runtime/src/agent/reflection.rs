@@ -57,7 +57,7 @@ impl Agent {
     /// # Errors
     ///
     /// Returns `ClawError::Agent` if the critique LLM call fails.
-    #[allow(dead_code)]
+    #[cfg(test)] // 生产链路仅接线 reflect_with_outcome（agent/process.rs:1082），此入口仅测试使用
     pub(crate) async fn critique_response(
         &self,
         query: &str,
@@ -165,7 +165,7 @@ impl Agent {
     /// # Errors
     ///
     /// Returns `ClawError::Agent` if any LLM call fails.
-    #[allow(dead_code)]
+    #[cfg(test)] // 生产链路直接调用 reflect_with_outcome，本便捷封装仅测试使用
     pub(crate) async fn reflect(&self, query: &str, response: &str) -> Result<String, ClawError> {
         Ok(self.reflect_with_outcome(query, response).await?.response)
     }

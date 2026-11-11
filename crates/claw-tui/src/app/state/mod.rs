@@ -8,7 +8,6 @@ mod commands;
 use crate::overlay::OverlayState;
 use claw_api::EccCycleProjection;
 use claw_runtime::{ExecutionKernel, RuntimeFacade};
-use ratatui::layout::Rect;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Notify, mpsc};

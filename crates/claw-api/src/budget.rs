@@ -318,6 +318,7 @@ struct BudgetState {
     reflection_rounds: AtomicUsize,
     compactions: AtomicUsize,
     retained_bytes: AtomicUsize,
+    #[cfg(test)] // 仅 adopt_retained_bytes（测试专用）读取；生产构造仍校验 retained 上限
     unclaimed_retained_bytes: AtomicUsize,
     active_work: AtomicUsize,
     retained_work: AtomicUsize,
@@ -408,6 +409,7 @@ impl TaskBudget {
                 reflection_rounds: AtomicUsize::new(usage.reflection_rounds as usize),
                 compactions: AtomicUsize::new(usage.compactions as usize),
                 retained_bytes: AtomicUsize::new(retained),
+                #[cfg(test)]
                 unclaimed_retained_bytes: AtomicUsize::new(retained),
                 active_work: AtomicUsize::new(0),
                 retained_work: AtomicUsize::new(0),
@@ -637,6 +639,7 @@ impl TaskBudget {
     /// Only a trusted host may use this after associating the capacity with the
     /// old work. Timeout or a disconnected caller is not evidence of release.
     /// In-process continuation must keep the original `TaskBudget` clone.
+    #[cfg(test)] // 生产代码未调用，仅本文件测试使用
     pub fn adopt_retained_bytes(&self, bytes: usize) -> Result<ByteReservation, BudgetError> {
         if bytes == 0 {
             return Err(BudgetError::Invalid(
@@ -661,6 +664,7 @@ impl TaskBudget {
 
     /// Track work without admission checks, for compatibility with old callers.
     /// New production callers must use [`Self::try_begin_work`].
+    #[cfg(test)] // 生产代码未调用（无准入检查的兼容入口），仅本文件测试使用
     #[must_use]
     pub fn begin_work(&self) -> WorkReservation {
         let mut owners = match self.state.work_owners.lock() {

@@ -1,8 +1,10 @@
 //! Runtime environment detection.
 
+#[cfg(test)] // 仅 EnvSummary（测试专用）使用
 use crate::RuntimeEnv;
 
 /// Check if running under WSL (Windows Subsystem for Linux).
+#[cfg(test)] // 生产代码未调用，仅本文件测试使用
 #[must_use]
 pub fn is_wsl() -> bool {
     #[cfg(target_os = "linux")]
@@ -18,6 +20,7 @@ pub fn is_wsl() -> bool {
 }
 
 /// Check if running inside a Docker/container.
+#[cfg(test)] // 生产代码未调用，仅本文件测试使用
 #[must_use]
 pub fn is_container() -> bool {
     #[cfg(target_os = "linux")]
@@ -36,6 +39,8 @@ pub fn is_container() -> bool {
 /// Get available system memory in bytes (approximate).
 ///
 /// Returns `None` if detection fails.
+#[cfg(test)]
+// 生产代码未调用（resource 模块有独立的 read_available_memory_bytes），仅本文件测试使用
 #[must_use]
 pub fn available_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
@@ -66,6 +71,7 @@ pub fn available_memory_bytes() -> Option<u64> {
 }
 
 /// Summary of the current runtime environment.
+#[cfg(test)] // 生产代码未使用，仅本文件测试使用
 #[derive(Debug, Clone)]
 pub struct EnvSummary {
     pub runtime: RuntimeEnv,
@@ -75,8 +81,10 @@ pub struct EnvSummary {
     pub num_cpus: usize,
 }
 
+#[cfg(test)] // 随 EnvSummary 仅测试编译；collect 依赖的 is_wsl/is_container/available_memory_bytes 均为测试专用
 impl EnvSummary {
     /// Collect a full environment summary.
+    #[cfg(test)] // 生产代码未调用，仅本文件测试使用
     #[must_use]
     pub fn collect() -> Self {
         Self {
@@ -89,6 +97,7 @@ impl EnvSummary {
     }
 }
 
+#[cfg(test)] // 随 EnvSummary 仅测试编译
 impl std::fmt::Display for EnvSummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(

@@ -7,6 +7,7 @@
 /// Check if a path is readable by the current user.
 ///
 /// On Windows this always returns `true` (stub).
+#[cfg(test)] // 生产代码未调用，仅本文件测试使用
 #[must_use]
 pub fn is_readable(path: &std::path::Path) -> bool {
     #[cfg(unix)]
@@ -25,6 +26,7 @@ pub fn is_readable(path: &std::path::Path) -> bool {
 /// Check if a path is writable by the current user.
 ///
 /// On Windows this always returns `true` (stub).
+#[cfg(test)] // 生产代码未调用，仅本文件测试使用
 #[must_use]
 pub fn is_writable(path: &std::path::Path) -> bool {
     #[cfg(unix)]
@@ -41,6 +43,7 @@ pub fn is_writable(path: &std::path::Path) -> bool {
 }
 
 /// Get Unix file mode bits (returns `None` on Windows).
+#[cfg(test)] // 生产代码未调用，仅本文件测试使用
 #[must_use]
 pub fn unix_mode(path: &std::path::Path) -> Option<u32> {
     #[cfg(unix)]

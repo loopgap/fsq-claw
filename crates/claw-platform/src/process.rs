@@ -32,6 +32,7 @@ impl ProcessOutput {
     }
 
     /// stdout as lossy UTF-8 string.
+    #[cfg(test)] // 生产代码未调用，仅本文件测试使用
     #[must_use]
     pub fn stdout_str(&self) -> String {
         String::from_utf8_lossy(&self.stdout).to_string()

@@ -331,6 +331,23 @@ struct ShutdownSnapshotHook {
     pause_terminal: bool,
 }
 
+/// Teardown handles of the run's detached provider work, shared with the
+/// run's agent. `worker` is the in-flight provider call: its abort handle
+/// stops a call parked past the run's durable terminal state and its death
+/// receiver resolves when the worker's future is dropped, i.e. once its work
+/// reservation has released the run's admission permit (the worker never
+/// sends, so the receiver resolves through closure alone). `marker` is the
+/// dependency's uncertain-marker write spawned by the cancellation unwind;
+/// awaiting it awaits the same release for that write's work reservation.
+pub(crate) struct ProviderWorkerTeardown {
+    pub(crate) worker: Option<(tokio::task::AbortHandle, oneshot::Receiver<()>)>,
+    pub(crate) marker: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Shared registration slot the agent writes its in-flight provider work
+/// into and the shutdown takeover path drains.
+pub(crate) type ProviderWorkerTeardownSlot = Arc<std::sync::Mutex<Option<ProviderWorkerTeardown>>>;
+
 struct RunControl {
     request: CommandRequest,
     run_id: String,
@@ -365,15 +382,23 @@ struct RunControl {
     agent_done_flag: std::sync::atomic::AtomicBool,
     agent_abort: StdMutex<Option<tokio::task::AbortHandle>>,
     event_abort: StdMutex<Option<tokio::task::AbortHandle>>,
-    /// Shared with the run's agent: the agent writes the in-flight provider
-    /// worker's abort handle at spawn so the takeover path below can stop a
-    /// provider call parked past the run's durable terminal state.
-    provider_abort: Arc<StdMutex<Option<tokio::task::AbortHandle>>>,
+    /// Shared with the run's agent: the agent registers the in-flight
+    /// provider worker's abort handle, its death signal, and the uncertain
+    /// marker write of its cancellation unwind at spawn so the takeover path
+    /// below can stop a provider call parked past the run's durable terminal
+    /// state and await the release of the admission permits that their work
+    /// reservations hold.
+    provider_abort: ProviderWorkerTeardownSlot,
     /// Abort handle of the managed persistence task that is still inside its
     /// pre-SQL window. The task clears the slot once it holds the lifecycle
     /// gate, so an abort can never land between the storage reservation and
     /// the WAL receipt.
     inflight_persist: StdMutex<Option<tokio::task::AbortHandle>>,
+    /// Death signal of the latest managed persistence task, cleared by its
+    /// own completion or abort. It stays registered after the task enters
+    /// SQL (unlike `inflight_persist`), so the shutdown takeover can await
+    /// the release of the admission permit and lease that the task holds.
+    inflight_persist_done: StdMutex<Option<oneshot::Receiver<()>>>,
     token_accumulator: StdMutex<String>,
     token_batch_peak: Arc<AtomicUsize>,
     token_marker_pending: std::sync::atomic::AtomicBool,
@@ -2344,6 +2369,7 @@ impl RuntimeFacade {
             event_abort: StdMutex::new(None),
             provider_abort: Arc::new(StdMutex::new(None)),
             inflight_persist: StdMutex::new(None),
+            inflight_persist_done: StdMutex::new(None),
             token_accumulator: StdMutex::new(String::new()),
             token_batch_peak: Arc::clone(&self.token_batch_peak),
             token_marker_pending: std::sync::atomic::AtomicBool::new(false),
@@ -3155,6 +3181,7 @@ impl RuntimeFacade {
             event_abort: StdMutex::new(None),
             provider_abort: Arc::new(StdMutex::new(None)),
             inflight_persist: StdMutex::new(None),
+            inflight_persist_done: StdMutex::new(None),
             token_accumulator: StdMutex::new(String::new()),
             token_batch_peak: Arc::clone(&self.token_batch_peak),
             token_marker_pending: std::sync::atomic::AtomicBool::new(false),
@@ -4615,8 +4642,33 @@ impl RuntimeFacade {
             }
         }
 
-        // No worker is aborted before the durable compensation succeeds.
-        self.abort_agent_worker(control);
+        // No worker is aborted before the durable compensation succeeds. The
+        // takeover owns the run's teardown, so re-arm the two cooperative
+        // cancellation signals first: the cooperative phase could have lost
+        // them to its deadline before they reached this agent. Both are
+        // idempotent, carry no durable write, and let an agent parked on its
+        // provider call wake and finish through its own cancellation path
+        // instead of burning the bounded wait below.
+        if let Some(budget) = &control.task_budget {
+            budget.cancel();
+        }
+        if let Some(signal) = &control.provider_cancel {
+            signal.send_replace(true);
+        }
+        // Aborting the agent detaches whatever bounded managed write it is
+        // still awaiting, and that detached write keeps holding the run's
+        // budget work - and with it the admission permit - until it lands.
+        // With the signals re-armed, give the agent a bounded window to
+        // finish on its own first; only an agent that is still stuck past
+        // this window (for example parked in a tool that ignores
+        // cancellation) is aborted, and shutdown's accounting check below
+        // stays the fail-closed backstop for the work such an abort detaches.
+        if !self
+            .wait_agent_worker_until(control, TokioInstant::now() + Duration::from_secs(1))
+            .await
+        {
+            self.abort_agent_worker(control);
+        }
         // The takeover path owns the run's durable terminal state now. A
         // provider worker still parked on a call whose caller was cancelled
         // pins the run's admission slot forever (its work reservation holds
@@ -4624,12 +4676,54 @@ impl RuntimeFacade {
         // its result at this Uncertain boundary: its dependency row stays
         // prepared for operator recovery and is never retried automatically.
         if let Ok(provider_abort) = control.provider_abort.lock()
-            && let Some(handle) = provider_abort.as_ref()
+            && let Some(worker) = provider_abort
+                .as_ref()
+                .and_then(|teardown| teardown.worker.as_ref())
         {
-            handle.abort();
+            worker.0.abort();
         }
         self.wait_event_worker_completion(control).await;
         self.wait_agent_worker_completion(control).await;
+        // The agent task registers a provider worker synchronously after its
+        // spawn, so that registration can still land after the first abort
+        // pass read the slot, and its cancellation unwind registers the
+        // dependency's uncertain-marker write the same way. The agent worker
+        // is dead now, which means the last possible registrations have
+        // landed: take the final teardown, abort the worker again, and await
+        // both the worker's death and the marker write so every work
+        // reservation that pins the run's admission slot is released before
+        // shutdown's accounting check.
+        let teardown = control
+            .provider_abort
+            .lock()
+            .ok()
+            .and_then(|mut current| current.take());
+        if let Some(teardown) = teardown {
+            if let Some((abort, death)) = teardown.worker {
+                abort.abort();
+                // The worker never sends; the receiver resolves through
+                // closure when the worker future is dropped, whether it
+                // completed, was aborted, or panicked.
+                let _ = death.await;
+            }
+            if let Some(marker) = teardown.marker {
+                let _ = marker.await;
+            }
+        }
+        // The event worker can be aborted while it is awaiting its managed
+        // persistence task, which then finishes its bounded write detached
+        // while holding this control (and with it the run's lease). Await the
+        // task's death signal so the control cannot outlive the takeover.
+        let persist_death = control
+            .inflight_persist_done
+            .lock()
+            .ok()
+            .and_then(|mut current| current.take());
+        if let Some(persist_death) = persist_death {
+            // The task never sends; the receiver resolves through closure when
+            // the task future is dropped, whether it was aborted or committed.
+            let _ = persist_death.await;
+        }
 
         // If the event worker had to be aborted and its own durable
         // compensation failed, keep the control available for a later retry
@@ -5121,6 +5215,8 @@ impl RuntimeFacade {
                             guard
                         })
                     });
+                    let (persist_death_sender, persist_death_receiver) =
+                        tokio::sync::oneshot::channel::<()>();
                     let task = tokio::spawn(async move {
                         // Wait until this task is registered in the in-flight
                         // slot so a concurrent abort can always find it inside
@@ -5128,6 +5224,7 @@ impl RuntimeFacade {
                         // spawning worker was aborted first; finish the
                         // persistence anyway instead of leaking the guard.
                         let _registered = registered_rx.await;
+                        let _persist_death = persist_death_sender;
                         let _pending = owned_pending;
                         let result = std::panic::AssertUnwindSafe(
                             owned_facade.persist_runtime_event(
@@ -5158,6 +5255,9 @@ impl RuntimeFacade {
                     });
                     if let Ok(mut inflight) = control.inflight_persist.lock() {
                         *inflight = Some(task.abort_handle());
+                    }
+                    if let Ok(mut done) = control.inflight_persist_done.lock() {
+                        *done = Some(persist_death_receiver);
                     }
                     let _ = registered_tx.send(());
                     match task.await {
@@ -9108,12 +9208,15 @@ mod configured_model_tests {
         tempfile::TempDir,
         Arc<RunControl>,
         Arc<Notify>,
+        Arc<AtomicUsize>,
     ) {
         let chat_entered = Arc::new(Notify::new());
         let chat_release = Arc::new(Notify::new());
-        let (facade, services, directory) = test_facade_with_chat_notification(
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (facade, services, directory) = test_facade_with_provider_count(
             Some(Arc::clone(&chat_entered)),
             Some(Arc::clone(&chat_release)),
+            Some(Arc::clone(&calls)),
         )
         .await;
         let control = started_control(&facade).await;
@@ -9138,7 +9241,7 @@ mod configured_model_tests {
             .expect("the durable request should exist");
         assert_eq!(record.lifecycle_state, RunLifecycleState::Running);
         assert_eq!(record.last_sequence, sequence);
-        (facade, services, directory, control, chat_release)
+        (facade, services, directory, control, chat_release, calls)
     }
 
     /// Wait until the event worker has durably persisted `sequence` events.
@@ -9340,7 +9443,7 @@ mod configured_model_tests {
     /// when the stale cycle is prepared.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn stale_ecc_after_recovery_does_not_erase_the_stored_action() {
-        let (facade, services, _directory, control, chat_release) =
+        let (facade, services, _directory, control, chat_release, _calls) =
             test_facade_with_parked_agent().await;
         let cycle = escalated_cycle(&control);
         let initial_sequence = control.snapshot.lock().await.sequence;
@@ -9426,7 +9529,7 @@ mod configured_model_tests {
     /// while preparing is how a durable recovery row ends up with no action.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn stale_event_does_not_erase_an_action_compensated_mid_flight() {
-        let (facade, services, _directory, control, chat_release) =
+        let (facade, services, _directory, control, chat_release, _calls) =
             test_facade_with_parked_agent().await;
         let cycle = escalated_cycle(&control);
 
@@ -9486,7 +9589,7 @@ mod configured_model_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shutdown_waits_for_claimed_terminal_event_to_be_persisted() {
-        let (facade, services, directory, control, chat_release) =
+        let (facade, services, directory, control, chat_release, _calls) =
             test_facade_with_parked_agent().await;
         let run_id = control.run_id.clone();
         let action = ActionSummary {
@@ -9601,7 +9704,7 @@ mod configured_model_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shutdown_checks_deadline_when_terminal_events_are_already_drained() {
-        let (facade, services, _directory, control, chat_release) =
+        let (facade, services, _directory, control, chat_release, _calls) =
             test_facade_with_parked_agent().await;
         let run_id = control.run_id.clone();
         let faults = services.session_manager().test_lifecycle_write_faults();
@@ -9673,7 +9776,7 @@ mod configured_model_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shutdown_does_not_hide_recovery_after_its_snapshot() {
-        let (facade, services, directory, control, chat_release) =
+        let (facade, services, directory, control, chat_release, _calls) =
             test_facade_with_parked_agent().await;
         let run_id = control.run_id.clone();
         let graph_run_id = format!("agent:{}:tool:call-recovery", control.trace_id);
@@ -9742,7 +9845,7 @@ mod configured_model_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shutdown_does_not_hide_terminal_event_compensation_failure() {
-        let (facade, services, _directory, control, chat_release) =
+        let (facade, services, _directory, control, chat_release, _calls) =
             test_facade_with_parked_agent().await;
         let faults = services.session_manager().test_lifecycle_write_faults();
         faults
@@ -9821,7 +9924,7 @@ mod configured_model_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn unsettled_event_receipt_quiesces_without_compensation_write() {
-        let (facade, services, _directory, control, chat_release) =
+        let (facade, services, _directory, control, chat_release, _calls) =
             test_facade_with_parked_agent().await;
         let before = durable_record(&services, &control.run_id);
         let error = ClawError::Execution(
@@ -9850,7 +9953,7 @@ mod configured_model_tests {
     /// the prepared event persist.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn prepared_event_does_not_truncate_the_agent_message_list() {
-        let (facade, services, _directory, control, chat_release) =
+        let (facade, services, _directory, control, chat_release, _calls) =
             test_facade_with_parked_agent().await;
 
         let prepared = facade
@@ -10574,6 +10677,162 @@ mod configured_model_tests {
         assert_eq!(*facade.phase.read().await, LifecyclePhase::Closed);
         assert_eq!(facade.run_capacity().2, facade.run_capacity().0);
         assert_eq!(facade.pending_events.load(Ordering::Acquire), 0);
+    }
+
+    /// Cancellation race, properties 2 and 5, pinned deterministically: a
+    /// provider call parked past its caller registers its teardown in the
+    /// run's `provider_abort` slot, and the takeover path that reaps that slot
+    /// must release the run's admission slot together with the work
+    /// reservations it held, and must never compensate the uncertain call by
+    /// calling the provider again - the dependency row stays recoverable for
+    /// the operator. The sequencing comes from the parked provider itself
+    /// (`chat_entered` before the takeover, the awaited teardown after it), so
+    /// the test has no timing-dependent sleeps.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn takeover_of_parked_provider_call_releases_slot_and_never_resends() {
+        use sqlx::Connection;
+
+        let (facade, _services, directory, control, _chat_release, calls) =
+            test_facade_with_parked_agent().await;
+        // The fixture returns only after the provider's single call is parked
+        // in flight, so exactly one call has happened and the run holds one
+        // admission slot.
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert_eq!(facade.run_slots.snapshot().active, 1);
+
+        facade
+            .shutdown_control_after_grace(&control, TokioInstant::now() + Duration::from_secs(30))
+            .await
+            .expect("takeover must durably compensate and tear down the parked run");
+
+        // Property 5: the uncertain call is settled by its durable
+        // dependency row, never by a second provider call.
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        let mut observer = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(directory.path().join("memory.sqlite3")),
+        )
+        .await
+        .unwrap();
+        let statuses: Vec<(String,)> = sqlx::query_as(
+            "SELECT status FROM runtime_dependency_work WHERE namespace = ? AND thread_id = ? AND request_id = ?",
+        )
+        .bind(RUNTIME_NAMESPACE)
+        .bind(&control.request.thread_id)
+        .bind(&control.request.request_id)
+        .fetch_all(&mut observer)
+        .await
+        .unwrap();
+        observer.close().await.unwrap();
+        assert_eq!(
+            statuses.len(),
+            1,
+            "the parked call must leave exactly one dependency row"
+        );
+        assert!(
+            statuses[0].0 == "prepared" || statuses[0].0 == "uncertain",
+            "the dependency row must stay recoverable for the operator, got {:?}",
+            statuses[0].0
+        );
+
+        // Property 2: because the worker registered its teardown, the takeover
+        // awaited its death and its uncertain-marker write, so every work
+        // reservation is gone: the budget holds no active work and the run
+        // slot returns to the pool.
+        let budget = control
+            .task_budget
+            .as_ref()
+            .expect("run budget should exist");
+        timeout(Duration::from_secs(10), async {
+            while budget.snapshot().active_work != 0 || facade.run_slots.snapshot().active != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the takeover must release the active work and the run slot");
+        assert_eq!(facade.run_capacity().2, facade.run_capacity().0);
+        // The takeover removed the control; dropping this handle also releases
+        // the run's runtime lease so the final shutdown drains cleanly.
+        drop(control);
+        facade.shutdown().await.unwrap();
+    }
+
+    /// Facade-level ACK guard: only rows actually awaiting acknowledgment may
+    /// pass `acknowledge`, and a refusal must leave the durable ledger
+    /// untouched. The legal direction - a `CompletedPendingAck` row
+    /// transitioning to `Completed` with `ack_required` cleared - is pinned by
+    /// `managed_ack_abandoned_waiter_keeps_control_and_locks_through_receipt`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn managed_ack_rejects_runs_not_awaiting_acknowledgment() {
+        let (facade, services, _directory, _entered, _release, _limiter) =
+            test_managed_event_facade().await;
+        let run_id =
+            seed_managed_cancel_request(&facade, &services, "ack-illegal", "ack-illegal-trace")
+                .await;
+        async fn read(services: &Arc<RuntimeServices>, request_id: &str) -> crate::RequestRecord {
+            services
+                .session_manager()
+                .get_request(RUNTIME_NAMESPACE, "fault-thread", request_id)
+                .await
+                .expect("the seeded request should stay readable")
+                .expect("the seeded request should exist")
+        }
+
+        // Accepted: a seeded claim that never awaited an acknowledgment must
+        // not acknowledge.
+        let before = read(&services, "ack-illegal").await;
+        assert_eq!(before.lifecycle_state, RunLifecycleState::Accepted);
+        let error = facade
+            .acknowledge(&run_id)
+            .await
+            .expect_err("a claim not awaiting acknowledgment must not acknowledge");
+        assert!(
+            matches!(
+                &error,
+                RuntimeFacadeError::Claw(ClawError::Config(message))
+                    if message.contains("not awaiting acknowledgment")
+            ),
+            "unexpected rejection: {error:?}"
+        );
+        let after = read(&services, "ack-illegal").await;
+        assert_eq!(after.lifecycle_state, RunLifecycleState::Accepted);
+        assert_eq!(after.last_sequence, before.last_sequence);
+        assert_eq!(after.ack_required, before.ack_required);
+
+        // Failed: the takeover path parks a run here without any
+        // acknowledgment step, and a stale or mistaken ACK must not flip the
+        // terminal row to Completed.
+        let failed_sequence = after.last_sequence + 1;
+        services
+            .session_manager()
+            .test_permitted_lifecycle(crate::RequestLifecycleUpdate {
+                namespace: RUNTIME_NAMESPACE,
+                thread_id: "fault-thread",
+                request_id: "ack-illegal",
+                lifecycle_state: RunLifecycleState::Failed,
+                sequence: failed_sequence,
+                messages: &after.messages,
+                ack_required: false,
+                recovery_action: None,
+            })
+            .await
+            .expect("the seeded failure should persist");
+        let error = facade
+            .acknowledge(&run_id)
+            .await
+            .expect_err("a failed request must not acknowledge");
+        assert!(
+            matches!(
+                &error,
+                RuntimeFacadeError::Claw(ClawError::Config(message))
+                    if message.contains("not awaiting acknowledgment")
+            ),
+            "unexpected rejection: {error:?}"
+        );
+        let record = read(&services, "ack-illegal").await;
+        assert_eq!(record.lifecycle_state, RunLifecycleState::Failed);
+        assert_eq!(record.last_sequence, failed_sequence);
+        assert!(!record.ack_required);
     }
 
     #[test]

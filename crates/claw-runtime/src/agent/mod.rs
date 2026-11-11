@@ -256,12 +256,13 @@ pub struct Agent {
     pub(crate) snapshot_fingerprint: Option<String>,
     pub(crate) graph_owner: Option<crate::GraphOwner>,
     pub(crate) provider_cancellation: Option<tokio::sync::watch::Receiver<bool>>,
-    /// Shared slot for the in-flight provider worker's abort handle. The
+    /// Shared slot for the in-flight provider worker's teardown handles. The
     /// facade registers the slot on the run control and the agent writes the
-    /// handle at spawn so a torn-down run can stop a provider call that is
-    /// parked past its run's terminal state.
-    pub(crate) provider_worker_abort:
-        Option<Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>>,
+    /// abort handle, the worker's death signal, and the cancellation unwind's
+    /// uncertain-marker write at spawn so a torn-down run can stop a provider
+    /// call that is parked past its run's terminal state and await the
+    /// release of the admission permits that their work reservations hold.
+    pub(crate) provider_worker_abort: Option<crate::facade::ProviderWorkerTeardownSlot>,
     pub(crate) task_budget: Option<claw_api::TaskBudget>,
     /// Trace owning an internally created budget; host-provided budgets have no implicit owner.
     pub(crate) implicit_budget_trace: Option<String>,

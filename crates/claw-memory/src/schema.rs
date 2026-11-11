@@ -12,6 +12,7 @@ pub const MEMORY_INDEXES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_memories_source_timestamp ON memories (source, timestamp DESC)",
 ];
 
+#[cfg(test)] // 生产代码未引用（sqlite.rs 单独使用 MEMORY_INDEXES），仅本文件测试使用
 pub const ALL_INDEXES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_sessions_created_at ON sessions (created_at)",
     "CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions (updated_at)",

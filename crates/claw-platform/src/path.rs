@@ -1,10 +1,12 @@
 //! Cross-platform path normalization and security checks.
 
+#[cfg(test)] // 仅下方测试专用的路径工具使用
 use std::path::{Component, Path, PathBuf};
 
 /// Normalize a path: resolve `~`, collapse `.` / `..`, normalize separators.
 ///
 /// Returns an absolute `PathBuf`. Does NOT check filesystem existence.
+#[cfg(test)] // 生产代码未调用，仅本文件测试使用
 #[must_use]
 pub fn normalize(raw: &str) -> PathBuf {
     let expanded = expand_tilde(raw);
@@ -22,6 +24,7 @@ pub fn normalize(raw: &str) -> PathBuf {
 }
 
 /// Expand `~` or `~/...` to the user's home directory.
+#[cfg(test)] // 仅 normalize（测试专用）使用
 fn expand_tilde(raw: &str) -> String {
     if raw == "~" {
         home_dir().to_string_lossy().to_string()
@@ -33,11 +36,13 @@ fn expand_tilde(raw: &str) -> String {
 }
 
 /// Get the user's home directory, falling back to ".".
+#[cfg(test)] // 仅 expand_tilde（测试专用链路）使用
 fn home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Collapse `.` and `..` components without following symlinks.
+#[cfg(test)] // 仅 normalize（测试专用）使用
 fn collapse_components(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for component in path.components() {
@@ -56,6 +61,7 @@ fn collapse_components(path: &Path) -> PathBuf {
 ///
 /// Both paths are normalized first. Returns `true` if `candidate` starts
 /// with `allowed_root` (or equals it).
+#[cfg(test)] // 生产代码未调用，仅本文件测试使用
 #[must_use]
 pub fn is_under(candidate: &str, allowed_root: &str) -> bool {
     let c = normalize(candidate);
@@ -66,6 +72,7 @@ pub fn is_under(candidate: &str, allowed_root: &str) -> bool {
 /// Check whether a path contains traversal sequences (`..`).
 ///
 /// This is a fast string-level check; for full resolution use `normalize()`.
+#[cfg(test)] // 生产代码未调用，仅本文件测试使用
 #[must_use]
 pub fn has_traversal(path: &str) -> bool {
     path.contains("..")

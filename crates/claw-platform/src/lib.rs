@@ -25,6 +25,7 @@ pub mod shell;
 pub mod signal;
 
 /// Detected runtime environment.
+#[cfg(test)] // 生产代码未使用（claw-platform 生产链路仅用 resource 模块），仅测试使用
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeEnv {
     /// Windows development host — mock implementations allowed.
@@ -37,6 +38,7 @@ pub enum RuntimeEnv {
     Unknown,
 }
 
+#[cfg(test)] // 随 RuntimeEnv 仅测试编译；detect() 生产链路亦无调用
 impl RuntimeEnv {
     /// Detect the current runtime environment.
     #[must_use]
@@ -77,6 +79,7 @@ impl RuntimeEnv {
     }
 }
 
+#[cfg(test)] // 随 RuntimeEnv 仅测试编译
 impl std::fmt::Display for RuntimeEnv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
