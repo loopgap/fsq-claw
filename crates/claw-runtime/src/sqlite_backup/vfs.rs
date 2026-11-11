@@ -283,17 +283,19 @@ unsafe extern "C" fn open(
         if (*delegated).pMethods.is_null() {
             return ffi::SQLITE_CANTOPEN;
         }
-        let version = (*delegated).pMethods.cast::<c_int>().read();
-        if version < 3 {
+        // Gate by file kind, matching claw-memory's managed VFS: only the main
+        // database file must provide the version-3 surface; journals, WAL and
+        // SHM files need the version-1 callbacks (supports_v3 already includes
+        // supports_v1).
+        let is_main_db = flags & ffi::SQLITE_OPEN_MAIN_DB != 0;
+        let supported = if is_main_db {
+            forwarding::supports_v3(delegated)
+        } else {
+            forwarding::supports_v1(delegated)
+        };
+        if !supported {
             // SQLite guarantees xClose is in every version of this table.
             if let Some(close) = (*(*delegated).pMethods).xClose {
-                close(delegated);
-            }
-            return ffi::SQLITE_CANTOPEN;
-        }
-        let methods = &*(*delegated).pMethods;
-        if !forwarding::supports_v3(delegated) {
-            if let Some(close) = methods.xClose {
                 close(delegated);
             }
             (&*budget).record_fault(&ClawError::Execution(
