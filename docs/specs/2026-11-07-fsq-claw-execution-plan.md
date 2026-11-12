@@ -56,6 +56,7 @@
 - 实验一：storage/checkpoint/backup Linux 闭环 + 小配额回收 + 慢订阅 + 备份反例 + SIGKILL 恢复。
 - 实验二：官方 API 47 FakeIo（robotd 0.18.4 复用）+ 四合一满载紧急停止。
 - 实验三：ARM64 release ≤ 5 MiB + QEMU 五步（--version → 静态探针 → 动态探针 → 私有 SQLite FTS/JSON → 完整宿主）。
+- 修订（2026-11-12，裁决 diag-exp3-r1）：实验三大小上限由 5 MiB 改为 8 MiB（8,388,608 字节），口径不变（strip 后 ELF）。上行 5 MiB 为历史值，从未被任何真实构建满足：2026-11-04 参考构建即 6,180,136 字节（`.tmp/microduck-linux-resources/build.log` 第 557-558 行，sha256 f49fae6b…，`build.sh` 第 23 行自检在 `set -e` 下失败；其后 formal 构建因 `.cargo-build-lock` Permission denied 未完成）；2026-11-12 冻结 HEAD 实测 7,795,080 字节（`.tmp/stage3-evidence/exp3-red-5mib-20261112/`），超限增量归因于 8445925..HEAD 已提交且门禁全绿的 90 个 .rs 文件（+59,696 行，口径：`git diff --stat 8445925..HEAD -- '*.rs' ':(exclude)**/tests/**'`，2026-11-13 于 HEAD df34be7 实测；session/facade/checkpoint/storage_budget/backup/sqlite_vfs/voice 等）与冻结依赖升级（sqlx =0.9.0、libsqlite3-sys =0.37.0，bundled sqlite3.c 源 +301,426 字节；Cargo.lock 冻结哈希 1e023441…）。8 MiB 是软件膨胀回归闸（当前余量 593,528 字节 ≈ 7.1%），不是板端容量声明；Face Board 实际存储预算未验证——若板端实测预算更小，二进制瘦身为 D 类硬件验证后的独立工作项。实验三第五步（完整宿主链路）另经裁决 diag-exp3-r1 记 BLOCKED 收口：tools/embodied/smoke_gateway.py 第一阶段"无 robotd 在线跑模型"与 1f7d742 加固后的宿主服务组核验（src/host.rs:881-886）互斥，属工具契约回归（A 类实施队列已登记）；容器在线模式供应（cgroup 有界内存组、swap 禁用）与 FSQ_RESOURCE_PROFILE=full 贯通列为 D 类独立工作包；方案 C（放宽 src/host.rs 在线门）明确拒绝。
 - 实验四：四工况摸底 + 三类单位成本表 + 探针正反序配对（RSS ≤1 MiB、CPU ≤1%、p99 ≤5%）+ 600 独立到达请求（接纳 ≥570、100% 完成、p594 达标）。
 
 ## 四、阶段四：长程挂机

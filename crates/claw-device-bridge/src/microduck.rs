@@ -156,6 +156,33 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn missing_degraded_field_defaults_to_false() {
+        let result =
+            exchange_with_reply(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"healthy\":true}}\n")
+                .await
+                .unwrap();
+        assert!(result.healthy);
+        // Older daemons omit the flag; absence means "not degraded", not an
+        // error, and the other optional measurements stay absent too.
+        assert!(!result.degraded);
+        assert_eq!(result.reason, None);
+        assert_eq!(result.cpu_temp_c, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zero_timeout_read_health_is_refused_without_touching_the_socket() {
+        // The guard returns before any connection attempt, so a nonexistent
+        // path proves the refusal is local rather than I/O.
+        let result = read_health(
+            std::path::Path::new("/nonexistent-robotd.sock"),
+            std::time::Duration::ZERO,
+        )
+        .await;
+        assert!(matches!(result, Err(DeviceError::TimedOut(_))));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires the official duck-sim or a bench robotd socket"]

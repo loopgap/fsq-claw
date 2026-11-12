@@ -411,3 +411,797 @@ impl Tool for RobotTool {
         ToolSemantics::default()
     }
 }
+
+/// Production Microduck motion tool over the robotd agent channel.
+///
+/// The official daemon (API 47) exposes no skill-call method; the agent socket
+/// serves exactly `agent.observe`, `agent.acquire`, `agent.move` and
+/// `agent.stop`, and this tool maps those primitives fail-closed onto three
+/// actions:
+///
+/// - `observe` reads one fresh daemon state frame (read-only).
+/// - `move` observes, takes the connection-bound lease, submits one bounded
+///   velocity intent, and holds the connection open until the intent deadline
+///   has passed before dropping it. Dropping or deadline expiry makes robotd
+///   revoke the intent and stop; the tool never claims physical motion.
+/// - `stop` observes, takes the lease, and submits the official stop, whose
+///   synchronous acknowledgment proves only that the velocity intent was
+///   cleared.
+///
+/// Every action uses one connection per invocation. Velocities, action ids
+/// and deadlines are validated before any socket is opened, and missing or
+/// failing sockets surface as failures instead of fabricated success.
+#[cfg(unix)]
+pub mod microduck_motion {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use async_trait::async_trait;
+    use claw_api::microduck::{
+        MOTION_ACQUIRE_METHOD, MOTION_CAPABILITY, MOTION_DEADLINE_HORIZON_MS, MOTION_MAX_VELOCITY,
+        MOTION_MOVE_METHOD, MOTION_OBSERVE_METHOD, MOTION_STOP_METHOD, MOTION_TIMEOUT_MS,
+        MOTION_TOOL,
+    };
+    use claw_api::{
+        ClawError, Result, Tool, ToolCompletionEvidence, ToolExecutionContext,
+        ToolLocalWorkLifetime, ToolOutput, ToolPolicyHint, ToolRecoveryCapabilities, ToolRisk,
+        ToolSemantics,
+    };
+    use claw_device_bridge::microduck_agent::{
+        AgentClient, AgentError, MoveAction, RobotState, StopAction,
+    };
+    use serde_json::{Value, json};
+    use tokio::net::UnixStream;
+
+    /// Local grace added on top of the deadline horizon so the hold always
+    /// outlasts the intent window: the deadline is at most
+    /// `MOTION_DEADLINE_HORIZON_MS` after the observation reply, and dropping
+    /// the connection afterwards revokes the lease and clears any remaining
+    /// intent daemon-side.
+    const MOTION_HOLD_MARGIN_MS: u64 = 100;
+    /// The daemon resets its per-lease sequence on `agent.acquire`
+    /// (`integrations/microduck/robotd-agent.patch`, new file
+    /// `robotd/src/agent.rs:623`; the file is not part of reference commit
+    /// d13be2c1a2f4b1e0b0e499b08b92f870518b1384), and this tool sends at most
+    /// one action per fresh lease, so the sequence is always 1.
+    const FRESH_LEASE_SEQUENCE: u64 = 1;
+    /// Action identifier bound enforced by the patch-added agent channel
+    /// (`integrations/microduck/robotd-agent.patch`, new file
+    /// `robotd/src/agent.rs:637`; the file is not part of reference commit
+    /// d13be2c1a2f4b1e0b0e499b08b92f870518b1384).
+    const MAX_ACTION_ID_BYTES: usize = 128;
+
+    /// Map an agent-channel failure onto the core error vocabulary without
+    /// inventing a state the daemon did not report.
+    fn agent_error(stage: &str, error: AgentError) -> ClawError {
+        let message = format!("{stage}: {error}");
+        match error {
+            // An uncertain action must never be retried automatically; keep
+            // the action identifier in the surfaced message.
+            AgentError::Uncertain { .. } => ClawError::Tool(format!(
+                "{message} (uncertain; the action must not be retried automatically)"
+            )),
+            AgentError::Rejected { .. } | AgentError::InvalidInput(_) => ClawError::Tool(message),
+            AgentError::Unavailable | AgentError::Communication(_) => ClawError::Io(message),
+        }
+    }
+
+    /// Read and locally validate one velocity argument. The daemon's agent
+    /// arbitration refuses non-finite values and magnitudes above
+    /// `MOTION_MAX_VELOCITY`; mirroring that bound locally keeps a doomed
+    /// request from ever opening a socket.
+    fn velocity(arguments: &Value, name: &str) -> Result<f32> {
+        let raw = arguments
+            .get(name)
+            .and_then(Value::as_f64)
+            .ok_or_else(|| ClawError::Tool(format!("missing or invalid {name}")))?;
+        if !raw.is_finite() {
+            return Err(ClawError::Tool(format!("{name} must be finite")));
+        }
+        if raw.abs() > f64::from(MOTION_MAX_VELOCITY) {
+            return Err(ClawError::Tool(format!(
+                "{name} exceeds the daemon velocity cap {MOTION_MAX_VELOCITY}"
+            )));
+        }
+        // Rounding to f32 cannot push a value below the cap above it.
+        Ok(raw as f32)
+    }
+
+    /// Pick the action identifier sent to the daemon: the trusted runtime
+    /// action id when available, else a fixed fallback. The daemon bounds the
+    /// identifier to 128 bytes; oversized identifiers are refused before any
+    /// connection is opened.
+    fn bounded_action_id(context: Option<&ToolExecutionContext>, fallback: &str) -> Result<String> {
+        let id = context
+            .map(|context| context.action_id.as_str())
+            .filter(|id| !id.is_empty())
+            .unwrap_or(fallback);
+        if id.len() > MAX_ACTION_ID_BYTES {
+            return Err(ClawError::Tool(
+                "action id exceeds the daemon's 128 byte bound".to_string(),
+            ));
+        }
+        Ok(id.to_string())
+    }
+
+    /// Project the observed daemon state verbatim; absent measurements stay
+    /// absent instead of becoming zeros.
+    fn state_json(state: Option<&RobotState>) -> Value {
+        let Some(state) = state else {
+            return Value::Null;
+        };
+        json!({
+            "move": state.movement.as_ref().map(|movement| {
+                json!({
+                    "requested": movement.requested,
+                    "applied": movement.applied,
+                    "limited_by": movement.limited_by,
+                })
+            }),
+            "loop": state.control_loop.as_ref().map(|control_loop| {
+                json!({"hz": control_loop.hz, "missed": control_loop.missed})
+            }),
+            "velocities": state.velocities,
+        })
+    }
+
+    /// Policy-gated Microduck motion tool assembled by the trusted host.
+    pub struct MicroduckMotionTool {
+        socket: PathBuf,
+    }
+
+    impl MicroduckMotionTool {
+        /// Bind the tool to the host-selected agent socket. Socket
+        /// reachability is checked per invocation, so a transient daemon
+        /// restart surfaces as a normal tool failure instead of a startup one.
+        #[must_use]
+        pub fn new(socket: PathBuf) -> Self {
+            Self { socket }
+        }
+
+        fn action(arguments: &Value) -> Result<&str> {
+            arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ClawError::Tool("missing microduck motion action".to_string()))
+        }
+
+        async fn connect(&self) -> Result<AgentClient<UnixStream>> {
+            AgentClient::connect(&self.socket, Duration::from_millis(MOTION_TIMEOUT_MS))
+                .await
+                .map_err(|error| agent_error("agent socket connect", error))
+        }
+
+        /// Read one fresh observation and close the connection.
+        async fn run_observe(&self) -> Result<String> {
+            let mut client = self.connect().await?;
+            let observation = client
+                .observe()
+                .await
+                .map_err(|error| agent_error(MOTION_OBSERVE_METHOD, error))?;
+            drop(client);
+            Ok(json!({
+                "ok": true,
+                "action": "observe",
+                "session": observation.session,
+                "observation": observation.observation,
+                "captured_ms": observation.captured_ms,
+                "state": state_json(observation.state.as_ref()),
+            })
+            .to_string())
+        }
+
+        /// Submit one bounded velocity intent and hold the connection until
+        /// the intent deadline has passed.
+        async fn run_move(
+            &self,
+            arguments: &Value,
+            context: Option<&ToolExecutionContext>,
+        ) -> Result<String> {
+            // Local validation happens before any socket is opened so a
+            // request the daemon must refuse never reaches the device.
+            let velocities = [
+                velocity(arguments, "vx")?,
+                velocity(arguments, "vy")?,
+                velocity(arguments, "vyaw")?,
+            ];
+            let action_id = bounded_action_id(context, "microduck_move")?;
+            let mut client = self.connect().await?;
+            let observation = client
+                .observe()
+                .await
+                .map_err(|error| agent_error(MOTION_OBSERVE_METHOD, error))?;
+            let observed_at = Instant::now();
+            client
+                .acquire()
+                .await
+                .map_err(|error| agent_error(MOTION_ACQUIRE_METHOD, error))?;
+            let deadline_ms = observation
+                .captured_ms
+                .checked_add(MOTION_DEADLINE_HORIZON_MS)
+                .ok_or_else(|| ClawError::Tool("observation capture time overflow".to_string()))?;
+            let ack = client
+                .move_action(MoveAction {
+                    action_id: action_id.clone(),
+                    sequence: FRESH_LEASE_SEQUENCE,
+                    deadline_ms,
+                    observation: observation.observation,
+                    vx: velocities[0],
+                    vy: velocities[1],
+                    vyaw: velocities[2],
+                })
+                .await
+                .map_err(|error| agent_error(MOTION_MOVE_METHOD, error))?;
+            // The acknowledgment proves queue acceptance only. Holding the
+            // connection until the deadline has passed is what keeps the
+            // intent alive: dropping earlier would revoke it immediately.
+            let hold = Duration::from_millis(MOTION_DEADLINE_HORIZON_MS + MOTION_HOLD_MARGIN_MS);
+            if let Some(remaining) = hold.checked_sub(observed_at.elapsed()) {
+                tokio::time::sleep(remaining).await;
+            }
+            drop(client);
+            Ok(json!({
+                "ok": true,
+                "action": "move",
+                "request_status": "accepted",
+                "request_transport": "agent_socket",
+                "application_status": "intent_held_until_deadline",
+                "action_id": ack.action_id,
+                "session": observation.session,
+                "observation": observation.observation,
+                "intent_deadline_ms": deadline_ms,
+                "vx": velocities[0],
+                "vy": velocities[1],
+                "vyaw": velocities[2],
+                "stopping": "robotd owns stopping after the deadline; queue acceptance does not prove physical motion",
+            })
+            .to_string())
+        }
+
+        /// Submit the official stop and report exactly what its
+        /// synchronous acknowledgment proves.
+        async fn run_stop(&self, context: Option<&ToolExecutionContext>) -> Result<String> {
+            let action_id = bounded_action_id(context, "microduck_stop")?;
+            let mut client = self.connect().await?;
+            // The stop deadline lives on the daemon clock, so the stop flow
+            // also starts from a fresh observation.
+            let observation = client
+                .observe()
+                .await
+                .map_err(|error| agent_error(MOTION_OBSERVE_METHOD, error))?;
+            client
+                .acquire()
+                .await
+                .map_err(|error| agent_error(MOTION_ACQUIRE_METHOD, error))?;
+            let deadline_ms = observation
+                .captured_ms
+                .checked_add(MOTION_DEADLINE_HORIZON_MS)
+                .ok_or_else(|| ClawError::Tool("observation capture time overflow".to_string()))?;
+            let ack = client
+                .stop(StopAction {
+                    action_id: action_id.clone(),
+                    sequence: FRESH_LEASE_SEQUENCE,
+                    deadline_ms,
+                })
+                .await
+                .map_err(|error| agent_error(MOTION_STOP_METHOD, error))?;
+            drop(client);
+            Ok(json!({
+                "ok": true,
+                "action": "stop",
+                "request_status": "accepted",
+                "request_transport": "agent_socket",
+                "application_status": "velocity_intent_cleared",
+                "action_id": ack.action_id,
+                "session": observation.session,
+                "safe_state": "unconfirmed",
+                "safe_state_confirmation_source": "daemon_ack_clears_velocity_intent_only",
+                "stopping": "robotd is responsible for stopping; this does not prove physical stopping",
+            })
+            .to_string())
+        }
+
+        async fn execute_for_owner(
+            &self,
+            arguments: Value,
+            context: Option<&ToolExecutionContext>,
+        ) -> Result<String> {
+            match Self::action(&arguments)? {
+                "observe" => self.run_observe().await,
+                "move" => self.run_move(&arguments, context).await,
+                "stop" => self.run_stop(context).await,
+                other => Err(ClawError::Tool(format!(
+                    "unknown microduck motion action: {other}"
+                ))),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Tool for MicroduckMotionTool {
+        fn name(&self) -> &str {
+            MOTION_TOOL
+        }
+
+        fn description(&self) -> &str {
+            "Observe the Microduck agent state or queue one bounded velocity intent and stops over the robotd agent channel"
+        }
+
+        fn parameters(&self) -> Value {
+            // Each action states its own parameter requirements. Velocities
+            // use the daemon's native twist units (vx forward m/s, vy left
+            // m/s, vyaw yaw rate rad/s, positive turns left) and are capped by
+            // the daemon's own agent arbitration.
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["observe", "move", "stop"],
+                        "description": "observe: read one fresh daemon state frame (no arguments). move: submit one bounded velocity intent, requires vx, vy and vyaw; the intent expires at the daemon deadline and robotd owns stopping. stop: submit the official stop that clears the velocity intent (no arguments)."
+                    },
+                    "vx": {
+                        "type": "number",
+                        "description": "move only: forward velocity in metres per second"
+                    },
+                    "vy": {
+                        "type": "number",
+                        "description": "move only: lateral velocity in metres per second, positive is left"
+                    },
+                    "vyaw": {
+                        "type": "number",
+                        "description": "move only: yaw rate in radians per second, positive turns left"
+                    }
+                },
+                "required": ["action"]
+            })
+        }
+
+        async fn execute(&self, arguments: Value) -> Result<String> {
+            self.execute_for_owner(arguments, None).await
+        }
+
+        async fn execute_output_with_context(
+            &self,
+            arguments: Value,
+            context: &ToolExecutionContext,
+        ) -> Result<ToolOutput> {
+            self.execute_for_owner(arguments, Some(context))
+                .await
+                .map(ToolOutput::text)
+        }
+
+        fn classify(&self, arguments: &Value) -> ToolRisk {
+            match arguments.get("action").and_then(Value::as_str) {
+                Some("observe" | "stop") => ToolRisk::Low,
+                Some("move") => ToolRisk::High,
+                _ => ToolRisk::Critical,
+            }
+        }
+
+        fn category(&self) -> &str {
+            "robot"
+        }
+
+        fn policy_hint(&self) -> ToolPolicyHint {
+            ToolPolicyHint::Device
+        }
+
+        fn required_capabilities(&self) -> Vec<&'static str> {
+            // Catalog the union for host capability assembly; concrete policy
+            // checks still use `required_capabilities_for` below.
+            vec!["device-read", MOTION_CAPABILITY]
+        }
+
+        fn required_capabilities_for(&self, arguments: &Value) -> Vec<&'static str> {
+            match arguments.get("action").and_then(Value::as_str) {
+                Some("observe") => vec!["device-read"],
+                _ => vec![MOTION_CAPABILITY],
+            }
+        }
+
+        fn semantics_for(&self, arguments: &Value) -> ToolSemantics {
+            match arguments.get("action").and_then(Value::as_str) {
+                Some("observe") => ToolSemantics {
+                    read_only: true,
+                    idempotent: true,
+                    destructive: false,
+                    external_side_effect: false,
+                    safety_action: false,
+                },
+                Some("stop") => ToolSemantics {
+                    read_only: false,
+                    idempotent: true,
+                    destructive: false,
+                    external_side_effect: true,
+                    safety_action: true,
+                },
+                // `move` and unknown actions stay at the effectful,
+                // non-idempotent default: the acknowledgment only queues an
+                // intent, so a replay decision belongs to an operator.
+                _ => ToolSemantics::default(),
+            }
+        }
+
+        fn semantics(&self) -> ToolSemantics {
+            ToolSemantics::default()
+        }
+
+        fn recovery_capabilities_for(&self, arguments: &Value) -> ToolRecoveryCapabilities {
+            let completion = match arguments.get("action").and_then(Value::as_str) {
+                // observe returns after its read finished; stop's synchronous
+                // daemon acknowledgment proves the velocity intent was
+                // cleared. A move acknowledgment only queues an intent, so it
+                // cannot prove completion.
+                Some("observe" | "stop") => ToolCompletionEvidence::ExecutionFinished,
+                _ => ToolCompletionEvidence::Unknown,
+            };
+            ToolRecoveryCapabilities {
+                // Each invocation owns its connection and, for move, the
+                // hold until the intent deadline; returning ends all local
+                // work and closing the socket stops the intent daemon-side.
+                local_work: ToolLocalWorkLifetime::FutureOwnsWork,
+                completion,
+                ..ToolRecoveryCapabilities::default()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use claw_api::microduck::MOTION_DEADLINE_HORIZON_MS;
+        use claw_api::{Action, ActionKind, ExecutionRequest, ExecutionState};
+        use claw_tools::{AuditLogger, PolicyGate, ToolRegistry};
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        use super::*;
+
+        fn request(arguments: Value) -> ExecutionRequest {
+            ExecutionRequest::new(
+                "trace",
+                "microduck motion test",
+                Action::new(
+                    "action",
+                    ActionKind::Custom(MOTION_TOOL.into()),
+                    MOTION_TOOL,
+                    arguments,
+                ),
+            )
+        }
+
+        fn tool(socket: &std::path::Path) -> MicroduckMotionTool {
+            MicroduckMotionTool::new(socket.to_path_buf())
+        }
+
+        fn move_arguments() -> Value {
+            json!({"action": "move", "vx": 0.01, "vy": 0.0, "vyaw": 0.0})
+        }
+
+        /// Assert that the listener stays silent: a refused request must not
+        /// open a socket connection.
+        async fn expect_no_connection(listener: &UnixListener) {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+
+        /// Read one JSON-RPC request, assert its method, answer with the
+        /// given result, and return the request parameters.
+        async fn reply(
+            stream: &mut BufReader<tokio::net::UnixStream>,
+            method: &str,
+            result: Value,
+        ) -> Value {
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], method);
+            let response = json!({"jsonrpc":"2.0", "id":request["id"], "result":result});
+            stream
+                .get_mut()
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+            request["params"].clone()
+        }
+
+        /// Read until the peer closes the connection.
+        async fn expect_close(stream: &mut BufReader<tokio::net::UnixStream>) {
+            let mut line = String::new();
+            assert_eq!(stream.read_line(&mut line).await.unwrap(), 0);
+        }
+
+        #[tokio::test]
+        async fn registry_descriptor_denies_motion_without_capability_and_keeps_socket_silent() {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("robotd.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let registry = ToolRegistry::with_tools(vec![Arc::new(tool(&socket))]);
+            let descriptors = registry.descriptors();
+            assert_eq!(descriptors.len(), 1);
+            let descriptor = &descriptors[0];
+            assert_eq!(descriptor.name, MOTION_TOOL);
+            assert_eq!(
+                descriptor.required_capabilities,
+                ["device-read", MOTION_CAPABILITY]
+            );
+            assert!(!descriptor.semantics.read_only);
+            assert!(descriptor.semantics.external_side_effect);
+
+            let no_capabilities =
+                PolicyGate::default().with_capabilities(std::iter::empty::<&str>());
+            let denied = registry
+                .dispatch(&request(move_arguments()), &no_capabilities)
+                .await;
+            assert_eq!(denied.state, ExecutionState::Denied);
+            expect_no_connection(&listener).await;
+
+            let read_only = PolicyGate::default().with_capabilities(["device-read"]);
+            let denied = registry
+                .dispatch(&request(move_arguments()), &read_only)
+                .await;
+            assert_eq!(denied.state, ExecutionState::Denied);
+            expect_no_connection(&listener).await;
+        }
+
+        #[tokio::test]
+        async fn audit_log_contains_the_tool_name_for_refused_dispatch() {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("robotd.sock");
+            let log_path = directory.path().join("audit.jsonl");
+            let logger = Arc::new(AuditLogger::new(log_path.clone()).unwrap());
+            let registry =
+                ToolRegistry::with_tools(vec![Arc::new(tool(&socket))]).with_audit_logger(logger);
+            let no_capabilities =
+                PolicyGate::default().with_capabilities(std::iter::empty::<&str>());
+            let denied = registry
+                .dispatch(&request(move_arguments()), &no_capabilities)
+                .await;
+            assert_eq!(denied.state, ExecutionState::Denied);
+            let contents = std::fs::read_to_string(log_path).unwrap();
+            assert!(
+                contents.contains(MOTION_TOOL),
+                "audit log must contain the tool name: {contents}"
+            );
+        }
+
+        #[tokio::test]
+        async fn invalid_motion_arguments_fail_before_any_connection() {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("robotd.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let motion = tool(&socket);
+            for arguments in [
+                json!({"action": "move", "vx": 0.3, "vy": 0.0, "vyaw": 0.0}),
+                json!({"action": "move", "vx": f64::NAN, "vy": 0.0, "vyaw": 0.0}),
+                json!({"action": "move", "vy": 0.0, "vyaw": 0.0}),
+                json!({"action": "dance"}),
+                json!({}),
+            ] {
+                let outcome = motion.execute(arguments).await;
+                assert!(outcome.is_err());
+            }
+            expect_no_connection(&listener).await;
+        }
+
+        #[tokio::test]
+        async fn missing_socket_fails_instead_of_fabricating_success() {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("absent-robotd.sock");
+            let motion = tool(&socket);
+            let outcome = motion.execute(move_arguments()).await;
+            assert!(
+                matches!(outcome, Err(ClawError::Io(_))),
+                "a missing socket must surface as I/O failure: {outcome:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn observe_reports_the_daemon_frame_and_closes_the_connection() {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("robotd.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let fake = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                reply(
+                    &mut stream,
+                    "agent.observe",
+                    json!({
+                        "session": "fake",
+                        "observation": 7,
+                        "captured_ms": 1_000,
+                        "state": {
+                            "move": {"requested": [0.2, 0.0, 0.0], "applied": [0.1, 0.0, 0.0], "limited_by": ["speed"]},
+                            "loop": {"hz": 50.0, "missed": 2},
+                            "velocities": [0.3]
+                        }
+                    }),
+                )
+                .await;
+                expect_close(&mut stream).await;
+            });
+            let registry = ToolRegistry::with_tools(vec![Arc::new(tool(&socket))]);
+            let read_only = PolicyGate::default().with_capabilities(["device-read"]);
+            let result = registry
+                .dispatch(&request(json!({"action": "observe"})), &read_only)
+                .await;
+            assert_eq!(result.state, ExecutionState::Succeeded);
+            let output: Value = serde_json::from_str(&result.output).unwrap();
+            assert_eq!(output["session"], "fake");
+            assert_eq!(output["observation"], 7);
+            assert_eq!(output["captured_ms"], 1_000);
+            assert_eq!(output["state"]["move"]["requested"], [0.2, 0.0, 0.0]);
+            assert_eq!(output["state"]["move"]["limited_by"], ["speed"]);
+            assert_eq!(output["state"]["loop"]["hz"], 50.0);
+            assert_eq!(output["state"]["velocities"], [0.3]);
+            fake.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn move_follows_official_order_and_holds_until_the_intent_deadline() {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("robotd.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let moves = Arc::new(AtomicUsize::new(0));
+            let fake_moves = Arc::clone(&moves);
+            let fake = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                reply(
+                    &mut stream,
+                    "agent.observe",
+                    json!({"session": "fake", "observation": 7, "captured_ms": 1_000}),
+                )
+                .await;
+                reply(
+                    &mut stream,
+                    "agent.acquire",
+                    json!({"session": "fake", "lease": "fake-lease", "expires_ms": 1_500}),
+                )
+                .await;
+                let params = reply(
+                    &mut stream,
+                    "agent.move",
+                    json!({"action_id": "microduck_move", "accepted": true}),
+                )
+                .await;
+                assert_eq!(params["session"], "fake");
+                assert_eq!(params["lease"], "fake-lease");
+                assert_eq!(params["observation"], 7);
+                assert_eq!(params["sequence"], 1);
+                assert_eq!(params["action_id"], "microduck_move");
+                assert_eq!(params["deadline_ms"], 1_000 + MOTION_DEADLINE_HORIZON_MS);
+                assert_eq!(params["vx"], 0.01);
+                assert_eq!(params["vy"], 0.0);
+                assert_eq!(params["vyaw"], 0.0);
+                fake_moves.fetch_add(1, Ordering::SeqCst);
+                let move_replied_at = Instant::now();
+                expect_close(&mut stream).await;
+                assert!(
+                    move_replied_at.elapsed() >= Duration::from_millis(MOTION_DEADLINE_HORIZON_MS),
+                    "the connection must be held until the intent deadline has passed"
+                );
+            });
+            let motion = tool(&socket);
+            let output: Value =
+                serde_json::from_str(&motion.execute(move_arguments()).await.unwrap()).unwrap();
+            fake.await.unwrap();
+            assert_eq!(moves.load(Ordering::SeqCst), 1);
+            assert_eq!(output["request_status"], "accepted");
+            assert_eq!(output["application_status"], "intent_held_until_deadline");
+            assert_eq!(
+                output["intent_deadline_ms"],
+                1_000 + MOTION_DEADLINE_HORIZON_MS
+            );
+            assert_eq!(output["session"], "fake");
+            assert_eq!(output["observation"], 7);
+            assert_eq!(output["action_id"], "microduck_move");
+            assert!(
+                output["stopping"]
+                    .as_str()
+                    .unwrap()
+                    .contains("does not prove physical motion")
+            );
+        }
+
+        #[tokio::test]
+        async fn stop_reports_only_the_cleared_velocity_intent() {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("robotd.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let fake = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                reply(
+                    &mut stream,
+                    "agent.observe",
+                    json!({"session": "fake", "observation": 3, "captured_ms": 2_000}),
+                )
+                .await;
+                reply(
+                    &mut stream,
+                    "agent.acquire",
+                    json!({"session": "fake", "lease": "fake-lease", "expires_ms": 2_500}),
+                )
+                .await;
+                let params = reply(
+                    &mut stream,
+                    "agent.stop",
+                    json!({"action_id": "microduck_stop", "accepted": true}),
+                )
+                .await;
+                assert_eq!(params["session"], "fake");
+                assert_eq!(params["lease"], "fake-lease");
+                assert_eq!(params["sequence"], 1);
+                assert_eq!(params["action_id"], "microduck_stop");
+                assert_eq!(params["deadline_ms"], 2_000 + MOTION_DEADLINE_HORIZON_MS);
+                assert!(params.get("observation").is_none());
+                expect_close(&mut stream).await;
+            });
+            let motion = tool(&socket);
+            let output: Value =
+                serde_json::from_str(&motion.execute(json!({"action": "stop"})).await.unwrap())
+                    .unwrap();
+            fake.await.unwrap();
+            assert_eq!(output["request_status"], "accepted");
+            assert_eq!(output["application_status"], "velocity_intent_cleared");
+            assert_eq!(output["safe_state"], "unconfirmed");
+            assert!(
+                output["stopping"]
+                    .as_str()
+                    .unwrap()
+                    .contains("does not prove physical stopping")
+            );
+        }
+
+        #[tokio::test]
+        async fn lost_move_acknowledgment_is_an_error_and_never_reports_success() {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("robotd.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let moves = Arc::new(AtomicUsize::new(0));
+            let fake_moves = Arc::clone(&moves);
+            let fake = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                reply(
+                    &mut stream,
+                    "agent.observe",
+                    json!({"session": "fake", "observation": 1, "captured_ms": 10}),
+                )
+                .await;
+                reply(
+                    &mut stream,
+                    "agent.acquire",
+                    json!({"session": "fake", "lease": "fake-lease", "expires_ms": 500}),
+                )
+                .await;
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&line).unwrap()["method"],
+                    "agent.move"
+                );
+                fake_moves.fetch_add(1, Ordering::SeqCst);
+                // Drop without replying: the action result is uncertain.
+            });
+            let motion = tool(&socket);
+            let outcome = motion.execute(move_arguments()).await;
+            fake.await.unwrap();
+            assert_eq!(moves.load(Ordering::SeqCst), 1);
+            let error = outcome.unwrap_err();
+            assert!(
+                error.to_string().contains("uncertain"),
+                "a lost acknowledgment must surface as uncertain: {error}"
+            );
+        }
+    }
+}

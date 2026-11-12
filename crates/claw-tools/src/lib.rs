@@ -11,6 +11,8 @@ pub mod grep;
 pub mod hosted_plugin;
 #[cfg(feature = "network")]
 pub mod mcp;
+#[cfg(unix)]
+pub mod microduck_interact;
 pub mod registry;
 #[cfg(feature = "robot")]
 pub mod robot;
@@ -29,6 +31,8 @@ pub use grep::*;
 pub use hosted_plugin::*;
 #[cfg(feature = "network")]
 pub use mcp::*;
+#[cfg(unix)]
+pub use microduck_interact::*;
 pub use registry::*;
 #[cfg(feature = "robot")]
 pub use robot::*;

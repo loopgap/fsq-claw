@@ -13,7 +13,7 @@ use crate::governance::{
 use crate::intelligence::EccClosure;
 use crate::{
     Agent, AgentToolProfile, RuntimeController, RuntimeControllerError, RuntimeLease,
-    RuntimeServices,
+    RuntimeServices, SopSequenceOutcome,
 };
 use crate::{RuntimeLogEntry, RuntimeLogStatus, RuntimeRecoveryStatus};
 use claw_api::{
@@ -2005,6 +2005,35 @@ impl RuntimeFacade {
         self.services
             .kernel()
             .confirmation_rejected(&ExecutionRequest::new(trace_id, goal, action), reason)
+    }
+
+    /// Load skill sequence (SOP) definitions from a TOML document into the
+    /// runtime-owned sequence engine. Sequence definitions are
+    /// host-provisioned; model output never writes them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine parse error untouched.
+    pub async fn load_skill_sequences(&self, toml: &str) -> Result<(), RuntimeFacadeError> {
+        Ok(self.services.load_skill_sequences(toml).await?)
+    }
+
+    /// Execute one registered skill sequence step by step through the
+    /// runtime-owned kernel.
+    ///
+    /// Every step re-evaluates policy and occupies the same dispatch lanes as
+    /// any other kernel dispatch, so an emergency-stop step or an out-of-band
+    /// stop keeps its reserved safety-lane permit while a sequence step holds
+    /// the ordinary lane. Concurrent sequences serialize on the engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sequence name is not loaded.
+    pub async fn dispatch_skill_sequence(
+        &self,
+        name: &str,
+    ) -> Result<SopSequenceOutcome, RuntimeFacadeError> {
+        Ok(self.services.dispatch_skill_sequence(name).await?)
     }
 
     #[must_use]

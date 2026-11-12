@@ -99,6 +99,57 @@ pub struct WebhookRegistration {
     pub path: String,
 }
 
+/// 单个序列步骤的执行结果，由装配方（services）从执行内核映射得到
+///
+/// `FailedBeforeEffect` 表示可以证明没有任何外部副作用发生（策略拒绝、工具
+/// 未注册、只读步骤失败）；`FailedAfterEffect` 表示外部副作用可能已经施加
+/// 而完成状态未知，对应不确定终态，禁止自动重试。
+#[derive(Debug, Clone)]
+pub enum SopStepOutcome {
+    /// 步骤完成
+    Done {
+        /// 步骤结果消息
+        message: String,
+    },
+    /// 步骤失败，且未发生任何外部副作用
+    FailedBeforeEffect {
+        /// 失败原因
+        message: String,
+    },
+    /// 步骤失败，且外部副作用可能已经施加（完成状态未知）
+    FailedAfterEffect {
+        /// 失败原因
+        message: String,
+    },
+}
+
+/// 技能序列终态
+///
+/// 官方 robotd 的技能请求是每 tick 一次性触发的有序掩码，优先级由技能列表
+/// 顺序决定（microduck 仓库 robotd/src/intents.rs:75-96 与
+/// robotd-params/src/registry.rs:170）。本枚举把"按顺序一次性执行"的结果
+/// 收敛为三种终态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SopSequenceState {
+    /// 所有步骤完成
+    Succeeded,
+    /// 某步在施加任何外部副作用之前失败，剩余步骤未执行
+    Failed,
+    /// 某步失败时外部副作用可能已经施加，剩余步骤未执行
+    Uncertain,
+}
+
+/// 技能序列执行结果
+#[derive(Debug, Clone)]
+pub struct SopSequenceOutcome {
+    /// SOP 名称
+    pub name: String,
+    /// 序列终态
+    pub state: SopSequenceState,
+    /// 实际尝试过的步骤记录（失败即停，失败步骤之后的步骤不出现在这里）
+    pub steps: Vec<StepRecord>,
+}
+
 /// SOP 步骤执行器回调函数类型
 ///
 /// Returns `Ok(message)` on success, `Err(ClawError)` on failure.
@@ -292,6 +343,99 @@ impl SopEngine {
 
         info!(sop = %name, success = all_success, "SOP 执行完成");
         Ok(result)
+    }
+
+    /// 按顺序执行一个技能序列（一次性、失败即停）
+    ///
+    /// 与 [`Self::execute`] 的"记录失败并继续"不同，技能序列对应真实设备
+    /// 动作：每一步交给 `run_step`（由装配方接到执行内核），任何一步失败
+    /// 立即停止，后续步骤不再尝试。终态映射：全部 [`SopStepOutcome::Done`]
+    /// → [`SopSequenceState::Succeeded`]；出现 [`SopStepOutcome::FailedAfterEffect`]
+    /// 或回调自身错误 → [`SopSequenceState::Uncertain`]；其余失败 →
+    /// [`SopSequenceState::Failed`]。
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SOP is not found.
+    pub async fn execute_sequence<F, Fut>(
+        &mut self,
+        name: &str,
+        mut run_step: F,
+    ) -> Result<SopSequenceOutcome>
+    where
+        F: FnMut(usize, &SopStep) -> Fut,
+        Fut: std::future::Future<Output = Result<SopStepOutcome>>,
+    {
+        let steps = match self.definitions.get(name) {
+            Some(def) => def.steps.clone(),
+            None => return Err(ClawError::Execution(format!("SOP '{name}' 未找到"))),
+        };
+
+        info!(sop = %name, steps = steps.len(), "执行技能序列");
+
+        let mut records = Vec::with_capacity(steps.len());
+        let mut state = SopSequenceState::Succeeded;
+
+        for (index, step) in steps.iter().enumerate() {
+            debug!(sop = %name, step = index, action = %step.action, "执行序列步骤");
+
+            let record = match run_step(index, step).await {
+                Ok(SopStepOutcome::Done { message }) => StepRecord {
+                    index,
+                    action: step.action.clone(),
+                    success: true,
+                    message,
+                },
+                Ok(SopStepOutcome::FailedBeforeEffect { message }) => {
+                    state = SopSequenceState::Failed;
+                    StepRecord {
+                        index,
+                        action: step.action.clone(),
+                        success: false,
+                        message,
+                    }
+                }
+                Ok(SopStepOutcome::FailedAfterEffect { message }) => {
+                    state = SopSequenceState::Uncertain;
+                    StepRecord {
+                        index,
+                        action: step.action.clone(),
+                        success: false,
+                        message,
+                    }
+                }
+                Err(error) => {
+                    // 回调自身错误意味着该步骤的真实状态不可知，与
+                    // FailedAfterEffect 同样保守：按不确定终态处理。
+                    state = SopSequenceState::Uncertain;
+                    StepRecord {
+                        index,
+                        action: step.action.clone(),
+                        success: false,
+                        message: error.to_string(),
+                    }
+                }
+            };
+            let failed = !record.success;
+            records.push(record);
+            if failed {
+                break;
+            }
+        }
+
+        let history_result = SopResult {
+            name: name.to_string(),
+            success: state == SopSequenceState::Succeeded,
+            steps: records.clone(),
+        };
+        self.record_history(name, "sequence", &history_result);
+        info!(sop = %name, state = ?state, "技能序列执行结束");
+
+        Ok(SopSequenceOutcome {
+            name: name.to_string(),
+            state,
+            steps: records,
+        })
     }
 
     /// 处理 Webhook 请求
@@ -833,5 +977,165 @@ steps = [
         assert!(cron_field_matches("*/5", 15));
         assert!(!cron_field_matches("*/5", 7));
         assert!(!cron_field_matches("invalid", 0));
+    }
+
+    const SEQUENCE_TOML: &str = r#"
+[sop.patrol]
+trigger = { type = "event", event_type = "test" }
+steps = [
+    { action = "step_a", args = {} },
+    { action = "step_b", args = {} },
+    { action = "step_c", args = {} },
+]
+"#;
+
+    /// 记录被尝试过的步骤动作名（含失败步骤，不含未执行步骤）
+    struct Attempted(std::sync::Mutex<Vec<String>>);
+
+    impl Attempted {
+        fn push(&self, action: &str) {
+            self.0.lock().unwrap().push(action.to_string());
+        }
+
+        fn snapshot(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execute_sequence_success_in_order() {
+        let attempted = std::sync::Arc::new(Attempted(Default::default()));
+        let runner = {
+            let attempted = std::sync::Arc::clone(&attempted);
+            move |_index: usize, step: &SopStep| {
+                let attempted = std::sync::Arc::clone(&attempted);
+                let action = step.action.clone();
+                async move {
+                    attempted.push(&action);
+                    Ok(SopStepOutcome::Done {
+                        message: format!("{action} done"),
+                    })
+                }
+            }
+        };
+
+        let mut engine = SopEngine::new();
+        engine.load(SEQUENCE_TOML).unwrap();
+        let outcome = engine.execute_sequence("patrol", runner).await.unwrap();
+
+        assert_eq!(outcome.name, "patrol");
+        assert_eq!(outcome.state, SopSequenceState::Succeeded);
+        assert_eq!(outcome.steps.len(), 3);
+        assert!(outcome.steps.iter().all(|record| record.success));
+        assert_eq!(
+            attempted.snapshot(),
+            vec!["step_a", "step_b", "step_c"],
+            "步骤必须按定义顺序执行"
+        );
+        assert_eq!(engine.history().len(), 1);
+        assert_eq!(engine.history()[0].trigger_type, "sequence");
+        assert!(engine.history()[0].result.success);
+    }
+
+    #[tokio::test]
+    async fn test_execute_sequence_fail_before_effect_is_failed_terminal() {
+        let attempted = std::sync::Arc::new(Attempted(Default::default()));
+        let runner = {
+            let attempted = std::sync::Arc::clone(&attempted);
+            move |_index: usize, step: &SopStep| {
+                let attempted = std::sync::Arc::clone(&attempted);
+                let action = step.action.clone();
+                async move {
+                    attempted.push(&action);
+                    if action == "step_b" {
+                        Ok(SopStepOutcome::FailedBeforeEffect {
+                            message: "policy denied".to_string(),
+                        })
+                    } else {
+                        Ok(SopStepOutcome::Done {
+                            message: format!("{action} done"),
+                        })
+                    }
+                }
+            }
+        };
+
+        let mut engine = SopEngine::new();
+        engine.load(SEQUENCE_TOML).unwrap();
+        let outcome = engine.execute_sequence("patrol", runner).await.unwrap();
+
+        assert_eq!(outcome.state, SopSequenceState::Failed);
+        assert_eq!(outcome.steps.len(), 2, "失败即停，step_c 不得尝试");
+        assert!(!outcome.steps[1].success);
+        assert_eq!(outcome.steps[1].message, "policy denied");
+        assert_eq!(attempted.snapshot(), vec!["step_a", "step_b"]);
+        assert!(!engine.history()[0].result.success);
+    }
+
+    #[tokio::test]
+    async fn test_execute_sequence_fail_after_effect_is_uncertain_terminal() {
+        let attempted = std::sync::Arc::new(Attempted(Default::default()));
+        let runner = {
+            let attempted = std::sync::Arc::clone(&attempted);
+            move |_index: usize, step: &SopStep| {
+                let attempted = std::sync::Arc::clone(&attempted);
+                let action = step.action.clone();
+                async move {
+                    attempted.push(&action);
+                    if action == "step_a" {
+                        Ok(SopStepOutcome::FailedAfterEffect {
+                            message: "effect completion unknown".to_string(),
+                        })
+                    } else {
+                        Ok(SopStepOutcome::Done {
+                            message: format!("{action} done"),
+                        })
+                    }
+                }
+            }
+        };
+
+        let mut engine = SopEngine::new();
+        engine.load(SEQUENCE_TOML).unwrap();
+        let outcome = engine.execute_sequence("patrol", runner).await.unwrap();
+
+        assert_eq!(outcome.state, SopSequenceState::Uncertain);
+        assert_eq!(outcome.steps.len(), 1);
+        assert!(!outcome.steps[0].success);
+        assert_eq!(attempted.snapshot(), vec!["step_a"]);
+    }
+
+    #[tokio::test]
+    async fn test_execute_sequence_callback_error_is_uncertain_terminal() {
+        let runner = |_index: usize, _step: &SopStep| async move {
+            Err::<SopStepOutcome, ClawError>(ClawError::Execution(
+                "kernel plumbing failed".to_string(),
+            ))
+        };
+
+        let mut engine = SopEngine::new();
+        engine.load(SEQUENCE_TOML).unwrap();
+        let outcome = engine.execute_sequence("patrol", runner).await.unwrap();
+
+        assert_eq!(outcome.state, SopSequenceState::Uncertain);
+        assert_eq!(outcome.steps.len(), 1);
+        assert!(outcome.steps[0].message.contains("kernel plumbing failed"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_sequence_not_found() {
+        let mut engine = SopEngine::new();
+        engine.load(SEQUENCE_TOML).unwrap();
+        let runner = |_index: usize, _step: &SopStep| async move {
+            Ok(SopStepOutcome::Done {
+                message: "unused".to_string(),
+            })
+        };
+        let error = engine
+            .execute_sequence("missing", runner)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("未找到"));
+        assert!(engine.history().is_empty());
     }
 }

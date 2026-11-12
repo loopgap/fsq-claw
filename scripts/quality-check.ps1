@@ -306,6 +306,18 @@ function Get-StepDefinitions {
         New-Step "robot-tool-contract" "hardware" "HardwareContract" @(
             "cargo", "test", "--locked", "-p", "claw-tools", "--features", "robot", "--test", "robot_tool"
         ) -RequireTestExecution $true
+        # Both microduck integration tests are `#![cfg(all(unix, feature = "robot"))]`.
+        # RequireTestExecution keeps them fail-closed at any execution point where the
+        # target actually compiles (Linux container / native gate). They are advisory
+        # ($Required = $false) so a host without a Unix execution point registers a
+        # loud red row instead of poisoning the whole software gate; flip to Required
+        # once a standing Linux gate host exists (D-class work package).
+        New-Step "microduck-health-contract" "hardware" "HardwareContract" @(
+            "cargo", "test", "--locked", "-p", "claw-runtime", "--features", "robot", "--test", "microduck_health"
+        ) -Required $false -RequireTestExecution $true
+        New-Step "microduck-action-recovery-contract" "hardware" "HardwareContract" @(
+            "cargo", "test", "--locked", "-p", "claw-runtime", "--features", "robot", "--test", "microduck_action_recovery"
+        ) -Required $false -RequireTestExecution $true
 
         New-Step "gui-typecheck" "gui" "Software" @(
             $npm, "--prefix", "crates/claw-gui", "run", "typecheck"

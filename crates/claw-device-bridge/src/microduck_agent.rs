@@ -678,6 +678,105 @@ mod tests {
         tokio::join!(fake, caller);
     }
 
+    /// The safe-stop path must match the move path's recovery semantics: a
+    /// lost, refused, or timed-out acknowledgment surfaces as an uncertain
+    /// result carrying the action id, kills the connection, and the client
+    /// never resends the stop on its own.
+    #[tokio::test]
+    async fn stop_lost_reply_invalid_ack_and_timeout_are_uncertain_without_resend() {
+        for (case, timeout_ms) in [
+            ("no_reply", None),
+            ("accepted_false", None),
+            ("timeout", Some(50)),
+        ] {
+            let (mut client, mut server) = client();
+            if let Some(timeout_ms) = timeout_ms {
+                client.timeout = Duration::from_millis(timeout_ms);
+            }
+            let fake = async move {
+                respond(
+                    &mut server,
+                    1,
+                    "agent.acquire",
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session\":\"s\",\"lease\":\"l\",\"expires_ms\":20}}\n",
+                )
+                .await;
+                let mut line = String::new();
+                server.read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], "agent.stop");
+                assert_eq!(request["params"]["action_id"], "stop-1");
+                match case {
+                    // Drop without replying: the client learns of the loss
+                    // from the closed connection. A dropped server half
+                    // cannot observe further frames, so the no-resend proof
+                    // here is the client-side `Unavailable` below.
+                    "no_reply" => drop(server),
+                    // An explicit refusal still leaves the outcome unknown.
+                    "accepted_false" => {
+                        server
+                            .get_mut()
+                            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"action_id\":\"stop-1\",\"accepted\":false}}\n")
+                            .await
+                            .unwrap();
+                        let mut line = String::new();
+                        // The client closes instead of resending the stop.
+                        assert_eq!(server.read_line(&mut line).await.unwrap(), 0);
+                    }
+                    // A silent daemon lets the client time out; the client
+                    // closes instead of resending the stop.
+                    "timeout" => {
+                        let mut line = String::new();
+                        assert_eq!(server.read_line(&mut line).await.unwrap(), 0);
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            let caller = async {
+                client.acquire().await.unwrap();
+                match client
+                    .stop(StopAction {
+                        action_id: "stop-1".into(),
+                        sequence: 1,
+                        deadline_ms: 90,
+                    })
+                    .await
+                {
+                    Err(AgentError::Uncertain { action_id, .. }) => {
+                        assert_eq!(action_id, "stop-1");
+                    }
+                    other => panic!("expected an uncertain stop, got {other:?}"),
+                }
+                // The invalidated connection cannot carry a resend: the next
+                // request fails before any frame is written.
+                assert!(matches!(
+                    client
+                        .stop(StopAction {
+                            action_id: "stop-1".into(),
+                            sequence: 2,
+                            deadline_ms: 90,
+                        })
+                        .await,
+                    Err(AgentError::Unavailable)
+                ));
+            };
+            tokio::join!(fake, caller);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zero_timeout_connect_is_invalid_input() {
+        // The guard returns before any connection attempt, so a nonexistent
+        // path proves the refusal is local rather than I/O.
+        let outcome = AgentClient::connect(
+            std::path::Path::new("/nonexistent-robotd-agent.sock"),
+            Duration::ZERO,
+        )
+        .await;
+        assert!(matches!(outcome, Err(AgentError::InvalidInput(_))));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn connects_to_agent_unix_socket() {
