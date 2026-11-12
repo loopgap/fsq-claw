@@ -55,7 +55,7 @@ async fn call_operator(socket: &Path, method: &'static str, params: Value) -> Re
         .map_err(|error| ClawError::Tool(format!("{method}: {error}")))?;
     frame.push(b'\n');
     let exchange = async {
-        let stream = tokio::net::UnixStream::connect(socket)
+        let mut stream = tokio::net::UnixStream::connect(socket)
             .await
             .map_err(|error| ClawError::Io(format!("{method}: {error}")))?;
         stream
@@ -100,7 +100,7 @@ fn parse_operator_reply(method: &'static str, reply: &[u8]) -> Result<Value> {
             let code = error.get("code").and_then(Value::as_i64);
             let message = error.get("message").and_then(Value::as_str).unwrap_or("");
             Err(ClawError::Tool(format!(
-                "{method} refused ({code}): {message}"
+                "{method} refused ({code:?}): {message}"
             )))
         }
         _ => Err(ClawError::Tool(format!(
