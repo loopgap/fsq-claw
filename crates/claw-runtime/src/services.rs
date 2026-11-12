@@ -2274,7 +2274,9 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("robotd.sock");
-        let health_listener = UnixListener::bind(&socket).unwrap();
+        let health_listener = Arc::new(tokio::sync::Mutex::new(
+            UnixListener::bind(&socket).unwrap(),
+        ));
         let agent_socket = root.path().join("robotd-agent.sock");
         let agent_listener = UnixListener::bind(&agent_socket).unwrap();
         let mut config = Config::default();
@@ -2294,8 +2296,9 @@ mod tests {
 
         // Health traffic must reach the operator socket and never the agent
         // socket.
+        let health_fake_listener = Arc::clone(&health_listener);
         let health_fake = tokio::spawn(async move {
-            let (stream, _) = health_listener.accept().await.unwrap();
+            let (stream, _) = health_fake_listener.lock().await.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
             let mut line = String::new();
             stream.read_line(&mut line).await.unwrap();
@@ -2385,9 +2388,11 @@ mod tests {
         motion_fake.await.unwrap();
         assert_eq!(stop_result.state, ExecutionState::Succeeded);
         assert!(
-            tokio::time::timeout(Duration::from_millis(25), health_listener.accept())
-                .await
-                .is_err()
+            tokio::time::timeout(Duration::from_millis(25), async {
+                health_listener.lock().await.accept().await
+            })
+            .await
+            .is_err()
         );
         services.shutdown().await.unwrap();
     }
@@ -2397,6 +2402,7 @@ mod tests {
     async fn microduck_motion_graph_persists_prepared_before_the_move_frame() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        use crate::graph::CheckpointStore;
         use crate::{Interrupt, ToolActionPhase};
         use claw_api::microduck::{MOTION_DEADLINE_HORIZON_MS, MOTION_TOOL};
         use claw_tools::ToolRegistry;
@@ -2473,7 +2479,7 @@ mod tests {
         let policy = PolicyGate::default().with_capabilities(["device-write"]);
         let runner = GraphRunner::new(
             Arc::new(ExecutionKernel::new(registry, policy)),
-            Arc::clone(&store),
+            Arc::clone(&store) as Arc<dyn CheckpointStore>,
         );
         let command = |run_id: &'static str| GraphCommand::Start {
             run_id: run_id.into(),
