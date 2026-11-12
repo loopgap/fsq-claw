@@ -966,11 +966,17 @@ impl StorageBudget {
     }
 
     /// Settle a terminal request: shrink its tail margin to the post-terminal
-    /// acknowledgment reserve and return the rest to the shared request-tail
-    /// budget, recording the released margin as a per-database main-growth
-    /// commitment. The record stays: acknowledgment and cleanup writes still
-    /// draw from the small reserve (their top-up tolerates a small remaining),
-    /// and the full release happens in the acknowledgment flow.
+    /// acknowledgment reserve and keep the rest out of every reservation,
+    /// recording as a main-growth commitment only the memory portion that
+    /// keeps the committed total within the measured memory WAL bytes — the
+    /// upper bound on what a future checkpoint can move into the main
+    /// database. The graph margin is never recorded as a commitment: the
+    /// graph database carries no pending commitments, its growth is measured
+    /// directly on every ledger change, and its WAL is bounded by the
+    /// per-database hard limit. The record stays: acknowledgment and cleanup
+    /// writes still draw from the small reserve (their top-up tolerates a
+    /// small remaining), and the full release happens in the acknowledgment
+    /// flow.
     fn settle_tail_sync(&self, trace_id: &str) -> Result<(), ClawError> {
         const ACK_TAIL_RESERVE_BYTES: u64 = 64 * 1024;
         let _guard = self.lock()?;
@@ -993,25 +999,33 @@ impl StorageBudget {
         record.remaining.memory_bytes -= released_memory;
         record.remaining.graph_bytes -= released_graph;
         let actual = self.measure()?;
+        // A checkpoint can only move bytes that are still in the memory WAL
+        // file into the memory database, so the committed total is capped by
+        // the measured memory WAL bytes. The released margin beyond the cap
+        // never enters any reservation: it returns to the shared budget
+        // instead of accumulating as a commitment that no checkpoint can
+        // ever realize. The graph margin is deliberately not recorded as a
+        // commitment: standard requests only add and remove checkpoint
+        // bookkeeping rows there (the measured main file stays constant), so
+        // graph growth is measured directly on every ledger change instead
+        // of being pre-reserved.
         if released_memory > 0 {
-            let commitment = ledger
+            let pending = ledger
                 .pending_main_growth
-                .entry("memory".to_string())
-                .or_insert(0);
-            *commitment = commitment.saturating_add(released_memory);
-            ledger
-                .main_growth_baseline
-                .insert("memory".to_string(), actual.classes[0]);
-        }
-        if released_graph > 0 {
-            let commitment = ledger
-                .pending_main_growth
-                .entry("graph".to_string())
-                .or_insert(0);
-            *commitment = commitment.saturating_add(released_graph);
-            ledger
-                .main_growth_baseline
-                .insert("graph".to_string(), actual.classes[1]);
+                .get("memory")
+                .copied()
+                .unwrap_or(0);
+            let committed = released_memory.min(actual.classes[2].saturating_sub(pending));
+            if committed > 0 {
+                let commitment = ledger
+                    .pending_main_growth
+                    .entry("memory".to_string())
+                    .or_insert(0);
+                *commitment = commitment.saturating_add(committed);
+                ledger
+                    .main_growth_baseline
+                    .insert("memory".to_string(), actual.classes[0]);
+            }
         }
         self.write_ledger(&ledger)
     }
