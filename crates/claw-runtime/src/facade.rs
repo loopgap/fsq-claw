@@ -364,6 +364,12 @@ struct RunControl {
     cancelled: std::sync::atomic::AtomicBool,
     cancel_reason: Mutex<Option<String>>,
     cancellation_permit: StdMutex<Option<EventPermit>>,
+    /// Durability waiters for the mandatory Cancelling/Cancelled projections:
+    /// each entry completes when the event worker has persisted that
+    /// projection. `cancel_control` awaits them (bounded) before returning the
+    /// Ok reply so success implies durability, not merely "enqueued"
+    /// (design doc §7.2/§7.4, 2026-11-14 diagnostic round).
+    cancellation_persist_waiters: StdMutex<Vec<tokio::sync::oneshot::Receiver<()>>>,
     provider_cancel: Option<watch::Sender<bool>>,
     snapshot: Mutex<RunSnapshot>,
     pending_events: Arc<AtomicU64>,
@@ -586,6 +592,33 @@ impl RunControl {
             Some(permit) => self.send_event_with_permit(event, permit),
             None => self.send_event(event),
         }
+    }
+
+    /// Queue a mandatory cancellation projection and, in managed-WAL mode,
+    /// register a durability waiter so the cancel reply can honor the
+    /// ok-implies-durable contract instead of meaning "enqueued only"
+    /// (2026-11-14 diagnostic round, design doc §7.2/§7.4).
+    fn send_tracked_cancellation_event(
+        self: &Arc<Self>,
+        event: PendingEvent,
+        permit: Option<&EventPermit>,
+    ) -> bool {
+        if !self.session.managed_wal_enabled() {
+            return self.send_cancellation_event(event, permit);
+        }
+        let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+        // Carry the cancellation permit exactly like send_event_with_permit
+        // did, in addition to the completion signal: dropping the permit from
+        // the queued event leaks the permit accounting (the full suite caught
+        // this as permits=3/4 at shutdown and a receipt-release timeout).
+        let sent = self.send_event_inner(event, Some(completed_tx), permit.cloned());
+        if sent {
+            self.cancellation_persist_waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(completed_rx);
+        }
+        sent
     }
 
     fn send_event_inner(
@@ -2378,6 +2411,7 @@ impl RuntimeFacade {
             cancelled: std::sync::atomic::AtomicBool::new(false),
             cancel_reason: Mutex::new(None),
             cancellation_permit: StdMutex::new(None),
+            cancellation_persist_waiters: StdMutex::new(Vec::new()),
             provider_cancel,
             snapshot: Mutex::new(snapshot),
             pending_events: Arc::clone(&self.pending_events),
@@ -2752,6 +2786,9 @@ impl RuntimeFacade {
         };
         let facade = Arc::clone(self);
         let control = Arc::clone(control);
+        // Kept for the post-worker durability wait: the worker task moves its
+        // own clone, and the wait must observe the control after the gates drop.
+        let control_for_durability = Arc::clone(&control);
         let reason = reason.to_string();
         let task = tokio::spawn(async move {
             let _lifecycle_gate = lifecycle_gate;
@@ -2800,11 +2837,71 @@ impl RuntimeFacade {
             }
             result
         });
-        task.await.map_err(|error| {
+        let disposition = task.await.map_err(|error| {
             RuntimeFacadeError::Claw(ClawError::Execution(format!(
                 "cancellation worker failed: {error}"
             )))
-        })?
+        })??;
+        // The worker task has ended, so its lifecycle-gate guard is released
+        // and the queued mandatory projections can persist. Wait — bounded —
+        // before replying so Ok means durable; otherwise surface the failure
+        // instead of claiming a success that only meant "enqueued".
+        self.await_cancellation_durability(&control_for_durability)
+            .await?;
+        Ok(disposition)
+    }
+
+    /// Ok cancellation replies must imply the mandatory Cancelling/Cancelled
+    /// projections are durable, not merely queued: the reply contract claims
+    /// the cancellation flow completed, and a pending durable projection is
+    /// part of that completion (2026-11-14 diagnostic round, design doc
+    /// §7.2/§7.4). Called after the cancellation worker released its
+    /// lifecycle-gate guard so the persist tasks can proceed while we wait.
+    async fn await_cancellation_durability(
+        self: &Arc<Self>,
+        control: &Arc<RunControl>,
+    ) -> Result<(), RuntimeFacadeError> {
+        const CANCEL_DURABILITY_WAIT: Duration = Duration::from_secs(10);
+        let waiters = {
+            let mut waiters = control
+                .cancellation_persist_waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *waiters)
+        };
+        if waiters.is_empty() {
+            return Ok(());
+        }
+        let deadline = TokioInstant::now() + CANCEL_DURABILITY_WAIT;
+        let outstanding = waiters.len();
+        for waiter in waiters {
+            let settled = tokio::time::timeout_at(deadline, waiter).await;
+            let failure_reason = match settled {
+                // The oneshot fires only after the projection's durable write
+                // succeeded (the event worker sends it past persist success).
+                Ok(Ok(())) => continue,
+                // The worker dropped the sender without persisting: persist
+                // failure, late-event discard, or a worker stop that drained
+                // the queue. Treating RecvError as "persisted" would resurrect
+                // the ok_but_not_persisted contradiction on this path.
+                Ok(Err(_)) => "the event worker discarded the projection without persisting it",
+                Err(_) => "the reply deadline elapsed",
+            };
+            tracing::error!(
+                run_id = %control.run_id,
+                outstanding_projections = outstanding,
+                pending_events = control.pending_events.load(Ordering::Acquire),
+                event_failed = control.event_failed.load(Ordering::Acquire),
+                worker_stop = control.worker_stop.load(Ordering::Acquire),
+                failure_reason,
+                "cancellation durable projection did not settle before the reply deadline",
+            );
+            return Err(RuntimeFacadeError::Claw(ClawError::Execution(format!(
+                "cancellation for run '{}' was accepted but its durable projection did not settle within {CANCEL_DURABILITY_WAIT:?} ({failure_reason})",
+                control.run_id,
+            ))));
+        }
+        Ok(())
     }
 
     async fn cancel_control_inner(
@@ -2885,7 +2982,7 @@ impl RuntimeFacade {
             return Ok(CancelDisposition::Accepted);
         }
         *control.cancel_reason.lock().await = Some(reason.to_string());
-        let cancelling_sent = control.send_cancellation_event(
+        let cancelling_sent = control.send_tracked_cancellation_event(
             PendingEvent {
                 state: RunLifecycleState::Cancelling,
                 kind: RuntimeEventKind::Cancelled {
@@ -2951,7 +3048,7 @@ impl RuntimeFacade {
             .await;
         match outcome {
             crate::GraphOutcome::Cancelled => {
-                let cancelled_sent = control.send_cancellation_event(
+                let cancelled_sent = control.send_tracked_cancellation_event(
                     PendingEvent {
                         state: RunLifecycleState::Cancelled,
                         kind: RuntimeEventKind::Cancelled {
@@ -3186,6 +3283,7 @@ impl RuntimeFacade {
             cancelled: std::sync::atomic::AtomicBool::new(false),
             cancel_reason: Mutex::new(None),
             cancellation_permit: StdMutex::new(None),
+            cancellation_persist_waiters: StdMutex::new(Vec::new()),
             provider_cancel,
             snapshot: Mutex::new(snapshot),
             pending_events: Arc::clone(&self.pending_events),
@@ -9614,6 +9712,58 @@ mod configured_model_tests {
             .shutdown()
             .await
             .expect("ownership regression run should shut down cleanly");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_ok_reply_implies_durable_cancelling_projection() {
+        // 设计书 §7.2/§7.4（2026-11-14 诊断轮）：cancel 的 Ok 回复以取消 worker 完成
+        // durable 更新为前提（cancel_control 的 task.await 语义），因此 Ok 返回时强制
+        // Cancelling 投影必须已经落库——"仅入队"不得回复成功。
+        let (facade, services, _directory, control, chat_release, _calls) =
+            test_facade_with_parked_agent().await;
+        let run_id = control.run_id.clone();
+        let faults = services.session_manager().test_lifecycle_write_faults();
+        faults
+            .arm(&[crate::session::LifecycleWriteFault::BlockBeforeSql])
+            .unwrap();
+        let cancel = timeout(
+            Duration::from_secs(15),
+            facade.cancel(&run_id, "durability contract"),
+        )
+        .await
+        .expect("cancel reply must arrive within the reply deadline");
+        match &cancel {
+            Ok(()) => {
+                // Ok 路径：强制投影必须已落库。
+                let record = durable_record(&services, &run_id);
+                assert_eq!(
+                    record.lifecycle_state,
+                    RunLifecycleState::Cancelling,
+                    "an Ok cancellation reply must imply the Cancelling projection is durable",
+                );
+            }
+            Err(RuntimeFacadeError::Claw(ClawError::Execution(message))) => {
+                // 诚实失败路径：等待超时必须报错而不是伪装成功。
+                assert!(
+                    message.contains("durable projection"),
+                    "the timeout error should name the durability failure: {message}",
+                );
+            }
+            other => panic!("unexpected cancel outcome: {other:?}"),
+        }
+        faults.release();
+        release_test_provider(&control, &chat_release, true).await;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let record = durable_record(&services, &run_id);
+                if record.lifecycle_state == RunLifecycleState::Cancelled {
+                    return;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the cancellation must settle durably to Cancelled after release");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
