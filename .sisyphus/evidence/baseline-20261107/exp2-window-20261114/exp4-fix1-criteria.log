@@ -1,0 +1,10 @@
+PASS tmpfs_start_gate: /tmp free=655MiB > 100MiB (scale: warmup=120s measure=300s load600=600@1s)
+PASS frozen_binaries_present: claw/gateway/robotd frozen binaries present and hashed
+PASS probe_binary_build: resource_probe built; /tmp free=655MiB
+PASS four_conditions_survey: four working conditions sampled (see four-conditions-survey.json)
+PASS unit_cost_three_classes: 三类单位成本条目输出（CPU 毫秒/VFS 写入字节/墙钟为实测；事务数/xSync/排队耗时显式 unavailable）— see unit-cost-table.json
+RED probe_pairing_data: round1 analysis failed
+PASS probe_pairing_data: round2 analysis produced data (see probe-pairing.json)
+RED probe_pairing_round1: pairing analysis unavailable (round1 analysis produced no data)
+RED probe_pairing_round2: paired judgment unavailable (pair_rounds produced no verdict)
+PASS load600_admission_completion_p594: 600 attempts each role, admitted≥570, completed=admitted, ledger reconciles; baseline_p99=400339us candidate_p99=332875us

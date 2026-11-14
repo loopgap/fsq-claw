@@ -1,0 +1,193 @@
+{
+ "resources_pre": {
+  "elapsed_us": 3918751,
+  "id": 48,
+  "ok": true,
+  "result": {
+   "active": 2,
+   "available_active": 6,
+   "available_waiting": 16,
+   "waiting": 0
+  }
+ },
+ "resources_post": {
+  "elapsed_us": 3933721,
+  "id": 55,
+  "ok": true,
+  "result": {
+   "active": 2,
+   "available_active": 6,
+   "available_waiting": 16,
+   "waiting": 0
+  }
+ },
+ "model_hold_release_reply": {
+  "elapsed_us": 3933222,
+  "id": 53,
+  "ok": true,
+  "result": {
+   "entered": 12,
+   "finished": 10,
+   "held": false,
+   "tool_responses": 0
+  }
+ },
+ "voice_finish_reply": {
+  "elapsed_us": 3933513,
+  "error": {
+   "message": "final recognition is not available or was already submitted"
+  },
+  "id": 54,
+  "ok": false
+ },
+ "observations": [
+  {
+   "phase": "cancel",
+   "ts": 1794663991.429803,
+   "run_id": "agent:6e2f25e5-372c-45c6-8f0b-aa2b378aab35",
+   "pre_snapshot": {
+    "elapsed_us": 3919048,
+    "id": 49,
+    "ok": true,
+    "result": {
+     "ack_required": false,
+     "agent_id": "default-agent",
+     "ecc": null,
+     "error": null,
+     "messages": [],
+     "pending_action": null,
+     "recovery_required": false,
+     "request_id": "load-sse-0",
+     "run_id": "agent:6e2f25e5-372c-45c6-8f0b-aa2b378aab35",
+     "sequence": 2,
+     "snapshot_fingerprint": "sha256:c8037eade5f5b1d3cb1715e3ece232fa341af1ca2bcc4a7c3e10bbd915d81ac2",
+     "started_at": "2026-11-14T13:46:28.159707358+00:00",
+     "state": "running",
+     "thread_id": "resource-probe",
+     "trace_id": "6e2f25e5-372c-45c6-8f0b-aa2b378aab35",
+     "updated_at": "2026-11-14T13:46:28.166120948+00:00"
+    }
+   },
+   "cancel_reply": {
+    "elapsed_us": 3927707,
+    "id": 50,
+    "ok": true,
+    "result": {
+     "requested": true
+    }
+   }
+  },
+  {
+   "phase": "cancel",
+   "ts": 1794663991.4347525,
+   "run_id": "agent:2df1ebbe-8aea-4391-9e6c-c94229b39095",
+   "pre_snapshot": {
+    "elapsed_us": 3928075,
+    "id": 51,
+    "ok": true,
+    "result": {
+     "ack_required": false,
+     "agent_id": "default-agent",
+     "ecc": null,
+     "error": null,
+     "messages": [],
+     "pending_action": null,
+     "recovery_required": false,
+     "request_id": "load-sse-1",
+     "run_id": "agent:2df1ebbe-8aea-4391-9e6c-c94229b39095",
+     "sequence": 2,
+     "snapshot_fingerprint": "sha256:c8037eade5f5b1d3cb1715e3ece232fa341af1ca2bcc4a7c3e10bbd915d81ac2",
+     "started_at": "2026-11-14T13:46:28.164292629+00:00",
+     "state": "running",
+     "thread_id": "resource-probe",
+     "trace_id": "2df1ebbe-8aea-4391-9e6c-c94229b39095",
+     "updated_at": "2026-11-14T13:46:28.169816039+00:00"
+    }
+   },
+   "cancel_reply": {
+    "elapsed_us": 3932689,
+    "error": {
+     "message": "Execution error: durable cancellation failed for run 'agent:2df1ebbe-8aea-4391-9e6c-c94229b39095'"
+    },
+    "id": 52,
+    "ok": false
+   }
+  },
+  {
+   "phase": "post_release",
+   "ts": 1794663991.4361775,
+   "run_id": "agent:6e2f25e5-372c-45c6-8f0b-aa2b378aab35",
+   "final_snapshot": {
+    "elapsed_us": 3934100,
+    "id": 56,
+    "ok": true,
+    "result": {
+     "ack_required": false,
+     "agent_id": "default-agent",
+     "ecc": {
+      "audit_reference": "ecc:sha256:7576d77aba667ac2b56daef8f0c163b2e12d183029e059fd9805925eb1c9f6d6",
+      "candidate_reference": null,
+      "closed_at": "2026-11-14T13:46:31.421564378+00:00",
+      "corrected_at": "2026-11-14T13:46:31.421564378+00:00",
+      "corrections": [],
+      "cycle_id": "ecc:agent:6e2f25e5-372c-45c6-8f0b-aa2b378aab35",
+      "observed_at": "2026-11-14T13:46:31.421564378+00:00",
+      "request_id": "load-sse-0",
+      "review_status": "not_required",
+      "run_id": "agent:6e2f25e5-372c-45c6-8f0b-aa2b378aab35",
+      "score": 100,
+      "signals": [],
+      "snapshot_fingerprint": "sha256:c8037eade5f5b1d3cb1715e3ece232fa341af1ca2bcc4a7c3e10bbd915d81ac2",
+      "stage": "closed",
+      "updated_at": "2026-11-14T13:46:31.421564378+00:00",
+      "verdict": null,
+      "verdict_provenance": null,
+      "verdict_source": null,
+      "verified_at": "2026-11-14T13:46:31.421564378+00:00"
+     },
+     "error": null,
+     "messages": [],
+     "pending_action": null,
+     "recovery_required": false,
+     "request_id": "load-sse-0",
+     "run_id": "agent:6e2f25e5-372c-45c6-8f0b-aa2b378aab35",
+     "sequence": 5,
+     "snapshot_fingerprint": "sha256:c8037eade5f5b1d3cb1715e3ece232fa341af1ca2bcc4a7c3e10bbd915d81ac2",
+     "started_at": "2026-11-14T13:46:28.159707358+00:00",
+     "state": "cancelled",
+     "thread_id": "resource-probe",
+     "trace_id": "6e2f25e5-372c-45c6-8f0b-aa2b378aab35",
+     "updated_at": "2026-11-14T13:46:31.432056425+00:00"
+    }
+   }
+  },
+  {
+   "phase": "post_release",
+   "ts": 1794663991.4364913,
+   "run_id": "agent:2df1ebbe-8aea-4391-9e6c-c94229b39095",
+   "final_snapshot": {
+    "elapsed_us": 3934472,
+    "id": 57,
+    "ok": true,
+    "result": {
+     "ack_required": false,
+     "agent_id": "default-agent",
+     "ecc": null,
+     "error": null,
+     "messages": [],
+     "pending_action": null,
+     "recovery_required": false,
+     "request_id": "load-sse-1",
+     "run_id": "agent:2df1ebbe-8aea-4391-9e6c-c94229b39095",
+     "sequence": 2,
+     "snapshot_fingerprint": "sha256:c8037eade5f5b1d3cb1715e3ece232fa341af1ca2bcc4a7c3e10bbd915d81ac2",
+     "started_at": "2026-11-14T13:46:28.164292629+00:00",
+     "state": "running",
+     "thread_id": "resource-probe",
+     "trace_id": "2df1ebbe-8aea-4391-9e6c-c94229b39095",
+     "updated_at": "2026-11-14T13:46:28.169816039+00:00"
+    }
+   }
+  }
+ ]
+}

@@ -1,7 +1,7 @@
-COMPILE_START=1794651652
+COMPILE_START=1794663728
 selection=cargo-message-format-json (executive-plan §四; mtime heuristics retired after attempt-2 false-red)
-pick_tests={"bins": {"robot_controller": "/build-target/debug/deps/robot_controller-7aebd41ce1afc592", "robot_brain": "/build-target/debug/deps/robot_brain-5e530868ccb4dda5"}, "fresh": {"robot_controller": true, "robot_brain": true}, "missing": []}
-pick_probe={"bins": {"resource_probe": "/build-target/debug/examples/resource_probe"}, "fresh": {"resource_probe": true}, "missing": []}
-c1e1d67a5b9f7720a4642fea09122210b8881a49437909a845de3e68755cfe6b  /build-target/debug/deps/robot_brain-5e530868ccb4dda5
+pick_tests={"bins": {"robot_controller": "/build-target/debug/deps/robot_controller-7aebd41ce1afc592", "robot_brain": "/build-target/debug/deps/robot_brain-5e530868ccb4dda5"}, "fresh": {"robot_controller": false, "robot_brain": false}, "missing": []}
+pick_probe={"bins": {"resource_probe": "/build-target/debug/examples/resource_probe"}, "fresh": {"resource_probe": false}, "missing": []}
+72328e6daebc5690d1dc5dba816976a457a1c88410a0a0dfc27fa592f61e1d6e  /build-target/debug/deps/robot_brain-5e530868ccb4dda5
 3faccdc0090835b71e0147ef23c6d7c9ea60712cbfa4fce04ed8e29ad45fbda9  /build-target/debug/deps/robot_controller-7aebd41ce1afc592
-e8027f7be5cf853afda2176739fb0e7fa0ef253135ab1b403c4b09fb4683dce3  /build-target/debug/examples/resource_probe
+5d68a0934573e675581edb6e8a68240b468d3eb1b6e16ca5ac3b3135e435eee9  /build-target/debug/examples/resource_probe

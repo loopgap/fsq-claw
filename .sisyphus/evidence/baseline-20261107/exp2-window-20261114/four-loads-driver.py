@@ -70,13 +70,33 @@ try:
     end = time.monotonic() + hold_seconds
     while time.monotonic() < end and not os.path.exists(stop_file):
         time.sleep(0.5)
+    # 取消观测（设计书 §7.1，2026-11-14）：只增加记录，不改取消语义——cancel 仍不检查 ok，
+    # 五时刻关联=取消前快照、取消发送、完整原始应答、资源计数、释放后最终查询。
+    observations = []
+    resources_pre = call("resources")
     for run in stalled:
-        call("cancel", run_id=run["run_id"])
-    ok(call("model_hold", held=False))
-    try:
-        ok(call("voice_finish", turn_id=1))
-    except SystemExit:
+        pre = call("snapshot", run_id=run["run_id"])
+        reply = call("cancel", run_id=run["run_id"])
+        observations.append({"phase": "cancel", "ts": time.time(), "run_id": run["run_id"],
+                             "pre_snapshot": pre, "cancel_reply": reply})
+    obs_path = os.path.join(state_dir, "cancel-observations.json")
+    with open(obs_path, "w") as fh:  # 取消应答先落盘：release 阶段若失败也不丢
+        json.dump({"resources_pre": resources_pre, "observations": observations},
+                  fh, indent=1, ensure_ascii=False)
+    mh_reply = call("model_hold", held=False)
+    ok(mh_reply)
+    vf_reply = call("voice_finish", turn_id=1)
+    if not vf_reply.get("ok"):
         state["errors"].append("voice_finish rejected (队列满时的预期路径之一)")
+    resources_post = call("resources")
+    for run in stalled:
+        final = call("snapshot", run_id=run["run_id"])
+        observations.append({"phase": "post_release", "ts": time.time(), "run_id": run["run_id"],
+                             "final_snapshot": final})
+    with open(obs_path, "w") as fh:  # release 后补写完整版（资源计数与最终查询）
+        json.dump({"resources_pre": resources_pre, "resources_post": resources_post,
+                   "model_hold_release_reply": mh_reply, "voice_finish_reply": vf_reply,
+                   "observations": observations}, fh, indent=1, ensure_ascii=False)
     state["loads"] = "done"
     with open(os.path.join(state_dir, "loads-done.json"), "w") as fh:
         json.dump(state, fh)

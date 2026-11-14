@@ -214,9 +214,9 @@ pass claw_estop_compile "single --no-run exit=0; estop/probe binaries reused by 
 # 随后挂流 + PCM 占满。三腿登记后写 loads-active.json 并保持，等紧急停止测试完成后收尾写 loads-done.json。
 # 2026-11-14 定向复测轮（执行书 §五）：驱动体提取为共享源文件 .tmp/stage3/four-loads-driver.py，
 # 与 exp2-window.sh 单一事实源（两份驱动副本漂移会使定向窗口证据对 exp2 失效）。提取在容器内完成，
-# heredoc 体与共享文件 sha256 逐字节一致（f9c83894ecb95f4d048507d1e83a0aad57f8feb3778b153d2efaca91dedec136）；
+# 提取时点驱动 sha256 为 f9c83894…（历史值）；现行驱动为观测修订版 2c121023…（设计书 §7.1），运行时身份以下方 EXPECTED_DRIVER_SHA 实测为准；
 # 每次执行把实际驱动 sha 记入判据日志，负载语义未变（§十一：判据与负载生成规则未改，无需重跑历史实验）。
-EXPECTED_DRIVER_SHA=f9c83894ecb95f4d048507d1e83a0aad57f8feb3778b153d2efaca91dedec136
+EXPECTED_DRIVER_SHA=2c12102330250a32d135b63f3a39f14ead815161558fdf8c07695d7c26d958a0  # 观测修订版（设计书 §7.1）：+取消应答记录，取消语义不变
 cp "$WORKSPACE/.tmp/stage3/four-loads-driver.py" "$SCRATCH/four-loads-driver.py" \
   || die four_loads_driver_shared "driver copy from shared source failed"
 DRIVER_SHA=$(sha256sum "$SCRATCH/four-loads-driver.py" | awk '{print $1}')

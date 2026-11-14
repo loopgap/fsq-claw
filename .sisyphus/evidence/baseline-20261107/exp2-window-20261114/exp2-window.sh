@@ -3,6 +3,8 @@
 # 范围（§十一"实验二独立见证探针"行）：只含四负载与停止的最小定向复测，不含 72 分钟全流程，
 # 不含 robotd/api47/计时判据（其历史通过证据保留原样，本脚本不复测）。
 # 依据：.tmp/stage3/plan-20261114-审计执行书.md §五（四负载独立观测+共同窗口）。
+# 2026-11-14 诊断轮（并发工作流设计书 §7.1）：驱动加取消应答记录（取消语义不变）；
+# 本轮证据目录 EVID=exp2-window-diag（新 run 新身份，LAW 8 双侧归档）。
 # 与 exp2-api47.sh 的关系：共用同一驱动源文件 .tmp/stage3/four-loads-driver.py（单一事实源）；
 # 紧急停止三组判据命令与 exp2 逐字一致。本脚本新增"运行时侧独立观测"——驱动声明（loads-active.json）
 # 之外，从三个通道独立取证：
@@ -27,7 +29,7 @@
 set -u
 
 WORKSPACE=/workspace
-EVID=/evidence/exp2-window
+EVID=/evidence/exp2-window-fix1
 SCRATCH=/tmp/exp2-window
 CLAW_TARGET=/build-target
 EXPECTED_LOCK_SHA=1e02344108241979d1b6485967574ed7d4e5f6343477aa65af34d02d4c6947c7  # fsq-claw 冻结锁（与 exp2 一致）
@@ -172,7 +174,7 @@ pass claw_estop_compile "cargo test --no-run exit=0; executables taken from comp
 } > "$EVID/test-binary-sha256.txt"
 
 # 共享驱动落盘（单一事实源；执行身份 sha 记入判据日志）。
-EXPECTED_DRIVER_SHA=f9c83894ecb95f4d048507d1e83a0aad57f8feb3778b153d2efaca91dedec136
+EXPECTED_DRIVER_SHA=2c12102330250a32d135b63f3a39f14ead815161558fdf8c07695d7c26d958a0  # 观测修订版（设计书 §7.1）：+取消应答/资源/快照记录，取消语义不变
 cp "$WORKSPACE/.tmp/stage3/four-loads-driver.py" "$SCRATCH/four-loads-driver.py" \
   || die four_loads_driver_shared "driver copy from shared source failed"
 DRIVER_SHA=$(sha256sum "$SCRATCH/four-loads-driver.py" | awk '{print $1}')
@@ -187,6 +189,7 @@ data_root, out_path, stop_path = sys.argv[1], sys.argv[2], sys.argv[3]
 def one_tick():
     rec = {"ts": int(time.time()), "wal": None, "db": None, "shm": None,
            "sse_in_progress": None, "sse_states": None, "write_rows": None,
+           "events_sse_count": None,
            "ledger_in_flight_mem": None, "ledger_pending_main": None, "err": None}
     try:
         for key, name in (("db", "memory.sqlite3"), ("wal", "memory.sqlite3-wal"),
@@ -205,6 +208,8 @@ def one_tick():
                 rec["sse_in_progress"] = sum(1 for r in sse if r[1] == "in_progress")
                 rec["sse_states"] = {r[0]: r[1] for r in sse}
                 rec["write_rows"] = {r[0]: r[1] for r in rows if r[0].startswith("load-write-")}
+                rec["events_sse_count"] = con.execute(
+                    "SELECT COUNT(*) FROM runtime_events WHERE request_id LIKE 'load-sse-%'").fetchone()[0]
             finally:
                 con.close()
         led = os.path.join(data_root, "runtime", ".claw-storage-ledger.json")
@@ -229,10 +234,11 @@ with open(out_path, "a") as out:
     out.flush()
 PYEOF
 
-# 探针测试根（与 exp2 同布局）：temp_root=<探针 cwd>/.tmp 必须已存在；清三类哨兵防残留伪造。
+# 探针测试根（与 exp2 同布局）：temp_root=<探针 cwd>/.tmp 必须已存在；清四类哨兵防残留伪造
+# （cancel-observations.json 为诊断轮新增——复审[3]：长驻容器 /tmp 跨 run 共享，不清会被证据保全收录旧 run 残留）。
 rm -rf "$SCRATCH/.tmp"
 mkdir -p "$SCRATCH/.tmp"
-rm -f "$SCRATCH/loads-active.json" "$SCRATCH/loads-done.json" "$SCRATCH/loads-stop"
+rm -f "$SCRATCH/loads-active.json" "$SCRATCH/loads-done.json" "$SCRATCH/loads-stop" "$SCRATCH/cancel-observations.json"
 
 OBSERVER_STOP="$SCRATCH/observer-stop"
 rm -f "$OBSERVER_STOP"
@@ -460,7 +466,7 @@ FLOOR_BREACHES=$(awk '$2 <= 16 {c++} END {print c+0}' "$FLOOR_LOG")
 {
   printf 'script_version=exp2-window.sh+20261114 (targeted four-load common window)\n'
   printf 'copy_time_utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  for f in loads-active.json loads-done.json; do
+  for f in loads-active.json loads-done.json cancel-observations.json; do
     if [ -f "$SCRATCH/$f" ]; then
       if cp "$SCRATCH/$f" "$EVID/$f"; then
         printf '%s_source_sha256=%s\n' "$f" "$(sha256sum "$SCRATCH/$f" | awk '{print $1}')"
@@ -481,6 +487,19 @@ FLOOR_BREACHES=$(awk '$2 <= 16 {c++} END {print c+0}' "$FLOOR_LOG")
   fi
   for lg in "$SCRATCH/.tmp/actor/logs/"*.jsonl; do
     [ -f "$lg" ] && cp "$lg" "$EVID/actor-$(basename "$lg")"
+  done
+  # 挂流请求终态与取消事件的持久证据（设计书 §7.1）：db+wal+shm 三件套成组复制，副本上可恢复读取。
+  mkdir -p "$EVID/db-final"
+  for dbf in memory.sqlite3 memory.sqlite3-wal memory.sqlite3-shm; do
+    if [ -f "$SCRATCH/.tmp/actor/$dbf" ]; then
+      if cp "$SCRATCH/.tmp/actor/$dbf" "$EVID/db-final/$dbf"; then
+        printf '%s copied sha256=%s\n' "$dbf" "$(sha256sum "$EVID/db-final/$dbf" | awk '{print $1}')"
+      else
+        printf '%s: COPY FAILED (registered honestly, not faked)\n' "$dbf"
+      fi
+    else
+      printf '%s: MISSING (registered honestly, not faked)\n' "$dbf"
+    fi
   done
 } > "$EVID/loads-evidence.txt" 2>&1
 sha256sum "$EVID/window-observations.jsonl" "$EVID/window-verdict.json" \

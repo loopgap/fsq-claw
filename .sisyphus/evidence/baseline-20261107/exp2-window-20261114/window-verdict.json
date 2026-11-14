@@ -1,23 +1,24 @@
 {
- "window_common_pre_estop": true,
+ "window_common_pre_estop": false,
  "window_common_post_estop": true,
  "sse_all_terminal": false,
  "detail": {
   "ticks_total": 15,
-  "ticks_clean": 15,
-  "wal_first_tick": 1223672,
-  "wal_max": 3683312,
-  "write_completed_rows_seen": 2,
+  "ticks_clean": 14,
+  "wal_first_tick": 1322552,
+  "wal_max": 3732752,
+  "write_completed_rows_seen": 1,
   "write_rows_example": {
    "load-write-1": "completed",
-   "load-write-2": "completed"
+   "load-write-2": "completed",
+   "load-write-3": "in_progress"
   },
   "wal_shrink_detected": false,
-  "wal_growth_at_pre_bytes": 2377240,
-  "wal_growth_total_bytes": 2459640,
-  "pre_tick": {
-   "ts": 1794651674,
-   "wal": 3600912,
+  "wal_growth_at_pre_bytes": null,
+  "wal_growth_total_bytes": 2410200,
+  "post_tick": {
+   "ts": 1794663991,
+   "wal": 3617392,
    "db": 4096,
    "shm": 32768,
    "sse_in_progress": 2,
@@ -29,32 +30,15 @@
     "load-write-8": "completed",
     "load-write-9": "completed"
    },
+   "events_sse_count": 4,
    "ledger_in_flight_mem": 0,
    "ledger_pending_main": 3399032,
    "err": null
   },
-  "post_tick": {
-   "ts": 1794651680,
-   "wal": 3683312,
-   "db": 4096,
-   "shm": 32768,
-   "sse_in_progress": 2,
-   "sse_states": {
-    "load-sse-0": "in_progress",
-    "load-sse-1": "in_progress"
-   },
-   "write_rows": {
-    "load-write-8": "completed",
-    "load-write-9": "completed"
-   },
-   "ledger_in_flight_mem": 2097152,
-   "ledger_pending_main": 3399032,
-   "err": null
-  },
-  "ledger_in_flight_peak": 2097152,
-  "ledger_pending_main_last": 3399032,
+  "ledger_in_flight_peak": 0,
+  "ledger_pending_main_last": 3720392,
   "sse_terminal_states": {
-   "load-sse-0": "in_progress",
+   "load-sse-0": "cancelled",
    "load-sse-1": "in_progress"
   },
   "sse_settle_wait_seconds": 10.1,
