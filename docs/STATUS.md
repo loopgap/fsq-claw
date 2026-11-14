@@ -6,16 +6,31 @@
 
 - 当前证据 = `.sisyphus/evidence/` 中 `runStartedUtc` 最新的 `quality-check-*.json`；`stage` 字段决定它覆盖的阶段范围，partial stage 不是全量证据。
 - 报告的 `repository.commit` / `repository.dirty` / `repository.cleanStateStable` 决定它能证明什么。`dirty=true` 或 `cleanStateStable=false` 的报告只能作为历史上下文。
-- 当前 HEAD 上不存在干净树的完整报告，因此本文件不引用、也不得推出任何 `VERIFIED` 结论。
+- 当前最新干净树全量报告绑定 `abf1c46`（`dirty=false`、`cleanStateStable=true`），其 `status=VERIFIED` 只对 `abf1c46` 有效；其后至 HEAD `ae98bdc` 的提交只追加证据登记与文档，不改 `crates/` 源码。引用该报告结论时必须连带这一绑定关系，不得把它当作任意后续提交的同 HEAD 证据。
 - 历史基线提交（如 `732ed08`）的提交记录中列出的"已知偏差"只描述**该提交自身**的状态；已被后续提交修复的偏差必须按后续提交的代码与测试判断，不得据历史提交记录推断当前仍有该偏差。
 
 ## 当前结论
 
 当前候选采用 Rust 生产后端与 Python 实验、回放和验证层；Go 网关的对照记录保留在历史证据中，候选源码已改为可选 Rust 网关。Microduck 生产宿主只开放健康读取，接管与动作恢复使用固定官方 API 47 的 FakeIo，默认不连接真实设备。
 
-本批在修复 SQLite 依赖、请求与图库的保留、备份恢复和仿真接管，补充官方 Face Board V1 文件系统的 ARM64 兼容检查、分段计时及首次部署示例。前批执行登记和实际结果在 `.sisyphus/evidence/core-repair-20261105/`；本轮共享预算、恢复与易用性增量的证据在 `.sisyphus/evidence/shared-budget-20261105/`，重构范围见 [现有方案](specs/2026-11-05-rust-backend-python-validation.md)。该目录的最终摘要应与源码清单、锁和产物哈希一起核对，不能用预构建或旧失败记录代替最终结果。
+已收口批次按时间序：任务书（2026-11-13）动作 1 能力审计收口（`513ca19`，attest4 干净树 VERIFIED 100.0）；唯一优先修复把 100 请求存储预约缺陷定位到行并落地（`6c233c3`），反例 `storage_reservation_accumulation` 红转绿。容器复跑（2026-11-13）期间修复两处 cfg(unix) 宿主编译盲区（`484379d`、`9ea10e1`），复跑收口登记实验一 14/14、实验二 15/15、实验三 12 PASS + step5 BLOCKED、实验四 load600 决定性判据转绿（`27d1e28`）。执行书（2026-11-14）完成门禁证据身份链修复、实验脚本最小修正与独立交叉审计（attest6 绑定 `46ef279` 干净树 VERIFIED 100.0）。实验二定向四负载共同窗口复测达成满载紧急停止三组全绿，同时发现取消终态缺陷（`405a79a`）。取消链路诊断修复重测（2026-11-14）以 `abf1c46` 修复取消回执与持久化合同矛盾，`ae98bdc` 登记 ok_but_not_persisted 裁决、三轮迭代修复与 fix1 双实验重测独立核验全链。`abf1c46` 之后没有 `crates/` 源码改动。
 
-工作树含未提交和未跟踪候选，当前不能标记 `VERIFIED`。官方 rootfs 与用户态仿真只证明功能和 ABI，RK3566 的物理周期、温度、媒体并发和停止结果仍须设备实测。Web 和手机端当前交付协议，界面开发继续延后。
+最新干净树全量严格门禁绑定 `abf1c46`：即 `.sisyphus/evidence/` 中 `runStartedUtc` 最新的 `quality-check-*.json`（宿主 MSVC，exit 0 通过）；其前两次门禁尝试分别被 fmt-check 与一个并行负载下的测试偶发拦下，均已按判别式处置并登记。当前 HEAD `ae98bdc`（main）在该门禁之后仅追加证据登记与文档。
+
+取消回执契约（`abf1c46` 新语义）：`RuntimeFacade::cancel` 的 Ok 回复意味着强制 Cancelling/Cancelled 投影已持久化——cancel_control 在取消 worker 释放生命周期门后有界等待，共享 10 秒截止；超时或投影被事件 worker 丢弃时如实返回 Err，并附带 pending_events/event_failed/worker_stop 诊断字段。已知例外：重复取消的早接受路径（cancel_run 的 control.cancelled 标志）不经等待直接 Ok——HEAD 既有语义，已登记。
+
+开放工作包与挂账项见"当前明确缺口"，长测准入现状见下节。官方 rootfs 与用户态仿真只证明功能和 ABI，RK3566 的物理周期、温度、媒体并发和停止结果仍须设备实测。Web 和手机端当前交付协议，界面开发继续延后。
+
+## 长测准入现状（阶段四前置）
+
+- 源码门禁绿：绑定 `abf1c46` 的最新干净树全量严格门禁通过。
+- 100 请求存储绿：`6c233c3` 修复后反例红转绿。
+- 600 请求绿：load600 决定性判据绿。注记：该轮冻结 ELF 为 2026-11-13 构建（仅含 `6c233c3`），不含 `abf1c46`；load600 无取消流量，绿结论不受影响，标签须待实验三重建冻结二进制后重贴。
+- ARM64 完整宿主：step5 = BLOCKED。
+- Linux 资源隔离：BLOCKED——当前 Docker 容器无 cgroup v2 控制器委派，须迁移 Linux VM/原生机。
+- 实验二：满载紧急停止共同窗口与停止组达成；取消修复后 sse-0 终态落库已证实；sse-1 快速失败分支 undetermined 挂账。
+- 调度与看护：待执行。
+- 授权点 2（24 小时挂机长测启动时机）等待用户确认。
 
 ## 当前质量证据与体积规则
 
@@ -63,7 +78,7 @@ root-hygiene 的安全清单与 [`docs/DEV.md`](DEV.md) 保持一致：canonical
 - GUI Worktree 仍是独立的只读文件系统 projection；其写操作未授权时返回明确拒绝，不持有 RuntimeServices 事实副本。
 - 归档快照仍主要依托 session archive/checkpoint；thread tombstone、摘要、audit 引用和最小恢复清单的独立 schema 尚未完成。
 - 关闭流程已有 quiesce、lease drain、取消和 services flush；shutdown 期间的 ACK 语义已实现（`crates/claw-runtime/src/facade.rs` 计算 `ack_required`、持久化并写回 snapshot），且 `crates/claw-runtime/tests/runtime_services.rs` 的跨进程测试覆盖 `RecoveryRequired` run 的重建、以及 resume 对 recovery run 必须被拒绝。仍缺端到端覆盖的是 GUI 侧的 shutdown projection —— 目前没有对应的 GUI 测试。独立 recovery manifest schema 尚不存在（全仓无该符号）；不确定副作用当前由 graph action record 的 `Uncertain` phase 与 `pending_action` 承载。
-- evidence 目录中标记为 `VERIFIED` 的本地报告仅是其各自绑定提交的历史证据；当前修改尚未在同一干净 HEAD 上重跑完整门禁，仍不能据此宣称外部发布、签名、SBOM、NSIS smoke、WebView2 原生运行时验证或 HIL 完成。
+- evidence 目录中标记为 `VERIFIED` 的本地报告仅是其各自绑定提交的历史证据；最新干净树全量门禁绑定 `abf1c46`（见上文），仍不能据此宣称外部发布、签名、SBOM、NSIS smoke、WebView2 原生运行时验证或 HIL 完成。
 - 真实 Provider、原生 Tauri event bridge 的人工交互、屏幕阅读器、对比度人工审查和硬件 HIL 仍需独立证据，不能由静态 UI scorecard 或启动烟测代替。
 - 分层记忆和自进化候选当前复用既有 Memory API 与 metadata 标签；程序性候选的人工审核、批准后 skill 发布和跨会话效果评估仍未形成独立 durable ledger。
 - Provider 已接通请求级文本、图片 URL 和图片 base64 的统一输入契约：OpenAI-compatible 与 Anthropic 映射两种图片格式，Ollama 仅接受 base64（远程 URL 明确 `Unavailable`）。输入会写入 durable request/checkpoint 并参与上下文预算；GUI composer 现在支持受限图片选择、8 张/8 MiB 预算校验、双语附件状态和 `start_multimodal_run` 事件链。真实厂商 endpoint 仍需独立 smoke/conformance 证据，wiremock 不能替代线上协议验证；structured output 与 Anthropic streaming tool calls 仍不可用。
@@ -71,6 +86,8 @@ root-hygiene 的安全清单与 [`docs/DEV.md`](DEV.md) 保持一致：canonical
 - 高风险治理当前已形成 proposal/review/apply ledger 与 fail-closed runtime path；源码、规则和通用 prompt 的自动候选生产者尚未接入独立生成器，默认仍只能由宿主显式创建提案。
 - TUI 新增 `:agent [id]` 选择下一次请求的 Agent 并通过 RuntimeFacade 校验；目前仍是轻量显式选择，不提供未经持久化配额与优先级的后台自动调度。
 - GUI 模型选择和 Agent 工具 profile 变更已接入原生确认、durable proposal 与 reviewer；Debug 面板提供待处理治理提案的批准/拒绝入口。**fingerprint apply 这一段尚未接通**：`apply_model_change` / `apply_agent_tool_profile` 已注册为 Tauri 命令，但没有任何宿主调用它们，且 durable 提案只存指纹、不存候选，因此当前治理链止于 `Approved`，任何已批准的提案都不会真正生效。
+- 取消链路开放工作包（登记在案，未修复）：满载 model_hold 窗口下 `GraphCommand::Cancel` 可能对被阻塞运行返回 Completed|Failed，取消 Err 从快速失败分支提前传播、已排队事件不落库——事件 worker 停转根因 undetermined（facade.rs 快速失败分支与取消 worker 交错，证据与修复指向已登记 `ae98bdc`）。
+- 实验四 load600 冻结 ELF 标签不实：冻结 ELF 为 2026-11-13 构建、仅含 `6c233c3`，不含 `abf1c46`；load600 绿结论不受影响，重贴条件见"长测准入现状"。
 
 ## 本轮运行时优化
 
@@ -101,7 +118,7 @@ root-hygiene 的安全清单与 [`docs/DEV.md`](DEV.md) 保持一致：canonical
 - targeted shell fail-closed 证据：`cargo test --locked -p claw-tools --features shell --lib test_windows_fail_closed_for_posix_injection_shapes` 通过；security anti-regression 证据：`cargo test --locked -p claw --test anti_regression_test security` 通过。
 - GUI `npm ci --ignore-scripts`、`npm run typecheck`、`npm run lint`、`npm test -- --run`、`npm run build`
 - `cargo test --locked -p claw-runtime --all-targets` 与 `cargo clippy -p claw-runtime --all-targets -- -D warnings`
-- 本轮 `cargo fmt --all -- --check`、`cargo check --locked --workspace --all-targets`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 与 `cargo test --locked --workspace` 曾通过；runtime facade/session、GUI store、Provider contract、audit chain 和 admission stress 的定向回归也曾通过。由于之后仍有脚本和文档修改，以上仅是局部基线，需在归属并清理工作树后重新生成同 HEAD 最终证据。
+- 本轮 `cargo fmt --all -- --check`、`cargo check --locked --workspace --all-targets`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 与 `cargo test --locked --workspace` 曾通过；runtime facade/session、GUI store、Provider contract、audit chain 和 admission stress 的定向回归也曾通过。以上是当时工作树未收口时的局部基线；此后已在干净树重跑全量严格门禁并绑定 `abf1c46`（见"当前结论"），当前证据以本文件头部解析规则所指的最新报告为准。
 - 历史 PASS 的 dirty-tree targeted `-RobotSimulation` run（报告时间戳 `2026-09-10T16:31:41Z`，HEAD `a43f1b76…`，dirty=true）已生成 `stress-test-20260910-163141537-85f66b876db74a82a6d9e34723237fe5.md`：8,448 条 mock transport 命令全部 `Applied`，普通/safety 峰值为 4/1，物理动作 256 次，permit 泄漏和 safety starvation 均为 0。evidence 目录中时间戳更新的 `stress-test-*.md` 为 `status: FAIL` 的负向运行，不构成更新的正面证据。该结果只证明 `ExecutionKernel → ToolRegistry → RobotTool → RobotController` 软件子路径；`simulation_host_latency_*` 不代表停止时间或 HIL。Busy/replay、GUI/store ring 和 SQLite token/raw-telemetry 仍由各自 targeted tests 证明，不合成延迟、容量或 HIL 数字。
 - 当前候选没有绑定同一提交的原生 Windows Tauri 启动/窗口交互证据；旧日志或静态 UI scorecard 不能替代该人工/原生证据。
 - 历史完整质量报告保存在 `.sisyphus/evidence/`，并绑定其各自执行时的 HEAD、锁文件 hash 和 dirty 状态；这些报告不覆盖后续提交的状态。新文档或代码变更后必须重新生成适用 evidence。
@@ -110,7 +127,8 @@ root-hygiene 的安全清单与 [`docs/DEV.md`](DEV.md) 保持一致：canonical
 
 ## 下一步
 
-1. 将未跟踪的生产源码（尤其 `crates/claw-providers/src/retry.rs`）归属并纳入同一提交，再在干净树上重跑严格门禁。
-2. 用户完成 dirty-tree 变更归属后，在同一干净 HEAD 重新运行严格门禁和 `-RobotSimulation`；当前 targeted run 不能替代 clean-tree 证据，也不能把宿主 mock 延迟解释为真实机器人性能。
-3. 为 durable `RecoveryRequired`/`Uncertain` run 增加 facade 级重启 control 重建与原始 run resume/cancel 证据，并将关闭 drain、ACK 和 recovery manifest 纳入集成测试。
-4. 在不自动删除用户数据的前提下，人工归档重复质量目录；运行压力和完整门禁时复用仓库外的共享 Cargo target，并先执行 evidence 容量预检，不记录动态 target 占用快照。
+1. 等待用户确认授权点 2（24 小时挂机长测启动时机）；确认后按"长测准入现状"推进阶段四。调度与看护项待执行；ARM64 完整宿主 step5 与 Linux 资源隔离两个 BLOCKED 项须先迁移到具备 cgroup v2 控制器委派的环境（Linux VM/原生机）。
+2. 定位并修复 sse-1 快速失败分支背后的事件 worker 停转根因（undetermined，见"当前明确缺口"）。
+3. 实验三重建冻结二进制后，重贴实验四 load600 的 ELF 标签（见"长测准入现状"注记）。
+4. 为 durable `RecoveryRequired`/`Uncertain` run 增加 facade 级重启 control 重建与原始 run resume/cancel 证据，并将关闭 drain、ACK 和 recovery manifest 纳入集成测试。
+5. 在不自动删除用户数据的前提下，人工归档重复质量目录；运行压力和完整门禁时复用仓库外的共享 Cargo target，并先执行 evidence 容量预检，不记录动态 target 占用快照。

@@ -214,6 +214,8 @@ Agent checkpoint schema v3 的关键字段包括 `trace_id`、消息、iteration
 
 CLI 在 stdout flush 后 ACK；TUI 在响应成为当前界面与上下文的规范状态后通过 facade 交付回执 ACK；GUI 在 facade 返回 durable completion 并由前端 store 安装 assistant 消息后 ACK，失败时保留响应并显示警告。遗留 `AgentPool::chat` 仍是兼容底层 API，不得由 presentation layer 绕过 facade 直接调用。相同 request id 在 ACK 前重试会返回缓存结果，新的 request id 表示新请求。
 
+managed-WAL 路径上 `cancel_run` 的 `Ok` 回执意味着强制 `Cancelling`/`Cancelled` 生命周期投影已持久化，而不是仅入队：取消 worker 结束并释放生命周期门后，facade 经 `RunControl.cancellation_persist_waiters` 等待每条强制投影的持久化完成信令（事件 worker 只在持久化成功后触发对应 oneshot），共享 10 秒截止（`CANCEL_DURABILITY_WAIT`）。等待超时，或事件 worker 丢弃投影（持久化失败、late-event 丢弃、worker 停转清队），都如实返回 `Err`，错误消息含 "durable projection did not settle"，前置 `tracing::error!` 附带 `pending_events`、`event_failed`、`worker_stop` 诊断字段。非 managed-WAL 路径不登记等待者，行为不变。重复取消的早接受路径（durable 记录已是 `Cancelled`，或内存 control 的取消标志已置位）直接返回 `Ok`，不断言在途工作已停止。强制投影持久化失败或事件 worker 停转时，运行进入显式恢复状态（既有补偿语义）；取消回执如实反映该结果，不宣称成功。
+
 ### 4.1 Host lifecycle
 
 `RuntimeFacade` 统一发布 `Running → Quiescing → Draining → Flushing → Closed`。进入 Quiescing 后拒绝新请求；活跃 run 保留原 lease；可安全取消的 run 发送原始 run cancel；不确定副作用只写入 recovery 状态。关闭前必须 flush final message、checkpoint、ACK、audit 和 recovery projection，不能通过 abort presentation task 冒充 durable cancel。
