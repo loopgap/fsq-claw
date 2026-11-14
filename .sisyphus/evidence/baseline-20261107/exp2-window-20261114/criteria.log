@@ -1,0 +1,13 @@
+PASS tmpfs_start_gate: /tmp free=660MiB > 100MiB
+PASS lockfile_identity: fsq-claw Cargo.lock matches frozen value
+PASS claw_estop_compile: cargo test --no-run exit=0; executables taken from compiler-artifact records (fresh fingerprint authoritative; no mtime guessing)
+four-loads-driver.py sha256: f9c83894ecb95f4d048507d1e83a0aad57f8feb3778b153d2efaca91dedec136
+PASS four_loads_active: driver declares all three legs registered (active=true: slow SSE + 10 acked writes + PCM queue full); estop group starts under load
+PASS estop_not_queued: robot_simulation_stress metrics: safety_starvation=0
+PASS estop_latch_order: 4 estop ordering tests passed
+PASS lease_epoch_increment: epoch mismatch/zero-epoch rejection tests passed
+PASS driver_exit_clean: four-loads-driver exit=0
+PASS loads_done_recorded: loads-done.json written by driver
+PASS window_common_pre_estop: pre-estop facts: sse in_progress=2 (runtime_requests) + write completed rows + WAL growth ≥1 page
+PASS window_common_post_estop: tick within estop interval: loads still held (sse in_progress=2)
+RED loads_release_terminal: sse requests not all terminal after release (see window-verdict.json sse_terminal_states)

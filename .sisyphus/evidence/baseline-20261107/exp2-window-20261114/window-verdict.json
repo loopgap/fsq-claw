@@ -1,0 +1,84 @@
+{
+ "window_common_pre_estop": true,
+ "window_common_post_estop": true,
+ "sse_all_terminal": false,
+ "detail": {
+  "ticks_total": 15,
+  "ticks_clean": 15,
+  "wal_first_tick": 1223672,
+  "wal_max": 3683312,
+  "write_completed_rows_seen": 2,
+  "write_rows_example": {
+   "load-write-1": "completed",
+   "load-write-2": "completed"
+  },
+  "wal_shrink_detected": false,
+  "wal_growth_at_pre_bytes": 2377240,
+  "wal_growth_total_bytes": 2459640,
+  "pre_tick": {
+   "ts": 1794651674,
+   "wal": 3600912,
+   "db": 4096,
+   "shm": 32768,
+   "sse_in_progress": 2,
+   "sse_states": {
+    "load-sse-0": "in_progress",
+    "load-sse-1": "in_progress"
+   },
+   "write_rows": {
+    "load-write-8": "completed",
+    "load-write-9": "completed"
+   },
+   "ledger_in_flight_mem": 0,
+   "ledger_pending_main": 3399032,
+   "err": null
+  },
+  "post_tick": {
+   "ts": 1794651680,
+   "wal": 3683312,
+   "db": 4096,
+   "shm": 32768,
+   "sse_in_progress": 2,
+   "sse_states": {
+    "load-sse-0": "in_progress",
+    "load-sse-1": "in_progress"
+   },
+   "write_rows": {
+    "load-write-8": "completed",
+    "load-write-9": "completed"
+   },
+   "ledger_in_flight_mem": 2097152,
+   "ledger_pending_main": 3399032,
+   "err": null
+  },
+  "ledger_in_flight_peak": 2097152,
+  "ledger_pending_main_last": 3399032,
+  "sse_terminal_states": {
+   "load-sse-0": "in_progress",
+   "load-sse-1": "in_progress"
+  },
+  "sse_settle_wait_seconds": 10.1,
+  "sse_final_read_mode": "ro",
+  "loads-active.json": {
+   "slow_sse_registered": true,
+   "writes_acked": 10,
+   "pcm_full_rejected": 1,
+   "errors": [],
+   "active": true
+  },
+  "loads-done.json": {
+   "slow_sse_registered": true,
+   "writes_acked": 10,
+   "pcm_full_rejected": 1,
+   "errors": [
+    "voice_finish rejected (队列满时的预期路径之一)"
+   ],
+   "active": true,
+   "loads": "done"
+  }
+ },
+ "notes": [
+  "writes settled in held=false phase (pre-hold); writes during model hold cannot settle (approved semantic, resource_probe model calls block) — not claimed concurrent",
+  "PCM leg: no runtime-side persistent queue-depth channel in this build; driver declaration + storage-ledger in-flight series recorded as corroboration; in-process live channel exists (resource_probe voice_status op) but the frozen shared driver cannot be extended this round"
+ ]
+}

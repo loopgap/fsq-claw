@@ -1,0 +1,7 @@
+COMPILE_START=1794651652
+selection=cargo-message-format-json (executive-plan §四; mtime heuristics retired after attempt-2 false-red)
+pick_tests={"bins": {"robot_controller": "/build-target/debug/deps/robot_controller-7aebd41ce1afc592", "robot_brain": "/build-target/debug/deps/robot_brain-5e530868ccb4dda5"}, "fresh": {"robot_controller": true, "robot_brain": true}, "missing": []}
+pick_probe={"bins": {"resource_probe": "/build-target/debug/examples/resource_probe"}, "fresh": {"resource_probe": true}, "missing": []}
+c1e1d67a5b9f7720a4642fea09122210b8881a49437909a845de3e68755cfe6b  /build-target/debug/deps/robot_brain-5e530868ccb4dda5
+3faccdc0090835b71e0147ef23c6d7c9ea60712cbfa4fce04ed8e29ad45fbda9  /build-target/debug/deps/robot_controller-7aebd41ce1afc592
+e8027f7be5cf853afda2176739fb0e7fa0ef253135ab1b403c4b09fb4683dce3  /build-target/debug/examples/resource_probe
