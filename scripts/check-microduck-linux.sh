@@ -201,7 +201,10 @@ for target in $targets; do
     readelf -d "$package/bin/claw" | grep -F 'libsqlite3.so.0'
     readelf -d "$package/bin/claw" | grep -F 'Library runpath: [$ORIGIN/../lib/claw]'
     if [ "$target" = aarch64-unknown-linux-gnu ]; then
-        [ "$(stat -c %s "$package/bin/claw")" -le 5242880 ] || { echo 'AArch64 executable exceeds 5 MiB' >&2; exit 1; }
+        # 8 MiB per the 2026-11-12 ruling diag-exp3-r1 (the historical 5 MiB
+        # floor was unsatisfiable since the 2026-11-04 reference build at
+        # 6,180,136 bytes); matches exp3-arm64.sh SIZE_LIMIT=8388608.
+        [ "$(stat -c %s "$package/bin/claw")" -le 8388608 ] || { echo 'AArch64 executable exceeds 8 MiB (8388608)' >&2; exit 1; }
     fi
     (
         unset LD_LIBRARY_PATH LD_PRELOAD

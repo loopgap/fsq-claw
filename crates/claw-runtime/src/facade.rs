@@ -10175,6 +10175,71 @@ mod configured_model_tests {
         // That settlement race is registered as its own 2026-11-15 finding.
     }
 
+    /// Deterministic negative for the registered lease-settlement race: the
+    /// cancel machinery completes first (both mandatory projections durable,
+    /// the event worker hits its terminal stop and removes the control) and
+    /// only then does the parked provider return. The agent worker must still
+    /// settle afterwards and release its controller lease, so the shutdown
+    /// lease drain finishes. Red = the drain times out with an unreleased
+    /// lease (2026-11-15 execution book §6: only this registered race may be
+    /// re-opened on the cancel path).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_terminal_stop_then_provider_release_still_shuts_down_cleanly() {
+        let (facade, _services, _directory, control, chat_release, _calls) =
+            test_facade_with_parked_agent().await;
+        let run_id = control.run_id.clone();
+
+        // The full cancel machinery runs while the provider is parked: the
+        // worker persists Cancelling + Cancelled and stops on the terminal
+        // event, removing the control.
+        let reply = timeout(
+            Duration::from_secs(15),
+            facade.cancel(&run_id, "lease settlement race"),
+        )
+        .await
+        .expect("the cancel reply must stay bounded");
+        assert!(
+            reply.is_ok(),
+            "the cancel machinery must complete on the healthy stream, got {reply:?}"
+        );
+        // The oneshot fires at persist success, the terminal stop latches a
+        // few statements later — poll briefly instead of asserting inline.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if control.worker_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the terminal Cancelled event must have stopped the event worker");
+
+        // Only now does the parked provider return; the run task observes the
+        // cancelled checkpoint and the agent worker must settle afterwards.
+        release_test_provider(&control, &chat_release, true).await;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if control.agent_done_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect(
+            "the agent worker must settle after the provider returns (lease holder diagnosis \
+             if this times out: agent_done={}, worker_done={}, event_failed={}, pending_events={})",
+        );
+        // Release the test's control Arc so the only remaining lease holder
+        // can be the runtime itself (the 9814 pattern).
+        drop(control);
+        timeout(Duration::from_secs(30), facade.shutdown())
+            .await
+            .expect("shutdown must stay bounded")
+            .expect("shutdown must drain every lease after the cancel settles");
+    }
+
     /// Repeating an accepted cancellation must not assert a success the first
     /// attempt has not earned: while the first cancel's mandatory projection
     /// is still blocked, a second cancel may either report the honest

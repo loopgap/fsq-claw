@@ -6,7 +6,7 @@
 
 - 当前证据 = `.sisyphus/evidence/` 中 `runStartedUtc` 最新的 `quality-check-*.json`；`stage` 字段决定它覆盖的阶段范围，partial stage 不是全量证据。
 - 报告的 `repository.commit` / `repository.dirty` / `repository.cleanStateStable` 决定它能证明什么。`dirty=true` 或 `cleanStateStable=false` 的报告只能作为历史上下文。
-- 当前最新干净树全量报告绑定 `abf1c46`（`dirty=false`、`cleanStateStable=true`），其 `status=VERIFIED` 只对 `abf1c46` 有效；其后至 HEAD `ae98bdc` 的提交只追加证据登记与文档，不改 `crates/` 源码。引用该报告结论时必须连带这一绑定关系，不得把它当作任意后续提交的同 HEAD 证据。
+- 当前最新干净树全量报告绑定 `89c780e`（`dirty=false`、`cleanStateStable=true`、VERIFIED 100.0），其 `status=VERIFIED` 只对 `89c780e` 有效；其 `crates/` 源码差异止于 `6aee472`+`89c780e`（取消链路收口，见"当前结论"）。引用该报告结论时必须连带这一绑定关系，不得把它当作任意后续提交的同 HEAD 证据。`abf1c46`/`ae98bdc` 时代的报告为各自绑定提交的历史证据。
 - 历史基线提交（如 `732ed08`）的提交记录中列出的"已知偏差"只描述**该提交自身**的状态；已被后续提交修复的偏差必须按后续提交的代码与测试判断，不得据历史提交记录推断当前仍有该偏差。
 
 ## 当前结论
@@ -78,7 +78,7 @@ root-hygiene 的安全清单与 [`docs/DEV.md`](DEV.md) 保持一致：canonical
 - GUI Worktree 仍是独立的只读文件系统 projection；其写操作未授权时返回明确拒绝，不持有 RuntimeServices 事实副本。
 - 归档快照仍主要依托 session archive/checkpoint；thread tombstone、摘要、audit 引用和最小恢复清单的独立 schema 尚未完成。
 - 关闭流程已有 quiesce、lease drain、取消和 services flush；shutdown 期间的 ACK 语义已实现（`crates/claw-runtime/src/facade.rs` 计算 `ack_required`、持久化并写回 snapshot），且 `crates/claw-runtime/tests/runtime_services.rs` 的跨进程测试覆盖 `RecoveryRequired` run 的重建、以及 resume 对 recovery run 必须被拒绝。仍缺端到端覆盖的是 GUI 侧的 shutdown projection —— 目前没有对应的 GUI 测试。独立 recovery manifest schema 尚不存在（全仓无该符号）；不确定副作用当前由 graph action record 的 `Uncertain` phase 与 `pending_action` 承载。
-- evidence 目录中标记为 `VERIFIED` 的本地报告仅是其各自绑定提交的历史证据；最新干净树全量门禁绑定 `abf1c46`（见上文），仍不能据此宣称外部发布、签名、SBOM、NSIS smoke、WebView2 原生运行时验证或 HIL 完成。
+- evidence 目录中标记为 `VERIFIED` 的本地报告仅是其各自绑定提交的历史证据；最新干净树全量门禁绑定 `89c780e`（见上文），仍不能据此宣称外部发布、签名、SBOM、NSIS smoke、WebView2 原生运行时验证或 HIL 完成。最新 VERIFIED 报告的分项事实（2026-11-15 复算）：2 个 Fail 均为 `Required=false` 的 hardware 契约步（microduck-health/microduck-action-recovery，unix-only 测试在 Windows 编译为 0 tests，属设备/服务器发布范围而非 Rust 回归）；6 个 NotRun 均为 `Required=false` 的 quick/core 步（`all` 阶段序不含 quick/core，其内容已被 workspace 段覆盖）；两者均不影响 VERIFIED 判定，但发布声明必须分项表述，不得以总分替代。
 - 真实 Provider、原生 Tauri event bridge 的人工交互、屏幕阅读器、对比度人工审查和硬件 HIL 仍需独立证据，不能由静态 UI scorecard 或启动烟测代替。
 - 分层记忆和自进化候选当前复用既有 Memory API 与 metadata 标签；程序性候选的人工审核、批准后 skill 发布和跨会话效果评估仍未形成独立 durable ledger。
 - Provider 已接通请求级文本、图片 URL 和图片 base64 的统一输入契约：OpenAI-compatible 与 Anthropic 映射两种图片格式，Ollama 仅接受 base64（远程 URL 明确 `Unavailable`）。输入会写入 durable request/checkpoint 并参与上下文预算；GUI composer 现在支持受限图片选择、8 张/8 MiB 预算校验、双语附件状态和 `start_multimodal_run` 事件链。真实厂商 endpoint 仍需独立 smoke/conformance 证据，wiremock 不能替代线上协议验证；structured output 与 Anthropic streaming tool calls 仍不可用。
@@ -118,7 +118,7 @@ root-hygiene 的安全清单与 [`docs/DEV.md`](DEV.md) 保持一致：canonical
 - targeted shell fail-closed 证据：`cargo test --locked -p claw-tools --features shell --lib test_windows_fail_closed_for_posix_injection_shapes` 通过；security anti-regression 证据：`cargo test --locked -p claw --test anti_regression_test security` 通过。
 - GUI `npm ci --ignore-scripts`、`npm run typecheck`、`npm run lint`、`npm test -- --run`、`npm run build`
 - `cargo test --locked -p claw-runtime --all-targets` 与 `cargo clippy -p claw-runtime --all-targets -- -D warnings`
-- 本轮 `cargo fmt --all -- --check`、`cargo check --locked --workspace --all-targets`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 与 `cargo test --locked --workspace` 曾通过；runtime facade/session、GUI store、Provider contract、audit chain 和 admission stress 的定向回归也曾通过。以上是当时工作树未收口时的局部基线；此后已在干净树重跑全量严格门禁并绑定 `abf1c46`（见"当前结论"），当前证据以本文件头部解析规则所指的最新报告为准。
+- 本轮 `cargo fmt --all -- --check`、`cargo check --locked --workspace --all-targets`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 与 `cargo test --locked --workspace` 曾通过；runtime facade/session、GUI store、Provider contract、audit chain 和 admission stress 的定向回归也曾通过。以上是当时工作树未收口时的局部基线；此后已在干净树重跑全量严格门禁（最新绑定 `89c780e`，见"当前结论"），当前证据以本文件头部解析规则所指的最新报告为准。
 - 历史 PASS 的 dirty-tree targeted `-RobotSimulation` run（报告时间戳 `2026-09-10T16:31:41Z`，HEAD `a43f1b76…`，dirty=true）已生成 `stress-test-20260910-163141537-85f66b876db74a82a6d9e34723237fe5.md`：8,448 条 mock transport 命令全部 `Applied`，普通/safety 峰值为 4/1，物理动作 256 次，permit 泄漏和 safety starvation 均为 0。evidence 目录中时间戳更新的 `stress-test-*.md` 为 `status: FAIL` 的负向运行，不构成更新的正面证据。该结果只证明 `ExecutionKernel → ToolRegistry → RobotTool → RobotController` 软件子路径；`simulation_host_latency_*` 不代表停止时间或 HIL。Busy/replay、GUI/store ring 和 SQLite token/raw-telemetry 仍由各自 targeted tests 证明，不合成延迟、容量或 HIL 数字。
 - 当前候选没有绑定同一提交的原生 Windows Tauri 启动/窗口交互证据；旧日志或静态 UI scorecard 不能替代该人工/原生证据。
 - 历史完整质量报告保存在 `.sisyphus/evidence/`，并绑定其各自执行时的 HEAD、锁文件 hash 和 dirty 状态；这些报告不覆盖后续提交的状态。新文档或代码变更后必须重新生成适用 evidence。

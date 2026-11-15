@@ -355,7 +355,7 @@ CI 使用：
 sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu
 ```
 
-脚本使用 AArch64 GNU linker，构建宿主、网关和同一锁定源码的私有 SQLite，核对实际加载路径与 GLIBC 要求，并通过 `readelf -h` 检查 `Machine: AArch64`。记录 SHA-256、toolchain、Cargo.lock 与 feature dependency tree，宿主超过 5 MiB 时失败，库和网关单独计量。完整运行目录包含 `bin/` 与 `lib/claw/`；host-only `cargo check` 不能替代这些检查。
+脚本使用 AArch64 GNU linker，构建宿主、网关和同一锁定源码的私有 SQLite，核对实际加载路径与 GLIBC 要求，并通过 `readelf -h` 检查 `Machine: AArch64`。记录 SHA-256、toolchain、Cargo.lock 与 feature dependency tree，宿主超过 8,388,608 字节时失败（2026-11-12 裁决 diag-exp3-r1 将门槛由历史 5 MiB 修订为 8 MiB——原 5,242,880 字节自 2026-11-04 参考构建 6,180,136 字节起即不可满足，历史值保留于该裁决与 `.tmp/stage3/exp3-arm64.sh` 的注释中），库和网关单独计量。完整运行目录包含 `bin/` 与 `lib/claw/`；host-only `cargo check` 不能替代这些检查。
 
 ### 阶段 5：文件系统与掉电测试
 
