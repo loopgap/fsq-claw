@@ -3647,105 +3647,35 @@ impl RuntimeFacade {
         let task = tokio::spawn(async move {
             let _pending = pending;
             let result = std::panic::AssertUnwindSafe(async {
-                let session = services.session_manager();
-                let maintenance = session
-                    .try_ack_maintenance()
-                    .await
-                    .map_err(ManagedAckError::Rejected)?;
-                let record = session
-                    .get_request_by_run(RUNTIME_NAMESPACE, &owned_run_id)
-                    .await
-                    .map_err(ManagedAckError::Rejected)?
-                    .ok_or_else(|| ManagedAckError::RunNotFound(owned_run_id.clone()))?;
-                if !matches!(
-                    record.lifecycle_state,
-                    RunLifecycleState::CompletedPendingAck | RunLifecycleState::Completed
-                ) {
-                    return Err(ManagedAckError::Rejected(ClawError::Config(format!(
-                        "run '{owned_run_id}' is not awaiting acknowledgment"
-                    ))));
+                // 2026-11-15 pairing round1 root cause: the 5-second periodic
+                // maintenance thread holds the single-slot acknowledgment gate
+                // while a probe ack arrives, and the gate returns Busy before
+                // any state change. Both refused scopes are pre-mutation
+                // try-lock refusals, so the whole attempt body can rerun: every
+                // re-entry re-acquires the gate and re-reads the record, and a
+                // rerun after an already-applied ack takes the idempotent
+                // completed path. Other refusals keep the fail-fast behavior.
+                const ACK_LOCK_RETRIES: u32 = 5;
+                const ACK_LOCK_RETRY_BACKOFF: std::time::Duration =
+                    std::time::Duration::from_millis(100);
+                let mut result =
+                    Self::acknowledge_attempt(&services, &controls, &permit, &owned_run_id).await;
+                for _ in 0..ACK_LOCK_RETRIES {
+                    let retryable = matches!(
+                        &result,
+                        Err(ManagedAckError::Rejected(ClawError::Busy { scope, .. }))
+                            if scope.as_str() == "storage_maintenance"
+                                || scope.as_str() == "database_lock"
+                    );
+                    if !retryable {
+                        break;
+                    }
+                    tokio::time::sleep(ACK_LOCK_RETRY_BACKOFF).await;
+                    result =
+                        Self::acknowledge_attempt(&services, &controls, &permit, &owned_run_id)
+                            .await;
                 }
-                if record.run_id != owned_run_id
-                    || record.trace_id.trim().is_empty()
-                    || record.recovery_action.is_some()
-                    || (record.lifecycle_state == RunLifecycleState::CompletedPendingAck
-                        && !record.ack_required)
-                    || (record.lifecycle_state == RunLifecycleState::Completed
-                        && record.ack_required)
-                {
-                    return Err(ManagedAckError::Rejected(ClawError::Execution(
-                        "request is not safely awaiting acknowledgment".to_string(),
-                    )));
-                }
-                let owner = crate::GraphOwner {
-                    namespace: record.namespace.clone(),
-                    thread_id: record.thread_id.clone(),
-                    request_id: record.request_id.clone(),
-                    trace_id: record.trace_id.clone(),
-                };
-                let has_tail = session
-                    .has_request_tail(&owner.trace_id)
-                    .await
-                    .map_err(ManagedAckError::Rejected)?;
-                if !has_tail && record.lifecycle_state == RunLifecycleState::CompletedPendingAck {
-                    return Err(ManagedAckError::Rejected(ClawError::Execution(
-                        "original request WAL tail is unavailable".to_string(),
-                    )));
-                }
-                if has_tail {
-                    session
-                        .acknowledge_request_with_control(
-                            crate::RequestLifecycleUpdate {
-                                namespace: &owner.namespace,
-                                thread_id: &owner.thread_id,
-                                request_id: &owner.request_id,
-                                lifecycle_state: RunLifecycleState::Completed,
-                                sequence: record.last_sequence,
-                                messages: &record.messages,
-                                ack_required: false,
-                                recovery_action: None,
-                            },
-                            &owner.trace_id,
-                            &permit,
-                        )
-                        .await?;
-                    services
-                        .checkpoint_manager()
-                        .acknowledge_completed(&owner.trace_id)
-                        .await
-                        .map_err(|error| match error {
-                            ClawError::Busy { .. } | ClawError::ResourceLimit(_) => {
-                                ManagedAckError::Rejected(error)
-                            }
-                            error => ManagedAckError::Incomplete(error),
-                        })?;
-                    session
-                        .delete_runtime_event_details_with_control(
-                            &owner.namespace,
-                            &owner.thread_id,
-                            &owner.request_id,
-                            &owner.trace_id,
-                            &permit,
-                        )
-                        .await?;
-                }
-                let operation = services
-                    .checkpoint_manager()
-                    .verify_owner_has_no_recovery(&owner)
-                    .await
-                    .map_err(ManagedAckError::Rejected)?;
-                session
-                    .release_acknowledged_tail_with_control(&owner, &permit)
-                    .await?;
-                drop(operation);
-                drop(maintenance);
-                let control = { controls.read().await.get(&owned_run_id).cloned() };
-                if let Some(control) = control {
-                    let mut snapshot = control.snapshot.lock().await;
-                    snapshot.state = RunLifecycleState::Completed;
-                    snapshot.ack_required = false;
-                }
-                Ok(has_tail)
+                result
             })
             .catch_unwind()
             .await
@@ -3790,6 +3720,117 @@ impl RuntimeFacade {
             .await?;
         }
         self.finish_acknowledged_control(run_id).await
+    }
+
+    /// One full managed acknowledgment attempt: acquire the maintenance gate,
+    /// re-read the request record, apply the ack sequence, and release the
+    /// tail. The bounded retry in `acknowledge_managed` calls this repeatedly
+    /// so each re-entry re-acquires the gate and re-reads the record instead
+    /// of replaying stale captures.
+    async fn acknowledge_attempt(
+        services: &Arc<RuntimeServices>,
+        controls: &RwLock<HashMap<String, Arc<RunControl>>>,
+        permit: &Arc<ActivePermit>,
+        run_id: &str,
+    ) -> Result<bool, ManagedAckError> {
+        let session = services.session_manager();
+        let maintenance = session
+            .try_ack_maintenance()
+            .await
+            .map_err(ManagedAckError::Rejected)?;
+        let record = session
+            .get_request_by_run(RUNTIME_NAMESPACE, run_id)
+            .await
+            .map_err(ManagedAckError::Rejected)?
+            .ok_or_else(|| ManagedAckError::RunNotFound(run_id.to_string()))?;
+        if !matches!(
+            record.lifecycle_state,
+            RunLifecycleState::CompletedPendingAck | RunLifecycleState::Completed
+        ) {
+            return Err(ManagedAckError::Rejected(ClawError::Config(format!(
+                "run '{run_id}' is not awaiting acknowledgment"
+            ))));
+        }
+        if record.run_id != run_id
+            || record.trace_id.trim().is_empty()
+            || record.recovery_action.is_some()
+            || (record.lifecycle_state == RunLifecycleState::CompletedPendingAck
+                && !record.ack_required)
+            || (record.lifecycle_state == RunLifecycleState::Completed && record.ack_required)
+        {
+            return Err(ManagedAckError::Rejected(ClawError::Execution(
+                "request is not safely awaiting acknowledgment".to_string(),
+            )));
+        }
+        let owner = crate::GraphOwner {
+            namespace: record.namespace.clone(),
+            thread_id: record.thread_id.clone(),
+            request_id: record.request_id.clone(),
+            trace_id: record.trace_id.clone(),
+        };
+        let has_tail = session
+            .has_request_tail(&owner.trace_id)
+            .await
+            .map_err(ManagedAckError::Rejected)?;
+        if !has_tail && record.lifecycle_state == RunLifecycleState::CompletedPendingAck {
+            return Err(ManagedAckError::Rejected(ClawError::Execution(
+                "original request WAL tail is unavailable".to_string(),
+            )));
+        }
+        if has_tail {
+            session
+                .acknowledge_request_with_control(
+                    crate::RequestLifecycleUpdate {
+                        namespace: &owner.namespace,
+                        thread_id: &owner.thread_id,
+                        request_id: &owner.request_id,
+                        lifecycle_state: RunLifecycleState::Completed,
+                        sequence: record.last_sequence,
+                        messages: &record.messages,
+                        ack_required: false,
+                        recovery_action: None,
+                    },
+                    &owner.trace_id,
+                    permit,
+                )
+                .await?;
+            services
+                .checkpoint_manager()
+                .acknowledge_completed(&owner.trace_id)
+                .await
+                .map_err(|error| match error {
+                    ClawError::Busy { .. } | ClawError::ResourceLimit(_) => {
+                        ManagedAckError::Rejected(error)
+                    }
+                    error => ManagedAckError::Incomplete(error),
+                })?;
+            session
+                .delete_runtime_event_details_with_control(
+                    &owner.namespace,
+                    &owner.thread_id,
+                    &owner.request_id,
+                    &owner.trace_id,
+                    permit,
+                )
+                .await?;
+        }
+        let operation = services
+            .checkpoint_manager()
+            .verify_owner_has_no_recovery(&owner)
+            .await
+            .map_err(ManagedAckError::Rejected)?;
+        session
+            .release_acknowledged_tail_with_control(&owner, permit)
+            .await?;
+        drop(operation);
+        drop(maintenance);
+        let control = { controls.read().await.get(run_id).cloned() };
+        if let Some(control) = control {
+            let mut snapshot = control.snapshot.lock().await;
+            snapshot.state = RunLifecycleState::Completed;
+            snapshot.ack_required = false;
+        }
+        Ok(has_tail)
     }
 
     async fn finish_acknowledged_control(&self, run_id: &str) -> Result<(), RuntimeFacadeError> {
@@ -8618,6 +8659,405 @@ mod configured_model_tests {
         assert_eq!(record.lifecycle_state, RunLifecycleState::Completed);
         assert!(!record.ack_required);
         assert_eq!(facade.pending_events.load(Ordering::Acquire), 0);
+        facade.shutdown().await.unwrap();
+    }
+
+    /// 2026-11-15 pairing round1 pinning test: the 5-second periodic
+    /// maintenance thread and a probe-style ack loop fight for the single-slot
+    /// maintenance gate (both `MaintenanceGate` instances lock the same
+    /// checkpoint database file, so the gate is one slot process-wide). An
+    /// active background `maintenance_once` loop holds the gate exactly like
+    /// the experiment's unconditional holder, so the ack path hits the gate
+    /// repeatedly and its Busy must be absorbed by the bounded retry — never
+    /// reach the caller. Every record must settle consistently with its
+    /// durable ledger cursor and no side effect may double.
+    ///
+    /// Layout note: the test runs 10 phases of 100 records+acks over 10 fresh
+    /// runtimes. One full claim→ack cycle commits ~100 KiB of session WAL
+    /// frames and the shared WAL ceiling is validated against the 32 MiB
+    /// default, so 1000 production claim→ack cycles on ONE runtime exhaust
+    /// that ceiling mid-run (measured: ResourceLimit at ack ~370-471) and no
+    /// external checkpoint can reclaim it reliably because runtime
+    /// transactions hold the WAL busy. Ten short-lived runtimes keep each
+    /// phase's 100 cycles far inside the ceiling, and every phase still runs a
+    /// fresh maintenance-active runtime against which the bounded retry must
+    /// win the gate back. The retention cap stays above the phase's ledger on
+    /// purpose: with a cap below the row count every acked record becomes a
+    /// graph-GC candidate whose sweeps hold the gate longer than the 500 ms
+    /// retry window, and that Busy legitimately exhausts the bounded retry
+    /// (the fix's contract only absorbs transient occupations).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn managed_ack_bounded_retry_absorbs_maintenance_gate_busy_over_thousand_acks() {
+        let started = std::time::Instant::now();
+        const PHASES: usize = 10;
+        const PER_PHASE: usize = 100;
+        let mut busy_to_caller: Vec<String> = Vec::new();
+        let mut consistent = 0usize;
+        let mut swept = 0usize;
+        let mut loader_attempts_total = 0u64;
+        let mut loader_busy_total = 0u64;
+        let mut loader_failures_total = 0u64;
+        let mut periodic_attempts_total = 0u64;
+        let mut periodic_busy_total = 0u64;
+        let mut periodic_completed_total = 0u64;
+        let mut removed_requests_total = 0u64;
+
+        for phase in 0..PHASES {
+            let directory = tempfile::tempdir().expect("test runtime directory should be created");
+            let root = directory.path().to_path_buf();
+            let mut config = Config::default();
+            config.workspace.root = root.clone();
+            config.workspace.logs_dir = root.join("logs");
+            config.workspace.memory_dir = root.join("runtime");
+            config.workspace.temp_dir = root.join("tmp");
+            config.memory.path = root.join("memory.sqlite3");
+            config.agent.stream = false;
+            // Retention cap above the phase's ledger: every maintenance tick
+            // still takes the shared gate, while the graph-GC candidate pool
+            // stays empty (see the layout note above).
+            config.runtime.max_terminal_requests = 2048;
+
+            let services = Arc::new(
+                RuntimeServices::start(&config, crate::RuntimeProfile::PcAgent)
+                    .await
+                    .expect("shared runtime should start"),
+            );
+            assert!(
+                services.session_manager().managed_wal_enabled(),
+                "the shared runtime must start with the managed WAL path enabled"
+            );
+            let provider: Arc<dyn Provider> = Arc::new(NeverProvider {
+                chat_entered: None,
+                chat_release: None,
+                calls: None,
+            });
+            let factory_provider = Arc::clone(&provider);
+            let controller = Arc::new(RuntimeController::new(
+                root.join("config.toml"),
+                config,
+                provider,
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+            ));
+            let facade = RuntimeFacade::new(controller, Arc::clone(&services));
+            facade.initialize().await.expect("facade should initialize");
+            services
+                .session_manager()
+                .ensure_session("fault-thread", "Fault injection")
+                .await
+                .expect("test session should exist");
+
+            // Concurrent maintenance load: the facade's own 5-second worker
+            // plus a background `maintenance_once` loop — the same
+            // unconditional gate holder the pairing round1 experiment
+            // observed. The 700 ms cadence keeps each occupation short
+            // relative to the retry window, so the bounded retry can win the
+            // slot back between sweeps.
+            let loader_stop = Arc::new(AtomicBool::new(false));
+            let loader_busy = Arc::new(AtomicU64::new(0));
+            let loader_attempts = Arc::new(AtomicU64::new(0));
+            let loader_failures = Arc::new(AtomicU64::new(0));
+            let loader = {
+                let services = Arc::clone(&services);
+                let stop = Arc::clone(&loader_stop);
+                let busy = Arc::clone(&loader_busy);
+                let attempts = Arc::clone(&loader_attempts);
+                let failures = Arc::clone(&loader_failures);
+                tokio::spawn(async move {
+                    while !stop.load(Ordering::Acquire) {
+                        attempts.fetch_add(1, Ordering::AcqRel);
+                        match services.maintenance_once().await {
+                            Ok(report) => {
+                                if report.busy {
+                                    busy.fetch_add(1, Ordering::AcqRel);
+                                }
+                            }
+                            Err(_) => {
+                                failures.fetch_add(1, Ordering::AcqRel);
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(700)).await;
+                    }
+                })
+            };
+
+            let resources = facade.current_snapshot().config.runtime.resources.clone();
+            // Waves inside the phase keep live WAL reservations bounded: each
+            // pending-ack claim holds a ~330 KiB WAL tail until its ack
+            // releases it, and the shared soft budget is 32 MiB.
+            const WAVES_PER_PHASE: usize = 10;
+            const PER_WAVE: usize = 10;
+            for wave in 0..WAVES_PER_PHASE {
+                for index in 0..PER_WAVE {
+                    let n = phase * PER_PHASE + wave * PER_WAVE + index;
+                    let run_id = format!("p0-ack-run-{n}");
+                    let request_id = format!("p0-ack-request-{n}");
+                    let trace_id = format!("p0-ack-trace-{n}");
+                    services
+                        .session_manager()
+                        .test_permitted_claim(
+                            crate::RequestIdentity {
+                                namespace: RUNTIME_NAMESPACE,
+                                thread_id: "fault-thread",
+                                request_id: &request_id,
+                                trace_id: &trace_id,
+                                snapshot_fingerprint: "snapshot",
+                            },
+                            "request",
+                            "default-agent",
+                            &run_id,
+                            &AgentToolProfile::all(),
+                            None,
+                            resources.clone(),
+                        )
+                        .await
+                        .expect("claim should succeed");
+                    let durable = services
+                        .session_manager()
+                        .test_permitted_lifecycle(crate::RequestLifecycleUpdate {
+                            namespace: RUNTIME_NAMESPACE,
+                            thread_id: "fault-thread",
+                            request_id: &request_id,
+                            lifecycle_state: RunLifecycleState::CompletedPendingAck,
+                            sequence: 1,
+                            messages: &[],
+                            ack_required: true,
+                            recovery_action: None,
+                        })
+                        .await
+                        .expect("pending-ack lifecycle should succeed");
+                    assert_eq!(durable.last_sequence, 1);
+                    assert_eq!(durable.trace_id, trace_id);
+                }
+                for index in 0..PER_WAVE {
+                    let n = phase * PER_PHASE + wave * PER_WAVE + index;
+                    let run_id = format!("p0-ack-run-{n}");
+                    let trace_id = format!("p0-ack-trace-{n}");
+                    match facade.acknowledge(&run_id).await {
+                        Ok(()) => {}
+                        Err(RuntimeFacadeError::Claw(ClawError::Busy { scope, .. })) => {
+                            busy_to_caller.push(format!("{run_id}: {scope}"));
+                            continue;
+                        }
+                        Err(error) => {
+                            panic!("ack {run_id} failed with an unexpected error: {error}");
+                        }
+                    }
+                    // Record-cursor consistency: the ledger row is Completed at
+                    // the acknowledged cursor, or retention already removed the
+                    // row without leaking its tail — never a half-acknowledged
+                    // state.
+                    let record = services
+                        .session_manager()
+                        .get_request_by_run(RUNTIME_NAMESPACE, &run_id)
+                        .await
+                        .expect("record lookup should succeed");
+                    let tail = services
+                        .session_manager()
+                        .has_request_tail(&trace_id)
+                        .await
+                        .expect("tail lookup should succeed");
+                    match record {
+                        Some(record) => {
+                            assert_eq!(
+                                record.lifecycle_state,
+                                RunLifecycleState::Completed,
+                                "run {run_id} must be Completed after a successful ack"
+                            );
+                            assert!(
+                                !record.ack_required,
+                                "run {run_id} must not require ack after a successful ack"
+                            );
+                            assert!(record.recovery_action.is_none());
+                            assert_eq!(
+                                record.last_sequence, 1,
+                                "run {run_id} must keep its acknowledged cursor"
+                            );
+                            assert!(!tail, "run {run_id} must release its WAL tail exactly once");
+                            consistent += 1;
+                        }
+                        None => {
+                            assert!(
+                                !tail,
+                                "run {run_id} was swept but its WAL tail is still allocated"
+                            );
+                            swept += 1;
+                        }
+                    }
+                }
+            }
+
+            loader_stop.store(true, Ordering::Release);
+            loader.await.expect("maintenance loader should stop");
+            let status = facade.maintenance_status();
+            loader_attempts_total += loader_attempts.load(Ordering::Acquire);
+            loader_busy_total += loader_busy.load(Ordering::Acquire);
+            loader_failures_total += loader_failures.load(Ordering::Acquire);
+            periodic_attempts_total += status.attempts;
+            periodic_busy_total += status.busy;
+            periodic_completed_total += status.completed;
+            removed_requests_total += status.removed_requests;
+            facade.shutdown().await.unwrap();
+        }
+
+        assert!(
+            busy_to_caller.is_empty(),
+            "Busy reached the caller {} times: {:?}",
+            busy_to_caller.len(),
+            busy_to_caller
+        );
+        assert_eq!(
+            consistent + swept,
+            PHASES * PER_PHASE,
+            "every record must settle consistently or be fully swept"
+        );
+        assert!(
+            loader_busy_total > 0,
+            "the maintenance loader must have lost the gate race at least once \
+             (attempts={} failures={} periodic_attempts={} periodic_busy={})",
+            loader_attempts_total,
+            loader_failures_total,
+            periodic_attempts_total,
+            periodic_busy_total,
+        );
+        println!(
+            "thousand-ack competition: elapsed={elapsed:?} acks={acks} consistent={consistent} \
+             swept={swept} loader_attempts={loader_attempts} loader_busy={loader_busy} \
+             loader_failures={loader_failures} periodic_attempts={periodic_attempts} \
+             periodic_busy={periodic_busy} periodic_completed={periodic_completed} \
+             removed_requests={removed_requests}",
+            elapsed = started.elapsed(),
+            acks = PHASES * PER_PHASE,
+            loader_attempts = loader_attempts_total,
+            loader_busy = loader_busy_total,
+            loader_failures = loader_failures_total,
+            periodic_attempts = periodic_attempts_total,
+            periodic_busy = periodic_busy_total,
+            periodic_completed = periodic_completed_total,
+            removed_requests = removed_requests_total,
+        );
+    }
+
+    /// 失权负例（2026-11-16 核实轮）：卡死 agent 的恢复不得产生任何副作用。
+    /// 构造：parked provider 的运行 + BlockBeforeSql 停摆（armed 期间事件与生命周期
+    /// 写入一律停摆而不是完成）+ 控制块摘除（事件 worker 停止、控制块离开
+    /// facade.controls）+ provider 释放（恢复）。现有 fencing 依据（本轮代码核实，
+    /// 不加生产代码）：
+    /// - 事件持久化：事件 worker 由 RunControl 持有，EventReceiver::drop 关闭通道，
+    ///   摘除后的 send_event 失败 → agent_compensation_failed 置位 + phase 转入
+    ///   Quiescing（不静默成功）；生命周期写入另受 last_sequence 游标与终态守卫
+    ///   （session.rs:3258 的 `last_sequence < ?` 与终态分支）。
+    /// - 新租约：RunControl._lease 是该 run 唯一的 RuntimeLease，随控制块 Arc 归零
+    ///   释放（RuntimeLease::drop → active_leases 递减，controller.rs:185-194），
+    ///   恢复路径没有任何租约再获取点。
+    /// - 到守护 RPC：microduck agent 通道租约由 daemon 侧校验（claw-device-bridge
+    ///   microduck_agent.rs:69-76 的 Lease{session,lease,expires_ms} 与 acquire）；
+    ///   robot_control 命令携带 lease_epoch，旧纪元被 daemon 侧拒绝
+    ///   （claw-device-bridge robot.rs:1352，新纪元在 :1176 递增）。两者位于
+    ///   claw-device-bridge 且其桩件要求 unix+robot，不在本 crate 的 Windows
+    ///   测试面；本负例以 provider 调用计数钉住 runtime 侧副作用面。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stuck_agent_recovery_after_control_removal_has_zero_side_effects() {
+        let (facade, services, _directory, control, chat_release, calls) =
+            test_facade_with_parked_agent().await;
+        let run_id = control.run_id.clone();
+        let before = durable_record(&services, &run_id);
+        assert!(
+            facade.controller.active_lease_count() >= 1,
+            "the parked run holds its lease"
+        );
+
+        // BlockBeforeSql 停摆：armed 期间任何事件/生命周期写入都会停摆，
+        // 不可能在不被观察的情况下完成。
+        let faults = services.session_manager().test_lifecycle_write_faults();
+        faults
+            .arm(&[crate::session::LifecycleWriteFault::BlockBeforeSql])
+            .unwrap();
+
+        // 控制块摘除：先停事件 worker（agent 仍停在 provider 内，正是"卡死
+        // agent"的形态），再把控制块从 facade 摘除。不用
+        // stop_control_worker_and_wait——它会中止 agent worker，而本场景需要
+        // agent 在摘除后自行恢复。
+        assert!(
+            facade
+                .stop_event_worker_until(&control, TokioInstant::now() + WORKER_STOP_TIMEOUT)
+                .await,
+            "the idle event worker must stop cleanly before removal"
+        );
+        facade.remove_control(&control).await;
+        assert!(
+            facade.controls.read().await.get(&run_id).is_none(),
+            "the control block must be gone after removal"
+        );
+        let after_removal = durable_record(&services, &run_id);
+        assert_eq!(after_removal.last_sequence, before.last_sequence);
+        assert_eq!(after_removal.lifecycle_state, before.lifecycle_state);
+
+        // 释放 provider：卡死的 agent 在控制块已摘除的情况下恢复。
+        chat_release.notify_one();
+        timeout(Duration::from_secs(15), async {
+            while !control.agent_done_flag.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the recovered agent worker must settle after the provider returns");
+
+        // 断言一：零事件落库 —— 记录与摘除前完全一致（无生命周期推进、无
+        // sequence 前进、无 ack/recovery 状态变化、无会话消息写入）。恢复的
+        // agent 连自己的会话消息都没有落库：完成路径的恢复预算与终端交接在
+        // 失守后走 fail-closed，没有任何持久化写入发生。
+        eprintln!(
+            "stuck-agent recovery observation: messages_before={} messages_after={} state={:?} seq={}",
+            before.messages.len(),
+            durable_record(&services, &run_id).messages.len(),
+            durable_record(&services, &run_id).lifecycle_state,
+            durable_record(&services, &run_id).last_sequence,
+        );
+        let after_recovery = durable_record(&services, &run_id);
+        assert_eq!(after_recovery.last_sequence, before.last_sequence);
+        assert_eq!(after_recovery.lifecycle_state, before.lifecycle_state);
+        assert_eq!(after_recovery.ack_required, before.ack_required);
+        assert_eq!(after_recovery.recovery_action, before.recovery_action);
+        assert_eq!(
+            after_recovery.messages, before.messages,
+            "the recovered agent must not persist its conversation after the control block is gone"
+        );
+        // 断言三：零 RPC 副作用 —— provider 恰好一次调用（parked 的那次），
+        // 恢复后的 agent 没有重入 provider。
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            1,
+            "the recovered agent must not re-enter the provider"
+        );
+        // 失守的终点交接必须 fail-closed：补偿失败旗标置位、runtime 进入 Quiescing。
+        assert!(
+            control.agent_compensation_failed.load(Ordering::Acquire),
+            "the failed terminal hand-off must latch the compensation-failure flag"
+        );
+        assert_eq!(
+            *facade.phase.read().await,
+            LifecyclePhase::Quiescing,
+            "a failed terminal hand-off must quiesce instead of faking success"
+        );
+
+        // 解除停摆后复核：没有任何被停摆的写入在解除后补交。
+        faults.release();
+        let after_release = durable_record(&services, &run_id);
+        assert_eq!(after_release.last_sequence, before.last_sequence);
+        assert_eq!(after_release.lifecycle_state, before.lifecycle_state);
+        assert_eq!(after_release.messages, before.messages);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        // 断言二：零新租约 —— 测试放掉控制 Arc 后租约计数归零，且控制块不会
+        // 重新出现（恢复路径没有租约再获取点）。
+        drop(control);
+        assert_eq!(
+            facade.controller.active_lease_count(),
+            0,
+            "the removed control's lease must be released exactly once and never re-acquired"
+        );
+        assert!(facade.controls.read().await.get(&run_id).is_none());
         facade.shutdown().await.unwrap();
     }
 
