@@ -252,6 +252,15 @@ pub struct ToolActionRecord {
     pub recovery: Option<ToolRecoverySnapshot>,
 }
 
+/// Business refusal carried in `GraphOutcome::Failed` when a cancel targets a
+/// run that already completed. Matched by the facade's cancel dispatcher to
+/// fold into the established "already terminal" vocabulary; the text lives in
+/// one place so the classifier cannot drift from the producer.
+pub(crate) const CANCEL_COMPLETED_RUN_REFUSAL: &str = "cannot be cancelled";
+/// Business refusal carried in `GraphOutcome::Failed` when a cancel targets a
+/// failed run whose side effects are fully settled (nothing uncertain to undo).
+pub(crate) const CANCEL_FAILED_RUN_REFUSAL: &str = "has no uncertain side effect to cancel";
+
 #[derive(Debug, Clone)]
 pub enum GraphOutcome {
     Completed(ExecutionResult),
@@ -1045,7 +1054,7 @@ impl GraphRunner {
                     RunStatus::Cancelled => return GraphOutcome::Cancelled,
                     RunStatus::Completed => {
                         return GraphOutcome::Failed(format!(
-                            "completed run '{run_id}' cannot be cancelled"
+                            "completed run '{run_id}' {CANCEL_COMPLETED_RUN_REFUSAL}"
                         ));
                     }
                     RunStatus::Failed => {
@@ -1057,7 +1066,7 @@ impl GraphRunner {
                             Ok(Some(action)) if action.phase == ToolActionPhase::Uncertain => {}
                             Ok(_) => {
                                 return GraphOutcome::Failed(format!(
-                                    "failed run '{run_id}' has no uncertain side effect to cancel"
+                                    "failed run '{run_id}' {CANCEL_FAILED_RUN_REFUSAL}"
                                 ));
                             }
                             Err(error) => return GraphOutcome::Failed(error.to_string()),

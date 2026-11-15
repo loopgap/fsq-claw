@@ -36,6 +36,10 @@ use tokio::time::{Duration, Instant as TokioInstant, sleep, timeout_at};
 
 const RUNTIME_NAMESPACE: &str = "runtime";
 const EVENT_QUEUE_CAPACITY: usize = 1024;
+/// Shared bounded wait for a cancel reply's mandatory projections to settle.
+/// Ok-implies-durable never waits unbounded, and every wait site must use the
+/// same budget so a repeated cancel cannot wait longer than the first.
+const CANCEL_DURABILITY_WAIT: Duration = Duration::from_secs(10);
 const EVENT_PERSIST_RETRIES: usize = 3;
 /// Bounded compare-and-set retries for a compensating lifecycle write.
 const LIFECYCLE_CAS_RETRIES: usize = 4;
@@ -370,6 +374,14 @@ struct RunControl {
     /// Ok reply so success implies durability, not merely "enqueued"
     /// (design doc §7.2/§7.4, 2026-11-14 diagnostic round).
     cancellation_persist_waiters: StdMutex<Vec<tokio::sync::oneshot::Receiver<()>>>,
+    /// Conclusion of this control's latest cancellation durability wait:
+    /// `true` when every waiter settled, `false` on any failure. Published
+    /// with `cancellation_durability_epoch` + `cancellation_durability_concluded`
+    /// so a repeated cancel can wait for the in-flight wait instead of
+    /// asserting a success it has not earned (2026-11-15 执行书 §三 rule 1).
+    cancellation_settled: std::sync::atomic::AtomicBool,
+    cancellation_durability_epoch: std::sync::atomic::AtomicU64,
+    cancellation_durability_concluded: tokio::sync::Notify,
     provider_cancel: Option<watch::Sender<bool>>,
     snapshot: Mutex<RunSnapshot>,
     pending_events: Arc<AtomicU64>,
@@ -418,6 +430,11 @@ struct RunControl {
     known_recovery: StdMutex<Option<ActionSummary>>,
     #[cfg(test)]
     marker_test_hook: StdMutex<Option<Arc<EventWorkerMarkerHook>>>,
+    /// Test-only: drop the next event completion notification after its SQL
+    /// write commits, reproducing a lost durability signal so the cancel
+    /// watchdog must re-query the ledger instead of trusting the oneshot.
+    #[cfg(test)]
+    test_drop_event_completion: std::sync::atomic::AtomicBool,
     /// Concrete tool semantics for actions currently inside the execution
     /// boundary. The map is bounded by the per-run tool-call budget so a
     /// malformed model response cannot create an unbounded side table.
@@ -2412,6 +2429,9 @@ impl RuntimeFacade {
             cancel_reason: Mutex::new(None),
             cancellation_permit: StdMutex::new(None),
             cancellation_persist_waiters: StdMutex::new(Vec::new()),
+            cancellation_settled: std::sync::atomic::AtomicBool::new(false),
+            cancellation_durability_epoch: std::sync::atomic::AtomicU64::new(0),
+            cancellation_durability_concluded: tokio::sync::Notify::new(),
             provider_cancel,
             snapshot: Mutex::new(snapshot),
             pending_events: Arc::clone(&self.pending_events),
@@ -2445,6 +2465,8 @@ impl RuntimeFacade {
             known_recovery: StdMutex::new(None),
             #[cfg(test)]
             marker_test_hook: StdMutex::new(None),
+            #[cfg(test)]
+            test_drop_event_completion: std::sync::atomic::AtomicBool::new(false),
             inflight_actions: StdMutex::new(BTreeMap::new()),
             inflight_overflow: std::sync::atomic::AtomicBool::new(false),
         });
@@ -2747,11 +2769,18 @@ impl RuntimeFacade {
             )
             .into());
         }
-        // Repeating an accepted cancellation does not assert that in-flight work stopped.
+        // Repeating an accepted cancellation does not assert that in-flight
+        // work stopped, but Ok must still mean the mandatory projections
+        // settled (2026-11-15 执行书 §三 rule 1): ground the reply in the
+        // durable record, or wait — bounded — for the first cancel's
+        // durability conclusion instead of asserting a success it has not
+        // earned. The gate guard is released first so the projection writes
+        // are not blocked while the reply waits.
         if state == RunLifecycleState::Cancelled
             || (control.cancelled.load(Ordering::Acquire) && !is_terminal(state))
         {
-            return Ok(CancelDisposition::Accepted);
+            drop(lifecycle_gate);
+            return self.settle_repeated_cancel(&control).await;
         }
         if control.terminal_claimed.load(Ordering::Acquire) {
             return Ok(CancelDisposition::AlreadyTerminal);
@@ -2837,11 +2866,36 @@ impl RuntimeFacade {
             }
             result
         });
-        let disposition = task.await.map_err(|error| {
+        let disposition = match task.await.map_err(|error| {
             RuntimeFacadeError::Claw(ClawError::Execution(format!(
                 "cancellation worker failed: {error}"
             )))
-        })??;
+        }) {
+            Ok(Ok(disposition)) => disposition,
+            Ok(Err(error)) | Err(error) => {
+                // The worker task failed before its durability wait could
+                // run: drain the waiters it pushed so they cannot linger in
+                // the registry, and report the failure honestly. The queued
+                // projections still settle on their own; their oneshots
+                // simply have no listener once drained.
+                let drained = {
+                    let mut waiters = control_for_durability
+                        .cancellation_persist_waiters
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    std::mem::take(&mut *waiters).len()
+                };
+                if drained > 0 {
+                    tracing::error!(
+                        run_id = %control_for_durability.run_id,
+                        drained_waiters = drained,
+                        "cancellation worker failed before its durability wait; \
+                         drained its durability waiters",
+                    );
+                }
+                return Err(error);
+            }
+        };
         // The worker task has ended, so its lifecycle-gate guard is released
         // and the queued mandatory projections can persist. Wait — bounded —
         // before replying so Ok means durable; otherwise surface the failure
@@ -2861,7 +2915,6 @@ impl RuntimeFacade {
         self: &Arc<Self>,
         control: &Arc<RunControl>,
     ) -> Result<(), RuntimeFacadeError> {
-        const CANCEL_DURABILITY_WAIT: Duration = Duration::from_secs(10);
         let waiters = {
             let mut waiters = control
                 .cancellation_persist_waiters
@@ -2870,10 +2923,15 @@ impl RuntimeFacade {
             std::mem::take(&mut *waiters)
         };
         if waiters.is_empty() {
+            // A concurrent durability wait may own this control's projections;
+            // publishing a conclusion here would let a repeated cancel skip
+            // its wait on an unproven claim. Stay silent — settle_repeated_cancel
+            // grounds such replies in the durable record instead.
             return Ok(());
         }
         let deadline = TokioInstant::now() + CANCEL_DURABILITY_WAIT;
         let outstanding = waiters.len();
+        let mut outcome: Result<(), RuntimeFacadeError> = Ok(());
         for waiter in waiters {
             let settled = tokio::time::timeout_at(deadline, waiter).await;
             let failure_reason = match settled {
@@ -2887,6 +2945,31 @@ impl RuntimeFacade {
                 Ok(Err(_)) => "the event worker discarded the projection without persisting it",
                 Err(_) => "the reply deadline elapsed",
             };
+            // A lost notification or an elapsed deadline means "unknown",
+            // not "failed": the ledger is the authority. The mandatory
+            // projection commits before its oneshot can fire, so a record
+            // that advanced to Cancelling or beyond proves the write landed —
+            // rediscover it instead of blind-retrying (2026-11-15 执行书 §三
+            // rule 4). A latched stream (queue failure or worker stop) means
+            // the discard was real: the record's advance cannot be trusted to
+            // cover THIS waiter, so the honest undecided reply stands.
+            let stream_healthy = !control.event_failed.load(Ordering::Acquire)
+                && !control.worker_stop.load(Ordering::Acquire);
+            let committed = stream_healthy
+                && self
+                    .services
+                    .session_manager()
+                    .get_request_by_run(RUNTIME_NAMESPACE, &control.run_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|record| {
+                        record.lifecycle_state == RunLifecycleState::Cancelling
+                            || is_terminal(record.lifecycle_state)
+                    });
+            if committed {
+                continue;
+            }
             tracing::error!(
                 run_id = %control.run_id,
                 outstanding_projections = outstanding,
@@ -2896,12 +2979,104 @@ impl RuntimeFacade {
                 failure_reason,
                 "cancellation durable projection did not settle before the reply deadline",
             );
-            return Err(RuntimeFacadeError::Claw(ClawError::Execution(format!(
+            outcome = Err(RuntimeFacadeError::Claw(ClawError::Execution(format!(
                 "cancellation for run '{}' was accepted but its durable projection did not settle within {CANCEL_DURABILITY_WAIT:?} ({failure_reason})",
                 control.run_id,
             ))));
+            break;
         }
-        Ok(())
+        // Publish the conclusion for repeated cancels: they must not report
+        // Ok ahead of this wait, and they must not wait forever when it
+        // concluded with a failure. The epoch is bumped before the settled
+        // store so a waiter that observes the epoch change can re-read the
+        // newer settled value.
+        control
+            .cancellation_durability_epoch
+            .fetch_add(1, Ordering::AcqRel);
+        control
+            .cancellation_settled
+            .store(outcome.is_ok(), Ordering::Release);
+        control.cancellation_durability_concluded.notify_waiters();
+        outcome
+    }
+
+    /// Ground a repeated cancel's reply in durable facts: a record already
+    /// Cancelled needs no wait; a record already otherwise terminal answers
+    /// with the established already-terminal disposition; anything else waits
+    /// — bounded — for the in-flight first cancel's durability conclusion and
+    /// reports the honest outcome instead of a success it has not earned.
+    async fn settle_repeated_cancel(
+        self: &Arc<Self>,
+        control: &Arc<RunControl>,
+    ) -> Result<CancelDisposition, RuntimeFacadeError> {
+        if let Ok(Some(record)) = self
+            .services
+            .session_manager()
+            .get_request_by_run(RUNTIME_NAMESPACE, &control.run_id)
+            .await
+        {
+            if record.lifecycle_state == RunLifecycleState::Cancelled {
+                return Ok(CancelDisposition::Accepted);
+            }
+            if is_terminal(record.lifecycle_state) {
+                return Ok(CancelDisposition::AlreadyTerminal);
+            }
+            // The mandatory Cancelling projection itself is durable and the
+            // stream is healthy: the accepted cancellation is settled even
+            // though the terminal Cancelled event may still be in flight. A
+            // latched stream means the record's advance cannot be trusted —
+            // fall through to the in-flight conclusion below.
+            if record.lifecycle_state == RunLifecycleState::Cancelling
+                && !control.event_failed.load(Ordering::Acquire)
+                && !control.worker_stop.load(Ordering::Acquire)
+            {
+                return Ok(CancelDisposition::Accepted);
+            }
+        }
+        let start_epoch = control
+            .cancellation_durability_epoch
+            .load(Ordering::Acquire);
+        let deadline = TokioInstant::now() + CANCEL_DURABILITY_WAIT;
+        loop {
+            if control.cancellation_settled.load(Ordering::Acquire) {
+                return Ok(CancelDisposition::Accepted);
+            }
+            if control
+                .cancellation_durability_epoch
+                .load(Ordering::Acquire)
+                != start_epoch
+            {
+                // The first cancel's durability wait concluded without full
+                // settlement: repeating it must not claim success either.
+                // Re-read settled after the epoch observation — the publisher
+                // stores settled after bumping the epoch, so the newer value
+                // is already visible once the epoch changed.
+                if control.cancellation_settled.load(Ordering::Acquire) {
+                    return Ok(CancelDisposition::Accepted);
+                }
+                return Err(RuntimeFacadeError::Claw(ClawError::Execution(format!(
+                    "cancellation for run '{}' was accepted earlier but its durable projection did not settle",
+                    control.run_id
+                ))));
+            }
+            match timeout_at(
+                deadline,
+                control.cancellation_durability_concluded.notified(),
+            )
+            .await
+            {
+                Ok(_) => continue,
+                Err(_) => {
+                    if control.cancellation_settled.load(Ordering::Acquire) {
+                        return Ok(CancelDisposition::Accepted);
+                    }
+                    return Err(RuntimeFacadeError::Claw(ClawError::Execution(format!(
+                        "cancellation for run '{}' was accepted earlier but its durable projection did not settle within {CANCEL_DURABILITY_WAIT:?}",
+                        control.run_id
+                    ))));
+                }
+            }
+        }
     }
 
     async fn cancel_control_inner(
@@ -3150,21 +3325,31 @@ impl RuntimeFacade {
                 }
                 Ok(CancelDisposition::Accepted)
             }
-            crate::GraphOutcome::Completed(_) | crate::GraphOutcome::Failed(_) => {
-                let error =
-                    ClawError::Execution(format!("durable cancellation failed for run '{run_id}'"));
-                let _ = control.send_cancellation_event(
-                    PendingEvent {
-                        state: RunLifecycleState::Failed,
-                        kind: RuntimeEventKind::Failed {
-                            error: RuntimeErrorInfo::from_error(&error),
-                        },
-                        ecc: None,
-                        action_id: None,
-                    },
-                    permit,
-                );
-                Err(RuntimeFacadeError::Claw(error))
+            crate::GraphOutcome::Completed(_) => {
+                // Defensive: the cancel command never answers Completed. A
+                // graph-level refusal leaves the run's own lifecycle intact,
+                // so the reply stays an honest retryable error and queues no
+                // synthetic Failed projection — forging one would create a
+                // second terminal state and stop the event worker through the
+                // terminal-event branch (2026-11-15 执行书 §三 rule 2 / §四).
+                Err(RuntimeFacadeError::Claw(ClawError::Execution(format!(
+                    "durable cancellation failed for run '{run_id}': the graph answered Completed"
+                ))))
+            }
+            crate::GraphOutcome::Failed(message) => {
+                // Terminal-race refusals fold into the established "already
+                // terminal" business vocabulary; every other failure (busy
+                // slots, store errors, worker panics) stays a retryable system
+                // refusal carrying the graph's real reason. Neither queues a
+                // synthetic Failed projection (same contract as above).
+                if message.contains(crate::graph::CANCEL_COMPLETED_RUN_REFUSAL)
+                    || message.contains(crate::graph::CANCEL_FAILED_RUN_REFUSAL)
+                {
+                    return Ok(CancelDisposition::AlreadyTerminal);
+                }
+                Err(RuntimeFacadeError::Claw(ClawError::Execution(format!(
+                    "durable cancellation failed for run '{run_id}': {message}"
+                ))))
             }
             outcome @ (crate::GraphOutcome::Interrupted(_) | crate::GraphOutcome::Recovered(_)) => {
                 let (action_id, tool_name) = match outcome {
@@ -3284,6 +3469,9 @@ impl RuntimeFacade {
             cancel_reason: Mutex::new(None),
             cancellation_permit: StdMutex::new(None),
             cancellation_persist_waiters: StdMutex::new(Vec::new()),
+            cancellation_settled: std::sync::atomic::AtomicBool::new(false),
+            cancellation_durability_epoch: std::sync::atomic::AtomicU64::new(0),
+            cancellation_durability_concluded: tokio::sync::Notify::new(),
             provider_cancel,
             snapshot: Mutex::new(snapshot),
             pending_events: Arc::clone(&self.pending_events),
@@ -3321,6 +3509,8 @@ impl RuntimeFacade {
             known_recovery: StdMutex::new(known_recovery),
             #[cfg(test)]
             marker_test_hook: StdMutex::new(None),
+            #[cfg(test)]
+            test_drop_event_completion: std::sync::atomic::AtomicBool::new(false),
             inflight_actions: StdMutex::new(BTreeMap::new()),
             inflight_overflow: std::sync::atomic::AtomicBool::new(false),
         });
@@ -5502,6 +5692,19 @@ impl RuntimeFacade {
                 let _ = facade.events.send(runtime_event.clone());
                 drop(pending_guard);
                 if let Some(completed) = completed {
+                    #[cfg(test)]
+                    if control
+                        .test_drop_event_completion
+                        .swap(false, Ordering::AcqRel)
+                    {
+                        // The SQL write committed above; only the durability
+                        // signal is lost. The cancel watchdog must re-query the
+                        // ledger instead of trusting the oneshot alone.
+                        drop(completed);
+                    } else {
+                        let _ = completed.send(());
+                    }
+                    #[cfg(not(test))]
                     let _ = completed.send(());
                 }
                 if is_failure_marker
@@ -9764,6 +9967,297 @@ mod configured_model_tests {
         })
         .await
         .expect("the cancellation must settle durably to Cancelled after release");
+    }
+
+    /// A cancel racing a run the graph already completed must answer with the
+    /// established "already terminal" business vocabulary, must not forge a
+    /// synthetic Failed projection (a second terminal state that also stops
+    /// the event worker through the terminal-event branch), and must leave
+    /// the stream latches untouched. The block widens the real production
+    /// window: the graph checkpoint is Completed while the facade has not
+    /// finished projecting the outcome (2026-11-15 执行书 §三 rule 2 / §四).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_racing_graph_completed_run_answers_terminal_vocabulary_without_poison() {
+        let (facade, services, _directory, control, chat_release, _calls) =
+            test_facade_with_parked_agent().await;
+        let run_id = control.run_id.clone();
+        let request_id = durable_record(&services, &run_id).request_id;
+        let faults = services.session_manager().test_lifecycle_write_faults();
+        faults
+            .arm(&[crate::session::LifecycleWriteFault::BlockBeforeSql])
+            .unwrap();
+        // Release the parked provider WITHOUT provider_cancel: that flag is
+        // the teardown signal (the kernel answers it with "Agent error: run
+        // cancelled" and the run ends Failed, as 9814 relies on), while this
+        // test needs a normal completion racing the cancel machinery.
+        chat_release.notify_one();
+        timeout(Duration::from_secs(5), faults.wait_until_blocked())
+            .await
+            .expect("an agent-path terminal write must be blocked before its SQL write");
+        // The fault parks before the lifecycle gate, so the event worker keeps
+        // serving the cancel's own projections during the window. The rewind
+        // of terminal_claimed only decides whether the reply comes from the
+        // claim short circuit or from the graph's terminal refusal — both must
+        // answer with the same business vocabulary and zero poison.
+        control.terminal_claimed.store(false, Ordering::Release);
+
+        let reply = timeout(
+            Duration::from_secs(15),
+            facade.cancel(&run_id, "cancel a run the graph already completed"),
+        )
+        .await
+        .expect("the cancel reply must stay bounded");
+        assert!(
+            matches!(
+                &reply,
+                Err(RuntimeFacadeError::Claw(ClawError::Config(message)))
+                    if message.contains("already terminal")
+            ),
+            "a cancel refused by the graph as terminal must answer with the \
+             established business vocabulary, got {reply:?}"
+        );
+        let record_state = durable_record(&services, &run_id).lifecycle_state;
+        assert!(
+            record_state == RunLifecycleState::Running
+                || record_state == RunLifecycleState::Cancelling
+                || record_state == RunLifecycleState::Completed,
+            "the refusal must only leave honest durable traces, got {record_state:?}"
+        );
+        let events = services
+            .session_manager()
+            .runtime_events_since(RUNTIME_NAMESPACE, "fault-thread", &request_id, 0)
+            .await
+            .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.state == RunLifecycleState::Failed),
+            "a cancel refusal must not forge a Failed projection: {events:?}"
+        );
+
+        // The stream must be untouched by the refusal: no latch, no stop. The
+        // completion's terminal event can only reach the ledger through a
+        // live event worker, so the post-release settlement below doubles as
+        // the consumption proof (managed-mode streams refuse permit-less
+        // ordinary events by design, so there is no cheap enqueue probe).
+        assert!(
+            !control.worker_stop.load(Ordering::Acquire)
+                && !control.event_failed.load(Ordering::Acquire)
+                && !control.worker_done_flag.load(Ordering::Acquire),
+            "a Busy refusal must leave the event stream latches untouched \
+             (worker_stop={}, event_failed={}, worker_done={})",
+            control.worker_stop.load(Ordering::Acquire),
+            control.event_failed.load(Ordering::Acquire),
+            control.worker_done_flag.load(Ordering::Acquire),
+        );
+
+        faults.release();
+        // The completion settles to completed_pending_ack first; the host ack
+        // moves it to Completed.
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if durable_record(&services, &run_id).lifecycle_state
+                    == RunLifecycleState::CompletedPendingAck
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the blocked completion projection must reach completed_pending_ack after release");
+        facade
+            .acknowledge(&run_id)
+            .await
+            .expect("the host ack must accept the pending completion");
+        let settle = timeout(Duration::from_secs(10), async {
+            loop {
+                if durable_record(&services, &run_id).lifecycle_state
+                    == RunLifecycleState::Completed
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if settle.is_err() {
+            let record = durable_record(&services, &run_id);
+            let request_id = record.request_id.clone();
+            let events = services
+                .session_manager()
+                .runtime_events_since(RUNTIME_NAMESPACE, "fault-thread", &request_id, 0)
+                .await
+                .unwrap_or_default();
+            let failed_dump = events
+                .iter()
+                .filter_map(|event| match &event.kind {
+                    RuntimeEventKind::Failed { error } => {
+                        Some(format!("{:?}: {}", event.state, error.message))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" | ");
+            panic!(
+                "the blocked completion projection must settle to Completed after release \
+                 (state={:?}, worker_stop={}, event_failed={}, agent_done={}, pending_events={}, \
+                 failed_events=[{failed_dump}], all_states=[{:?}])",
+                record.lifecycle_state,
+                control.worker_stop.load(Ordering::Acquire),
+                control.event_failed.load(Ordering::Acquire),
+                control.agent_done_flag.load(Ordering::Acquire),
+                control.pending_events.load(Ordering::Acquire),
+                events.iter().map(|event| event.state).collect::<Vec<_>>(),
+            );
+        }
+        // Release the test's control Arc before shutdown: the control owns the
+        // agent and its controller lease, so shutdown's lease drain can only
+        // finish once every Arc holder is gone (the 9814 pattern).
+        drop(control);
+        facade.shutdown().await.unwrap();
+    }
+
+    /// A committed projection whose completion notification was lost must be
+    /// discovered by re-querying the ledger, not reported as "discarded
+    /// without persisting": the durability watchdog owns the distinction
+    /// between "unknown" and "confirmed failed" (2026-11-15 执行书 §三 rule 4).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropped_completion_notification_requeries_durable_projection() {
+        let (facade, services, _directory, control, chat_release, _calls) =
+            test_facade_with_parked_agent().await;
+        let run_id = control.run_id.clone();
+        let request_id = durable_record(&services, &run_id).request_id;
+        control
+            .test_drop_event_completion
+            .store(true, Ordering::Release);
+
+        let reply = timeout(
+            Duration::from_secs(15),
+            facade.cancel(&run_id, "completion notification lost"),
+        )
+        .await
+        .expect("the cancel reply must stay bounded");
+        let events = services
+            .session_manager()
+            .runtime_events_since(RUNTIME_NAMESPACE, "fault-thread", &request_id, 0)
+            .await
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.state == RunLifecycleState::Cancelling),
+            "the Cancelling projection committed before the notification was dropped: {events:?}"
+        );
+        assert!(
+            reply.is_ok(),
+            "a committed projection must be rediscovered by re-query instead of \
+             reporting it as discarded, got {reply:?}"
+        );
+        assert!(
+            control
+                .cancellation_persist_waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "the settled waiter must not linger in the waiters registry"
+        );
+        release_test_provider(&control, &chat_release, true).await;
+        assert_eq!(
+            durable_record(&services, &run_id).lifecycle_state,
+            RunLifecycleState::Cancelled,
+            "the re-discovered projection must leave the record fully settled"
+        );
+        // No facade.shutdown() here, matching the 9718 contract test: the
+        // worker's terminal stop removes the control while the agent worker
+        // can still hold its controller lease, and shutdown's lease drain
+        // then times out on a lease the cancel path never got to release.
+        // That settlement race is registered as its own 2026-11-15 finding.
+    }
+
+    /// Repeating an accepted cancellation must not assert a success the first
+    /// attempt has not earned: while the first cancel's mandatory projection
+    /// is still blocked, a second cancel may either report the honest
+    /// undecided state or wait for it — it must not return Ok while the
+    /// durable record is untouched (2026-11-15 执行书 §三 rule 1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn repeated_cancel_ok_requires_settled_projection() {
+        let (facade, services, _directory, control, chat_release, _calls) =
+            test_facade_with_parked_agent().await;
+        let run_id = control.run_id.clone();
+        let faults = services.session_manager().test_lifecycle_write_faults();
+        faults
+            .arm(&[crate::session::LifecycleWriteFault::BlockBeforeSql])
+            .unwrap();
+        let first = {
+            let facade = Arc::clone(&facade);
+            let run_id = run_id.clone();
+            tokio::spawn(async move {
+                timeout(
+                    Duration::from_secs(20),
+                    facade.cancel(&run_id, "first cancellation"),
+                )
+                .await
+            })
+        };
+        timeout(Duration::from_secs(5), faults.wait_until_blocked())
+            .await
+            .expect("the first cancel's projection must be blocked before its SQL write");
+
+        let second = timeout(
+            Duration::from_secs(15),
+            facade.cancel(&run_id, "repeat while the first projection is unsettled"),
+        )
+        .await
+        .expect("the repeated cancel reply must stay bounded");
+        let record = durable_record(&services, &run_id);
+        assert!(
+            second.is_err(),
+            "a repeated cancel must not report Ok while the first cancel's \
+             projection is not durable (record state {:?}), got {second:?}",
+            record.lifecycle_state
+        );
+        assert!(
+            record.lifecycle_state == RunLifecycleState::Running,
+            "no projection may claim the record while blocked, got {:?}",
+            record.lifecycle_state
+        );
+
+        faults.release();
+        let first = first
+            .await
+            .expect("the first cancel task must not panic")
+            .expect("the first cancel reply must stay bounded");
+        assert!(
+            first.is_err(),
+            "the blocked first cancel must report the honest undecided state"
+        );
+        release_test_provider(&control, &chat_release, true).await;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if durable_record(&services, &run_id).lifecycle_state
+                    == RunLifecycleState::Cancelled
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the released projections must settle the record to Cancelled");
+        assert!(
+            control
+                .cancellation_persist_waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "settled waiters must not linger in the waiters registry"
+        );
+        // No facade.shutdown() here, matching the 9718 contract test: the
+        // worker's terminal stop removes the control while the agent worker
+        // can still hold its controller lease, and shutdown's lease drain
+        // then times out on a lease the cancel path never got to release.
+        // That settlement race is registered as its own 2026-11-15 finding.
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
