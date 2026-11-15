@@ -6,7 +6,7 @@
 
 - 当前证据 = `.sisyphus/evidence/` 中 `runStartedUtc` 最新的 `quality-check-*.json`；`stage` 字段决定它覆盖的阶段范围，partial stage 不是全量证据。
 - 报告的 `repository.commit` / `repository.dirty` / `repository.cleanStateStable` 决定它能证明什么。`dirty=true` 或 `cleanStateStable=false` 的报告只能作为历史上下文。
-- 当前最新干净树全量报告绑定 `72b76f6`（`dirty=false`、`cleanStateStable=true`、VERIFIED 100.0），其 `status=VERIFIED` 只对 `72b76f6` 有效；其 `crates/` 源码差异止于 `6aee472`+`89c780e` 的取消链路收口与 `72b76f6` 的测试守卫（见"当前结论"）。引用该报告结论时必须连带这一绑定关系，不得把它当作任意后续提交的同 HEAD 证据。`abf1c46`/`ae98bdc`/`89c780e` 时代的报告为各自绑定提交的历史证据。
+- 当前最新干净树全量报告绑定 `82b2864`（`dirty=false`、`cleanStateStable=true`、VERIFIED 100.0），其 `status=VERIFIED` 只对 `82b2864` 有效；其后提交仅追加文档与登记（不改 `crates/`）。引用报告结论时必须连带绑定关系；`abf1c46`/`ae98bdc`/`89c780e`/`72b76f6` 时代的报告为各自绑定提交的历史证据。
 - 历史基线提交（如 `732ed08`）的提交记录中列出的"已知偏差"只描述**该提交自身**的状态；已被后续提交修复的偏差必须按后续提交的代码与测试判断，不得据历史提交记录推断当前仍有该偏差。
 
 ## 当前结论
@@ -15,7 +15,7 @@
 
 已收口批次按时间序：任务书（2026-11-13）动作 1 能力审计收口（`513ca19`，attest4 干净树 VERIFIED 100.0）；唯一优先修复把 100 请求存储预约缺陷定位到行并落地（`6c233c3`），反例 `storage_reservation_accumulation` 红转绿。容器复跑（2026-11-13）期间修复两处 cfg(unix) 宿主编译盲区（`484379d`、`9ea10e1`），复跑收口登记实验一 14/14、实验二 15/15、实验三 12 PASS + step5 BLOCKED、实验四 load600 决定性判据转绿（`27d1e28`）。执行书（2026-11-14）完成门禁证据身份链修复、实验脚本最小修正与独立交叉审计（attest6 绑定 `46ef279` 干净树 VERIFIED 100.0）。实验二定向四负载共同窗口复测达成满载紧急停止三组全绿，同时发现取消终态缺陷（`405a79a`）。取消链路诊断修复重测（2026-11-14）以 `abf1c46` 修复取消回执与持久化合同矛盾，`ae98bdc` 登记 ok_but_not_persisted 裁决、三轮迭代修复与 fix1 双实验重测独立核验全链。运行时可靠性轮（2026-11-15）完成取消链路收口：`6aee472` 根除快速失败分支伪造 Failed 终态并重查定性丢失通知，`89c780e` 为取消命令在 graph 存储操作锁满时有界重试（exp2-window-fix2 记录的真实根因 database_lock 1/1），exp2-window-fix3 十二判据全绿（两个 SSE 负载均达 cancelled 终态、取消回复均诚实 Ok），exp4 以新冻结 ELF 重贴 load600 标签。
 
-最新干净树全量严格门禁绑定 `72b76f6`：即 `.sisyphus/evidence/` 中 `runStartedUtc` 最新的 `quality-check-*.json`（宿主 MSVC，exit 0 通过，VERIFIED 100.0）；`89c780e` 与 `6aee472` 各有同绑定门禁一份。前轮两次门禁尝试分别被证据容量预检（69 MiB ≥ 64 MiB，两个 2026-11-05 旧证据目录带清单归档至仓库外后复测 17 MiB）与脏树（会话计划文件，已按 .zcode 既有约定忽略）拦下，均已登记。
+最新干净树全量严格门禁绑定 `82b2864`：即 `.sisyphus/evidence/` 中 `runStartedUtc` 最新的 `quality-check-*.json`（宿主 MSVC，exit 0 通过，VERIFIED 100.0）；`72b76f6`/`89c780e`/`6aee472` 各有同绑定门禁一份。前轮两次门禁尝试分别被证据容量预检（69 MiB ≥ 64 MiB，两个 2026-11-05 旧证据目录带清单归档至仓库外后复测 17 MiB）与脏树（会话计划文件，已按 .zcode 既有约定忽略）拦下，均已登记。
 
 取消回执契约（`abf1c46` 建立，`6aee472` 补全）：`RuntimeFacade::cancel` 的 Ok 回复意味着强制 Cancelling/Cancelled 投影已持久化——cancel_control 在取消 worker 释放生命周期门后有界等待（共享 10 秒截止）；等待超时或通知丢失时按原 request 重查 ledger 定性（记录已推进到 Cancelling/终态且流闩锁干净即视为已提交），盲重试被禁止；重复取消的早接受路径同样落在持久记录与首轮持久化结论上（settle_repeated_cancel），不再无条件 Ok。graph 层对终态竞争的取消拒绝（"cannot be cancelled"/"has no uncertain side effect"）按常量分类落入既有 already-terminal 词汇，所有取消拒绝不再伪造 Failed 终态事件，错误携带 graph 真实原因。
 
