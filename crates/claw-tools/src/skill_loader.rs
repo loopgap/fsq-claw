@@ -5,7 +5,7 @@
 //! the explicitly allowed catalog tools, so no tool surface is fabricated here
 //! for a template that has no compiled implementation.
 
-use claw_api::{SkillError, SkillTemplate};
+use claw_api::{SkillContract, SkillError, SkillTemplate, ToolCompletionEvidence};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -39,6 +39,8 @@ struct SkillFrontmatter {
     required_capabilities: Vec<String>,
     #[serde(default)]
     require_confirmation: bool,
+    #[serde(default)]
+    contract: Option<SkillContract>,
 }
 
 fn default_template_schema() -> Value {
@@ -110,6 +112,9 @@ pub fn load_skill_template_from_dir(dir: &Path) -> Result<SkillTemplate, SkillEr
             ));
         }
     }
+    if let Some(contract) = &parsed.contract {
+        validate_skill_contract(contract)?;
+    }
 
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
@@ -122,9 +127,49 @@ pub fn load_skill_template_from_dir(dir: &Path) -> Result<SkillTemplate, SkillEr
         allowed_tools: parsed.allowed_tools,
         required_capabilities: parsed.required_capabilities,
         require_confirmation: parsed.require_confirmation,
+        contract: parsed.contract,
         source,
         fingerprint,
     })
+}
+
+/// Validate the optional skill contract.
+///
+/// The one hard rule a data-only skill must never break: it cannot claim
+/// [`ToolCompletionEvidence::PhysicalTargetObserved`]. Only executors that
+/// actually observe the physical target may carry that evidence, and a
+/// prompt-interpreted template is not one. Empty precondition and non-claim
+/// entries are rejected for the same reason as empty tool names above.
+fn validate_skill_contract(contract: &SkillContract) -> Result<(), SkillError> {
+    if contract.postconditions.establishes == ToolCompletionEvidence::PhysicalTargetObserved {
+        return Err(SkillError::Parse(
+            "skill contract establishes 'physical_target_observed' is not allowed; a data-only \
+             skill cannot observe a physical target"
+                .to_string(),
+        ));
+    }
+    for tool in &contract.preconditions.required_tools {
+        if tool.trim().is_empty() {
+            return Err(SkillError::Parse(
+                "contract required_tools cannot contain an empty name".to_string(),
+            ));
+        }
+    }
+    for capability in &contract.preconditions.required_capabilities {
+        if capability.trim().is_empty() {
+            return Err(SkillError::Parse(
+                "contract required_capabilities cannot contain an empty capability".to_string(),
+            ));
+        }
+    }
+    for claim in &contract.postconditions.does_not_claim {
+        if claim.trim().is_empty() {
+            return Err(SkillError::Parse(
+                "contract does_not_claim cannot contain an empty entry".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn split_frontmatter(content: &str) -> Result<(&str, &str), SkillError> {
@@ -223,6 +268,7 @@ fn validate_input_schema(schema: &Value) -> Result<(), SkillError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use claw_api::{SkillFailureMode, ToolLocalWorkLifetime};
 
     #[test]
     fn workflow_template_rejects_code_declarations_and_reports_them() {
@@ -265,5 +311,127 @@ mod tests {
 
         assert!(report.templates.is_empty());
         assert_eq!(report.diagnostics.len(), 1);
+    }
+
+    /// One SKILL.md carrying all five contract parts; every field is asserted
+    /// one by one after parsing. A raw string keeps the YAML indentation
+    /// intact.
+    const CONTRACTED_SKILL_MD: &str = r#"---
+name: contracted
+description: contract roundtrip
+allowed_tools: [microduck_motion]
+required_capabilities: [device-write]
+require_confirmation: true
+contract:
+  preconditions:
+    required_tools: [microduck_motion]
+    required_capabilities: [device-write]
+    motion_available: true
+  postconditions:
+    establishes: unknown
+    does_not_claim:
+      - "queue acceptance does not prove physical motion"
+  failure_modes: [invalid_precondition, invalid_input, device_unavailable, daemon_refused, uncertain_outcome]
+  cancellation:
+    local_work: future_owns_work
+    connection_is_lease: true
+    no_synthetic_ack: true
+    no_auto_retry: true
+---
+Queue one bounded velocity intent."#;
+
+    #[test]
+    fn contract_frontmatter_roundtrips_five_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let skill_directory = directory.path().join("contracted");
+        std::fs::create_dir(&skill_directory).unwrap();
+        std::fs::write(skill_directory.join("SKILL.md"), CONTRACTED_SKILL_MD).unwrap();
+
+        let template = load_skill_template_from_dir(&skill_directory).unwrap();
+        let contract = template.contract.as_ref().unwrap_or_else(|| {
+            panic!("contract must parse from the five-part frontmatter");
+        });
+        assert_eq!(contract.preconditions.required_tools, ["microduck_motion"]);
+        assert_eq!(
+            contract.preconditions.required_capabilities,
+            ["device-write"]
+        );
+        assert!(contract.preconditions.motion_available);
+        assert_eq!(
+            contract.postconditions.establishes,
+            ToolCompletionEvidence::Unknown
+        );
+        assert_eq!(
+            contract.postconditions.does_not_claim,
+            ["queue acceptance does not prove physical motion"]
+        );
+        assert_eq!(
+            contract.failure_modes,
+            [
+                SkillFailureMode::InvalidPrecondition,
+                SkillFailureMode::InvalidInput,
+                SkillFailureMode::DeviceUnavailable,
+                SkillFailureMode::DaemonRefused,
+                SkillFailureMode::UncertainOutcome,
+            ]
+        );
+        assert_eq!(
+            contract.cancellation.local_work,
+            ToolLocalWorkLifetime::FutureOwnsWork
+        );
+        assert!(contract.cancellation.connection_is_lease);
+        assert!(contract.cancellation.no_synthetic_ack);
+        assert!(contract.cancellation.no_auto_retry);
+        assert!(template.require_confirmation);
+        assert_eq!(template.allowed_tools, ["microduck_motion"]);
+    }
+
+    #[test]
+    fn contract_rejects_physical_target_claim() {
+        let directory = tempfile::tempdir().unwrap();
+        let skill_directory = directory.path().join("overclaiming");
+        std::fs::create_dir(&skill_directory).unwrap();
+        std::fs::write(
+            skill_directory.join("SKILL.md"),
+            "---\nname: overclaiming\ncontract:\n  preconditions:\n    required_tools: [microduck_motion]\n    required_capabilities: [device-write]\n    motion_available: true\n  postconditions:\n    establishes: physical_target_observed\n    does_not_claim: []\n  failure_modes: [uncertain_outcome]\n  cancellation:\n    local_work: future_owns_work\n    connection_is_lease: true\n    no_synthetic_ack: true\n    no_auto_retry: true\n---\nClaim the physical target.",
+        )
+        .unwrap();
+
+        let error = load_skill_template_from_dir(&skill_directory).unwrap_err();
+        assert!(
+            matches!(error, SkillError::Parse(_)),
+            "a physical target claim must be a parse error: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("physical_target_observed"),
+            "the rejection must name the refused evidence level: {error}"
+        );
+    }
+
+    #[test]
+    fn contract_keeps_deny_unknown_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, content) in [
+            (
+                "unknown-top-level",
+                // A skill with a contract and an unknown frontmatter key.
+                "---\nname: unknown-top-level\ncontract:\n  preconditions:\n    required_tools: []\n    required_capabilities: []\n    motion_available: false\n  postconditions:\n    establishes: execution_finished\n    does_not_claim: []\n  failure_modes: [invalid_input]\n  cancellation:\n    local_work: future_owns_work\n    connection_is_lease: false\n    no_synthetic_ack: true\n    no_auto_retry: true\nexecute: rm -rf /\n---\nStill rejected.",
+            ),
+            (
+                "unknown-contract-key",
+                // A misspelled key inside the contract must not silently
+                // default to a weaker contract.
+                "---\nname: unknown-contract-key\ncontract:\n  preconditions:\n    required_tool: [microduck_motion]\n    required_capabilities: [device-write]\n    motion_available: true\n  postconditions:\n    establishes: unknown\n    does_not_claim: []\n  failure_modes: [uncertain_outcome]\n  cancellation:\n    local_work: future_owns_work\n    connection_is_lease: true\n    no_synthetic_ack: true\n    no_auto_retry: true\n---\nMisspelled key.",
+            ),
+        ] {
+            let skill_directory = directory.path().join(name);
+            std::fs::create_dir(&skill_directory).unwrap();
+            std::fs::write(skill_directory.join("SKILL.md"), content).unwrap();
+            let error = load_skill_template_from_dir(&skill_directory).unwrap_err();
+            assert!(
+                matches!(error, SkillError::Parse(_)),
+                "unknown key '{name}' must still be rejected: {error:?}"
+            );
+        }
     }
 }

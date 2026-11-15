@@ -13,6 +13,8 @@ pub mod hosted_plugin;
 pub mod mcp;
 #[cfg(unix)]
 pub mod microduck_interact;
+#[cfg(unix)]
+pub mod microduck_skills;
 pub mod registry;
 #[cfg(feature = "robot")]
 pub mod robot;
@@ -33,6 +35,8 @@ pub use hosted_plugin::*;
 pub use mcp::*;
 #[cfg(unix)]
 pub use microduck_interact::*;
+#[cfg(unix)]
+pub use microduck_skills::*;
 pub use registry::*;
 #[cfg(feature = "robot")]
 pub use robot::*;

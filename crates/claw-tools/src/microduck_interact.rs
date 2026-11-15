@@ -364,8 +364,8 @@ impl Tool for MicroduckChoraleTool {
 mod tests {
     use std::sync::Arc;
 
+    use crate::{AuditLogger, PolicyGate, ToolRegistry};
     use claw_api::{Action, ActionKind, ExecutionRequest, ExecutionState};
-    use claw_tools::{AuditLogger, PolicyGate, ToolRegistry};
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
@@ -393,10 +393,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("robotd.sock");
         let listener = UnixListener::bind(&socket).unwrap();
-        let registry = ToolRegistry::with_tools(vec![
+        let tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(MicroduckThereminTool::new(socket.clone())),
             Arc::new(MicroduckChoraleTool::new(socket)),
-        ]);
+        ];
+        let registry = ToolRegistry::with_tools(tools);
         let descriptors = registry.descriptors();
         assert_eq!(descriptors.len(), 2);
         for descriptor in &descriptors {
@@ -424,11 +425,11 @@ mod tests {
         let socket = directory.path().join("robotd.sock");
         let log_path = directory.path().join("audit.jsonl");
         let logger = Arc::new(AuditLogger::new(log_path.clone()).unwrap());
-        let registry = ToolRegistry::with_tools(vec![
+        let tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(MicroduckThereminTool::new(socket.clone())),
             Arc::new(MicroduckChoraleTool::new(socket)),
-        ])
-        .with_audit_logger(logger);
+        ];
+        let registry = ToolRegistry::with_tools(tools).with_audit_logger(logger);
         let no_capabilities = PolicyGate::default().with_capabilities(std::iter::empty::<&str>());
         for (name, arguments) in [
             (THEREMIN_TOOL, json!({"active": true})),
@@ -592,7 +593,9 @@ mod tests {
         });
         let theremin = MicroduckThereminTool::new(socket);
         let expectations = [
-            "refused (-32000): off",
+            // The refusal message carries the daemon code as the Option
+            // debug form and the daemon text verbatim.
+            "refused (Some(-32000)): off",
             "unexpected operator response version or id",
             "exactly one of result or error",
             "oversized or incomplete operator response",
@@ -627,6 +630,10 @@ mod tests {
         let chorale = MicroduckChoraleTool::new(socket);
         let error = chorale.execute(json!({"active": true})).await.unwrap_err();
         fake.await.unwrap();
-        assert!(error.to_string().contains("refused (-32000): no voice"));
+        assert!(
+            error
+                .to_string()
+                .contains("refused (Some(-32000)): no voice")
+        );
     }
 }

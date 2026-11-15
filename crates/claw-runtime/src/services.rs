@@ -488,6 +488,50 @@ impl RuntimeServices {
                         });
                     }
                 }
+                // A present contract is host-verifiable data: cross-check its
+                // preconditions against the same assembly facts instead of
+                // trusting the declaration.
+                if let Some(contract) = &template.contract {
+                    for tool in &contract.preconditions.required_tools {
+                        if !registered_tools.iter().any(|registered| registered == tool) {
+                            report.diagnostics.push(SkillDiagnostic {
+                                source: template.source.clone(),
+                                message: format!(
+                                    "skill '{}' references missing tool '{tool}'",
+                                    template.id
+                                ),
+                            });
+                        }
+                    }
+                    for capability in &contract.preconditions.required_capabilities {
+                        if !granted_capabilities
+                            .iter()
+                            .any(|granted| granted == capability)
+                        {
+                            report.diagnostics.push(SkillDiagnostic {
+                                source: template.source.clone(),
+                                message: format!(
+                                    "skill '{}' requires ungranted capability '{capability}'",
+                                    template.id
+                                ),
+                            });
+                        }
+                    }
+                    if contract.preconditions.motion_available
+                        && !registered_tools
+                            .iter()
+                            .any(|registered| registered == claw_api::microduck::MOTION_TOOL)
+                    {
+                        report.diagnostics.push(SkillDiagnostic {
+                            source: template.source.clone(),
+                            message: format!(
+                                "skill '{}' references missing tool '{}'",
+                                template.id,
+                                claw_api::microduck::MOTION_TOOL
+                            ),
+                        });
+                    }
+                }
             }
             if source.required && !report.diagnostics.is_empty() {
                 return Err(RuntimeServiceError::Extension(
@@ -3284,5 +3328,91 @@ mod tests {
         );
         second.shutdown().await.unwrap();
         first.shutdown().await.unwrap();
+    }
+
+    /// The shipped skill sources at the repository root. The motion skill
+    /// there is the artifact the contract tests exercise end to end.
+    #[cfg(all(feature = "robot", unix))]
+    fn shipped_skills_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills")
+    }
+
+    #[cfg(all(feature = "robot", unix))]
+    fn config_with_skill_source(root: &Path, skills: PathBuf) -> Config {
+        let mut config = Config::default();
+        config.workspace.root = root.to_path_buf();
+        config.workspace.memory_dir = root.join("runtime");
+        config.workspace.logs_dir = root.join("logs");
+        config.workspace.temp_dir = root.join("tmp");
+        config.memory.path = root.join("memory.db");
+        config.extensions.skills = vec![claw_config::SkillSourceConfig {
+            path: skills,
+            required: false,
+        }];
+        config
+    }
+
+    #[cfg(all(feature = "robot", unix))]
+    #[tokio::test]
+    async fn motion_skill_dropped_on_health_only_host() {
+        use tokio::net::UnixListener;
+
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("robotd.sock");
+        // Bind the health socket so assembly can canonicalize the path; the
+        // daemon itself is never contacted by assembly.
+        let _health_listener = UnixListener::bind(&socket).unwrap();
+        let config = config_with_skill_source(root.path(), shipped_skills_dir());
+        let services =
+            RuntimeServices::start_with_microduck(&config, RuntimeProfile::PcAgent, socket.clone())
+                .await
+                .unwrap();
+        assert!(
+            services
+                .skills()
+                .iter()
+                .all(|template| template.id != "microduck-motion-intent"),
+            "the motion skill must be dropped from a health-only host, got: {:?}",
+            services
+                .skills()
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            services.extension_diagnostics().iter().any(|diagnostic| {
+                diagnostic.message.contains("microduck-motion-intent")
+                    && diagnostic.message.contains("references missing tool")
+            }),
+            "the drop must be explained by a missing-tool diagnostic: {:?}",
+            services.extension_diagnostics()
+        );
+        services.shutdown().await.unwrap();
+    }
+
+    #[cfg(all(feature = "robot", unix))]
+    #[tokio::test]
+    async fn motion_skill_reports_ungranted_capability() {
+        use tokio::net::UnixListener;
+
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("robotd.sock");
+        let _health_listener = UnixListener::bind(&socket).unwrap();
+        let config = config_with_skill_source(root.path(), shipped_skills_dir());
+        let services =
+            RuntimeServices::start_with_microduck(&config, RuntimeProfile::PcAgent, socket)
+                .await
+                .unwrap();
+        assert!(
+            services.extension_diagnostics().iter().any(|diagnostic| {
+                diagnostic.message.contains("microduck-motion-intent")
+                    && diagnostic
+                        .message
+                        .contains("requires ungranted capability 'device-write'")
+            }),
+            "the health-only host must report the ungranted device-write capability: {:?}",
+            services.extension_diagnostics()
+        );
+        services.shutdown().await.unwrap();
     }
 }

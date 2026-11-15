@@ -852,9 +852,9 @@ pub mod microduck_motion {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        use crate::{AuditLogger, PolicyGate, ToolRegistry};
         use claw_api::microduck::MOTION_DEADLINE_HORIZON_MS;
         use claw_api::{Action, ActionKind, ExecutionRequest, ExecutionState};
-        use claw_tools::{AuditLogger, PolicyGate, ToolRegistry};
         use serde_json::json;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::UnixListener;
@@ -1038,10 +1038,10 @@ pub mod microduck_motion {
             assert_eq!(output["session"], "fake");
             assert_eq!(output["observation"], 7);
             assert_eq!(output["captured_ms"], 1_000);
-            assert_eq!(output["state"]["move"]["requested"], [0.2, 0.0, 0.0]);
-            assert_eq!(output["state"]["move"]["limited_by"], ["speed"]);
+            assert_eq!(output["state"]["move"]["requested"], json!([0.2, 0.0, 0.0]));
+            assert_eq!(output["state"]["move"]["limited_by"], json!(["speed"]));
             assert_eq!(output["state"]["loop"]["hz"], 50.0);
-            assert_eq!(output["state"]["velocities"], [0.3]);
+            assert_eq!(output["state"]["velocities"], json!([0.3]));
             fake.await.unwrap();
         }
 
@@ -1079,9 +1079,11 @@ pub mod microduck_motion {
                 assert_eq!(params["sequence"], 1);
                 assert_eq!(params["action_id"], "microduck_move");
                 assert_eq!(params["deadline_ms"], 1_000 + MOTION_DEADLINE_HORIZON_MS);
-                assert_eq!(params["vx"], 0.01);
-                assert_eq!(params["vy"], 0.0);
-                assert_eq!(params["vyaw"], 0.0);
+                // The tool narrows to the daemon's f32 twist units, so the
+                // wire value of 0.01 is its f32 rounding.
+                assert_eq!(params["vx"], 0.01_f32);
+                assert_eq!(params["vy"], 0.0_f32);
+                assert_eq!(params["vyaw"], 0.0_f32);
                 fake_moves.fetch_add(1, Ordering::SeqCst);
                 let move_replied_at = Instant::now();
                 expect_close(&mut stream).await;
@@ -1202,6 +1204,236 @@ pub mod microduck_motion {
                 error.to_string().contains("uncertain"),
                 "a lost acknowledgment must surface as uncertain: {error}"
             );
+        }
+
+        #[tokio::test]
+        async fn move_over_velocity_refused_before_socket() {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("robotd.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let motion = tool(&socket);
+            for arguments in [
+                json!({"action": "move", "vx": 0.2501, "vy": 0.0, "vyaw": 0.0}),
+                json!({"action": "move", "vx": -0.3, "vy": 0.0, "vyaw": 0.0}),
+                json!({"action": "move", "vx": 0.0, "vy": 0.4, "vyaw": 0.0}),
+                json!({"action": "move", "vx": 0.0, "vy": 0.0, "vyaw": 1.0}),
+            ] {
+                let printed = format!("{arguments}");
+                let error =
+                    motion.execute(arguments).await.err().unwrap_or_else(|| {
+                        panic!("an over-cap velocity must be refused: {printed}")
+                    });
+                match error {
+                    ClawError::Tool(message) => {
+                        assert!(
+                            message.contains("velocity cap 0.25"),
+                            "the refusal must name the daemon velocity cap: {message}"
+                        );
+                    }
+                    other => panic!("expected ClawError::Tool, got: {other:?}"),
+                }
+            }
+            expect_no_connection(&listener).await;
+        }
+
+        #[tokio::test]
+        async fn move_uncertain_surfaces_not_retryable() {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("robotd.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let fake = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                reply(
+                    &mut stream,
+                    "agent.observe",
+                    json!({"session": "fake", "observation": 5, "captured_ms": 900}),
+                )
+                .await;
+                reply(
+                    &mut stream,
+                    "agent.acquire",
+                    json!({"session": "fake", "lease": "fake-lease", "expires_ms": 1_150}),
+                )
+                .await;
+                // Acknowledge with an identifier that does not match the sent
+                // action: the acknowledgment is not trustworthy, so the result
+                // of the already-sent intent is uncertain.
+                reply(
+                    &mut stream,
+                    "agent.move",
+                    json!({"action_id": "someone-else", "accepted": true}),
+                )
+                .await;
+                expect_close(&mut stream).await;
+            });
+            let motion = tool(&socket);
+            let error = motion.execute(move_arguments()).await.unwrap_err();
+            fake.await.unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("must not be retried automatically"),
+                "an untrustworthy acknowledgment must surface as non-retryable uncertainty: {error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn move_output_claims_only_queue_acceptance() {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("robotd.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let fake = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                reply(
+                    &mut stream,
+                    "agent.observe",
+                    json!({"session": "fake", "observation": 9, "captured_ms": 4_000}),
+                )
+                .await;
+                reply(
+                    &mut stream,
+                    "agent.acquire",
+                    json!({"session": "fake", "lease": "fake-lease", "expires_ms": 4_250}),
+                )
+                .await;
+                reply(
+                    &mut stream,
+                    "agent.move",
+                    json!({"action_id": "microduck_move", "accepted": true}),
+                )
+                .await;
+                // The tool holds the connection until the intent deadline.
+                expect_close(&mut stream).await;
+            });
+            let motion = tool(&socket);
+            let output: Value =
+                serde_json::from_str(&motion.execute(move_arguments()).await.unwrap()).unwrap();
+            fake.await.unwrap();
+            assert_eq!(output["request_status"], "accepted");
+            assert_eq!(output["application_status"], "intent_held_until_deadline");
+            let stopping = output["stopping"].as_str().unwrap_or_else(|| {
+                panic!("move output must carry the stopping statement: {output}")
+            });
+            assert!(
+                stopping.contains("queue acceptance does not prove physical motion"),
+                "{stopping}"
+            );
+            for key in output.as_object().unwrap().keys() {
+                assert!(
+                    !matches!(
+                        key.as_str(),
+                        "applied" | "displacement" | "distance" | "position" | "odometry" | "pose"
+                    ),
+                    "move output must not carry a displacement claim, found key '{key}'"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn stop_ack_reports_unconfirmed_safe_state() {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("robotd.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let fake = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                reply(
+                    &mut stream,
+                    "agent.observe",
+                    json!({"session": "fake", "observation": 6, "captured_ms": 3_000}),
+                )
+                .await;
+                reply(
+                    &mut stream,
+                    "agent.acquire",
+                    json!({"session": "fake", "lease": "fake-lease", "expires_ms": 3_250}),
+                )
+                .await;
+                reply(
+                    &mut stream,
+                    "agent.stop",
+                    json!({"action_id": "microduck_stop", "accepted": true}),
+                )
+                .await;
+                expect_close(&mut stream).await;
+            });
+            let motion = tool(&socket);
+            let output: Value =
+                serde_json::from_str(&motion.execute(json!({"action": "stop"})).await.unwrap())
+                    .unwrap();
+            fake.await.unwrap();
+            assert_eq!(output["request_status"], "accepted");
+            assert_eq!(output["application_status"], "velocity_intent_cleared");
+            assert_eq!(output["safe_state"], "unconfirmed");
+            assert_eq!(
+                output["safe_state_confirmation_source"],
+                "daemon_ack_clears_velocity_intent_only"
+            );
+            assert!(
+                output["stopping"]
+                    .as_str()
+                    .unwrap()
+                    .contains("does not prove physical stopping")
+            );
+        }
+
+        #[tokio::test]
+        async fn cancelled_move_closes_connection() {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("robotd.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let (moved_tx, moved_rx) = tokio::sync::oneshot::channel::<()>();
+            let fake = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                reply(
+                    &mut stream,
+                    "agent.observe",
+                    json!({"session": "fake", "observation": 2, "captured_ms": 100}),
+                )
+                .await;
+                reply(
+                    &mut stream,
+                    "agent.acquire",
+                    json!({"session": "fake", "lease": "fake-lease", "expires_ms": 350}),
+                )
+                .await;
+                reply(
+                    &mut stream,
+                    "agent.move",
+                    json!({"action_id": "microduck_move", "accepted": true}),
+                )
+                .await;
+                moved_tx.send(()).ok();
+                // The intent is queued and this connection holds it. A
+                // cancelled tool future must drop the connection, which is
+                // the daemon-visible revoke path.
+                let hold_started = Instant::now();
+                expect_close(&mut stream).await;
+                assert!(
+                    hold_started.elapsed()
+                        < Duration::from_millis(MOTION_DEADLINE_HORIZON_MS + MOTION_HOLD_MARGIN_MS),
+                    "an aborted move must close the connection before the hold expires"
+                );
+            });
+            let motion = tool(&socket);
+            let handle = tokio::spawn(async move { motion.execute(move_arguments()).await });
+            moved_rx.await.unwrap();
+            // Let the tool consume the acknowledgment and enter its hold
+            // phase: aborting with the reply still unread in the socket
+            // buffer would close with a reset instead of a clean EOF, and
+            // the lease semantics under test are the clean drop.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            handle.abort();
+            let outcome = handle.await;
+            let cancelled = matches!(outcome, Err(ref join_error) if join_error.is_cancelled());
+            assert!(
+                cancelled,
+                "the move future must have been cancelled: {outcome:?}"
+            );
+            fake.await.unwrap();
         }
     }
 }
