@@ -25,7 +25,7 @@
 
 - 源码门禁绿：绑定 `89c780e` 的最新干净树全量严格门禁通过（VERIFIED 100.0；`6aee472` 亦有同绑定一份）。
 - 100 请求存储绿：`6c233c3` 修复后反例红转绿。
-- 600 请求绿：load600 决定性判据绿，标签已重贴（2026-11-15）：冻结 ELF 为 `89c780e` 构建（claw sha `8616b6fe…`，含 `6c233c3`+`abf1c46`+`6aee472`+`89c780e`），exp3-89c780e 与 exp4-89c780e 的 ELF sha 逐字一致，旧 11-13 ELF（`14eefcec…`）标签作废。probe_pairing round1 fail-closed 红为 D 类方法学挂账，不属 load600 判据。
+- 600 请求绿：load600 决定性判据绿，标签已重贴（2026-11-15）：冻结 ELF 为 `89c780e` 构建（claw sha `8616b6fe…`，含 `6c233c3`+`abf1c46`+`6aee472`+`89c780e`），exp3-89c780e 与 exp4-89c780e 的 ELF sha 逐字一致，旧 11-13 ELF（`14eefcec…`）标签作废。probe_pairing 配对方法学已闭环（2026-11-16）：round1 无数据根因实证为 facade 无条件 5 秒周期维护线程持单槽维护锁、probe 的 ack 闸门获取 fail-closed 撞锁（busy 发生在任何状态变更前，天然可重试）；实验层修复=配对腿外部干扰 busy 一次重试（首试证据留证不覆盖，exp4-cost.sh sha256 `6daabf13…`），exp4-pairfix-89c780e 十判据全绿（本轮零重试命中，干扰为概率性；p99_cost 几何均值 0.9727≤1.05）；生产加固候选（acknowledge_managed 维护闸门有界重试，参照 `89c780e` 先例）登记未实施。
 - ARM64 完整宿主：step5 = BLOCKED。
 - Linux 资源隔离：BLOCKED——当前 Docker 容器无 cgroup v2 控制器委派，须迁移 Linux VM/原生机。
 - 实验二：满载紧急停止共同窗口与停止组达成；exp2-window-fix3 十二判据全绿——两个 SSE 负载均达 cancelled 终态、取消回复均诚实 Ok（`89c780e` 锁重试后收口）。
@@ -87,7 +87,7 @@ root-hygiene 的安全清单与 [`docs/DEV.md`](DEV.md) 保持一致：canonical
 - TUI 新增 `:agent [id]` 选择下一次请求的 Agent 并通过 RuntimeFacade 校验；目前仍是轻量显式选择，不提供未经持久化配额与优先级的后台自动调度。
 - GUI 模型选择和 Agent 工具 profile 变更已接入原生确认、durable proposal 与 reviewer；Debug 面板提供待处理治理提案的批准/拒绝入口。**fingerprint apply 这一段尚未接通**：`apply_model_change` / `apply_agent_tool_profile` 已注册为 Tauri 命令，但没有任何宿主调用它们，且 durable 提案只存指纹、不存候选，因此当前治理链止于 `Approved`，任何已批准的提案都不会真正生效。
 - 取消链路开放工作包已收口（2026-11-15，`6aee472`+`89c780e`）：sse-1 快速失败分支根因实证为 graph 存储单槽操作锁在满载下被持续写入占用（exp2-window-fix2 原始回复逐字记录 database_lock 1/1），修复=终态竞争拒绝按常量分类落入 already-terminal 词汇且不伪造 Failed 终态、Err 路径排空持久化 waiter、丢失通知按账本重查定性、重复取消早接受落于持久事实、取消命令锁满有界重试。新挂账：取消租约沉降竞争（worker 终态停止移除 control 与 agent 控制器租约释放竞争，shutdown 租约排空可超时，测试按 9718 先例收尾）；门禁政策记账张力（VERIFIED 报告内含 Required=false 的 2 Fail 硬件契约步与 6 NotRun quick/core 步，政策文本与判定逻辑表述不一致，属 quality-check.ps1 表述澄清项）。
-- 实验四 load600 标签已重贴（2026-11-15）：新冻结 ARM64 claw sha `8616b6fe…`（含 `6c233c3`+`abf1c46`+`6aee472`+`89c780e`），exp4-89c780e 判据 7 PASS + 3 RED（红全部为 probe_pairing* round1 fail-closed 已知模式，与 fix1 同型无回归）；load600 决定性判据 PASS（两角色 600/600、守恒四项全 holds、p99 438324/340438us）。probe_pairing round1 时序方差仍为 D 类方法学挂账。
+- 实验四 load600 标签已重贴（2026-11-15）：新冻结 ARM64 claw sha `8616b6fe…`（含 `6c233c3`+`abf1c46`+`6aee472`+`89c780e`），exp4-89c780e 判据 7 PASS + 3 RED（红全部为 probe_pairing* round1 fail-closed）；load600 决定性判据 PASS（两角色 600/600、守恒四项全 holds、p99 438324/340438us）。**配对方法学闭环（2026-11-16）**：根因=facade 5 秒周期维护线程与 probe ack 的单槽维护闸门竞争（非时序方差），实验层重试修复后 exp4-pairfix-89c780e 十判据全绿（p99_cost 0.9727、rss/cpu/threads 增量成本全在阈值内、本轮零重试）；生产加固候选（ack 闸门有界重试）登记未实施；load600-candidate-obs.jsonl 0 字节与末尾 ConnectionRefused 为取态失败非数据腿失败（timeline 601 行完整、600/600、p99 与判据行一致），已如实登记。
 
 ## 本轮运行时优化
 

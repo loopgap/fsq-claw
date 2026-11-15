@@ -50,3 +50,13 @@ robot.do | 本地未定义未使用；pinned v47 `DoParams { skill }`（B，vend
 3. "官方 API 47 不应直接升级"——维持，且本地根本未使用官方 robot.move/state/do 面（除 health），升级影响面比执行书预估更小：本地面 = health + 补丁 agent.*，补丁需按 v60+ 重植时才有真实升级工作。
 4. "官方 autod 描述自主守护进程和手柄退让"——autod 晚于本地固定源（d13be2c1 无 autod），当前无冲突面；冲突负例需 v60+ 守护或以 FakeIo 替身承载。
 5. "实验四 p99 438324/340438 µs"——为 exp4-89c780e 同一冻结 ELF 两角色的实测值（独立复算核对与判据行一致），非新旧版本比值（执行书 §6 警告成立，本地证据已按此口径登记）。
+
+## 5. MuJoCo 4.0.0/4.0.1 成对回归冻结清单（2026-11-16 盘点，执行书 §8）
+
+**关键缺口（决定回归可行性）**：固定源内的 MJCF（`kinematics/assets/alpha/robot_walk.xml`，sha256 `078693df…`，110 行已全文读核）是**纯运动学模型**——14 个 hinge 关节 + 1 个 trunk 自由关节，无 `<asset>`/`<geom>` 段、无地板与接触体、无执行器、无 `<option>` 段。4.0.1 修复的稀疏 Cholesky 缺陷作用于**约束 Jacobian 的 Newton 求解路径**，纯运动学模型不经过该路径——**本地资产无法承载成对物理回归**。带接触的物理模型（`robot_groundcontact_backlash.xml` + `scene_backlash.xml`）在外部 RL 仓库，不在固定源内（获取与许可确认=开放项）。kinematics crate 的 FK fixture（`fk_alpha.json`，64 样本）可承载的是**运动学回归**（MJCF→FK 对照），不是物理回归。
+
+**资产哈希（11 文件，find+sort+sha256sum，已复核）**：MJCF `078693df…`；kinematics 源与测试 10 文件（Cargo.toml `a62537e0…`、lib.rs `790bad4e…`——注意 lib.rs:36 `include_str!` 把 MJCF 编译进 crate，改 XML 即改 crate 基线——mjcf.rs `3a80ce00…`、math.rs `d9f33b40…`、hand.rs `ce6b4c01…`、head.rs `e13f0385…`、tof.rs `ac7ca18b…`、fk_against_mujoco.rs `0d5857a0…`、perf_probe.rs `df95426f…`、fixtures/fk_alpha.json `dc7b69ac…`）；duck-sim `scripts/duck-sim` `027505db…`。
+
+**成对回归执行前提（按执行书 §8，全部未决）**：①取得带接触的场景模型（外部 RL 仓库或自建等价接触场景，需说明与官方资产差异）；②MuJoCo 4.0.0 与 4.0.1 双版本运行环境（本地 pip 或容器，**环境选择留待用户确认**，本轮未安装）；③冻结输入序列与种子、每步记录 solver status/关节状态/接触力与穿透/基座倾角/物体位移/终态；④判定规则：任务终态或接触有效性翻转→先冻结新物理基准再继续算法对比；容差内浮点差异→保留旧结果为历史并标注版本。所有最终论文曲线只用声明的同一物理版本与模型哈希。
+
+**上游归档哈希登记（补 2026-11-15 待办）**：`.tmp/microduck-upstream/microduck-d13be2c1a2f4b1e0b0e499b08b92f870518b1384.tar.gz` sha256 = `29de7e830a80d9c111ec5cd55aa228c0f534f8880329cf46df0aba3b1c3aa197`——固定 SHA `d13be2c1…` 的可复验锚点自此有两级（GitHub ref 重取 + 本地归档哈希）。
