@@ -735,6 +735,36 @@ impl GraphRunner {
         }
     }
 
+    /// Acquire the graph store's single operation slot. A cancel under load
+    /// can lose the slot to a concurrent write; the refusal is pre-mutation
+    /// (nothing happened), so the cancel path retries a bounded number of
+    /// times instead of surfacing a transient busy as a terminal failure
+    /// (2026-11-15 sse-1 root cause: "database_lock: 1/1" under the four-load
+    /// window, recorded verbatim in exp2-window-fix2's cancel observation).
+    /// Non-cancel commands keep the fail-fast refusal unchanged.
+    async fn acquire_operation_lock(
+        &self,
+        is_cancel: bool,
+    ) -> claw_api::Result<Option<std::fs::File>> {
+        const CANCEL_LOCK_RETRIES: u32 = 5;
+        const CANCEL_LOCK_RETRY_BACKOFF: std::time::Duration =
+            std::time::Duration::from_millis(100);
+        match self.store.lock_operation().await {
+            Ok(guard) => Ok(guard),
+            Err(error) if !is_cancel => Err(error),
+            Err(mut last) => {
+                for _ in 0..CANCEL_LOCK_RETRIES {
+                    tokio::time::sleep(CANCEL_LOCK_RETRY_BACKOFF).await;
+                    match self.store.lock_operation().await {
+                        Ok(guard) => return Ok(guard),
+                        Err(error) => last = error,
+                    }
+                }
+                Err(last)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_owned(
         &self,
@@ -748,7 +778,7 @@ impl GraphRunner {
         cancel_slot: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> GraphOutcome {
         let is_cancel = matches!(&command, GraphCommand::Cancel { .. });
-        let operation = match self.store.lock_operation().await {
+        let operation = match self.acquire_operation_lock(is_cancel).await {
             Ok(guard) => guard,
             Err(error) => {
                 return GraphOutcome::Failed(format!("graph operation lock failed: {error}"));
