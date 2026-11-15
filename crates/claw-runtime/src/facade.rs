@@ -10185,7 +10185,7 @@ mod configured_model_tests {
     /// re-opened on the cancel path).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cancel_terminal_stop_then_provider_release_still_shuts_down_cleanly() {
-        let (facade, _services, _directory, control, chat_release, _calls) =
+        let (facade, services, _directory, control, chat_release, _calls) =
             test_facade_with_parked_agent().await;
         let run_id = control.run_id.clone();
 
@@ -10227,17 +10227,34 @@ mod configured_model_tests {
             }
         })
         .await
-        .expect(
-            "the agent worker must settle after the provider returns (lease holder diagnosis \
-             if this times out: agent_done={}, worker_done={}, event_failed={}, pending_events={})",
-        );
+        .unwrap_or_else(|_| {
+            panic!(
+                "the agent worker must settle after the provider returns (lease holder \
+                 diagnosis: agent_done={}, worker_done={}, event_failed={}, worker_stop={}, \
+                 pending_events={})",
+                control.agent_done_flag.load(Ordering::Acquire),
+                control.worker_done_flag.load(Ordering::Acquire),
+                control.event_failed.load(Ordering::Acquire),
+                control.worker_stop.load(Ordering::Acquire),
+                control.pending_events.load(Ordering::Acquire),
+            )
+        });
+        let agent_done_at_settle = control.agent_done_flag.load(Ordering::Acquire);
+        let worker_done_at_settle = control.worker_done_flag.load(Ordering::Acquire);
+        let record_state = durable_record(&services, &run_id).lifecycle_state;
         // Release the test's control Arc so the only remaining lease holder
         // can be the runtime itself (the 9814 pattern).
         drop(control);
-        timeout(Duration::from_secs(30), facade.shutdown())
-            .await
-            .expect("shutdown must stay bounded")
-            .expect("shutdown must drain every lease after the cancel settles");
+        let shutdown = timeout(Duration::from_secs(30), facade.shutdown()).await;
+        match shutdown {
+            Ok(Ok(())) => {}
+            other => panic!(
+                "shutdown must drain every lease after the cancel settles \
+                 (agent_done_at_settle={agent_done_at_settle}, \
+                 worker_done_at_settle={worker_done_at_settle}, record_state={record_state:?}, \
+                 outcome={other:?})",
+            ),
+        }
     }
 
     /// Repeating an accepted cancellation must not assert a success the first
