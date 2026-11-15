@@ -13,22 +13,22 @@
 
 当前候选采用 Rust 生产后端与 Python 实验、回放和验证层；Go 网关的对照记录保留在历史证据中，候选源码已改为可选 Rust 网关。Microduck 生产宿主只开放健康读取，接管与动作恢复使用固定官方 API 47 的 FakeIo，默认不连接真实设备。
 
-已收口批次按时间序：任务书（2026-11-13）动作 1 能力审计收口（`513ca19`，attest4 干净树 VERIFIED 100.0）；唯一优先修复把 100 请求存储预约缺陷定位到行并落地（`6c233c3`），反例 `storage_reservation_accumulation` 红转绿。容器复跑（2026-11-13）期间修复两处 cfg(unix) 宿主编译盲区（`484379d`、`9ea10e1`），复跑收口登记实验一 14/14、实验二 15/15、实验三 12 PASS + step5 BLOCKED、实验四 load600 决定性判据转绿（`27d1e28`）。执行书（2026-11-14）完成门禁证据身份链修复、实验脚本最小修正与独立交叉审计（attest6 绑定 `46ef279` 干净树 VERIFIED 100.0）。实验二定向四负载共同窗口复测达成满载紧急停止三组全绿，同时发现取消终态缺陷（`405a79a`）。取消链路诊断修复重测（2026-11-14）以 `abf1c46` 修复取消回执与持久化合同矛盾，`ae98bdc` 登记 ok_but_not_persisted 裁决、三轮迭代修复与 fix1 双实验重测独立核验全链。`abf1c46` 之后没有 `crates/` 源码改动。
+已收口批次按时间序：任务书（2026-11-13）动作 1 能力审计收口（`513ca19`，attest4 干净树 VERIFIED 100.0）；唯一优先修复把 100 请求存储预约缺陷定位到行并落地（`6c233c3`），反例 `storage_reservation_accumulation` 红转绿。容器复跑（2026-11-13）期间修复两处 cfg(unix) 宿主编译盲区（`484379d`、`9ea10e1`），复跑收口登记实验一 14/14、实验二 15/15、实验三 12 PASS + step5 BLOCKED、实验四 load600 决定性判据转绿（`27d1e28`）。执行书（2026-11-14）完成门禁证据身份链修复、实验脚本最小修正与独立交叉审计（attest6 绑定 `46ef279` 干净树 VERIFIED 100.0）。实验二定向四负载共同窗口复测达成满载紧急停止三组全绿，同时发现取消终态缺陷（`405a79a`）。取消链路诊断修复重测（2026-11-14）以 `abf1c46` 修复取消回执与持久化合同矛盾，`ae98bdc` 登记 ok_but_not_persisted 裁决、三轮迭代修复与 fix1 双实验重测独立核验全链。运行时可靠性轮（2026-11-15）完成取消链路收口：`6aee472` 根除快速失败分支伪造 Failed 终态并重查定性丢失通知，`89c780e` 为取消命令在 graph 存储操作锁满时有界重试（exp2-window-fix2 记录的真实根因 database_lock 1/1），exp2-window-fix3 十二判据全绿（两个 SSE 负载均达 cancelled 终态、取消回复均诚实 Ok），exp4 以新冻结 ELF 重贴 load600 标签。
 
-最新干净树全量严格门禁绑定 `abf1c46`：即 `.sisyphus/evidence/` 中 `runStartedUtc` 最新的 `quality-check-*.json`（宿主 MSVC，exit 0 通过）；其前两次门禁尝试分别被 fmt-check 与一个并行负载下的测试偶发拦下，均已按判别式处置并登记。当前 HEAD `ae98bdc`（main）在该门禁之后仅追加证据登记与文档。
+最新干净树全量严格门禁绑定 `89c780e`：即 `.sisyphus/evidence/` 中 `runStartedUtc` 最新的 `quality-check-*.json`（宿主 MSVC，exit 0 通过，VERIFIED 100.0）；`6aee472` 另有同绑定门禁一份。本轮前两次门禁尝试分别被证据容量预检（69 MiB ≥ 64 MiB，两个 2026-11-05 旧证据目录带清单归档至仓库外后复测 17 MiB）与脏树（会话计划文件，已按 .zcode 既有约定忽略）拦下，均已登记。
 
-取消回执契约（`abf1c46` 新语义）：`RuntimeFacade::cancel` 的 Ok 回复意味着强制 Cancelling/Cancelled 投影已持久化——cancel_control 在取消 worker 释放生命周期门后有界等待，共享 10 秒截止；超时或投影被事件 worker 丢弃时如实返回 Err，并附带 pending_events/event_failed/worker_stop 诊断字段。已知例外：重复取消的早接受路径（cancel_run 的 control.cancelled 标志）不经等待直接 Ok——HEAD 既有语义，已登记。
+取消回执契约（`abf1c46` 建立，`6aee472` 补全）：`RuntimeFacade::cancel` 的 Ok 回复意味着强制 Cancelling/Cancelled 投影已持久化——cancel_control 在取消 worker 释放生命周期门后有界等待（共享 10 秒截止）；等待超时或通知丢失时按原 request 重查 ledger 定性（记录已推进到 Cancelling/终态且流闩锁干净即视为已提交），盲重试被禁止；重复取消的早接受路径同样落在持久记录与首轮持久化结论上（settle_repeated_cancel），不再无条件 Ok。graph 层对终态竞争的取消拒绝（"cannot be cancelled"/"has no uncertain side effect"）按常量分类落入既有 already-terminal 词汇，所有取消拒绝不再伪造 Failed 终态事件，错误携带 graph 真实原因。
 
 开放工作包与挂账项见"当前明确缺口"，长测准入现状见下节。官方 rootfs 与用户态仿真只证明功能和 ABI，RK3566 的物理周期、温度、媒体并发和停止结果仍须设备实测。Web 和手机端当前交付协议，界面开发继续延后。
 
 ## 长测准入现状（阶段四前置）
 
-- 源码门禁绿：绑定 `abf1c46` 的最新干净树全量严格门禁通过。
+- 源码门禁绿：绑定 `89c780e` 的最新干净树全量严格门禁通过（VERIFIED 100.0；`6aee472` 亦有同绑定一份）。
 - 100 请求存储绿：`6c233c3` 修复后反例红转绿。
-- 600 请求绿：load600 决定性判据绿。注记：该轮冻结 ELF 为 2026-11-13 构建（仅含 `6c233c3`），不含 `abf1c46`；load600 无取消流量，绿结论不受影响，标签须待实验三重建冻结二进制后重贴。
+- 600 请求绿：load600 决定性判据绿，标签已重贴（2026-11-15）：冻结 ELF 为 `89c780e` 构建（claw sha `8616b6fe…`，含 `6c233c3`+`abf1c46`+`6aee472`+`89c780e`），exp3-89c780e 与 exp4-89c780e 的 ELF sha 逐字一致，旧 11-13 ELF（`14eefcec…`）标签作废。probe_pairing round1 fail-closed 红为 D 类方法学挂账，不属 load600 判据。
 - ARM64 完整宿主：step5 = BLOCKED。
 - Linux 资源隔离：BLOCKED——当前 Docker 容器无 cgroup v2 控制器委派，须迁移 Linux VM/原生机。
-- 实验二：满载紧急停止共同窗口与停止组达成；取消修复后 sse-0 终态落库已证实；sse-1 快速失败分支 undetermined 挂账。
+- 实验二：满载紧急停止共同窗口与停止组达成；exp2-window-fix3 十二判据全绿——两个 SSE 负载均达 cancelled 终态、取消回复均诚实 Ok（`89c780e` 锁重试后收口）。
 - 调度与看护：待执行。
 - 授权点 2（24 小时挂机长测启动时机）等待用户确认。
 
@@ -86,8 +86,8 @@ root-hygiene 的安全清单与 [`docs/DEV.md`](DEV.md) 保持一致：canonical
 - 高风险治理当前已形成 proposal/review/apply ledger 与 fail-closed runtime path；源码、规则和通用 prompt 的自动候选生产者尚未接入独立生成器，默认仍只能由宿主显式创建提案。
 - TUI 新增 `:agent [id]` 选择下一次请求的 Agent 并通过 RuntimeFacade 校验；目前仍是轻量显式选择，不提供未经持久化配额与优先级的后台自动调度。
 - GUI 模型选择和 Agent 工具 profile 变更已接入原生确认、durable proposal 与 reviewer；Debug 面板提供待处理治理提案的批准/拒绝入口。**fingerprint apply 这一段尚未接通**：`apply_model_change` / `apply_agent_tool_profile` 已注册为 Tauri 命令，但没有任何宿主调用它们，且 durable 提案只存指纹、不存候选，因此当前治理链止于 `Approved`，任何已批准的提案都不会真正生效。
-- 取消链路开放工作包（登记在案，未修复）：满载 model_hold 窗口下 `GraphCommand::Cancel` 可能对被阻塞运行返回 Completed|Failed，取消 Err 从快速失败分支提前传播、已排队事件不落库——事件 worker 停转根因 undetermined（facade.rs 快速失败分支与取消 worker 交错，证据与修复指向已登记 `ae98bdc`）。
-- 实验四 load600 冻结 ELF 标签不实：冻结 ELF 为 2026-11-13 构建、仅含 `6c233c3`，不含 `abf1c46`；load600 绿结论不受影响，重贴条件见"长测准入现状"。
+- 取消链路开放工作包已收口（2026-11-15，`6aee472`+`89c780e`）：sse-1 快速失败分支根因实证为 graph 存储单槽操作锁在满载下被持续写入占用（exp2-window-fix2 原始回复逐字记录 database_lock 1/1），修复=终态竞争拒绝按常量分类落入 already-terminal 词汇且不伪造 Failed 终态、Err 路径排空持久化 waiter、丢失通知按账本重查定性、重复取消早接受落于持久事实、取消命令锁满有界重试。新挂账：取消租约沉降竞争（worker 终态停止移除 control 与 agent 控制器租约释放竞争，shutdown 租约排空可超时，测试按 9718 先例收尾）；门禁政策记账张力（VERIFIED 报告内含 Required=false 的 2 Fail 硬件契约步与 6 NotRun quick/core 步，政策文本与判定逻辑表述不一致，属 quality-check.ps1 表述澄清项）。
+- 实验四 load600 标签已重贴（2026-11-15）：新冻结 ARM64 claw sha `8616b6fe…`（含 `6c233c3`+`abf1c46`+`6aee472`+`89c780e`），exp4-89c780e 判据 7 PASS + 3 RED（红全部为 probe_pairing* round1 fail-closed 已知模式，与 fix1 同型无回归）；load600 决定性判据 PASS（两角色 600/600、守恒四项全 holds、p99 438324/340438us）。probe_pairing round1 时序方差仍为 D 类方法学挂账。
 
 ## 本轮运行时优化
 
