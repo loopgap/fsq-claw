@@ -294,6 +294,10 @@ $snapshotOwnedFields = @(
 $snapshotOwnerFunctions = @(
     "acknowledge",
     "acknowledge_managed",
+    # The 2026-11-16 P0 fix extracted the acknowledge_managed spawn body into
+    # this function verbatim (bounded retry added around it); the snapshot
+    # write moved with it, so the publisher set follows the rename.
+    "acknowledge_attempt",
     "finish_acknowledged_control",
     "enter_event_recovery",
     "persist_runtime_event",
