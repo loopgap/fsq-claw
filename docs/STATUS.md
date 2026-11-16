@@ -6,7 +6,7 @@
 
 - 当前证据 = `.sisyphus/evidence/` 中 `runStartedUtc` 最新的 `quality-check-*.json`；`stage` 字段决定它覆盖的阶段范围，partial stage 不是全量证据。
 - 报告的 `repository.commit` / `repository.dirty` / `repository.cleanStateStable` 决定它能证明什么。`dirty=true` 或 `cleanStateStable=false` 的报告只能作为历史上下文。
-- 当前最新干净树全量报告绑定 `82b2864`（`dirty=false`、`cleanStateStable=true`、VERIFIED 100.0），其 `status=VERIFIED` 只对 `82b2864` 有效；其后提交仅追加文档与登记（不改 `crates/`）。引用报告结论时必须连带绑定关系；`abf1c46`/`ae98bdc`/`89c780e`/`72b76f6` 时代的报告为各自绑定提交的历史证据。
+- 当前最新干净树全量报告绑定 `6335661`（`dirty=false`、`cleanStateStable=true`、VERIFIED 100.0），其 `status=VERIFIED` 只对 `82b2864` 有效；其后提交仅追加文档与登记（不改 `crates/`）。引用报告结论时必须连带绑定关系；`abf1c46`/`ae98bdc`/`89c780e`/`72b76f6` 时代的报告为各自绑定提交的历史证据。
 - 历史基线提交（如 `732ed08`）的提交记录中列出的"已知偏差"只描述**该提交自身**的状态；已被后续提交修复的偏差必须按后续提交的代码与测试判断，不得据历史提交记录推断当前仍有该偏差。
 
 ## 当前结论
