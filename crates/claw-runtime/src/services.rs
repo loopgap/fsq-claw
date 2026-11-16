@@ -137,6 +137,10 @@ pub struct RuntimeServices {
     robot: Option<RobotRuntime>,
     skills: Vec<SkillTemplate>,
     extension_diagnostics: Vec<SkillDiagnostic>,
+    /// Volatile per-thread request version clock. The facade bumps it on
+    /// every fresh request claim; skill model calls read it to detect that a
+    /// newer request claimed the thread before their result is consumed.
+    task_version_clock: Arc<crate::TaskVersionClock>,
     /// Runtime-owned skill sequence engine. Sequences are host-provisioned
     /// TOML definitions; the lock also serializes sequence runs so two
     /// sequences never interleave their device steps.
@@ -570,6 +574,15 @@ impl RuntimeServices {
                 false
             }
         });
+        // Provider-visible skill selection: the final, cross-checked skill set
+        // becomes one registered tool. The kernel and graph runner are wired
+        // right after they are built below.
+        let mut registry = registry;
+        let _skill_run_wiring = crate::skill_run::register_skill_run_tool(
+            &mut registry,
+            Arc::new(skills.clone()),
+            Arc::new(extension_diagnostics.clone()),
+        )?;
         let runtime_memory_dir = resolve_runtime_path(&config.workspace.memory_dir)?;
         std::fs::create_dir_all(&runtime_memory_dir)?;
         let runtime_memory_dir = std::fs::canonicalize(runtime_memory_dir)?;
@@ -881,6 +894,7 @@ impl RuntimeServices {
             robot,
             skills,
             extension_diagnostics,
+            task_version_clock: Arc::new(crate::TaskVersionClock::default()),
             sop: Mutex::new(SopEngine::new()),
             shutdown_result: Mutex::new(None),
             shutdown_gate: Mutex::new(()),
@@ -973,10 +987,18 @@ impl RuntimeServices {
             self.agent_tools(),
             self.profile,
         )
-        .with_workspace_root(Arc::clone(&self.workspace_root));
+        .with_workspace_root(Arc::clone(&self.workspace_root))
+        .with_task_version_clock(Arc::clone(&self.task_version_clock));
         #[cfg(all(feature = "robot", unix))]
         let bindings = bindings.with_microduck_socket(self.microduck_socket.clone());
         Arc::new(bindings)
+    }
+
+    /// The volatile per-thread request version clock shared with the facade's
+    /// claim path and every agent lease built from these bindings.
+    #[must_use]
+    pub(crate) fn task_version_clock(&self) -> Arc<crate::TaskVersionClock> {
+        Arc::clone(&self.task_version_clock)
     }
 
     #[must_use]

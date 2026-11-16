@@ -17,6 +17,7 @@ pub mod orchestrator;
 pub mod projection;
 pub mod restart;
 pub mod scheduler;
+mod skill_run;
 mod storage_budget;
 
 pub mod heartbeat;
@@ -34,6 +35,9 @@ pub mod graph;
 #[cfg(feature = "robot")]
 pub mod robot;
 pub mod task_pool;
+mod task_version;
+
+pub(crate) use task_version::TaskVersionClock;
 
 pub use agent::*;
 pub use backup::*;

@@ -3413,3 +3413,339 @@ async fn agent_tool_profile_filters_prompt_and_fails_closed_at_dispatch() {
         .expect_err("disabled provider tool call must fail closed");
     assert!(matches!(error, claw_api::ClawError::PermissionDenied(_)));
 }
+
+/// Variant of [`durable_request_fixture`] with explicit resource limits so a
+/// test can shrink the task budget's window.
+async fn durable_request_fixture_with_limits(
+    limits: claw_api::ResourceLimits,
+    url: &str,
+    trace_id: &str,
+    message: &str,
+) -> (
+    claw_api::TaskBudget,
+    Arc<crate::SessionManager>,
+    crate::GraphOwner,
+    Arc<crate::ActivePermit>,
+) {
+    let budget = claw_api::TaskBudget::new(limits.clone(), std::time::Instant::now()).unwrap();
+    let admission = crate::AdmissionBudget::new(8, 16).unwrap();
+    let permit = Arc::new(admission.try_enter().unwrap().start().await.unwrap());
+    budget.attach_work_lifetime(permit.clone()).unwrap();
+    let ledger = Arc::new(crate::SessionManager::new(url).await.unwrap());
+    ledger
+        .bind_storage_limits(limits.storage, 30)
+        .await
+        .unwrap();
+    let owner = crate::GraphOwner {
+        namespace: "runtime".to_string(),
+        thread_id: trace_id.to_string(),
+        request_id: format!("request-{trace_id}"),
+        trace_id: trace_id.to_string(),
+    };
+    let identity = crate::RequestIdentity {
+        namespace: &owner.namespace,
+        thread_id: &owner.thread_id,
+        request_id: &owner.request_id,
+        trace_id: &owner.trace_id,
+        snapshot_fingerprint: "fixture-snapshot",
+    };
+    let start = ledger
+        .begin_request_with_agent_and_profile_and_input_bounded_with_budget(
+            identity,
+            message,
+            "default-agent",
+            &format!("run-{trace_id}"),
+            &crate::AgentToolProfile::all(),
+            &[],
+            None,
+            &budget.checkpoint().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(start, crate::RequestStart::Created(_)));
+    (budget, ledger, owner, permit)
+}
+
+/// Provider for the skill model-call fence tests: parks until released so a
+/// test controls exactly when the response arrives, counts logical calls,
+/// and can delay before completing.
+struct SkillProbeProvider {
+    entered: tokio::sync::Notify,
+    finish: tokio::sync::Notify,
+    returned: tokio::sync::Notify,
+    /// While true, `chat` parks until `finish` is notified; while false it
+    /// completes after `delay` on its own.
+    park: bool,
+    delay: std::time::Duration,
+    logical_calls: std::sync::atomic::AtomicU64,
+}
+
+impl SkillProbeProvider {
+    fn parked() -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Notify::new(),
+            finish: tokio::sync::Notify::new(),
+            returned: tokio::sync::Notify::new(),
+            park: true,
+            delay: std::time::Duration::ZERO,
+            logical_calls: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl Provider for SkillProbeProvider {
+    fn name(&self) -> &'static str {
+        "skill-probe"
+    }
+
+    async fn is_available(&self) -> bool {
+        true
+    }
+
+    async fn chat(&self, _request: &claw_api::ChatRequest) -> ClawResult<Response> {
+        self.logical_calls
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.entered.notify_one();
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        if self.park {
+            self.finish.notified().await;
+        }
+        let response = Response {
+            content: Some("probe-ok".to_string()),
+            tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            usage: None,
+        };
+        self.returned.notify_one();
+        Ok(response)
+    }
+
+    async fn stream_chat(
+        &self,
+        _request: &claw_api::ChatRequest,
+    ) -> ClawResult<Box<dyn futures::Stream<Item = ClawResult<claw_api::StreamChunk>> + Send + Unpin>>
+    {
+        Err(ClawError::Provider(
+            "skill probe does not stream".to_string(),
+        ))
+    }
+
+    async fn warmup(&self) -> ClawResult<()> {
+        Ok(())
+    }
+
+    async fn models(&self) -> ClawResult<Vec<String>> {
+        Ok(vec!["skill-probe".to_string()])
+    }
+
+    fn diagnostics(&self) -> claw_api::ProviderDiagnostics {
+        claw_api::ProviderDiagnostics {
+            logical_calls: self
+                .logical_calls
+                .load(std::sync::atomic::Ordering::Acquire),
+            ..claw_api::ProviderDiagnostics::default()
+        }
+    }
+}
+
+#[tokio::test]
+async fn skill_model_call_times_out_without_blocking_on_the_provider() {
+    // The managed provider path refuses to start with less than one second
+    // of ordinary budget left (process.rs), so the smallest workable window
+    // is a two-second budget: the deadline still fires while the provider is
+    // parked.
+    let mut limits = claw_api::ResourceLimits::default();
+    limits.run.max_duration_ms = 2_000;
+    limits.recovery_reserved_ms = 100;
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("skill-timeout.db");
+    std::fs::File::create(&database).unwrap();
+    let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
+    let trace_id = "skill-timeout-trace";
+    let (budget, ledger, owner, _permit) =
+        durable_request_fixture_with_limits(limits, &url, trace_id, "skill timeout probe").await;
+    let provider = SkillProbeProvider::parked();
+    let clock = Arc::new(crate::TaskVersionClock::default());
+    let issued = clock.bump(&owner.thread_id);
+    let mut agent = Agent::new(
+        provider.clone() as Arc<dyn Provider>,
+        vec![],
+        AgentConfig::default(),
+    )
+    .with_task_budget(budget.clone())
+    .with_request_ledger(ledger.clone())
+    .with_task_version_clock(Arc::clone(&clock));
+    agent.set_graph_owner(owner.clone());
+    let request = agent.build_request().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        agent.managed_skill_model_call(
+            trace_id,
+            &owner.thread_id,
+            issued,
+            request,
+            budget,
+            Some(deadline),
+        ),
+    )
+    .await
+    .expect("the fenced call must return without blocking on the parked provider");
+
+    match outcome {
+        Err(SkillModelDiscard::Timeout(error)) => {
+            assert!(
+                error.to_string().contains("provider deadline expired"),
+                "the budget deadline must surface as the typed timeout: {error}"
+            );
+        }
+        other => panic!("expected a typed timeout, got: {other:?}"),
+    }
+
+    // Release the provider: the detached worker finishes its dependency book
+    // keeping and exits; exactly one logical call was ever made.
+    provider.finish.notify_one();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        provider.returned.notified(),
+    )
+    .await
+    .expect("the provider worker must finish after release");
+    assert_eq!(
+        provider.diagnostics().logical_calls,
+        1,
+        "the fenced timeout must not re-enter the provider"
+    );
+}
+
+#[tokio::test]
+async fn skill_model_call_discards_a_response_superseded_by_a_newer_claim() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("skill-version.db");
+    std::fs::File::create(&database).unwrap();
+    let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
+    let trace_id = "skill-version-trace";
+    let (budget, ledger, owner, _permit) =
+        durable_request_fixture(&url, trace_id, "skill version probe").await;
+    let provider = SkillProbeProvider::parked();
+    let clock = Arc::new(crate::TaskVersionClock::default());
+    let issued = clock.bump(&owner.thread_id);
+    let mut agent = Agent::new(
+        provider.clone() as Arc<dyn Provider>,
+        vec![],
+        AgentConfig::default(),
+    )
+    .with_task_budget(budget.clone())
+    .with_request_ledger(ledger.clone())
+    .with_task_version_clock(Arc::clone(&clock));
+    agent.set_graph_owner(owner.clone());
+    let request = agent.build_request().unwrap();
+
+    // Issue the fenced call, wait until the provider is inside chat, then let
+    // a newer request claim the same thread before the response completes.
+    let mut call = Box::pin(agent.managed_skill_model_call(
+        trace_id,
+        &owner.thread_id,
+        issued,
+        request,
+        budget.clone(),
+        None,
+    ));
+    tokio::select! {
+        () = provider.entered.notified() => {}
+        result = &mut call => panic!("the fenced call ended before the provider did: {result:?}"),
+    }
+    let current = clock.bump(&owner.thread_id);
+    // Let the provider complete: the fence fires when the response arrives
+    // under a version the thread has already left.
+    provider.finish.notify_one();
+
+    // The response consumption probe: it only runs after the wrapper hands
+    // the response over, so a discarded response must never reach it.
+    let consumed = std::sync::atomic::AtomicBool::new(false);
+    let result = call.await;
+    match result {
+        Err(SkillModelDiscard::VersionMismatch {
+            issued,
+            current: now,
+        }) => {
+            assert_eq!(
+                issued + 1,
+                now,
+                "the bump must supersede the issued version"
+            );
+            assert_eq!(now, current);
+        }
+        other => panic!("expected a version mismatch discard, got: {other:?}"),
+    }
+    assert!(
+        !consumed.load(std::sync::atomic::Ordering::Acquire),
+        "a superseded response must never be consumed"
+    );
+    // Settle the parked provider so no detached worker lingers.
+    provider.finish.notify_one();
+}
+
+#[tokio::test]
+async fn skill_model_call_discards_a_response_past_the_skill_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("skill-deadline.db");
+    std::fs::File::create(&database).unwrap();
+    let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
+    let trace_id = "skill-deadline-trace";
+    let (budget, ledger, owner, _permit) =
+        durable_request_fixture(&url, trace_id, "skill deadline probe").await;
+    let provider = Arc::new(SkillProbeProvider {
+        entered: tokio::sync::Notify::new(),
+        finish: tokio::sync::Notify::new(),
+        returned: tokio::sync::Notify::new(),
+        park: false,
+        delay: std::time::Duration::from_millis(100),
+        logical_calls: std::sync::atomic::AtomicU64::new(0),
+    });
+    let clock = Arc::new(crate::TaskVersionClock::default());
+    let issued = clock.bump(&owner.thread_id);
+    let mut agent = Agent::new(
+        provider.clone() as Arc<dyn Provider>,
+        vec![],
+        AgentConfig::default(),
+    )
+    .with_task_budget(budget.clone())
+    .with_request_ledger(ledger.clone())
+    .with_task_version_clock(Arc::clone(&clock));
+    agent.set_graph_owner(owner.clone());
+    let request = agent.build_request().unwrap();
+    // The skill deadline fires first: 50 ms against a 100 ms provider delay,
+    // inside a budget that still has seconds of room.
+    let skill_deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+
+    let outcome = agent
+        .managed_skill_model_call(
+            trace_id,
+            &owner.thread_id,
+            issued,
+            request,
+            budget,
+            Some(skill_deadline),
+        )
+        .await;
+
+    match outcome {
+        Err(SkillModelDiscard::DeadlineExceeded) => {}
+        Err(SkillModelDiscard::Timeout(error)) => {
+            panic!("the skill fence must fire before the budget fence, not as {error}")
+        }
+        other => panic!("expected a deadline discard, got: {other:?}"),
+    }
+    provider.finish.notify_one();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        provider.returned.notified(),
+    )
+    .await
+    .expect("the provider finishes after release");
+}

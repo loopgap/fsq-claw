@@ -745,6 +745,11 @@ pub struct SkillSourceConfig {
     pub path: PathBuf,
     #[serde(default)]
     pub required: bool,
+    /// Optional per-model-call deadline in milliseconds for runs that execute
+    /// this skill source's skills. `None` keeps today's behaviour: the skill
+    /// model call is bounded only by the task budget's own deadline.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Existing device transports supported by the robot runtime.

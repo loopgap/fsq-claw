@@ -1054,6 +1054,9 @@ pub struct RuntimeFacade {
     /// Serializes durable agent-state mutations with their in-memory
     /// projections, while new runs retain a shared read lease.
     agent_state_gate: RwLock<()>,
+    /// Volatile per-thread request version clock, shared with the services'
+    /// agent bindings. Bumped once per fresh (non-replay) request claim.
+    task_versions: Arc<crate::TaskVersionClock>,
     pending_events: Arc<AtomicU64>,
     flush_notify: Arc<Notify>,
     shutdown_gate: Mutex<()>,
@@ -1121,6 +1124,7 @@ impl RuntimeFacade {
                 last_active: chrono::Utc::now().to_rfc3339(),
             },
         );
+        let task_version_clock = services.task_version_clock();
         let facade = Arc::new(Self {
             started_at: Instant::now(),
             controller,
@@ -1160,6 +1164,7 @@ impl RuntimeFacade {
             request_claim_gates: std::array::from_fn(|_| Mutex::new(())),
             outstanding_gate: Mutex::new(()),
             agent_state_gate: RwLock::new(()),
+            task_versions: task_version_clock,
             pending_events,
             flush_notify,
             shutdown_gate: Mutex::new(()),
@@ -2270,6 +2275,10 @@ impl RuntimeFacade {
             .or(session.agent_id.clone())
             .unwrap_or_else(|| "default-agent".to_string());
         self.ensure_agent_active_unlocked(&agent_id).await?;
+        // Fresh (non-replay) claim: the thread's volatile version moves once,
+        // so any in-flight skill model call issued before this point can
+        // detect that its thread moved on before consuming its response.
+        self.task_versions.bump(&request.thread_id);
         let trace_id = uuid::Uuid::new_v4().to_string();
         let run_id = format!("agent:{trace_id}");
         let tool_profile = self.agent_tool_profile_unlocked(&agent_id).await?;

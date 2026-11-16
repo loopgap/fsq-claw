@@ -34,6 +34,7 @@ pub struct RuntimeBindings {
     profile: RuntimeProfile,
     tool_profile: AgentToolProfile,
     workspace_root: Option<Arc<RwLock<PathBuf>>>,
+    task_version_clock: Option<Arc<crate::TaskVersionClock>>,
     microduck_socket: Option<PathBuf>,
     microduck_manifest: Option<claw_api::microduck::MicroduckManifest>,
 }
@@ -57,9 +58,19 @@ impl RuntimeBindings {
             profile,
             tool_profile: AgentToolProfile::all(),
             workspace_root: None,
+            task_version_clock: None,
             microduck_socket: None,
             microduck_manifest: None,
         }
+    }
+
+    /// Attach the volatile per-thread request version clock assembled by
+    /// `RuntimeServices`. Agents built from these bindings read it when a
+    /// skill model call must detect a newer claim on the same thread.
+    #[must_use]
+    pub(crate) fn with_task_version_clock(mut self, clock: Arc<crate::TaskVersionClock>) -> Self {
+        self.task_version_clock = Some(clock);
+        self
     }
 
     /// Attach the shared sandbox root assembled by `RuntimeServices`.
@@ -119,6 +130,10 @@ impl RuntimeBindings {
                 Arc::clone(&self.graph_runner),
                 Arc::clone(&self.checkpoint_manager),
             )?;
+        let agent = match self.task_version_clock.as_ref() {
+            Some(clock) => agent.with_task_version_clock(Arc::clone(clock)),
+            None => agent,
+        };
         agent.with_tool_profile(self.tool_profile.clone())
     }
 }

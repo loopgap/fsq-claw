@@ -9,10 +9,12 @@ mod compression;
 mod kgr;
 mod process;
 mod reflection;
+mod skill_model;
 mod tools;
 
 // Re-export KGR types for public API
 pub use kgr::{KgrResult, StepAction, ThinkingStep};
+pub use skill_model::SkillModelDiscard;
 
 use crate::checkpoint::CheckpointManager;
 use crate::context::Context;
@@ -267,6 +269,10 @@ pub struct Agent {
     /// Trace owning an internally created budget; host-provided budgets have no implicit owner.
     pub(crate) implicit_budget_trace: Option<String>,
     pub(crate) request_ledger: Option<Arc<crate::SessionManager>>,
+    /// Volatile per-thread request version clock shared with the facade's
+    /// claim path. Skill model calls read it to discard responses that were
+    /// issued under a version a newer request has already superseded.
+    pub(crate) task_versions: Option<Arc<crate::TaskVersionClock>>,
 }
 
 async fn await_provider<T>(
@@ -372,6 +378,7 @@ impl Agent {
             task_budget: None,
             implicit_budget_trace: None,
             request_ledger: None,
+            task_versions: None,
         }
     }
 
@@ -409,7 +416,15 @@ impl Agent {
             task_budget: None,
             implicit_budget_trace: None,
             request_ledger: None,
+            task_versions: None,
         }
+    }
+
+    /// Attach the shared volatile per-thread request version clock.
+    #[must_use]
+    pub(crate) fn with_task_version_clock(mut self, clock: Arc<crate::TaskVersionClock>) -> Self {
+        self.task_versions = Some(clock);
+        self
     }
 
     /// Replace the execution kernel used for tool dispatch.
