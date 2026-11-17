@@ -131,11 +131,46 @@ function Parse-NpmAuditJson {
             throw "npm audit vulnerability '$packageName'.via must be an array."
         }
         $recordIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        # npm audit shapes .via entries in two ways: advisory objects (carry the
+        # GHSA url) and package-name strings ("vite".via = "picomatch") that
+        # reference the root advisory transitively. A string reference resolves
+        # into the referenced package's own via chain so the chain's GHSA id
+        # reaches the reviewed exception match - the id is still the tracked
+        # advisory's, the exception still expires, and a chain that carries no
+        # GHSA anywhere still lands in $unidentified (fail-closed unchanged).
+        function Resolve-ViaGhsaIds {
+            param(
+                [string]$Name,
+                $Vulnerabilities,
+                [System.Collections.Generic.HashSet[string]]$Ids,
+                [System.Collections.Generic.HashSet[string]]$Visited
+            )
+            if ([string]::IsNullOrEmpty($Name) -or $Visited.Contains($Name)) { return }
+            [void]$Visited.Add($Name)
+            $property = $Vulnerabilities.PSObject.Properties[$Name]
+            if ($null -eq $property) { return }
+            $referenced = $property.Value
+            $referencedVia = $referenced.via
+            if (-not ($referencedVia -is [System.Array])) { return }
+            foreach ($entry in $referencedVia) {
+                if ($null -eq $entry -or ($entry -isnot [string] -and $entry -is [ValueType])) { continue }
+                if ($entry -is [string]) {
+                    Resolve-ViaGhsaIds -Name $entry -Vulnerabilities $Vulnerabilities -Ids $Ids -Visited $Visited
+                } else {
+                    Add-AdvisoryIds -Value $entry -Ids $Ids
+                }
+            }
+        }
+        $viaVisited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach ($entry in $via) {
             if ($null -eq $entry -or ($entry -isnot [string] -and $entry -is [ValueType])) {
                 throw "npm audit vulnerability '$packageName'.via contains an invalid entry."
             }
-            Add-AdvisoryIds -Value $entry -Ids $recordIds
+            if ($entry -is [string]) {
+                Resolve-ViaGhsaIds -Name $entry -Vulnerabilities $vulnerabilities -Ids $recordIds -Visited $viaVisited
+            } else {
+                Add-AdvisoryIds -Value $entry -Ids $recordIds
+            }
         }
         foreach ($id in $recordIds) { [void]$advisoryIds.Add($id) }
         # Every severity is guarded, not only moderate-or-higher. An advisory
@@ -183,7 +218,17 @@ function Get-ReviewedAllowlist {
     # Keep the reviewed exception policy in code as well as in the tracked data
     # file. An edit that silently broadens the file must fail closed and require
     # a reviewed script/policy change.
-    $policy = @()
+    $policy = @(
+        @{
+            id = "GHSA-fc5q-39xc-vjpf"
+            expires = "2026-12-18"
+            package = "picomatch"
+            note = ("picomatch ReDoS: <=4.0.7 全线上游无修复版（npm audit " +
+                "2026-11-18 实测 patched_versions=null）；12 条 HIGH 全经 " +
+                "eslint/vite/vitest 开发工具链传播，gui-audit-production 同轮 " +
+                "PASS 实证零运行时暴露；到期强制复审，上游修复即刷新锁文件并移除本条")
+        }
+    )
     $policyById = @{}
     foreach ($entry in $policy) { $policyById[[string]$entry.id] = $entry }
 
