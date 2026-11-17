@@ -43,8 +43,9 @@ def criteria_summary(path: Path) -> dict:
                 counts[state] += 1
                 rows.append(line.strip())
                 break
-        elif line.startswith("four-loads-driver.py sha256:"):
-            rows.append(line.strip())
+        else:
+            if line.startswith("four-loads-driver.py sha256:"):
+                rows.append(line.strip())
     return {"counts": counts, "rows": rows, "sha256": sha256(path)}
 
 
