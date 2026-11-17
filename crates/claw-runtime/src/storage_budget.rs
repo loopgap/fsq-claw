@@ -61,11 +61,34 @@ struct Ledger {
     request_wal_owners: BTreeMap<String, String>,
 }
 
+/// How a settled terminal request's tail record retires.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+enum TerminalTailRetirement {
+    /// Completed requests keep the small acknowledgment reserve until the
+    /// acknowledgment flow releases the record.
+    AckPending,
+    /// Failed and cancelled requests never reach the acknowledgment flow:
+    /// the record retires as soon as its last in-flight write settles, so
+    /// the shared request-tail budget returns to its baseline.
+    Release,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TailRecord {
     remaining: RequestWalTail,
     in_flight: BTreeMap<String, TailSlice>,
+    /// The request has settled into a terminal lifecycle state, so its big
+    /// tail margin was already released back to the shared budget. Later
+    /// writes for the trace still recharge and spend the margin while they
+    /// run, but every settlement re-applies the post-terminal shrink below;
+    /// without it a cancelled or failed run would strand its full margin in
+    /// the ledger until an acknowledgment that never comes. A `Release`
+    /// retirement additionally removes the record once its last in-flight
+    /// write has settled (the 2026-11-17 storage-accumulation matrix
+    /// failure: one cancelled run re-stranded ~2 MiB per terminal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal: Option<TerminalTailRetirement>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -818,6 +841,7 @@ impl StorageBudget {
         let mut record = TailRecord {
             remaining: tail,
             in_flight: BTreeMap::new(),
+            terminal: None,
         };
         let allocation_id = demands.map(|items| {
             let id = uuid::Uuid::new_v4().to_string();
@@ -908,44 +932,44 @@ impl StorageBudget {
     ) -> Result<(), ClawError> {
         let _guard = self.lock()?;
         let mut ledger = self.read_current_ledger()?;
-        let record = ledger
-            .request_tails
-            .get_mut(trace_id)
-            .ok_or_else(|| ClawError::NotFound("request tail".to_string()))?;
-        let allocation = record
-            .in_flight
-            .remove(allocation_id)
-            .ok_or_else(|| ClawError::NotFound("request tail allocation".to_string()))?;
-        if allocation.receipt_required != measured_wal_growth.is_some() {
-            return Err(ClawError::Execution(
-                "WAL receipt required to settle request tail".to_string(),
-            ));
-        }
-        let refund = if let Some(growth) = measured_wal_growth {
-            if allocation.initial {
-                RequestWalTail::default()
-            } else {
-                let (database, reserved) = wal_from_tail(allocation.tail)?;
-                let unused = reserved.checked_sub(growth).ok_or_else(|| {
-                    ClawError::ResourceLimit("WAL growth exceeds allocation".to_string())
-                })?;
-                match database {
-                    WalDatabase::Memory => RequestWalTail {
-                        memory_bytes: unused,
-                        graph_bytes: 0,
-                    },
-                    WalDatabase::Graph => RequestWalTail {
-                        memory_bytes: 0,
-                        graph_bytes: unused,
-                    },
-                }
-            }
-        } else if outcome == RequestWalTailOutcome::RolledBack {
-            allocation.tail
-        } else {
-            RequestWalTail::default()
-        };
         {
+            let record = ledger
+                .request_tails
+                .get_mut(trace_id)
+                .ok_or_else(|| ClawError::NotFound("request tail".to_string()))?;
+            let allocation = record
+                .in_flight
+                .remove(allocation_id)
+                .ok_or_else(|| ClawError::NotFound("request tail allocation".to_string()))?;
+            if allocation.receipt_required != measured_wal_growth.is_some() {
+                return Err(ClawError::Execution(
+                    "WAL receipt required to settle request tail".to_string(),
+                ));
+            }
+            let refund = if let Some(growth) = measured_wal_growth {
+                if allocation.initial {
+                    RequestWalTail::default()
+                } else {
+                    let (database, reserved) = wal_from_tail(allocation.tail)?;
+                    let unused = reserved.checked_sub(growth).ok_or_else(|| {
+                        ClawError::ResourceLimit("WAL growth exceeds allocation".to_string())
+                    })?;
+                    match database {
+                        WalDatabase::Memory => RequestWalTail {
+                            memory_bytes: unused,
+                            graph_bytes: 0,
+                        },
+                        WalDatabase::Graph => RequestWalTail {
+                            memory_bytes: 0,
+                            graph_bytes: unused,
+                        },
+                    }
+                }
+            } else if outcome == RequestWalTailOutcome::RolledBack {
+                allocation.tail
+            } else {
+                RequestWalTail::default()
+            };
             record.remaining.memory_bytes = record
                 .remaining
                 .memory_bytes
@@ -960,6 +984,50 @@ impl StorageBudget {
         // A rollback can leave WAL frames on disk. Do not publish a settlement
         // until the measured files and all remaining promises still fit.
         let actual = self.realize_main_growth(&mut ledger)?;
+        // A write for an already settled terminal trace just re-inflated the
+        // record's margin with its unused allocation. Re-apply the post-
+        // terminal shrink so the released margin cannot accumulate as a
+        // stranded per-request promise (the 2026-11-17 storage-accumulation
+        // matrix failure: one cancelled run re-stranded ~2 MiB per terminal).
+        // A `Release` retirement then removes the record outright once its
+        // last in-flight write has settled: a failed or cancelled request
+        // never reaches the acknowledgment flow, so the only durable
+        // alternative would be a permanent per-request strand.
+        let released = {
+            let record = ledger
+                .request_tails
+                .get_mut(trace_id)
+                .ok_or_else(|| ClawError::NotFound("request tail".to_string()))?;
+            if let Some(retirement) = record.terminal {
+                let released = terminal_tail_release(&record.remaining);
+                record.remaining.memory_bytes = record
+                    .remaining
+                    .memory_bytes
+                    .saturating_sub(released.memory_bytes);
+                record.remaining.graph_bytes = record
+                    .remaining
+                    .graph_bytes
+                    .saturating_sub(released.graph_bytes);
+                if retirement == TerminalTailRetirement::Release
+                    && record.in_flight.is_empty()
+                    && !ledger
+                        .request_wal_owners
+                        .values()
+                        .any(|owner| owner.as_str() == trace_id)
+                {
+                    ledger.request_tails.remove(trace_id);
+                }
+                released
+            } else {
+                RequestWalTail {
+                    memory_bytes: 0,
+                    graph_bytes: 0,
+                }
+            }
+        };
+        if released.memory_bytes > 0 {
+            record_terminal_growth_commitment(&mut ledger, released.memory_bytes, &actual);
+        }
         let (usage, active) = ledger_usage(actual, &ledger)?;
         self.check_capacity(actual, usage, usage, active, &[])?;
         self.write_ledger(&ledger)
@@ -976,57 +1044,42 @@ impl StorageBudget {
     /// per-database hard limit. The record stays: acknowledgment and cleanup
     /// writes still draw from the small reserve (their top-up tolerates a
     /// small remaining), and the full release happens in the acknowledgment
-    /// flow.
-    fn settle_tail_sync(&self, trace_id: &str) -> Result<(), ClawError> {
-        const ACK_TAIL_RESERVE_BYTES: u64 = 64 * 1024;
+    /// flow. The record is marked terminal so every later write for the
+    /// trace re-applies the same shrink at its settlement instead of
+    /// re-inflating the released margin.
+    fn settle_tail_sync(
+        &self,
+        trace_id: &str,
+        retirement: TerminalTailRetirement,
+    ) -> Result<(), ClawError> {
         let _guard = self.lock()?;
         let mut ledger = self.read_current_ledger()?;
-        let record = ledger
-            .request_tails
-            .get_mut(trace_id)
-            .ok_or_else(|| ClawError::NotFound("request tail".to_string()))?;
-        let released_memory = record
-            .remaining
-            .memory_bytes
-            .saturating_sub(ACK_TAIL_RESERVE_BYTES);
-        let released_graph = record
-            .remaining
-            .graph_bytes
-            .saturating_sub(ACK_TAIL_RESERVE_BYTES);
-        if released_memory == 0 && released_graph == 0 {
-            return Ok(());
+        // A releasing terminal retires the record outright when nothing is in
+        // flight; otherwise the mark below makes the last in-flight write
+        // remove it at settlement. A missing record is already retired.
+        let record = match ledger.request_tails.get_mut(trace_id) {
+            Some(record) => record,
+            None => return Ok(()),
+        };
+        record.terminal = Some(retirement);
+        if retirement == TerminalTailRetirement::Release
+            && record.in_flight.is_empty()
+            && !ledger
+                .request_wal_owners
+                .values()
+                .any(|owner| owner.as_str() == trace_id)
+        {
+            ledger.request_tails.remove(trace_id);
+            return self.write_ledger(&ledger);
         }
-        record.remaining.memory_bytes -= released_memory;
-        record.remaining.graph_bytes -= released_graph;
+        let released = terminal_tail_release(&record.remaining);
+        if released.memory_bytes == 0 && released.graph_bytes == 0 {
+            return self.write_ledger(&ledger);
+        }
+        record.remaining.memory_bytes -= released.memory_bytes;
+        record.remaining.graph_bytes -= released.graph_bytes;
         let actual = self.measure()?;
-        // A checkpoint can only move bytes that are still in the memory WAL
-        // file into the memory database, so the committed total is capped by
-        // the measured memory WAL bytes. The released margin beyond the cap
-        // never enters any reservation: it returns to the shared budget
-        // instead of accumulating as a commitment that no checkpoint can
-        // ever realize. The graph margin is deliberately not recorded as a
-        // commitment: standard requests only add and remove checkpoint
-        // bookkeeping rows there (the measured main file stays constant), so
-        // graph growth is measured directly on every ledger change instead
-        // of being pre-reserved.
-        if released_memory > 0 {
-            let pending = ledger
-                .pending_main_growth
-                .get("memory")
-                .copied()
-                .unwrap_or(0);
-            let committed = released_memory.min(actual.classes[2].saturating_sub(pending));
-            if committed > 0 {
-                let commitment = ledger
-                    .pending_main_growth
-                    .entry("memory".to_string())
-                    .or_insert(0);
-                *commitment = commitment.saturating_add(committed);
-                ledger
-                    .main_growth_baseline
-                    .insert("memory".to_string(), actual.classes[0]);
-            }
-        }
+        record_terminal_growth_commitment(&mut ledger, released.memory_bytes, &actual);
         self.write_ledger(&ledger)
     }
 
@@ -1250,14 +1303,23 @@ impl StorageBudget {
     }
 
     fn disappeared_sidecar(&self, path: &Path, error: &std::io::Error) -> bool {
-        error.kind() == std::io::ErrorKind::NotFound
-            && [&self.layout.memory, &self.layout.graph]
-                .iter()
-                .any(|database| {
-                    ["-wal", "-shm", "-journal"]
-                        .iter()
-                        .any(|suffix| path == append_suffix(database, suffix))
-                })
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return false;
+        }
+        if [&self.layout.memory, &self.layout.graph]
+            .iter()
+            .any(|database| {
+                ["-wal", "-shm", "-journal"]
+                    .iter()
+                    .any(|suffix| path == append_suffix(database, suffix))
+            })
+        {
+            return true;
+        }
+        // 审计日志的分段轮转/保留清理会在扫描进行中删除 logs 目录下的文件
+        // （audit.manifest.json、分段文件）。枚举到尺寸读取之间文件被其
+        // 属主删除是合法的并发轮转，不是记账违规：文件已不存在，不再计入。
+        path.starts_with(&self.layout.logs)
     }
 }
 
@@ -1362,6 +1424,51 @@ fn valid_initial_demands(demands: &[StorageDemand]) -> bool {
                     | StorageClass::GraphWal
             )
         })
+}
+
+/// The memory and graph portions of a terminal record's tail margin above
+/// the post-terminal acknowledgment reserve: what a settlement releases
+/// back to the shared budget.
+fn terminal_tail_release(remaining: &RequestWalTail) -> RequestWalTail {
+    const ACK_TAIL_RESERVE_BYTES: u64 = 64 * 1024;
+    RequestWalTail {
+        memory_bytes: remaining
+            .memory_bytes
+            .saturating_sub(ACK_TAIL_RESERVE_BYTES),
+        graph_bytes: remaining.graph_bytes.saturating_sub(ACK_TAIL_RESERVE_BYTES),
+    }
+}
+
+/// Record a settled terminal request's released memory margin as a
+/// main-growth commitment. A checkpoint can only move bytes that are still
+/// in the memory WAL file into the memory database, so the committed total
+/// is capped by the measured memory WAL bytes; the released margin beyond
+/// the cap never enters any reservation — it returns to the shared budget
+/// instead of accumulating as a commitment that no checkpoint can ever
+/// realize. The graph margin is deliberately not recorded as a commitment:
+/// standard requests only add and remove checkpoint bookkeeping rows there,
+/// so graph growth is measured directly on every ledger change instead of
+/// being pre-reserved.
+fn record_terminal_growth_commitment(ledger: &mut Ledger, released_memory: u64, actual: &Usage) {
+    if released_memory == 0 {
+        return;
+    }
+    let pending = ledger
+        .pending_main_growth
+        .get("memory")
+        .copied()
+        .unwrap_or(0);
+    let committed = released_memory.min(actual.classes[2].saturating_sub(pending));
+    if committed > 0 {
+        let commitment = ledger
+            .pending_main_growth
+            .entry("memory".to_string())
+            .or_insert(0);
+        *commitment = commitment.saturating_add(committed);
+        ledger
+            .main_growth_baseline
+            .insert("memory".to_string(), actual.classes[0]);
+    }
 }
 
 fn ledger_entries(ledger: &Ledger) -> usize {
@@ -1779,9 +1886,30 @@ impl StorageLimiter for StorageBudget {
     }
 
     async fn settle_request_tail(&self, trace_id: &str) -> Result<(), ClawError> {
+        self.settle_request_tail_for(trace_id, TerminalTailRetirement::AckPending)
+            .await
+    }
+
+    async fn settle_request_tail_without_acknowledgment(
+        &self,
+        trace_id: &str,
+    ) -> Result<(), ClawError> {
+        self.settle_request_tail_for(trace_id, TerminalTailRetirement::Release)
+            .await
+    }
+}
+
+impl StorageBudget {
+    /// Settle a terminal request's tail with the given retirement, off the
+    /// async worker so the ledger lock never crosses an await.
+    async fn settle_request_tail_for(
+        &self,
+        trace_id: &str,
+        retirement: TerminalTailRetirement,
+    ) -> Result<(), ClawError> {
         let budget = self.clone();
         let trace_id = trace_id.to_string();
-        tokio::task::spawn_blocking(move || budget.settle_tail_sync(&trace_id))
+        tokio::task::spawn_blocking(move || budget.settle_tail_sync(&trace_id, retirement))
             .await
             .map_err(|error| ClawError::Io(format!("storage tail worker failed: {error}")))?
     }

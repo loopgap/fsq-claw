@@ -3511,7 +3511,10 @@ impl SessionManager {
                 // remaining margin shrinks to the small post-terminal reserve
                 // (acknowledgment and cleanup writes top up through their own
                 // demands), releasing the rest back to the shared tail budget
-                // as a per-database main-growth commitment.
+                // as a per-database main-growth commitment. A failed or
+                // cancelled request never reaches the acknowledgment flow, so
+                // its record retires outright instead of stranding the
+                // reserve in the shared budget forever.
                 if matches!(
                     event.state,
                     RunLifecycleState::CompletedPendingAck
@@ -3520,14 +3523,27 @@ impl SessionManager {
                         | RunLifecycleState::Cancelled
                 ) {
                     let trace_id = event.trace_id.clone();
-                    if let Some(limiter) = self.storage_limiter.get().map(AsRef::as_ref)
-                        && let Err(error) = limiter.settle_request_tail(&trace_id).await
-                    {
-                        tracing::warn!(
-                            %error,
-                            trace_id,
-                            "terminal request tail settlement failed"
-                        );
+                    let without_acknowledgment = matches!(
+                        event.state,
+                        RunLifecycleState::Failed | RunLifecycleState::Cancelled
+                    );
+                    if let Some(limiter) = self.storage_limiter.get().map(AsRef::as_ref) {
+                        let settlement = async {
+                            if without_acknowledgment {
+                                limiter
+                                    .settle_request_tail_without_acknowledgment(&trace_id)
+                                    .await
+                            } else {
+                                limiter.settle_request_tail(&trace_id).await
+                            }
+                        };
+                        if let Err(error) = settlement.await {
+                            tracing::warn!(
+                                %error,
+                                trace_id,
+                                "terminal request tail settlement failed"
+                            );
+                        }
                     }
                 }
                 Ok(())
@@ -3581,30 +3597,48 @@ impl SessionManager {
             ))
         })?;
         let mut demands = memory_storage_demands(payload, recovery, database_growth);
+        let mut request_bound = true;
         let guard = if recovery {
             demands.retain(|demand| demand.class != StorageClass::MemoryWalRecovery);
-            let available = limiter
+            match limiter
                 .request_tail_status(trace_id)
                 .await
                 .map_err(ManagedEventError::Incomplete)?
-                .ok_or_else(|| {
-                    ManagedEventError::NotCommitted(ClawError::Execution(
-                        "original request WAL tail is unavailable".to_string(),
-                    ))
-                })?;
-            let tail = RequestWalTail {
-                memory_bytes: limits.wal_transaction_growth_bytes,
-                graph_bytes: 0,
-            };
-            let top_up = RequestWalTail {
-                memory_bytes: tail
-                    .memory_bytes
-                    .saturating_sub(available.remaining.memory_bytes),
-                graph_bytes: 0,
-            };
-            limiter
-                .consume_request_tail_with_top_up(trace_id, tail, top_up, &demands)
-                .await
+            {
+                // The request's tail record already retired (a failed or
+                // cancelled terminal released it). Write on the shared budget
+                // instead: reserve the same single-transaction WAL growth
+                // ceiling the tail margin granted, so late cleanup writes
+                // keep their durable accounting without re-inflating a
+                // per-request promise nobody will ever release. The plain
+                // reservation carries no request owner, so the WAL
+                // allocation binds to no request below.
+                None => {
+                    request_bound = false;
+                    let mut fallback = memory_storage_demands(payload, false, database_growth);
+                    for demand in &mut fallback {
+                        if demand.class == StorageClass::MemoryWal {
+                            demand.bytes = limits.wal_transaction_growth_bytes;
+                        }
+                    }
+                    limiter.reserve(&fallback).await
+                }
+                Some(available) => {
+                    let tail = RequestWalTail {
+                        memory_bytes: limits.wal_transaction_growth_bytes,
+                        graph_bytes: 0,
+                    };
+                    let top_up = RequestWalTail {
+                        memory_bytes: tail
+                            .memory_bytes
+                            .saturating_sub(available.remaining.memory_bytes),
+                        graph_bytes: 0,
+                    };
+                    limiter
+                        .consume_request_tail_with_top_up(trace_id, tail, top_up, &demands)
+                        .await
+                }
+            }
         } else {
             for demand in &mut demands {
                 if demand.class == StorageClass::MemoryWal {
@@ -3619,9 +3653,13 @@ impl SessionManager {
             }
             error => ManagedEventError::Incomplete(error),
         })?;
-        let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, Some(trace_id))
-            .await
-            .map_err(ManagedEventError::Incomplete)?;
+        let reservation = ManagedWalReservation::new(
+            guard,
+            WalDatabase::Memory,
+            request_bound.then_some(trace_id),
+        )
+        .await
+        .map_err(ManagedEventError::Incomplete)?;
         Ok((vfs, reservation))
     }
 

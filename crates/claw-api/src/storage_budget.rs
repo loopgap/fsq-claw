@@ -462,6 +462,21 @@ pub trait StorageLimiter: Send + Sync {
         ))
     }
 
+    /// Settle a terminal request that can never reach the acknowledgment flow
+    /// (failed or cancelled): release the tail outright when no write for the
+    /// trace is in flight, otherwise mark the record so its last in-flight
+    /// write retires it at settlement. Without this, every failed or
+    /// cancelled run would strand its tail margin in the shared budget until
+    /// an acknowledgment that never comes.
+    async fn settle_request_tail_without_acknowledgment(
+        &self,
+        _trace_id: &str,
+    ) -> crate::Result<()> {
+        Err(crate::ClawError::Execution(
+            "request WAL reservation unavailable".to_string(),
+        ))
+    }
+
     /// Reserve from a synchronous writer without entering a Tokio runtime.
     fn reserve_blocking(
         &self,

@@ -369,27 +369,44 @@ impl SessionManager {
             let trace_id = mutation.owner().trace_id.as_str();
             let recovery = mutation.recovery();
             let mut demands = memory_storage_demands(mutation.payload(), recovery, true);
+            let mut request_bound = true;
             let guard = if recovery {
                 demands.retain(|demand| demand.class != StorageClass::MemoryWalRecovery);
-                let available = limiter
-                    .request_tail_status(trace_id)
-                    .await?
-                    .ok_or_else(|| {
-                        ClawError::Execution("original request WAL tail is unavailable".to_string())
-                    })?;
-                let tail = RequestWalTail {
-                    memory_bytes: limits.wal_transaction_growth_bytes,
-                    graph_bytes: 0,
-                };
-                let top_up = RequestWalTail {
-                    memory_bytes: tail
-                        .memory_bytes
-                        .saturating_sub(available.remaining.memory_bytes),
-                    graph_bytes: 0,
-                };
-                limiter
-                    .consume_request_tail_with_top_up(trace_id, tail, top_up, &demands)
-                    .await?
+                match limiter.request_tail_status(trace_id).await? {
+                    // The request's tail record already retired (a failed or
+                    // cancelled terminal released it). Reserve the same
+                    // single-transaction WAL growth ceiling on the shared
+                    // budget so the dependency ledger still records the call's
+                    // outcome — an unresolved row would permanently hold the
+                    // resource hostage in `begin_dependency_work`. The plain
+                    // reservation carries no request owner, so the WAL
+                    // allocation binds to no request below.
+                    None => {
+                        request_bound = false;
+                        let mut fallback = memory_storage_demands(mutation.payload(), false, true);
+                        for demand in &mut fallback {
+                            if demand.class == StorageClass::MemoryWal {
+                                demand.bytes = limits.wal_transaction_growth_bytes;
+                            }
+                        }
+                        limiter.reserve(&fallback).await?
+                    }
+                    Some(available) => {
+                        let tail = RequestWalTail {
+                            memory_bytes: limits.wal_transaction_growth_bytes,
+                            graph_bytes: 0,
+                        };
+                        let top_up = RequestWalTail {
+                            memory_bytes: tail
+                                .memory_bytes
+                                .saturating_sub(available.remaining.memory_bytes),
+                            graph_bytes: 0,
+                        };
+                        limiter
+                            .consume_request_tail_with_top_up(trace_id, tail, top_up, &demands)
+                            .await?
+                    }
+                }
             } else {
                 for demand in &mut demands {
                     if demand.class == StorageClass::MemoryWal {
@@ -398,14 +415,15 @@ impl SessionManager {
                 }
                 limiter.reserve_request_write(trace_id, &demands).await?
             };
-            let reservation =
-                ManagedWalReservation::new(guard, WalDatabase::Memory, Some(trace_id))
-                    .await
-                    .map_err(|error| {
-                        ClawError::Execution(format!(
-                            "dependency WAL allocation is uncertain: {error}"
-                        ))
-                    })?;
+            let reservation = ManagedWalReservation::new(
+                guard,
+                WalDatabase::Memory,
+                request_bound.then_some(trace_id),
+            )
+            .await
+            .map_err(|error| {
+                ClawError::Execution(format!("dependency WAL allocation is uncertain: {error}"))
+            })?;
             let mut connection = ManagedWalConnection::bind(pool, vfs, reservation).await?;
             let outcome = match connection.parts() {
                 Ok((connection, _)) => mutation.execute(connection).await,

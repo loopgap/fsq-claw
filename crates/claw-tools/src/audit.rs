@@ -23,6 +23,12 @@ const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000
 const SEGMENT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const RETENTION_DAYS: u64 = 180;
 const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+/// 等待在途审计提交（settling）的有界期限：正常提交是毫秒级阻塞文件操作，
+/// 超过该期限仍为 settling 视作异常并发，按 Busy 拒绝。250ms 期限在 Windows
+/// 真实 I/O 方差（杀软扫描/磁盘抖动）下不够：2026-11-17 并发矩阵测试单进程
+/// 三并发派发爆发下一轮实测 5/150 次审计落盘被 Busy 拒（提交窗被拖过 250ms），
+/// 2s 三层裕量吸收抖动，仍保持有界与串行化语义（89c780e 同模式）。
+const AUDIT_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
 
 /// 审计日志条目
 ///
@@ -270,16 +276,31 @@ impl AuditLogger {
     ///
     /// Returns an error if serialization, lock acquisition, writing, or persistence fails.
     pub fn log(&self, entry: &AuditEntry) -> Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|e| ClawError::Internal(format!("获取审计日志锁失败: {e}")))?;
-        if state.settling {
-            return Err(ClawError::Busy {
-                scope: "audit_storage_settlement".to_string(),
-                limit: 1,
-                active: 1,
-            });
+        // settling 只在前一个调用把 pending reservation 提交进存储台账时为真
+        // （毫秒级阻塞文件操作）。log() 在整个写入路径上持有 state 锁、只在
+        // 提交前放开，因此并发调用的锁交接几乎必然落在提交窗口里——直接返回
+        // Busy 会让正常并发下的审计写入（进而整个工具命令）失败。这里在期限
+        // 内等待在途提交结束：flag 的语义是串行化提交，不是拒绝服务。
+        let settle_wait_started = std::time::Instant::now();
+        let mut state;
+        loop {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|e| ClawError::Internal(format!("获取审计日志锁失败: {e}")))?;
+            if !guard.settling {
+                state = guard;
+                break;
+            }
+            drop(guard);
+            if settle_wait_started.elapsed() > AUDIT_SETTLE_WAIT {
+                return Err(ClawError::Busy {
+                    scope: "audit_storage_settlement".to_string(),
+                    limit: 1,
+                    active: 1,
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         if let Some(mut reservation) = state.pending_commit.take() {
             state.settling = true;

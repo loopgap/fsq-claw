@@ -3554,11 +3554,15 @@ impl Provider for SkillProbeProvider {
 #[tokio::test]
 async fn skill_model_call_times_out_without_blocking_on_the_provider() {
     // The managed provider path refuses to start with less than one second
-    // of ordinary budget left (process.rs), so the smallest workable window
-    // is a two-second budget: the deadline still fires while the provider is
-    // parked.
+    // of ordinary budget left (process.rs). A two-second budget leaves under
+    // one second of headroom for the pre-provider reservation work, which
+    // the suite's parallel load pushed past that floor (2026-11-17: 2/2
+    // in-suite failures, solo passes), so the pre-flight refusal raced the
+    // deadline. Four seconds keep the same semantics — the budget deadline
+    // still fires while the provider is parked, well inside the outer
+    // 10-second guard — while tripling the loaded-machine headroom.
     let mut limits = claw_api::ResourceLimits::default();
-    limits.run.max_duration_ms = 2_000;
+    limits.run.max_duration_ms = 4_000;
     limits.recovery_reserved_ms = 100;
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("skill-timeout.db");

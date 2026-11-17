@@ -5764,6 +5764,27 @@ impl RuntimeFacade {
                         RunLifecycleState::Cancelled | RunLifecycleState::Failed
                     )
                 {
+                    // 失败终态的失权联动（2026-11-17 计划 §4.3）：终态已落库、控制
+                    // 块即将摘除，此刻 agent 可能仍停靠在 provider 内或正要发起下
+                    // 一次调用。复用取消路径 `cancel_control_inner` 开头的同一对失权
+                    // 动作，让旧执行者失去提交权限：`budget.cancel()` 使 Ordinary
+                    // 相位的下一次 provider 调用（`prepare_provider` 的
+                    // `is_cancelled` 检查）、工具/skill_run/robot 派发
+                    // （`try_begin_tool_work` 与 `remaining(Ordinary)`）和事件工作
+                    // （`event_work`）全部被拒；`provider_cancel` 信号让
+                    // `await_provider` 立即放弃在途 provider 调用。事件提交由紧随
+                    // 其后的 `stop_event_worker` 拒绝（`send_event_inner` 检查
+                    // `worker_stop`/`event_failed`）。Cancelled 终态不重复执行：取消
+                    // 路径自身已先做过同一对动作；Completed 的 ack marker 不是失败
+                    // 终态，失权会破坏其后续 ack 语义。
+                    if is_failure_marker || runtime_event.state == RunLifecycleState::Failed {
+                        if let Some(budget) = &control.task_budget {
+                            budget.cancel();
+                        }
+                        if let Some(signal) = &control.provider_cancel {
+                            let _ = signal.send(true);
+                        }
+                    }
                     facade.stop_event_worker(&control, rx);
                     facade.remove_control(&control).await;
                     break;
@@ -9070,6 +9091,210 @@ mod configured_model_tests {
         facade.shutdown().await.unwrap();
     }
 
+    /// 失败终态摘除点的失权联动（2026-11-17 计划 §4.3 的 crate 内直测）。
+    ///
+    /// 构造「Failed 已落库而 agent 仍停靠 provider 内」的重叠：`fail_event_stream`
+    /// 在停靠期间合成 Failed 终态，事件 worker 持久化后走到摘除分支
+    /// （`stop_event_worker` + `remove_control`）。修复前该分支不做任何失权：
+    /// `budget.cancel()` 只在取消路径（`cancel_control_inner` 开头）调用，
+    /// `provider_cancel` 信号不发，停靠的 agent 在放行后走 Ok 完成路径，
+    /// 经 `save_messages_for_request`（不拒绝终态行，session.rs:1782）把对话
+    /// 消息提交到已 Failed 的持久化记录上。修复后摘除点先执行与取消路径同一对
+    /// 失权动作再摘除：
+    /// - `budget.cancel()`：下一次 provider 调用被 `prepare_provider` 的
+    ///   `is_cancelled` 拒绝（agent/process.rs:283），工具/skill_run/robot 派发被
+    ///   `remaining(Ordinary)=0` 与 `try_begin_tool_work` 的 Cancelled 拒绝
+    ///   （execution.rs:1755-1774、claw-api budget.rs:763）；
+    /// - `provider_cancel`：`await_provider` 立即放弃在途调用
+    ///   （agent/mod.rs:278-298），agent 以 Err 收尾，不再进入完成路径；
+    /// - 事件提交：`stop_event_worker` 置 `worker_stop` 后由 `send_event_inner`
+    ///   拒绝（facade.rs:666）。
+    /// 断言：失权原语已落地（预算被取消、取消信号已置位）、旧执行者零副作用
+    /// （provider 不重入、终态记录冻结、无第二终态）、失败不冒充用户取消
+    /// （`cancelled` 保持 false）、租约恰好释放一次。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failure_terminal_removal_revokes_executor_commit_authority() {
+        let (facade, services, _directory, control, chat_release, calls) =
+            test_facade_with_parked_agent().await;
+        let run_id = control.run_id.clone();
+        let thread_id = control.request.thread_id.clone();
+        let request_id = control.request.request_id.clone();
+        let budget = control
+            .task_budget
+            .as_ref()
+            .expect("run budget should exist")
+            .clone();
+        let mut cancellation = control
+            .provider_cancel
+            .as_ref()
+            .expect("provider cancel signal should exist")
+            .subscribe();
+        assert!(!budget.is_cancelled(), "the parked run holds ordinary work");
+        assert!(!*cancellation.borrow_and_update());
+        assert!(
+            facade.controller.active_lease_count() >= 1,
+            "the parked run holds its lease"
+        );
+
+        // 让事件流在 agent 停靠 provider 期间死亡。先用具内故障钩子把事件 worker
+        // 停在一条普通事件的持久化里，再合成失败 marker——worker 此刻不在
+        // select 循环里，marker 的 Notify 许可落进 Notify 内部队列；放行写入后
+        // worker 回到 select，首轮轮询即消费存量许可并取走 marker。若不先阻塞
+        // worker，空闲 select 的失败分支带前置条件（facade.rs:5467），从未轮询的
+        // `notified()` 未登记为等待者，`notify_one` 只会存下无人消费的许可，
+        // marker 永远不被取走（空闲丢唤醒是既有形态，不是本修复引入的）。
+        let faults = services.session_manager().test_lifecycle_write_faults();
+        faults
+            .arm(&[crate::session::LifecycleWriteFault::BlockBeforeSql])
+            .expect("the bounded fault script should be accepted");
+        assert!(control.send_event(PendingEvent {
+            state: RunLifecycleState::Running,
+            kind: RuntimeEventKind::EccUpdated {
+                cycle: Box::new(escalated_cycle(&control)),
+            },
+            ecc: None,
+            action_id: None,
+        }));
+        timeout(Duration::from_secs(5), faults.wait_until_blocked())
+            .await
+            .expect("the earlier event must block before its SQL write");
+        control.fail_event_stream("test event stream failure", None);
+        faults.release();
+        let settled = timeout(Duration::from_secs(15), async {
+            loop {
+                let record = services
+                    .session_manager()
+                    .get_request_by_run(RUNTIME_NAMESPACE, &run_id)
+                    .await
+                    .expect("the durable request should stay readable")
+                    .expect("the durable request should exist");
+                if record.lifecycle_state == RunLifecycleState::Failed
+                    && facade.controls.read().await.get(&run_id).is_none()
+                {
+                    return record;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the failed terminal must settle and the control block must be removed");
+
+        // 失权原语已落地：与取消路径同一对动作（修复前这两项均为否定）。
+        // 摘除分支里 revocation 先于 remove_control（同一任务内的程序序），
+        // 有界轮询只吸收全量并发套件下的调度抖动，不改判据。
+        let revoked = timeout(Duration::from_secs(5), async {
+            loop {
+                if budget.is_cancelled() && *cancellation.borrow_and_update() {
+                    return true;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        if revoked.is_err() {
+            let events = services
+                .session_manager()
+                .runtime_events_since(RUNTIME_NAMESPACE, &thread_id, &request_id, 0)
+                .await
+                .unwrap_or_default();
+            for event in &events {
+                eprintln!(
+                    "DIAG-REVOKE event seq={} state={:?} kind={:?}",
+                    event.sequence, event.state, event.kind
+                );
+            }
+            eprintln!(
+                "DIAG-REVOKE control_present={} failure_pending={} worker_stop={} event_failed={} agent_done={} budget_cancelled={} in_map={}",
+                facade.controls.read().await.contains_key(&run_id),
+                control.failure_pending.load(Ordering::Acquire),
+                control.worker_stop.load(Ordering::Acquire),
+                control.event_failed.load(Ordering::Acquire),
+                control.agent_done_flag.load(Ordering::Acquire),
+                budget.is_cancelled(),
+                control
+                    .task_budget
+                    .as_ref()
+                    .is_some_and(|b| b.is_cancelled()),
+            );
+        }
+        assert!(
+            revoked.is_ok(),
+            "the failure terminal removal must revoke the task budget and fire the provider cancel signal like the cancel path"
+        );
+        assert!(
+            !control.cancelled.load(Ordering::Acquire),
+            "a failed run must not masquerade as a user cancellation"
+        );
+
+        // 放行停靠的 provider：被失权的旧执行者不得再提交任何东西。
+        chat_release.notify_one();
+        timeout(Duration::from_secs(15), async {
+            while !control.agent_done_flag.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the revoked agent must settle after its provider is released");
+        timeout(Duration::from_secs(15), async {
+            while budget.active_work() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the detached provider worker must release its work permit");
+
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            1,
+            "the revoked agent must not re-enter the provider"
+        );
+
+        // 终态冻结：账本不因旧执行者的恢复而前进，也没有第二个终态。
+        let after = durable_record(&services, &run_id);
+        assert_eq!(after.lifecycle_state, RunLifecycleState::Failed);
+        assert_eq!(
+            after.last_sequence, settled.last_sequence,
+            "the revoked agent must not advance the durable sequence"
+        );
+        assert_eq!(
+            after.messages, settled.messages,
+            "the revoked agent must not persist conversation onto the failed terminal"
+        );
+        assert!(!after.ack_required);
+        assert!(after.recovery_action.is_none());
+        let events = services
+            .session_manager()
+            .runtime_events_since(RUNTIME_NAMESPACE, &thread_id, &request_id, 0)
+            .await
+            .expect("durable runtime events must stay readable");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.state.is_terminal())
+                .count(),
+            1,
+            "exactly one persisted terminal state is allowed: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.state != RunLifecycleState::Cancelled
+                    && event.state != RunLifecycleState::Completed
+                    && event.state != RunLifecycleState::CompletedPendingAck),
+            "a failed run must not carry a competing terminal projection: {events:?}"
+        );
+
+        // 租约恰好释放一次，控制块不会重现。
+        drop(control);
+        assert_eq!(
+            facade.controller.active_lease_count(),
+            0,
+            "the removed control's lease must be released exactly once"
+        );
+        assert!(facade.controls.read().await.get(&run_id).is_none());
+        facade.shutdown().await.unwrap();
+    }
+
     async fn wait_for_flag(flag: &std::sync::atomic::AtomicBool) {
         timeout(Duration::from_secs(2), async {
             loop {
@@ -9173,6 +9398,173 @@ mod configured_model_tests {
             })
             .await
             .expect("test request should be accepted")
+    }
+
+    /// 终态运行的存储预留必须归还基线（2026-11-17 复测轮登记的共享根因的
+    /// 回归钉子）：完成并确认的运行、停靠中取消的运行，其请求尾记录最终
+    /// 都必须从持久台账里消失；只有 CompletedPendingAck（等待确认的完成）
+    /// 按设计保留一个小额确认储备（storage_budget.rs `settle_tail_sync`）。
+    /// 修复前：任何终态之后到达的恢复相位托管写（如被弃置 provider 调用的
+    /// 依赖完成写）会把尾记录的未用边际重新充回约 2 MiB，且无人再收缩，
+    /// 每个取消的运行在台账里滞留约 2 MiB 的 wal_soft 需求，直到共享
+    /// 32 MiB 预算耗尽后新任务被 ResourceLimit 拒绝。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn terminal_runs_release_storage_reservations_to_baseline() {
+        async fn durable_state(
+            facade: &Arc<RuntimeFacade>,
+            run_id: &str,
+            want: &[RunLifecycleState],
+        ) -> RunLifecycleState {
+            timeout(Duration::from_secs(15), async {
+                loop {
+                    let record = facade
+                        .services
+                        .session_manager()
+                        .get_request_by_run(RUNTIME_NAMESPACE, run_id)
+                        .await
+                        .expect("durable read")
+                        .expect("record exists");
+                    if want.contains(&record.lifecycle_state) {
+                        return record.lifecycle_state;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("run {run_id} never reached {want:?}"))
+        }
+        async fn sample(facade: &Arc<RuntimeFacade>, label: &str, index: usize) {
+            let status = facade.storage_status().await.unwrap();
+            eprintln!(
+                "probe[{label}-{index}] reserved={} reservations={} wal_mem={} wal_graph={} db_mem={}",
+                status.reserved_bytes,
+                status.reservations,
+                status.memory_wal_bytes,
+                status.graph_wal_bytes,
+                status.memory_database_bytes,
+            );
+        }
+        async fn wait_for_reservations(
+            facade: &Arc<RuntimeFacade>,
+            want: usize,
+            what: &str,
+        ) -> crate::StorageStatus {
+            timeout(Duration::from_secs(15), async {
+                loop {
+                    let status = facade.storage_status().await.unwrap();
+                    if status.reservations == want {
+                        return status;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what}"))
+        }
+
+        // A：完成并确认。
+        {
+            let chat_entered = Arc::new(Notify::new());
+            let chat_release = Arc::new(Notify::new());
+            let (facade, _services, _dir) = test_facade_with_provider_count(
+                Some(Arc::clone(&chat_entered)),
+                Some(Arc::clone(&chat_release)),
+                None,
+            )
+            .await;
+            for index in 0..10 {
+                let accepted = start_never_run(&facade).await;
+                timeout(Duration::from_secs(10), chat_entered.notified())
+                    .await
+                    .expect("provider should enter chat");
+                chat_release.notify_one();
+                durable_state(
+                    &facade,
+                    &accepted.run_id,
+                    &[RunLifecycleState::CompletedPendingAck],
+                )
+                .await;
+                facade.acknowledge(&accepted.run_id).await.unwrap();
+                durable_state(&facade, &accepted.run_id, &[RunLifecycleState::Completed]).await;
+                let status = wait_for_reservations(
+                    &facade,
+                    0,
+                    "an acknowledged run must release its request tail",
+                )
+                .await;
+                sample(&facade, "A", index).await;
+                assert_eq!(
+                    status.reservations, 0,
+                    "an acknowledged run must not strand any storage reservation"
+                );
+            }
+            facade.shutdown().await.unwrap();
+        }
+
+        // B：停靠中取消。
+        {
+            let chat_entered = Arc::new(Notify::new());
+            let chat_release = Arc::new(Notify::new());
+            let (facade, _services, _dir) = test_facade_with_provider_count(
+                Some(Arc::clone(&chat_entered)),
+                Some(Arc::clone(&chat_release)),
+                None,
+            )
+            .await;
+            for index in 0..10 {
+                let accepted = start_never_run(&facade).await;
+                timeout(Duration::from_secs(10), chat_entered.notified())
+                    .await
+                    .expect("provider should enter chat");
+                facade
+                    .cancel(&accepted.run_id, "probe cancel")
+                    .await
+                    .expect("cancel accepted");
+                sample(&facade, "B-cancel-returned", index).await;
+                durable_state(&facade, &accepted.run_id, &[RunLifecycleState::Cancelled]).await;
+                sample(&facade, "B-terminal-durable", index).await;
+                chat_release.notify_one();
+                let status = wait_for_reservations(
+                    &facade,
+                    0,
+                    "a cancelled run must retire its request tail after its detached write settles",
+                )
+                .await;
+                sample(&facade, "B-after-release", index).await;
+                assert_eq!(
+                    status.reservations, 0,
+                    "a cancelled run must not strand any storage reservation"
+                );
+            }
+            facade.shutdown().await.unwrap();
+        }
+
+        // C：完成不确认。
+        {
+            let chat_entered = Arc::new(Notify::new());
+            let chat_release = Arc::new(Notify::new());
+            let (facade, _services, _dir) = test_facade_with_provider_count(
+                Some(Arc::clone(&chat_entered)),
+                Some(Arc::clone(&chat_release)),
+                None,
+            )
+            .await;
+            for index in 0..10 {
+                let accepted = start_never_run(&facade).await;
+                timeout(Duration::from_secs(10), chat_entered.notified())
+                    .await
+                    .expect("provider should enter chat");
+                chat_release.notify_one();
+                durable_state(
+                    &facade,
+                    &accepted.run_id,
+                    &[RunLifecycleState::CompletedPendingAck],
+                )
+                .await;
+                sample(&facade, "C", index).await;
+            }
+            facade.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
