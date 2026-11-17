@@ -153,6 +153,8 @@ async fn microduck_health_runs_through_facade_and_reports_daemon_verdict() {
         .push(claw_config::SkillSourceConfig {
             path: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills"),
             required: true,
+            // 保持既有行为：技能模型调用仅由任务预算自身期限约束。
+            timeout_ms: None,
         });
     let services = Arc::new(
         RuntimeServices::start_with_microduck(&config, RuntimeProfile::EmbeddedAgent, socket)
