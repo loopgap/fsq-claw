@@ -13,8 +13,8 @@
 #   binary_alive          claw --version 退出 0（claw CLI 声明 --version，src/cli.rs:11）
 #   gateway_tcp           网关端口 TCP 可连接（地址参数化）
 #   agent_socket_observe  agent socket 连接后 agent.observe 往返一次
-#   storage_ledger        .claw-storage-ledger.json 可解析且 reserved_bytes 有值
-#   wal_db_sizes          WAL 与数据库文件尺寸对阈值
+#   storage_ledger        .claw-storage-ledger.json 可解析且按运行时口径求和 reserved_bytes
+#   wal_db_sizes          WAL 与数据库文件尺寸对阈值（单库软/硬线 + 两库合计软/硬线）
 #   log_tail              审计/诊断日志尾部可读
 #   disk_free             数据分区磁盘水位
 #
@@ -46,11 +46,34 @@
 #       仓库 StorageLimits.memory_db_bytes / graph_db_bytes 缺省值
 #       （crates/claw-api/src/budget.rs:48-49）。探针是外部观察护栏：与运行时
 #       内部停止线同一量级，但语义不同——探针只上报，不处置。
+#   CLAW_PROBE_WAL_PER_DB_SOFT_BYTES=25165824（24 MiB）
+#       单库 WAL 软停止线：StorageLimits.wal_per_database_soft_bytes 缺省值
+#       （crates/claw-api/src/budget.rs:52："任一数据库普通 WAL 上限"）。运行时
+#       仅对普通写入生效（storage_budget.rs:561-582），恢复写入不受此线限制，
+#       恢复窗口内探针会如实上报越线，交裁决者判断。
 #   CLAW_PROBE_MAX_WAL_BYTES=33554432（32 MiB）
-#       仓库 StorageLimits.wal_soft_bytes 缺省值（budget.rs:50："组合 WAL 达到
-#       此上限时正常写入停止"）。
+#       单库 WAL 硬停止线：StorageLimits.wal_per_database_hard_bytes 缺省值
+#       （budget.rs:53："任一数据库含恢复预约在内的 WAL 上限"）。运行时判超
+#       storage_budget.rs:544-560。（此前文件头误注为 wal_soft_bytes——那是
+#       两库合计线不是单库线，数值同为 32 MiB 纯属缺省巧合。）
+#   CLAW_PROBE_WAL_COMBINED_SOFT_BYTES=33554432（32 MiB）
+#       两库合计 WAL 软停止线：StorageLimits.wal_soft_bytes 缺省值（budget.rs:50
+#       "组合 WAL 达到此上限时正常写入停止"）。运行时判超 storage_budget.rs:531/535。
+#   CLAW_PROBE_WAL_COMBINED_HARD_BYTES=67108864（64 MiB）
+#       两库合计 WAL 硬停止线 = wal_soft_bytes + wal_reserve_bytes
+#       （budget.rs:50-51 缺省 32+32 MiB；运行时合成于 storage_budget.rs:489-492、
+#       判超于 :531-536，覆盖恢复与清理预留）。
+#       四条 WAL 停止线比较符与运行时一致：严格大于判超，恰在线上不判
+#       （storage_budget.rs:531/544/563/574 均为 >）。探针只观测实际文件，
+#       运行时对 actual+reservation 求值——探针越线则运行时必已越线；
+#       探针未越线不代表运行时未越线（预约可能补足差额）。
 #   CLAW_PROBE_LEDGER_MAX_RESERVED_BYTES=0
-#       0 = 不设预约字节上限，只要求台账可解析且预约字节可求和；>0 时超出判 1。
+#       0 = 不设 reserved_bytes 上限，只要求台账可解析且按运行时口径可求和；
+#       >0 时求和结果超出判 1。求和口径 = 运行时 reserved_bytes
+#       （storage_budget.rs:250-268 调 ledger_usage:1515-1547）：reservations
+#       全部 demand（:1518-1521）+ request_tails 的 remaining（:1523-1524）与
+#       in_flight 的 tail（:1525-1532）及 demands（:1533-1536）+
+#       pending_main_growth（:1542-1545）。
 #   CLAW_PROBE_TCP_TIMEOUT_SECS=5
 #   CLAW_PROBE_AGENT_TIMEOUT_SECS=5
 #
@@ -78,6 +101,9 @@ CLAW_LOGS_DIR="${CLAW_LOGS_DIR:-}"
 CLAW_PROBE_MIN_FREE_MIB="${CLAW_PROBE_MIN_FREE_MIB:-512}"
 CLAW_PROBE_MAX_DB_BYTES="${CLAW_PROBE_MAX_DB_BYTES:-134217728}"
 CLAW_PROBE_MAX_WAL_BYTES="${CLAW_PROBE_MAX_WAL_BYTES:-33554432}"
+CLAW_PROBE_WAL_PER_DB_SOFT_BYTES="${CLAW_PROBE_WAL_PER_DB_SOFT_BYTES:-25165824}"
+CLAW_PROBE_WAL_COMBINED_SOFT_BYTES="${CLAW_PROBE_WAL_COMBINED_SOFT_BYTES:-33554432}"
+CLAW_PROBE_WAL_COMBINED_HARD_BYTES="${CLAW_PROBE_WAL_COMBINED_HARD_BYTES:-67108864}"
 CLAW_PROBE_LEDGER_MAX_RESERVED_BYTES="${CLAW_PROBE_LEDGER_MAX_RESERVED_BYTES:-0}"
 CLAW_PROBE_TCP_TIMEOUT_SECS="${CLAW_PROBE_TCP_TIMEOUT_SECS:-5}"
 CLAW_PROBE_AGENT_TIMEOUT_SECS="${CLAW_PROBE_AGENT_TIMEOUT_SECS:-5}"
@@ -312,23 +338,34 @@ PROBE_PY
 }
 
 # ============================================================================
-# 探测点 4：存储台账快照（.claw-storage-ledger.json 可解析且 reserved_bytes 有值）
+# 探测点 4：存储台账快照（.claw-storage-ledger.json 可解析且按运行时口径求和
+# reserved_bytes）
 # 事实依据：台账文件不含顶层 reserved_bytes 字段——运行时的 reserved_bytes 是
-# 计算值（crates/claw-runtime/src/storage_budget.rs:253-266：对台账 reservations
-# 里全部 StorageDemand 的 bytes 求和，StorageDemand = {"class","bytes"}）。
-# 台账文件内容为 {"version":2,"layout":...,"reservations":{...},...}
-# （storage_budget.rs:44-62），version≠2 时运行时要求 exclusive migration
-# （storage_budget.rs:441-444），台账自身硬上限 256 KiB（storage_budget.rs:452-454）。
-# 本探测点按同一口径求和，作为"reserved_bytes 有值"的外部等价校验。
+# 计算值：StorageBudget::status（crates/claw-runtime/src/storage_budget.rs:250-268）
+# 先 ledger_usage(Usage::default(), &ledger)（:256）再 Usage::total()（:257，
+# 6 类合计 :1351-1356）。ledger_usage（storage_budget.rs:1515-1547）对台账求和的
+# 组成项：reservations 全部 StorageDemand.bytes（:1518-1521）；request_tails 每条
+# TailRecord 的 remaining.memory_bytes/graph_bytes（:1523-1524）与 in_flight 每个
+# 分配的 tail.memory_bytes/graph_bytes（:1525-1532）及 demands[].bytes
+# （:1533-1536）；pending_main_growth 全部值（:1542-1545）。
+# 本探测点按同一口径求和——此前只累加 reservations 漏算请求预留（已复现误判：
+# 台账含 1MiB 请求尾、阈值 512KiB 时输出 reserved_bytes=0 并通过），现补齐
+# 全口径。台账结构（storage_budget.rs:44-62）：request_tails（:48-49）与
+# pending_main_growth（:52-53）为 serde 缺省空、可缺席；TailRecord 见 :76-92、
+# TailSlice 见 :94-103、RequestWalTail 见 crates/claw-api/src/storage_budget.rs:30-36
+# （memory_bytes/graph_bytes 必填 u64）。version≠2 时运行时要求 exclusive
+# migration（storage_budget.rs:441-444），台账自身硬上限 256 KiB
+# （storage_budget.rs:452-454）。
 # ============================================================================
 probe_storage_ledger() {
     local ledger="$CLAW_DATA_ROOT/.claw-storage-ledger.json"
+    local expected="$ledger 可解析、version=2 且 reserved_bytes 组成项（reservations demands、request_tails 的 remaining 与 in_flight tail/demands、pending_main_growth）均为非负整数"
     if ! command -v python3 >/dev/null 2>&1; then
-        finish 2 "python3 不可用（台账 JSON 解析需要 python3）" "$ledger 可解析、version=2 且全部预约 demand 的 bytes 字段为非负整数"
+        finish 2 "python3 不可用（台账 JSON 解析需要 python3）" "$expected"
         return 2
     fi
     if [ ! -f "$ledger" ]; then
-        finish 2 "台账文件不存在: $ledger（运行时尚未运行过或数据根配置不符）" "$ledger 可解析、version=2 且全部预约 demand 的 bytes 字段为非负整数"
+        finish 2 "台账文件不存在: $ledger（运行时尚未运行过或数据根配置不符）" "$expected"
         return 2
     fi
     local out rc
@@ -336,66 +373,138 @@ probe_storage_ledger() {
 import json, sys
 
 path, max_reserved = sys.argv[1], int(sys.argv[2])
+
+def fail(code, message):
+    print(message)
+    raise SystemExit(code)
+
+def nonneg_int(value):
+    # 运行时这些字段全是 u64（serde 拒绝负数/布尔/浮点），探针按同口径校验
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+def tail_bytes(value, where):
+    # RequestWalTail = {"memory_bytes","graph_bytes"}，两字段必填非负整数
+    # （crates/claw-api/src/storage_budget.rs:30-36）
+    if not isinstance(value, dict):
+        fail(8, "TAIL_NOT_OBJECT " + where)
+    memory = value.get("memory_bytes")
+    graph = value.get("graph_bytes")
+    if not nonneg_int(memory) or not nonneg_int(graph):
+        fail(8, "TAIL_BYTES_INVALID " + where)
+    return memory + graph
+
 try:
     raw = open(path, "rb").read()
 except OSError as exc:
-    print("READ_FAIL " + repr(exc))
-    raise SystemExit(5)
+    fail(5, "READ_FAIL " + repr(exc))
 if len(raw) > 256 * 1024:
-    print("LEDGER_OVERSIZE " + str(len(raw)) + " > 262144")
-    raise SystemExit(6)
+    fail(6, "LEDGER_OVERSIZE " + str(len(raw)) + " > 262144")
 try:
     ledger = json.loads(raw.decode("utf-8"))
 except Exception as exc:
-    print("PARSE_FAIL " + repr(exc))
-    raise SystemExit(7)
+    fail(7, "PARSE_FAIL " + repr(exc))
 version = ledger.get("version")
 if version != 2:
-    print("LEDGER_VERSION " + str(version) + "（运行时要求 version=2）")
-    raise SystemExit(8)
+    fail(8, "LEDGER_VERSION " + str(version) + "（运行时要求 version=2）")
 reservations = ledger.get("reservations")
 if not isinstance(reservations, dict):
-    print("RESERVATIONS_NOT_OBJECT")
-    raise SystemExit(8)
-total = 0
-count = 0
+    fail(8, "RESERVATIONS_NOT_OBJECT")
+
+total = 0       # 运行时 reserved_bytes 口径（storage_budget.rs:1515-1547 → total:1351-1356）
+demand_count = 0
+entry_count = 0 # 运行时 StorageStatus.reservations 口径（ledger_entries:1474-1486）
+
 for db, demands in sorted(reservations.items()):
     if not isinstance(demands, list):
-        print("DEMANDS_NOT_LIST " + db)
-        raise SystemExit(8)
+        fail(8, "DEMANDS_NOT_LIST " + db)
     for demand in demands:
         b = demand.get("bytes") if isinstance(demand, dict) else None
-        if not isinstance(b, int) or isinstance(b, bool) or b < 0:
-            print("DEMAND_BYTES_INVALID " + db)
-            raise SystemExit(8)
+        if not nonneg_int(b):
+            fail(8, "DEMAND_BYTES_INVALID " + db)
         total += b
-        count += 1
+        demand_count += 1
+entry_count += len(reservations)
+
+# request_tails：serde 缺省空、可缺席（storage_budget.rs:48-49）；求和见
+# ledger_usage（storage_budget.rs:1522-1538）
+request_tails = ledger.get("request_tails", {})
+if not isinstance(request_tails, dict):
+    fail(8, "REQUEST_TAILS_NOT_OBJECT")
+for trace, record in sorted(request_tails.items()):
+    if not isinstance(record, dict):
+        fail(8, "TAIL_RECORD_NOT_OBJECT " + trace)
+    total += tail_bytes(record.get("remaining"), trace + "/remaining")
+    in_flight = record.get("in_flight")
+    if not isinstance(in_flight, dict):
+        fail(8, "IN_FLIGHT_NOT_OBJECT " + trace)
+    for alloc_id, allocation in sorted(in_flight.items()):
+        where = trace + "/" + alloc_id
+        if not isinstance(allocation, dict):
+            fail(8, "ALLOCATION_NOT_OBJECT " + where)
+        total += tail_bytes(allocation.get("tail"), where + "/tail")
+        demands = allocation.get("demands")
+        if not isinstance(demands, list):
+            fail(8, "DEMANDS_NOT_LIST " + where)
+        for demand in demands:
+            b = demand.get("bytes") if isinstance(demand, dict) else None
+            if not nonneg_int(b):
+                fail(8, "DEMAND_BYTES_INVALID " + where)
+            total += b
+            demand_count += 1
+    entry_count += 1 + len(in_flight)
+
+# pending_main_growth：serde 缺省空、可缺席（storage_budget.rs:52-53）；
+# 求和见 ledger_usage（storage_budget.rs:1542-1545）
+pending_main_growth = ledger.get("pending_main_growth", {})
+if not isinstance(pending_main_growth, dict):
+    fail(8, "PENDING_MAIN_GROWTH_NOT_OBJECT")
+for key, value in sorted(pending_main_growth.items()):
+    if not nonneg_int(value):
+        fail(8, "PENDING_GROWTH_INVALID " + key)
+    total += value
+
 if max_reserved > 0 and total > max_reserved:
-    print("RESERVED_EXCEED " + str(total) + " > " + str(max_reserved))
-    raise SystemExit(9)
-print("reserved_bytes=" + str(total) + " demands=" + str(count))
+    fail(9, "RESERVED_EXCEED " + str(total) + " > " + str(max_reserved))
+print(
+    "reserved_bytes=" + str(total)
+    + " reservations=" + str(entry_count)
+    + " demands=" + str(demand_count)
+)
 LEDGER_PY
 )"
     rc=$?
-    local expected="$ledger 可解析、version=2 且全部预约 demand 的 bytes 字段为非负整数"
     case "$rc" in
         0) finish 0 "$out" "$expected"; return 0 ;;
         5) finish 2 "$out" "$expected"; return 2 ;; # 文件存在但读取失败 = 不可用
-        9) finish 1 "$out（超过 CLAW_PROBE_LEDGER_MAX_RESERVED_BYTES 上限）" "$expected（预约总和 ≤ ${CLAW_PROBE_LEDGER_MAX_RESERVED_BYTES}）"; return 1 ;;
+        9) finish 1 "$out（超过 CLAW_PROBE_LEDGER_MAX_RESERVED_BYTES 上限）" "$expected（reserved_bytes ≤ ${CLAW_PROBE_LEDGER_MAX_RESERVED_BYTES}）"; return 1 ;;
         *) finish 1 "$out" "$expected"; return 1 ;; # 超尺寸/解析失败/版本错/结构错 = 触及对象但期望未满足
     esac
 }
 
 # ============================================================================
-# 探测点 5：WAL 与数据库文件尺寸对阈值
+# 探测点 5：WAL 与数据库文件尺寸对阈值（单库软/硬线 + 两库合计软/硬线）
 # 数据库路径为生产布局（services.rs:164-191）：memory db = config.memory.path、
 # graph db = <数据根>/graph-checkpoints.db、WAL sidecar = <db>-wal。
 # 数据库主文件缺失 = 运行时尚未初始化 = 不可用(2)；WAL sidecar 缺失属正常
-# （SQLite 干净关闭时可删除），按 0 字节计。阈值口径见文件头。
+# （SQLite 干净关闭时可删除），按 0 字节计。
+# 停止线口径与运行时 check_capacity（storage_budget.rs:480-645）一致，四条线
+# 全部为"严格大于判超、恰在线上不判"（:531/544/563/574 均为 >）：
+#   单库软线 wal_per_database_soft_bytes（budget.rs:52）——普通写入对单库的
+#     停止线（:561-582，仅对普通写入生效，恢复写入不受限）；
+#   单库硬线 wal_per_database_hard_bytes（budget.rs:53）——含恢复预约的单库
+#     停止线（:544-560）；
+#   合计软线 wal_soft_bytes（budget.rs:50）——两库合计越线时正常写入停止
+#     （:531/535）；合计硬线 = wal_soft_bytes + wal_reserve_bytes
+#     （budget.rs:50-51，运行时合成于 :489-492、判超于 :531-536）——覆盖
+#     恢复与清理预留。此前本探测点只逐文件比 32MiB、漏掉两库合计限制
+#     （已复现误判：两 WAL 各 20MiB 合计 40MiB > 合计软线 32MiB 仍通过）。
+# 探针只观测实际文件，运行时对 actual+reservation 求值（usage ≥ actual）：
+# 探针越线则运行时必已越线；探针未越线不代表运行时未越线。探针只上报不处置。
 # ============================================================================
 probe_wal_db_sizes() {
-    local summary="" bad=0 missing_db="" size f
-    local expected="每个数据库文件 ≤ ${CLAW_PROBE_MAX_DB_BYTES} 字节，每个 WAL ≤ ${CLAW_PROBE_MAX_WAL_BYTES} 字节"
+    local summary="" crossed="" bad=0 missing_db="" size f
+    local mem_wal=0 graph_wal=0 total_wal
+    local expected="每个数据库文件 ≤ ${CLAW_PROBE_MAX_DB_BYTES} 字节；每个 WAL ≤ ${CLAW_PROBE_WAL_PER_DB_SOFT_BYTES} 字节（单库软线）且 ≤ ${CLAW_PROBE_MAX_WAL_BYTES} 字节（单库硬线）；两库合计 ≤ ${CLAW_PROBE_WAL_COMBINED_SOFT_BYTES} 字节（合计软线）且 ≤ ${CLAW_PROBE_WAL_COMBINED_HARD_BYTES} 字节（合计硬线）"
     for f in "$CLAW_MEMORY_DB" "$CLAW_GRAPH_DB"; do
         if [ ! -f "$f" ]; then
             missing_db="$missing_db $f"
@@ -421,13 +530,35 @@ probe_wal_db_sizes() {
                 return 2
             fi
             summary="$summary $(basename "$f")=${size}B"
-            [ "$size" -gt "$CLAW_PROBE_MAX_WAL_BYTES" ] && bad=1
+            if [ "$f" = "$CLAW_MEMORY_DB-wal" ]; then
+                mem_wal="$size"
+            else
+                graph_wal="$size"
+            fi
+            if [ "$size" -gt "$CLAW_PROBE_WAL_PER_DB_SOFT_BYTES" ]; then
+                bad=1
+                crossed="$crossed $(basename "$f")=${size}B>单库软线${CLAW_PROBE_WAL_PER_DB_SOFT_BYTES}"
+            fi
+            if [ "$size" -gt "$CLAW_PROBE_MAX_WAL_BYTES" ]; then
+                bad=1
+                crossed="$crossed $(basename "$f")=${size}B>单库硬线${CLAW_PROBE_MAX_WAL_BYTES}"
+            fi
         else
             summary="$summary $(basename "$f")=0B(缺失)"
         fi
     done
+    total_wal=$((mem_wal + graph_wal))
+    summary="$summary 两库合计=${total_wal}B"
+    if [ "$total_wal" -gt "$CLAW_PROBE_WAL_COMBINED_SOFT_BYTES" ]; then
+        bad=1
+        crossed="$crossed 两库合计${total_wal}B>合计软线${CLAW_PROBE_WAL_COMBINED_SOFT_BYTES}"
+    fi
+    if [ "$total_wal" -gt "$CLAW_PROBE_WAL_COMBINED_HARD_BYTES" ]; then
+        bad=1
+        crossed="$crossed 两库合计${total_wal}B>合计硬线${CLAW_PROBE_WAL_COMBINED_HARD_BYTES}"
+    fi
     if [ "$bad" -eq 1 ]; then
-        finish 1 "超限: $summary" "$expected"
+        finish 1 "超限:$crossed（$summary）" "$expected"
         return 1
     fi
     finish 0 "$summary" "$expected"

@@ -158,12 +158,15 @@ scripts/
 ├── generate-gui-icons.ps1            # 从母图生成 Tauri ICO/PNG/ICNS 等图标
 ├── promote-release-candidate.ps1      # release-candidate workflow 调用的候选提升/校验脚本
 ├── git-preflight.ps1                 # 提交前只读 Git 预检
+├── check-deploy-contracts.ps1        # 部署脚本契约单一共享定义（hardware 阶段与 CI hardware-contracts job 共用）
 │
 └── 手工辅助脚本（不被任何门禁阶段或 CI workflow 调用，其结论不是门禁证据）：
     ├── complexity_check.sh
     ├── ast_dedup_check.sh
     └── ast_duplicate_scan.py
 ```
+
+`scripts/deploy/` 下的 `preflight.sh`、`health-probe.sh`、`deploy-bundle.sh`、`test-health-probe.sh` 四个部署脚本的契约由 `check-deploy-contracts.ps1` 统一把关：`bash -n` 四脚本、shellcheck（warning 级，工具存在才跑、缺席如实登记）与 `test-health-probe.sh` 回归自证。本地 `hardware` 阶段以 advisory 运行（宿主无 bash 时记 advisory NotRun），CI `hardware-contracts` job 以 required 运行同一文件；探测协议口径见 [`docs/deploy/monitor-contract.md`](deploy/monitor-contract.md)。
 
 `gui-audit.ps1` 的覆盖面只到 npm advisory 解析，不覆盖许可证、install scripts、锁文件漂移或 GUI 源码审查；详见 `docs/QUALITY_GATES.md`。
 
@@ -219,7 +222,7 @@ pwsh -NoProfile -File scripts/quality-check.ps1 -Stage hygiene -AdvisoryFormat
 | `recovery` | graph recovery、状态备份、runtime services recovery、config 与 file preimage 契约 |
 | `security` | 安全边界、sandbox 边界与哈希链审计契约 |
 | `profiles` | `minimal` 与 `linux-embedded` 各自的 check/test，以及两者的依赖边界检查（见下） |
-| `hardware` | device controller、device transport fault、robot brain 与 robot tool 契约测试 |
+| `hardware` | device controller、device transport fault、robot brain 与 robot tool 契约测试，以及 deploy script contracts（advisory，宿主无 bash 时记 NotRun） |
 | `gui` | `claw-gui` 前端 `npm ci`、ESLint、TypeScript、Vitest、npm audit、UI/UX scorecard |
 | `governance` | AI 入口、规范文件、伪实现模式、GUI 越界路径、严格 workspace 归属和发布元数据一致性 |
 | `hygiene` | unstaged/staged whitespace diff、根目录临时产物检查、workspace inventory、rustfmt、rustdoc、离线依赖审计 |
@@ -232,6 +235,14 @@ pwsh -NoProfile -File scripts/quality-check.ps1 -Stage hygiene -AdvisoryFormat
 整仓测试使用 Cargo 的 `--no-fail-fast`：某个测试目标失败后，其他目标继续运行，最终退出码仍失败。这样一轮即可收集不同包的问题，避免为补齐未运行的目标反复执行整仓测试。
 
 `profiles` 阶段同时覆盖 `minimal` 与 `linux-embedded`：`check-minimal-profile`、`test-minimal-profile`、`minimal-dependency-boundary`，以及 `check-linux-embedded-profile`、`test-linux-embedded-profile`、`embedded-dependency-boundary`。这六个步骤都属于 `PortabilitySize` 类别且默认 required —— `minimal` 是该类别的必需一半，不能只按 `linux-embedded` 理解这个阶段。
+
+### 开发、收口与发布三段的验证口径
+
+三个阶段的验证强度递增，后一段不能被前一段的局部结论替代：
+
+- **开发中**（写代码或修缺陷时）：结构问题先用 CodeGraph 找调用者和共享根路径再动手；只运行受影响的测试目标（例如 `cargo test --locked -p claw-runtime --test runtime_services`），不为单点修复跑整仓；修错误行为时先留下当前会失败的用例（先红后绿），修复后用同一条命令验证转绿才算修复。
+- **一批收口**（一个批次完成时）：按改动面归并验证——宿主或恢复语义改动跑对应阶段的契约测试目标，配置与持久化改动跑 config/file preimage 与 backup 契约，GUI 改动跑 `npm run typecheck`、`npm run lint`、`npm test -- --run`（必要时加 `npm run build`），部署脚本改动跑 `pwsh -NoProfile -File scripts/check-deploy-contracts.ps1`；同一配置的测试一轮执行、结论按类别归属，不为每类结论重复执行同一条命令。
+- **提交发布**（批次被接受、准备收口提交时）：完整门禁 `pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all -StrictGitState`，要求全程同一 HEAD、两份锁文件哈希一致、干净工作树，证据使用真实产物（`.sisyphus/evidence` 的证据 JSON/Markdown 与 `.tmp/quality` 的日志哈希）。partial 阶段的 `NotRun` 会使结果 `UNVERIFIED`，局部通过不能覆盖全局结论。
 
 ### 当前门禁与证据边界
 

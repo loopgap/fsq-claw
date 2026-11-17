@@ -34,6 +34,19 @@ jobs:
           version: "0.13.7"
       - name: Install Python
         run: uv python install 3.15.2
+      # Same probe command and expected output as the local gate's
+      # pythonEmbodied toolchain probe (scripts/quality-check.ps1). A mismatch
+      # is registered with the actual version and fails the step, so neither
+      # entrance can silently pass while the two sides resolve different
+      # interpreters.
+      - name: Probe embodied Python version
+        run: |
+          version="$(uv run --no-project --offline --no-python-downloads --python 3.15.2 python --version)"
+          echo "python probe: $version"
+          if [ "$version" != "Python 3.15.2" ]; then
+            echo "::error::python is '$version', expected Python 3.15.2"
+            exit 1
+          fi
       - name: Test Rust gateway on Linux
         run: cargo test --locked -p claw-gateway
       - name: Lint Rust gateway on Linux
@@ -226,6 +239,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
+      # Required deploy-script contract gate: the exact single definition the
+      # local hardware stage runs (scripts/check-deploy-contracts.ps1) - bash -n
+      # on the four scripts/deploy/*.sh scripts, shellcheck at warning severity
+      # (preinstalled on ubuntu runners), and the test-health-probe.sh
+      # regression self-test. Local hosts without bash record that step as an
+      # advisory NotRun instead; this job is the required enforcement point.
+      - name: Deploy script contracts
+        shell: pwsh
+        run: ./scripts/check-deploy-contracts.ps1
       - uses: actions/cache@v4
         with:
           path: |

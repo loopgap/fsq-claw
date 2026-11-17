@@ -39,7 +39,7 @@
 阈值与环境变量缺省值的出处口径见脚本文件头注释（每个变量一行出处），要点：
 
 - 磁盘水位 512 MiB——与 preflight.sh 同一任务书口径；
-- 数据库 128 MiB、WAL 32 MiB——仓库 `StorageLimits` 缺省值（crates/claw-api/src/budget.rs:48-50：`memory_db_bytes`/`graph_db_bytes` 各 128 MiB，`wal_soft_bytes` 32 MiB）。注意语义差异：运行时达到这些线会**内部停止写入**，探针达到这些线只**外部如实上报**，探针阈值是观察护栏不是处置触发器；
+- 数据库 128 MiB——仓库 `StorageLimits` 缺省值（crates/claw-api/src/budget.rs:48-49）。WAL 有四条停止线，与运行时 `check_capacity`（crates/claw-runtime/src/storage_budget.rs:480-645）一致，全部"严格大于判超、恰在线上不判"（storage_budget.rs:531/544/563/574 均为 `>`）：单库软线 24 MiB（`wal_per_database_soft_bytes`，budget.rs:52）、单库硬线 32 MiB（`wal_per_database_hard_bytes`，budget.rs:53）、合计软线 32 MiB（`wal_soft_bytes`，budget.rs:50，两库合计越线时正常写入停止）、合计硬线 64 MiB（`wal_soft_bytes + wal_reserve_bytes`，budget.rs:50-51，运行时合成于 storage_budget.rs:489-492）。注意语义差异：运行时达到这些线会**内部停止写入**，探针达到这些线只**外部如实上报**，探针阈值是观察护栏不是处置触发器；
 - 数据根、数据库、日志路径缺省值对齐仓库配置缺省（crates/claw-config/src/constants.rs:36/42/45）与生产存储布局（crates/claw-runtime/src/services.rs:164-175）。
 
 | 探测点 | 命令/对象 | 期望 | 阈值 | 退出语义（0/1/2） |
@@ -47,18 +47,18 @@
 | binary_alive | `claw --version`（claw CLI 声明 --version，src/cli.rs:11） | 退出 0 | 无数值阈值 | 命令不存在→2；退出非 0→1；退出 0→0 |
 | gateway_tcp | bash `/dev/tcp` 连接 `CLAW_GATEWAY_ADDR`（缺省 127.0.0.1:8080，services/gateway-rust/README.md:5） | TCP 连接成功 | 连接超时 5s（`CLAW_PROBE_TCP_TIMEOUT_SECS`） | 连接失败/超时→2；地址不可解析→2；成功→0 |
 | agent_socket_observe | python3 AF_UNIX 连接 `CLAW_AGENT_SOCKET`（缺省 /run/robotd.sock，联调路径先例 .tmp/stage3/sim-compat.sh:68），发送 `{"jsonrpc":"2.0","id":1,"method":"agent.observe"}` 往返一次 | 响应 id=1、无 error，result 含 `session`/`observation`/`captured_ms`（协议 integrations/microduck/README.md:22-29） | 往返超时 5s（`CLAW_PROBE_AGENT_TIMEOUT_SECS`） | python3 缺/socket 不存在/连接失败或超时→2；连接建立后不合规（无响应行/响应非 JSON/id≠1/超 65536 字节帧上限/带 error/缺字段）→1；往返完整→0 |
-| storage_ledger | python3 解析 `<数据根>/.claw-storage-ledger.json` | 可解析、`version=2`、全部预约 demand 的 `bytes` 字段为非负整数；求和即运行时 `reserved_bytes` 的等价值 | 文件 ≤256 KiB（仓库硬上限，storage_budget.rs:452-454）；预约总和上限 `CLAW_PROBE_LEDGER_MAX_RESERVED_BYTES`（缺省 0=不限） | 文件缺失/python3 缺/读取失败→2；解析失败/版本≠2/结构错/超上限→1；全部满足→0 |
-| wal_db_sizes | `wc -c` 读 memory db、graph db（graph-checkpoints.db，services.rs:175）及各自 `-wal` sidecar | 文件存在且尺寸对阈值 | db ≤128 MiB、WAL ≤32 MiB（`CLAW_PROBE_MAX_DB_BYTES`/`CLAW_PROBE_MAX_WAL_BYTES`） | db 主文件缺失→2；超限→1；WAL sidecar 缺失属正常按 0 字节计→0 |
+| storage_ledger | python3 解析 `<数据根>/.claw-storage-ledger.json` | 可解析、`version=2`、reserved_bytes 组成项（`reservations` demands、`request_tails` 的 `remaining` 与 `in_flight` tail/demands、`pending_main_growth`）均为非负整数；求和即运行时 `reserved_bytes` 的等价值 | 文件 ≤256 KiB（仓库硬上限，storage_budget.rs:452-454）；reserved_bytes 上限 `CLAW_PROBE_LEDGER_MAX_RESERVED_BYTES`（缺省 0=不限） | 文件缺失/python3 缺/读取失败→2；解析失败/版本≠2/结构错/超上限→1；全部满足→0 |
+| wal_db_sizes | `wc -c` 读 memory db、graph db（graph-checkpoints.db，services.rs:175）及各自 `-wal` sidecar | 文件存在且尺寸对阈值 | db ≤128 MiB（`CLAW_PROBE_MAX_DB_BYTES`）；每个 WAL ≤24 MiB 单库软线（`CLAW_PROBE_WAL_PER_DB_SOFT_BYTES`）且 ≤32 MiB 单库硬线（`CLAW_PROBE_MAX_WAL_BYTES`）；两库合计 ≤32 MiB 合计软线（`CLAW_PROBE_WAL_COMBINED_SOFT_BYTES`）且 ≤64 MiB 合计硬线（`CLAW_PROBE_WAL_COMBINED_HARD_BYTES`） | db 主文件缺失→2；任一线越线→1（`value` 注明越线判据与全部尺寸）；WAL sidecar 缺失属正常按 0 字节计→0 |
 | log_tail | 读 `logs/audit.jsonl`（services.rs:642-643）与最新 `logs/claw-diagnostic-YYYY-MM-DD.jsonl`（logging.rs:217） | 审计日志存在、尾部可读；python3 可用时尾行为合法 JSON；最新诊断日志尾部可读 | 无数值阈值 | audit.jsonl 缺失→2；空文件/尾行 JSON 损坏/诊断日志不可读→1；通过→0；诊断日志当天尚无如实上报 `diagnostic=none` 不判失败 |
 | disk_free | `df -Pm <数据根>` | 空闲容量达标 | ≥512 MiB（`CLAW_PROBE_MIN_FREE_MIB`） | 数据根不存在/df 不可解析→2；低于水位→1；达标→0 |
 
-关于 storage_ledger 的事实口径：台账文件本身**不含**顶层 `reserved_bytes` 字段——运行时的 `reserved_bytes` 是计算值（crates/claw-runtime/src/storage_budget.rs:253-266：对台账 `reservations` 里全部 `StorageDemand` 的 `bytes` 求和；`StorageDemand` 序列化为 `{"class","bytes"}`）。台账文件内容为 `{"version":2,"layout":...,"reservations":{...},...}`（storage_budget.rs:44-62），`version≠2` 时运行时要求 exclusive migration（storage_budget.rs:441-444）。探针按同一口径求和，作为"reserved_bytes 有值"的外部等价校验，并把总和放进 `value`。
+关于 storage_ledger 的事实口径：台账文件本身**不含**顶层 `reserved_bytes` 字段——运行时的 `reserved_bytes` 是计算值：`StorageBudget::status`（crates/claw-runtime/src/storage_budget.rs:250-268）先 `ledger_usage(Usage::default(), &ledger)`（:256）再 `Usage::total()`（:257，6 类合计 :1351-1356）。`ledger_usage`（storage_budget.rs:1515-1547）的求和组成项：`reservations` 全部 `StorageDemand.bytes`（:1518-1521）、`request_tails` 每条 `TailRecord` 的 `remaining.memory_bytes/graph_bytes`（:1523-1524）与 `in_flight` 每个分配的 `tail`（:1525-1532）及 `demands`（:1533-1536）、`pending_main_growth` 全部值（:1542-1545）。台账文件内容为 `{"version":2,"layout":...,"reservations":{...},"request_tails":{...},...}`（storage_budget.rs:44-62；`request_tails` 与 `pending_main_growth` 为 serde 缺省空、可缺席），`version≠2` 时运行时要求 exclusive migration（storage_budget.rs:441-444）。探针按同一口径求和，作为"reserved_bytes 有值"的外部等价校验，把总和放进 `value`；`value` 里的 `reservations` 计数按运行时 `ledger_entries`（storage_budget.rs:1474-1486）口径。
 
 覆盖状态（诚实登记）：文件类与 TCP 类探测点（binary_alive 的路径校验、wal_db_sizes、log_tail 的可读性半边、disk_free、storage_ledger 的解析半边）已在宿主 Git Bash 用合成夹具实测（见第 6 节）；`agent_socket_observe` 依赖 Unix socket，宿主 Windows 无 AF_UNIX，只能给骨架——**真机首验前该探测点的连接路径未实测**，属真机骨架探测点。另注意 integrations/microduck/README.md:3/:31 的既有限制：`--fake` 限制移除四前置（独立审查、控制环性能评估、设备 ACL 验证、匹配设备/固件/校准的 HIL）逐项落实之前，agent socket 探针只对 `--fake` 实例有意义。
 
 ## 4. 建议节奏
 
-**部署机上脚本的位置来源**：部署包只含二进制、配置模板与本文档副本（deploy-bundle.sh 的白名单里没有 scripts/），探测脚本本身**不在包内**——需随部署流程另行从仓库工作树拷贝 `scripts/deploy/preflight.sh` 与 `scripts/deploy/health-probe.sh` 到部署机（建议与部署包同放，下文 cron 示例中的 `./scripts/deploy/health-probe.sh` 即指该拷贝；仓库工作树里的原版是事实源，部署机拷贝升级时以同版本覆盖更新并保持本文档口径一致）。本文档其余各节提到的 `scripts/deploy/...` 命令均指这两个脚本在部署机上的拷贝。
+**部署机上脚本的位置来源**：部署包只含二进制、claw 的 NEEDED 共享库（lib/，由 deploy-bundle.sh 从 bin 目录运行布局或交叉工具链收集，并对包内 claw 做目标架构启动检查后才可出包）、配置模板与本文档副本（deploy-bundle.sh 的白名单里没有 scripts/），探测脚本本身**不在包内**——需随部署流程另行从仓库工作树拷贝 `scripts/deploy/preflight.sh` 与 `scripts/deploy/health-probe.sh` 到部署机（建议与部署包同放，下文 cron 示例中的 `./scripts/deploy/health-probe.sh` 即指该拷贝；仓库工作树里的原版是事实源，部署机拷贝升级时以同版本覆盖更新并保持本文档口径一致）。本文档其余各节提到的 `scripts/deploy/...` 命令均指这两个脚本在部署机上的拷贝。
 
 - **按需执行**（最低要求）：部署包组装后（deploy-bundle 通过后对包内 claw 跑 binary_alive）、部署机上架前（preflight）、升级/重启后与人工巡检时（health-probe）。
 - **cron 化**（可选）：真机运行期在部署机 crontab 加一行即可，例如每 5 分钟一轮并把 NDJSON 追加到部署侧日志：
@@ -106,3 +106,12 @@
 2. **NDJSON 控制字符转义缺口**（评审员实测复现：假 claw 在 --version 输出 ANSI 转义（ESC 0x1B）时，`--json` 输出被下游 `json.loads` 报 Invalid control character）。修正：json_string 在既有转义之上增加 `sed 's/[[:cntrl:]]/ /g'`，其余 C0 控制字符与 DEL 一律压成空格（中文等多字节字符不受影响）。验证：新建含 ESC 输出的假 claw 夹具（.tmp/deploy-probe-selfcheck-esc-*/bin-fixture/claw-esc）复跑 `--only binary_alive --json`，`json.loads` 解析通过，ESC 已成空格。
 3. **随包文档的脚本位置来源**：部署包白名单不含 scripts/（deploy-bundle.sh 实测包清单确认），第 4 节原 cron 示例按包内容配置会找不到脚本。修正：第 4 节开头新增"部署机上脚本的位置来源"段——preflight.sh 与 health-probe.sh 不在包内，需随部署流程从仓库工作树另行拷贝到部署机（建议与部署包同放），文档各节 `scripts/deploy/...` 命令均指部署机上的这份拷贝，升级时以同版本覆盖并保持本文档口径一致。
 4. 修正后回归（全部重跑）：bash -n 三脚本全过；7 探测点 `--json` 7 行 NDJSON 逐行解析合法、整体退出 2；四组 threshold 负例均 1、未知探测点 64；preflight 宿主退出 1（独立判定不变）；deploy-bundle 非空输出目录拒绝退出 1（LAW 8 不变）。
+
+## 9. 探针停止线口径修正（2026-11-18 第三轮）
+
+两项已受控夹具复现的误判修正，复现夹具随修复保留为 `scripts/deploy/test-health-probe.sh` 回归用例；第 3 节表格与脚本文件头的阈值口径已同步更新：
+
+1. **storage_ledger 漏算请求预留**（修正前：探针只累加台账 `reservations` 的 demand——受控夹具台账含 1 MiB 请求尾（`request_tails.trace-1.remaining.memory_bytes=1048576`）、阈值 512 KiB 时输出 `reserved_bytes=0` 并通过，实测退出 0）。修正：求和口径对齐运行时 `ledger_usage`（crates/claw-runtime/src/storage_budget.rs:1515-1547）——补齐 `request_tails` 的 `remaining`（:1523-1524）与 `in_flight` 的 `tail`/`demands`（:1525-1536）、`pending_main_growth`（:1542-1545）；`value` 同时给出按运行时 `ledger_entries`（:1474-1486）口径的 `reservations` 计数。复现夹具修复后实测退出 1（`RESERVED_EXCEED 1048576 > 524288`）。
+2. **wal_db_sizes 漏两库合计限制**（修正前：逐文件比 32 MiB——两 WAL 各 20 MiB（合计 40 MiB，越合计软线 32 MiB）仍通过，实测退出 0；且旧文件头把该 32 MiB 误注出处为合计线 `wal_soft_bytes`，其数值实际对应单库硬线 `wal_per_database_hard_bytes`，两条线缺省同为 32 MiB 属巧合）。修正：探针按运行时 `check_capacity`（crates/claw-runtime/src/storage_budget.rs:480-645）检查四条停止线——单库软线/单库硬线/合计软线/合计硬线（= `wal_soft_bytes + wal_reserve_bytes`，budget.rs:50-51，运行时合成于 storage_budget.rs:489-492），全部严格大于判超。复现夹具修复后实测退出 1（`两库合计41943040B>合计软线33554432`）。
+3. **回归用例落成** `scripts/deploy/test-health-probe.sh`：受控夹具（合成台账与 truncate 稀疏 WAL 文件）+ 逐断言运行 `health-probe.sh --json --only <探测点>` 断言退出码与 `value` 内容，共 26 断言——台账口径含全组成项合计（1055076，五组成项逐一列出处）与结构错负例；WAL 四条线全部覆盖临界值（恰在线上=通过、恰超 1 字节=失败），另含探测点自身 unavailable 语义两例。宿主 Git Bash 实测 26 通过/0 失败，套件退出 0。
+4. 自证：`bash -n` 两脚本退出 0；shellcheck 0.10.0 `--severity=warning` 对两脚本实跑零发现（退出 0）；两文件无 CRLF 字节。修复前误判复现与修复后 fail-closed 的前后对照在 `.tmp/probe-fix-baseline/`（临时过程夹具，不长期保留；长期回归以 `scripts/deploy/test-health-probe.sh` 为准）。

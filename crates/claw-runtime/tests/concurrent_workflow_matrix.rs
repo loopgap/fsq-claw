@@ -1,7 +1,15 @@
 //! Concurrent workflow matrix: the twelve requested workflow scenarios mapped
 //! onto the real execution entries of this crate, without adding any
 //! production scheduling semantics. Combinations the existing executors do not
-//! support are registered as capability gaps with `#[ignore]` stubs below.
+//! support are registered as capability gaps: runnable ones as `#[ignore]`
+//! tests below with the full contract in the ignore reason; the four whose
+//! constructions need crate-internal hooks (parent-child hierarchy, stale
+//! sequence writer permit, shutdown snapshot hook, model-gate internal
+//! assembly) are registered by this header, the closing ledger and
+//! `.tmp/verify-redesign/verify-redesign.md` instead of hollow test bodies —
+//! the anti-regression scanner (tests/anti_regression/stub_detection.rs:98-105)
+//! correctly rejects empty function bodies, and a gap with no runnable
+//! construction must not leave a fake test shell behind.
 //!
 //! Scenario → real entry mapping (verified against source in this round):
 //! 1. 串行工作流中间步骤失败后后续不执行 → `RuntimeFacade::load_skill_sequences`
@@ -1191,11 +1199,6 @@ async fn cancel_of_one_run_does_not_leak_into_concurrent_run() {
     }
 }
 
-// 场景 4（能力缺口存根）：父子任务层级不存在。
-#[ignore = "登记的能力缺口：运行模型没有父子任务层级——CommandRequest、RunSnapshot 与 GraphCommand 都没有 parent run 字段（facade.rs:53-64、claw-api/src/runtime.rs、graph.rs:133-160），不存在可被父取消越权影响的子任务实体；其下的取消隔离不变量已由 cancel_of_one_run_does_not_leak_into_concurrent_run 以既有语义覆盖"]
-#[tokio::test]
-async fn parent_child_task_hierarchy_with_parent_cancel_not_overstepping() {}
-
 // 场景 5：重复任务相同请求重复提交无重复副作用。
 //
 // 真实入口：并发提交同一 CommandRequest。per-identity claim gate（64 个分
@@ -1412,11 +1415,6 @@ async fn retry_racing_old_run_completion_never_creates_second_result() {
         harness.teardown().await;
     }
 }
-
-// 场景 6（能力缺口存根）：持久层旧 sequence 写入拒绝的负例。
-#[ignore = "登记的能力缺口：直接构造『旧 sequence 生命周期写入必须被游标守卫拒绝』的负例需要 crate 内部写者——托管 WAL 装配下 pub 的 update_request_lifecycle（session.rs:2897）经 update_request_lifecycle_inner 明确拒绝（session.rs:3013-3021『managed lifecycle write requires the original work or control permit』），而带控制许可的 test_permitted_lifecycle 是 #[cfg(test)]（session.rs:2921-2957），集成测试无法注入旧 sequence 写入；守卫本身在 session.rs:3253-3258"]
-#[tokio::test]
-async fn stale_lifecycle_write_rejection_negative_case() {}
 
 // 场景 7：多任务争用同一执行器不双重占用。
 //
@@ -1949,11 +1947,6 @@ async fn shutdown_with_running_runs_exits_bounded_and_settles_cancelled() {
     );
 }
 
-// 场景 10（能力缺口存根）：关闭超时的明确隔离腿。
-#[ignore = "登记的能力缺口：『共享预算耗尽 → shutdown 返回显式错误并隔离残留运行』的确定性构造需要 #[cfg(test)] 的 shutdown_snapshot_hook 在快照点停摆（facade.rs:4548-4554），集成测试无法在不改生产代码的情况下把 drain 卡过 5 秒预算；有界退出腿已由 shutdown_with_running_runs_exits_bounded_and_settles_cancelled 覆盖"]
-#[tokio::test]
-async fn shutdown_deadline_expiry_explicit_isolation_leg() {}
-
 // 场景 11：SSE 断线后重连可获取已提交终态。
 //
 // 真实入口：subscribe（facade.rs:2095）后立刻丢弃接收端模拟断线；重连时
@@ -2078,8 +2071,3 @@ async fn reconnect_after_disconnect_reads_committed_terminal_state() {
         harness.teardown().await;
     }
 }
-
-// 场景 12（能力缺口存根）：模型超时/迟到/乱序响应不执行过期结果。
-#[ignore = "登记的能力缺口：模型三门（超时/版本校验/过期丢弃）的真实入口 Agent::managed_skill_model_call（agent/skill_model.rs:79-117）依赖 crate 私有装配——共享版本时钟只能经 with_task_version_clock（agent/mod.rs:423-427，pub(crate)）挂接，图属主只能经 set_graph_owner（agent/mod.rs:571，pub(crate)）设置，而 lease.bind_agent() 产物 durable_runtime_bound=true（controller.rs:116-138）且无属主时 prepare_provider 直接拒绝（agent/process.rs:275-281），集成测试无法在不改生产代码的前提下构造这三道栅栏；三门已在 crate 内单测覆盖（agent/tests.rs:3555/3626/3694）"]
-#[tokio::test]
-async fn model_stale_response_discard_gates_not_reachable_externally() {}

@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# ============================================================================
+# test-health-probe.sh —— health-probe.sh 存储与 WAL 停止线口径回归测试
+#
+# 覆盖两项已复现误判的 fail-closed 回归（阈值口径出处见 health-probe.sh 文件头）：
+#   1. storage_ledger 请求预留漏算：合成台账只含 request_tails 请求尾 1MiB、
+#      阈值 512KiB → 修复前探针输出 reserved_bytes=0 并通过，修复后必须退出 1。
+#      运行时口径：StorageBudget::status（crates/claw-runtime/src/storage_budget.rs:
+#      250-268）调 ledger_usage（:1515-1547）——reservations 全部 demand
+#      （:1518-1521）+ request_tails 的 remaining（:1523-1524）与 in_flight 的
+#      tail（:1525-1532）及 demands（:1533-1536）+ pending_main_growth
+#      （:1542-1545），Usage::total 6 类合计（:1351-1356）。
+#   2. wal_db_sizes 漏两库合计限制：两 WAL 各 20MiB（合计 40MiB > 合计软线
+#      32MiB）→ 修复前逐文件比 32MiB 误判通过，修复后必须退出 1。四条停止线
+#      全部覆盖临界值（恰在线上=通过、恰超=失败，比较符与运行时一致为严格
+#      大于，storage_budget.rs:531/544/563/574）：
+#        单库软线 24MiB（crates/claw-api/src/budget.rs:52）
+#        单库硬线 32MiB（budget.rs:53，探针变量 CLAW_PROBE_MAX_WAL_BYTES）
+#        合计软线 32MiB（budget.rs:50）
+#        合计硬线 64MiB = wal_soft_bytes + wal_reserve_bytes
+#                     （budget.rs:50-51，运行时合成于 storage_budget.rs:489-492）
+#
+# 运行方式：bash scripts/deploy/test-health-probe.sh（宿主 Git Bash 或 Linux）。
+# 依赖：bash、coreutils（mktemp/truncate/wc）、python3（health-probe.sh 的
+# storage_ledger 探测点需要）、同目录 health-probe.sh。
+# 夹具：在 <仓库根>/.tmp/test-health-probe.XXXXXXXX 下生成合成台账与稀疏 WAL
+# 文件（truncate -s），测试结束删除；除该临时目录外不写任何文件。
+# 退出语义：全部断言通过 → 0；任一断言失败 → 1。
+# ============================================================================
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HEALTH_PROBE="$SCRIPT_DIR/health-probe.sh"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+if [ ! -f "$HEALTH_PROBE" ]; then
+    printf '缺少 %s\n' "$HEALTH_PROBE" >&2
+    exit 1
+fi
+
+mkdir -p "$REPO_ROOT/.tmp" || exit 1
+FIXTURE_ROOT="$(mktemp -d "$REPO_ROOT/.tmp/test-health-probe.XXXXXXXX")" || exit 1
+trap 'rm -rf "$FIXTURE_ROOT"' EXIT
+
+PASS_COUNT=0
+FAIL_COUNT=0
+OUT=""  # 最近一次探针输出
+RC=0    # 最近一次探针退出码
+
+# probe_once <夹具目录> <探测点> [VAR=值...]：以 --json --only 运行一次探针
+probe_once() {
+    local dir="$1" probe="$2"; shift 2
+    OUT="$(env "$@" bash "$HEALTH_PROBE" --json --only "$probe" --data-root "$dir" 2>&1)"
+    RC=$?
+}
+
+pass() {
+    PASS_COUNT=$((PASS_COUNT + 1))
+    printf 'PASS %s\n' "$1"
+}
+
+fail() {
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    printf 'FAIL %s\n  退出码=%s\n  输出=%s\n' "$1" "$RC" "$OUT"
+}
+
+assert_rc() { # $1=断言名 $2=期望退出码
+    if [ "$RC" -eq "$2" ]; then
+        pass "$1（退出 $RC）"
+    else
+        fail "$1（期望退出 $2）"
+    fi
+}
+
+assert_contains() { # $1=断言名 $2=期望包含的子串
+    case "$OUT" in
+        *"$2"*) pass "$1" ;;
+        *) fail "$1（输出未包含: $2）" ;;
+    esac
+}
+
+# make_case：新建用例夹具目录，造出两个数据库主文件（探针要求存在，空文件即可）
+make_case() {
+    local dir
+    dir="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXXXX")"
+    : > "$dir/memory.db"
+    : > "$dir/graph-checkpoints.db"
+    printf '%s' "$dir"
+}
+
+# make_wal <路径> <字节数>：truncate 生成稀疏 WAL 文件（wc -c 读逻辑尺寸，
+# 前置实测：truncate -s 20971520 + wc -c → 20971520）
+make_wal() { truncate -s "$2" "$1"; }
+
+# write_ledger <目录> <JSON 文本>：写合成台账
+write_ledger() { printf '%s' "$2" > "$1/.claw-storage-ledger.json"; }
+
+# 台账 layout 字段按 Ledger 结构补形（storage_budget.rs:32-40）；探针只读
+# version/reservations/request_tails/pending_main_growth，其余字段不参与求和。
+LEDGER_LAYOUT='{"root":".","memory":"memory.db","graph":"graph-checkpoints.db","memory_backups":"backups/memory","graph_backups":"backups/graph","logs":"logs","limits":{}}'
+
+# ============================================================================
+# 一、storage_ledger 回归（运行时口径 reserved_bytes）
+# ============================================================================
+
+# S1 必需回归：台账只有请求尾 1MiB、阈值 512KiB → 必须退出 1（修复前 reserved_bytes=0 误判通过）
+S1="$(make_case)"
+write_ledger "$S1" "{\"version\":2,\"layout\":$LEDGER_LAYOUT,\"reservations\":{},\"request_tails\":{\"trace-1\":{\"remaining\":{\"memory_bytes\":1048576,\"graph_bytes\":0},\"in_flight\":{}}}}"
+probe_once "$S1" storage_ledger CLAW_PROBE_LEDGER_MAX_RESERVED_BYTES=524288
+assert_rc "S1 台账请求尾1MiB阈值512KiB判超" 1
+assert_contains "S1 判超值给出实际求和与阈值" "RESERVED_EXCEED 1048576 > 524288"
+
+# S2 同一台账阈值 0（不设上限）→ 通过且求和恰为 1048576
+probe_once "$S1" storage_ledger CLAW_PROBE_LEDGER_MAX_RESERVED_BYTES=0
+assert_rc "S2 同台账阈值0通过" 0
+assert_contains "S2 求和含请求尾" "reserved_bytes=1048576 reservations=1 demands=0"
+
+# S3 全组成项合计：reservations demand 1000 + remaining 1048576 + in_flight
+#    tail 2000 + in_flight demands 3000 + pending_main_growth 500 = 1055076；
+#    reservations 计数按运行时 ledger_entries（storage_budget.rs:1474-1486）：
+#    reservations 1 + request_tails 1 + in_flight 1 = 3
+S3="$(make_case)"
+write_ledger "$S3" "{\"version\":2,\"layout\":$LEDGER_LAYOUT,\"reservations\":{\"alloc-1\":[{\"class\":\"memory_database\",\"bytes\":1000}]},\"request_tails\":{\"trace-1\":{\"remaining\":{\"memory_bytes\":1048576,\"graph_bytes\":0},\"in_flight\":{\"wal-1\":{\"tail\":{\"memory_bytes\":0,\"graph_bytes\":2000},\"demands\":[{\"class\":\"graph_wal\",\"bytes\":3000}],\"initial\":true}}}},\"pending_main_growth\":{\"memory\":500}}"
+probe_once "$S3" storage_ledger
+assert_rc "S3 全组成项台账通过" 0
+assert_contains "S3 求和=五组成项合计" "reserved_bytes=1055076 reservations=3 demands=2"
+
+# S4 台账文件缺失 → 不可用(2)（探测点自身语义不变）
+S4="$(make_case)"
+probe_once "$S4" storage_ledger
+assert_rc "S4 台账缺失判不可用" 2
+
+# S5 version≠2 → 期望未满足(1)
+S5="$(make_case)"
+write_ledger "$S5" "{\"version\":1,\"layout\":$LEDGER_LAYOUT,\"reservations\":{}}"
+probe_once "$S5" storage_ledger
+assert_rc "S5 版本非2判未过阈值" 1
+assert_contains "S5 报出版本错误" "LEDGER_VERSION"
+
+# S6 request_tails 结构损坏（remaining 缺失）→ 运行时 serde 同样拒绝，判 1
+S6="$(make_case)"
+write_ledger "$S6" "{\"version\":2,\"layout\":$LEDGER_LAYOUT,\"reservations\":{},\"request_tails\":{\"trace-1\":{\"in_flight\":{}}}}"
+probe_once "$S6" storage_ledger
+assert_rc "S6 请求尾缺remaining判未过阈值" 1
+assert_contains "S6 报出结构错误" "TAIL_NOT_OBJECT trace-1/remaining"
+
+# ============================================================================
+# 二、wal_db_sizes 回归（单库软/硬线 + 两库合计软/硬线，缺省阈值）
+# ============================================================================
+
+# W1 必需回归：两 WAL 各 20MiB（合计 40MiB > 合计软线 32MiB）→ 必须退出 1
+#    （修复前逐文件比 32MiB 误判通过）
+W1="$(make_case)"
+make_wal "$W1/memory.db-wal" 20971520
+make_wal "$W1/graph-checkpoints.db-wal" 20971520
+probe_once "$W1" wal_db_sizes
+assert_rc "W1 两WAL各20MiB合计40MiB判超" 1
+assert_contains "W1 判超归因合计软线" "两库合计41943040B>合计软线33554432"
+
+# W2 合计恰在软线上（16MiB+16MiB=32MiB）→ 严格大于比较，恰在线上不判，退出 0
+W2="$(make_case)"
+make_wal "$W2/memory.db-wal" 16777216
+make_wal "$W2/graph-checkpoints.db-wal" 16777216
+probe_once "$W2" wal_db_sizes
+assert_rc "W2 合计恰在软线上通过" 0
+
+# W3 合计恰超软线 1 字节 → 退出 1（单库 16777217 仍低于全部单库线，越线只来自合计）
+W3="$(make_case)"
+make_wal "$W3/memory.db-wal" 16777217
+make_wal "$W3/graph-checkpoints.db-wal" 16777216
+probe_once "$W3" wal_db_sizes
+assert_rc "W3 合计恰超软线1字节判超" 1
+assert_contains "W3 判超归因合计软线" "两库合计33554433B>合计软线33554432"
+
+# W4 单库恰在软线上（24MiB，另一 WAL 缺失按 0 计）→ 退出 0
+W4="$(make_case)"
+make_wal "$W4/memory.db-wal" 25165824
+probe_once "$W4" wal_db_sizes
+assert_rc "W4 单库恰在软线上通过" 0
+
+# W5 单库恰超软线 1 字节 → 退出 1
+W5="$(make_case)"
+make_wal "$W5/memory.db-wal" 25165825
+probe_once "$W5" wal_db_sizes
+assert_rc "W5 单库恰超软线1字节判超" 1
+assert_contains "W5 判超归因单库软线" "memory.db-wal=25165825B>单库软线25165824"
+
+# W6 单库恰在硬线上（32MiB）→ 退出 0。软线置 1GiB 禁用，隔离单库硬线判据；
+#    合计 32MiB 低于合计硬线 64MiB
+W6="$(make_case)"
+make_wal "$W6/memory.db-wal" 33554432
+probe_once "$W6" wal_db_sizes \
+    CLAW_PROBE_WAL_PER_DB_SOFT_BYTES=1073741824 \
+    CLAW_PROBE_WAL_COMBINED_SOFT_BYTES=1073741824
+assert_rc "W6 单库恰在硬线上通过" 0
+
+# W7 单库恰超硬线 1 字节 → 退出 1（合计 33554433 低于合计硬线，越线只来自单库硬线）
+W7="$(make_case)"
+make_wal "$W7/memory.db-wal" 33554433
+probe_once "$W7" wal_db_sizes \
+    CLAW_PROBE_WAL_PER_DB_SOFT_BYTES=1073741824 \
+    CLAW_PROBE_WAL_COMBINED_SOFT_BYTES=1073741824
+assert_rc "W7 单库恰超硬线1字节判超" 1
+assert_contains "W7 判超归因单库硬线" "memory.db-wal=33554433B>单库硬线33554432"
+
+# W8 合计恰在硬线上（32MiB+32MiB=64MiB）→ 退出 0。其余三线置 1GiB 禁用，
+#    隔离合计硬线判据（单库 32MiB 同时恰在硬线上，同样不判）
+W8="$(make_case)"
+make_wal "$W8/memory.db-wal" 33554432
+make_wal "$W8/graph-checkpoints.db-wal" 33554432
+probe_once "$W8" wal_db_sizes \
+    CLAW_PROBE_WAL_PER_DB_SOFT_BYTES=1073741824 \
+    CLAW_PROBE_MAX_WAL_BYTES=1073741824 \
+    CLAW_PROBE_WAL_COMBINED_SOFT_BYTES=1073741824
+assert_rc "W8 合计恰在硬线上通过" 0
+
+# W9 合计恰超硬线 1 字节（各 33554433B，合计 67108866 > 67108864）→ 退出 1。
+#    其余三线禁用，越线只来自合计硬线
+W9="$(make_case)"
+make_wal "$W9/memory.db-wal" 33554433
+make_wal "$W9/graph-checkpoints.db-wal" 33554433
+probe_once "$W9" wal_db_sizes \
+    CLAW_PROBE_WAL_PER_DB_SOFT_BYTES=1073741824 \
+    CLAW_PROBE_MAX_WAL_BYTES=1073741824 \
+    CLAW_PROBE_WAL_COMBINED_SOFT_BYTES=1073741824
+assert_rc "W9 合计恰超硬线1字节判超" 1
+assert_contains "W9 判超归因合计硬线" "两库合计67108866B>合计硬线67108864"
+
+# W10 数据库主文件缺失 → 不可用(2)（探测点自身语义不变）。
+# 注意不能用 make_case（它会造出两个空数据库主文件），这里手工建裸目录
+W10="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXXXX")"
+make_wal "$W10/memory.db-wal" 20971520
+probe_once "$W10" wal_db_sizes
+assert_rc "W10 数据库缺失判不可用" 2
+
+# ============================================================================
+# 汇总
+# ============================================================================
+printf '%s\n' "== 汇总：通过 $PASS_COUNT / 失败 $FAIL_COUNT =="
+if [ "$FAIL_COUNT" -eq 0 ]; then
+    exit 0
+fi
+exit 1

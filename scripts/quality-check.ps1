@@ -44,6 +44,81 @@ $script:MaxStepLogBytes = 4MB
 $script:QualityEvidenceSchemaVersion = 2
 $script:ManagedEvidenceRelativeRoot = ".sisyphus\evidence"
 $script:ManagedLogRelativeRoot = ".tmp\quality"
+# The embodied-Python interpreter version is defined once here and consumed by
+# both uv gates below and the toolchain probe, so the local gate and CI
+# (.github/workflows/quality.yml installs and probes the same version) cannot
+# drift apart again the way the local 3.15.0b1 vs CI 3.15.2 split did.
+$script:EmbodiedPythonVersion = "3.15.2"
+
+# Same-run test attribution: the gates below re-execute test binaries that
+# `test-workspace` (cargo test --locked --workspace --no-fail-fast, default
+# features, same registered Cargo cache) already ran earlier in the SAME run —
+# the run loop processes steps in definition order and Get-StageOrder "all"
+# puts the workspace stage first. Instead of executing the same binary a
+# second time, the row references the source gate's execution from this run:
+# it inherits the source log/hash/exit code, verifies from that log that the
+# exact section (and, where the gate used a filter, the filtered test lines)
+# actually executed, and records in its Note that it is a reference row, not
+# an independent run. Fallback: if the source gate did not run in this run
+# (partial stage), failed, or its log cannot prove the section executed, the
+# gate executes its own command as before - attribution never fabricates a
+# pass and never silently widens what was verified.
+#   SectionKind : cargo's "Running <kind>" token, matched slash-normalized
+#                 (cargo prints src\lib.rs on Windows, src/lib.rs on Linux)
+#   SectionBin  : disambiguating fragment of the test-binary path in the same
+#                 line's parenthesized target (deps\<bin>-<hash>)
+#   Filter      : the gate's cargo test-name filter, if any; matched with the
+#                 same substring semantics cargo applies to test names
+$script:AttributionSources = [ordered]@{
+    "runtime-services-recovery-contract" = @{
+        SourceGate = "test-workspace"
+        SectionKind = "tests/runtime_services.rs"
+        SectionBin = "runtime_services-"
+        Filter = $null
+    }
+    "graph-recovery-contract" = @{
+        SourceGate = "test-workspace"
+        SectionKind = "unittests src/lib.rs"
+        SectionBin = "claw_runtime-"
+        Filter = "graph::tests"
+    }
+    "state-backup-contract" = @{
+        SourceGate = "test-workspace"
+        SectionKind = "unittests src/lib.rs"
+        SectionBin = "claw_runtime-"
+        Filter = "backup::tests"
+    }
+    "config-preimage-contract" = @{
+        SourceGate = "test-workspace"
+        SectionKind = "unittests src/lib.rs"
+        SectionBin = "claw_config-"
+        Filter = "preimage"
+    }
+    "file-preimage-contract" = @{
+        SourceGate = "test-workspace"
+        SectionKind = "unittests src/lib.rs"
+        SectionBin = "claw_tools-"
+        Filter = "overwrite_retains_exact_preimage_backup"
+    }
+    "security-boundary-contract" = @{
+        SourceGate = "test-workspace"
+        SectionKind = "tests/anti_regression_test.rs"
+        SectionBin = "anti_regression_test-"
+        Filter = "security"
+    }
+    "sandbox-boundary-contract" = @{
+        SourceGate = "test-workspace"
+        SectionKind = "unittests src/lib.rs"
+        SectionBin = "claw_sandbox-"
+        Filter = $null
+    }
+    "audit-chain-contract" = @{
+        SourceGate = "test-workspace"
+        SectionKind = "unittests src/lib.rs"
+        SectionBin = "claw_tools-"
+        Filter = "audit"
+    }
+}
 # Only artifacts this script publishes are eligible for evidence retention.
 # `aborted-` records are the exception-path receipts (see Write-AbortedRunRecord);
 # they are named so a consumer globbing `quality-check-*.json` cannot mistake an
@@ -232,10 +307,10 @@ function Get-StepDefinitions {
         New-Step "clippy-workspace-strict" "workspace" "Maintainability" (Get-StrictClippyCommand)
         New-Step "test-workspace" "workspace" "Software" @("cargo", "test", "--locked", "--workspace", "--no-fail-fast") -RequireTestExecution $true
         New-Step "python-embodied-lock" "workspace" "Software" @(
-            "uv", "lock", "--locked", "--offline", "--no-python-downloads", "--project", "tools/embodied", "--python", "3.15.0b1"
+            "uv", "lock", "--locked", "--offline", "--no-python-downloads", "--project", "tools/embodied", "--python", $script:EmbodiedPythonVersion
         )
         New-Step "python-embodied-test" "workspace" "Software" @(
-            "uv", "run", "--no-project", "--offline", "--no-python-downloads", "--python", "3.15.0b1",
+            "uv", "run", "--no-project", "--offline", "--no-python-downloads", "--python", $script:EmbodiedPythonVersion,
             "python", "-B", "-m", "unittest", "discover", "-s", "tools/embodied/tests"
         )
 
@@ -318,6 +393,17 @@ function Get-StepDefinitions {
         New-Step "microduck-action-recovery-contract" "hardware" "HardwareContract" @(
             "cargo", "test", "--locked", "-p", "claw-runtime", "--features", "robot", "--test", "microduck_action_recovery"
         ) -Required $false -RequireTestExecution $true
+        # Deploy-script contracts share one definition (scripts/check-deploy-
+        # contracts.ps1) with the CI hardware-contracts job: bash -n on the four
+        # scripts/deploy/*.sh scripts, shellcheck at warning severity when a
+        # shellcheck binary exists (registered honestly when it does not), and
+        # the test-health-probe.sh regression self-test. Advisory here (microduck
+        # precedent above) so a host without bash records a NotRun row instead of
+        # poisoning the hardware stage; the run loop below turns that case into
+        # NotRun explicitly, and CI runs the same definition as a required step.
+        New-Step "deploy-script-contracts" "hardware" "HardwareContract" @(
+            "pwsh", "-NoProfile", "-File", "scripts/check-deploy-contracts.ps1"
+        ) $false "shared with CI hardware-contracts job; bash missing -> advisory NotRun"
 
         New-Step "gui-typecheck" "gui" "Software" @(
             $npm, "--prefix", "crates/claw-gui", "run", "typecheck"
@@ -1173,6 +1259,187 @@ function Update-TestExecutionEvidence {
     }
 }
 
+function Get-TestSectionEvidence {
+    # Re-derives, from a gate's captured log, whether a specific cargo test
+    # section (one "Running <kind> (<bin>)" block) actually executed tests -
+    # and, when a filter stem is given, whether result lines for the filtered
+    # tests exist. Used only by same-run attribution so a reference row can
+    # prove its contract ran inside the source gate's execution instead of
+    # asserting it. Reuses Update-TestExecutionEvidence so the counting rules
+    # are the same ones RequireTestExecution applies to direct runs.
+    param(
+        [Parameter(Mandatory = $true)][string]$LogPath,
+        [Parameter(Mandatory = $true)][string]$SectionKind,
+        [Parameter(Mandatory = $true)][string]$SectionBin,
+        [AllowNull()][string]$Filter
+    )
+
+    if (-not (Test-Path -LiteralPath $LogPath -PathType Leaf)) {
+        return $null
+    }
+    $wantedKind = $SectionKind.Replace('\', '/')
+    $sectionLines = $null
+    $sectionHeader = $null
+    foreach ($line in @(Get-Content -LiteralPath $LogPath -ErrorAction Stop)) {
+        if ($line -match '^\s*Running\s+(?<kind>\S.*?)\s+\((?<bin>[^)]+)\)\s*$') {
+            $currentKind = $Matches["kind"].Replace('\', '/')
+            if ($null -eq $sectionLines -and
+                $currentKind -eq $wantedKind -and
+                $Matches["bin"].Contains($SectionBin)) {
+                $sectionLines = New-Object System.Collections.Generic.List[string]
+                $sectionHeader = $line.Trim()
+            }
+            else {
+                # A new section begins: stop collecting a previously matched one.
+                if ($null -ne $sectionLines) { break }
+            }
+            continue
+        }
+        if ($null -ne $sectionLines) {
+            $sectionLines.Add($line)
+        }
+    }
+    if ($null -eq $sectionLines) {
+        return $null
+    }
+
+    $runningTests = [int64]0
+    $executedTests = [int64]0
+    foreach ($line in $sectionLines) {
+        Update-TestExecutionEvidence -Line $line -RunningTests ([ref]$runningTests) `
+            -ExecutedTests ([ref]$executedTests)
+    }
+    $filterMatches = $null
+    if (-not [string]::IsNullOrWhiteSpace($Filter)) {
+        $filterPattern = '^test\s+\S*' + [regex]::Escape($Filter) + '\S*\s'
+        $filterMatches = @($sectionLines | Where-Object { $_ -match $filterPattern }).Count
+    }
+    return [pscustomobject]@{
+        SectionHeader = $sectionHeader
+        RunningTests = $runningTests
+        ExecutedTests = $executedTests
+        FilterMatches = $filterMatches
+    }
+}
+
+function New-AttributionGateResult {
+    # Builds a same-run attribution row for a gate listed in
+    # $script:AttributionSources, or returns $null to tell the run loop to
+    # execute the gate's own command. Reference rows never run a command: they
+    # inherit the source gate's exit code, log path/hash/bytes and duration,
+    # and their Note states the producing gate, the shared runId, and the
+    # log-derived proof that this contract's tests executed there. The three
+    # hard guarantees:
+    #   1. same-run binding - the source row is looked up only among results
+    #      recorded in this run, and the Note names it plus the runId, so no
+    #      row can reference another run's evidence;
+    #   2. failure propagation - a failed source gate fails every row that
+    #      references it explicitly (no silent pass over a failed shared run);
+    #   3. executed-count inheritance - the reference is refused unless the
+    #      source log proves the section (and filtered tests, where declared)
+    #      executed, re-counted with the same rules RequireTestExecution uses.
+    param(
+        [Parameter(Mandatory = $true)]$Step,
+        [Parameter(Mandatory = $true)][hashtable]$Spec,
+        [Parameter(Mandatory = $true)][System.Collections.Generic.List[object]]$Results,
+        [Parameter(Mandatory = $true)][string]$RunId
+    )
+
+    $source = @($Results | Where-Object { $_.Name -eq $Spec.SourceGate })[0]
+    if ($null -eq $source -or ($source.Status -ne "Pass" -and $source.Status -ne "Fail")) {
+        return $null
+    }
+
+    $attributionPrefix = ("attributed to {0} in the same run (runId {1})" -f $Spec.SourceGate, $RunId)
+
+    # Guarantee 2: a failed source run fails the referencing contract row.
+    if ($source.Status -eq "Fail") {
+        Write-Host ""
+        Write-Host ("[{0}] {1}" -f $Step.Stage, $Step.Name) -ForegroundColor Cyan
+        Write-Host ("attribution: source gate '{0}' failed in this run; contract follows it (own command not re-executed)" -f $Spec.SourceGate) -ForegroundColor DarkGray
+        return [pscustomobject]@{
+            Stage        = $Step.Stage
+            Category     = $Step.Category
+            Name         = $Step.Name
+            Command      = (Format-Command $Step.Command)
+            Required     = $Step.Required
+            Status       = "Fail"
+            ExitCode     = $source.ExitCode
+            DurationMs   = $source.DurationMs
+            StartedUtc   = $source.StartedUtc
+            CompletedUtc = $source.CompletedUtc
+            LogPath      = $source.LogPath
+            LogSha256    = $source.LogSha256
+            LogBytes     = $source.LogBytes
+            LogTruncated = $source.LogTruncated
+            postRepository = (Get-AttributionPostRepository)
+            Note         = ("{0}: source gate failed, contract fails with it (own command not re-executed)" -f $attributionPrefix)
+        }
+    }
+
+    # Guarantee 3: prove the contract's tests executed inside the source log.
+    $evidence = Get-TestSectionEvidence -LogPath $source.LogPath `
+        -SectionKind $Spec.SectionKind -SectionBin $Spec.SectionBin -Filter $Spec.Filter
+    if ($null -eq $evidence) {
+        return $null
+    }
+    $sectionExecuted = $evidence.RunningTests -gt 0 -and $evidence.ExecutedTests -gt 0
+    $filterExecuted = $true
+    if ($null -ne $evidence.FilterMatches) {
+        $filterExecuted = $evidence.FilterMatches -gt 0
+    }
+    if (-not $sectionExecuted -or -not $filterExecuted) {
+        return $null
+    }
+
+    $proof = ("section '{0}' verified in source log: running={1}, passed_or_failed={2}" -f
+        $Spec.SectionKind, $evidence.RunningTests, $evidence.ExecutedTests)
+    if ($null -ne $evidence.FilterMatches) {
+        $proof += ("; filter '{0}' matched {1} test result line(s)" -f $Spec.Filter, $evidence.FilterMatches)
+    }
+    Write-Host ""
+    Write-Host ("[{0}] {1}" -f $Step.Stage, $Step.Name) -ForegroundColor Cyan
+    Write-Host ("attribution: {0}" -f $proof) -ForegroundColor DarkGray
+    return [pscustomobject]@{
+        Stage        = $Step.Stage
+        Category     = $Step.Category
+        Name         = $Step.Name
+        Command      = (Format-Command $Step.Command)
+        Required     = $Step.Required
+        Status       = "Pass"
+        ExitCode     = $source.ExitCode
+        DurationMs   = $source.DurationMs
+        StartedUtc   = $source.StartedUtc
+        CompletedUtc = $source.CompletedUtc
+        LogPath      = $source.LogPath
+        LogSha256    = $source.LogSha256
+        LogBytes     = $source.LogBytes
+        LogTruncated = $source.LogTruncated
+        postRepository = (Get-AttributionPostRepository)
+        Note         = ("{0}: own command not re-executed; {1}" -f $attributionPrefix, $proof)
+    }
+}
+
+function Get-AttributionPostRepository {
+    # Attribution rows execute nothing, so they take a fresh repository
+    # snapshot when the row is recorded (the same per-gate probe Invoke-Step
+    # performs after a real command) rather than reusing the source gate's.
+    $postRepositoryState = Get-RepositorySnapshot
+    $postRepositoryStable = if ($null -ne $script:InitialRepositoryState) {
+        Test-RepositorySnapshotStable $script:InitialRepositoryState $postRepositoryState
+    } else {
+        $false
+    }
+    return [ordered]@{
+        root            = $postRepositoryState.Root
+        commit          = $postRepositoryState.Commit
+        dirty           = $postRepositoryState.Dirty
+        dirtyEntryCount = $postRepositoryState.DirtyEntryCount
+        lockfiles       = @($postRepositoryState.Lockfiles)
+        stable          = $postRepositoryStable
+    }
+}
+
 function Invoke-Step {
     param($Step)
 
@@ -1311,7 +1578,7 @@ function Show-Stages {
         recovery  = "Idempotency, uncertain-effect, checkpoint, backup, and configuration recovery contracts."
         security  = "Path, SSRF, policy, audit-chain, and sandbox boundary contracts."
         profiles  = "Minimal and linux-embedded profile checks."
-        hardware  = "Simulated device, watchdog, lease, and robot policy contracts."
+        hardware  = "Simulated device, watchdog, lease, robot policy contracts, and deploy script contracts."
         gui       = "Locked install, typecheck, lint, tests, build, and dependency audit."
         hygiene   = "Whitespace, inventory, formatting, and Rust dependency audit."
         all       = "Every hard gate; the only stage eligible for VERIFIED status."
@@ -1340,7 +1607,11 @@ $selectedStages = @(Get-StageOrder $Stage)
 if ($PlanOnly) {
     foreach ($step in $allSteps | Where-Object { $selectedStages -contains $_.Stage }) {
         $required = if ($step.Required) { "required" } else { "advisory" }
-        Write-Output ("{0}/{1}/{2}: {3}" -f $step.Stage, $step.Category, $required, (Format-Command $step.Command))
+        $attributionMarker = ""
+        if ($script:AttributionSources.Contains($step.Name)) {
+            $attributionMarker = (" [same-run attribution to {0}]" -f $script:AttributionSources[$step.Name].SourceGate)
+        }
+        Write-Output ("{0}/{1}/{2}: {3}{4}" -f $step.Stage, $step.Category, $required, (Format-Command $step.Command), $attributionMarker)
     }
     exit 0
 }
@@ -1462,6 +1733,10 @@ $toolchain = [ordered]@{
     cargoAudit = Invoke-Probe @("cargo", "audit", "--version")
     node      = Invoke-Probe @("node", "--version")
     npm       = Invoke-Probe @($npm, "--version")
+    pythonEmbodied = Invoke-Probe @(
+        "uv", "run", "--no-project", "--offline", "--no-python-downloads",
+        "--python", $script:EmbodiedPythonVersion, "python", "--version"
+    )
 }
 $requiredRustVersion = '1.99.1'
 $rustcVersionOutput = [string]$toolchain.rustc.Output
@@ -1491,6 +1766,26 @@ $rustVersionReason = if ($rustVersionMatches) {
 } else {
     "required Rust version $requiredRustVersion or matching rustfmt/clippy toolchain commit was not reported (rustc first line: '$rustcVersionLine'; cargo: '$cargoVersionOutput'; rustc commit: '$rustcCommit'; rustfmt: '$rustfmtVersionOutput'; clippy: '$clippyVersionOutput')"
 }
+# Same probe semantics as the Rust version gate above: resolve the exact
+# interpreter the uv gates will use (offline, no downloads), compare the
+# reported version against $script:EmbodiedPythonVersion, and register the
+# actual state on mismatch. CI runs the identical command in
+# .github/workflows/quality.yml (gateway-and-embodied job) and fails the step
+# on the same mismatch, so neither entrance can silently pass on version drift.
+$requiredPythonVersion = $script:EmbodiedPythonVersion
+$pythonVersionOutput = [string]$toolchain.pythonEmbodied.Output
+$pythonVersionLine = if ([string]::IsNullOrWhiteSpace($pythonVersionOutput)) {
+    ""
+} else {
+    ($pythonVersionOutput -split "\r?\n")[0].Trim()
+}
+$pythonVersionMatches = $toolchain.pythonEmbodied.ExitCode -eq 0 -and
+    $pythonVersionLine -match "^Python\s+$([regex]::Escape($requiredPythonVersion))$"
+$pythonVersionReason = if ($pythonVersionMatches) {
+    $null
+} else {
+    "required embodied Python version $requiredPythonVersion was not reported (probe: uv run --no-project --offline --no-python-downloads --python $requiredPythonVersion python --version; exit code: $($toolchain.pythonEmbodied.ExitCode); first line: '$pythonVersionLine')"
+}
 $lockfiles = @($initialRepository.Lockfiles)
 
 $results = New-Object System.Collections.Generic.List[object]
@@ -1507,6 +1802,30 @@ foreach ($step in $allSteps) {
     if ($step.Name -eq "rust-audit-offline" -and $toolchain["cargoAudit"].ExitCode -ne 0) {
         $results.Add((New-NotRunResult $step "cargo-audit is unavailable; security evidence was not executed"))
         continue
+    }
+    # Same unavailable-tool registration as cargo-audit above: a host without
+    # bash cannot execute any deploy-script contract, so the step is recorded
+    # NotRun (advisory, disclosed) rather than invented as a pass.
+    if ($step.Name -eq "deploy-script-contracts" -and
+        $null -eq (Get-Command bash -ErrorAction SilentlyContinue)) {
+        $results.Add((New-NotRunResult $step "bash is unavailable; deploy script contracts (bash -n, shellcheck, health-probe self-test) were not executed"))
+        continue
+    }
+    # Same-run attribution: gates whose test binaries test-workspace already
+    # executed in this run reference that execution instead of re-running it.
+    # New-AttributionGateResult returns a complete reference row (pass/fail,
+    # inherited log evidence, proof from the source log) or $null, in which
+    # case the gate executes its own command exactly as before - so partial
+    # stages, failed source gates, and unprovable sections all keep the
+    # previous behavior. Nothing here schedules or reorders execution.
+    if ($script:AttributionSources.Contains($step.Name)) {
+        $attributedRow = New-AttributionGateResult -Step $step `
+            -Spec $script:AttributionSources[$step.Name] `
+            -Results $results -RunId $script:QualityRunId
+        if ($null -ne $attributedRow) {
+            $results.Add($attributedRow)
+            continue
+        }
     }
     $results.Add((Invoke-Step $step))
 }
@@ -1618,7 +1937,8 @@ $evidenceCoverage = if ($repositoryStable -and $requiredGateCount -gt 0) {
 $toolchainComplete = @($toolchain.Values | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0
 $policyOverride = [bool]$AdvisoryFormat -or [bool]$SkipAudit
 $evidenceIncomplete = $hasNotRun -or -not $repositoryStable -or
-    -not $toolchainComplete -or -not $rustVersionMatches -or $policyOverride
+    -not $toolchainComplete -or -not $rustVersionMatches -or
+    -not $pythonVersionMatches -or $policyOverride
 $score = if ($evidenceIncomplete) {
     $null
 } else {
@@ -1724,6 +2044,9 @@ $evidence = [ordered]@{
     requiredRustVersion = $requiredRustVersion
     rustVersionMatches = $rustVersionMatches
     rustVersionReason = $rustVersionReason
+    requiredPythonVersion = $requiredPythonVersion
+    pythonVersionMatches = $pythonVersionMatches
+    pythonVersionReason = $pythonVersionReason
     toolchain       = $toolchain
     lockfiles       = $lockfiles
     finalLockfiles  = $finalLockfiles
@@ -1759,6 +2082,11 @@ $markdown.Add(("- Required Rust version: " + [char]96 + $requiredRustVersion + [
 $markdown.Add("- Rust version probes match required version: **$rustVersionMatches**")
 if ($rustVersionReason) {
     $markdown.Add("- Unverified reason: $(ConvertTo-MarkdownCell $rustVersionReason)")
+}
+$markdown.Add(("- Required embodied Python version: " + [char]96 + $requiredPythonVersion + [char]96))
+$markdown.Add("- Embodied Python version probe matches required version: **$pythonVersionMatches**")
+if ($pythonVersionReason) {
+    $markdown.Add("- Unverified reason (python): $(ConvertTo-MarkdownCell $pythonVersionReason)")
 }
 $markdown.Add("- Score: **$scoreText**")
 $markdown.Add("- Evidence coverage: **$evidenceCoverage%** ($evidencedGateCount/$requiredGateCount hard gates)")
