@@ -26,7 +26,8 @@
 - 源码门禁绿：绑定 `89c780e` 的最新干净树全量严格门禁通过（VERIFIED 100.0；`6aee472` 亦有同绑定一份）。
 - 100 请求存储绿：`6c233c3` 修复后反例红转绿。
 - 四批执行书落地（2026-11-16，HEAD 链 9ce3e679→…→51120b6）：①P0 运行时加固——acknowledge_managed 维护/图库闸门 Busy 有界重试（5×100ms，scope 白名单）+千次竞争测试两轮全绿（57/63 竞争全吸收、1000/1000 一致）；失权负例钉死（取消路径现有 fencing 已足零副作用 6.1s 绿；**失败终态摘除路径无失权**登记为下一加固候选）；②具身最小闭环——SkillContract 五件套契约（claw-api skill.rs）+三技能（sitrep/bounded_move/stop-confirm）+skill_run 执行工具（复用 Agent 主循环，恢复计 Recovery 相位）+task_version 时钟+模型异步三门（超时/版本/过期丢弃）；③robotd --sim 兼容——MuJoCo 3.2.6 容器装载（py3.9 上限，4.0.x 成对物理回归 ENV_BLOCKED：需 ≥3.10 + 外部 RL 仓库接触场景），MJCF 结构对照绿（15 njnt=14 policy hinge+free，site 包含关系），守护无体时 IPC 存活实测（回声缺测如实记录）；④治理发布者名单登记 acknowledge_attempt（P0 抽取改名）。exp2-p0r2 十二判据全 PASS（pre_estop 锚点前移修复：基线取负载启动前，0 为合法基线）。- 600 请求绿：load600 决定性判据绿，标签已重贴（2026-11-15）：冻结 ELF 为 `89c780e` 构建（claw sha `8616b6fe…`，含 `6c233c3`+`abf1c46`+`6aee472`+`89c780e`），exp3-89c780e 与 exp4-89c780e 的 ELF sha 逐字一致，旧 11-13 ELF（`14eefcec…`）标签作废。probe_pairing 配对方法学已闭环（2026-11-16）：round1 无数据根因实证为 facade 无条件 5 秒周期维护线程持单槽维护锁、probe 的 ack 闸门获取 fail-closed 撞锁（busy 发生在任何状态变更前，天然可重试）；实验层修复=配对腿外部干扰 busy 一次重试（首试证据留证不覆盖，exp4-cost.sh sha256 `6daabf13…`），exp4-pairfix-89c780e 十判据全绿（本轮零重试命中，干扰为概率性；p99_cost 几何均值 0.9727≤1.05）；生产加固候选（acknowledge_managed 维护闸门有界重试，参照 `89c780e` 先例）登记未实施。
-- ARM64 完整宿主：step5 = BLOCKED。
+- 并发收口轮落地（2026-11-17，代码提交 `1a4a7a5`）：**失败终态摘除路径失权联动**——failure-marker/Failed 终态落库后、摘除控制块前执行取消路径同一对失权动作（task_budget.cancel+provider_cancel；Cancelled 不重复、Completed ack 不失权），直达反例修复前红（evid-round5-red-direct，facade.rs 失权断言）→修复后绿，补齐四批执行书登记的加固候选；storage 终态尾巴退役（取消/失败运行每终态滞留 ~2MiB 的结算记账根因，双命中 exp4 A 类「终态收缩未生效」挂账）；审计提交窗有界等待 250ms→2s（真实 I/O 方差下 5/150 次落盘 Busy 实测）。四组集成红测 33 项落地（14 绿+19 `#[ignore]` 登记能力缺口：平台准入 max_provider_calls≤2 使具身多决策链装配被拒=**具身执行集成验收未完成的唯一归因**、托管 WAL 无测量后检查点、SSE 事件标识契约等）；全 crate 套件 663 库测+14 集成绿（evid-round5-green）。执行载体：动态并发工作流两度中断如实登记（VS 环境脚本缺陷 Amend 修复续跑、配额 1005 停止后主代理直接收口）。
+- ARM64 完整宿主：step5 = BLOCKED。解禁路径认知（2026-11-17 前置核对）：step5 的两个阻塞面（容器无在线 cgroup/swap、无 robotd 在线模型）在真机原生 Linux 天然消失，实机是解禁候选路径——见 `docs/specs/2026-11-17-radxa-zero3w-microduck-preconditions.md`；判定迁移待裁决，BLOCKED 口径不变。
 - Linux 资源隔离：BLOCKED——当前 Docker 容器无 cgroup v2 控制器委派，须迁移 Linux VM/原生机。
 - 实验二：满载紧急停止共同窗口与停止组达成；exp2-window-fix3 十二判据全绿——两个 SSE 负载均达 cancelled 终态、取消回复均诚实 Ok（`89c780e` 锁重试后收口）。
 - 调度与看护：待执行。
@@ -127,7 +128,8 @@ root-hygiene 的安全清单与 [`docs/DEV.md`](DEV.md) 保持一致：canonical
 
 ## 下一步
 
-1. 等待用户确认授权点 2（24 小时挂机长测启动时机）；确认后按"长测准入现状"推进阶段四。调度与看护项待执行；ARM64 完整宿主 step5 与 Linux 资源隔离两个 BLOCKED 项须先迁移到具备 cgroup v2 控制器委派的环境（Linux VM/原生机）。
+1. 实机综合运行评估（Radxa Zero 3W × Microduck）：前置条件核对已完成（`docs/specs/2026-11-17-radxa-zero3w-microduck-preconditions.md`，代码提交链 `1a4a7a5`→`9dc822c`），待用户裁决：部署拓扑（同机全载/robotd 在机/宿主在机）、Radxa RAM 档位、舵机套件身份与标定（官方 Dynamixel 或飞特 HD1910——后者全仓零记录）、daemon 版本策略、microduck_agent 补丁 --fake 限制移除的审批节奏（独立审查/控制环评估/设备 ACL/匹配 HIL 四条件）。实机同时是 QEMU step5 与长测环境（原生机 cgroup v2）的解禁候选路径；授权点 2 仍单独约束 24h 长测启动时机。
+2. 等待用户确认授权点 2（24 小时挂机长测启动时机）；确认后按"长测准入现状"推进阶段四。调度与看护项待执行；ARM64 完整宿主 step5 与 Linux 资源隔离两个 BLOCKED 项须先迁移到具备 cgroup v2 控制器委派的环境（Linux VM/原生机——Radxa 实机为候选）。
 2. 定位并修复 sse-1 快速失败分支背后的事件 worker 停转根因（undetermined，见"当前明确缺口"）。
 3. 实验三重建冻结二进制后，重贴实验四 load600 的 ELF 标签（见"长测准入现状"注记）。
 4. 为 durable `RecoveryRequired`/`Uncertain` run 增加 facade 级重启 control 重建与原始 run resume/cancel 证据，并将关闭 drain、ACK 和 recovery manifest 纳入集成测试。
