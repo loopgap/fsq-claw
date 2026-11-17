@@ -15,7 +15,7 @@ Claw uses evidence-producing hard gates, not a heuristic quality grade. A build 
 
 Categories are all-or-nothing: a category earns its weight only when all of its applicable hard gates pass. Evidence coverage is the percentage of applicable hard gates with a real pass or fail result for the same clean commit. A failure counts as executed evidence but earns no category points. Scores below 100 are diagnostic only and must never be used as a lower release threshold.
 
-`NotRun`, an explicit skip, a downgraded hard gate, a missing tool/lockfile/hash, an unknown repository identity, or a dirty tree makes the whole result `UNVERIFIED`. Complete evidence with a failed gate is `FAILED`; complete clean evidence with all gates passing is `VERIFIED`.
+For **required** gates (`Required=true`; the runner computes `releaseRequired = Required -and stage not in {quick, core}`), `NotRun`, an explicit skip, a downgraded hard gate, a missing tool/lockfile/hash, an unknown repository identity, or a dirty tree makes the whole result `UNVERIFIED`. Complete evidence with a failed required gate is `FAILED`; complete clean evidence with all required gates passing is `VERIFIED`. Advisory gates (`Required=false`, e.g. the unix-only Microduck contract steps on a Windows host, registered as loud red rows instead of poisoning the software gate) are recorded with their actual `Fail`/`NotRun` result, count toward disclosure but not toward the verdict, and every such row must be itemized when a `VERIFIED` report is quoted — a `VERIFIED` report with advisory failures is still a 100-score verdict over required gates only, never a claim that those advisory steps passed.
 
 ## Current local evidence boundary
 
@@ -23,7 +23,7 @@ Categories are all-or-nothing: a category earns its weight only when all of its 
 
 - 当前证据由门禁生成到 `.sisyphus/evidence/`。按 `runStartedUtc` 选择本次 `quality-check-*.json`，再从 `stage` 判断覆盖范围。
 - 报告自身的 `status`、`score`、`applicableGates`/`evidencedGates`、commit、锁文件 hash 和 `repository.cleanStateStable` 是唯一可引用的事实；不得把任何数字手工写进文档。
-- 判定规则不变：`dirty=true` 或 `cleanStateStable=false` → `UNVERIFIED`；完整证据且有 gate 失败 → `FAILED`；完整、干净、全通过 → `VERIFIED`。
+- 判定规则不变（作用于 required 门，即 `Required=true` 且 stage 非 quick/core 的步）：`dirty=true` 或 `cleanStateStable=false` → `UNVERIFIED`；完整证据且有 required gate 失败 → `FAILED`；完整、干净、全部 required 通过 → `VERIFIED`。advisory 门（`Required=false`，如 Windows 宿主上的 unix-only Microduck 契约步——登记为响亮红行而非污染软件门）按其实际 `Fail`/`NotRun` 记录并参与披露，不参与判定；引用 `VERIFIED` 报告时必须逐项列出 advisory 失败/未运行行——`VERIFIED` 只是对 required 门的满分判定，绝不宣称 advisory 步通过。
 - 任何 `VERIFIED` 报告只对它绑定的那个提交有效。历史成功、失败和文档对齐重跑报告全部保留在 `.sisyphus/evidence/`，仅供追溯，不能覆盖当前状态；发布判断必须使用同一提交新生成的 local/CI evidence。
 - `releaseEligible=false` 表示 local attestation 仍需匹配 CI artifact 证据；`embeddedReleaseEligible=false` 通常因 HIL `NotRun`，不能把软件门禁当作设备证明。
 
