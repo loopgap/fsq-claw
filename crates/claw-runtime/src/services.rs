@@ -3370,6 +3370,8 @@ mod tests {
         config.extensions.skills = vec![claw_config::SkillSourceConfig {
             path: skills,
             required: false,
+            // 保持既有行为：技能模型调用仅由任务预算自身期限约束。
+            timeout_ms: None,
         }];
         config
     }
