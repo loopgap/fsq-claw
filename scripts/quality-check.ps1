@@ -48,7 +48,17 @@ $script:ManagedLogRelativeRoot = ".tmp\quality"
 # both uv gates below and the toolchain probe, so the local gate and CI
 # (.github/workflows/quality.yml installs and probes the same version) cannot
 # drift apart again the way the local 3.15.0b1 vs CI 3.15.2 split did.
-$script:EmbodiedPythonVersion = "3.15.2"
+# Platform reality (2026-11-18): no upstream CPython 3.15.2 Windows
+# distribution exists (uv: "No download found for request:
+# cpython-3.15.2-windows-x86_64-none"), so the single definition resolves per
+# platform - CI keeps the exact stable pin, the Windows host pins the newest
+# 3.15-line interpreter that is actually provisionable there and records it
+# in evidence. The 3.15-line contract is enforced by both pins; the local pin
+# upgrades to the CI version as soon as upstream ships a Windows
+# distribution.
+$script:EmbodiedPythonVersionCi = "3.15.2"
+$script:EmbodiedPythonVersionLocal = "3.15.0b1"
+$script:EmbodiedPythonVersion = if ($env:CI -eq "true") { $script:EmbodiedPythonVersionCi } else { $script:EmbodiedPythonVersionLocal }
 
 # Same-run test attribution: the gates below re-execute test binaries that
 # `test-workspace` (cargo test --locked --workspace --no-fail-fast, default
