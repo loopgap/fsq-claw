@@ -405,6 +405,388 @@ fn provider_error(error: impl std::fmt::Display) -> ClawError {
 mod tests {
     use super::*;
 
+    async fn socket_facade(
+        root: &Path,
+        socket: &Path,
+    ) -> (
+        Arc<claw_runtime::RuntimeFacade>,
+        Arc<claw_runtime::RuntimeServices>,
+    ) {
+        let mut config = claw_config::Config::default();
+        config.workspace.root = root.to_path_buf();
+        config.workspace.memory_dir = root.join("state");
+        config.workspace.logs_dir = root.join("logs");
+        config.workspace.temp_dir = root.join("tmp");
+        config.memory.path = root.join("memory.sqlite3");
+        config.runtime.resources.active_tasks = 1;
+        config.runtime.resources.waiting_tasks = 1;
+        config.agent.max_concurrent_runs = 1;
+        config.agent.max_tokens = 512;
+        config.agent.context_window = 32768;
+        config.agent.stream = false;
+        let services = Arc::new(
+            claw_runtime::RuntimeServices::start(
+                &config,
+                claw_runtime::RuntimeProfile::EmbeddedAgent,
+            )
+            .await
+            .unwrap(),
+        );
+        services
+            .session_manager()
+            .ensure_session("model-socket-thread", "Model socket admission")
+            .await
+            .unwrap();
+        let provider = selected(Some(socket));
+        let factory = Arc::clone(&provider);
+        let controller = Arc::new(
+            claw_runtime::RuntimeController::new(
+                root.join("config.toml"),
+                config,
+                provider,
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(Arc::clone(&factory))),
+            )
+            .unwrap(),
+        );
+        let facade = claw_runtime::RuntimeFacade::new(controller, Arc::clone(&services));
+        facade.initialize().await.unwrap();
+        (facade, services)
+    }
+
+    fn socket_request(facade: &claw_runtime::RuntimeFacade, id: &str) -> claw_api::CommandRequest {
+        claw_api::CommandRequest {
+            thread_id: "model-socket-thread".into(),
+            request_id: id.into(),
+            user_message: format!("ordinary request {id}"),
+            snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+            agent_id: None,
+            input_parts: Vec::new(),
+            skill_invocations: None,
+        }
+    }
+
+    async fn model_call(listener: &tokio::net::UnixListener, expected: &str) -> UnixStream {
+        use tokio::io::AsyncReadExt as _;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0; 2];
+            stream.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(&prefix, MODEL_BUDGET_PREFIX);
+            let mut length = [0; 4];
+            stream.read_exact(&mut length).await.unwrap();
+            let mut header = vec![0; u32::from_be_bytes(length) as usize];
+            stream.read_exact(&mut header).await.unwrap();
+            let budget: ModelBudget = serde_json::from_slice(&header).unwrap();
+            assert!(!budget.call_id.is_empty());
+            assert!(!budget.trace_id.is_empty());
+            stream.read_exact(&mut length).await.unwrap();
+            let mut body = vec![0; u32::from_be_bytes(length) as usize];
+            assert!(body.len() <= budget.max_request_bytes);
+            stream.read_exact(&mut body).await.unwrap();
+            let request: ChatRequest = serde_json::from_slice(&body).unwrap();
+            let latest = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == Role::User && message.name.is_none())
+                .unwrap();
+            assert_eq!(
+                latest.content.text_projection(),
+                format!("ordinary request {expected}")
+            );
+            stream
+        })
+        .await
+        .expect("the actual model socket must receive the admitted request")
+    }
+
+    async fn reply_model(mut stream: UnixStream, text: &str) {
+        use tokio::io::AsyncWriteExt as _;
+        let response = Response {
+            content: Some(text.into()),
+            tool_calls: None,
+            finish_reason: Some("stop".into()),
+            usage: None,
+        };
+        let mut frame =
+            serde_json::to_vec(&serde_json::json!({"type":"result","data":response})).unwrap();
+        frame.push(b'\n');
+        stream.write_all(&frame).await.unwrap();
+    }
+
+    async fn wait_admission(facade: &claw_runtime::RuntimeFacade, active: usize, waiting: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = facade.admission_snapshot().ordinary;
+                if snapshot.active == active && snapshot.waiting == waiting {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "admission did not settle: {:?}",
+                facade.admission_snapshot()
+            )
+        });
+    }
+
+    async fn wait_socket_state(
+        facade: &claw_runtime::RuntimeFacade,
+        run_id: &str,
+        state: claw_api::RunLifecycleState,
+    ) -> claw_api::RunSnapshot {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = facade.get_run_snapshot(run_id).await.unwrap();
+                if snapshot.state == state {
+                    return snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the original request must persist its actual terminal result")
+    }
+
+    async fn unclaimed(
+        services: &claw_runtime::RuntimeServices,
+        request: &claw_api::CommandRequest,
+    ) {
+        assert!(
+            services
+                .session_manager()
+                .get_request("runtime", &request.thread_id, &request.request_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    fn assert_socket_response(messages: &[claw_api::Message], expected: &str) {
+        let message = messages.last().expect("the result must contain a message");
+        assert_eq!(message.role, Role::Assistant);
+        assert_eq!(message.content.text_projection(), expected);
+    }
+
+    #[tokio::test]
+    async fn model_socket_ordinary_queue_is_bounded_and_fifo() {
+        use claw_api::RunLifecycleState;
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("model.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (facade, services) = socket_facade(directory.path(), &socket).await;
+        let before = facade.admission_snapshot();
+        assert_eq!(before.ordinary.available_active, 1);
+        assert_eq!(before.ordinary.available_waiting, 1);
+        let first = socket_request(&facade, "first");
+        let accepted_first = facade.start(first.clone()).await.unwrap();
+        let first_call = model_call(&listener, "first").await;
+        let second = socket_request(&facade, "second");
+        let mut waiting = tokio::task::JoinSet::new();
+        let owner = Arc::clone(&facade);
+        let queued = second.clone();
+        waiting.spawn(async move { owner.start(queued).await });
+        wait_admission(&facade, 1, 1).await;
+        unclaimed(&services, &second).await;
+        let third = socket_request(&facade, "third");
+        assert!(matches!(
+            facade.start(third.clone()).await,
+            Err(claw_runtime::RuntimeFacadeError::Claw(ClawError::Busy { scope, limit: 2, active: 2 }))
+                if scope == "runtime_tasks"
+        ));
+        unclaimed(&services, &third).await;
+        reply_model(first_call, "first completed").await;
+        let accepted_second = tokio::time::timeout(Duration::from_secs(5), waiting.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let second_call = model_call(&listener, "second").await;
+        let first_snapshot = wait_socket_state(
+            &facade,
+            &accepted_first.run_id,
+            RunLifecycleState::CompletedPendingAck,
+        )
+        .await;
+        assert_socket_response(&first_snapshot.messages, "first completed");
+        reply_model(second_call, "second completed").await;
+        let second_snapshot = wait_socket_state(
+            &facade,
+            &accepted_second.run_id,
+            RunLifecycleState::CompletedPendingAck,
+        )
+        .await;
+        assert_socket_response(&second_snapshot.messages, "second completed");
+        wait_admission(&facade, 0, 0).await;
+        for (request, expected) in [(&first, "first completed"), (&second, "second completed")] {
+            let record = services
+                .session_manager()
+                .get_request("runtime", &request.thread_id, &request.request_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                record.lifecycle_state,
+                RunLifecycleState::CompletedPendingAck
+            );
+            assert_socket_response(&record.messages, expected);
+        }
+        facade.acknowledge(&accepted_first.run_id).await.unwrap();
+        facade.acknowledge(&accepted_second.run_id).await.unwrap();
+        for (request, accepted) in [(first, accepted_first), (second, accepted_second)] {
+            let replay = facade.start(request).await.unwrap();
+            assert!(replay.replay);
+            assert_eq!(replay.run_id, accepted.run_id);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                .await
+                .is_err()
+        );
+        assert_eq!(facade.admission_snapshot(), before);
+        facade.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_socket_cancelled_and_expired_waiters_never_claim_or_send() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("model.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (facade, services) = socket_facade(directory.path(), &socket).await;
+        let accepted = facade.start(socket_request(&facade, "held")).await.unwrap();
+        let call = model_call(&listener, "held").await;
+        let limits = facade.current_snapshot().config.runtime.resources.clone();
+        for mode in ["cancelled", "dropped", "expired"] {
+            println!("waiting model request mode={mode}");
+            let request = socket_request(&facade, mode);
+            let now = std::time::Instant::now();
+            let started = if mode == "expired" {
+                now - Duration::from_millis(
+                    limits.run.max_duration_ms - limits.recovery_reserved_ms - 200,
+                )
+            } else {
+                now
+            };
+            let budget = claw_api::TaskBudget::new(limits.clone(), started).unwrap();
+            let cancellation = budget.clone();
+            let mut waiting = tokio::task::JoinSet::new();
+            let owner = Arc::clone(&facade);
+            let queued = request.clone();
+            waiting.spawn(async move { owner.start_with_budget(queued, budget).await });
+            wait_admission(&facade, 1, 1).await;
+            unclaimed(&services, &request).await;
+            if mode == "dropped" {
+                waiting.abort_all();
+            }
+            if mode == "cancelled" {
+                cancellation.cancel();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(5), waiting.join_next())
+                .await
+                .unwrap()
+                .unwrap();
+            if mode == "dropped" {
+                assert!(result.unwrap_err().is_cancelled());
+            } else {
+                assert!(result.unwrap().is_err());
+            }
+            wait_admission(&facade, 1, 0).await;
+            unclaimed(&services, &request).await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                .await
+                .is_err()
+        );
+        reply_model(call, "held completed").await;
+        wait_socket_state(
+            &facade,
+            &accepted.run_id,
+            claw_api::RunLifecycleState::CompletedPendingAck,
+        )
+        .await;
+        wait_admission(&facade, 0, 0).await;
+        facade.acknowledge(&accepted.run_id).await.unwrap();
+        facade.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_socket_disconnect_is_durable_and_blocks_unconfirmed_reuse() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("model.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (facade, services) = socket_facade(directory.path(), &socket).await;
+        let request = socket_request(&facade, "disconnected");
+        let accepted = facade.start(request.clone()).await.unwrap();
+        drop(model_call(&listener, "disconnected").await);
+        let failed = wait_socket_state(
+            &facade,
+            &accepted.run_id,
+            claw_api::RunLifecycleState::Failed,
+        )
+        .await;
+        assert!(failed.error.is_some());
+        wait_admission(&facade, 0, 0).await;
+        let resource = selected(Some(&socket)).resource_identity();
+        let pending = services
+            .session_manager()
+            .dependency_work_for_resource(&resource)
+            .await
+            .unwrap()
+            .expect("disconnect cannot prove remote model work ended");
+        assert!(pending.uncertain);
+        assert_eq!(pending.owner.trace_id, accepted.trace_id);
+        facade.shutdown().await.unwrap();
+        drop(facade);
+        drop(services);
+        let (facade, services) = socket_facade(directory.path(), &socket).await;
+        let replay = facade.start(request).await.unwrap();
+        assert!(replay.replay);
+        assert_eq!(replay.run_id, accepted.run_id);
+        let restored = facade.get_run_snapshot(&accepted.run_id).await.unwrap();
+        assert_eq!(restored.state, claw_api::RunLifecycleState::Failed);
+        assert_eq!(restored.error, failed.error);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                .await
+                .is_err()
+        );
+        let fresh = facade
+            .start(socket_request(&facade, "fresh"))
+            .await
+            .unwrap();
+        let blocked =
+            wait_socket_state(&facade, &fresh.run_id, claw_api::RunLifecycleState::Failed).await;
+        let error = blocked
+            .error
+            .expect("unconfirmed dependency must fail closed");
+        assert_eq!(error.code, "busy");
+        assert!(error.message.contains("dependency_resource"));
+        wait_admission(&facade, 0, 0).await;
+        let after = services
+            .session_manager()
+            .dependency_work_for_resource(&resource)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.owner, pending.owner);
+        assert_eq!(after.call_id, pending.call_id);
+        assert_eq!(after.resource, pending.resource);
+        assert_eq!(after.deadline_utc, pending.deadline_utc);
+        assert!(after.uncertain);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                .await
+                .is_err()
+        );
+        facade.shutdown().await.unwrap();
+    }
+
     #[test]
     fn multimodal_history_uses_selected_gateway_and_local_inspection_stays_text_only() {
         let local = HostProvider(None);

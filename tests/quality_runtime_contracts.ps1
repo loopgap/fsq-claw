@@ -19,6 +19,10 @@ try {
     if (@($contextCases | Where-Object { $failureCases -notcontains $_ }).Count) {
         throw 'Primary context, auxiliary isolation, text-stream catalog and durable decoding regressions must remain required'
     }
+    $claimCases = @('facade::configured_model_tests::dropped_start_waiter_keeps_claim_registration_and_original_permit','facade::configured_model_tests::dropped_start_waiter_quiesces_when_claim_settlement_fails','facade::configured_model_tests::resource_pause_before_registration_cancels_the_late_claim')
+    if (@($claimCases | Where-Object { $failureCases -notcontains $_ }).Count) {
+        throw 'Admission handoff must retain original durable claim, failed settlement and resource-pause regressions'
+    }
     $scopeCases = @((Get-RuntimeContractDefinitions -Group skills | Where-Object Name -eq 'skill-scope-contract').RequiredTests)
     $requiredScopeCases = @('invalid_last_invocation_prevents_every_leaf_dispatch','skill_inherits_original_snapshot_and_budget','skill_cannot_refill_the_parent_tool_budget','skill_confirmation_resumes_the_original_child_once','effectful_skill_confirmation_resumes_the_original_child_once','rejected_effectful_skill_confirmation_performs_no_leaf_io','skill_executes_with_one_global_tool_slot','rejected_skill_confirmation_performs_no_leaf_io','cancelling_a_waiting_skill_performs_no_leaf_io')
     if (($contracts.Name | Sort-Object -Unique).Count -ne $contracts.Count -or
@@ -42,6 +46,26 @@ try {
         (($renewal[0].RequiredTests | Sort-Object) -join ',') -cne (($requiredRenewal | Sort-Object) -join ',') -or
         $recovery.Count -ne 1 -or @($requiredRecovery | Where-Object { $recovery[0].RequiredTests -notcontains $_ }).Count) {
         throw 'Original connection, owner isolation, renewal and cancellation must retain their native executable regressions'
+    }
+    $modelSocket = @($contracts | Where-Object Name -eq 'model-socket-admission-contract')
+    $requiredModelSocket = @('host::provider::tests::model_socket_ordinary_queue_is_bounded_and_fifo','host::provider::tests::model_socket_cancelled_and_expired_waiters_never_claim_or_send','host::provider::tests::model_socket_disconnect_is_durable_and_blocks_unconfirmed_reuse')
+    if ($IsWindows) {
+        if ($modelSocket.Count) { throw 'Unix model socket evidence cannot be inferred on Windows' }
+    } elseif ($modelSocket.Count -ne 1 -or $modelSocket[0].Group -ne 'execution' -or
+        $modelSocket[0].SectionKind -ne 'unittests src/main.rs' -or $modelSocket[0].SectionBin -ne 'claw' -or
+        $modelSocket[0].Command -notcontains '--bin' -or $modelSocket[0].Command -notcontains 'linux-embedded' -or
+        (($modelSocket[0].RequiredTests | Sort-Object) -join ',') -cne (($requiredModelSocket | Sort-Object) -join ',')) {
+        throw 'Ordinary admission requires all native model socket and durable replay regressions'
+    }
+    if (-not $IsWindows) {
+        $hostBatch = @(Get-RuntimeContractBatches -Contracts @($modelSocket[0], ($contracts | Where-Object Name -eq 'explicit-skill-cli-contract')))
+        if ($hostBatch.Count -ne 1 -or $hostBatch[0].Sections.Count -ne 2 -or
+            @($hostBatch[0].Command | Where-Object { $_ -eq '--bin' }).Count -ne 1 -or
+            @($hostBatch[0].Command | Where-Object { $_ -eq '--test' }).Count -ne 1 -or
+            $hostBatch[0].Command -notcontains 'claw' -or $hostBatch[0].Command -notcontains 'cli_integration' -or
+            $hostBatch[0].Command -contains '--exact') {
+            throw 'Compatible binary and CLI contracts must run once with separate evidence attribution'
+        }
     }
     $skills = @(Get-RuntimeContractDefinitions -Group skills | Where-Object Package -eq 'claw-runtime')
     $directTool = @($contracts | Where-Object Name -eq 'direct-tool-request-contract')
@@ -249,11 +273,12 @@ try {
         @($completionRuntimeCases | Where-Object { $failureUnit[0].RequiredTests -notcontains $_ }).Count) {
         throw 'Provider completion must require actual adapter and durable runtime cases'
     }
-    foreach ($definition in @($failureUnit[0], $completionProvider[0], $storage[0])) {
+    foreach ($definition in (@($failureUnit[0], $completionProvider[0], $storage[0]) + $modelSocket)) {
         $expected = @($definition.RequiredTests)
         $added = switch ($definition.Name) {
             'provider-completion-contract' { $completionProviderCases }
             'storage-accumulation-contract' { $addedStorageCases }
+            'model-socket-admission-contract' { $requiredModelSocket }
             default { $completionRuntimeCases }
         }
         $completionLog = Join-Path $fixtureRoot ($definition.Name + '-required.log')
@@ -279,7 +304,7 @@ try {
         ((@($providerMedia[0].RequiredTests) + @($completionProvider[0].RequiredTests) | Sort-Object -Unique) -join ',')) {
         throw 'Compatible provider completion and media cases must share one execution'
     }
-    $missingCaseCount = $completionRuntimeCases.Count + $completionProviderCases.Count + $addedStorageCases.Count
+    $missingCaseCount = $completionRuntimeCases.Count + $completionProviderCases.Count + $addedStorageCases.Count + $modelSocket.Count * $requiredModelSocket.Count
     Write-Output "Completion and storage parser self-checks passed; $missingCaseCount missing-case negatives; product tests=0."
 
     $walWriteCases = @(

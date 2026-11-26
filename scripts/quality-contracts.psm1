@@ -216,14 +216,21 @@ function Get-RuntimeContractDefinitions {
         @('storage-recovery-window-contract','storage','claw-runtime','claw_runtime','recovery',@('migration::tests::failed_candidate_retains_pending_marker_preimage_and_original_database','migration::tests::offline_candidate_preserves_original_files_and_quarantines_unknown_context','backup::tests::cancellation_retains_worker_locks_and_preserves_a_published_pair','backup::tests::restore_activation_failure_puts_all_sidecars_and_database_back','backup::tests::paired_restore_rejects_a_manifest_from_another_generation','backup::tests::existing_pair_can_prevent_next_reservation_and_remains_restorable','facade::configured_model_tests::acknowledgement_retention_pressure_keeps_result_and_allows_explicit_retry','facade::configured_model_tests::acknowledgement_waits_for_original_terminal_worker_before_cleanup','sqlite_backup::tests::source_limit_and_cancellation_preserve_the_previous_pair','sqlite_backup::tests::private_vfs_counts_real_sqlite_io_without_changing_default','sqlite_backup::tests::sqlite_finish_without_done_is_not_success','sqlite_backup::tests::wal_pair_verification_keeps_snapshots_self_contained'),'lib'),
         @('measured-checkpoint-unit-contract','storage','claw-runtime','claw_runtime','recovery',@('services::checkpoint_space_tests::concurrent_memory_reads_release_snapshots_before_checkpoint','services::checkpoint_space_tests::measured_checkpoint_defers_for_a_reader_then_preserves_committed_memory','services::checkpoint_space_tests::measured_checkpoint_backfills_committed_frames_while_a_writer_is_active','services::checkpoint_space_tests::measured_checkpoint_counts_existing_reservations_before_the_wal_soft_limit','services::checkpoint_space_tests::measured_checkpoint_finishes_after_a_contended_writer_releases','services::checkpoint_space_tests::checkpoint_main_growth_commitment_persists_after_receipt_settlement','services::checkpoint_space_tests::checkpoint_headroom_rejects_log_reservation_before_uncheckpointed_growth'),'lib')
     )
+    if (-not $IsWindows) {
+        $definitions += ,@('model-socket-admission-contract','execution','claw','claw','hardware',@('host::provider::tests::model_socket_ordinary_queue_is_bounded_and_fifo','host::provider::tests::model_socket_cancelled_and_expired_waiters_never_claim_or_send','host::provider::tests::model_socket_disconnect_is_durable_and_blocks_unconfirmed_reuse'),'bin')
+    }
     foreach ($definition in $definitions) {
         if ($Group -ne 'all' -and $definition[1] -ne $Group) { continue }
+        if ($definition[0] -eq 'failure-race-unit-contract') {
+            $definition[5] += @('facade::configured_model_tests::dropped_start_waiter_keeps_claim_registration_and_original_permit','facade::configured_model_tests::dropped_start_waiter_quiesces_when_claim_settlement_fails','facade::configured_model_tests::resource_pause_before_registration_cancels_the_late_claim')
+        }
         $command = @('cargo','test','--locked','--no-fail-fast','--color','never','-p',$definition[2])
         if ($definition[2] -in @('claw-runtime','claw-tools')) { $command += @('--features','robot') }
         if ($definition[1] -eq 'media' -and $definition[2] -eq 'claw-tools') { $command += @('--features','network') }
         if ($definition[2] -eq 'claw') { $command += @('--no-default-features','--features','linux-embedded') }
         $isLibrary = $definition.Count -gt 6 -and $definition[6] -eq 'lib'
-        $command += if ($isLibrary) { @('--lib') } else { @('--test',$definition[3]) }
+        $isBinary = $definition.Count -gt 6 -and $definition[6] -eq 'bin'
+        $command += if ($isLibrary) { @('--lib') } elseif ($isBinary) { @('--bin',$definition[3]) } else { @('--test',$definition[3]) }
         [pscustomobject]@{
             Name = $definition[0]
             Group = $definition[1]
@@ -231,7 +238,7 @@ function Get-RuntimeContractDefinitions {
             Command = $command
             Stage = $definition[4]
             Category = if ($definition[4] -eq 'recovery') { 'Recovery' } else { 'HardwareContract' }
-            SectionKind = if ($isLibrary) { 'unittests src/lib.rs' } else { 'tests/' + $definition[3] + '.rs' }
+            SectionKind = if ($isLibrary) { 'unittests src/lib.rs' } elseif ($isBinary) { 'unittests src/main.rs' } else { 'tests/' + $definition[3] + '.rs' }
             SectionBin = $definition[3]
             RequiredTests = [string[]]$definition[5]
         }
@@ -250,6 +257,8 @@ function Get-RuntimeContractBatches {
         foreach ($contract in $batch.Group) {
             if ($contract.SectionKind -eq 'unittests src/lib.rs') {
                 if ($command -notcontains '--lib') { $command += '--lib' }
+            } elseif ($contract.SectionKind -eq 'unittests src/main.rs') {
+                $command += @('--bin',$contract.SectionBin)
             } else { $command += @('--test',$contract.SectionBin) }
         }
         if (-not @($batch.Group | Where-Object { $_.SectionKind -ne 'unittests src/lib.rs' -or -not $_.RequiredTests.Count }).Count) {

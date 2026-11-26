@@ -10,6 +10,8 @@
 
 ## 当前收口状态（2026-11-27）
 
+真实 Unix 模型 socket 已完成本批软件后验，见[准入与断供证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/model-socket-closure-20261127.json)。共享 Facade 在 durable claim 前保留客户端生命周期，取消、丢弃和过期等待释放原槽位；claim 开始后继续原持久写入与收尾。Linux 原 binary 35项、CLI 13项、原取消/claim 53项及八轮急停通过，Windows 原53项和两平台严格 Clippy、框架自检与格式通过；各平台与框架自检不累加为独立产品覆盖。EOF 的远端工作仍为 Uncertain，重启保持原身份和隔离，新请求不能绕过；可信终止对账与其后恢复接口仍待实现。本批不改变额度、期限、权限或路由，不涉及真机、媒体GC和另一所有者文件。
+
 本次追加[存储框架后验](../../.tmp/closure-20261123/production-closure-20261127/closure-commits.json)：原6项集成两平台通过，297个Linux输入保持；两份框架后像相对12文件应用绑定已明确更新，其余十文件保持。[过期报告归档](../../.tmp/closure-20261123/production-closure-20261127/expired-reports-application.json)及[恢复验证](../../.tmp/closure-20261123/production-closure-20261127/expired-reports-validation.json)保留首个错误发布路径反例。源码已按功能/测试分批commit；[工作树规范化](../../.tmp/closure-20261123/production-closure-20261127/workspace-normalization.json)已完成精确索引转换，保留其他所有者条目。提交数量不代表完整验收。
 
 动态上下文诊断已提交为 `39f957af5b78eb249133df9bb116a98329927d0e`。原共享 `TaskBudget`/checkpoint 保存有效窗口、输出、headroom、system、catalog、输入及保护/选择消息成本；成功与拒绝都持久化，读取不重建 prompt 或刷新任务时钟。Windows/Linux 原预算、Agent、Session、存储集成和 graph 回归及严格 Clippy、消费者检查通过，详见[本批证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/context-budget-closure-20261127.json)。这只关闭数字诊断的软件缺口，真实长回答、按 run 目录选择、完整门及部署验收仍开放。
@@ -113,7 +115,7 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 | context、传输与持久视觉 | 有来源观测进入原图、模型/规则、结果与恢复；超限可处理 | 上游端点和provider协议先核对，必需视觉不静默降级 |
 | 等待输入、技能与观测判据 | 原位置续跑、有限判据、停止/续期/接管闭环 | 先证明停止与owner仲裁，再启用renew |
 | 媒体、备份、迁移与事件记忆 | 已提交媒体可读、恢复源同代、历史可有界管理 | GC保持暂缓；真实数据切换另批授权 |
-| 测试框架、资源、清理与集成 | GUI/治理、资源、发布、升级、全门和源码归属收齐 | 所有者交接；不自动暂存/提交制造干净树 |
+| 测试框架、资源、清理与集成 | GUI/治理、资源、发布、升级、全门和源码归属收齐 | 先核对所有者及验证，再精确暂存和本地分批commit；保留其他所有者原暂存内容 |
 
 ### 预算与诊断
 
@@ -131,7 +133,8 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 - [x] 原facade夹具在普通和只读诊断准入各执行30个不ACK请求；真实工作和许可沉降、正文/尾记录保护、ACK退休、原身份回放及后续请求通过。仅关闭此软件回归，原输入和日志见本轮验证。
 - [ ] 复验板端同线程有/无ACK各30请求，补齐diagnostic槽、event/agent worker、retention caller、AckPending与真实HTTP/model socket归属；正文、ACK返回及关闭后账本一起留证，原20受理/10拒绝仍保留。
 - [x] 按[容量提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/main-growth-proposal-20261126.md)及本批“仅批准容量修复”精确应用共享WAL对账；[应用凭据](../../.tmp/closure-20261123/no-ack-validation-20261126/main-growth-application-20261126.json)核对两个函数的冻结后像。[Windows后验](../../.tmp/closure-20261123/no-ack-validation-20261126/windows-post-approval-summary.json)实际执行原六项集成、64项存储/检查点单元，严格robot Clippy及范围内格式检查均退出0。零WAL恢复合法容量、真实在途预约及越界拒绝保持；不清空账本、不提高额度。Linux原63项单元、六项集成和八轮急停按相同构建输入复用，新增容量用例不重复计数；原质量框架的必需用例登记仍待前置候选合并后收口。此前容量批仅批准容量修复，报告归档本次按最新直接推进授权完成，原件、ZIP和索引保持。
-- [ ] 真实Unix model socket核对1 active/1 waiting、第三拒绝、FIFO、等待取消/过期、断供与原ID重放；取得active前无durable claim。
+- [x] 真实Unix model socket核对1 active/1 waiting、第三拒绝、FIFO、等待取消/丢弃/过期、断供及原ID重放；取得active前无durable claim。已修复丢弃等待future后槽位滞留，原claim交接和失败收尾回归保持；断供仍隔离未知远端工作，不宣称自动恢复。
+- [ ] 在原dependency记录上接通可信provider终止对账与恢复：核对原owner、resource、call_id和远端session/终止证据；只在可证明工作结束后释放，EOF、健康成功或期限到达均不能单独清除Uncertain。取消、重启、迟到结果、旧ID零重发和恢复后的新请求一并验证，不增加第二份任务表。
 - [ ] 完整Host模型路径验证同PID/UID、nonce、共同memory/pids cgroup、robotd隔离、swap和预留；直接facade软件回归不能替代OS/profile。
 - [ ] 冻结有来源、有上下界的Retry-After；仅顶层retryable的429可提示，错误/未知动作不自动重发。原1秒与1.9–4.2秒耗时分别保留。
 - [ ] 原取消、迟到结果、关闭补偿、ACK并发和重开联合通过；恢复资源需实际沉降和连续健康60秒，旧ID零执行、新请求非空持久成功。
@@ -181,7 +184,7 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 - [ ] 升级预检实际config加载、模板有效预算、包/格式/容量及restart-state；旧宿主未退出不能申请许可，已有有效permit_pending不重复计数，前注册失败与socket残留后一次兼容回退完整演练。
 - [ ] `storage-migrate`串入排空/独占/一次preimage/迁移验证/服务切换/首启；损坏配置、意外fallback、pending恢复和新旧格式不兼容均明确处理，不重发未知动作。
 - [ ] 完整fmt、严格Clippy、workspace check/test、Unix/robot/headless/GUI/部署/静态时效/容量等required门绑定稳定输入；另一所有者restart格式失败先交接，不自动改文件。
-- [ ] 最后核对未跟踪功能源码、文档事实、锁/dirty及证据；不自动暂存/提交。软件、真机/HIL/长稳和发布资格独立验收，GC暂缓不自动勾掉。
+- [ ] 最后核对未跟踪功能源码、文档事实、锁/dirty及证据；按已授权范围持续本地分批commit，保留其他所有者暂存区，不以隐藏或提交未验改动制造干净树。软件、真机/HIL/长稳和发布资格独立验收，GC暂缓不自动勾掉。
 
 每项按“原反例、共享根因、最小实现、受影响目标、消费者/故障、资源、证据”交付。已通过且全部适用输入未变才引用原结果；失败保留原断言及一份必要现场，不扩大超时/额度、不重跑无关全库、不堆积候选或完整副本。
 

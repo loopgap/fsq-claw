@@ -413,6 +413,7 @@ struct RequestAdmission {
     waiting: WaitingPermit,
     mode: RunAdmission,
     generation: u64,
+    claim_started: oneshot::Sender<()>,
 }
 
 struct RunControl {
@@ -2647,20 +2648,28 @@ impl RuntimeFacade {
         let remaining = budget.remaining(BudgetPhase::Ordinary);
         let facade = Arc::clone(self);
         let worker_budget = budget.clone();
-        // Keep an accepted claim's cleanup owned even if its client disconnects.
+        let (_caller, mut disconnected) = oneshot::channel::<()>();
+        let (claim_started, mut claim_handoff) = oneshot::channel();
+        // Only durable claim work outlives its caller; abandoned preparation releases admission.
         let worker = tokio::spawn(async move {
-            facade
-                .start_budgeted_inner(
-                    request,
-                    worker_budget,
-                    tool_call,
-                    RequestAdmission {
-                        waiting,
-                        mode: admission_mode,
-                        generation: admission_generation,
-                    },
-                )
-                .await
+            let start = facade.start_budgeted_inner(
+                request,
+                worker_budget,
+                tool_call,
+                RequestAdmission {
+                    waiting,
+                    mode: admission_mode,
+                    generation: admission_generation,
+                    claim_started,
+                },
+            );
+            tokio::pin!(start);
+            tokio::select! {
+                biased;
+                _ = &mut claim_handoff => start.await,
+                _ = &mut disconnected => Err(ClawError::Execution("request caller left before its durable claim".into()).into()),
+                result = &mut start => result,
+            }
         });
         match tokio::time::timeout(remaining, worker).await {
             Ok(Ok(result)) => result,
@@ -2680,6 +2689,7 @@ impl RuntimeFacade {
             waiting,
             mode: admission_mode,
             generation: admission_generation,
+            claim_started,
         } = admission;
         let _run_admission = self.run_admission_gate.read().await;
         let _agent_state = self.agent_state_gate.read().await;
@@ -2863,6 +2873,7 @@ impl RuntimeFacade {
         let work = budget
             .try_begin_work(BudgetPhase::Ordinary)
             .map_err(|error| ClawError::Execution(error.to_string()))?;
+        let _ = claim_started.send(());
         let start = self
             .services
             .session_manager()
