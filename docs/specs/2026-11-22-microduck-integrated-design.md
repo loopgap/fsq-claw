@@ -434,6 +434,22 @@ GC完整候选需同时解决两种饥饿。对象按稳定 `created_at,id` 做k
 7. 全库按API/存储、runtime、providers/MCP/device、host/gateway/CLI、GUI/TUI、shell/profile的真实模块依次审查测试。每项记录产品路径、独立断言、故障是否发生、平台/feature、保留/合并/删除原因；同Mock自证用例合入产品目标，独立信任边界/时序/helper保留。复用现有inventory及quality-contracts，兼容批次执行一次；零测试、全跳过、必需用例缺失、子输出混入、截断、输入漂移都失败。静态库存不宣称全库语义已审完。
 8. 输入稳定后执行全部required门；原完整门失败逐项关联修复，不用新局部通过覆盖。最后检查untracked功能源码归属、README/DEV/架构/SECURITY事实、锁文件及dirty。完整门、干净树和适用原生/人工证据一致才具备VERIFIED资格；真机条件缺失不补假通过。升级执行按第12节。
 
+本地提交和文件管理纳入同一收口批次。用户已授权本地分批commit，当前仅记录本任务TODO和设计文档；单一分支为 `codex/workspace-closure-20261127`，首笔文档状态提交为 `030a452ca17f78c154255909c786e6e2effc93db`。独立Git索引只列这两份文件，不移动共享main HEAD、不消费原暂存内容或其他Agent的在途改动。该分支暂时保存设计记录，未包含当前dirty运行时实现，也不具备发布资格；后续源码批次继续复用它，不按测试轮次创建分支或全量源码备份。
+
+| 源码提交的顺序与范围 | 入库前必须满足的依赖和检查 |
+| --- | --- |
+| 部署/探测基础：`claw-deploy-core`、`claw-probe-core`、`xtask`和唯一镜像/门禁入口 | 先确认原暂存文件归属；Cargo workspace注册、lock及脚本调用链一并核对，manifest只纳入本批依赖变化。原产物逐字节回归、ShellCheck/自证及Docker契约通过；`deploy/`另一所有者内容继续单独交接。 |
+| 统一API与已批准运行时：`claw-api`、runtime/tool/graph/checkpoint/session/storage/media和受影响消费者 | 从已批准应用凭据提取精确差异；共享API的所有构造者、序列化及CLI/TUI/GUI消费者必须随同编译。先把这些前置实现纳入可编译内容树，再提交依赖它们的设备候选；媒体GC暂缓候选不混入。 |
+| 原连接停止、受信owner与续期11文件候选 | 本批定向批准、11前像/后像及Windows后验成立，原停止/恢复/取消和FakeIo框架实际执行。原35秒任务预算、250ms意图、停止unconfirmed及Uncertain零重发保持；不把原helper空跑计成功。 |
+| 启动可行性/实际准入及provider输出完成候选 | [启动/准入提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/runtime-readiness-proposal-20261126.md)和[输出完成提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/provider-completion-proposal-20261126.md)仍待各自批准。host/facade等交集按前序后像合并，重冻改变的前像及fingerprint，再验配置可行性、真实生效参数、非空/截断结果和恢复；旧候选不能直接叠加。 |
+| 测试/消费者与发布资格收口 | GUI、provider、restart、NPU与部署修改先取得所有者交接；真实待提交内容树经独立验证副本执行适用门，记录feature/profile、锁和输入。全库未追踪源码及夹具归属明确后才入库；先修失败，不绕过hook、静态门或required门。 |
+
+每笔源码提交须列出精确路径和必要hunk、原作者/当前写入者、前后像、依赖、命令/退出码、证据引用和撤销方法。暂存的内容树必须等于已验候选，任何未归属、未批准或后续写入都保留在原树并列为未解决项。专用分支上的commit只记录当前批次，main整合留到依赖与文件交接完成；本地提交授权不包含push、发布、切换真实数据或删除其他所有者文件。回退新增提交采用精确revert；提交前的错误只撤销本任务匹配的差异，不reset或覆盖原暂存区。
+
+文件按实际用途管理：功能源码/测试/config及合法夹具纳入Git；一次构建缓存由原所有权marker和容量守卫管理；`.tmp`仅保存一份必要输入、实际过程结果和可复现首错；`.sisyphus/evidence`集中保留摘要、输入/日志哈希、审批和恢复引用，不重复复制完整日志。runtime数据库、WAL、媒体、审计、备份与未决状态按原生命周期保护；根目录ONNX、GUI字体/图标和`deploy/`当前归属未交接，不能归为普通缓存。
+
+2026-11-27 已按[精确清理凭据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/generated-retirement-20261127.json)退休一份可重建编译缓存与11份补丁校验副本，逻辑279,567,198 B；D盘可用空间增加279,584,768 B。路径、SHA-256、生成来源、重建入口、零消费者和独占文件检查均登记，原缓存receipt、候选、红测与失败/恢复证据保留。[原容量门复验](../../.tmp/closure-20261123/workspace-management-20261127/capacity.json)仍退出1，target、`.tmp`、evidence及受管总量各自超限；它与2026-11-25历史测量不属同一状态，本批未重新测外置缓存。媒体 GC 保持暂缓，六份历史报告归档本批未获批准；后续先核对超限目录的当前所有者及实际消费者，保留来源不明与受保护内容，不通过扩大额度或删除保护内容获得整洁状态。
+
 阶段验证复用原命令，新增场景并入这些目标及原host/gateway/GUI测试，以下名称不是新增完成数量：
 
 ```text
