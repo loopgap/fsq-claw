@@ -171,6 +171,43 @@ def main(binary):
             assert result(request(client, client_in, 900, 'agent.stop', recovered_stop)) == {
                 'action_id': 'stop-fresh-lease', 'accepted': True}
             print('natural lease expiry rejects move/stop; explicit fresh-lease stop accepted')
+            # A held lease cannot be borrowed by another Agent connection.
+            live = result(request(client, client_in, 901, 'agent.acquire'))
+            fresh = result_busy(client, client_in, 902, 'agent.observe')
+            live_move = dict(params, session=live['session'], lease=live['lease'], sequence=1,
+                             deadline_ms=fresh['captured_ms'] + 200,
+                             observation=fresh['observation'], action_id='move-before-renew')
+            assert result(request(client, client_in, 903, 'agent.move', live_move))['accepted']
+            assert request(observer, observer_in, 904, 'agent.acquire')['error']['message'] == 'control unavailable'
+            other_stop = {key: live_move[key] for key in ('session', 'lease', 'deadline_ms')}
+            other_stop.update(sequence=2, action_id='other-connection-stop')
+            assert request(observer, observer_in, 905, 'agent.stop', other_stop)['error']['message'] == 'expired or invalid control'
+            print('secondary Agent stop is refused while the original connection holds motion')
+            own_stop = dict(other_stop, action_id='original-owner-stop')
+            assert result(request(client, client_in, 906, 'agent.stop', own_stop))['accepted']
+            idle = result(request(client, client_in, 907, 'agent.acquire'))
+            time.sleep(0.3)
+            expiry = time.monotonic_ns() // 1_000_000 + 950
+            renewal = dict(session=idle['session'], lease=idle['lease'], expires_ms=expiry)
+            for connection, stream, item_id, changes in [
+                (observer, observer_in, 908, {}),
+                (client, client_in, 909, {'session':'old'}),
+                (client, client_in, 910, {'lease':'old'}),
+                (client, client_in, 911, {'expires_ms':2**64-1}),
+                (client, client_in, 912, {'expires_ms':idle['expires_ms']}),
+            ]:
+                refused = request(connection, stream, item_id, 'agent.renew', dict(renewal, **changes))
+                assert 'error' in refused, refused
+            renewed = result(request(client, client_in, 913, 'agent.renew', renewal))
+            assert renewed == renewal, renewed
+            # Cross the original deadline while remaining within the renewed deadline.
+            time.sleep(max(0, idle['expires_ms'] - time.monotonic_ns() // 1_000_000) / 1000 + 0.015)
+            fresh = result_busy(client, client_in, 914, 'agent.observe')
+            own_stop.update(session=idle['session'], lease=idle['lease'], sequence=1,
+                            deadline_ms=fresh['captured_ms'] + 200, action_id='stop-after-original-expiry')
+            assert result(request(client, client_in, 915, 'agent.stop', own_stop))['accepted']
+            assert 'error' in request(client, client_in, 916, 'agent.renew', renewal)
+            print('bounded renewal preserves owner; stop revokes the renewed lease')
             observer.close(); client.close(); manual.close()
             print('fake socket integration passed')
         finally:

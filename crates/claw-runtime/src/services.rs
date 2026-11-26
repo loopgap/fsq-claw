@@ -444,23 +444,27 @@ impl RuntimeServices {
             registry.register_arc_with_source(tool, "host")?;
         }
         #[cfg(all(feature = "robot", unix))]
+        let motion = microduck_agent_socket.as_ref().map(|socket| {
+            Arc::new(claw_tools::robot::microduck_motion::MicroduckMotionTool::new(socket.clone()))
+        });
+        #[cfg(all(feature = "robot", unix))]
         let registry = {
             let mut registry = registry;
             // The health tool talks to the operator socket; the motion tool
             // talks to the dedicated agent socket. One path cannot serve
             // both protocol families on the official daemon.
-            let motion = microduck_agent_socket.as_ref().map(|socket| {
-                claw_tools::robot::microduck_motion::MicroduckMotionTool::new(socket.clone())
-            });
             if let Some(socket) = &microduck_socket {
                 let mut health = crate::microduck_health::MicroduckHealthTool::new(socket.clone());
-                if let Some(resource) = motion.as_ref().and_then(Tool::physical_resource) {
+                if let Some(resource) = motion
+                    .as_ref()
+                    .and_then(|motion| motion.physical_resource())
+                {
                     health.resource_id = resource.to_string();
                 }
                 registry.register(health)?;
             }
-            if let Some(motion) = motion {
-                registry.register(motion)?;
+            if let Some(motion) = &motion {
+                registry.register_arc_with_source(motion.clone(), "builtin")?;
             }
             registry
         };
@@ -617,6 +621,10 @@ impl RuntimeServices {
             Arc::clone(&skill_templates),
             Arc::new(extension_diagnostics.clone()),
         )?;
+        #[cfg(all(feature = "robot", unix))]
+        if let Some(motion) = motion {
+            motion.bind_scope_resolver(skill_run_wiring.clone())?;
+        }
         let runtime_memory_dir = resolve_runtime_path(&config.workspace.memory_dir)?;
         std::fs::create_dir_all(&runtime_memory_dir)?;
         let runtime_memory_dir = std::fs::canonicalize(runtime_memory_dir)?;
@@ -2269,51 +2277,68 @@ mod tests {
     use super::*;
 
     #[cfg(all(feature = "robot", unix))]
-    async fn microduck_test_scope(
-        services: &RuntimeServices,
-        request_id: &str,
-    ) -> (
-        crate::GraphOwner,
-        claw_api::TaskBudget,
-        Arc<crate::budget::ActivePermit>,
-    ) {
-        let owner = crate::GraphOwner {
-            namespace: "runtime".into(),
-            thread_id: "motion-thread".into(),
-            request_id: request_id.into(),
-            trace_id: "trace".into(),
-        };
+    async fn microduck_test_facade(
+        config: &Config,
+        services: Arc<RuntimeServices>,
+    ) -> Arc<crate::RuntimeFacade> {
+        struct NoModel;
+        #[async_trait::async_trait]
+        impl claw_api::Provider for NoModel {
+            fn name(&self) -> &'static str {
+                "motion-assembly-no-model"
+            }
+            async fn is_available(&self) -> bool {
+                true
+            }
+            async fn chat(
+                &self,
+                _: &claw_api::ChatRequest,
+            ) -> claw_api::Result<claw_api::Response> {
+                Err(claw_api::ClawError::Provider(
+                    "explicit stop must not call a model".into(),
+                ))
+            }
+            async fn stream_chat(
+                &self,
+                _: &claw_api::ChatRequest,
+            ) -> claw_api::Result<
+                Box<
+                    dyn futures::Stream<Item = claw_api::Result<claw_api::StreamChunk>>
+                        + Send
+                        + Unpin,
+                >,
+            > {
+                Err(claw_api::ClawError::Provider(
+                    "explicit stop must not stream a model".into(),
+                ))
+            }
+            async fn warmup(&self) -> claw_api::Result<()> {
+                Ok(())
+            }
+            async fn models(&self) -> claw_api::Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+        }
         services
             .session_manager()
-            .ensure_session(&owner.thread_id, "Motion contract")
+            .ensure_session("motion-thread", "Motion contract")
             .await
             .unwrap();
-        let budget = services
-            .session_manager()
-            .test_permitted_claim(
-                crate::RequestIdentity {
-                    namespace: &owner.namespace,
-                    thread_id: &owner.thread_id,
-                    request_id: &owner.request_id,
-                    trace_id: &owner.trace_id,
-                    snapshot_fingerprint: "motion-test-snapshot",
-                },
-                "stop the microduck",
-                "default-agent",
-                "agent:trace",
-                &crate::AgentToolProfile::all(),
-                None,
-                services.config.runtime.resources.clone(),
+        let provider: Arc<dyn claw_api::Provider> = Arc::new(NoModel);
+        let factory = provider.clone();
+        let controller = Arc::new(
+            crate::RuntimeController::new(
+                config.workspace.root.join("config.toml"),
+                config.clone(),
+                provider,
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(factory.clone())),
             )
-            .await
-            .unwrap();
-        let admission = services
-            .kernel()
-            .ensure_admission(&budget, claw_api::BudgetPhase::Ordinary)
-            .await
-            .unwrap()
-            .unwrap();
-        (owner, budget, admission)
+            .unwrap(),
+        );
+        let facade = crate::RuntimeFacade::new(controller, services);
+        facade.initialize().await.unwrap();
+        facade
     }
 
     #[cfg(all(feature = "robot", unix))]
@@ -2399,14 +2424,16 @@ mod tests {
         let baseline_names: std::collections::BTreeSet<_> =
             baseline.kernel().tool_names().into_iter().collect();
         baseline.shutdown().await.unwrap();
-        let services = RuntimeServices::start_with_microduck_motion(
-            &config,
-            RuntimeProfile::PcAgent,
-            socket.clone(),
-            agent_socket.clone(),
-        )
-        .await
-        .unwrap();
+        let services = Arc::new(
+            RuntimeServices::start_with_microduck_motion(
+                &config,
+                RuntimeProfile::PcAgent,
+                socket.clone(),
+                agent_socket.clone(),
+            )
+            .await
+            .unwrap(),
+        );
         let newly_registered: Vec<String> = services
             .kernel()
             .tool_names()
@@ -2444,6 +2471,7 @@ mod tests {
         // stop action: it requires device-write, so a health-only runtime
         // would deny it before any socket contact. The stop traffic must
         // reach the agent socket only.
+        let facade = microduck_test_facade(&config, services.clone()).await;
         let mut fake = tokio::spawn(async move {
             let (stream, _) = agent_listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -2496,35 +2524,50 @@ mod tests {
             let mut line = String::new();
             assert_eq!(stream.read_line(&mut line).await.unwrap(), 0);
         });
-        let (owner, budget, admission) =
-            microduck_test_scope(&services, "motion-assembly-stop").await;
-        let request = GraphCommand::StartWithSnapshot {
-            run_id: "agent:trace:tool:kernel-stop".into(),
-            thread_id: "trace".into(),
-            goal: "stop the microduck".into(),
-            snapshot_fingerprint: "motion-test-snapshot".into(),
-            action: Action::new(
-                "kernel-stop",
-                ActionKind::Custom(MOTION_TOOL.into()),
-                MOTION_TOOL,
-                json!({"action": "stop"}),
-            ),
-        };
-        let result = tokio::time::timeout(
-            Duration::from_secs(10),
-            services
-                .graph_runner()
-                .command_with_owner_and_budget(request, Some(owner), budget),
-        )
+        let accepted = facade
+            .start_tool(
+                claw_api::CommandRequest {
+                    thread_id: "motion-thread".into(),
+                    request_id: "motion-assembly-stop".into(),
+                    user_message: "stop the microduck".into(),
+                    snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+                    agent_id: None,
+                    input_parts: Vec::new(),
+                    skill_invocations: None,
+                },
+                claw_api::ToolCall {
+                    id: "kernel-stop".into(),
+                    function: claw_api::FunctionCall {
+                        name: MOTION_TOOL.into(),
+                        arguments: json!({"action":"stop"}).to_string(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = facade
+                    .get_run_snapshot(&accepted.run_id)
+                    .await
+                    .unwrap()
+                    .state;
+                if state.is_terminal() || state == claw_api::RunLifecycleState::RecoveryRequired {
+                    return facade.tool_outcome(&accepted.run_id).await.unwrap();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
         .await;
-        if !matches!(&result, Ok(GraphOutcome::Completed(result)) if result.state == ExecutionState::Succeeded)
+        if !matches!(&outcome, Ok(GraphOutcome::Completed(result)) if result.state == ExecutionState::Succeeded)
         {
             fake.abort();
             let _ = fake.await;
-            panic!("motion dispatch failed before fake protocol completed: {result:?}");
+            facade.shutdown().await.unwrap();
+            panic!("motion dispatch failed before fake protocol completed: {outcome:?}");
         }
-        let GraphOutcome::Completed(result) = result.unwrap() else {
-            unreachable!("completed graph checked above");
+        let GraphOutcome::Completed(result) = outcome.unwrap() else {
+            unreachable!()
         };
         match tokio::time::timeout(Duration::from_secs(10), &mut fake).await {
             Ok(joined) => joined.unwrap(),
@@ -2538,14 +2581,13 @@ mod tests {
         let output = result.output.structured_value().unwrap();
         assert_eq!(output["request_status"], "accepted");
         assert_eq!(output["application_status"], "velocity_intent_cleared");
-        drop(admission);
         // The agent-only exchange must leave the health socket untouched.
         assert!(
             tokio::time::timeout(Duration::from_millis(25), health_listener.accept())
                 .await
                 .is_err()
         );
-        services.shutdown().await.unwrap();
+        facade.shutdown().await.unwrap();
     }
 
     #[cfg(all(feature = "robot", unix))]
@@ -2571,14 +2613,18 @@ mod tests {
         config.workspace.logs_dir = root.path().join("logs");
         config.workspace.temp_dir = root.path().join("tmp");
         config.memory.path = root.path().join("memory.db");
-        let services = RuntimeServices::start_with_microduck_motion(
-            &config,
-            RuntimeProfile::PcAgent,
-            socket.clone(),
-            agent_socket.clone(),
-        )
-        .await
-        .unwrap();
+        let services = Arc::new(
+            RuntimeServices::start_with_microduck_motion(
+                &config,
+                RuntimeProfile::PcAgent,
+                socket.clone(),
+                agent_socket.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let facade = microduck_test_facade(&config, services.clone()).await;
 
         // Health traffic must reach the operator socket and never the agent
         // socket.
@@ -2670,33 +2716,46 @@ mod tests {
             let mut line = String::new();
             assert_eq!(stream.read_line(&mut line).await.unwrap(), 0);
         });
-        let (owner, budget, _admission) =
-            microduck_test_scope(&services, "distinct-sockets-stop").await;
-        let stop_request = GraphCommand::StartWithSnapshot {
-            run_id: "agent:trace:tool:kernel-stop".into(),
-            thread_id: "trace".into(),
-            goal: "stop the microduck".into(),
-            snapshot_fingerprint: "motion-test-snapshot".into(),
-            action: Action::new(
-                "kernel-stop",
-                ActionKind::Custom(MOTION_TOOL.into()),
-                MOTION_TOOL,
-                json!({"action": "stop"}),
-            ),
-        };
-        let stop_result = tokio::time::timeout(
-            Duration::from_secs(10),
-            services.graph_runner().command_with_owner_and_budget(
-                stop_request,
-                Some(owner),
-                budget,
-            ),
-        )
+        let accepted = facade
+            .start_tool(
+                claw_api::CommandRequest {
+                    thread_id: "motion-thread".into(),
+                    request_id: "distinct-sockets-stop".into(),
+                    user_message: "stop the microduck".into(),
+                    snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+                    agent_id: None,
+                    input_parts: Vec::new(),
+                    skill_invocations: None,
+                },
+                claw_api::ToolCall {
+                    id: "kernel-stop".into(),
+                    function: claw_api::FunctionCall {
+                        name: MOTION_TOOL.into(),
+                        arguments: json!({"action":"stop"}).to_string(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let stop_result = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = facade
+                    .get_run_snapshot(&accepted.run_id)
+                    .await
+                    .unwrap()
+                    .state;
+                if state.is_terminal() || state == claw_api::RunLifecycleState::RecoveryRequired {
+                    return facade.tool_outcome(&accepted.run_id).await.unwrap();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
         .await;
         if !matches!(&stop_result, Ok(GraphOutcome::Completed(result)) if result.state == ExecutionState::Succeeded)
         {
             motion_fake.abort();
             let _ = motion_fake.await;
+            facade.shutdown().await.unwrap();
             panic!("distinct-socket motion dispatch failed: {stop_result:?}");
         }
         match tokio::time::timeout(Duration::from_secs(10), &mut motion_fake).await {
@@ -2714,7 +2773,7 @@ mod tests {
             .await
             .is_err()
         );
-        services.shutdown().await.unwrap();
+        facade.shutdown().await.unwrap();
     }
 
     #[cfg(all(feature = "robot", unix))]

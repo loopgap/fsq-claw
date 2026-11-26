@@ -475,10 +475,10 @@ async fn accepted_move_requires_matching_write_and_fresh_observed_condition() {
 }
 
 #[tokio::test]
+#[ignore = "subprocess fixture launched by killed_after_prepared_reopens_uncertain_without_resending"]
 async fn prepared_action_child() {
-    let Some(root) = std::env::var_os("FSQ_MICRODUCK_CRASH_TEST_ROOT") else {
-        return;
-    };
+    let root = std::env::var_os("FSQ_MICRODUCK_CRASH_TEST_ROOT")
+        .expect("the parent crash test must supply its isolated data root");
     let root = PathBuf::from(root);
     let database_url = format!("sqlite://{}?mode=rwc", root.join("graph.db").display());
     let store = Arc::new(SqliteCheckpointStore::new(&database_url).await.unwrap());
@@ -528,7 +528,12 @@ async fn killed_after_prepared_reopens_uncertain_without_resending() {
     let child_output = std::fs::File::create(&child_output_path).unwrap();
     let mut child = ChildGuard(
         std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "prepared_action_child", "--nocapture"])
+            .args([
+                "--exact",
+                "prepared_action_child",
+                "--ignored",
+                "--nocapture",
+            ])
             .env("FSQ_MICRODUCK_CRASH_TEST_ROOT", temp.path())
             .stdout(child_output.try_clone().unwrap())
             .stderr(child_output)
@@ -628,4 +633,828 @@ async fn killed_after_prepared_reopens_uncertain_without_resending() {
     );
     drop(graph);
     reopened.close().await;
+}
+
+// The real facade, graph, kernel and builtin tool share a scripted daemon.
+// The daemon deliberately rejects a second connection while move owns a lease.
+mod motion_owner_contract {
+    use super::*;
+    use claw_api::{
+        ChatRequest, CommandRequest, FunctionCall, Provider, Response, RunLifecycleState,
+        StreamChunk, ToolCall,
+    };
+    use claw_config::Config;
+    use claw_runtime::{
+        RuntimeController, RuntimeFacade, RuntimeProfile, RuntimeServices, ToolActionRecord,
+    };
+    use sqlx::Connection;
+    use tokio::sync::oneshot;
+
+    #[derive(Default)]
+    struct NoModel(AtomicUsize);
+
+    #[async_trait]
+    impl Provider for NoModel {
+        fn name(&self) -> &'static str {
+            "motion-owner-no-model"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn chat(&self, _: &ChatRequest) -> claw_api::Result<Response> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(ClawError::Provider(
+                "explicit motion must not call a model".into(),
+            ))
+        }
+        async fn stream_chat(
+            &self,
+            _: &ChatRequest,
+        ) -> claw_api::Result<
+            Box<dyn futures::Stream<Item = claw_api::Result<StreamChunk>> + Send + Unpin>,
+        > {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(ClawError::Provider(
+                "explicit motion must not stream a model".into(),
+            ))
+        }
+        async fn warmup(&self) -> claw_api::Result<()> {
+            Ok(())
+        }
+        async fn models(&self) -> claw_api::Result<Vec<String>> {
+            Ok(vec!["motion-owner-no-model".into()])
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Scenario {
+        Bound,
+        Unbound,
+        OtherThread,
+        LostAck,
+    }
+
+    #[derive(Debug, Default)]
+    struct Frames {
+        connections: usize,
+        acquires: usize,
+        moves: usize,
+        stops: usize,
+        stop_sequence: Option<u64>,
+        prepared: usize,
+    }
+
+    async fn answer(
+        stream: &mut BufReader<tokio::net::UnixStream>,
+        expected: &str,
+        result: Value,
+    ) -> Value {
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], expected);
+        stream
+            .get_mut()
+            .write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        request["params"].clone()
+    }
+
+    async fn durable_action(config: &Config, action_id: &str) -> ToolActionRecord {
+        let url = format!(
+            "sqlite://{}?mode=ro",
+            config
+                .workspace
+                .memory_dir
+                .join("graph-checkpoints.db")
+                .display()
+        );
+        let mut db = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM tool_actions WHERE action_id = ?")
+            .bind(action_id)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        serde_json::from_slice(&data).unwrap()
+    }
+
+    async fn prepared(config: &Config, action_id: &str) {
+        let record = durable_action(config, action_id).await;
+        assert_eq!(record.phase, ToolActionPhase::Prepared);
+        assert_eq!(record.tool_name, claw_api::microduck::MOTION_TOOL);
+        assert_eq!(record.action_id, action_id);
+    }
+
+    async fn wait_outcome(facade: &RuntimeFacade, run_id: &str) -> claw_api::RunSnapshot {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = facade.get_run_snapshot(run_id).await.unwrap();
+                if snapshot.state.is_terminal()
+                    || snapshot.state == RunLifecycleState::RecoveryRequired
+                {
+                    return snapshot;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn wait_stop_admission(facade: &RuntimeFacade) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let slots = facade.stop_resource_snapshot();
+                if slots.active == 0 && slots.waiting == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the original stop admission must settle without replay");
+    }
+
+    async fn run_case(scenario: Scenario) -> (GraphOutcome, Frames, bool, usize) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut config = Config::default();
+        config.workspace.root = root.into();
+        config.workspace.memory_dir = root.join("runtime");
+        config.workspace.logs_dir = root.join("logs");
+        config.workspace.temp_dir = root.join("tmp");
+        config.memory.path = root.join("memory.db");
+        config.agent.stream = false;
+        let health_socket = root.join("health.sock");
+        let agent_socket = root.join("agent.sock");
+        let health_listener = UnixListener::bind(&health_socket).unwrap();
+        let agent_listener = UnixListener::bind(&agent_socket).unwrap();
+        let services = Arc::new(
+            RuntimeServices::start_with_microduck_motion(
+                &config,
+                RuntimeProfile::PcAgent,
+                health_socket.clone(),
+                agent_socket.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        services
+            .session_manager()
+            .ensure_session("verified-thread", "Verified operator")
+            .await
+            .unwrap();
+        services
+            .session_manager()
+            .ensure_session("other-thread", "Other operator")
+            .await
+            .unwrap();
+        let provider = Arc::new(NoModel::default());
+        let factory = provider.clone();
+        let controller = Arc::new(
+            RuntimeController::new(
+                root.join("config.toml"),
+                config.clone(),
+                provider.clone(),
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(factory.clone())),
+            )
+            .unwrap(),
+        );
+        let facade = RuntimeFacade::new(controller, services.clone());
+        if !matches!(scenario, Scenario::Unbound) {
+            facade
+                .bind_microduck_operator("verified-thread", "verified-operator", 1000)
+                .await
+                .unwrap();
+        }
+        if matches!(scenario, Scenario::Bound) {
+            facade
+                .bind_microduck_operator("verified-thread", "verified-operator", 1000)
+                .await
+                .unwrap();
+            for (thread, principal, uid) in [
+                ("other-thread", "verified-operator", 1000),
+                ("verified-thread", "changed-operator", 1000),
+                ("verified-thread", "verified-operator", 1001),
+            ] {
+                assert!(matches!(
+                    facade.bind_microduck_operator(thread, principal, uid).await,
+                    Err(ClawError::PermissionDenied(_))
+                ));
+            }
+        }
+        facade.initialize().await.unwrap();
+        let request = |request_id: &str, thread_id: &str| CommandRequest {
+            thread_id: thread_id.into(),
+            request_id: request_id.into(),
+            user_message: "Explicit bounded motion".into(),
+            snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+            agent_id: None,
+            input_parts: Vec::new(),
+            skill_invocations: None,
+        };
+        let call = |id: &str, arguments: Value| ToolCall {
+            id: id.into(),
+            function: FunctionCall {
+                name: claw_api::microduck::MOTION_TOOL.into(),
+                arguments: arguments.to_string(),
+            },
+        };
+        let (ready_tx, ready) = oneshot::channel();
+        let server_config = config.clone();
+        let mut daemon = tokio::spawn(async move {
+            let mut frames = Frames::default();
+            let (stream, _) = agent_listener.accept().await.unwrap();
+            frames.connections += 1;
+            let mut stream = BufReader::new(stream);
+            answer(
+                &mut stream,
+                "agent.observe",
+                json!({"session":"boot","observation":4,"captured_ms":1000}),
+            )
+            .await;
+            answer(
+                &mut stream,
+                "agent.acquire",
+                json!({"session":"boot","lease":"held-lease","expires_ms":2000}),
+            )
+            .await;
+            frames.acquires += 1;
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let move_request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(move_request["method"], "agent.move");
+            assert_eq!(move_request["params"]["sequence"], 1);
+            prepared(&server_config, "original-move").await;
+            frames.prepared += 1;
+            frames.moves += 1;
+            stream.get_mut().write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":move_request["id"],"result":{"action_id":"original-move","accepted":true}})).as_bytes()).await.unwrap();
+            answer(&mut stream, "agent.applied", json!({"applied":{"session":"boot","lease":"held-lease","action_id":"original-move","sequence":1,"observation":4,"applied_ms":1010}})).await;
+            answer(&mut stream, "agent.observe", json!({"session":"boot","observation":5,"captured_ms":1020,"state":{"move":{"requested":[0.01,0,0],"applied":[0.01,0,0]}}})).await;
+            ready_tx.send(()).unwrap();
+            line.clear();
+            tokio::select! {
+                accepted = agent_listener.accept() => {
+                    // Original defect: independent kernel stop admission opens
+                    // another connection, which cannot acquire the held lease.
+                    let (second, _) = accepted.unwrap();
+                    frames.connections += 1;
+                    let mut second = BufReader::new(second);
+                    answer(&mut second, "agent.observe", json!({"session":"boot","observation":6,"captured_ms":1030})).await;
+                    let mut acquire = String::new();
+                    second.read_line(&mut acquire).await.unwrap();
+                    let acquire: Value = serde_json::from_str(&acquire).unwrap();
+                    assert_eq!(acquire["method"], "agent.acquire");
+                    frames.acquires += 1;
+                    second.get_mut().write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":acquire["id"],"error":{"code":-32001,"message":"lease belongs to original connection"}})).as_bytes()).await.unwrap();
+                },
+                read = stream.read_line(&mut line) => {
+                    if read.unwrap() != 0 {
+                        let observe: Value = serde_json::from_str(&line).unwrap();
+                        assert_eq!(observe["method"], "agent.observe");
+                        stream.get_mut().write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":observe["id"],"result":{"session":"boot","observation":6,"captured_ms":1030}})).as_bytes()).await.unwrap();
+                        line.clear();
+                        stream.read_line(&mut line).await.unwrap();
+                        let stop: Value = serde_json::from_str(&line).unwrap();
+                        assert_eq!(stop["method"], "agent.stop");
+                        assert_eq!(stop["params"]["lease"], "held-lease");
+                        assert_eq!(stop["params"]["session"], "boot");
+                        frames.stop_sequence = stop["params"]["sequence"].as_u64();
+                        prepared(&server_config, "operator-stop").await;
+                        frames.prepared += 1;
+                        frames.stops += 1;
+                        if !matches!(scenario, Scenario::LostAck) {
+                            stream.get_mut().write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":stop["id"],"result":{"action_id":"operator-stop","accepted":true}})).as_bytes()).await.unwrap();
+                            answer(&mut stream, "agent.observe", json!({"session":"boot","observation":7,"captured_ms":1040,"state":{"move":{"requested":[0,0,0],"applied":[0,0,0]}}})).await;
+                        }
+                    }
+                },
+            }
+            (frames, agent_listener)
+        });
+        let movement = facade
+            .start_tool(
+                request("move-request", "verified-thread"),
+                call(
+                    "original-move",
+                    json!({"action":"move","vx":0.01,"vy":0.0,"vyaw":0.0}),
+                ),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if facade
+                    .get_run_snapshot(&movement.run_id)
+                    .await
+                    .unwrap()
+                    .state
+                    == RunLifecycleState::WaitingConfirmation
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if matches!(scenario, Scenario::Bound) {
+            let tool = services
+                .kernel()
+                .get_tool(claw_api::microduck::MOTION_TOOL)
+                .unwrap();
+            let arguments = json!({"action":"move","vx":0.01,"vy":0.0,"vyaw":0.0});
+            let context = claw_api::ToolExecutionContext::new(&movement.trace_id, "original-move")
+                .with_run_id(Some(format!(
+                    "agent:{}:tool:original-move",
+                    movement.trace_id
+                )))
+                .with_snapshot_fingerprint(Some(movement.snapshot_fingerprint.clone()));
+            // Confirmation has not happened: even the correct context lacks Prepared.
+            assert!(matches!(
+                tool.execute_output_with_context(arguments.clone(), &context)
+                    .await,
+                Err(ClawError::PermissionDenied(_))
+            ));
+            let mut missing_run = context.clone();
+            missing_run.run_id = None;
+            let mut wrong_owner = context.clone();
+            wrong_owner.trace_id = "forged-trace".into();
+            let mut wrong_action = context.clone();
+            wrong_action.action_id = "forged-action".into();
+            let mut wrong_snapshot = context.clone();
+            wrong_snapshot.snapshot_fingerprint = Some("forged-snapshot".into());
+            for forged in [missing_run, wrong_owner, wrong_action, wrong_snapshot] {
+                assert!(matches!(
+                    tool.execute_output_with_context(arguments.clone(), &forged)
+                        .await,
+                    Err(ClawError::PermissionDenied(_))
+                ));
+            }
+            assert!(matches!(
+                tool.execute_output_with_context(json!({"action":"stop"}), &context)
+                    .await,
+                Err(ClawError::PermissionDenied(_))
+            ));
+            assert!(matches!(
+                tool.execute_output(arguments).await,
+                Err(ClawError::PermissionDenied(_))
+            ));
+            assert!(matches!(
+                facade
+                    .bind_microduck_operator("verified-thread", "verified-operator", 1000)
+                    .await,
+                Err(ClawError::PermissionDenied(_))
+            ));
+        }
+        facade.resume(&movement.run_id, true).await.unwrap();
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(5), ready).await,
+            Ok(Ok(()))
+        ) {
+            daemon.abort();
+            let _ = daemon.await;
+            facade.shutdown().await.unwrap();
+            panic!("original move did not exchange the daemon protocol");
+        }
+        let stop_thread = if matches!(scenario, Scenario::OtherThread) {
+            "other-thread"
+        } else {
+            "verified-thread"
+        };
+        let stop_request = request("stop-request", stop_thread);
+        let stop_call = call("operator-stop", json!({"action":"stop"}));
+        let stopped = facade
+            .start_tool(stop_request.clone(), stop_call.clone())
+            .await
+            .unwrap();
+        let terminal = wait_outcome(&facade, &stopped.run_id).await;
+        let outcome = facade.tool_outcome(&stopped.run_id).await.unwrap();
+        let diagnostic = facade.run_diagnostics(&stopped.run_id, None).await.unwrap();
+        println!(
+            "durable stop state={:?}, worker_settled={:?}, stop_slots={:?}",
+            terminal.state,
+            diagnostic.worker_settled,
+            facade.stop_resource_snapshot()
+        );
+        // A durable result can precede worker cleanup; replay still uses bounded admission.
+        wait_stop_admission(&facade).await;
+        let replayed = facade
+            .start_tool(stop_request.clone(), stop_call.clone())
+            .await
+            .unwrap();
+        assert_eq!(replayed.run_id, stopped.run_id);
+        assert_eq!(replayed.trace_id, stopped.trace_id);
+        let replay = replayed.replay;
+        wait_outcome(&facade, &movement.run_id).await;
+        let (frames, agent_listener) =
+            match tokio::time::timeout(Duration::from_secs(5), &mut daemon).await {
+                Ok(result) => result.unwrap(),
+                Err(error) => {
+                    daemon.abort();
+                    let _ = daemon.await;
+                    facade.shutdown().await.unwrap();
+                    panic!("daemon failed to drain: {error}");
+                }
+            };
+        if matches!(scenario, Scenario::LostAck) {
+            assert_eq!(terminal.state, RunLifecycleState::RecoveryRequired);
+        } else {
+            assert!(
+                terminal.state.is_terminal()
+                    || terminal.state == RunLifecycleState::RecoveryRequired
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), health_listener.accept())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), agent_listener.accept())
+                .await
+                .is_err()
+        );
+        let graphs = [
+            (
+                format!("agent:{}:tool:original-move", movement.trace_id),
+                "original-move",
+            ),
+            (
+                format!("agent:{}:tool:operator-stop", stopped.trace_id),
+                "operator-stop",
+            ),
+        ];
+        let mut phases = Vec::new();
+        if matches!(scenario, Scenario::LostAck) {
+            for (graph, action) in &graphs {
+                let record = durable_action(&config, action).await;
+                assert_eq!(record.run_id, *graph);
+                assert_eq!(record.action_id, *action);
+                if *action == "operator-stop" {
+                    assert_eq!(record.phase, ToolActionPhase::Uncertain);
+                }
+                phases.push(record.phase);
+            }
+        }
+        facade.shutdown().await.unwrap();
+        if matches!(scenario, Scenario::LostAck) {
+            drop(facade);
+            drop(services);
+            let reopened_services = Arc::new(
+                RuntimeServices::start_with_microduck_motion(
+                    &config,
+                    RuntimeProfile::PcAgent,
+                    health_socket,
+                    agent_socket,
+                )
+                .await
+                .unwrap(),
+            );
+            let factory = provider.clone();
+            let controller = Arc::new(
+                RuntimeController::new(
+                    root.join("config.toml"),
+                    config.clone(),
+                    provider.clone(),
+                    reopened_services.runtime_bindings(),
+                    Arc::new(move |_| Ok(factory.clone())),
+                )
+                .unwrap(),
+            );
+            let reopened = RuntimeFacade::new(controller, reopened_services.clone());
+            reopened
+                .bind_microduck_operator("verified-thread", "verified-operator", 1000)
+                .await
+                .unwrap();
+            reopened.initialize().await.unwrap();
+            let restored = reopened.start_tool(stop_request, stop_call).await.unwrap();
+            assert!(restored.replay);
+            assert_eq!(restored.run_id, stopped.run_id);
+            assert_eq!(restored.trace_id, stopped.trace_id);
+            assert_eq!(restored.snapshot_fingerprint, stopped.snapshot_fingerprint);
+            assert_eq!(
+                reopened
+                    .get_run_snapshot(&restored.run_id)
+                    .await
+                    .unwrap()
+                    .state,
+                RunLifecycleState::RecoveryRequired
+            );
+            let restored_outcome = reopened.tool_outcome(&restored.run_id).await.unwrap();
+            assert!(
+                matches!(
+                    &restored_outcome,
+                    GraphOutcome::Interrupted(Interrupt::UncertainSideEffect { .. })
+                ),
+                "{restored_outcome:?}"
+            );
+            assert!(matches!(reopened.resume(&restored.run_id, true).await,
+                Err(claw_runtime::RuntimeFacadeError::Claw(ClawError::Config(reason))) if reason.contains("not waiting for confirmation")));
+            for ((graph, action), phase) in graphs.iter().zip(phases) {
+                let record = durable_action(&config, action).await;
+                assert_eq!(record.run_id, *graph);
+                assert_eq!(record.action_id, *action);
+                assert_eq!(record.phase, phase);
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), agent_listener.accept())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), health_listener.accept())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+            reopened.shutdown().await.unwrap();
+            println!(
+                "lost stop ACK: reopened original run and Uncertain records, no socket I/O or provider replay"
+            );
+        }
+        (outcome, frames, replay, provider.0.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn facade_stop_on_authenticated_owner_uses_original_lease_and_durable_action() {
+        let (outcome, frames, replay, models) = run_case(Scenario::Bound).await;
+        assert!(
+            matches!(&outcome, GraphOutcome::Completed(result) if result.state == claw_api::ExecutionState::Succeeded),
+            "{outcome:?}, {frames:?}"
+        );
+        let GraphOutcome::Completed(result) = outcome else {
+            unreachable!()
+        };
+        let value = result.output.structured_value().unwrap();
+        assert_eq!(value["controlled_action_id"], "original-move");
+        assert_eq!(value["safe_state"], "unconfirmed");
+        assert_eq!(frames.connections, 1);
+        assert_eq!(frames.acquires, 1);
+        assert_eq!(frames.moves, 1);
+        assert_eq!(frames.stops, 1);
+        assert_eq!(frames.stop_sequence, Some(2));
+        assert_eq!(frames.prepared, 2);
+        assert!(replay);
+        assert_eq!(models, 0);
+    }
+
+    #[tokio::test]
+    async fn facade_same_thread_without_host_binding_does_not_grant_cross_run_ownership() {
+        let (outcome, frames, replay, models) = run_case(Scenario::Unbound).await;
+        assert!(
+            !matches!(&outcome, GraphOutcome::Completed(result) if result.state == claw_api::ExecutionState::Succeeded)
+        );
+        assert_eq!(frames.connections, 1);
+        assert_eq!(frames.acquires, 1);
+        assert_eq!(frames.stops, 0);
+        assert!(replay);
+        assert_eq!(models, 0);
+    }
+
+    #[tokio::test]
+    async fn facade_bound_operator_cannot_stop_another_thread() {
+        let (outcome, frames, replay, models) = run_case(Scenario::OtherThread).await;
+        assert!(
+            !matches!(&outcome, GraphOutcome::Completed(result) if result.state == claw_api::ExecutionState::Succeeded)
+        );
+        assert_eq!(frames.connections, 1);
+        assert_eq!(frames.acquires, 1);
+        assert_eq!(frames.stops, 0);
+        assert!(replay);
+        assert_eq!(models, 0);
+    }
+
+    #[tokio::test]
+    async fn facade_lost_stop_ack_keeps_separate_recovery_record_and_zero_replay_io() {
+        let (outcome, frames, replay, models) = run_case(Scenario::LostAck).await;
+        assert!(
+            matches!(
+                &outcome,
+                GraphOutcome::Interrupted(Interrupt::UncertainSideEffect { .. })
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(frames.connections, 1);
+        assert_eq!(frames.acquires, 1);
+        assert_eq!(frames.moves, 1);
+        assert_eq!(frames.stops, 1);
+        assert_eq!(frames.stop_sequence, Some(2));
+        assert_eq!(frames.prepared, 2);
+        assert!(replay);
+        assert_eq!(models, 0);
+    }
+    #[tokio::test]
+    #[ignore = "requires the pinned FakeIo robotd binary in CLAW_MICRODUCK_ROBOTD"]
+    async fn pinned_fakeio_facade_move_and_stop_share_original_control_and_commit_separate_actions()
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        struct FakeRobotd(std::process::Child);
+        impl Drop for FakeRobotd {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let binary = std::env::var_os("CLAW_MICRODUCK_ROBOTD")
+            .expect("the explicit FakeIo gate must provide its pinned binary");
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let health = root.join("health.sock");
+        let agent = root.join("agent.sock");
+        let log = root.join("robotd.log");
+        let stdout = std::fs::File::create(&log).unwrap();
+        let mut daemon = FakeRobotd(
+            std::process::Command::new(binary)
+                .args(["--fake", "--no-policy", "--socket"])
+                .arg(&health)
+                .arg("--agent-socket")
+                .arg(&agent)
+                .stdout(stdout.try_clone().unwrap())
+                .stderr(stdout)
+                .spawn()
+                .unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                assert!(
+                    daemon.0.try_wait().unwrap().is_none(),
+                    "FakeIo daemon exited before its sockets appeared"
+                );
+                if health.exists() && agent.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut config = Config::default();
+        config.workspace.root = root.into();
+        config.workspace.memory_dir = root.join("runtime");
+        config.workspace.logs_dir = root.join("logs");
+        config.workspace.temp_dir = root.join("tmp");
+        config.memory.path = root.join("memory.db");
+        config.agent.stream = false;
+        let services = Arc::new(
+            RuntimeServices::start_with_microduck_motion(
+                &config,
+                RuntimeProfile::PcAgent,
+                health,
+                agent.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        services
+            .session_manager()
+            .ensure_session("fakeio-thread", "FakeIo operator")
+            .await
+            .unwrap();
+        let provider = Arc::new(NoModel::default());
+        let factory = provider.clone();
+        let controller = Arc::new(
+            RuntimeController::new(
+                root.join("config.toml"),
+                config,
+                provider.clone(),
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(factory.clone())),
+            )
+            .unwrap(),
+        );
+        let facade = RuntimeFacade::new(controller, services.clone());
+        facade
+            .bind_microduck_operator(
+                "fakeio-thread",
+                "fakeio-operator",
+                std::fs::metadata(root).unwrap().uid(),
+            )
+            .await
+            .unwrap();
+        facade.initialize().await.unwrap();
+        let request = |request_id: &str| CommandRequest {
+            thread_id: "fakeio-thread".into(),
+            request_id: request_id.into(),
+            user_message: "Bounded FakeIo control".into(),
+            snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+            agent_id: None,
+            input_parts: Vec::new(),
+            skill_invocations: None,
+        };
+        let call = |id: &str, arguments: Value| ToolCall {
+            id: id.into(),
+            function: FunctionCall {
+                name: claw_api::microduck::MOTION_TOOL.into(),
+                arguments: arguments.to_string(),
+            },
+        };
+        let movement = facade
+            .start_tool(
+                request("fakeio-move-request"),
+                call(
+                    "fakeio-move",
+                    json!({"action":"move","vx":0.01,"vy":0.0,"vyaw":0.0}),
+                ),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if facade
+                    .get_run_snapshot(&movement.run_id)
+                    .await
+                    .unwrap()
+                    .state
+                    == RunLifecycleState::WaitingConfirmation
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        facade.resume(&movement.run_id, true).await.unwrap();
+        let mut observer = AgentClient::connect(&agent, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let applied = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match observer.applied().await {
+                    Ok(Some(applied)) if applied.action_id == "fakeio-move" => break applied,
+                    Ok(_) | Err(AgentError::Rejected { .. }) => {
+                        tokio::time::sleep(Duration::from_millis(5)).await
+                    }
+                    error => panic!("FakeIo write evidence was lost: {error:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(applied.sequence, 1);
+        let stop_request = request("fakeio-stop-request");
+        let stop_call = call("fakeio-stop", json!({"action":"stop"}));
+        let stopping = facade
+            .start_tool(stop_request.clone(), stop_call.clone())
+            .await
+            .unwrap();
+        wait_outcome(&facade, &stopping.run_id).await;
+        let stopped = facade.tool_outcome(&stopping.run_id).await.unwrap();
+        assert!(
+            matches!(&stopped, GraphOutcome::Completed(result) if result.state == claw_api::ExecutionState::Succeeded),
+            "{stopped:?}"
+        );
+        let GraphOutcome::Completed(result) = stopped else {
+            unreachable!()
+        };
+        let output = result.output.structured_value().unwrap();
+        assert_eq!(output["control_source"], "original_connection");
+        assert_eq!(output["controlled_action_id"], "fakeio-move");
+        assert_eq!(output["session"], applied.session);
+        assert_eq!(output["safe_state"], "unconfirmed");
+        wait_outcome(&facade, &movement.run_id).await;
+        let url = format!(
+            "sqlite://{}?mode=ro",
+            root.join("runtime/graph-checkpoints.db").display()
+        );
+        let mut records = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        for (run, action) in [(&movement, "fakeio-move"), (&stopping, "fakeio-stop")] {
+            let graph_id = format!("agent:{}:tool:{action}", run.trace_id);
+            let data: Vec<u8> =
+                sqlx::query_scalar("SELECT data FROM tool_actions WHERE action_id = ?")
+                    .bind(action)
+                    .fetch_one(&mut records)
+                    .await
+                    .unwrap();
+            let record: ToolActionRecord = serde_json::from_slice(&data).unwrap();
+            assert_eq!(record.run_id, graph_id);
+            assert_eq!(record.phase, ToolActionPhase::Committed);
+            assert_eq!(record.action_id, action);
+        }
+        records.close().await.unwrap();
+        wait_stop_admission(&facade).await;
+        let replay = facade.start_tool(stop_request, stop_call).await.unwrap();
+        assert!(replay.replay);
+        assert_eq!(replay.run_id, stopping.run_id);
+        assert_eq!(replay.trace_id, stopping.trace_id);
+        assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+        drop(observer);
+        facade.shutdown().await.unwrap();
+        drop(daemon);
+        assert!(std::fs::metadata(log).unwrap().len() <= 512 * 1024);
+        println!(
+            "FakeIo: matching move write, original-connection stop, separate durable actions, zero provider calls, replay without redispatch"
+        );
+    }
 }

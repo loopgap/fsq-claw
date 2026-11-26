@@ -463,9 +463,8 @@ pub mod microduck_motion {
     const MOTION_HOLD_MARGIN_MS: u64 = 100;
     /// The daemon resets its per-lease sequence on `agent.acquire`
     /// (`integrations/microduck/robotd-agent.patch`, new file
-    /// `robotd/src/agent.rs:623`; the file is not part of reference commit
-    /// d13be2c1a2f4b1e0b0e499b08b92f870518b1384), and this tool sends at most
-    /// one action per fresh lease, so the sequence is always 1.
+    /// `robotd/src/agent.rs:623`). Move starts at 1; a trusted stop on that
+    /// same lease uses the next sequence without acquiring another lease.
     const FRESH_LEASE_SEQUENCE: u64 = 1;
     /// Action identifier bound enforced by the patch-added agent channel
     /// (`integrations/microduck/robotd-agent.patch`, new file
@@ -598,10 +597,123 @@ pub mod microduck_motion {
         })
     }
 
+    /// Original scope resolved by the host, never from tool-supplied owner fields.
+    pub struct MotionScope {
+        owner: std::sync::Arc<dyn Send + Sync>,
+        snapshot_fingerprint: String,
+        budget: claw_api::TaskBudget,
+    }
+
+    impl MotionScope {
+        /// Bind an admitted action to the original authenticated host scope.
+        #[must_use]
+        pub fn new(
+            owner: std::sync::Arc<dyn Send + Sync>,
+            snapshot_fingerprint: String,
+            budget: claw_api::TaskBudget,
+        ) -> Self {
+            Self {
+                owner,
+                snapshot_fingerprint,
+                budget,
+            }
+        }
+
+        fn check_live(&self, phase: claw_api::BudgetPhase) -> Result<()> {
+            if self.budget.is_cancelled() || self.budget.remaining(phase).is_zero() {
+                return Err(ClawError::ResourceLimit(
+                    "original motion scope expired or cancelled".into(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn same_owner(&self, other: &Self) -> bool {
+            std::sync::Arc::ptr_eq(&self.owner, &other.owner)
+                && self.snapshot_fingerprint == other.snapshot_fingerprint
+        }
+    }
+
+    /// Deferred host wiring, checked against the original durable facade control.
+    #[async_trait]
+    pub trait MotionScopeResolver: Send + Sync {
+        /// Resolve the exact admitted action; failure must happen before socket I/O.
+        async fn resolve_motion_scope(
+            &self,
+            context: &ToolExecutionContext,
+            arguments: &Value,
+        ) -> Result<MotionScope>;
+    }
+
+    struct MotionConnection {
+        client: Option<AgentClient<UnixStream>>,
+        next_sequence: u64,
+    }
+
+    impl MotionConnection {
+        fn client(&mut self) -> Result<&mut AgentClient<UnixStream>> {
+            self.client
+                .as_mut()
+                .ok_or_else(|| ClawError::Tool("original motion connection was closed".into()))
+        }
+    }
+
+    struct LiveMotion {
+        scope: Option<MotionScope>,
+        action_id: String,
+        lease: Lease,
+        intent_ends_at: Instant,
+        connection: tokio::sync::Mutex<MotionConnection>,
+        owned: tokio::sync::watch::Sender<bool>,
+        stopped: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl LiveMotion {
+        fn check_live(&self) -> Result<()> {
+            if !*self.owned.borrow()
+                || *self.stopped.borrow()
+                || Instant::now() >= self.intent_ends_at
+            {
+                return Err(ClawError::Tool(
+                    "original motion connection is no longer live".into(),
+                ));
+            }
+            if let Some(scope) = &self.scope {
+                scope.check_live(claw_api::BudgetPhase::Ordinary)?;
+            }
+            Ok(())
+        }
+    }
+
+    // Only the move future owns this guard. Stop can temporarily use the client,
+    // but dropping the original future synchronously revokes that authority.
+    struct MotionLifetime<'a> {
+        location: &'a std::sync::Mutex<Option<std::sync::Weak<LiveMotion>>>,
+        connection: std::sync::Arc<LiveMotion>,
+    }
+
+    impl Drop for MotionLifetime<'_> {
+        fn drop(&mut self) {
+            self.connection.owned.send_replace(false);
+            if let Ok(mut connection) = self.connection.connection.try_lock() {
+                connection.client.take();
+            }
+            if let Ok(mut location) = self.location.lock()
+                && location.as_ref().is_some_and(|current| {
+                    current.ptr_eq(&std::sync::Arc::downgrade(&self.connection))
+                })
+            {
+                *location = None;
+            }
+        }
+    }
+
     /// Policy-gated Microduck motion tool assembled by the trusted host.
     pub struct MicroduckMotionTool {
         socket: PathBuf,
         resource_id: String,
+        scope: std::sync::OnceLock<std::sync::Arc<dyn MotionScopeResolver>>,
+        active: std::sync::Mutex<Option<std::sync::Weak<LiveMotion>>>,
     }
 
     impl MicroduckMotionTool {
@@ -618,7 +730,76 @@ pub mod microduck_motion {
             Self {
                 socket,
                 resource_id,
+                scope: std::sync::OnceLock::new(),
+                active: std::sync::Mutex::new(None),
             }
+        }
+
+        /// Attach the host's original scope resolver once, before dispatch.
+        ///
+        /// # Errors
+        /// Rejects replacement of an already attached resolver.
+        pub fn bind_scope_resolver(
+            &self,
+            resolver: std::sync::Arc<dyn MotionScopeResolver>,
+        ) -> Result<()> {
+            self.scope.set(resolver).map_err(|_| {
+                ClawError::PermissionDenied("motion scope resolver was already bound".into())
+            })
+        }
+
+        async fn original_scope(
+            &self,
+            arguments: &Value,
+            context: Option<&ToolExecutionContext>,
+        ) -> Result<Option<MotionScope>> {
+            let Some(resolver) = self.scope.get() else {
+                // Standalone compatibility invocations never share a connection.
+                return Ok(None);
+            };
+            let context = context.ok_or_else(|| {
+                ClawError::PermissionDenied("motion requires its original facade context".into())
+            })?;
+            let scope = resolver.resolve_motion_scope(context, arguments).await?;
+            let phase = if Self::action(arguments)? == "stop" {
+                claw_api::BudgetPhase::Recovery
+            } else {
+                claw_api::BudgetPhase::Ordinary
+            };
+            scope.check_live(phase)?;
+            Ok(Some(scope))
+        }
+
+        fn active_connection(&self) -> Result<Option<std::sync::Arc<LiveMotion>>> {
+            let location = self.active.lock().map_err(|_| {
+                ClawError::ResourceLimit("motion connection location is unavailable".into())
+            })?;
+            Ok(location.as_ref().and_then(std::sync::Weak::upgrade))
+        }
+
+        fn publish_connection<'a>(
+            &'a self,
+            connection: std::sync::Arc<LiveMotion>,
+        ) -> Result<MotionLifetime<'a>> {
+            if connection.scope.is_some() {
+                let mut location = self.active.lock().map_err(|_| {
+                    ClawError::ResourceLimit("motion connection location is unavailable".into())
+                })?;
+                if location
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some()
+                {
+                    return Err(ClawError::ResourceLimit(
+                        "original motion connection is still held".into(),
+                    ));
+                }
+                *location = Some(std::sync::Arc::downgrade(&connection));
+            }
+            Ok(MotionLifetime {
+                location: &self.active,
+                connection,
+            })
         }
 
         fn action(arguments: &Value) -> Result<&str> {
@@ -668,6 +849,12 @@ pub mod microduck_motion {
                 velocity(arguments, "vyaw")?,
             ];
             let action_id = bounded_action_id(context, "microduck_move")?;
+            let scope = self.original_scope(arguments, context).await?;
+            if scope.is_some() && self.active_connection()?.is_some() {
+                return Err(ClawError::ResourceLimit(
+                    "original motion connection is still held".into(),
+                ));
+            }
             let mut client = self.connect().await?;
             let observation = client
                 .observe()
@@ -697,11 +884,33 @@ pub mod microduck_motion {
                 vy: velocities[1],
                 vyaw: velocities[2],
             };
-            let ack = client
-                .move_action(action.clone())
-                .await
-                .map_err(|error| agent_error(MOTION_MOVE_METHOD, error))?;
-            let feedback = move_feedback(&mut client, &observation, &lease, &action).await;
+            let (owned, mut owned_wait) = tokio::sync::watch::channel(true);
+            let (stopped, mut stop_wait) = tokio::sync::watch::channel(false);
+            let live = std::sync::Arc::new(LiveMotion {
+                scope,
+                action_id: action_id.clone(),
+                lease: lease.clone(),
+                intent_ends_at: observed_at + Duration::from_millis(MOTION_DEADLINE_HORIZON_MS),
+                connection: tokio::sync::Mutex::new(MotionConnection {
+                    client: Some(client),
+                    next_sequence: FRESH_LEASE_SEQUENCE + 1,
+                }),
+                owned,
+                stopped,
+            });
+            let lifetime = self.publish_connection(std::sync::Arc::clone(&live))?;
+            let (ack, feedback) = {
+                let mut connection = live.connection.lock().await;
+                live.check_live()?;
+                let ack = connection
+                    .client()?
+                    .move_action(action.clone())
+                    .await
+                    .map_err(|error| agent_error(MOTION_MOVE_METHOD, error))?;
+                let feedback =
+                    move_feedback(connection.client()?, &observation, &lease, &action).await;
+                (ack, feedback)
+            };
             let (write_record, after, feedback_error) = match feedback {
                 Ok((record, after)) => (
                     Some(
@@ -727,10 +936,18 @@ pub mod microduck_motion {
             // connection until the deadline has passed is what keeps the
             // intent alive: dropping earlier would revoke it immediately.
             let hold = Duration::from_millis(MOTION_DEADLINE_HORIZON_MS + MOTION_HOLD_MARGIN_MS);
-            if let Some(remaining) = hold.checked_sub(observed_at.elapsed()) {
-                tokio::time::sleep(remaining).await;
+            if let Some(remaining) = hold.checked_sub(observed_at.elapsed())
+                && !*stop_wait.borrow()
+                && *owned_wait.borrow()
+            {
+                tokio::select! {
+                    _ = tokio::time::sleep(remaining) => {},
+                    _ = stop_wait.changed() => {},
+                    _ = owned_wait.changed() => {},
+                }
             }
-            drop(client);
+            drop(lifetime);
+            drop(live);
             Ok(json!({
                 "ok": write_record.is_some(),
                 "action": "move",
@@ -756,8 +973,37 @@ pub mod microduck_motion {
 
         /// Submit the official stop and report exactly what its
         /// synchronous acknowledgment proves.
-        async fn run_stop(&self, context: Option<&ToolExecutionContext>) -> Result<String> {
+        async fn run_stop(
+            &self,
+            arguments: &Value,
+            context: Option<&ToolExecutionContext>,
+        ) -> Result<String> {
             let action_id = bounded_action_id(context, "microduck_stop")?;
+            let scope = self.original_scope(arguments, context).await?;
+            if let Some(live) = self.active_connection()? {
+                let original = live.scope.as_ref().ok_or_else(|| {
+                    ClawError::PermissionDenied("original motion has no trusted owner".into())
+                })?;
+                if !scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.same_owner(original))
+                {
+                    return Err(ClawError::PermissionDenied(
+                        "stop does not belong to the original motion owner and snapshot".into(),
+                    ));
+                }
+                let mut lost = live.owned.subscribe();
+                live.check_live()?;
+                let result = tokio::select! {
+                    biased;
+                    _ = lost.changed() => Err(ClawError::Tool("original motion connection was revoked; stop was not retried".into())),
+                    result = self.stop_held_connection(&live, &action_id) => result,
+                };
+                if result.is_err() {
+                    live.owned.send_replace(false);
+                }
+                return result;
+            }
             let mut client = self.connect().await?;
             // The stop deadline lives on the daemon clock, so the stop flow
             // also starts from a fresh observation.
@@ -774,14 +1020,55 @@ pub mod microduck_motion {
                     "daemon session changed before stop; no stop sent".into(),
                 ));
             }
+            if let Some(scope) = &scope {
+                scope.check_live(claw_api::BudgetPhase::Recovery)?;
+            }
+            Self::stop_on_client(&mut client, observation, &action_id, FRESH_LEASE_SEQUENCE).await
+        }
+
+        async fn stop_held_connection(&self, live: &LiveMotion, action_id: &str) -> Result<String> {
+            let mut connection = live.connection.lock().await;
+            live.check_live()?;
+            let observation = connection
+                .client()?
+                .observe()
+                .await
+                .map_err(|error| agent_error(MOTION_OBSERVE_METHOD, error))?;
+            live.check_live()?;
+            if observation.session != live.lease.session {
+                return Err(ClawError::Tool(
+                    "original daemon session changed before stop; no stop sent".into(),
+                ));
+            }
+            let sequence = connection.next_sequence;
+            connection.next_sequence = sequence.checked_add(1).ok_or_else(|| {
+                ClawError::Tool("original motion sequence exhausted; no stop sent".into())
+            })?;
+            let output =
+                Self::stop_on_client(connection.client()?, observation, action_id, sequence)
+                    .await?;
+            let mut output: Value = serde_json::from_str(&output)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            output["control_source"] = json!("original_connection");
+            output["controlled_action_id"] = json!(live.action_id);
+            live.stopped.send_replace(true);
+            Ok(output.to_string())
+        }
+
+        async fn stop_on_client(
+            client: &mut AgentClient<UnixStream>,
+            observation: Observation,
+            action_id: &str,
+            sequence: u64,
+        ) -> Result<String> {
             let deadline_ms = observation
                 .captured_ms
                 .checked_add(MOTION_DEADLINE_HORIZON_MS)
                 .ok_or_else(|| ClawError::Tool("observation capture time overflow".to_string()))?;
             let ack = client
                 .stop(StopAction {
-                    action_id: action_id.clone(),
-                    sequence: FRESH_LEASE_SEQUENCE,
+                    action_id: action_id.to_owned(),
+                    sequence,
                     deadline_ms,
                 })
                 .await
@@ -817,7 +1104,6 @@ pub mod microduck_motion {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
-            drop(client);
             Ok(json!({
                 "ok": true,
                 "action": "stop",
@@ -843,7 +1129,7 @@ pub mod microduck_motion {
             let text = match Self::action(&arguments)? {
                 "observe" => self.run_observe().await,
                 "move" => self.run_move(&arguments, context).await,
-                "stop" => self.run_stop(context).await,
+                "stop" => self.run_stop(&arguments, context).await,
                 other => Err(ClawError::Tool(format!(
                     "unknown microduck motion action: {other}"
                 ))),
@@ -1717,6 +2003,465 @@ pub mod microduck_motion {
                 "the move future must have been cancelled: {outcome:?}"
             );
             fake.await.unwrap();
+        }
+        struct FixedMotionScope {
+            owner: Arc<()>,
+            other_owner: Arc<()>,
+            move_budget: claw_api::TaskBudget,
+            stop_budget: claw_api::TaskBudget,
+        }
+
+        #[async_trait]
+        impl MotionScopeResolver for FixedMotionScope {
+            async fn resolve_motion_scope(
+                &self,
+                context: &ToolExecutionContext,
+                arguments: &Value,
+            ) -> Result<MotionScope> {
+                let owner: Arc<dyn Send + Sync> = if context.trace_id == "other-owner" {
+                    self.other_owner.clone()
+                } else {
+                    self.owner.clone()
+                };
+                let budget = if arguments["action"] == "move" {
+                    self.move_budget.clone()
+                } else {
+                    self.stop_budget.clone()
+                };
+                Ok(MotionScope::new(
+                    owner,
+                    context.snapshot_fingerprint.clone().unwrap(),
+                    budget,
+                ))
+            }
+        }
+
+        struct MovingFixture {
+            _directory: tempfile::TempDir,
+            listener: UnixListener,
+            stream: BufReader<UnixStream>,
+            tool: Arc<MicroduckMotionTool>,
+            resolver: Arc<FixedMotionScope>,
+            movement: tokio::task::JoinHandle<Result<ToolOutput>>,
+        }
+
+        impl Drop for MovingFixture {
+            fn drop(&mut self) {
+                self.movement.abort();
+            }
+        }
+
+        fn motion_context(trace: &str, action: &str, snapshot: &str) -> ToolExecutionContext {
+            ToolExecutionContext::new(trace, action)
+                .with_run_id(Some(format!("graph:{action}")))
+                .with_snapshot_fingerprint(Some(snapshot.into()))
+        }
+
+        async fn moving_fixture() -> MovingFixture {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("agent.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let tool = Arc::new(tool(&socket));
+            let new_budget = || {
+                claw_api::TaskBudget::new(claw_api::ResourceLimits::default(), Instant::now())
+                    .unwrap()
+            };
+            let resolver = Arc::new(FixedMotionScope {
+                owner: Arc::new(()),
+                other_owner: Arc::new(()),
+                move_budget: new_budget(),
+                stop_budget: new_budget(),
+            });
+            tool.bind_scope_resolver(resolver.clone()).unwrap();
+            let motion_tool = tool.clone();
+            let movement = tokio::spawn(async move {
+                motion_tool
+                    .execute_output_with_context(
+                        move_arguments(),
+                        &motion_context("move-owner", "original-move", "snapshot"),
+                    )
+                    .await
+            });
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut stream = BufReader::new(stream);
+            reply(
+                &mut stream,
+                "agent.observe",
+                json!({"session":"boot","observation":4,"captured_ms":1000}),
+            )
+            .await;
+            reply(
+                &mut stream,
+                "agent.acquire",
+                json!({"session":"boot","lease":"original-lease","expires_ms":2000}),
+            )
+            .await;
+            let action = reply(
+                &mut stream,
+                "agent.move",
+                json!({"action_id":"original-move","accepted":true}),
+            )
+            .await;
+            assert_eq!(action["sequence"], 1);
+            reply(&mut stream, "agent.applied", json!({"applied":{"session":"boot","lease":"original-lease","action_id":"original-move","sequence":1,"observation":4,"applied_ms":1010}})).await;
+            reply(&mut stream, "agent.observe", json!({"session":"boot","observation":5,"captured_ms":1020,"state":{"move":{"requested":[0.01,0,0],"applied":[0.01,0,0]}}})).await;
+            MovingFixture {
+                _directory: directory,
+                listener,
+                stream,
+                tool,
+                resolver,
+                movement,
+            }
+        }
+
+        async fn finish_motion(fixture: &mut MovingFixture) -> Result<ToolOutput> {
+            match tokio::time::timeout(Duration::from_secs(2), &mut fixture.movement).await {
+                Ok(result) => result.unwrap(),
+                Err(error) => {
+                    fixture.movement.abort();
+                    let _ = (&mut fixture.movement).await;
+                    panic!("motion failed to drain: {error}");
+                }
+            }
+        }
+
+        async fn cancel_motion(fixture: &mut MovingFixture) {
+            fixture.movement.abort();
+            assert!((&mut fixture.movement).await.unwrap_err().is_cancelled());
+        }
+
+        async fn assert_held_socket_silent(fixture: &mut MovingFixture) {
+            let mut line = String::new();
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(25),
+                    fixture.stream.read_line(&mut line)
+                )
+                .await
+                .is_err()
+            );
+            expect_no_connection(&fixture.listener).await;
+        }
+
+        async fn expect_revocation(stream: &mut BufReader<UnixStream>) {
+            let mut line = String::new();
+            match stream.read_line(&mut line).await {
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("original motion socket did not close: {other:?}, {line:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn stop_uses_original_connection_and_next_sequence() {
+            let mut fixture = moving_fixture().await;
+            let context = motion_context("authorized-stop", "new-stop", "snapshot");
+            let tool = fixture.tool.clone();
+            let stopping = tool.execute_output_with_context(json!({"action":"stop"}), &context);
+            let daemon = async {
+                reply(
+                    &mut fixture.stream,
+                    "agent.observe",
+                    json!({"session":"boot","observation":6,"captured_ms":1030}),
+                )
+                .await;
+                let params = reply(
+                    &mut fixture.stream,
+                    "agent.stop",
+                    json!({"action_id":"new-stop","accepted":true}),
+                )
+                .await;
+                assert_eq!(params["sequence"], 2);
+                assert_eq!(params["lease"], "original-lease");
+                assert_eq!(params["session"], "boot");
+                reply(&mut fixture.stream, "agent.observe", json!({"session":"boot","observation":7,"captured_ms":1040,"state":{"move":{"requested":[0,0,0],"applied":[0,0,0]}}})).await;
+            };
+            let (result, ()) = tokio::join!(stopping, daemon);
+            let output = result.unwrap();
+            let result = output.structured_value().unwrap();
+            assert_eq!(result["controlled_action_id"], "original-move");
+            assert_eq!(result["control_source"], "original_connection");
+            assert_eq!(
+                result["feedback_status"],
+                "intent_clear_and_fresh_state_observed"
+            );
+            assert_eq!(result["safe_state"], "unconfirmed");
+            assert!(!finish_motion(&mut fixture).await.unwrap().is_error);
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                expect_revocation(&mut fixture.stream),
+            )
+            .await
+            .unwrap();
+            expect_no_connection(&fixture.listener).await;
+        }
+
+        #[tokio::test]
+        async fn stop_other_owner_or_snapshot_cannot_borrow_the_connection() {
+            let mut fixture = moving_fixture().await;
+            for context in [
+                motion_context("other-owner", "other-stop", "snapshot"),
+                motion_context("authorized-stop", "other-snapshot", "changed"),
+            ] {
+                assert!(matches!(
+                    fixture
+                        .tool
+                        .execute_output_with_context(json!({"action":"stop"}), &context)
+                        .await,
+                    Err(ClawError::PermissionDenied(_))
+                ));
+                assert_held_socket_silent(&mut fixture).await;
+            }
+            cancel_motion(&mut fixture).await;
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                expect_revocation(&mut fixture.stream),
+            )
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test]
+        async fn cancelled_original_budget_blocks_stop_before_socket_io() {
+            let mut fixture = moving_fixture().await;
+            fixture.resolver.move_budget.cancel();
+            let result = fixture
+                .tool
+                .execute_output_with_context(
+                    json!({"action":"stop"}),
+                    &motion_context("authorized-stop", "cancelled-stop", "snapshot"),
+                )
+                .await;
+            assert!(matches!(result, Err(ClawError::ResourceLimit(_))));
+            assert_held_socket_silent(&mut fixture).await;
+            cancel_motion(&mut fixture).await;
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                expect_revocation(&mut fixture.stream),
+            )
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test]
+        async fn lost_stop_ack_retires_original_connection_without_resending() {
+            let mut fixture = moving_fixture().await;
+            let tool = fixture.tool.clone();
+            let context = motion_context("authorized-stop", "lost-stop", "snapshot");
+            let stopping = tool.execute_output_with_context(json!({"action":"stop"}), &context);
+            let daemon = async {
+                reply(
+                    &mut fixture.stream,
+                    "agent.observe",
+                    json!({"session":"boot","observation":6,"captured_ms":1030}),
+                )
+                .await;
+                let mut line = String::new();
+                fixture.stream.read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], "agent.stop");
+                assert_eq!(request["params"]["sequence"], 2);
+                // Keep the socket open without an ACK: the original SDK timeout
+                // must close it, with no second stop or acquire frame.
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    expect_revocation(&mut fixture.stream),
+                )
+                .await
+                .unwrap();
+            };
+            let (result, ()) = tokio::join!(stopping, daemon);
+            assert!(result.is_err());
+            finish_motion(&mut fixture).await.unwrap();
+            expect_no_connection(&fixture.listener).await;
+        }
+
+        #[tokio::test]
+        async fn cancelling_original_future_interrupts_waiting_stop_and_closes_socket() {
+            let mut fixture = moving_fixture().await;
+            let tool = fixture.tool.clone();
+            let stopping = tokio::spawn(async move {
+                tool.execute_output_with_context(
+                    json!({"action":"stop"}),
+                    &motion_context("authorized-stop", "cancel-stop", "snapshot"),
+                )
+                .await
+            });
+            reply(
+                &mut fixture.stream,
+                "agent.observe",
+                json!({"session":"boot","observation":6,"captured_ms":1030}),
+            )
+            .await;
+            let mut line = String::new();
+            fixture.stream.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "agent.stop");
+            cancel_motion(&mut fixture).await;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), stopping)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_err()
+            );
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                expect_revocation(&mut fixture.stream),
+            )
+            .await
+            .unwrap();
+            expect_no_connection(&fixture.listener).await;
+        }
+
+        #[tokio::test]
+        async fn cancelling_stop_future_closes_original_rpc_without_replay() {
+            for after_stop_frame in [false, true] {
+                let mut fixture = moving_fixture().await;
+                let tool = fixture.tool.clone();
+                let mut stopping = tokio::spawn(async move {
+                    tool.execute_output_with_context(
+                        json!({"action":"stop"}),
+                        &motion_context("authorized-stop", "cancelled-stop", "snapshot"),
+                    )
+                    .await
+                });
+                let mut line = String::new();
+                fixture.stream.read_line(&mut line).await.unwrap();
+                let observation: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(observation["method"], "agent.observe");
+                if after_stop_frame {
+                    fixture.stream.get_mut().write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":observation["id"],"result":{"session":"boot","observation":6,"captured_ms":1030}})).as_bytes()).await.unwrap();
+                    line.clear();
+                    fixture.stream.read_line(&mut line).await.unwrap();
+                    let stop: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(stop["method"], "agent.stop");
+                    assert_eq!(stop["params"]["sequence"], 2);
+                }
+                stopping.abort();
+                assert!((&mut stopping).await.unwrap_err().is_cancelled());
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    expect_revocation(&mut fixture.stream),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    fixture
+                        .tool
+                        .execute_output_with_context(
+                            json!({"action":"stop"}),
+                            &motion_context("authorized-stop", "cancelled-stop", "snapshot")
+                        )
+                        .await
+                        .is_err()
+                );
+                expect_no_connection(&fixture.listener).await;
+                finish_motion(&mut fixture).await.unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn stale_motion_cleanup_cannot_remove_a_new_holder() {
+            let mut fixture = moving_fixture().await;
+            let old = fixture.tool.active_connection().unwrap().unwrap();
+            let delayed = MotionLifetime {
+                location: &fixture.tool.active,
+                connection: old,
+            };
+            fixture.movement.abort();
+            assert!((&mut fixture.movement).await.unwrap_err().is_cancelled());
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                expect_revocation(&mut fixture.stream),
+            )
+            .await
+            .unwrap();
+            let (client, _) = tokio::join!(
+                AgentClient::connect(&fixture.tool.socket, Duration::from_secs(1)),
+                fixture.listener.accept()
+            );
+            let (owned, _) = tokio::sync::watch::channel(true);
+            let (stopped, _) = tokio::sync::watch::channel(false);
+            let new = Arc::new(LiveMotion {
+                scope: Some(MotionScope::new(
+                    fixture.resolver.owner.clone(),
+                    "snapshot".into(),
+                    fixture.resolver.stop_budget.clone(),
+                )),
+                action_id: "new-move".into(),
+                lease: Lease {
+                    session: "new-session".into(),
+                    lease: "new-lease".into(),
+                    expires_ms: 2000,
+                },
+                intent_ends_at: Instant::now() + Duration::from_millis(250),
+                connection: tokio::sync::Mutex::new(MotionConnection {
+                    client: Some(client.unwrap()),
+                    next_sequence: 2,
+                }),
+                owned,
+                stopped,
+            });
+            let _new_owner = fixture.tool.publish_connection(new.clone()).unwrap();
+            drop(delayed);
+            assert!(Arc::ptr_eq(
+                &fixture.tool.active_connection().unwrap().unwrap(),
+                &new
+            ));
+            assert!(*new.owned.borrow());
+        }
+
+        #[tokio::test]
+        async fn stop_cannot_extend_the_original_intent_deadline() {
+            let mut fixture = moving_fixture().await;
+            tokio::time::sleep(Duration::from_millis(251)).await;
+            let result = fixture
+                .tool
+                .execute_output_with_context(
+                    json!({"action":"stop"}),
+                    &motion_context("authorized-stop", "expired-stop", "snapshot"),
+                )
+                .await;
+            assert!(matches!(result, Err(ClawError::Tool(_))), "{result:?}");
+            cancel_motion(&mut fixture).await;
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                expect_revocation(&mut fixture.stream),
+            )
+            .await
+            .unwrap();
+            expect_no_connection(&fixture.listener).await;
+        }
+
+        #[tokio::test]
+        async fn changed_daemon_session_revokes_the_original_connection_before_stop() {
+            let mut fixture = moving_fixture().await;
+            let tool = fixture.tool.clone();
+            let context = motion_context("authorized-stop", "changed-session-stop", "snapshot");
+            let stopping = tool.execute_output_with_context(json!({"action":"stop"}), &context);
+            let daemon = async {
+                reply(
+                    &mut fixture.stream,
+                    "agent.observe",
+                    json!({"session":"restarted","observation":6,"captured_ms":1030}),
+                )
+                .await;
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    expect_revocation(&mut fixture.stream),
+                )
+                .await
+                .unwrap();
+            };
+            let (result, ()) = tokio::join!(stopping, daemon);
+            assert!(matches!(result, Err(ClawError::Tool(_))), "{result:?}");
+            finish_motion(&mut fixture).await.unwrap();
+            expect_no_connection(&fixture.listener).await;
         }
     }
 }

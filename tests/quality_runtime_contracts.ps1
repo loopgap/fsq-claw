@@ -21,6 +21,23 @@ try {
         @($requiredScopeCases | Where-Object { $scopeCases -notcontains $_ }).Count) {
         throw 'Runtime contract registry lost a target or required regression'
     }
+    $motion = @($contracts | Where-Object Name -eq 'microduck-motion-owner-contract')
+    $requiredMotion = @('robot::microduck_motion::tests::stop_uses_original_connection_and_next_sequence','robot::microduck_motion::tests::stop_other_owner_or_snapshot_cannot_borrow_the_connection','robot::microduck_motion::tests::cancelled_original_budget_blocks_stop_before_socket_io','robot::microduck_motion::tests::lost_stop_ack_retires_original_connection_without_resending','robot::microduck_motion::tests::cancelling_original_future_interrupts_waiting_stop_and_closes_socket','robot::microduck_motion::tests::cancelling_stop_future_closes_original_rpc_without_replay','robot::microduck_motion::tests::stale_motion_cleanup_cannot_remove_a_new_holder','robot::microduck_motion::tests::stop_cannot_extend_the_original_intent_deadline','robot::microduck_motion::tests::changed_daemon_session_revokes_the_original_connection_before_stop')
+    $renewal = @($contracts | Where-Object Name -eq 'microduck-lease-renewal-contract')
+    $requiredRenewal = @('microduck_agent::tests::renewal_preserves_lease_identity_sequence_and_stop_revocation','microduck_agent::tests::renewal_invalid_input_sends_nothing_and_refusal_preserves_original_lease','microduck_agent::tests::invalid_renewal_response_revokes_control_without_retry','microduck_agent::tests::lost_and_cancelled_renewal_discard_authority_without_resending','microduck_agent::tests::cancelled_action_closes_connection_and_cannot_be_replayed')
+    $recovery = @($contracts | Where-Object Name -eq 'microduck-action-recovery-contract')
+    $requiredRecovery = @('motion_owner_contract::facade_stop_on_authenticated_owner_uses_original_lease_and_durable_action','motion_owner_contract::facade_same_thread_without_host_binding_does_not_grant_cross_run_ownership','motion_owner_contract::facade_bound_operator_cannot_stop_another_thread','motion_owner_contract::facade_lost_stop_ack_keeps_separate_recovery_record_and_zero_replay_io')
+    if ($motion.Count -ne 1 -or $motion[0].Package -ne 'claw-tools' -or $motion[0].Stage -ne 'hardware' -or
+        $motion[0].SectionKind -ne 'unittests src/lib.rs' -or $motion[0].SectionBin -ne 'claw_tools' -or
+        $motion[0].Command -notcontains 'robot' -or $motion[0].Command -notcontains '--lib' -or
+        (($motion[0].RequiredTests | Sort-Object) -join ',') -cne (($requiredMotion | Sort-Object) -join ',') -or
+        $renewal.Count -ne 1 -or $renewal[0].Package -ne 'claw-device-bridge' -or $renewal[0].Stage -ne 'hardware' -or
+        $renewal[0].SectionKind -ne 'unittests src/lib.rs' -or $renewal[0].SectionBin -ne 'claw_device_bridge' -or
+        $renewal[0].Command -notcontains '--lib' -or
+        (($renewal[0].RequiredTests | Sort-Object) -join ',') -cne (($requiredRenewal | Sort-Object) -join ',') -or
+        $recovery.Count -ne 1 -or @($requiredRecovery | Where-Object { $recovery[0].RequiredTests -notcontains $_ }).Count) {
+        throw 'Original connection, owner isolation, renewal and cancellation must retain their native executable regressions'
+    }
     $skills = @(Get-RuntimeContractDefinitions -Group skills | Where-Object Package -eq 'claw-runtime')
     $directTool = @($contracts | Where-Object Name -eq 'direct-tool-request-contract')
     $requiredToolCases = @('explicit_tool_uses_zero_provider_calls_and_original_owner','explicit_tool_replay_and_ack_do_not_repeat_io','explicit_tool_changed_payload_conflicts_after_ack','explicit_tool_media_digest_rejects_changed_arguments','explicit_tool_confirmation_resumes_original_child_once','explicit_tool_rejection_performs_no_leaf_io','explicit_tool_missing_context_never_falls_back_to_provider','explicit_tool_shutdown_retains_real_work_until_settlement','external_safety_declaration_cannot_enter_stop_admission','stop_admission_exhaustion_does_not_release_live_worker','embedded_single_slot_rejects_burst_before_claim_and_releases_after_ack','pending_ack_does_not_hold_single_execution_slot_or_repeat_tool','explicit_tool_cancel_registers_without_inventing_recovery_or_retiring_live_work','missing_graph_confirmation_is_durable_recovery_without_dispatch','legacy_graph_cancel_cannot_cancel_a_facade_owned_live_task')

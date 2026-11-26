@@ -247,6 +247,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AgentClient<S> {
         self.lease.as_ref().ok_or(AgentError::Unavailable)
     }
 
+    /// Extend this connection's existing lease to an absolute daemon-clock expiry.
+    ///
+    /// The daemon enforces its 1,000 ms horizon. This never extends an action deadline.
+    /// No request is retried; a lost reply or cancellation invalidates local control.
+    ///
+    /// # Errors
+    /// Rejects a non-increasing expiry, an unavailable lease, or daemon/protocol failure.
+    pub async fn renew(&mut self, expires_ms: u64) -> Result<&Lease, AgentError> {
+        let lease = self.lease.as_ref().ok_or(AgentError::Unavailable)?;
+        if expires_ms <= lease.expires_ms {
+            return Err(AgentError::InvalidInput(
+                "lease expiry must increase".into(),
+            ));
+        }
+        let params = json!({
+            "session": lease.session, "lease": lease.lease, "expires_ms": expires_ms,
+        });
+        // Remove local authority before awaiting so cancellation cannot retain it.
+        let lease = self.lease.take().ok_or(AgentError::Unavailable)?;
+        let response: Result<Lease, AgentError> = self.request("agent.renew", params, None).await;
+        match response {
+            Ok(renewed) => {
+                if renewed.session != lease.session
+                    || renewed.lease != lease.lease
+                    || renewed.expires_ms != expires_ms
+                {
+                    self.invalidate();
+                    return Err(AgentError::Communication("invalid lease renewal".into()));
+                }
+                self.lease = Some(renewed);
+                self.lease.as_ref().ok_or(AgentError::Unavailable)
+            }
+            Err(error) => {
+                if matches!(&error, AgentError::Rejected { .. }) && self.stream.is_some() {
+                    self.lease = Some(lease);
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Submit a motion once. The acknowledgment only means it was queued.
     ///
     /// # Errors
@@ -866,6 +907,13 @@ mod tests {
         assert_eq!(applied.observation, observation.observation);
         assert!(applied.applied_ms >= observation.captured_ms);
         let stop_observation = client.observe().await.expect("observe before fake stop");
+        let renewed_expiry_ms = stop_observation.captured_ms.checked_add(1_000).unwrap();
+        let renewed = client
+            .renew(renewed_expiry_ms)
+            .await
+            .expect("renew the original fake lease");
+        assert_eq!(renewed.lease, lease_id);
+        assert_eq!(renewed.expires_ms, renewed_expiry_ms);
         let stop_deadline_ms = stop_observation.captured_ms.checked_add(200).unwrap();
         let stopped = client
             .stop(StopAction {
@@ -877,5 +925,158 @@ mod tests {
             .expect("queue fake stop");
         assert_eq!(stopped.action_id, "fake-smoke-stop");
         assert!(stopped.accepted);
+    }
+
+    #[tokio::test]
+    async fn renewal_preserves_lease_identity_sequence_and_stop_revocation() {
+        let (mut client, mut server) = client();
+        let fake = async {
+            respond(&mut server, 1, "agent.acquire", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session\":\"boot\",\"lease\":\"lease\",\"expires_ms\":80}}\n").await;
+            let params = respond(&mut server, 2, "agent.renew", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"session\":\"boot\",\"lease\":\"lease\",\"expires_ms\":200}}\n").await;
+            assert_eq!(
+                params,
+                json!({"session":"boot","lease":"lease","expires_ms":200})
+            );
+            let params = respond(&mut server, 3, "agent.move", "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"action_id\":\"move-1\",\"accepted\":true}}\n").await;
+            assert_eq!(params["sequence"], 3);
+            assert_eq!(params["deadline_ms"], 90);
+            assert_eq!(params["observation"], 4);
+            respond(&mut server, 4, "agent.stop", "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"action_id\":\"stop-1\",\"accepted\":true}}\n").await;
+        };
+        let caller = async {
+            let original = client.acquire().await.unwrap().clone();
+            let renewed = client.renew(200).await.unwrap();
+            assert_eq!(renewed.session, original.session);
+            assert_eq!(renewed.lease, original.lease);
+            assert_eq!(renewed.expires_ms, 200);
+            client.move_action(motion()).await.unwrap();
+            client
+                .stop(StopAction {
+                    action_id: "stop-1".into(),
+                    sequence: 4,
+                    deadline_ms: 95,
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                client.renew(300).await,
+                Err(AgentError::Unavailable)
+            ));
+            assert_eq!(client.next_id, 5);
+        };
+        tokio::join!(fake, caller);
+    }
+
+    #[tokio::test]
+    async fn renewal_invalid_input_sends_nothing_and_refusal_preserves_original_lease() {
+        let (mut client, mut server) = client();
+        let fake = async {
+            respond(&mut server, 1, "agent.acquire", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session\":\"boot\",\"lease\":\"lease\",\"expires_ms\":80}}\n").await;
+            respond(&mut server, 2, "agent.renew", "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"expired or invalid control\"}}\n").await;
+        };
+        let caller = async {
+            assert!(matches!(
+                client.renew(200).await,
+                Err(AgentError::Unavailable)
+            ));
+            let original = client.acquire().await.unwrap().clone();
+            for expiry in [0, 79, 80] {
+                assert!(matches!(
+                    client.renew(expiry).await,
+                    Err(AgentError::InvalidInput(_))
+                ));
+                assert_eq!(client.next_id, 2);
+                assert_eq!(client.lease.as_ref(), Some(&original));
+            }
+            assert!(matches!(
+                client.renew(200).await,
+                Err(AgentError::Rejected { code: -32000, .. })
+            ));
+            assert_eq!(client.lease.as_ref(), Some(&original));
+            assert_eq!(client.next_id, 3);
+        };
+        tokio::join!(fake, caller);
+    }
+
+    #[tokio::test]
+    async fn invalid_renewal_response_revokes_control_without_retry() {
+        for result in [
+            json!({"session":"other","lease":"lease","expires_ms":200}),
+            json!({"session":"boot","lease":"other","expires_ms":200}),
+            json!({"session":"boot","lease":"lease","expires_ms":201}),
+            json!({"session":"boot","lease":"lease","expires_ms":"200"}),
+        ] {
+            let (mut client, mut server) = client();
+            let fake = async {
+                respond(&mut server, 1, "agent.acquire", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session\":\"boot\",\"lease\":\"lease\",\"expires_ms\":80}}\n").await;
+                let reply = json!({"jsonrpc":"2.0","id":2,"result":result}).to_string() + "\n";
+                respond(&mut server, 2, "agent.renew", &reply).await;
+                let mut line = String::new();
+                assert_eq!(server.read_line(&mut line).await.unwrap(), 0);
+            };
+            let caller = async {
+                client.acquire().await.unwrap();
+                assert!(matches!(
+                    client.renew(200).await,
+                    Err(AgentError::Communication(_))
+                ));
+                assert!(client.lease.is_none() && client.stream.is_none());
+                assert!(matches!(
+                    client.move_action(motion()).await,
+                    Err(AgentError::Unavailable)
+                ));
+                assert!(matches!(
+                    client.renew(300).await,
+                    Err(AgentError::Unavailable)
+                ));
+                assert_eq!(client.next_id, 3);
+            };
+            tokio::join!(fake, caller);
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_and_cancelled_renewal_discard_authority_without_resending() {
+        for cancelled in [false, true] {
+            let (mut client, mut server) = client();
+            client.timeout = Duration::from_millis(40);
+            let fake = async {
+                respond(&mut server, 1, "agent.acquire", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session\":\"boot\",\"lease\":\"lease\",\"expires_ms\":80}}\n").await;
+                let mut line = String::new();
+                server.read_line(&mut line).await.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&line).unwrap()["method"],
+                    "agent.renew"
+                );
+                line.clear();
+                assert_eq!(server.read_line(&mut line).await.unwrap(), 0);
+            };
+            let caller = async {
+                client.acquire().await.unwrap();
+                if cancelled {
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(5), client.renew(200))
+                            .await
+                            .is_err()
+                    );
+                } else {
+                    assert!(matches!(
+                        client.renew(200).await,
+                        Err(AgentError::Communication(_))
+                    ));
+                }
+                assert!(client.lease.is_none() && client.stream.is_none());
+                assert!(matches!(
+                    client.move_action(motion()).await,
+                    Err(AgentError::Unavailable)
+                ));
+                assert!(matches!(
+                    client.acquire().await,
+                    Err(AgentError::Unavailable)
+                ));
+                assert_eq!(client.next_id, 3);
+            };
+            tokio::join!(fake, caller);
+        }
     }
 }

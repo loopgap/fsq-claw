@@ -237,10 +237,10 @@ index 577fdf8..417ba27 100644
              // mean a robot that briefly believes it has a live driver.
 diff --git a/robotd/src/agent.rs b/robotd/src/agent.rs
 new file mode 100644
-index 0000000..b25b500
+index 0000000..320186e
 --- /dev/null
 +++ b/robotd/src/agent.rs
-@@ -0,0 +1,1348 @@
+@@ -0,0 +1,1558 @@
 +use std::collections::HashMap;
 +use std::io::Read;
 +use std::sync::{
@@ -869,6 +869,38 @@ index 0000000..b25b500
 +        return ok(
 +            id,
 +            json!({"session":session,"lease":state.lease,"expires_ms":state.expires_ms}),
++        );
++    }
++    if method == "agent.renew" {
++        let Some(expires_ms) = p.get("expires_ms").and_then(Value::as_u64) else {
++            return error(id, -32602, "invalid expiry");
++        };
++        if state.active_command
++            && (now >= state.command_deadline_ms
++                || now.saturating_sub(state.command_observed_ms) > MAX_AGE_MS)
++        {
++            Arbitration::revoke(state, intents);
++        }
++        let gate = intents.agent.gate.load(Ordering::SeqCst);
++        if gate & (PENDING | MANUAL) != 0
++            || state.owner != Some(connection)
++            || p.get("session").and_then(Value::as_str) != Some(session)
++            || p.get("lease").and_then(Value::as_str) != Some(&state.lease)
++            || expires_ms <= state.expires_ms
++            || expires_ms <= now
++            || expires_ms > now.saturating_add(LEASE_MS)
++            || intents
++                .agent
++                .gate
++                .compare_exchange(gate, gate, Ordering::SeqCst, Ordering::SeqCst)
++                .is_err()
++        {
++            return error(id, -32000, "expired or invalid control");
++        }
++        state.expires_ms = expires_ms;
++        return ok(
++            id,
++            json!({"session":session,"lease":state.lease,"expires_ms":expires_ms}),
 +        );
 +    }
 +    if method != "agent.move" && method != "agent.stop" {
@@ -1587,5 +1619,183 @@ index 0000000..b25b500
 +            [0.0; 3]
 +        );
 +        drop(clients);
++    }
++    #[test]
++    fn renewal_preserves_original_identity_and_motion_evidence() {
++        let intents = setup();
++        let params = accept_move(&intents);
++        let mut state = intents.agent.state.lock().expect("state");
++        state.expires_ms = now_ms() + 100;
++        let generation = state.generation;
++        let deadline = state.command_deadline_ms;
++        let observations = state.observations.clone();
++        let renewed =
++            json!({"session":"session","lease":params["lease"],"expires_ms":now_ms()+900});
++        let response = handle(&mut state, 1, "agent.renew", &renewed, json!(3), &intents);
++        assert_eq!(response["result"], renewed);
++        assert_eq!(state.owner, Some(1));
++        assert_eq!(state.generation, generation);
++        assert_eq!(state.sequence, 1);
++        assert_eq!(state.command_action, "move-one");
++        assert_eq!(state.command_deadline_ms, deadline);
++        assert_eq!(state.observations, observations);
++        assert!(state.active_command);
++        assert!(state.applied.is_none());
++        assert_eq!(
++            handle(&mut state, 1, "agent.move", &params, json!(4), &intents)["error"]["message"],
++            "expired or invalid control"
++        );
++        let stop = json!({"session":"session","lease":params["lease"],"sequence":2,"deadline_ms":now_ms()+200,"action_id":"stop-renewed"});
++        assert_eq!(
++            handle(&mut state, 1, "agent.stop", &stop, json!(5), &intents)["result"]["accepted"],
++            true
++        );
++        assert!(
++            handle(&mut state, 1, "agent.renew", &renewed, json!(6), &intents)
++                .get("error")
++                .is_some()
++        );
++        assert!(state.owner.is_none());
++    }
++
++    #[test]
++    fn renewal_rejects_other_connections_identity_and_unbounded_expiry() {
++        let intents = setup();
++        let params = accept_move(&intents);
++        let mut state = intents.agent.state.lock().expect("state");
++        state.expires_ms = now_ms() + 100;
++        let original_expiry = state.expires_ms;
++        let valid = json!({"session":"session","lease":params["lease"],"expires_ms":now_ms()+900});
++        let mut cases = vec![
++            (2, valid.clone()),
++            (0, valid.clone()),
++            (DISCONNECTING_OWNER, valid.clone()),
++        ];
++        for (key, value) in [
++            ("session", json!("other")),
++            ("lease", json!("other")),
++            ("expires_ms", json!(original_expiry)),
++            ("expires_ms", json!(0)),
++            ("expires_ms", json!(u64::MAX)),
++            ("expires_ms", json!(now_ms() + LEASE_MS + 100)),
++            ("expires_ms", json!("900")),
++            ("expires_ms", json!(null)),
++        ] {
++            let mut bad = valid.clone();
++            bad[key] = value;
++            cases.push((1, bad));
++        }
++        for (connection, request) in cases {
++            assert!(
++                handle(
++                    &mut state,
++                    connection,
++                    "agent.renew",
++                    &request,
++                    json!(3),
++                    &intents
++                )
++                .get("error")
++                .is_some()
++            );
++            assert_eq!(state.owner, Some(1));
++            assert_eq!(state.expires_ms, original_expiry);
++            assert_eq!(state.sequence, 1);
++        }
++        assert_eq!(
++            handle(&mut state, 1, "agent.renew", &valid, json!(4), &intents)["result"],
++            valid
++        );
++    }
++
++    #[test]
++    fn renewal_cannot_revive_expired_lease_or_expired_motion() {
++        for expired_motion in [false, true] {
++            let intents = setup();
++            let params = accept_move(&intents);
++            let mut state = intents.agent.state.lock().expect("state");
++            if expired_motion {
++                state.command_deadline_ms = now_ms();
++            } else {
++                state.expires_ms = now_ms();
++            }
++            let renewal =
++                json!({"session":"session","lease":params["lease"],"expires_ms":now_ms()+900});
++            assert!(
++                handle(&mut state, 1, "agent.renew", &renewal, json!(3), &intents)
++                    .get("error")
++                    .is_some()
++            );
++            assert!(state.owner.is_none());
++            assert!(!state.active_command);
++            assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
++            let new_lease = handle(
++                &mut state,
++                1,
++                "agent.acquire",
++                &json!({}),
++                json!(4),
++                &intents,
++            );
++            assert_ne!(new_lease["result"]["lease"], params["lease"]);
++            assert!(
++                handle(&mut state, 1, "agent.renew", &renewal, json!(5), &intents)
++                    .get("error")
++                    .is_some()
++            );
++        }
++    }
++
++    #[test]
++    fn pending_manual_stop_blocks_renewal_and_requires_explicit_release() {
++        let intents = setup();
++        let params = accept_move(&intents);
++        assert!(intents.agent.stop(&intents));
++        let renewal =
++            json!({"session":"session","lease":params["lease"],"expires_ms":now_ms()+900});
++        {
++            let mut state = intents.agent.state.lock().expect("state");
++            state.expires_ms = now_ms() + 100;
++            assert!(
++                handle(&mut state, 1, "agent.renew", &renewal, json!(3), &intents)
++                    .get("error")
++                    .is_some()
++            );
++            assert_eq!(state.owner, Some(1));
++        }
++        intents.agent.complete_manual(&intents);
++        assert_eq!(intents.agent.control()["manual"], true);
++        {
++            let mut state = intents.agent.state.lock().expect("state");
++            assert!(state.owner.is_none());
++            assert!(
++                handle(&mut state, 1, "agent.renew", &renewal, json!(4), &intents)
++                    .get("error")
++                    .is_some()
++            );
++            assert!(
++                handle(
++                    &mut state,
++                    1,
++                    "agent.acquire",
++                    &json!({}),
++                    json!(5),
++                    &intents
++                )
++                .get("error")
++                .is_some()
++            );
++        }
++        assert!(intents.agent.release_manual(&intents));
++        let mut state = intents.agent.state.lock().expect("state");
++        let acquired = handle(
++            &mut state,
++            2,
++            "agent.acquire",
++            &json!({}),
++            json!(6),
++            &intents,
++        );
++        assert_ne!(acquired["result"]["lease"], params["lease"]);
 +    }
 +}

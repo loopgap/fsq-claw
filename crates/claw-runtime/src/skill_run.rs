@@ -494,6 +494,26 @@ impl Wiring {
     }
 }
 
+#[cfg(all(feature = "robot", unix))]
+#[async_trait::async_trait]
+impl claw_tools::robot::microduck_motion::MotionScopeResolver for Wiring {
+    async fn resolve_motion_scope(
+        &self,
+        context: &ToolExecutionContext,
+        arguments: &Value,
+    ) -> Result<claw_tools::robot::microduck_motion::MotionScope, ClawError> {
+        let facade = self
+            .facade
+            .lock()
+            .map_err(|_| ClawError::Execution("original facade binding is unavailable".into()))?
+            .upgrade()
+            .ok_or_else(|| {
+                ClawError::PermissionDenied("motion has no trusted facade scope".into())
+            })?;
+        facade.resolve_motion_scope(context, arguments).await
+    }
+}
+
 /// The skill execution tool the model calls to select and run a skill.
 pub(crate) struct SkillRunTool {
     skills: Arc<Vec<SkillTemplate>>,

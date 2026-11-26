@@ -1083,9 +1083,19 @@ impl Drop for ActiveRunGuard {
     }
 }
 
+#[cfg(all(feature = "robot", unix))]
+struct MotionOperatorBinding {
+    thread_id: String,
+    principal: String,
+    uid: u32,
+    identity: Arc<()>,
+}
+
 /// The single request and lifecycle boundary shared by every host surface.
 pub struct RuntimeFacade {
     started_at: Instant,
+    #[cfg(all(feature = "robot", unix))]
+    motion_operator: std::sync::OnceLock<MotionOperatorBinding>,
     controller: Arc<RuntimeController>,
     services: Arc<RuntimeServices>,
     events: broadcast::Sender<RuntimeEvent>,
@@ -1163,6 +1173,152 @@ pub struct MaintenanceStatus {
 }
 
 impl RuntimeFacade {
+    /// Bind the trusted host's authenticated operator before admitting tasks.
+    /// The host must verify its OS peer and principal; tool/request fields cannot bind it.
+    ///
+    /// # Errors
+    /// Rejects missing sessions, live tasks, or replacement of the original binding.
+    #[cfg(all(feature = "robot", unix))]
+    pub async fn bind_microduck_operator(
+        &self,
+        thread_id: &str,
+        principal: &str,
+        uid: u32,
+    ) -> Result<(), ClawError> {
+        if thread_id.is_empty() || principal.is_empty() || principal.len() > 64 {
+            return Err(ClawError::PermissionDenied(
+                "invalid authenticated motion operator".into(),
+            ));
+        }
+        let _admission = self.run_admission_gate.write().await;
+        if !self.controls.read().await.is_empty() {
+            return Err(ClawError::PermissionDenied(
+                "motion operator must be bound before tasks start".into(),
+            ));
+        }
+        self.services
+            .session_manager()
+            .get(thread_id)
+            .await?
+            .ok_or_else(|| ClawError::NotFound(thread_id.into()))?;
+        if let Some(existing) = self.motion_operator.get() {
+            return if existing.thread_id == thread_id
+                && existing.principal == principal
+                && existing.uid == uid
+            {
+                Ok(())
+            } else {
+                Err(ClawError::PermissionDenied(
+                    "motion operator binding is immutable".into(),
+                ))
+            };
+        }
+        self.motion_operator
+            .set(MotionOperatorBinding {
+                thread_id: thread_id.into(),
+                principal: principal.into(),
+                uid,
+                identity: Arc::new(()),
+            })
+            .map_err(|_| ClawError::PermissionDenied("motion operator was already bound".into()))
+    }
+
+    #[cfg(all(feature = "robot", unix))]
+    pub(crate) async fn resolve_motion_scope(
+        &self,
+        context: &claw_api::ToolExecutionContext,
+        arguments: &serde_json::Value,
+    ) -> Result<claw_tools::robot::microduck_motion::MotionScope, ClawError> {
+        let control = self
+            .controls
+            .read()
+            .await
+            .values()
+            .find(|control| control.trace_id == context.trace_id)
+            .cloned()
+            .ok_or_else(|| {
+                ClawError::PermissionDenied("motion parent control is unavailable".into())
+            })?;
+        let budget = control.task_budget.clone().ok_or_else(|| {
+            ClawError::ResourceLimit("motion parent budget is unavailable".into())
+        })?;
+        if control.cancelled.load(Ordering::Acquire) || budget.is_cancelled() {
+            return Err(ClawError::ResourceLimit(
+                "motion parent was cancelled".into(),
+            ));
+        }
+        let fingerprint = control._lease.fingerprint().to_string();
+        if context.snapshot_fingerprint.as_deref() != Some(fingerprint.as_str())
+            || !control
+                .visible_tool_names
+                .contains(claw_api::microduck::MOTION_TOOL)
+        {
+            return Err(ClawError::PermissionDenied(
+                "motion original lease or tool profile does not match".into(),
+            ));
+        }
+        let run_id = context.run_id.as_deref().ok_or_else(|| {
+            ClawError::PermissionDenied("motion parent graph is unavailable".into())
+        })?;
+        let checkpoint =
+            crate::CheckpointStore::load(self.services.checkpoint_store().as_ref(), run_id)
+                .await?
+                .ok_or_else(|| {
+                    ClawError::PermissionDenied("motion graph was not persisted".into())
+                })?;
+        let owner = crate::GraphOwner {
+            namespace: RUNTIME_NAMESPACE.into(),
+            thread_id: control.request.thread_id.clone(),
+            request_id: control.request.request_id.clone(),
+            trace_id: control.trace_id.clone(),
+        };
+        if checkpoint.owner.as_ref() != Some(&owner)
+            || checkpoint.state.snapshot_fingerprint.as_deref() != Some(fingerprint.as_str())
+            || checkpoint.state.action.id != context.action_id
+            || checkpoint.state.action.name != claw_api::microduck::MOTION_TOOL
+            || checkpoint.state.action.arguments != *arguments
+        {
+            return Err(ClawError::PermissionDenied(
+                "motion action does not match its original durable request".into(),
+            ));
+        }
+        let record = crate::CheckpointStore::load_action(
+            self.services.checkpoint_store().as_ref(),
+            run_id,
+            &context.action_id,
+        )
+        .await?
+        .ok_or_else(|| {
+            ClawError::PermissionDenied("motion action was not prepared durably".into())
+        })?;
+        if record.run_id != run_id
+            || record.action_id != context.action_id
+            || record.phase != crate::ToolActionPhase::Prepared
+            || record.tool_name != claw_api::microduck::MOTION_TOOL
+        {
+            return Err(ClawError::PermissionDenied(
+                "motion action is outside its original Prepared boundary".into(),
+            ));
+        }
+        let identity: Arc<dyn Send + Sync> = if let Some(binding) = self.motion_operator.get() {
+            if binding.thread_id != owner.thread_id {
+                return Err(ClawError::PermissionDenied(
+                    "motion thread is outside the authenticated host binding".into(),
+                ));
+            }
+            binding.identity.clone()
+        } else {
+            // Unbound hosts can only use this exact original control. A matching
+            // thread, trace or snapshot from another run never grants ownership.
+            control
+        };
+        Ok(claw_tools::robot::microduck_motion::MotionScope::new(
+            identity,
+            fingerprint,
+            budget,
+        ))
+    }
+
     /// Resolve only an action already admitted by this facade's original control.
     pub(crate) async fn resolve_skill_scope(
         &self,
@@ -1292,6 +1448,8 @@ impl RuntimeFacade {
         let task_version_clock = services.task_version_clock();
         let facade = Arc::new(Self {
             started_at: Instant::now(),
+            #[cfg(all(feature = "robot", unix))]
+            motion_operator: std::sync::OnceLock::new(),
             controller,
             services,
             events,

@@ -320,6 +320,11 @@ pub(super) async fn serve(
         .ensure_session(&thread_id, &principal)
         .await?;
     let facade = RuntimeFacade::new(controller, services);
+    if microduck_agent_socket.is_some() {
+        facade
+            .bind_microduck_operator(&thread_id, &principal, owner)
+            .await?;
+    }
     facade.initialize().await?;
     let host = Arc::new(Host {
         facade: Arc::clone(&facade),
