@@ -1,11 +1,10 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { useAppStore } from "@/store/appStore";
+import { isTauriRuntimeAvailable, useAppStore } from "@/store/appStore";
 import { MessageBubble } from "./MessageBubble";
 import { ChatInput } from "./ChatInput";
 import { ModelSelector } from "./ModelSelector";
-import { Code2, Database, GitBranch, TestTube2, Trash2 } from "lucide-react";
-import { ClawMark } from "@/components/BrandMark";
+import { ArrowUpRight, ChevronDown, Trash2 } from "lucide-react";
 import { useI18n } from "@/i18n";
 
 const AUTO_SCROLL_THRESHOLD_PX = 32;
@@ -14,6 +13,13 @@ const PAGE_SIZE = 50;
 type ScheduledScroll =
   | { kind: "raf"; id: number }
   | { kind: "timeout"; id: number };
+
+const QUICK_COMMANDS = [
+  { labelKey: "chat.suggestionArchitecture", hint: "01" },
+  { labelKey: "chat.suggestionLoop", hint: "02" },
+  { labelKey: "chat.suggestionTests", hint: "03" },
+  { labelKey: "chat.suggestionMemory", hint: "04" },
+] as const;
 
 export function ChatPanel() {
   const messages = useAppStore((state) => state.messages);
@@ -189,46 +195,47 @@ export function ChatPanel() {
 
   return (
     <div className="relative flex h-full min-w-0 flex-col">
-      {/* Chat Header */}
-      <header className="flex min-h-14 items-center justify-end gap-2 border-b border-border-primary bg-surface-secondary/50 px-3 py-2 backdrop-blur-sm sm:justify-between sm:px-6 sm:py-3">
-        <div className="hidden min-w-0 items-center gap-2 sm:flex sm:gap-3">
-          <ClawMark size={22} />
-          <h1 className="shrink-0 whitespace-nowrap text-lg font-semibold">{t("nav.chat")}</h1>
-          <span className="hidden whitespace-nowrap rounded-full border border-border-primary bg-surface-tertiary px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.12em] text-text-muted sm:inline">
-            {t("chat.messages", { count: messages.length })}
-          </span>
+      <header className="page-head bg-surface-primary">
+        <div className="min-w-0">
+          <p className="page-eyebrow">{t("chat.runtimeWorkspace")}</p>
+          <div className="mt-0.5 flex min-w-0 items-baseline gap-3">
+            <h1 className="ui-title shrink-0 whitespace-nowrap">{t("nav.chat")}</h1>
+            <span className="whitespace-nowrap font-mono text-[10px] uppercase tracking-[0.06em] text-text-muted">
+              {t("chat.messages", { count: messages.length })}
+            </span>
+          </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-none items-center gap-1.5">
           <button
             ref={modelTriggerRef}
             onClick={toggleModelSelector}
-            className="motion-press min-h-11 max-w-36 truncate rounded-lg bg-surface-tertiary px-3 py-1.5 font-mono text-sm transition-colors hover:bg-surface-hover sm:max-w-64"
+            className="model-trigger"
             aria-haspopup="dialog"
             aria-expanded={showModelSelector}
             aria-controls="model-selector-dialog"
           >
-            {currentModel ?? t("common.unavailable")}
+            <span className="ui-label hidden sm:inline">{t("rail.model")}</span>
+            <span className="min-w-0 truncate text-text-primary">{currentModel ?? t("common.unavailable")}</span>
+            <ChevronDown className="h-3.5 w-3.5 flex-none text-text-muted" aria-hidden="true" />
           </button>
           <button
             onClick={handleClear}
             disabled={messages.length === 0}
-            className="motion-press inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-red-400/10 hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-40"
+            className="ui-icon-btn min-h-11 min-w-11 text-text-muted hover:text-danger-500"
             title={t("chat.clear")}
             aria-label={t("chat.clear")}
           >
-            <Trash2 className="w-4 h-4" />
+            <Trash2 className="w-4 h-4" aria-hidden="true" />
           </button>
         </div>
       </header>
 
-      {/* Model Selector Dropdown */}
       {showModelSelector && (
         <ModelSelector onClose={closeModelSelector} />
       )}
 
       <div className="sr-only" role="status" aria-live="polite">{clearStatus}</div>
 
-      {/* Messages Area */}
       <div
         ref={messagesScrollRef}
         id="chat-messages"
@@ -236,9 +243,9 @@ export function ChatPanel() {
         onScroll={handleMessagesScroll}
         tabIndex={-1}
         aria-label={t("chat.messageHistory")}
-        className="panel-scroll min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6"
+        className="panel-scroll min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6 sm:py-6"
       >
-        <div className="mx-auto flex min-h-full w-full max-w-5xl flex-col space-y-4">
+        <div className="mx-auto flex min-h-full w-full max-w-[46rem] flex-col gap-2">
           {messages.length === 0 ? (
             <EmptyState onSuggestion={sendMessage} />
           ) : (
@@ -255,15 +262,16 @@ export function ChatPanel() {
                   type="button"
                   onClick={handleShowEarlier}
                   aria-controls="chat-messages"
-                  className="motion-press min-h-11 self-center rounded-lg border border-border-primary px-4 py-2 text-sm text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400"
+                  className="ui-btn ui-btn-secondary min-h-11 self-center text-xs"
                 >
                   {t("chat.showEarlier")}
                 </button>
               )}
-              {messages.slice(renderedStartIndex).map((msg) => (
+              {messages.slice(renderedStartIndex).map((msg, offset) => (
                 <MessageBubble
                   key={msg.id}
                   message={msg}
+                  index={renderedStartIndex + offset + 1}
                   isStreaming={isLoading && msg.role === "assistant" && msg.id === streamingMessageId}
                 />
               ))}
@@ -274,7 +282,6 @@ export function ChatPanel() {
         </div>
       </div>
 
-      {/* Input Area */}
       <div className="flex-none">
         <ChatInput onSend={sendMessage} isLoading={isLoading} />
       </div>
@@ -285,31 +292,31 @@ export function ChatPanel() {
 function EmptyState({ onSuggestion }: { onSuggestion: (content: string) => Promise<boolean> }) {
   const { t } = useI18n();
   return (
-    <div className="flex min-h-full flex-col items-center justify-center py-6 text-center">
-      <div className="brand-hero-mark mb-4 flex h-16 w-16 items-center justify-center rounded-[1.35rem] sm:mb-6 sm:h-20 sm:w-20">
-        <ClawMark size={42} />
+    <div className="mx-auto flex min-h-full w-full max-w-[40rem] flex-col justify-center py-8">
+      <div className="relative border-t border-border-primary pt-5">
+        <span className="gate-ticks absolute -top-[3px] left-0 text-claw-500" aria-hidden="true" />
+        <h2 className="text-[2rem] font-semibold leading-[2.5rem] tracking-[-0.025em] text-text-primary">Claw Kernel</h2>
+        <p className="mt-3 max-w-[52ch] text-sm leading-6 text-text-secondary">
+          {t("chat.description")}
+        </p>
       </div>
-      <p className="mb-2 font-mono text-[10px] font-semibold uppercase tracking-[0.24em] text-accent-cyan">{t("chat.runtimeWorkspace")}</p>
-      <h2 className="mb-2 text-2xl font-bold tracking-tight">Claw Kernel</h2>
-      <p className="mb-8 max-w-xl text-balance text-text-secondary">
-        {t("chat.description")}
-      </p>
-      <div className="grid w-full max-w-2xl grid-cols-1 gap-3 lg:grid-cols-2">
-        {[
-          { label: t("chat.suggestionArchitecture"), icon: Code2 },
-          { label: t("chat.suggestionLoop"), icon: GitBranch },
-          { label: t("chat.suggestionTests"), icon: TestTube2 },
-          { label: t("chat.suggestionMemory"), icon: Database },
-        ].map(({ label, icon: Icon }) => (
+      <div className="mt-8 w-full">
+        {QUICK_COMMANDS.map(({ labelKey, hint }) => (
           <button
-            key={label}
-            onClick={() => onSuggestion(label)}
-            className="suggestion-card surface-card motion-surface flex min-h-11 items-center gap-3 px-4 py-3 text-left text-sm hover:bg-surface-hover"
+            key={labelKey}
+            onClick={() => onSuggestion(t(labelKey))}
+            className="command-row group motion-press"
           >
-            <span className="suggestion-icon" aria-hidden="true"><Icon className="h-4 w-4" /></span>
-            <span>{label}</span>
+            <span className="command-index" aria-hidden="true">{hint}</span>
+            <span className="min-w-0 flex-1 text-sm">{t(labelKey)}</span>
+            <ArrowUpRight className="command-arrow h-3.5 w-3.5 flex-none text-text-muted" aria-hidden="true" />
           </button>
         ))}
+      </div>
+      <div className="mt-6 flex flex-wrap items-center gap-x-5 gap-y-1 font-mono text-[10px] uppercase tracking-[0.06em] text-text-muted">
+        <span>{t("rail.ready")}</span>
+        <span className="status-sep">/</span>
+        <span>{t("rail.bridge")}: {isTauriRuntimeAvailable() ? t("rail.desktop") : t("rail.preview")}</span>
       </div>
     </div>
   );
@@ -318,19 +325,9 @@ function EmptyState({ onSuggestion }: { onSuggestion: (content: string) => Promi
 function TypingIndicator() {
   const { t } = useI18n();
   return (
-    <div className="flex items-center gap-3 px-4 py-3" role="status" aria-label={t("chat.responding")}>
-      <div className="w-8 h-8 rounded-lg bg-claw-600/20 flex items-center justify-center">
-        <ClawMark size={17} className="animate-pulse motion-reduce:animate-none" />
-      </div>
-      <div className="flex gap-1">
-        {[0, 1, 2].map((i) => (
-          <div
-            key={i}
-            className="w-2 h-2 bg-claw-400 rounded-full animate-typing motion-reduce:animate-none"
-            style={{ animationDelay: `${i * 0.2}s` }}
-          />
-        ))}
-      </div>
+    <div className="flex items-center gap-3 py-2" role="status" aria-label={t("chat.responding")}>
+      <span className="gate-ticks text-claw-500" aria-hidden="true" />
+      <span className="text-xs text-text-secondary">{t("chat.responding")}</span>
     </div>
   );
 }

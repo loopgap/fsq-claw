@@ -5,11 +5,10 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { isTauriRuntimeAvailable, useAppStore } from "./store/appStore";
 import { useKeyboard } from "./hooks/useKeyboard";
 import { AlertTriangle, Menu, PanelRight } from "lucide-react";
-import { NAV_ITEMS } from "./navigation";
-import { ClawMark } from "./components/BrandMark";
+import { NAV_ITEMS, NAV_SECTIONS } from "./navigation";
 import { WorkspaceRail } from "./components/WorkspaceRail";
-import { workspacePathLabel } from "./components/workspace/WorkspacePath";
 import { I18nProvider, useI18n } from "./i18n";
+
 
 const AgentsPanel = lazy(() =>
   import("./components/agents/AgentsPanel").then((module) => ({ default: module.AgentsPanel })),
@@ -49,12 +48,13 @@ export default function App() {
 
 function AppShell() {
   const activePanel = useAppStore((state) => state.activePanel);
+  const currentModel = useAppStore((state) => state.currentModel);
+  const messageCount = useAppStore((state) => state.messages.length);
   const isDarkMode = useAppStore((state) => state.isDarkMode);
   const loadConfig = useAppStore((state) => state.loadConfig);
   const initializeRuntimeEvents = useAppStore((state) => state.initializeRuntimeEvents);
   const mobileNavOpen = useAppStore((state) => state.mobileNavOpen);
   const setMobileNavOpen = useAppStore((state) => state.setMobileNavOpen);
-  const workspace = useAppStore((state) => state.workspace);
   const { t } = useI18n();
   const mainRef = useRef<HTMLElement>(null);
   const mobileMenuTriggerRef = useRef<HTMLButtonElement>(null);
@@ -68,6 +68,8 @@ function AppShell() {
   const tauriRuntimeAvailable = isTauriRuntimeAvailable();
   const activeNavigation = NAV_ITEMS.find((item) => item.id === activePanel);
   const activeNavigationLabel = activeNavigation ? t(activeNavigation.labelKey) : t("common.workspace");
+  const activeSection = NAV_SECTIONS.find((section) => section.items.some((item) => item.id === activePanel));
+  const activeSectionLabel = activeSection ? t(activeSection.labelKey) : t("common.workspace");
   const openWorkspaceRail = useCallback((trigger: HTMLButtonElement) => {
     workspaceRailTriggerRef.current = trigger;
     setMobileNavOpen(false);
@@ -210,7 +212,7 @@ function AppShell() {
       <a
         href="#main-content"
         data-modal-background
-        className="sr-only z-skip focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:rounded-lg focus:bg-surface-primary focus:px-4 focus:py-3 focus:text-sm focus:text-text-primary focus:shadow-lg"
+        className="sr-only z-skip focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:rounded-md focus:border focus:border-border-secondary focus:bg-surface-primary focus:px-4 focus:py-3 focus:text-sm focus:text-text-primary focus:shadow-lg"
       >
         {t("app.skipToMain")}
       </a>
@@ -220,15 +222,15 @@ function AppShell() {
             role={runtimeEventsStatus === "failed" ? "alert" : "status"}
             aria-live={runtimeEventsStatus === "failed" ? "assertive" : "polite"}
             data-modal-background
-            className="absolute left-3 right-3 top-16 z-40 mx-auto flex max-w-2xl items-center gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 shadow-lg dark:text-amber-200"
+            className="absolute left-3 right-3 top-16 z-40 mx-auto flex max-w-2xl items-center gap-3 rounded-md border border-warning-500/30 bg-surface-secondary px-3 py-2 text-sm text-text-primary"
           >
-            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <AlertTriangle className="h-4 w-4 shrink-0 text-warning-500" aria-hidden="true" />
             <p className="min-w-0 flex-1">
               {runtimeEventsStatus === "retrying" ? t("app.retryingRuntimeEvents") : t("app.runtimeEventsFailed")}
             </p>
             <button
               type="button"
-              className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-lg px-3 font-medium text-amber-900 underline decoration-transparent underline-offset-2 transition hover:decoration-current focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 dark:text-amber-100"
+              className="ui-btn ui-btn-secondary shrink-0"
               onClick={() => setRuntimeEventsRetry((attempt) => attempt + 1)}
               disabled={runtimeEventsStatus === "retrying"}
             >
@@ -239,7 +241,7 @@ function AppShell() {
         {mobileNavOpen && (
           <button
             type="button"
-            className="motion-overlay fixed inset-0 z-scrim bg-black/50 md:hidden"
+            className="motion-overlay fixed inset-0 z-scrim bg-black/45 md:hidden"
             onClick={() => setMobileNavOpen(false)}
             tabIndex={-1}
             aria-label={t("app.dismissNavigation")}
@@ -248,7 +250,7 @@ function AppShell() {
         {workspaceRailOpen && (
           <button
             type="button"
-            className="motion-overlay fixed inset-0 z-scrim bg-black/50 xl:hidden"
+            className="motion-overlay fixed inset-0 z-scrim bg-black/45 xl:hidden"
             onClick={() => closeWorkspaceRail()}
             tabIndex={-1}
             aria-label={t("app.dismissWorkspace")}
@@ -259,7 +261,7 @@ function AppShell() {
           type="button"
           onClick={(event) => openWorkspaceRail(event.currentTarget)}
           data-modal-background
-          className="motion-press workspace-rail-tab fixed right-0 top-1/2 z-rail-tab hidden -translate-y-1/2 items-center justify-center rounded-l-lg border border-r-0 border-border-primary bg-surface-sidebar text-text-secondary shadow-lg hover:bg-surface-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400 md:inline-flex xl:hidden"
+          className="motion-press workspace-rail-tab fixed right-0 top-1/2 z-rail-tab hidden -translate-y-1/2 items-center justify-center rounded-l-md border border-r-0 border-border-primary bg-surface-sidebar text-text-secondary hover:bg-surface-hover hover:text-text-primary md:inline-flex xl:hidden"
           aria-label={t("rail.open")}
           aria-expanded={workspaceRailOpen}
           aria-controls="workspace-context-rail"
@@ -274,33 +276,28 @@ function AppShell() {
           data-modal-background
           tabIndex={-1}
           className="workspace-main flex min-w-0 flex-1 flex-col overflow-hidden focus-visible:outline-none"
-          aria-label={`${activeNavigationLabel} ${t("common.workspace").toLowerCase()}`}
+          aria-label={activeNavigationLabel + " " + t("common.workspace").toLowerCase()}
         >
-          <header className="app-mobile-header flex min-h-14 items-center gap-3 border-b border-border-primary bg-surface-secondary/80 px-3 backdrop-blur-sm md:hidden">
+          <header className="app-mobile-header flex min-h-14 items-center gap-3 border-b border-border-primary bg-surface-secondary/80 px-3 md:hidden">
             <button
               type="button"
               ref={mobileMenuTriggerRef}
               onClick={() => setMobileNavOpen(true)}
-              className="motion-press inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg text-text-secondary hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400"
+              className="ui-icon-btn min-h-11 min-w-11"
               aria-label={t("nav.open")}
               aria-expanded={mobileNavOpen}
               aria-controls="primary-navigation"
             >
               <Menu className="h-5 w-5" aria-hidden="true" />
             </button>
-            <div className="min-w-0">
-              <p className="truncate text-sm font-semibold text-text-primary">
-                {activeNavigation ? t(activeNavigation.labelKey) : t("common.workspace")}
-              </p>
-              <p className="truncate font-mono text-xs text-text-muted" title={workspace?.activeRoot}>
-                {workspace ? workspacePathLabel(workspace.activeRoot) : "Claw Kernel"}
-              </p>
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-mono text-[10px] uppercase tracking-[0.08em] text-text-muted">{activeSectionLabel}</p>
+              <p className="truncate text-sm font-semibold text-text-primary">{activeNavigationLabel}</p>
             </div>
-            <ClawMark size={22} className="ml-auto" />
             <button
               type="button"
               onClick={(event) => openWorkspaceRail(event.currentTarget)}
-              className="motion-press inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg text-text-secondary hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400"
+              className="ui-icon-btn min-h-11 min-w-11"
               aria-label={t("rail.open")}
               aria-expanded={workspaceRailOpen}
               aria-controls="workspace-context-rail"
@@ -309,19 +306,42 @@ function AppShell() {
               <PanelRight className="h-5 w-5" aria-hidden="true" />
             </button>
           </header>
+          <div className="app-statusbar hidden md:flex" data-modal-background>
+            <div className="status-breadcrumb">
+              <span className="status-brand">CLAW</span>
+              <span className="status-sep">/</span>
+              <span className="truncate">{activeSectionLabel}</span>
+              <span className="status-sep">/</span>
+              <span className="status-current">{activeNavigationLabel}</span>
+            </div>
+            <div className="status-metrics">
+              <span className="status-metric">
+                <span className={"status-dot " + (tauriRuntimeAvailable ? "status-dot-success" : "status-dot-warning")} aria-hidden="true" />
+                {t("rail.bridge")}
+                <b>{tauriRuntimeAvailable ? t("rail.desktop") : t("rail.preview")}</b>
+              </span>
+              <span className="status-metric status-metric-optional" title={currentModel ?? t("common.unavailable")}>
+                {t("rail.model")}
+                <b className="max-w-40 truncate">{currentModel ?? "—"}</b>
+              </span>
+              <span className="status-metric">
+                {t("rail.messages")}
+                <b>{messageCount}</b>
+              </span>
+            </div>
+          </div>
           <div className="workspace-viewport">
             <Suspense
               fallback={
                 <div
                   role="status"
                   aria-label={t("app.loadingWorkspace")}
-                  className="flex h-full flex-1 items-center justify-center gap-3 px-4 text-sm text-text-secondary"
+                  className="flex h-full flex-1 flex-col gap-3 px-6 py-8"
                 >
-                  <span
-                    aria-hidden="true"
-                    className="h-5 w-5 animate-spin rounded-full border-2 border-border-secondary border-t-claw-500 motion-reduce:animate-none"
-                  />
-                  {t("app.loadingWorkspace")}…
+                  <span className="ui-skeleton block h-4 w-40" />
+                  <span className="ui-skeleton block h-3 w-64" />
+                  <span className="ui-skeleton mt-4 block h-24 w-full max-w-3xl" />
+                  <span className="sr-only">{t("app.loadingWorkspace")}…</span>
                 </div>
               }
             >

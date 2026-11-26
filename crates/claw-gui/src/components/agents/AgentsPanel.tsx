@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { Archive, Bot, Pause, Play, Plus, Send } from "lucide-react";
+import { Archive, Pause, Play, Plus } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { isTauriRuntimeAvailable, useAppStore } from "@/store/appStore";
 import type { ToolInfo } from "@/store/appStore";
@@ -8,8 +8,20 @@ import type { AgentToolProfile } from "@/types/api";
 import { useI18n } from "@/i18n";
 import { AgentTree } from "./AgentTree";
 import { AgentCard } from "./AgentCard";
+import { StateNotice } from "@/components/ui/StateNotice";
+import { RuntimeUnavailableState } from "@/components/ui/RuntimeUnavailableState";
 
 type AgentAction = "create" | "status" | "archive";
+
+const statusText: Record<string, string> = {
+  running: "text-success-500",
+  waiting: "text-warning-500",
+  paused: "text-text-muted",
+  archived: "text-text-muted",
+  completed: "text-claw-500",
+  failed: "text-danger-500",
+  idle: "text-text-muted",
+};
 
 export function AgentsPanel() {
   const agents = useAppStore((state) => state.agents);
@@ -213,6 +225,35 @@ export function AgentsPanel() {
     }
   };
 
+  if (unavailable && agents.length === 0) {
+    return (
+      <section aria-label={t("panel.agentWorkspace")} className="flex h-full min-w-0 flex-col overflow-hidden">
+        <header className="page-head">
+          <div className="min-w-0">
+            <p className="page-eyebrow">{t("nav.workspace")}</p>
+            <h1 className="ui-title mt-0.5">{t("panel.agents")}</h1>
+          </div>
+        </header>
+        <RuntimeUnavailableState
+          tone={agentsStatus === "error" ? "danger" : "warning"}
+          code={agentsStatus === "error" ? "Error" : "Unavailable"}
+          heading={t("panel.agentUnavailable")}
+          description={t("panel.openDesktopAgents")}
+          meta={agentsError ?? undefined}
+          action={agentsStatus === "error" ? (
+            <button
+              type="button"
+              onClick={() => void loadAgents().catch(() => undefined)}
+              className="ui-btn ui-btn-danger min-h-11 px-3 text-xs"
+            >
+              {t("common.retry")}
+            </button>
+          ) : undefined}
+        />
+      </section>
+    );
+  }
+
   return (
     <section
       aria-label={t("panel.agentWorkspace")}
@@ -222,14 +263,12 @@ export function AgentsPanel() {
       <nav
         aria-label={t("panel.agentRegistry")}
         aria-busy={agentAction === "create"}
-        className="flex max-h-[45%] w-full shrink-0 flex-col border-b border-border-primary lg:max-h-none lg:w-72 lg:border-b-0 lg:border-r"
+        className="flex max-h-[45%] w-full shrink-0 flex-col border-b border-border-primary bg-surface-sidebar lg:max-h-none lg:w-72 lg:border-b-0 lg:border-r"
       >
-        <div className="shrink-0 border-b border-border-primary p-4">
-          <div className="mb-2 flex items-center justify-between gap-3">
-            <h1 className="flex items-center gap-2 text-lg font-semibold">
-              <Bot className="h-5 w-5 text-claw-400" />
-              {t("panel.agents")}
-            </h1>
+        <div className="shrink-0 border-b border-border-primary px-3 py-3">
+          <p className="page-eyebrow">{t("nav.workspace")}</p>
+          <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+            <h1 className="text-xl font-semibold tracking-[-0.02em] text-text-primary">{t("panel.agents")}</h1>
             {!unavailable && (
               <button
                 type="button"
@@ -237,14 +276,14 @@ export function AgentsPanel() {
                 aria-controls="create-agent-form"
                 disabled={agentAction !== null}
                 onClick={() => setShowCreate((visible) => !visible)}
-                className="flex min-h-11 items-center gap-2 rounded-lg bg-claw-600 px-3 py-2 text-sm text-white transition-colors hover:bg-claw-500 disabled:cursor-not-allowed disabled:opacity-50"
+                className="ui-btn ui-btn-primary min-h-11 px-3 text-xs"
               >
-                <Plus className="h-4 w-4" />
+                <Plus className="h-4 w-4" aria-hidden="true" />
                 {t("panel.newAgent")}
               </button>
             )}
           </div>
-          <p className="text-xs text-text-muted">
+          <p className="ui-label mt-1">
             {agentsStatus === "loading"
               ? t("common.loading")
               : unavailable
@@ -254,19 +293,23 @@ export function AgentsPanel() {
         </div>
 
         {unavailable ? (
-          <div className="m-3 rounded-xl border border-warning-500/30 bg-warning-500/10 p-4 text-sm text-text-secondary" role={agentsStatus === "error" ? "alert" : "status"}>
-            <p className="font-medium text-warning-500">{t("panel.agentUnavailable")}</p>
-            <p className="mt-1">{t("panel.openDesktopAgents")}</p>
-            {agentsError && <p className="mt-2 break-words text-xs text-text-muted">{agentsError}</p>}
-            {agentsStatus === "error" && (
-              <button
-                type="button"
-                onClick={() => void loadAgents().catch(() => undefined)}
-                className="motion-press mt-3 min-h-11 rounded-lg border border-warning-500/40 px-3 text-xs font-medium text-warning-500 hover:bg-warning-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400"
-              >
-                {t("common.retry")}
-              </button>
-            )}
+          <div className="m-3">
+            <StateNotice
+              tone={agentsStatus === "error" ? "danger" : "warning"}
+              code={agentsStatus === "error" ? "Error" : "Unavailable"}
+              title={t("panel.agentUnavailable")}
+              description={t("panel.openDesktopAgents")}
+              meta={agentsError ?? undefined}
+              action={agentsStatus === "error" ? (
+                <button
+                  type="button"
+                  onClick={() => void loadAgents().catch(() => undefined)}
+                  className="ui-btn ui-btn-danger min-h-11 px-3 text-xs"
+                >
+                  {t("common.retry")}
+                </button>
+              ) : undefined}
+            />
           </div>
         ) : showCreate && (
           <form
@@ -279,7 +322,7 @@ export function AgentsPanel() {
             }}
           >
             <div>
-              <label htmlFor="agent-name" className="mb-1 block text-sm text-text-secondary">
+              <label htmlFor="agent-name" className="ui-label mb-1 block">
                 {t("panel.agentName")}
               </label>
               <input
@@ -287,14 +330,14 @@ export function AgentsPanel() {
                 required
                 value={newName}
                 onChange={(event) => setNewName(event.target.value)}
-                className="min-h-11 w-full rounded-lg border border-border-primary bg-surface-tertiary px-3 py-2 text-sm"
+                className="ui-field"
               />
             </div>
             <div className="flex gap-2">
               <button
                 type="submit"
                 disabled={agentAction !== null}
-                className="min-h-11 flex-1 rounded-lg bg-claw-600 px-3 py-2 text-sm text-white transition-colors hover:bg-claw-500 disabled:cursor-not-allowed disabled:opacity-50"
+                className="ui-btn ui-btn-primary min-h-11 flex-1 px-3 text-sm"
               >
                 {t("panel.createAgent")}
               </button>
@@ -302,7 +345,7 @@ export function AgentsPanel() {
                 type="button"
                 disabled={agentAction !== null}
                 onClick={() => setShowCreate(false)}
-                className="min-h-11 rounded-lg border border-border-primary px-3 py-2 text-sm transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                className="ui-btn ui-btn-secondary min-h-11 px-3 text-sm"
               >
                 {t("panel.cancel")}
               </button>
@@ -313,9 +356,14 @@ export function AgentsPanel() {
         {!unavailable && (
           <div className="min-h-0 flex-1 overflow-y-auto p-2">
             {agentsStatus === "loading" && agents.length === 0 ? (
-              <p className="px-3 py-6 text-center text-sm text-text-muted" role="status">{t("common.loading")}</p>
+              <div role="status" className="ui-empty">
+                <span aria-hidden="true" className="ui-skeleton block h-2 w-24" />
+                <span className="text-sm">{t("common.loading")}</span>
+              </div>
             ) : agents.length === 0 ? (
-              <p className="px-3 py-6 text-center text-sm text-text-muted">{t("panel.noAgents")}</p>
+              <div className="ui-empty">
+                <p className="text-sm">{t("panel.noAgents")}</p>
+              </div>
             ) : (
               agents.map((agent) => <AgentCard key={agent.id} agent={agent} />)
             )}
@@ -329,17 +377,21 @@ export function AgentsPanel() {
         className="min-h-0 min-w-0 flex-1 overflow-y-auto"
       >
         {agentActionError && (
-          <div className="m-4 break-words rounded-xl border border-danger-500/30 bg-danger-500/10 p-3 text-sm text-danger-500 sm:m-6" role="alert">
+          <div className="m-4 border border-danger-500/30 bg-danger-500/10 p-3 text-sm text-danger-500 sm:m-6" role="alert">
             {t("panel.agentActionFailed")}: {agentActionError}
           </div>
         )}
         {selected ? (
           <>
-            <header className="flex flex-wrap items-start justify-between gap-3 border-b border-border-primary p-4 sm:p-6">
+            <header className="flex flex-wrap items-start justify-between gap-3 border-b border-border-primary px-4 py-3 sm:px-6">
               <div className="min-w-0">
-                <h2 className="break-words text-xl font-semibold">{selected.name}</h2>
-                <span className="mt-2 inline-flex rounded bg-surface-tertiary px-2 py-1 text-xs capitalize text-text-secondary">
-                  {selected.status}
+                <h2 className="break-words text-lg font-semibold text-text-primary">{selected.name}</h2>
+                <span className="ui-state mt-1 text-text-secondary">
+                  <span
+                    aria-hidden="true"
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full bg-current ${statusText[selected.status] ?? "text-text-muted"}`}
+                  />
+                  <span className="capitalize">{selected.status}</span>
                 </span>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -348,7 +400,7 @@ export function AgentsPanel() {
                     type="button"
                     disabled={agentAction !== null}
                     onClick={() => void handleStatusChange("paused")}
-                    className="flex min-h-11 items-center gap-2 rounded-lg border border-warning-500/40 px-3 py-2 text-sm text-warning-500 transition-colors hover:bg-warning-500/10 disabled:cursor-not-allowed disabled:opacity-50 dark:text-warning-300"
+                    className="ui-btn min-h-11 border border-warning-500/30 px-3 text-sm text-warning-500 hover:bg-warning-500/10"
                   >
                     <Pause className="h-4 w-4" aria-hidden="true" />
                     {t("panel.pauseAgent")}
@@ -358,7 +410,7 @@ export function AgentsPanel() {
                     type="button"
                     disabled={agentAction !== null}
                     onClick={() => void handleStatusChange("running")}
-                    className="flex min-h-11 items-center gap-2 rounded-lg border border-success-500/40 px-3 py-2 text-sm text-success-500 transition-colors hover:bg-success-500/10 disabled:cursor-not-allowed disabled:opacity-50 dark:text-success-300"
+                    className="ui-btn ui-btn-secondary min-h-11 px-3 text-sm text-success-500"
                   >
                     <Play className="h-4 w-4" aria-hidden="true" />
                     {t("panel.resumeAgent")}
@@ -369,7 +421,7 @@ export function AgentsPanel() {
                     type="button"
                     disabled={agentAction !== null}
                     onClick={() => void handleStatusChange("archived")}
-                    className="flex min-h-11 items-center gap-2 rounded-lg border border-danger-500/30 px-3 py-2 text-sm text-danger-500 transition-colors hover:bg-danger-500/10 disabled:cursor-not-allowed disabled:opacity-50 dark:text-danger-300"
+                    className="ui-btn min-h-11 border border-danger-500/30 px-3 text-sm text-danger-500 hover:bg-danger-500/10"
                   >
                     <Archive className="h-4 w-4" aria-hidden="true" />
                     {t("panel.archiveAgent")}
@@ -378,24 +430,24 @@ export function AgentsPanel() {
               </div>
             </header>
 
-            <dl className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 sm:p-6">
-              <div className="rounded-lg bg-surface-tertiary p-3">
-                <dt className="mb-1 text-xs text-text-muted">{t("panel.model")}</dt>
-                <dd className="break-words font-mono text-sm">{selected.model}</dd>
+            <dl className="meter-band agent-meter m-4 sm:m-6">
+              <div className="meter-cell">
+                <dt className="ui-label">{t("panel.model")}</dt>
+                <dd className="mt-1 break-words font-mono text-sm text-text-primary">{selected.model}</dd>
               </div>
-              <div className="rounded-lg bg-surface-tertiary p-3">
-                <dt className="mb-1 text-xs text-text-muted">{t("panel.steps")}</dt>
-                <dd className="font-mono text-sm tabular-nums">
+              <div className="meter-cell">
+                <dt className="ui-label">{t("panel.steps")}</dt>
+                <dd className="mt-1 font-mono text-sm tabular-nums text-text-primary">
                   {selected.metricsAvailable === false ? t("common.unavailable") : selected.stepsCompleted}
                 </dd>
               </div>
-              <div className="rounded-lg bg-surface-tertiary p-3">
-                <dt className="mb-1 text-xs text-text-muted">{t("panel.context")}</dt>
+              <div className="meter-cell">
+                <dt className="ui-label">{t("panel.context")}</dt>
                 {selected.metricsAvailable === false ? (
-                  <dd className="text-sm text-text-muted">{t("common.unavailable")}</dd>
+                  <dd className="mt-1 text-sm text-text-muted">{t("common.unavailable")}</dd>
                 ) : (
                   <>
-                    <dd className="font-mono text-sm tabular-nums">
+                    <dd className="mt-1 whitespace-nowrap font-mono text-[13px] tabular-nums text-text-primary">
                       {selected.contextTokens.toLocaleString()} / {selected.maxContextTokens.toLocaleString()}
                     </dd>
                     <div
@@ -404,26 +456,22 @@ export function AgentsPanel() {
                       aria-valuemin={0}
                       aria-valuemax={100}
                       aria-valuenow={Math.round(contextUsage)}
-                      className="mt-2 h-1.5 overflow-hidden rounded bg-surface-primary"
+                      className="mt-2 h-1 w-full overflow-hidden rounded bg-surface-inset text-claw-500"
                     >
-                      <div
-                        className="h-full rounded bg-claw-500"
-                        style={{ width: `${contextUsage}%` }}
-                      />
+                      <div className="h-full bg-current" style={{ width: `${contextUsage}%` }} />
                     </div>
                   </>
                 )}
               </div>
-              <div className="rounded-lg bg-surface-tertiary p-3">
-                <dt className="mb-1 text-xs text-text-muted">{t("panel.currentTask")}</dt>
-                <dd className="break-words text-sm">{selected.currentTask || t("panel.idle")}</dd>
+              <div className="meter-cell">
+                <dt className="ui-label">{t("panel.currentTask")}</dt>
+                <dd className="mt-1 break-words text-sm text-text-primary">{selected.currentTask || t("panel.idle")}</dd>
               </div>
             </dl>
 
-            <section className="border-t border-border-primary p-4 sm:p-6" aria-labelledby="agent-dispatch-title">
+            <section className="border-t border-border-primary px-4 py-4 sm:px-6" aria-labelledby="agent-dispatch-title">
               <div className="mb-3 min-w-0">
-                <h3 id="agent-dispatch-title" className="flex items-center gap-2 text-sm font-semibold text-text-primary">
-                  <Send className="h-4 w-4 text-claw-400" aria-hidden="true" />
+                <h3 id="agent-dispatch-title" className="ui-label">
                   {t("panel.dispatchTask")}
                 </h3>
                 <p className="mt-1 max-w-2xl text-sm leading-6 text-text-secondary">
@@ -435,7 +483,7 @@ export function AgentsPanel() {
                 onChange={(event) => setDispatchText(event.target.value)}
                 placeholder={t("panel.dispatchTaskPlaceholder")}
                 disabled={selected.status !== "running" || dispatching}
-                className="min-h-24 w-full resize-y rounded-lg border border-border-primary bg-surface-tertiary px-3 py-2.5 text-sm outline-none transition focus-visible:ring-2 focus-visible:ring-claw-400 disabled:cursor-not-allowed disabled:opacity-60"
+                className="ui-field min-h-24 resize-y font-mono text-sm"
                 aria-label={t("panel.dispatchTask")}
               />
               <div className="mt-3 flex flex-wrap items-center gap-3">
@@ -443,7 +491,7 @@ export function AgentsPanel() {
                   type="button"
                   onClick={() => void handleDispatch()}
                   disabled={!dispatchText.trim() || dispatching || selected.status !== "running"}
-                  className="min-h-11 rounded-lg bg-claw-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-claw-500 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="ui-btn ui-btn-primary min-h-11 px-4 text-sm"
                 >
                   {dispatching ? t("panel.dispatchingTask") : t("panel.dispatchTask")}
                 </button>
@@ -452,10 +500,10 @@ export function AgentsPanel() {
               {dispatchError && <p className="mt-2 break-words text-xs text-danger-500" role="alert">{t("panel.dispatchTaskFailed")}: {dispatchError}</p>}
             </section>
 
-            <section className="border-t border-border-primary p-4 sm:p-6" aria-labelledby="agent-tool-profile-title">
-              <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+            <section className="border-t border-border-primary px-4 py-4 sm:px-6" aria-labelledby="agent-tool-profile-title">
+              <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <h3 id="agent-tool-profile-title" className="text-sm font-semibold text-text-primary">
+                  <h3 id="agent-tool-profile-title" className="ui-label">
                     {t("panel.toolProfile")}
                   </h3>
                   <p className="mt-1 max-w-2xl text-sm leading-6 text-text-secondary">
@@ -467,7 +515,7 @@ export function AgentsPanel() {
                     type="button"
                     onClick={() => void saveToolProfile()}
                     disabled={savingToolProfile}
-                    className="min-h-11 rounded-lg bg-claw-600 px-3 py-2 text-sm text-white transition-colors hover:bg-claw-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="ui-btn ui-btn-primary min-h-11 px-3 text-sm"
                   >
                     {savingToolProfile ? t("common.saving") : t("panel.toolProfileSave")}
                   </button>
@@ -475,67 +523,71 @@ export function AgentsPanel() {
               </div>
 
               {toolProfileStatus === "error" && (
-                <div className="mb-3 rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-text-secondary" role="alert">
-                  <p className="font-medium text-red-700 dark:text-red-300">
-                    {toolProfile && toolCatalog.length > 0 ? t("panel.toolProfileSaveFailed") : t("panel.toolProfileLoadFailed")}
-                  </p>
-                  {toolProfileError && <p className="mt-1 break-words text-xs text-text-muted">{toolProfileError}</p>}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (toolProfile && toolCatalog.length > 0) void saveToolProfile();
-                      else void loadToolProfile();
-                    }}
-                    disabled={savingToolProfile}
-                    className="mt-3 min-h-11 rounded-lg border border-red-500/40 px-3 text-xs font-medium text-red-700 transition-colors hover:bg-red-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400 disabled:cursor-not-allowed disabled:opacity-50 dark:text-red-300"
-                  >
-                    {toolProfile && toolCatalog.length > 0 ? t("panel.toolProfileSave") : t("common.retry")}
-                  </button>
+                <div className="mb-3">
+                  <StateNotice
+                    tone="danger"
+                    title={toolProfile && toolCatalog.length > 0 ? t("panel.toolProfileSaveFailed") : t("panel.toolProfileLoadFailed")}
+                    meta={toolProfileError ?? undefined}
+                    action={(
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (toolProfile && toolCatalog.length > 0) void saveToolProfile();
+                          else void loadToolProfile();
+                        }}
+                        disabled={savingToolProfile}
+                        className="ui-btn ui-btn-secondary min-h-11 px-3 text-xs"
+                      >
+                        {toolProfile && toolCatalog.length > 0 ? t("panel.toolProfileSave") : t("common.retry")}
+                      </button>
+                    )}
+                  />
                 </div>
               )}
 
               {toolProfileStatus === "loading" ? (
-                <p className="rounded-xl border border-border-primary bg-surface-tertiary p-4 text-sm text-text-muted" role="status">
-                  {t("panel.toolProfileLoading")}
-                </p>
+                <div role="status" className="ui-empty border border-border-primary bg-surface-secondary">
+                  <span aria-hidden="true" className="ui-skeleton block h-2 w-32" />
+                  <span className="text-sm">{t("panel.toolProfileLoading")}</span>
+                </div>
               ) : toolProfileStatus === "unavailable" ? (
-                <p className="rounded-xl border border-warning-500/30 bg-warning-500/10 p-4 text-sm text-text-secondary" role="status">
-                  {t("panel.toolProfileUnavailable")}
-                </p>
+                <StateNotice tone="warning" title={t("panel.toolProfileUnavailable")} />
               ) : toolProfile && toolCatalog.length > 0 ? (
                 <fieldset disabled={savingToolProfile} aria-busy={savingToolProfile ? "true" : "false"}>
                   <legend className="sr-only">{t("panel.toolProfile")}</legend>
-                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-text-muted">
-                    <span>{t("panel.toolsVisibleCount", { visible: visibleToolNames.size, total: toolCatalog.length })}</span>
-                    <span className="inline-flex items-center gap-1.5 rounded-full border border-border-primary bg-surface-tertiary px-2.5 py-1">
-                      <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <span className="ui-meta">
+                      {t("panel.toolsVisibleCount", { visible: visibleToolNames.size, total: toolCatalog.length })}
+                    </span>
+                    <span className="ui-badge border-border-secondary text-success-500">
+                      <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-current" />
                       {t("panel.coreProtected")}
                     </span>
                   </div>
-                  <div className="grid max-h-72 grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2" role="group" aria-label={t("panel.toolProfile")}>
+                  <div className="ledger max-h-72 overflow-y-auto" role="group" aria-label={t("panel.toolProfile")}>
                     {toolCatalog.map((tool) => (
                       <label
                         key={tool.name}
-                        className="flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border border-border-primary bg-surface-tertiary px-3 py-2.5 transition-colors hover:border-claw-500/50 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-claw-500/70"
+                        className="flex min-h-11 cursor-pointer items-center gap-3 border-b border-border-subtle px-3 py-2 last:border-b-0 hover:bg-surface-hover motion-press has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-claw-500/70"
                         title={tool.description}
                       >
                         <input
                           type="checkbox"
                           checked={visibleToolNames.has(tool.name)}
                           onChange={() => toggleTool(tool.name)}
-                          className="h-5 w-5 shrink-0 accent-claw-600"
+                          className="h-4 w-4 shrink-0 accent-claw-600"
                         />
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-sm font-medium text-text-primary">{tool.name}</span>
-                          <span className="block truncate text-xs text-text-muted">{tool.category}</span>
+                          <span className="block truncate font-mono text-xs text-text-muted">{tool.category}</span>
                         </span>
-                        {tool.requiresConfirmation && <span className="shrink-0 text-xs text-amber-700 dark:text-amber-300">{t("panel.confirm")}</span>}
+                        {tool.requiresConfirmation && <span className="shrink-0 text-xs text-warning-500">{t("panel.confirm")}</span>}
                       </label>
                     ))}
                   </div>
                 </fieldset>
               ) : toolProfile ? (
-                <p className="rounded-xl border border-border-primary bg-surface-tertiary p-4 text-sm text-text-muted" role="status">
+                <p role="status" className="border border-border-primary bg-surface-secondary p-3 text-sm text-text-muted">
                   {t("panel.noTools")}
                 </p>
               ) : null}
@@ -548,15 +600,18 @@ export function AgentsPanel() {
             </section>
 
             {selected.childIds.length > 0 && (
-              <div className="border-t border-border-primary p-4 sm:p-6">
-                <h3 className="mb-3 text-sm font-medium text-text-secondary">{t("panel.agentHierarchy")}</h3>
+              <div className="border-t border-border-primary px-4 py-4 sm:px-6">
+                <h3 className="ui-label mb-2">{t("panel.agentHierarchy")}</h3>
                 <AgentTree agents={agents} rootId={selected.id} />
               </div>
             )}
           </>
         ) : (
-          <div className="flex min-h-full items-center justify-center p-6 text-center text-text-muted">
-            {unavailable ? t("panel.detailsUnavailable") : t("panel.selectAgent")}
+          <div className="flex min-h-full items-center justify-center p-6">
+            <div className="empty-ledger w-full max-w-sm">
+              <span className="empty-ledger-code">{unavailable ? "Unavailable" : "No selection"}</span>
+              <p className="empty-ledger-title">{unavailable ? t("panel.detailsUnavailable") : t("panel.selectAgent")}</p>
+            </div>
           </div>
         )}
       </section>

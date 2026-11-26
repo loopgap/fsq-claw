@@ -299,12 +299,22 @@ export interface ToolExecutionResult {
 }
 
 export interface DiagnosticsReport {
-  status: "healthy" | "warning" | "error";
-  provider_connected: boolean;
-  memory_connected: boolean;
-  config_loaded: boolean;
+  status: "healthy" | "warning";
+  provider_available: boolean | null;
+  memory_available: boolean;
   uptime_seconds: number;
-  metrics: PerformanceMetrics;
+  snapshot_generation?: number;
+  snapshot_fingerprint?: string;
+  captured_at?: string;
+  metrics: Omit<PerformanceMetrics, "uptime_seconds"> | null;
+  log_status?: {
+    directory: string; retention_days: number; cleanup_interval_hours: number; queue_capacity: number;
+    dropped_records: number; last_cleanup?: string | null; last_error?: string | null;
+  };
+  recovery?: {
+    checkpoint: { available_manifests: number; latest_verified: boolean; latest_created_at?: string | null };
+    memory: { available_manifests: number; latest_verified: boolean; latest_created_at?: string | null };
+  } | null;
   issues: string[];
 }
 

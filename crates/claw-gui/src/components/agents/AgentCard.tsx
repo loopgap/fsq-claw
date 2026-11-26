@@ -1,7 +1,8 @@
 import type { AgentState } from "@/store/appStore";
 import { useAppStore } from "@/store/appStore";
 
-const statusColors: Record<AgentState["status"], string> = {
+/** Status colour is carried by the dot only; the label always states the state in text. */
+const statusDot: Record<AgentState["status"], string> = {
   running: "bg-green-600 dark:bg-green-400",
   waiting: "bg-amber-600 dark:bg-amber-400",
   paused: "bg-text-muted",
@@ -20,21 +21,27 @@ export function AgentCard({ agent }: { agent: AgentState }) {
       type="button"
       aria-pressed={selected}
       onClick={() => useAppStore.setState({ selectedAgentId: agent.id })}
-      className={`mb-1 min-h-11 w-full min-w-0 rounded-lg px-3 py-2.5 text-left transition-colors ${
+      className={`relative mb-1 flex min-h-11 w-full min-w-0 flex-col justify-center rounded-lg border px-3 py-2 text-left motion-press focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-claw-500 ${
         selected
-          ? "bg-claw-600/15 text-claw-700 glow-border dark:text-claw-300"
-          : "hover:bg-surface-hover"
+          ? "border-border-secondary bg-surface-tertiary"
+          : "border-transparent hover:border-border-subtle hover:bg-surface-hover"
       }`}
     >
+      {selected && (
+        <span
+          aria-hidden="true"
+          className="gate-ticks absolute left-0 top-1/2 -translate-y-1/2 text-claw-500"
+        />
+      )}
       <span className="flex min-w-0 items-center gap-2">
         <span
           aria-hidden="true"
-          className={`h-2 w-2 shrink-0 rounded-full ${statusColors[agent.status]}`}
+          className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDot[agent.status]}`}
         />
-        <span className="min-w-0 flex-1 truncate text-sm font-medium">{agent.name}</span>
-        <span className="shrink-0 text-xs capitalize text-text-muted">{agent.status}</span>
+        <span className="min-w-0 flex-1 truncate text-sm font-medium text-text-primary">{agent.name}</span>
+        <span className="shrink-0 text-xs text-text-secondary capitalize">{agent.status}</span>
       </span>
-      <span className="mt-1 block truncate text-xs text-text-muted">
+      <span className="mt-0.5 block truncate pl-3.5 font-mono text-xs text-text-muted">
         {agent.currentTask || agent.model}
       </span>
     </button>

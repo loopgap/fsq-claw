@@ -8,23 +8,14 @@ import {
   useAppStore,
 } from "@/store/appStore";
 import { ProviderProjectionCard } from "@/components/provider/ProviderProjectionCard";
+import { StateNotice } from "@/components/ui/StateNotice";
+import { RuntimeUnavailableState } from "@/components/ui/RuntimeUnavailableState";
 import {
-  Settings,
-  Palette,
-  Type,
   Save,
   RotateCcw,
   LoaderCircle,
-  RadioTower,
   AlertTriangle,
   CheckCircle2,
-  Activity,
-  Cpu,
-  Database,
-  FolderTree,
-  ShieldCheck,
-  SlidersHorizontal,
-  Wrench,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
 
@@ -174,94 +165,61 @@ export function SettingsPanel() {
     const isLoadError = loadStatus === "error";
     const isLoading = loadStatus === "loading";
     return (
-      <div className="h-full min-w-0 overflow-y-auto p-4 sm:p-6">
-        <div className="mx-auto max-w-5xl space-y-6">
-          <header>
-            <h1 className="text-2xl font-semibold">{t("settings.title")}</h1>
-            <p className="mt-1 text-sm text-text-muted">{t("settings.description")}</p>
-          </header>
-          <div
-            className={`rounded-xl border p-4 text-sm text-text-secondary ${
-              isLoadError
-                ? "border-danger-500/30 bg-danger-500/10"
-                : isLoading
-                  ? "border-border-primary bg-surface-secondary"
-                  : "border-warning-500/30 bg-warning-500/10"
-            }`}
-            role={isLoadError ? "alert" : "status"}
-            aria-busy={isLoading ? "true" : undefined}
-          >
-            <div className="flex items-start gap-3">
-              {isLoading ? (
-                <LoaderCircle className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-text-secondary motion-reduce:animate-none" aria-hidden="true" />
-              ) : (
-                <AlertTriangle className={`mt-0.5 h-4 w-4 shrink-0 ${isLoadError ? "text-danger-500" : "text-warning-500"}`} aria-hidden="true" />
-              )}
-              <div className="min-w-0 flex-1">
-                <p className={`font-medium ${isLoadError ? "text-danger-500" : isLoading ? "text-text-primary" : "text-warning-500"}`}>
-                  {isLoading ? t("settings.loading") : isLoadError ? t("settings.loadFailed") : t("settings.unavailable")}
-                </p>
-                {isLoadError && <p className="mt-1">{t("settings.loadFailedDescription")}</p>}
-                {loadStatus === "unavailable" && <p className="mt-1">{t("settings.unavailableDescription")}</p>}
-                {loadError && <p className="mt-2 break-words text-xs text-text-muted">{loadError}</p>}
-                {isLoadError && (
-                  <button
-                    type="button"
-                    onClick={() => void loadConfig()}
-                    className="mt-3 inline-flex min-h-11 items-center gap-2 rounded-lg border border-border-primary px-3 text-sm text-text-primary transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400"
-                  >
-                    <RotateCcw className="h-4 w-4" aria-hidden="true" />
-                    {t("common.retry")}
-                  </button>
-                )}
-              </div>
+      <div className="settings-shell flex h-full min-w-0 flex-col overflow-y-auto">
+        <header className="page-head">
+          <div className="min-w-0">
+            <p className="page-eyebrow">{t("nav.system")}</p>
+            <h1 className="ui-title mt-0.5">{t("settings.title")}</h1>
+            <p className="page-description">{t("settings.description")}</p>
+          </div>
+        </header>
+        {isLoading ? (
+          <div className="flex flex-1 items-center justify-center p-4 sm:p-6">
+            <div className="w-full max-w-xl">
+              <StateNotice
+                tone="info"
+                code="Loading"
+                title={t("settings.loading")}
+              />
             </div>
           </div>
-        </div>
+        ) : (
+          <RuntimeUnavailableState
+            tone={isLoadError ? "danger" : "warning"}
+            code={isLoadError ? "Error" : "Unavailable"}
+            heading={isLoadError ? t("settings.loadFailed") : t("settings.unavailable")}
+            description={isLoadError ? t("settings.loadFailedDescription") : t("settings.unavailableDescription")}
+            meta={loadError ?? undefined}
+            action={isLoadError ? (
+              <button
+                type="button"
+                onClick={() => void loadConfig()}
+                className="ui-btn ui-btn-secondary min-h-11"
+              >
+                <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                {t("common.retry")}
+              </button>
+            ) : undefined}
+          />
+        )}
       </div>
     );
   }
 
   return (
     <div className="settings-shell flex h-full min-w-0 flex-col overflow-hidden">
-      {/* Header */}
-      <header className="settings-header flex min-h-16 flex-wrap items-center justify-between gap-3 border-b border-border-primary bg-surface-secondary/50 px-4 py-3 backdrop-blur-sm sm:px-6">
-        <div className="flex min-w-0 items-center gap-3">
-          <Settings className="h-5 w-5 shrink-0 text-claw-400" />
-          <div className="min-w-0">
-            <h1 className="truncate text-lg font-semibold">{t("settings.title")}</h1>
-            <p className="hidden truncate text-xs text-text-muted sm:block">{t("settings.description")}</p>
-          </div>
+      <header className="page-head">
+        <div className="min-w-0">
+          <p className="page-eyebrow">{t("nav.system")}</p>
+          <h1 className="ui-title mt-0.5 truncate">{t("settings.title")}</h1>
+          <p className="page-description hidden sm:block">{t("settings.description")}</p>
         </div>
-        <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
-          {hasChanges && (
-            <button
-              type="button"
-              onClick={() => void saveConfig()}
-              disabled={saveState === "saving" || loadStatus === "loading"}
-              className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-claw-600 px-4 py-2 text-sm text-white transition-colors hover:bg-claw-500 disabled:cursor-wait disabled:opacity-60"
-            >
-              {saveState === "saving" ? <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : <Save className="h-4 w-4" />}
-              {saveState === "saving" ? t("common.saving") : t("common.save")}
-            </button>
-          )}
-          {saveState === "saved" && (
-            <span className="inline-flex min-h-11 max-w-full min-w-0 items-center gap-1 text-xs text-success-500" role="status">
-              <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span className="break-words">{t("common.saved")}</span>
-            </span>
-          )}
-          {saveError && (
-            <span className="inline-flex min-h-11 max-w-full min-w-0 items-center gap-1 text-xs text-danger-500" role="alert" title={saveError}>
-              <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span className="break-words">{t("settings.saveFailed")}</span>
-            </span>
-          )}
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
           <button
             type="button"
             onClick={() => void reloadConfig()}
             disabled={loadStatus === "loading"}
-            className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary disabled:cursor-wait disabled:opacity-60"
+            className="ui-icon-btn shrink-0 disabled:cursor-wait"
             aria-label={t("settings.reload")}
             title={t("settings.reload")}
           >
@@ -270,15 +228,16 @@ export function SettingsPanel() {
         </div>
       </header>
 
-      <div className="panel-scroll min-h-0 flex-1 space-y-6 p-4 sm:p-6">
+      <div className="panel-scroll min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+        <div className="mx-auto max-w-4xl space-y-4">
         {loadStatus === "loading" && (
-          <div className="flex items-center gap-2 rounded-xl border border-border-primary bg-surface-secondary p-4 text-sm text-text-secondary" role="status" aria-busy="true">
+          <div className="flex items-center gap-2 border border-border-primary bg-surface-secondary px-4 py-3 text-sm text-text-secondary" role="status" aria-busy="true">
             <LoaderCircle className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
             {t("settings.loading")}
           </div>
         )}
         {loadStatus === "error" && (
-          <div className="rounded-xl border border-danger-500/30 bg-danger-500/10 p-4 text-sm text-text-secondary" role="alert">
+          <div className="border border-danger-500/30 bg-danger-500/10 px-4 py-3 text-sm text-text-secondary" role="alert">
             <div className="flex items-start gap-3">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-danger-500" aria-hidden="true" />
               <div className="min-w-0 flex-1">
@@ -288,7 +247,7 @@ export function SettingsPanel() {
                 <button
                   type="button"
                   onClick={() => void reloadConfig()}
-                  className="mt-3 inline-flex min-h-11 items-center gap-2 rounded-lg border border-border-primary px-3 text-sm text-text-primary transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400"
+                  className="ui-btn ui-btn-secondary mt-2 min-h-11"
                 >
                   <RotateCcw className="h-4 w-4" aria-hidden="true" />
                   {t("common.retry")}
@@ -297,7 +256,7 @@ export function SettingsPanel() {
             </div>
           </div>
         )}
-        <SettingsSection icon={Cpu} title={t("settings.modelProvider")}>
+        <SettingsSection title={t("settings.modelProvider")}>
           <SelectSetting
             label={t("settings.model")}
             description={t("settings.modelDescription")}
@@ -308,23 +267,23 @@ export function SettingsPanel() {
             ]}
             onChange={(value) => updateConfig({ model: value })}
           />
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border-subtle bg-surface-inset/50 px-3 py-2.5 text-xs text-text-muted">
+          <div className="settings-row flex flex-wrap items-center justify-between gap-3 text-xs text-text-muted">
             <span>{modelsStatus === "loading" ? t("settings.modelsLoading") : modelsStatus === "ready" ? t("settings.modelsReady", { count: availableModels.length }) : t("settings.modelsFallback")}</span>
-            <button type="button" onClick={() => void loadModels()} className="inline-flex min-h-11 items-center gap-2 rounded-lg px-3 text-text-secondary hover:bg-surface-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-cyan">
-              <Activity className="h-4 w-4" aria-hidden="true" />
+            <button type="button" onClick={() => void loadModels()} className="ui-btn min-h-11 px-2 text-xs text-text-secondary">
               {t("settings.refreshModels")}
             </button>
           </div>
-          <ProviderProjectionCard
-            projection={providerProjection}
-            status={providerProjectionStatus}
-            error={providerProjectionError}
-            onRetry={() => void loadProviderProjection()}
-          />
         </SettingsSection>
 
+        <ProviderProjectionCard
+          projection={providerProjection}
+          status={providerProjectionStatus}
+          error={providerProjectionError}
+          onRetry={() => void loadProviderProjection()}
+        />
+
         {/* Workspace */}
-        <SettingsSection icon={FolderTree} title={t("settings.workspace")}>
+        <SettingsSection title={t("settings.workspace")}>
           <SelectSetting
             label={t("settings.activeWorkspace")}
             description={t("settings.activeWorkspaceDescription")}
@@ -332,13 +291,13 @@ export function SettingsPanel() {
             options={(config.managed_workspaces ?? [config.workspace_root ?? "."]).map((root) => ({ value: root, label: root }))}
             onChange={(value) => updateConfig({ workspace_root: value })}
           />
-          <div className="rounded-lg border border-border-subtle bg-surface-inset/50 px-3 py-3 text-xs leading-5 text-text-muted">
+          <div className="settings-row text-xs leading-5 text-text-muted">
             {t("settings.workspaceSaveHint", { count: config.managed_workspaces?.length ?? 0 })}
           </div>
         </SettingsSection>
 
         {/* Appearance */}
-        <SettingsSection icon={Palette} title={t("settings.appearance")}>
+        <SettingsSection title={t("settings.appearance")}>
           <SelectSetting
             label={t("settings.language")}
             description={t("settings.languageDescription")}
@@ -377,7 +336,7 @@ export function SettingsPanel() {
         </SettingsSection>
 
         {/* Chat */}
-        <SettingsSection icon={Type} title={t("settings.chat")}>
+        <SettingsSection title={t("settings.chat")}>
           <ToggleSetting
             label={t("settings.timestamps")}
             description={t("settings.timestampsDescription")}
@@ -398,63 +357,89 @@ export function SettingsPanel() {
           />
         </SettingsSection>
 
-        <SettingsSection icon={SlidersHorizontal} title={t("settings.contextAndMemory")}>
+        <SettingsSection title={t("settings.contextAndMemory")}>
           {/* Without a durable context projection these stay Unavailable; no
               invented token budget or compression policy is shown. */}
           <MetricSetting label={t("settings.contextUsage")} value={context ? `${context.totalTokens.toLocaleString()} / ${context.maxTokens.toLocaleString()} tokens` : t("common.unavailable")} />
           <MetricSetting label={t("settings.autoCompression")} value={context?.autoCompress == null ? t("common.unavailable") : context.autoCompress ? t("settings.enabled") : t("settings.disabled")} />
           <MetricSetting label={t("settings.compressionThreshold")} value={context?.compressionThreshold == null ? t("common.unavailable") : `${Math.round(context.compressionThreshold * 100)}%`} />
-          <button type="button" onClick={() => setActivePanel("context")} className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-border-primary px-3 text-sm text-text-secondary hover:bg-surface-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-cyan">
-            <Database className="h-4 w-4" aria-hidden="true" />
-            {t("settings.openContext")}
-          </button>
+          <div className="settings-row">
+            <button type="button" onClick={() => setActivePanel("context")} className="ui-btn ui-btn-secondary min-h-11 text-sm">
+              {t("settings.openContext")}
+            </button>
+          </div>
         </SettingsSection>
 
-        <SettingsSection icon={ShieldCheck} title={t("settings.toolsAndPermissions")}>
-          <div className="flex items-start gap-3 rounded-lg border border-border-subtle bg-surface-inset/50 px-3 py-3 text-xs leading-5 text-text-muted">
-            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-accent-cyan" aria-hidden="true" />
-            <span>{t("settings.toolsProjectionHint")}</span>
+        <SettingsSection title={t("settings.toolsAndPermissions")}>
+          <div className="settings-row text-xs leading-5 text-text-muted">
+            {t("settings.toolsProjectionHint")}
           </div>
-          <div className="flex flex-wrap gap-2">
-            <button type="button" onClick={() => setActivePanel("tools")} className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-border-primary px-3 text-sm text-text-secondary hover:bg-surface-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-cyan">
-              <Wrench className="h-4 w-4" aria-hidden="true" />
+          <div className="settings-row flex flex-wrap gap-2">
+            <button type="button" onClick={() => setActivePanel("tools")} className="ui-btn ui-btn-secondary min-h-11 text-sm">
               {t("settings.openTools")}
             </button>
-            <button type="button" onClick={() => setActivePanel("debug")} className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-border-primary px-3 text-sm text-text-secondary hover:bg-surface-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-cyan">
-              <Activity className="h-4 w-4" aria-hidden="true" />
+            <button type="button" onClick={() => setActivePanel("debug")} className="ui-btn ui-btn-secondary min-h-11 text-sm">
               {t("settings.openDiagnostics")}
             </button>
           </div>
         </SettingsSection>
 
-        <SettingsSection icon={RadioTower} title={t("settings.runtimeDiagnostics")}>
+        <SettingsSection title={t("settings.runtimeDiagnostics")}>
           <MetricSetting label={t("settings.runtimeState")} value={isTauriRuntimeAvailable() ? t("settings.connected") : t("settings.unavailable")} />
-          <div className="flex items-start gap-3 rounded-lg border border-border-subtle bg-surface-inset/50 px-3 py-3 text-xs leading-5 text-text-muted">
-            <Database className="mt-0.5 h-4 w-4 shrink-0 text-accent-cyan" aria-hidden="true" />
-            <span>{t("settings.runtimeDiagnosticsHint")}</span>
+          <div className="settings-row text-xs leading-5 text-text-muted">
+            {t("settings.runtimeDiagnosticsHint")}
           </div>
         </SettingsSection>
+        </div>
       </div>
+
+      {(hasChanges || saveState === "saved" || saveState === "error") && (
+        <div className="flex min-h-14 flex-wrap items-center justify-between gap-3 border-t border-border-primary bg-surface-secondary px-4 py-2.5 sm:px-6">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            {saveState === "saved" && (
+              <span className="ui-state ui-state-success min-w-0" role="status">
+                <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="break-words">{t("common.saved")}</span>
+              </span>
+            )}
+            {saveError && (
+              <span className="ui-state ui-state-danger min-w-0" role="alert" title={saveError}>
+                <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="break-words">{t("settings.saveFailed")}</span>
+              </span>
+            )}
+          </div>
+          {hasChanges && (
+            <button
+              type="button"
+              onClick={() => void saveConfig()}
+              disabled={saveState === "saving" || loadStatus === "loading"}
+              aria-busy={saveState === "saving"}
+              className="ui-btn ui-btn-primary min-h-11 shrink-0"
+            >
+              {saveState === "saving" ? <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Save className="h-4 w-4" aria-hidden="true" />}
+              {saveState === "saving" ? t("common.saving") : t("common.save")}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }
 
 function SettingsSection({
-  icon: Icon,
   title,
   children,
 }: {
-  icon: typeof Settings;
   title: string;
   children: React.ReactNode;
 }) {
   return (
-    <section className="settings-card glass-panel p-4 sm:p-5">
-      <h2 className="settings-section-title mb-4 flex items-center gap-2 text-sm font-semibold text-text-primary">
-        <Icon className="h-4 w-4 text-accent-cyan" aria-hidden="true" />
-        {title}
-      </h2>
-      <div className="space-y-4">{children}</div>
+    <section className="ui-panel overflow-hidden">
+      <div className="ui-panel-header">
+        <h2 className="settings-section-title text-sm font-semibold text-text-primary">{title}</h2>
+      </div>
+      <div>{children}</div>
     </section>
   );
 }
@@ -473,7 +458,7 @@ function SelectSetting({
   onChange: (value: string) => void;
 }) {
   return (
-    <div className="settings-row motion-surface flex flex-wrap items-center justify-between gap-3">
+    <div className="settings-row flex flex-wrap items-center justify-between gap-3">
       <div className="min-w-0">
         <div className="text-sm font-medium text-text-primary">{label}</div>
         <div className="mt-1 text-xs leading-5 text-text-muted">{description}</div>
@@ -481,7 +466,7 @@ function SelectSetting({
       <select
         value={value}
         onChange={(event) => onChange(event.target.value)}
-        className="settings-select min-h-11 min-w-32 rounded-lg border border-border-primary bg-surface-tertiary px-3 py-2 text-sm text-text-primary"
+        className="ui-field settings-select min-h-11 w-auto min-w-32"
         aria-label={label}
       >
         {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
@@ -503,7 +488,7 @@ function ToggleSetting({
 }) {
   const { t } = useI18n();
   return (
-    <div className="settings-row motion-surface flex items-center justify-between gap-4">
+    <div className="settings-row flex items-center justify-between gap-4">
       <div className="min-w-0">
         <div className="text-sm font-medium text-text-primary">{label}</div>
         <div className="mt-1 text-xs leading-5 text-text-muted">{description}</div>
@@ -515,13 +500,13 @@ function ToggleSetting({
         aria-checked={value}
         aria-label={label}
         title={`${label}: ${value ? t("settings.toggleOn") : t("settings.toggleOff")}`}
-        className={`settings-toggle relative inline-flex min-h-11 min-w-[3.5rem] shrink-0 items-center rounded-full p-1 transition-colors ${
+        className={`settings-toggle relative inline-flex min-h-11 min-w-[3.5rem] shrink-0 items-center rounded-full p-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400 ${
           value ? "bg-claw-600" : "bg-surface-tertiary"
         }`}
       >
         <div
           aria-hidden="true"
-          className={`h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${
+          className={`h-5 w-5 rounded-full bg-surface-primary transition-transform ${
             value ? "translate-x-7" : "translate-x-0"
           }`}
         />
@@ -546,7 +531,7 @@ function RangeSetting({
   onChange: (v: number) => void;
 }) {
   return (
-    <div className="settings-row motion-surface">
+    <div className="settings-row">
       <div className="mb-2 flex items-center justify-between gap-3">
         <div className="min-w-0">
           <div className="text-sm font-medium text-text-primary">{label}</div>
@@ -561,7 +546,7 @@ function RangeSetting({
         max={max}
         value={value}
         onChange={(e) => onChange(Number(e.target.value))}
-        className="settings-range h-2 w-full cursor-pointer appearance-none rounded-full bg-surface-tertiary accent-claw-500"
+        className="settings-range h-1 w-full cursor-pointer appearance-none bg-surface-inset accent-claw-500"
       />
     </div>
   );
@@ -569,7 +554,7 @@ function RangeSetting({
 
 function MetricSetting({ label, value }: { label: string; value: string }) {
   return (
-    <div className="settings-row motion-surface flex items-center justify-between gap-4">
+    <div className="settings-row flex items-center justify-between gap-4">
       <span className="text-sm text-text-secondary">{label}</span>
       <span className="max-w-[60%] truncate font-mono text-xs text-text-primary" title={value}>{value}</span>
     </div>

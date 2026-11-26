@@ -119,11 +119,11 @@ export function ModelSelector({ onClose }: Props) {
       ref={listRef}
       id="model-selector-dialog"
       tabIndex={-1}
-      className="glass-panel absolute left-3 right-3 top-14 z-50 min-w-0 max-w-[calc(100vw-1.5rem)] animate-slide-down p-2 motion-reduce:animate-none sm:left-auto sm:right-6 sm:w-80"
+      className="ui-panel animate-slide-down absolute left-3 right-3 top-14 z-50 min-w-0 max-w-[calc(100vw-1.5rem)] p-1.5 shadow-xl motion-reduce:animate-none sm:left-auto sm:right-5 sm:w-80"
       role="dialog"
       aria-label={t("panel.selectModel")}
     >
-      <div className="text-xs font-medium text-text-muted px-3 py-2">{t("panel.selectModel")}</div>
+      <div className="ui-label px-2.5 py-2">{t("panel.selectModel")}</div>
       {isLoading && (
         <div className="px-3 py-4 text-sm text-text-secondary" role="status" aria-busy="true">
           <p>{t("panel.loadingModels")}</p>
@@ -136,14 +136,14 @@ export function ModelSelector({ onClose }: Props) {
         </div>
       )}
       {hasLoadError && (
-        <div className="border border-red-400/30 bg-red-400/10 px-3 py-4 text-sm text-text-secondary" role="alert">
-          <p className="font-medium text-red-300">{t("panel.modelLoadFailed")}</p>
+        <div className="border border-danger-500/40 bg-danger-500/10 px-3 py-4 text-sm text-text-secondary" role="alert">
+          <p className="font-medium text-danger-500">{t("panel.modelLoadFailed")}</p>
           {modelsError && <p className="mt-1 break-words text-xs text-text-muted">{modelsError}</p>}
         </div>
       )}
       {hasActionError && (
-        <div className="border border-red-400/30 bg-red-400/10 px-3 py-4 text-sm text-text-secondary" role="alert">
-          <p className="font-medium text-red-300">{t("panel.modelChangeFailed")}</p>
+        <div className="border border-danger-500/40 bg-danger-500/10 px-3 py-4 text-sm text-text-secondary" role="alert">
+          <p className="font-medium text-danger-500">{t("panel.modelChangeFailed")}</p>
           <p className="mt-1 break-words text-xs text-text-muted">{actionError}</p>
         </div>
       )}
@@ -163,11 +163,10 @@ export function ModelSelector({ onClose }: Props) {
             type="button"
             disabled={isChanging}
             onClick={() => void handleModelSelection(model)}
-            className={`flex min-h-11 w-full items-center gap-3 rounded-lg px-3 py-2 text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
-              currentModel === model
-                ? "bg-claw-600/20 text-claw-700 dark:text-claw-300"
-                : "hover:bg-surface-hover"
-            }`}
+            className={"flex min-h-11 w-full items-center gap-3 border-l-2 px-3 py-2 text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-60 " +
+              (currentModel === model
+                ? "border-claw-500 bg-surface-tertiary text-text-primary"
+                : "border-transparent hover:bg-surface-hover/60")}
             role="option"
             aria-selected={currentModel === model}
             data-model={model}
@@ -179,9 +178,9 @@ export function ModelSelector({ onClose }: Props) {
             onFocus={() => setActiveIndex(index)}
           >
             <div className="min-w-0 flex-1 text-left">
-              <div className="truncate font-mono" title={model}>{model}</div>
+              <div className="truncate font-mono text-xs" title={model}>{model}</div>
             </div>
-            {currentModel === model && <Check className="h-4 w-4 shrink-0 text-claw-400" />}
+            {currentModel === model && <Check className="h-4 w-4 shrink-0 text-claw-500" aria-hidden="true" />}
           </button>
         ))}
       </div>
@@ -205,7 +204,7 @@ export function ModelSelector({ onClose }: Props) {
             setSelectionError(null);
             void loadModels();
           }}
-          className="mt-1 min-h-11 w-full rounded-lg px-3 py-2 text-left text-sm text-text-secondary transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400 disabled:cursor-not-allowed disabled:opacity-60"
+          className="ui-btn mt-1 min-h-11 w-full justify-start px-3 text-xs"
         >
           {modelsStatus === "error" ? t("common.retry") : t("common.refresh")}
         </button>

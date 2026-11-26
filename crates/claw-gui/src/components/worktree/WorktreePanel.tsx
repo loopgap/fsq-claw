@@ -1,9 +1,10 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { Check, CircleHelp, File, FileCode2, FileCog, FileJson2, FileLock2, FileText, Folder, FolderOpen, GitBranch, RefreshCw, Trash2 } from "lucide-react";
+import { Check, File, FileCode2, FileCog, FileJson2, FileLock2, FileText, Folder, FolderOpen, GitBranch, RefreshCw, Trash2 } from "lucide-react";
 import { isTauriRuntimeAvailable, isWorktreeState, useAppStore, type FileEntry } from "../../store/appStore";
 import { useI18n } from "@/i18n";
 import { WorkspacePath, workspacePathLabel } from "@/components/workspace/WorkspacePath";
+import { StateNotice } from "@/components/ui/StateNotice";
 
 const FILE_RENDER_PAGE_SIZE = 250;
 const WORKTREE_FILE_LIST_ID = "worktree-file-list";
@@ -23,13 +24,15 @@ const FILE_STATUS_COLORS: Record<FileEntry["status"], string> = {
   untracked: "text-text-muted",
   unmodified: "text-text-muted",
 };
-const FILE_STATUS_ICONS: Record<FileEntry["status"], typeof Check> = {
-  modified: FileCog,
-  added: Check,
-  deleted: File,
-  renamed: FileCog,
-  untracked: CircleHelp,
-  unmodified: Check,
+// Git's one-letter status codes are display glyphs derived from the
+// projection, never an inferred state.
+const FILE_STATUS_CHARS: Record<FileEntry["status"], string> = {
+  modified: "M",
+  added: "A",
+  deleted: "D",
+  renamed: "R",
+  untracked: "?",
+  unmodified: "·",
 };
 const FILE_ICONS: Record<string, typeof File> = {
   folder: Folder,
@@ -46,16 +49,22 @@ const FILE_ICONS: Record<string, typeof File> = {
 
 export const WorktreeFileRow = memo(function WorktreeFileRow({ file }: { file: FileEntry }) {
   const FileIcon = FILE_ICONS[file.icon] ?? File;
-  const StatusIcon = FILE_STATUS_ICONS[file.status] ?? CircleHelp;
+  const statusChar = FILE_STATUS_CHARS[file.status] ?? "·";
 
   return (
     <div
-      className="worktree-file-row flex min-w-0 items-center gap-2 px-4 py-2 text-sm"
+      className="worktree-file-row flex min-w-0 items-center gap-2 py-1.5 pr-4"
       style={{ paddingLeft: `${file.depth * 16 + 16}px` }}
     >
-      <FileIcon className="h-4 w-4 shrink-0 text-text-muted" aria-hidden="true" />
-      <StatusIcon className={`h-4 w-4 shrink-0 ${FILE_STATUS_COLORS[file.status] || "text-text-muted"}`} aria-hidden="true" />
-      <span className="min-w-0 flex-1 truncate font-mono text-sm text-text-primary" title={file.name}>{file.name}</span>
+      <FileIcon className="h-3.5 w-3.5 shrink-0 text-text-muted" aria-hidden="true" />
+      <span
+        title={file.status}
+        aria-label={file.status}
+        className={`w-3 shrink-0 text-center font-mono text-[11px] font-medium ${FILE_STATUS_COLORS[file.status] || "text-text-muted"}`}
+      >
+        {statusChar}
+      </span>
+      <span className="min-w-0 flex-1 truncate font-mono text-sm leading-5 text-text-primary" title={file.name}>{file.name}</span>
       <span className="shrink-0 font-mono text-[11px] tabular-nums text-text-muted">{file.isDir ? "" : `${(file.size / 1024).toFixed(1)}K`}</span>
     </div>
   );
@@ -284,10 +293,11 @@ export function WorktreePanel() {
   return (
     <div className="panel-scroll h-full min-w-0 overflow-y-auto p-4 sm:p-6">
       <div className="mx-auto max-w-5xl space-y-6">
-      <header>
+      <header className="flex flex-wrap items-end justify-between gap-3 border-b border-border-primary pb-3">
         <div className="min-w-0">
-          <h2 className="text-2xl font-bold text-text-primary">{t("panel.worktree")}</h2>
-          <p className="mt-1 text-sm text-text-muted">{t("panel.worktreeDescription")}</p>
+          <p className="page-eyebrow">{t("nav.workspace")}</p>
+          <h2 className="ui-title mt-0.5">{t("panel.worktree")}</h2>
+          <p className="page-description">{t("panel.worktreeDescription")}</p>
         </div>
       </header>
 
@@ -325,14 +335,14 @@ export function WorktreePanel() {
                   onChange={(event) => setWorkspaceFilter(event.target.value)}
                   placeholder={t("workspace.filterPlaceholder")}
                   aria-controls={WORKSPACE_ROOT_LIST_ID}
-                  className="min-h-11 w-full rounded-lg border border-border-primary bg-surface-tertiary px-3 text-sm text-text-primary placeholder:text-text-muted"
+                  className="ui-field min-h-11"
                 />
               </div>
             )}
             <div
               ref={workspaceListRef}
               id={WORKSPACE_ROOT_LIST_ID}
-              className="workspace-root-list focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400 focus-visible:ring-offset-2 focus-visible:ring-offset-surface-primary"
+              className="workspace-root-list rounded-none border-0 border-t border-border-primary bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400 focus-visible:ring-offset-2 focus-visible:ring-offset-surface-primary"
               role="list"
               aria-label={t("workspace.rootList")}
               tabIndex={-1}
@@ -414,48 +424,53 @@ export function WorktreePanel() {
       </section>
 
       {showWorktreeNotice ? (
-        <div className="worktree-notice worktree-notice-warning p-4 text-sm text-text-secondary" role={worktreeNoticeIsError ? "alert" : "status"}>
-          <p className="font-medium text-warning-500">
-            {worktreeNoticeIsError ? t("panel.worktreeLoadFailed") : t("panel.worktreeUnavailable")}
-          </p>
-          <p className="mt-1">
-            {worktreeNoticeIsError ? t("panel.worktreeRetryDescription") : t("panel.openDesktopWorktree")}
-          </p>
-          {(worktreeError || !validWorktree) && <p className="mt-2 break-words text-xs text-text-muted">{worktreeError ?? t("panel.worktreeContractError")}</p>}
-          {worktreeNoticeIsError && (
+        <StateNotice
+          tone={worktreeNoticeIsError ? "danger" : "warning"}
+          code={worktreeNoticeIsError ? "Error" : "Unavailable"}
+          title={worktreeNoticeIsError ? t("panel.worktreeLoadFailed") : t("panel.worktreeUnavailable")}
+          description={worktreeNoticeIsError ? t("panel.worktreeRetryDescription") : t("panel.openDesktopWorktree")}
+          meta={worktreeError ?? (!validWorktree ? t("panel.worktreeContractError") : undefined)}
+          action={worktreeNoticeIsError ? (
             <button
               type="button"
               onClick={() => { void refresh().catch(() => undefined); }}
               disabled={isRefreshing}
               aria-busy={isRefreshing}
-              className="worktree-action worktree-action-primary mt-3"
+              className="worktree-action worktree-action-danger"
             >
               <RefreshCw size={14} aria-hidden="true" className={isRefreshing ? "animate-spin motion-reduce:animate-none" : ""} />
               {t("common.retry")}
             </button>
-          )}
-        </div>
+          ) : undefined}
+        />
       ) : validWorktree ? (
         <>
-          <section className="worktree-card p-4 sm:p-5" aria-label={t("panel.branch", { value: worktree.gitStatus.branch })}>
-            <div className="flex flex-wrap items-center gap-2.5">
+          <section className="worktree-card" aria-label={t("panel.branch", { value: worktree.gitStatus.branch })}>
+            <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2.5">
               <span className="flex min-w-0 items-center gap-2 font-mono text-sm text-text-primary">
-                <GitBranch size={15} aria-hidden="true" />
+                <GitBranch size={14} aria-hidden="true" />
                 <span className="truncate" title={worktree.gitStatus.branch}>{t("panel.branch", { value: worktree.gitStatus.branch })}</span>
               </span>
-              {worktree.gitStatus.modified > 0 && <span className="worktree-status-pill worktree-status-warning">{t("panel.modified", { count: worktree.gitStatus.modified })}</span>}
-              {worktree.gitStatus.staged > 0 && <span className="worktree-status-pill worktree-status-success">{t("panel.staged", { count: worktree.gitStatus.staged })}</span>}
-              {worktree.gitStatus.untracked > 0 && <span className="worktree-status-pill worktree-status-muted">{t("panel.untracked", { count: worktree.gitStatus.untracked })}</span>}
-              {worktree.gitStatus.isClean && <span className="worktree-status-pill worktree-status-success">{t("panel.clean")}</span>}
-              {worktree.gitStatus.ahead > 0 && <span className="worktree-status-pill worktree-status-info">{t("panel.ahead", { count: worktree.gitStatus.ahead })}</span>}
-              {worktree.gitStatus.behind > 0 && <span className="worktree-status-pill worktree-status-warning">{t("panel.behind", { count: worktree.gitStatus.behind })}</span>}
+              <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs">
+                {worktree.gitStatus.modified > 0 && <span className="text-warning-500">{t("panel.modified", { count: worktree.gitStatus.modified })}</span>}
+                {worktree.gitStatus.staged > 0 && <span className="text-success-500">{t("panel.staged", { count: worktree.gitStatus.staged })}</span>}
+                {worktree.gitStatus.untracked > 0 && <span className="text-text-muted">{t("panel.untracked", { count: worktree.gitStatus.untracked })}</span>}
+                {worktree.gitStatus.isClean && <span className="text-success-500">{t("panel.clean")}</span>}
+                {worktree.gitStatus.ahead > 0 && <span className="text-accent-cyan">{t("panel.ahead", { count: worktree.gitStatus.ahead })}</span>}
+                {worktree.gitStatus.behind > 0 && <span className="text-warning-500">{t("panel.behind", { count: worktree.gitStatus.behind })}</span>}
+              </div>
             </div>
             {worktree.recentBranches.length > 0 && (
-              <div className="mt-3 flex flex-wrap gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 border-t border-border-subtle px-4 py-2 font-mono text-xs text-text-muted">
                 {worktree.recentBranches.map((b) => (
-                  <span key={b} className={`worktree-branch-pill ${
-                    b === worktree.gitStatus.branch ? "worktree-branch-pill-active" : ""
-                  }`}>{b}</span>
+                  b === worktree.gitStatus.branch ? (
+                    <span key={b} className="inline-flex min-w-0 items-center gap-1.5 text-claw-400">
+                      <span className="gate-ticks" aria-hidden="true" />
+                      <span className="truncate" title={b}>{b}</span>
+                    </span>
+                  ) : (
+                    <span key={b} className="min-w-0 truncate" title={b}>{b}</span>
+                  )
                 ))}
               </div>
             )}

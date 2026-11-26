@@ -40,22 +40,24 @@ class ErrorBoundaryImpl extends Component<ErrorBoundaryProps & {
       <main className="flex min-h-dvh items-center justify-center bg-surface-primary px-6 text-text-primary">
         <section
           role="alert"
-          className="w-full max-w-lg rounded-xl border border-danger-500/40 bg-surface-secondary p-6 shadow-xl"
+          className="w-full max-w-lg border border-danger-500/40 bg-surface-secondary"
         >
-          <div className="flex items-start gap-3">
-            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-danger-400" aria-hidden="true" />
-            <div className="min-w-0">
-              <h1 className="text-base font-semibold">{this.props.t("panel.workspaceFailed")}</h1>
-              <p className="mt-2 text-sm text-text-secondary">
-                {this.props.t("panel.workspaceFailedDescription")}
-              </p>
-              <p className="mt-3 break-words rounded-md bg-surface-primary p-3 font-mono text-xs text-danger-300">
-                {this.state.message || this.props.t("panel.unknownUiError")}
-              </p>
+          <div className="flex items-center gap-2 border-b border-border-primary px-4 py-3">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-danger-500" aria-hidden="true" />
+            <h1 className="min-w-0 text-sm font-semibold">{this.props.t("panel.workspaceFailed")}</h1>
+          </div>
+          <div className="px-4 py-4">
+            <p className="text-sm text-text-secondary">
+              {this.props.t("panel.workspaceFailedDescription")}
+            </p>
+            <p className="mt-3 break-words border border-border-primary bg-surface-inset px-3 py-2 font-mono text-xs leading-5 text-danger-500">
+              {this.state.message || this.props.t("panel.unknownUiError")}
+            </p>
+            <div className="mt-4 flex justify-end">
               <button
                 type="button"
                 onClick={this.retry}
-                className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-lg border border-border-primary px-3 text-sm text-text-primary hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400"
+                className="ui-btn ui-btn-secondary min-h-11"
               >
                 <RotateCcw className="h-4 w-4" aria-hidden="true" />
                 {this.props.t("panel.retry")}

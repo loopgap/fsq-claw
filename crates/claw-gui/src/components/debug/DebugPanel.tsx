@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { isTauriRuntimeAvailable, useAppStore } from "@/store/appStore";
 import { useI18n, type TranslationKey } from "@/i18n";
+import { StateNotice } from "@/components/ui/StateNotice";
 import {
   Bug,
   Activity,
@@ -16,32 +17,37 @@ import {
   Clock,
 } from "lucide-react";
 
-interface DiagnosticsReport {
-  status: string;
-  provider_connected: boolean;
-  memory_connected: boolean;
-  config_loaded: boolean;
-  uptime_seconds: number;
-  metrics: {
-    total_requests: number;
-    total_tokens: number;
-    avg_latency_ms: number;
-    error_count: number;
-  } | null;
-  log_status?: {
-    directory: string;
-    retention_days: number;
-    cleanup_interval_hours: number;
-    queue_capacity: number;
-    dropped_records: number;
-    last_cleanup?: string | null;
-    last_error?: string | null;
-  };
-  recovery?: {
-    checkpoint: { available_manifests: number; latest_verified: boolean; latest_created_at?: string | null };
-    memory: { available_manifests: number; latest_verified: boolean; latest_created_at?: string | null };
-  } | null;
-  issues: string[];
+import type { DiagnosticsReport } from "@/types/api";
+
+interface DiagnosticLog {
+  timestamp: string;
+  level: string;
+  message: string;
+  run_id?: string | null;
+  trace_id?: string | null;
+}
+
+function isDiagnosticsReport(value: unknown): value is DiagnosticsReport {
+  if (!value || typeof value !== "object") return false;
+  const report = value as Partial<DiagnosticsReport>;
+  const metrics = report.metrics;
+  return (report.status === "healthy" || report.status === "warning")
+    && (report.provider_available === null || typeof report.provider_available === "boolean")
+    && typeof report.memory_available === "boolean"
+    && typeof report.uptime_seconds === "number"
+    && Array.isArray(report.issues) && report.issues.every((issue) => typeof issue === "string")
+    && (metrics === null || (typeof metrics === "object" && metrics !== null
+      && [metrics.total_requests, metrics.total_tokens, metrics.avg_latency_ms, metrics.error_count]
+        .every((number) => typeof number === "number" && Number.isFinite(number))));
+}
+
+function isDiagnosticLog(value: unknown): value is DiagnosticLog {
+  if (!value || typeof value !== "object") return false;
+  const log = value as Partial<DiagnosticLog>;
+  return typeof log.timestamp === "string" && Number.isFinite(Date.parse(log.timestamp))
+    && typeof log.level === "string" && typeof log.message === "string"
+    && (log.run_id == null || typeof log.run_id === "string")
+    && (log.trace_id == null || typeof log.trace_id === "string");
 }
 
 export function DebugPanel() {
@@ -50,7 +56,7 @@ export function DebugPanel() {
   // `null` represents a request that has not produced a result yet. An empty
   // array is reserved for a successful response with no records, so the UI
   // never presents a pending request as a misleading empty state.
-  const [logs, setLogs] = useState<any[] | null>(null);
+  const [logs, setLogs] = useState<DiagnosticLog[] | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
   const [logsError, setLogsError] = useState<string | null>(null);
@@ -75,20 +81,21 @@ export function DebugPanel() {
     setIsRefreshing(true);
     try {
       const [diagnosticsResult, logsResult] = await Promise.allSettled([
-        invoke<DiagnosticsReport>("run_diagnostics"),
-        invoke<any[]>("get_logs", { level: null, limit: 100 }),
+        invoke<unknown>("run_diagnostics"),
+        invoke<unknown>("get_logs", { level: null, limit: 100 }),
       ]);
-      if (diagnosticsResult.status === "fulfilled") {
+      if (diagnosticsResult.status === "fulfilled" && isDiagnosticsReport(diagnosticsResult.value)) {
         setDiagnostics(diagnosticsResult.value);
         setDiagnosticsError(null);
       } else {
-        setDiagnosticsError(String(diagnosticsResult.reason));
+        setDiagnosticsError(diagnosticsResult.status === "rejected"
+          ? String(diagnosticsResult.reason) : t("panel.invalidDiagnostics"));
       }
-      if (logsResult.status === "fulfilled") {
+      if (logsResult.status === "fulfilled" && Array.isArray(logsResult.value) && logsResult.value.every(isDiagnosticLog)) {
         setLogs(logsResult.value);
         setLogsError(null);
       } else {
-        setLogsError(String(logsResult.reason));
+        setLogsError(logsResult.status === "rejected" ? String(logsResult.reason) : t("panel.invalidLogs"));
       }
       if (includeGovernance) await loadGovernanceProposals();
     } finally {
@@ -154,14 +161,16 @@ export function DebugPanel() {
   }, [refresh]);
 
   const logsSection = (
-    <section className="glass-panel p-4" aria-labelledby="debug-recent-logs-title">
-      <h2 id="debug-recent-logs-title" className="mb-3 flex items-center gap-2 text-sm font-medium text-text-secondary">
-        <Clock className="h-4 w-4" />
-        {t("panel.recentLogs")}
-      </h2>
-      <div className="min-w-0 max-h-96 space-y-1 overflow-y-auto">
+    <section className="ui-panel overflow-hidden" aria-labelledby="debug-recent-logs-title">
+      <div className="ui-panel-header">
+        <h2 id="debug-recent-logs-title" className="flex items-center gap-2 text-sm font-semibold text-text-secondary">
+          <Clock className="h-4 w-4 text-text-muted" aria-hidden="true" />
+          {t("panel.recentLogs")}
+        </h2>
+      </div>
+      <div className="min-w-0 max-h-96 overflow-y-auto">
         {logsError && (
-          <div className="mb-3 rounded-lg border border-warning-500/30 bg-warning-500/10 p-3 text-xs text-text-secondary" role="alert">
+          <div className="m-3 border border-warning-500/30 bg-warning-500/10 px-3 py-2 text-xs text-text-secondary" role="alert">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <p className="font-medium text-warning-500">{t("panel.logsLoadFailed")}</p>
@@ -171,7 +180,7 @@ export function DebugPanel() {
                 type="button"
                 onClick={() => void refresh()}
                 disabled={isRefreshing}
-                className="motion-press min-h-11 shrink-0 rounded-lg border border-warning-500/40 px-3 text-xs font-medium text-warning-500 hover:bg-warning-500/10 disabled:cursor-wait disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400"
+                className="ui-btn min-h-11 shrink-0 text-xs text-warning-500"
                 aria-busy={isRefreshing}
               >
                 {t("common.retry")}
@@ -180,30 +189,38 @@ export function DebugPanel() {
           </div>
         )}
         {!logsError && logs?.length === 0 && (
-          <p className="mt-3 text-sm text-text-secondary" role="status">
+          <p className="px-4 py-6 text-sm text-text-secondary" role="status">
             {t("panel.logsEmpty")}
           </p>
         )}
         {logs?.map((log, index) => (
           <div
             key={index}
-            className="flex min-w-0 items-start gap-3 rounded px-3 py-1.5 text-sm font-mono hover:bg-surface-hover"
+            className="flex min-w-0 items-start gap-3 border-b border-border-subtle px-4 py-1.5 font-mono text-xs leading-5 last:border-b-0 hover:bg-surface-hover"
           >
-            <span className="shrink-0 whitespace-nowrap text-xs text-text-muted">
+            <span className="shrink-0 whitespace-nowrap tabular-nums text-text-muted">
               {new Date(log.timestamp).toLocaleTimeString(locale)}
             </span>
             <span
-              className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${
+              className={`w-12 shrink-0 ${
                 log.level === "error"
-                  ? "bg-red-400/10 text-red-400"
+                  ? "text-danger-500"
                   : log.level === "warn"
-                    ? "bg-yellow-400/10 text-yellow-400"
-                    : "bg-claw-400/10 text-claw-400"
+                    ? "text-warning-500"
+                    : "text-accent-cyan"
               }`}
             >
               {log.level}
             </span>
-            <span className="min-w-0 flex-1 break-words text-text-primary">{log.message}</span>
+            <span className="min-w-0 flex-1 break-words text-text-primary">
+              {log.message}
+              {(log.run_id || log.trace_id) && (
+                <span className="mt-0.5 block break-all text-[11px] leading-4 text-text-muted">
+                  {log.run_id && <span>run_id: {log.run_id} </span>}
+                  {log.trace_id && <span>trace_id: {log.trace_id}</span>}
+                </span>
+              )}
+            </span>
           </div>
         ))}
       </div>
@@ -213,10 +230,10 @@ export function DebugPanel() {
   if (!diagnostics) {
     return (
       <div className="flex h-full min-w-0 flex-col overflow-hidden">
-        <header className="flex min-h-14 items-center justify-between gap-3 border-b border-border-primary bg-surface-secondary/50 px-4 py-3 sm:px-6">
-          <div className="flex min-w-0 items-center gap-3">
-            <Bug className="h-5 w-5 shrink-0 text-claw-400" />
-            <h1 className="truncate text-lg font-semibold">{t("panel.debugTitle")}</h1>
+        <header className="page-head items-center">
+          <div className="min-w-0">
+            <p className="page-eyebrow">{t("nav.operations")}</p>
+            <h1 className="ui-title mt-0.5 truncate">{t("panel.debugTitle")}</h1>
           </div>
           <button
             type="button"
@@ -226,57 +243,60 @@ export function DebugPanel() {
             aria-label={t("panel.refreshDiagnostics")}
             aria-busy={isRefreshing}
           >
-            <RefreshCw className={`h-4 w-4 ${isRefreshing ? "animate-spin motion-reduce:animate-none" : ""}`} />
+            <RefreshCw className={`h-4 w-4 ${isRefreshing ? "animate-spin motion-reduce:animate-none" : ""}`} aria-hidden="true" />
           </button>
         </header>
-        <div className="flex-1 space-y-6 overflow-y-auto p-4 sm:p-6">
-          <GovernanceReviewSection
-            proposals={governanceProposals}
-            status={governanceStatus}
-            error={governanceError}
-            onRetry={() => void loadGovernanceProposals()}
-            onReview={reviewGovernanceChange}
-            t={t}
-          />
-          <div className="mx-auto max-w-5xl rounded-xl border border-warning-500/30 bg-warning-500/10 p-4 text-sm text-text-secondary" role={diagnosticsError ? "alert" : "status"}>
-            <p className="font-medium text-warning-500">{diagnosticsError ? t("panel.diagnosticsLoadFailed") : t("panel.loadingDiagnostics")}</p>
-            {diagnosticsError && <p className="mt-1 break-words">{diagnosticsError}</p>}
-            {diagnosticsError && (
-              <button
-                type="button"
-                onClick={() => void refresh(true)}
-                disabled={isRefreshing}
-                className="motion-press mt-3 min-h-11 rounded-lg border border-warning-500/40 px-3 text-xs font-medium text-warning-500 hover:bg-warning-500/10 disabled:cursor-wait disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400"
-                aria-busy={isRefreshing}
-              >
-                {t("common.retry")}
-              </button>
-            )}
+        <div className="panel-scroll min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+          <div className="mx-auto max-w-5xl space-y-4">
+            <GovernanceReviewSection
+              proposals={governanceProposals}
+              status={governanceStatus}
+              error={governanceError}
+              onRetry={() => void loadGovernanceProposals()}
+              onReview={reviewGovernanceChange}
+              t={t}
+            />
+            <StateNotice
+              tone={diagnosticsError ? "danger" : "info"}
+              code={diagnosticsError ? "Error" : "Loading"}
+              title={diagnosticsError ? t("panel.diagnosticsLoadFailed") : t("panel.loadingDiagnostics")}
+              description={diagnosticsError ?? undefined}
+              action={diagnosticsError ? (
+                <button
+                  type="button"
+                  onClick={() => void refresh(true)}
+                  disabled={isRefreshing}
+                  className="ui-btn ui-btn-danger min-h-11 text-xs"
+                  aria-busy={isRefreshing}
+                >
+                  {t("common.retry")}
+                </button>
+              ) : undefined}
+            />
+            {logsSection}
           </div>
-          {logsSection}
         </div>
       </div>
     );
   }
 
   return (
-    <div className="flex flex-col h-full overflow-hidden">
-      {/* Header */}
-      <header className="flex items-center justify-between px-6 py-3 border-b border-border-primary bg-surface-secondary/50">
-        <div className="flex items-center gap-3">
-          <Bug className="w-5 h-5 text-claw-400" />
-          <h1 className="text-lg font-semibold">{t("panel.debugTitle")}</h1>
-          {diagnostics && (
+    <div className="flex h-full min-w-0 flex-col overflow-hidden">
+      <header className="page-head items-center">
+        <div className="min-w-0">
+          <p className="page-eyebrow">{t("nav.operations")}</p>
+          <div className="mt-0.5 flex min-w-0 items-center gap-2">
+            <h1 className="ui-title truncate">{t("panel.debugTitle")}</h1>
             <span
-              className={`text-xs px-2 py-0.5 rounded-full ${
-                diagnostics.status === "healthy"
-                  ? "bg-green-400/10 text-green-400"
-                  : "bg-yellow-400/10 text-yellow-400"
+              className={`ui-badge ${
+                diagnostics.status === "healthy" && !diagnosticsError
+                  ? "text-success-500"
+                  : "text-warning-500"
               }`}
             >
-              {diagnostics.status}
+              {diagnosticsError ? t("panel.diagnosticsLoadFailed") : diagnostics.status}
             </span>
-          )}
+          </div>
         </div>
         <button
           type="button"
@@ -286,11 +306,12 @@ export function DebugPanel() {
           aria-label={t("panel.refreshDiagnostics")}
           aria-busy={isRefreshing}
         >
-          <RefreshCw className={`w-4 h-4 ${isRefreshing ? "animate-spin motion-reduce:animate-none" : ""}`} />
+          <RefreshCw className={`h-4 w-4 ${isRefreshing ? "animate-spin motion-reduce:animate-none" : ""}`} aria-hidden="true" />
         </button>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-6 space-y-6">
+      <div className="panel-scroll min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+        <div className="mx-auto max-w-5xl space-y-4">
         <GovernanceReviewSection
           proposals={governanceProposals}
           status={governanceStatus}
@@ -300,117 +321,127 @@ export function DebugPanel() {
           t={t}
         />
         {diagnosticsError && (
-          <div className="rounded-xl border border-warning-500/30 bg-warning-500/10 p-4 text-sm text-text-secondary" role="alert">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <p className="font-medium text-warning-500">{t("panel.diagnosticsLoadFailed")}</p>
-                <p className="mt-1 break-words text-xs">{diagnosticsError}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => void refresh(true)}
-                disabled={isRefreshing}
-                className="motion-press min-h-11 shrink-0 rounded-lg border border-warning-500/40 px-3 text-xs font-medium text-warning-500 hover:bg-warning-500/10 disabled:cursor-wait disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400"
-                aria-busy={isRefreshing}
-              >
-                {t("common.retry")}
-              </button>
+          <div className="flex flex-wrap items-start justify-between gap-3 border border-warning-500/30 bg-warning-500/10 px-4 py-3 text-sm text-text-secondary" role="alert">
+            <div className="min-w-0 flex-1">
+              <p className="font-medium text-warning-500">{t("panel.diagnosticsLoadFailed")}</p>
+              <p className="mt-1 break-words text-xs">{diagnosticsError}</p>
             </div>
+            <button
+              type="button"
+              onClick={() => void refresh(true)}
+              disabled={isRefreshing}
+              className="ui-btn min-h-11 shrink-0 text-xs text-warning-500"
+              aria-busy={isRefreshing}
+            >
+              {t("common.retry")}
+            </button>
           </div>
         )}
-        {/* Status Cards */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="meter-band grid-cols-2 lg:grid-cols-4">
           <StatusCard
             icon={Zap}
             label={t("panel.provider")}
-            value={diagnostics?.provider_connected ? t("panel.connected") : t("panel.disconnected")}
-            status={diagnostics?.provider_connected ? "ok" : "error"}
+            value={diagnostics.provider_available === null ? t("panel.notChecked") : diagnostics.provider_available ? t("panel.available") : t("common.unavailable")}
+            status={diagnostics.provider_available === null ? "neutral" : diagnostics.provider_available ? "ok" : "error"}
+            hint={t("panel.providerAvailabilityHint")}
+            bordered="border-b border-border-subtle lg:border-b-0"
           />
           <StatusCard
             icon={HardDrive}
             label={t("panel.memory")}
-            value={diagnostics?.memory_connected ? t("panel.connected") : t("panel.disconnected")}
-            status={diagnostics?.memory_connected ? "ok" : "error"}
+            value={diagnostics.memory_available ? t("panel.available") : t("common.unavailable")}
+            status={diagnostics.memory_available ? "ok" : "error"}
+            bordered="border-b border-border-subtle border-r-0 lg:border-b-0 lg:border-r"
           />
           <StatusCard
             icon={Activity}
             label={t("panel.requests")}
             value={diagnostics?.metrics ? String(diagnostics.metrics.total_requests) : t("common.unavailable")}
             status="neutral"
+            bordered="border-border-subtle"
           />
           <StatusCard
             icon={Cpu}
             label={t("panel.tokens")}
             value={diagnostics?.metrics ? String(diagnostics.metrics.total_tokens) : t("common.unavailable")}
             status="neutral"
+            bordered="border-border-subtle border-r-0"
           />
         </div>
 
         <section className="grid gap-4 md:grid-cols-2" aria-label={t("panel.recovery")}>
-          <div className="glass-panel min-w-0 p-4">
-            <h2 className="mb-3 flex items-center gap-2 text-sm font-medium text-text-secondary">
-              <HardDrive className="h-4 w-4" />
-              {t("panel.recovery")}
-            </h2>
-            <div className="grid grid-cols-2 gap-3 text-sm">
-              <div className="rounded-lg border border-border-primary p-3">
-                <div className="text-xs text-text-muted">{t("panel.checkpoint")}</div>
-                <div className="mt-1 flex items-center gap-2">
-                  {diagnostics.recovery?.checkpoint.latest_verified ? <CheckCircle2 className="h-4 w-4 text-success-500" /> : <XCircle className="h-4 w-4 text-danger-500" />}
-                  <span>{diagnostics.recovery?.checkpoint.latest_verified ? t("panel.connected") : t("common.unavailable")}</span>
-                </div>
-              </div>
-              <div className="rounded-lg border border-border-primary p-3">
-                <div className="text-xs text-text-muted">{t("panel.memoryBackup")}</div>
-                <div className="mt-1 flex items-center gap-2">
-                  {diagnostics.recovery?.memory.latest_verified ? <CheckCircle2 className="h-4 w-4 text-success-500" /> : <XCircle className="h-4 w-4 text-danger-500" />}
-                  <span>{diagnostics.recovery?.memory.latest_verified ? t("panel.connected") : t("common.unavailable")}</span>
-                </div>
-              </div>
+          <div className="ui-panel min-w-0 overflow-hidden">
+            <div className="ui-panel-header">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-text-secondary">
+                <HardDrive className="h-4 w-4 text-text-muted" aria-hidden="true" />
+                {t("panel.recovery")}
+              </h2>
             </div>
+            <dl className="text-sm">
+              <div className="flex items-center justify-between gap-3 border-b border-border-subtle px-4 py-2">
+                <dt className="text-xs text-text-secondary">{t("panel.checkpoint")}</dt>
+                <dd className={`ui-state ${diagnostics.recovery?.checkpoint.latest_verified ? "ui-state-success" : "ui-state-danger"}`}>
+                  {diagnostics.recovery?.checkpoint.latest_verified ? <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" /> : <XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+                  <span>{diagnostics.recovery?.checkpoint.latest_verified ? t("panel.available") : t("common.unavailable")}</span>
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3 px-4 py-2">
+                <dt className="text-xs text-text-secondary">{t("panel.memoryBackup")}</dt>
+                <dd className={`ui-state ${diagnostics.recovery?.memory.latest_verified ? "ui-state-success" : "ui-state-danger"}`}>
+                  {diagnostics.recovery?.memory.latest_verified ? <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" /> : <XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+                  <span>{diagnostics.recovery?.memory.latest_verified ? t("panel.available") : t("common.unavailable")}</span>
+                </dd>
+              </div>
+            </dl>
           </div>
-          <div className="glass-panel min-w-0 p-4">
-            <h2 className="mb-3 flex items-center gap-2 text-sm font-medium text-text-secondary">
-              <Clock className="h-4 w-4" />
-              {t("panel.recentLogs")}
-            </h2>
-            <p className="break-words text-sm text-text-secondary">
-              {t("panel.logPolicy", { days: diagnostics.log_status?.retention_days ?? 30, hours: diagnostics.log_status?.cleanup_interval_hours ?? 24 })}
-            </p>
-            <p className="mt-2 text-xs text-text-muted">
-              {t("panel.logDropped", { count: diagnostics.log_status?.dropped_records ?? 0, path: diagnostics.log_status?.directory ?? t("common.unavailable") })}
-            </p>
+          <div className="ui-panel min-w-0 overflow-hidden">
+            <div className="ui-panel-header">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-text-secondary">
+                <Clock className="h-4 w-4 text-text-muted" aria-hidden="true" />
+                {t("panel.recentLogs")}
+              </h2>
+            </div>
+            <div className="px-4 py-3">
+              <p className="break-words text-sm text-text-secondary">
+                {t("panel.logPolicy", { days: diagnostics.log_status?.retention_days ?? 30, hours: diagnostics.log_status?.cleanup_interval_hours ?? 24 })}
+              </p>
+              <p className="mt-2 break-words text-xs text-text-muted">
+                {t("panel.logDropped", { count: diagnostics.log_status?.dropped_records ?? 0, path: diagnostics.log_status?.directory ?? t("common.unavailable") })}
+              </p>
+            </div>
           </div>
         </section>
 
-        {/* Issues */}
-        {diagnostics && diagnostics.issues.length > 0 && (
-          <div className="glass-panel p-4">
-            <h3 className="text-sm font-medium text-yellow-400 flex items-center gap-2 mb-3">
-              <AlertTriangle className="w-4 h-4" />
-              {t("panel.issuesDetected")}
-            </h3>
-            <div className="space-y-2">
-              {diagnostics.issues.map((issue, i) => (
-                <div
-                  key={i}
-                  className="flex items-center gap-2 text-sm text-text-secondary bg-yellow-400/5 px-3 py-2 rounded-lg"
-                >
-                  <XCircle className="w-4 h-4 text-yellow-400 flex-shrink-0" />
-                  {issue}
-                </div>
-              ))}
+        {diagnostics.issues.length > 0 && (
+          <div className="ui-panel overflow-hidden">
+            <div className="ui-panel-header">
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-warning-500">
+                <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+                {t("panel.issuesDetected")}
+              </h3>
             </div>
+            <ul className="min-w-0">
+              {diagnostics.issues.map((issue, i) => (
+                <li
+                  key={i}
+                  className="flex min-w-0 items-start gap-2 border-b border-border-subtle px-4 py-2 text-sm text-text-secondary last:border-b-0"
+                >
+                  <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-warning-500" aria-hidden="true" />
+                  <span className="min-w-0 break-words">{issue}</span>
+                </li>
+              ))}
+            </ul>
           </div>
         )}
 
-        {/* Metrics */}
-        <div className="glass-panel p-4">
-          <h3 className="text-sm font-medium text-text-secondary mb-4 flex items-center gap-2">
-            <Activity className="w-4 h-4" />
-            {t("panel.performanceMetrics")}
-          </h3>
-          <div className="grid grid-cols-2 gap-4">
+        <div className="ui-panel overflow-hidden">
+          <div className="ui-panel-header">
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-text-secondary">
+              <Activity className="h-4 w-4 text-text-muted" aria-hidden="true" />
+              {t("panel.performanceMetrics")}
+            </h3>
+          </div>
+          <div className="grid min-w-0 grid-cols-1 sm:grid-cols-2">
             <MetricBar
               label={t("panel.avgLatencyLabel")}
               value={diagnostics?.metrics ? `${diagnostics.metrics.avg_latency_ms.toFixed(1)}ms` : t("common.unavailable")}
@@ -421,11 +452,13 @@ export function DebugPanel() {
               value={diagnostics?.metrics ? `${diagnostics.metrics.error_count}` : t("common.unavailable")}
               percentage={diagnostics?.metrics ? Math.min(diagnostics.metrics.error_count * 10, 100) : 0}
               color="red"
+              bordered
             />
           </div>
         </div>
 
         {logsSection}
+        </div>
       </div>
     </div>
   );
@@ -450,19 +483,19 @@ function GovernanceReviewSection({
   const canReview = status === "ready";
   if (status === "unavailable") return null;
   return (
-    <section className="glass-panel border-warning-500/30 p-4" aria-labelledby="governance-review-title">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
+    <section className="ui-panel overflow-hidden border-warning-500/30" aria-labelledby="governance-review-title">
+      <div className="ui-panel-header flex-wrap items-start">
+        <div className="min-w-0">
           <h2 id="governance-review-title" className="text-sm font-semibold text-warning-500">{t("panel.governanceReview")}</h2>
           <p className="mt-1 text-xs text-text-muted">{t("panel.governanceReviewDescription")}</p>
         </div>
-        <span className="rounded-full bg-warning-500/10 px-2 py-1 text-xs text-warning-500">
+        <span className="ui-badge text-warning-500">
           {pending.length}
         </span>
       </div>
-      {status === "loading" && <p className="mt-3 text-sm text-text-muted">{t("panel.governanceLoading")}</p>}
+      {status === "loading" && <p className="px-4 py-3 text-sm text-text-muted">{t("panel.governanceLoading")}</p>}
       {status === "error" && (
-        <div className="mt-3 rounded-lg border border-warning-500/30 bg-warning-500/10 p-3 text-xs text-text-secondary" role="alert">
+        <div className="m-3 border border-warning-500/30 bg-warning-500/10 px-3 py-2 text-xs text-text-secondary" role="alert">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
               <p className="font-medium text-warning-500">{t("panel.governanceLoadFailed")}</p>
@@ -471,7 +504,7 @@ function GovernanceReviewSection({
             <button
               type="button"
               onClick={onRetry}
-              className="motion-press min-h-11 shrink-0 rounded-lg border border-warning-500/40 px-3 text-xs font-medium text-warning-500 hover:bg-warning-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400"
+              className="ui-btn min-h-11 shrink-0 text-xs text-warning-500"
             >
               {t("common.retry")}
             </button>
@@ -479,21 +512,21 @@ function GovernanceReviewSection({
         </div>
       )}
       {status !== "loading" && status !== "error" && pending.length === 0 && (
-        <p className="mt-3 text-sm text-text-secondary">{t("panel.governanceEmpty")}</p>
+        <p className="px-4 py-3 text-sm text-text-secondary">{t("panel.governanceEmpty")}</p>
       )}
-      <div className="mt-3 space-y-2">
+      {pending.length > 0 && (
+        <ul className="min-w-0">
         {pending.map((proposal) => (
-          <div key={proposal.proposal_id} className="rounded-lg border border-border-primary bg-surface-secondary/60 p-3">
-            <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
-              <div className="min-w-0">
-                <p className="text-sm font-medium">{proposal.domain} · {proposal.target}</p>
-                <p className="mt-1 break-words text-xs text-text-muted">{proposal.summary}</p>
-                <p className="mt-1 break-all font-mono text-[11px] text-text-muted">{proposal.after_fingerprint}</p>
-              </div>
-              <div className="flex shrink-0 gap-2">
+          <li key={proposal.proposal_id} className="flex min-w-0 flex-wrap items-start justify-between gap-3 border-t border-border-subtle px-4 py-3">
+            <div className="min-w-0">
+              <p className="text-sm font-medium">{proposal.domain} · {proposal.target}</p>
+              <p className="mt-1 break-words text-xs text-text-muted">{proposal.summary}</p>
+              <p className="mt-1 break-all font-mono text-[11px] text-text-muted">{proposal.after_fingerprint}</p>
+            </div>
+            <div className="flex shrink-0 gap-2">
                 <button
                   type="button"
-                  className="min-h-11 rounded-lg bg-claw-600 px-3 text-xs font-medium text-white hover:bg-claw-500 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="ui-btn ui-btn-primary min-h-11 text-xs"
                   disabled={!canReview}
                   aria-disabled={!canReview}
                   onClick={async () => {
@@ -509,7 +542,7 @@ function GovernanceReviewSection({
                 </button>
                 <button
                   type="button"
-                  className="min-h-11 rounded-lg border border-border-primary px-3 text-xs font-medium hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  className="ui-btn ui-btn-secondary min-h-11 text-xs"
                   disabled={!canReview}
                   aria-disabled={!canReview}
                   onClick={async () => {
@@ -524,10 +557,10 @@ function GovernanceReviewSection({
                   {t("panel.governanceReject")}
                 </button>
               </div>
-            </div>
-          </div>
-        ))}
-      </div>
+            </li>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }
@@ -537,22 +570,33 @@ function StatusCard({
   label,
   value,
   status,
+  hint,
+  bordered = "",
 }: {
   icon: typeof Bug;
   label: string;
   value: string;
   status: "ok" | "error" | "neutral";
+  hint?: string;
+  bordered?: string;
 }) {
   return (
-    <div className="glass-panel p-4">
-      <div className="flex items-center gap-2 mb-2">
-        <Icon className="w-4 h-4 text-text-muted" />
-        <span className="text-xs text-text-muted">{label}</span>
-      </div>
-      <div className="flex items-center gap-2">
-        {status === "ok" && <CheckCircle2 className="w-4 h-4 text-green-400" />}
-        {status === "error" && <XCircle className="w-4 h-4 text-red-400" />}
-        <span className="text-lg font-semibold">{value}</span>
+    <div className={`meter-cell min-w-0 ${bordered}`}>
+      {/* The provider availability fact stays its own glass-panel surface:
+          availability is a capability statement, never a connection claim. */}
+      <div className="glass-panel min-w-0 rounded-none border-0 bg-transparent">
+        <div className="flex items-center gap-1.5">
+          <Icon className="h-3.5 w-3.5 shrink-0 text-text-muted" aria-hidden="true" />
+          <span className="ui-label">{label}</span>
+        </div>
+        <div className={`mt-1 flex items-center gap-1.5 font-mono text-sm tabular-nums ${
+          status === "ok" ? "text-success-500" : status === "error" ? "text-danger-500" : "text-text-secondary"
+        }`}>
+          {status === "ok" && <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+          {status === "error" && <XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+          <span>{value}</span>
+        </div>
+        {hint && <p className="mt-1 text-[11px] leading-4 text-text-muted">{hint}</p>}
       </div>
     </div>
   );
@@ -563,22 +607,28 @@ function MetricBar({
   value,
   percentage,
   color = "claw",
+  bordered = false,
 }: {
   label: string;
   value: string;
   percentage: number;
   color?: string;
+  bordered?: boolean;
 }) {
   return (
-    <div>
-      <div className="flex justify-between text-sm mb-1">
-        <span className="text-text-muted">{label}</span>
-        <span className="font-mono">{value}</span>
+    <div className={`min-w-0 px-4 py-3 ${
+      bordered
+        ? "border-t border-border-subtle sm:border-t-0 sm:border-l"
+        : "border-b border-border-subtle sm:border-b-0"
+    }`}>
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="ui-label">{label}</span>
+        <span className="font-mono text-sm tabular-nums text-text-primary">{value}</span>
       </div>
-      <div className="h-2 bg-surface-tertiary rounded-full overflow-hidden">
+      <div className="mt-2 h-1 overflow-hidden bg-surface-inset">
         <div
-          className={`motion-progress h-full rounded-full ${
-            color === "red" ? "bg-red-400" : "bg-claw-500"
+          className={`motion-progress h-full ${
+            color === "red" ? "bg-[oklch(var(--state-danger))]" : "bg-claw-500"
           }`}
           style={{ transform: `scaleX(${Math.min(percentage, 100) / 100})` }}
         />

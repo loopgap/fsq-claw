@@ -6,7 +6,6 @@ import {
   ChevronLeft,
   ChevronRight,
   X,
-  Radio,
   Languages,
   FolderOpen,
   FolderPlus,
@@ -16,7 +15,7 @@ import {
 } from "lucide-react";
 import { ClawLogo } from "@/components/BrandMark";
 import { ProductGlyph } from "@/components/ProductGlyph";
-import { WorkspacePath, workspacePathLabel } from "@/components/workspace/WorkspacePath";
+import { workspacePathLabel } from "@/components/workspace/WorkspacePath";
 import { NAV_SECTIONS } from "@/navigation";
 import { useI18n } from "@/i18n";
 
@@ -36,7 +35,6 @@ export function Sidebar() {
   const toggleDarkMode = useAppStore((state) => state.toggleDarkMode);
   const sidebarCollapsed = useAppStore((state) => state.sidebarCollapsed);
   const toggleSidebar = useAppStore((state) => state.toggleSidebar);
-  const currentModel = useAppStore((state) => state.currentModel);
   const mobileNavOpen = useAppStore((state) => state.mobileNavOpen);
   const setMobileNavOpen = useAppStore((state) => state.setMobileNavOpen);
   const workspace = useAppStore((state) => state.workspace);
@@ -53,6 +51,7 @@ export function Sidebar() {
   const workspaceControlsVisible = mobileNavOpen || !sidebarCollapsed;
   const choosingWorkspace = workspaceDialogState === "choosing";
   const workspaceBusy = choosingWorkspace || isRetryingWorkspace || workspaceStatus === "loading";
+  const workspacePreviewOnly = !workspace && workspaceStatus === "unavailable";
   const workspaceStatusId = "sidebar-workspace-status";
 
   useEffect(() => {
@@ -167,23 +166,18 @@ export function Sidebar() {
       role={isCompactViewport && mobileNavOpen ? "dialog" : undefined}
       aria-modal={isCompactViewport && mobileNavOpen ? true : undefined}
       aria-hidden={isCompactViewport && !mobileNavOpen ? true : undefined}
-      className={`motion-panel app-sidebar fixed inset-y-0 left-0 z-drawer flex w-[min(18rem,85vw)] flex-shrink-0 flex-col border-r border-border-primary bg-surface-sidebar shadow-2xl md:static md:z-auto md:translate-x-0 md:transform-none md:shadow-none ${
-        mobileNavOpen ? "motion-panel-open translate-x-0" : "motion-panel-closed -translate-x-full"
-      } ${sidebarCollapsed ? "md:w-16" : "md:w-[var(--sidebar-width)]"}`}
+      className={"motion-panel app-sidebar fixed inset-y-0 left-0 z-drawer flex w-[min(18rem,85vw)] flex-shrink-0 flex-col border-r border-border-primary bg-surface-sidebar md:static md:z-auto md:translate-x-0 md:transform-none md:shadow-none " +
+        (mobileNavOpen ? "motion-panel-open translate-x-0" : "motion-panel-closed -translate-x-full") +
+        " " + (sidebarCollapsed ? "md:w-16" : "md:w-[var(--sidebar-width)]")}
       aria-label={t("nav.primary")}
     >
-      {/* Brand header */}
-      <div className="flex min-h-16 items-center justify-between border-b border-border-primary px-3 py-2.5 md:px-4">
-        {(mobileNavOpen || !sidebarCollapsed) && (
-          <ClawLogo />
-        )}
-        {sidebarCollapsed && !mobileNavOpen && (
-          <ClawLogo compact className="mx-auto" />
-        )}
+      <div className="flex min-h-16 items-center justify-between gap-2 border-b border-border-primary px-3 py-2.5 md:px-4">
+        {(mobileNavOpen || !sidebarCollapsed) && <ClawLogo />}
+        {sidebarCollapsed && !mobileNavOpen && <ClawLogo compact className="mx-auto" />}
         <button
           ref={closeButtonRef}
           onClick={() => setMobileNavOpen(false)}
-          className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400 md:hidden"
+          className="ui-icon-btn md:hidden"
           aria-label={t("nav.close")}
           title={t("nav.close")}
         >
@@ -192,99 +186,120 @@ export function Sidebar() {
         <button
           onClick={toggleSidebar}
           tabIndex={isCompactViewport ? -1 : undefined}
-          className="hidden min-h-11 min-w-11 items-center justify-center rounded-lg transition-colors hover:bg-surface-hover md:inline-flex"
+          className="ui-icon-btn hidden md:inline-flex"
           aria-label={sidebarCollapsed ? t("nav.expand") : t("nav.collapse")}
           title={sidebarCollapsed ? t("nav.expand") : t("nav.collapse")}
         >
-          {sidebarCollapsed ? (
-            <ChevronRight className="w-4 h-4" />
-          ) : (
-            <ChevronLeft className="w-4 h-4" />
-          )}
+          {sidebarCollapsed ? <ChevronRight className="w-4 h-4" aria-hidden="true" /> : <ChevronLeft className="w-4 h-4" aria-hidden="true" />}
         </button>
       </div>
 
-      <section className="border-b border-border-primary px-2 py-3" aria-labelledby="sidebar-workspace-heading">
+      <section className="sidebar-workspace border-b border-border-primary px-3 py-3" aria-labelledby="sidebar-workspace-heading">
         {workspaceControlsVisible ? (
           <>
-            <div className="mb-2 flex items-center justify-between gap-2 px-2">
-              <h2 id="sidebar-workspace-heading" className="nav-section-label">{t("workspace.quickSwitch")}</h2>
-              {workspaceBusy && <LoaderCircle className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none text-accent-cyan" aria-hidden="true" />}
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <h2 id="sidebar-workspace-heading" className="nav-section-label">{t("workspace.rootLabel")}</h2>
+              {workspaceBusy && (
+                <LoaderCircle
+                  className="h-3.5 w-3.5 animate-spin text-text-muted motion-reduce:animate-none"
+                  aria-hidden="true"
+                />
+              )}
             </div>
-            <label className="block px-1">
-              <span className="sr-only">{t("workspace.active")}</span>
-              <select
-                value={workspace?.activeRoot ?? ""}
-                onChange={(event) => void selectWorkspace(event.target.value)}
-                disabled={!workspace || workspaceBusy}
-                aria-busy={workspaceBusy}
-                aria-describedby={workspaceStatusId}
-                className="min-h-11 w-full rounded-lg border border-border-primary bg-surface-tertiary px-3 font-mono text-xs text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400 disabled:cursor-not-allowed disabled:opacity-50"
-                aria-label={t("workspace.active")}
-              >
-                {!workspace && <option value="">{t("workspace.loading")}</option>}
-                {workspace?.managedRoots.map((root) => <option key={root} value={root}>{workspacePathLabel(root)}</option>)}
-              </select>
-            </label>
-            {workspace && <WorkspacePath path={workspace.activeRoot} />}
-            <div className="mt-2 grid grid-cols-2 gap-2 px-1">
-              <button
-                type="button"
-                onClick={() => void addAndSelectWorkspace()}
-                disabled={!isTauriRuntimeAvailable() || workspaceBusy}
-                aria-busy={workspaceBusy}
-                aria-describedby={workspaceStatusId}
-                className="motion-press inline-flex min-h-11 items-center justify-center gap-2 rounded-lg px-2 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {choosingWorkspace ? <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <FolderPlus className="h-4 w-4" aria-hidden="true" />}
-                <span>{choosingWorkspace ? t("workspace.choosing") : t("workspace.addAndSwitch")}</span>
-              </button>
+            {!workspace && workspaceStatus === "unavailable" ? (
+              <div className="border border-border-primary bg-surface-inset/50 px-2.5 py-2" role="status">
+                <div className="flex min-w-0 items-center gap-2">
+                  <FolderOpen className="h-4 w-4 flex-none text-text-muted" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate text-xs font-medium text-text-secondary">{t("workspace.localPreview")}</span>
+                  <span className="ui-badge flex-none">{t("rail.preview")}</span>
+                </div>
+                <p className="mt-1.5 font-mono text-[10px] leading-4 text-text-muted">{t("workspace.desktopRequired")}</p>
+              </div>
+            ) : (
+              <>
+                <label className="block">
+                  <span className="sr-only">{t("workspace.active")}</span>
+                  <select
+                    value={workspace?.activeRoot ?? ""}
+                    onChange={(event) => void selectWorkspace(event.target.value)}
+                    disabled={!workspace || workspaceBusy}
+                    aria-busy={workspaceBusy}
+                    aria-describedby={workspaceStatusId}
+                    className="ui-field min-h-11 font-mono text-xs"
+                    aria-label={t("workspace.active")}
+                  >
+                    {!workspace && <option value="">{t("workspace.loading")}</option>}
+                    {workspace?.managedRoots.map((root) => <option key={root} value={root}>{workspacePathLabel(root)}</option>)}
+                  </select>
+                </label>
+                {workspace && (
+                  <p className="mt-2 truncate font-mono text-[10px] leading-4 text-text-muted" title={workspace.activeRoot}>
+                    {workspace.activeRoot}
+                  </p>
+                )}
+              </>
+            )}
+            <div className="mt-2 grid grid-cols-2 gap-2">
+              {!workspacePreviewOnly && (
+                <button
+                  type="button"
+                  onClick={() => void addAndSelectWorkspace()}
+                  disabled={!isTauriRuntimeAvailable() || workspaceBusy}
+                  aria-busy={workspaceBusy}
+                  aria-describedby={workspaceStatusId}
+                  className="ui-btn min-h-11 gap-1.5 px-2 text-[11px]"
+                >
+                  {choosingWorkspace ? <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <FolderPlus className="h-4 w-4" aria-hidden="true" />}
+                  <span>{choosingWorkspace ? t("workspace.choosing") : t("workspace.addAndSwitch")}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={openWorkspaceManager}
                 disabled={workspaceBusy}
                 aria-busy={workspaceBusy}
-                aria-describedby={workspaceStatusId}
-                className="motion-press inline-flex min-h-11 items-center justify-center gap-2 rounded-lg px-2 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400 disabled:cursor-not-allowed disabled:opacity-50"
+                aria-describedby={workspacePreviewOnly ? undefined : workspaceStatusId}
+                className={"ui-btn min-h-11 gap-1.5 px-2 text-[11px]" + (workspacePreviewOnly ? " col-span-2" : "")}
               >
                 <Settings2 className="h-4 w-4" aria-hidden="true" />
                 <span>{t("workspace.manage")}</span>
               </button>
             </div>
+            {!(workspaceStatus === "unavailable" && !workspace) && (
             <span
               id={workspaceStatusId}
-              className="mt-2 block px-2 text-xs leading-4 text-text-muted"
+              className="mt-2 block font-mono text-[10px] leading-4 text-text-muted"
               role="status"
               aria-live="polite"
             >
-              {choosingWorkspace ? t("workspace.choosing") : workspaceStatus === "loading" ? t("workspace.loading") : workspaceStatus === "unavailable" ? t("workspace.desktopOnly") : workspace?.managedRoots.length ? t("workspace.managedCount", { count: workspace.managedRoots.length }) : t("workspace.empty")}
+              {choosingWorkspace ? t("workspace.choosing") : workspaceStatus === "loading" ? t("workspace.loading") : workspace?.managedRoots.length ? t("workspace.managedCount", { count: workspace.managedRoots.length }) : t("workspace.empty")}
             </span>
-              {workspaceError && (
-                <div className="mt-2 flex flex-wrap items-center gap-2 px-2 text-xs leading-4 text-danger-500" role="alert" aria-live="assertive" aria-atomic="true">
-                  <p className="min-w-0 flex-1 break-words">{workspaceError}</p>
-                  {workspaceStatus === "error" && (
-                    <button
-                      type="button"
-                      onClick={() => { void retryWorkspaces().catch(() => undefined); }}
-                      disabled={!isTauriRuntimeAvailable() || workspaceBusy}
-                      aria-busy={isRetryingWorkspace}
-                      aria-describedby={workspaceStatusId}
-                      className="motion-press inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-lg px-3 font-medium text-danger-600 underline decoration-transparent underline-offset-2 hover:decoration-current focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger-500 dark:text-danger-300 disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {isRetryingWorkspace ? <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <RefreshCw className="h-4 w-4" aria-hidden="true" />}
-                      <span>{isRetryingWorkspace ? t("workspace.loading") : t("common.retry")}</span>
-                    </button>
-                  )}
-                </div>
-              )}
-            {workspaceDialogError && <p className="mt-2 break-words px-2 text-xs leading-4 text-danger-500" role="alert">{workspaceDialogError}</p>}
-            {!isTauriRuntimeAvailable() && <p className="mt-2 px-2 text-xs leading-4 text-text-muted">{t("workspace.previewReadOnly")}</p>}
+            )}
+            {workspaceError && (
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-[10px] leading-4 text-danger-500" role="alert" aria-live="assertive" aria-atomic="true">
+                <p className="min-w-0 flex-1 break-words">{workspaceError}</p>
+                {workspaceStatus === "error" && (
+                  <button
+                    type="button"
+                    onClick={() => { void retryWorkspaces().catch(() => undefined); }}
+                    disabled={!isTauriRuntimeAvailable() || workspaceBusy}
+                    aria-busy={isRetryingWorkspace}
+                    aria-describedby={workspaceStatusId}
+                    className="ui-btn ui-btn-danger min-h-11 shrink-0 px-3"
+                  >
+                    {isRetryingWorkspace ? <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <RefreshCw className="h-4 w-4" aria-hidden="true" />}
+                    <span>{isRetryingWorkspace ? t("workspace.loading") : t("common.retry")}</span>
+                  </button>
+                )}
+              </div>
+            )}
+            {workspaceDialogError && <p className="mt-2 break-words text-[10px] leading-4 text-danger-500" role="alert">{workspaceDialogError}</p>}
           </>
         ) : (
           <button
             type="button"
             onClick={toggleSidebar}
-            className="motion-press flex min-h-11 w-full items-center justify-center rounded-lg text-text-secondary hover:bg-surface-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400"
+            className="ui-icon-btn w-full"
             aria-label={t("workspace.openSwitcher")}
             title={t("workspace.openSwitcher")}
           >
@@ -293,85 +308,71 @@ export function Sidebar() {
         )}
       </section>
 
-      {/* Navigation */}
-      <nav className="min-h-0 flex-1 space-y-4 overflow-y-auto px-2 py-4" aria-label={t("nav.sections")}>
+      <nav className="min-h-0 flex-1 space-y-3 overflow-x-hidden overflow-y-auto px-2 py-2" aria-label={t("nav.sections")}>
         {NAV_SECTIONS.map(({ labelKey, items }) => (
-          <div key={labelKey} className="space-y-1">
+          <div key={labelKey} className="space-y-0.5">
             {(mobileNavOpen || !sidebarCollapsed) && (
-              <p className="nav-section-label px-3 pb-1.5 pt-0.5">{t(labelKey)}</p>
+              <p className="nav-section-label px-2 pb-1 pt-1.5">{t(labelKey)}</p>
             )}
             {items.map(({ id, glyph, labelKey: itemLabelKey, shortcut }) => {
               const label = t(itemLabelKey);
               return (
-              <button
-                key={id}
-                onClick={() => {
-                  setActivePanel(id);
-                  setMobileNavOpen(false);
-                }}
-                className={`motion-press nav-item group flex min-h-11 w-full items-center justify-start gap-3 rounded-lg px-3 py-2.5 ${
-                  sidebarCollapsed ? "md:justify-center" : "md:justify-start"
-                } ${activePanel === id ? "nav-item-active" : "text-text-secondary"}`}
-                title={label}
-                aria-current={activePanel === id ? "page" : undefined}
-              >
-                <span className="nav-icon-shell" aria-hidden="true">
-                  <ProductGlyph name={glyph} size={18} className="h-[18px] w-[18px] flex-shrink-0" />
-                </span>
-                {(mobileNavOpen || !sidebarCollapsed) && (
-                  <>
-                    <span className="flex-1 text-left text-sm font-medium">{label}</span>
-                    {!mobileNavOpen && (
-                      <span className="hidden font-mono text-[10px] text-text-muted md:block">{shortcut}</span>
-                    )}
-                  </>
-                )}
-              </button>
+                <button
+                  key={id}
+                  onClick={() => {
+                    setActivePanel(id);
+                    setMobileNavOpen(false);
+                  }}
+                  className={"motion-press nav-item group flex min-h-11 w-full items-center justify-start gap-2.5 rounded-[4px] px-2.5 " +
+                    (sidebarCollapsed ? "md:justify-center" : "md:justify-start") +
+                    (activePanel === id ? " nav-item-active" : " text-text-secondary")}
+                  title={label}
+                  aria-current={activePanel === id ? "page" : undefined}
+                >
+                  <span className="nav-icon-shell" aria-hidden="true">
+                    <ProductGlyph name={glyph} size={18} className="h-[18px] w-[18px] flex-shrink-0" />
+                  </span>
+                  {(mobileNavOpen || !sidebarCollapsed) && (
+                    <>
+                      <span className="flex-1 text-left text-sm font-medium">{label}</span>
+                      {!mobileNavOpen && (
+                        <span className="hidden font-mono text-[10px] text-text-muted opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-visible:opacity-100 md:block" aria-hidden="true">{shortcut}</span>
+                      )}
+                    </>
+                  )}
+                </button>
               );
             })}
           </div>
         ))}
       </nav>
 
-      {/* Footer */}
-      <div className="space-y-2 border-t border-border-primary p-2.5 md:p-3">
-        {/* Model indicator */}
-        {(mobileNavOpen || !sidebarCollapsed) && (
-          <div className="model-status-card rounded-xl bg-surface-tertiary px-3 py-2.5">
-            <div className="mb-1.5 flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.16em] text-text-muted">
-              <Radio className="h-3 w-3 text-accent-cyan" aria-hidden="true" />
-              {t("nav.activeModel")}
-            </div>
-            <div className="truncate font-mono text-xs font-medium text-claw-700 dark:text-claw-300">
-              {currentModel ?? t("common.unavailable")}
-            </div>
-          </div>
-        )}
-
-        {/* Theme toggle */}
-        <button
-          onClick={toggleDarkMode}
-          className="motion-press flex min-h-11 w-full items-center justify-center gap-3 rounded-lg px-3 py-2 text-text-secondary hover:bg-surface-hover md:justify-start"
-          aria-label={isDarkMode ? t("nav.useLight") : t("nav.useDark")}
-          title={isDarkMode ? t("nav.useLight") : t("nav.useDark")}
-        >
-          <span className="flex h-5 w-5 items-center justify-center">
-            {isDarkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          </span>
-          {!sidebarCollapsed && (
-            <span className="hidden text-sm md:block">{isDarkMode ? t("nav.lightMode") : t("nav.darkMode")}</span>
-          )}
-        </button>
-        <button
-          type="button"
-          onClick={() => setLocale(locale === "en" ? "zh-CN" : "en")}
-          className="motion-press flex min-h-11 w-full items-center justify-center gap-3 rounded-lg px-3 py-2 text-text-secondary hover:bg-surface-hover hover:text-text-primary md:justify-start"
-          aria-label={t("nav.switchLanguage")}
-          title={t("nav.switchLanguage")}
-        >
-          <span className="flex h-5 w-5 items-center justify-center"><Languages className="h-4 w-4" aria-hidden="true" /></span>
-          {!sidebarCollapsed && <span className="hidden text-sm md:block">{locale === "en" ? t("nav.chineseShort") : t("nav.englishShort")}</span>}
-        </button>
+      <div className="border-t border-border-primary">
+        <div className={"grid gap-1 p-2 " + (sidebarCollapsed && !mobileNavOpen ? "grid-cols-1" : "grid-cols-2")}>
+          <button
+            onClick={toggleDarkMode}
+            className={"motion-press nav-item flex min-h-11 w-full items-center justify-start gap-2 rounded-[4px] px-2 text-xs " + (sidebarCollapsed && !mobileNavOpen ? "md:justify-center" : "")}
+            aria-label={isDarkMode ? t("nav.useLight") : t("nav.useDark")}
+            title={isDarkMode ? t("nav.useLight") : t("nav.useDark")}
+          >
+            <span className="nav-icon-shell">
+              {isDarkMode ? <Sun className="h-3.5 w-3.5" aria-hidden="true" /> : <Moon className="h-3.5 w-3.5" aria-hidden="true" />}
+            </span>
+            {(mobileNavOpen || !sidebarCollapsed) && (
+              <span className="truncate">{isDarkMode ? t("nav.lightMode") : t("nav.darkMode")}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setLocale(locale === "en" ? "zh-CN" : "en")}
+            className={"motion-press nav-item flex min-h-11 w-full items-center justify-start gap-2 rounded-[4px] px-2 text-xs " + (sidebarCollapsed && !mobileNavOpen ? "md:justify-center" : "")}
+            aria-label={t("nav.switchLanguage")}
+            title={t("nav.switchLanguage")}
+          >
+            <span className="nav-icon-shell"><Languages className="h-3.5 w-3.5" aria-hidden="true" /></span>
+            {(mobileNavOpen || !sidebarCollapsed) && <span className="truncate">{locale === "en" ? t("nav.chineseShort") : t("nav.englishShort")}</span>}
+          </button>
+        </div>
       </div>
     </aside>
   );

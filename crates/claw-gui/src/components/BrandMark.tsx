@@ -11,11 +11,12 @@ interface ClawLogoProps {
 }
 
 /**
- * Claw's identity mark: a guarded runtime core surrounded by three controlled
- * arcs. It is inline SVG so the shell, empty states, and status surfaces share
- * one crisp vector language at every scale.
+ * Claw's identity mark: three controlled arcs around a gated core. The core is
+ * drawn as three short bars, the same tick language used for selection,
+ * progress and checkpoints across the shell. Monochrome by design so the mark
+ * inherits the oxide accent instead of carrying a second brand gradient.
  */
-export function ClawMark({ size = 24, label, className, ...props }: ClawMarkProps) {
+export function ClawMark({ size = 20, label, className, ...props }: ClawMarkProps) {
   return (
     <svg
       {...props}
@@ -37,15 +38,16 @@ export function ClawMark({ size = 24, label, className, ...props }: ClawMarkProp
       />
       <path
         d="M24 10.5 34.25 16v12L24 33.5 13.75 28V16L24 10.5Z"
-        fill="currentColor"
-        fillOpacity="0.1"
         stroke="currentColor"
-        strokeWidth="1.65"
+        strokeWidth="1.6"
         strokeLinejoin="round"
       />
-      <path d="m24 16.2 4.7 2.6v5.4L24 26.8l-4.7-2.6v-5.4l4.7-2.6Z" fill="currentColor" />
-      <circle cx="24" cy="21.5" r="1.45" fill="currentColor" fillOpacity="0.72" />
-      <path d="M10.25 21.4h3.1M34.65 26.6h3.1" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" opacity="0.72" />
+      <path
+        d="M19.75 19.5v9M24 18.5v11M28.25 19.5v9"
+        stroke="currentColor"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+      />
     </svg>
   );
 }
@@ -53,17 +55,17 @@ export function ClawMark({ size = 24, label, className, ...props }: ClawMarkProp
 export function ClawLogo({ compact = false, className = "" }: ClawLogoProps) {
   return (
     <div
-      className={`flex min-w-0 items-center gap-2.5 ${className}`}
+      className={"flex min-w-0 items-center gap-2.5 " + className}
       role={compact ? "img" : undefined}
       aria-label={compact ? "Claw Kernel" : undefined}
     >
       <span className="brand-mark-frame" aria-hidden="true">
-        <ClawMark size={compact ? 24 : 26} />
+        <ClawMark size={compact ? 22 : 24} />
       </span>
       {!compact && (
         <span className="min-w-0 leading-none">
-          <span className="block truncate text-[13px] font-semibold tracking-[0.02em] text-text-primary">Claw Kernel</span>
-          <span className="mt-1 block truncate text-[9px] font-medium uppercase tracking-[0.14em] text-text-muted">Runtime</span>
+          <span className="block truncate text-sm font-semibold text-text-primary">Claw Kernel</span>
+          <span className="mt-1.5 block truncate font-mono text-[10px] text-text-muted">runtime console</span>
         </span>
       )}
     </div>

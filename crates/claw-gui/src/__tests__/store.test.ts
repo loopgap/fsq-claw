@@ -1641,7 +1641,7 @@ describe("AppStore", () => {
     expect(useAppStore.getState().providerProjectionStatus).toBe("ready");
   });
 
-  it("acknowledges a terminal receipt only after installing the assistant message", async () => {
+  it("starts a durable run without sending an ACK", async () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
     vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === "start_run") {
@@ -1711,9 +1711,9 @@ describe("AppStore", () => {
       runtimeEventHandlers.set(event, handler as (runtimeEvent: RuntimeEvent) => void);
       return () => {};
     });
-    vi.mocked(invoke).mockResolvedValue([
-      { id: "durable-1", role: "assistant", content: "recovered", timestamp: "now" },
-    ]);
+    vi.mocked(invoke).mockResolvedValue(runtimeSnapshot(3, {
+      messages: [{ role: "assistant", content: "recovered" }],
+    }));
 
     await useAppStore.getState().initializeRuntimeEvents();
     const runtimeHandler = runtimeEventHandlers.get("runtime-event");
@@ -1727,6 +1727,12 @@ describe("AppStore", () => {
     await Promise.resolve();
 
     expect(invoke).toHaveBeenCalledWith("get_run_snapshot", { runId: "run-1" });
+    await vi.waitFor(() => {
+      expect(useAppStore.getState().messages).toContainEqual(
+        expect.objectContaining({ id: "run-1", role: "assistant", content: "recovered" }),
+      );
+    });
+    expect(useAppStore.getState().runs["run-1"]?.sequence).toBe(3);
   });
 
   it("requests a snapshot when the first observed event starts after sequence one", async () => {
@@ -1934,6 +1940,7 @@ describe("AppStore", () => {
     const lifecycle = deferred<{ active_runs: RunSnapshot[] }>();
     vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === "get_runtime_lifecycle") return lifecycle.promise;
+      if (command === "get_run_snapshot") return runtimeSnapshot(1);
       throw new Error(`unexpected command: ${command}`);
     });
 
@@ -2006,6 +2013,7 @@ describe("AppStore", () => {
     const lifecycle = deferred<{ active_runs: RunSnapshot[] }>();
     vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === "get_runtime_lifecycle") return lifecycle.promise;
+      if (command === "get_run_snapshot") return runtimeSnapshot(2);
       throw new Error(`unexpected command: ${command}`);
     });
     let stop: (() => void) | undefined;
@@ -2138,7 +2146,16 @@ describe("AppStore", () => {
       runtimeEventHandlers.set(event, handler as (runtimeEvent: RuntimeEvent) => void);
       return () => {};
     });
-    vi.mocked(invoke).mockResolvedValue({ active_runs: [] });
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_runtime_lifecycle") return { active_runs: [] };
+      if (command === "get_run_snapshot") {
+        return runtimeSnapshot(2, {
+          state: "completed",
+          messages: [{ role: "assistant", content: "done" }],
+        });
+      }
+      throw new Error(`unexpected command: ${command}`);
+    });
 
     await useAppStore.getState().initializeRuntimeEvents();
     runtimeEventHandlers.get("runtime-event")?.({
@@ -2566,14 +2583,30 @@ describe("AppStore", () => {
       },
       activeRunId: "run-ack",
       streamingMessageId: "run-ack",
+      messages: [{ id: "run-ack", role: "assistant", content: "durable reply", timestamp: null, threadId: "thread-1" }],
     });
-    vi.mocked(invoke).mockResolvedValue(undefined);
+    const acknowledgement = deferred<void>();
+    vi.mocked(invoke).mockReturnValueOnce(acknowledgement.promise);
 
+    const pending = useAppStore.getState().acknowledgeRun("run-ack");
+    expect(useAppStore.getState().runs["run-ack"]?.ack_required).toBe(true);
+    expect(useAppStore.getState().activeRunId).toBe("run-ack");
+    expect(useAppStore.getState().streamingMessageId).toBe("run-ack");
+
+    acknowledgement.reject(new Error("database busy"));
+    await expect(pending).rejects.toThrow("database busy");
+    expect(useAppStore.getState().runs["run-ack"]?.request_id).toBe("request-ack");
+    expect(useAppStore.getState().activeRunId).toBe("run-ack");
+    expect(useAppStore.getState().streamingMessageId).toBe("run-ack");
+    expect(useAppStore.getState().messages[0]?.content).toBe("durable reply");
+
+    vi.mocked(invoke).mockResolvedValueOnce(undefined);
     await useAppStore.getState().acknowledgeRun("run-ack");
 
     expect(useAppStore.getState().runs["run-ack"]).toBeUndefined();
     expect(useAppStore.getState().activeRunId).toBeNull();
     expect(useAppStore.getState().streamingMessageId).toBeNull();
+    expect(useAppStore.getState().messages[0]?.content).toBe("durable reply");
   });
 
   // 反转自旧断言："applies a model only after durable proposal review and

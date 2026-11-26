@@ -6,6 +6,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useAppStore, type ContextState, type WorktreeState } from "@/store/appStore";
 import { workspacePathLabel } from "@/components/workspace/WorkspacePath";
+import type { MemorySearchResult } from "@/types/api";
+import App from "@/App";
 
 /**
  * Explicit context fixture. The store ships no fabricated default context, so
@@ -76,7 +78,6 @@ describe("Components", () => {
   });
 
   it("should render App without crashing", async () => {
-    const { default: App } = await import("@/App");
     render(<App />);
     // Should render sidebar
     expect(document.querySelector("aside")).toBeInTheDocument();
@@ -772,7 +773,6 @@ describe("Components", () => {
   it("surfaces a runtime event bridge failure and retries the listener", async () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
     vi.mocked(listen).mockRejectedValueOnce(new Error("bridge unavailable"));
-    const { default: App } = await import("@/App");
 
     render(<App />);
 
@@ -1694,7 +1694,6 @@ describe("Components", () => {
 
   it("announces secondary panel loading without collapsing the workspace", async () => {
     useAppStore.setState({ activePanel: "settings" });
-    const { default: App } = await import("@/App");
 
     render(<App />);
 
@@ -1702,7 +1701,6 @@ describe("Components", () => {
   });
 
   it("uses the displayed 1-9 navigation order for keyboard shortcuts", async () => {
-    const { default: App } = await import("@/App");
     render(<App />);
 
     fireEvent.keyDown(window, { key: "9", ctrlKey: true });
@@ -1711,7 +1709,6 @@ describe("Components", () => {
   });
 
   it("honors the displayed zero shortcut for settings", async () => {
-    const { default: App } = await import("@/App");
     render(<App />);
 
     fireEvent.keyDown(window, { key: "0", ctrlKey: true });
@@ -1720,7 +1717,6 @@ describe("Components", () => {
   });
 
   it("does not steal navigation shortcuts from an editing field", async () => {
-    const { default: App } = await import("@/App");
     render(<App />);
 
     const input = screen.getByRole("textbox", { name: "Message Claw" });
@@ -1730,7 +1726,6 @@ describe("Components", () => {
   });
 
   it("closes mobile navigation after selection and preserves a focus route", async () => {
-    const { default: App } = await import("@/App");
     render(<App />);
 
     expect(screen.getByRole("link", { name: "Skip to main content" })).toHaveAttribute(
@@ -1771,7 +1766,6 @@ describe("Components", () => {
     });
 
     try {
-      const { default: App } = await import("@/App");
       render(<App />);
 
       const trigger = screen.getByRole("button", { name: "Open navigation" });
@@ -1845,7 +1839,6 @@ describe("Components", () => {
     });
 
     try {
-      const { default: App } = await import("@/App");
       render(<App />);
 
       fireEvent.click(screen.getByRole("button", { name: "Open navigation" }));
@@ -1891,7 +1884,6 @@ describe("Components", () => {
     });
 
     try {
-      const { default: App } = await import("@/App");
       const { unmount } = render(<App />);
 
       const rail = document.getElementById("workspace-context-rail");
@@ -1980,7 +1972,6 @@ describe("Components", () => {
     });
 
     try {
-      const { default: App } = await import("@/App");
       render(<App />);
 
       const trigger = document.querySelector(".workspace-rail-tab") as HTMLButtonElement;
@@ -2032,7 +2023,6 @@ describe("Components", () => {
     });
 
     try {
-      const { default: App } = await import("@/App");
       const firstRender = render(<App />);
       const tabletTrigger = document.querySelector(".workspace-rail-tab") as HTMLButtonElement;
       const main = screen.getByRole("main", { name: "Chat workspace" });
@@ -2073,7 +2063,6 @@ describe("Components", () => {
   it("makes the document root the single owner of theme state", async () => {
     document.documentElement.classList.add("dark");
     useAppStore.setState({ isDarkMode: false });
-    const { default: App } = await import("@/App");
 
     render(<App />);
 
@@ -2081,7 +2070,6 @@ describe("Components", () => {
   });
 
   it("keeps the brand mark monochrome and the inspector adaptive", async () => {
-    const { default: App } = await import("@/App");
     render(<App />);
 
     expect(document.querySelector('svg path[stroke="currentColor"]')).toBeInTheDocument();
@@ -2093,7 +2081,6 @@ describe("Components", () => {
   });
 
   it("uses product glyphs for primary navigation while keeping familiar actions separate", async () => {
-    const { default: App } = await import("@/App");
     render(<App />);
 
     const primaryNavigation = screen.getByRole("complementary", { name: "Primary navigation" });
@@ -3521,7 +3508,7 @@ describe("Components", () => {
     });
     vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === "execute_tool") {
-        return { state: "Succeeded", output: "ok", metrics: { duration_ms: 1 } };
+        return { state: "Succeeded", output: "ok", metrics: { duration_ms: 1 }, runtime_run_id: "agent:gui-tool" };
       }
       return {};
     });
@@ -3538,6 +3525,7 @@ describe("Components", () => {
       arguments: { command: "echo safe" },
     }));
     expect(invoke).not.toHaveBeenCalledWith("get_tool_policy", expect.anything());
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("acknowledge_run", { runId: "agent:gui-tool" }));
   });
 
   it("announces tool execution outcomes and exposes execution busy state", async () => {
@@ -3549,6 +3537,7 @@ describe("Components", () => {
       output_summary?: string;
       error?: string;
       metrics: { duration_ms: number };
+      runtime_run_id?: string;
     }) => void;
     const pendingExecution = new Promise<{
       state: "Succeeded" | "Failed";
@@ -3556,9 +3545,12 @@ describe("Components", () => {
       output_summary?: string;
       error?: string;
       metrics: { duration_ms: number };
+      runtime_run_id?: string;
     }>((resolve) => {
       resolveExecution = resolve;
     });
+    let resolveAck!: () => void;
+    const pendingAck = new Promise<void>((resolve) => { resolveAck = resolve; });
     let executeAttempts = 0;
     useAppStore.setState({
       loadTools,
@@ -3577,8 +3569,9 @@ describe("Components", () => {
       if (command === "execute_tool") {
         executeAttempts += 1;
         if (executeAttempts === 1) return pendingExecution;
-        return { state: "Failed", error: "denied", output_summary: "denied", metrics: { duration_ms: 2 } };
+        return { state: "Failed", error: "denied", output_summary: "denied", metrics: { duration_ms: 2 }, runtime_run_id: "agent:failed-tool" };
       }
+      if (command === "acknowledge_run") return pendingAck;
       return {};
     });
     const { ToolsPanel } = await import("@/components/tools/ToolsPanel");
@@ -3590,20 +3583,52 @@ describe("Components", () => {
 
     await waitFor(() => expect(executionRegion).toHaveAttribute("aria-busy", "true"));
     expect(executeButton).toBeDisabled();
+    expect(invoke).not.toHaveBeenCalledWith("acknowledge_run", expect.anything());
     await act(async () => {
-      resolveExecution({ state: "Succeeded", output: "ok", metrics: { duration_ms: 1 } });
+      resolveExecution({ state: "Succeeded", output: "ok", metrics: { duration_ms: 1 }, runtime_run_id: "agent:measured-tool" });
       await pendingExecution;
     });
 
     expect(await screen.findByRole("status")).toHaveTextContent("Success");
     // A measured duration is rendered; it is never synthesized from nothing.
     expect(screen.getByRole("status")).toHaveTextContent("1ms");
+    expect(invoke).toHaveBeenCalledWith("acknowledge_run", { runId: "agent:measured-tool" });
+    expect(executionRegion).toHaveAttribute("aria-busy", "true");
+    await act(async () => { resolveAck(); await pendingAck; });
     expect(executionRegion).toHaveAttribute("aria-busy", "false");
 
     fireEvent.click(screen.getByRole("button", { name: "Execute Tool" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Failed");
     expect(screen.getByRole("alert")).toHaveTextContent("2ms");
     expect(executionRegion).toHaveAttribute("aria-busy", "false");
+    expect(invoke).not.toHaveBeenCalledWith("acknowledge_run", { runId: "agent:failed-tool" });
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "acknowledge_run")).toHaveLength(1);
+  });
+
+  it("keeps the actual tool result and run identity when delivery acknowledgment fails", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    useAppStore.setState({
+      loadTools: vi.fn().mockResolvedValue(undefined),
+      toolsStatus: "ready", toolsError: null, selectedTool: "bash",
+      tools: [{ name: "bash", description: "Execute", category: "system", parameters: { type: "object" }, requiresConfirmation: false }],
+    });
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "execute_tool") {
+        return { state: "Succeeded", output: "actual-output", metrics: { duration_ms: 37 }, runtime_run_id: "agent:retained-tool" };
+      }
+      if (command === "acknowledge_run") throw new Error("ACK unavailable");
+      return {};
+    });
+    const { ToolsPanel } = await import("@/components/tools/ToolsPanel");
+    render(<ToolsPanel />);
+    fireEvent.click(screen.getByRole("button", { name: "Execute Tool" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("ACK unavailable"));
+    expect(screen.getByRole("status")).toHaveTextContent("Success");
+    expect(screen.getByRole("status")).toHaveTextContent("actual-output");
+    expect(screen.getByRole("status")).toHaveTextContent("37ms");
+    expect(screen.getByRole("status")).toHaveTextContent("agent:retained-tool");
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "execute_tool")).toHaveLength(1);
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "acknowledge_run")).toHaveLength(1);
   });
 
   it("renders no duration at all when no tool execution was measured", async () => {
@@ -3645,6 +3670,7 @@ describe("Components", () => {
     expect(failedAlert).toHaveTextContent("tool dispatch failed");
     expect(failedAlert).toHaveTextContent("Unavailable");
     expect(failedAlert).not.toHaveTextContent("0ms");
+    expect(invoke).not.toHaveBeenCalledWith("acknowledge_run", expect.anything());
   });
 
   it("keeps the agent workspace labelled and responsive", async () => {
@@ -4798,6 +4824,64 @@ describe("Components", () => {
     }
   });
 
+  it("renders memory provenance as text and preserves small relevance scores", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const result: MemorySearchResult = {
+      id: "inspection-stop",
+      content: '<img src="invalid" onerror="alert(1)"> stop ACK is historical evidence',
+      score: 0.00000189,
+      timestamp: "2026-11-23T00:00:00Z",
+      metadata: { source: 'run:inspection/action:stop "original"', tags: ["episodic"], importance: 0.5 },
+    };
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_stats") return { total_sessions: 1, total_messages: 2, total_tokens: 3, db_size_mb: 0.01, compression_ratio: null };
+      if (command === "search_memory") return [result];
+      return {};
+    });
+    const { MemoryBrowser } = await import("@/components/memory/MemoryBrowser");
+    const { unmount } = render(<MemoryBrowser />);
+    try {
+      const input = screen.getByRole("textbox", { name: "Search memory" });
+      fireEvent.change(input, { target: { value: "stop" } });
+      fireEvent.click(screen.getByRole("button", { name: "Search" }));
+      await screen.findByText(result.content);
+      expect(screen.getByText("Relevance: 0.00000189")).toBeInTheDocument();
+      expect(screen.getByText('Source: run:inspection/action:stop "original"')).toBeInTheDocument();
+      expect(screen.getByText(result.timestamp)).toHaveAttribute("datetime", result.timestamp);
+      expect(document.querySelector('img[src="invalid"]')).not.toBeInTheDocument();
+      fireEvent.change(input, { target: { value: "draft query" } });
+      expect(screen.getByText("Query: stop")).toBeInTheDocument();
+      expect(vi.mocked(invoke).mock.calls.filter(([name]) => name === "search_memory")).toHaveLength(1);
+    } finally {
+      unmount();
+    }
+  });
+
+  it("does not submit a memory search while confirming IME input", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_stats") return { total_sessions: 1, total_messages: 2, total_tokens: 3, db_size_mb: 0.01, compression_ratio: null };
+      if (command === "search_memory") return [];
+      return {};
+    });
+    const { MemoryBrowser } = await import("@/components/memory/MemoryBrowser");
+    const { unmount } = render(<MemoryBrowser />);
+    try {
+      const input = screen.getByRole("textbox", { name: "Search memory" });
+      fireEvent.change(input, { target: { value: "电池" } });
+      fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+      fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+      expect(vi.mocked(invoke).mock.calls.filter(([name]) => name === "search_memory")).toHaveLength(0);
+      fireEvent.keyDown(input, { key: "Enter", keyCode: 13 });
+      await screen.findByText("No matching memories found.");
+      expect(vi.mocked(invoke).mock.calls.filter(([name]) => name === "search_memory")).toEqual([
+        ["search_memory", { query: "电池", limit: 20 }],
+      ]);
+    } finally {
+      unmount();
+    }
+  });
+
   it("disables blank memory searches and announces an empty result", async () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
     vi.mocked(invoke).mockImplementation(async (command) => {
@@ -4828,7 +4912,7 @@ describe("Components", () => {
       fireEvent.change(input, { target: { value: "missing" } });
       fireEvent.click(search);
 
-      const searchPanel = screen.getByRole("heading", { name: "Semantic Search" }).closest("div") as HTMLElement;
+      const searchPanel = screen.getByRole("heading", { name: "Memory Search" }).closest("div") as HTMLElement;
       const empty = await within(searchPanel).findByRole("status");
       expect(empty).toHaveTextContent("No matching memories found.");
       expect(vi.mocked(invoke).mock.calls.filter(([name]) => name === "search_memory")).toHaveLength(1);
@@ -5005,6 +5089,7 @@ describe("Components", () => {
     vi.mocked(invoke).mockResolvedValueOnce({
       state: "Succeeded",
       output: JSON.stringify({ ack_stage: "requested", safe_state: "unconfirmed", safe_state_confirmed: false }),
+      runtime_run_id: "agent:requested-stop",
     });
     const { RobotSafetyCard } = await import("@/components/process/ProcessPanel");
 
@@ -5018,12 +5103,13 @@ describe("Components", () => {
     expect(await screen.findByText("Protective stop request sent; device SafeState is not confirmed.")).toBeInTheDocument();
     expect(screen.getByText(/Legacy\/non-safety-rated mode/)).toBeInTheDocument();
     expect(screen.queryByText("Device confirmed SafeState.")).not.toBeInTheDocument();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("acknowledge_run", { runId: "agent:requested-stop" }));
   });
 
   it("keeps protective stop single-flight and distinguishes explicit ACK states", async () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
-    let resolveStop!: (value: { state: string; output?: string }) => void;
-    const pendingStop = new Promise<{ state: string; output?: string }>((resolve) => { resolveStop = resolve; });
+    let resolveStop!: (value: { state: string; output?: string; runtime_run_id?: string }) => void;
+    const pendingStop = new Promise<{ state: string; output?: string; runtime_run_id?: string }>((resolve) => { resolveStop = resolve; });
     vi.mocked(invoke).mockImplementationOnce(async () => pendingStop);
     const { RobotSafetyCard } = await import("@/components/process/ProcessPanel");
 
@@ -5034,13 +5120,36 @@ describe("Components", () => {
     expect(stopButton).toBeDisabled();
     fireEvent.click(stopButton);
     expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "execute_tool")).toHaveLength(1);
+    expect(invoke).not.toHaveBeenCalledWith("acknowledge_run", expect.anything());
 
     resolveStop({
       state: "Succeeded",
       output: JSON.stringify({ ack_stage: "accepted" }),
+      runtime_run_id: "agent:pending-stop",
     });
     await waitFor(() => expect(screen.getByText("Device accepted the protective stop request; waiting for SafeState.")).toBeInTheDocument());
     expect(screen.queryByText("Device confirmed SafeState.")).not.toBeInTheDocument();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("acknowledge_run", { runId: "agent:pending-stop" }));
+  });
+
+  it("keeps the device stop observation when runtime delivery acknowledgment fails", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "execute_tool") return {
+        state: "Succeeded", output: JSON.stringify({ ack_stage: "accepted" }), runtime_run_id: "agent:stop-delivery",
+      };
+      if (command === "acknowledge_run") throw new Error("ACK unavailable");
+      return {};
+    });
+    const { RobotSafetyCard } = await import("@/components/process/ProcessPanel");
+    render(<RobotSafetyCard robot={{ assurance_mode: "guarded", connection_state: "connected" }} />);
+    fireEvent.click(screen.getByRole("button", { name: "Request protective stop" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("agent:stop-delivery"));
+    expect(screen.getByRole("alert")).toHaveTextContent("ACK unavailable");
+    expect(screen.getByText("Device accepted the protective stop request; waiting for SafeState.")).toBeInTheDocument();
+    expect(screen.queryByText("Device confirmed SafeState.")).not.toBeInTheDocument();
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "execute_tool")).toHaveLength(1);
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "acknowledge_run")).toHaveLength(1);
   });
 
   it("recognizes SafeState only from explicit inner confirmation fields", async () => {
@@ -5296,8 +5405,8 @@ describe("Components", () => {
 
       resolveDiagnostics({
         status: "healthy",
-        provider_connected: true,
-        memory_connected: true,
+        provider_available: true,
+        memory_available: true,
         config_loaded: true,
         uptime_seconds: 1,
         metrics: { total_requests: 0, total_tokens: 0, avg_latency_ms: 0, error_count: 0 },
@@ -5360,8 +5469,8 @@ describe("Components", () => {
       if (command === "run_diagnostics") {
         return {
           status: "healthy",
-          provider_connected: true,
-          memory_connected: true,
+          provider_available: true,
+          memory_available: true,
           config_loaded: true,
           uptime_seconds: 1,
           metrics: { total_requests: 0, total_tokens: 0, avg_latency_ms: 0, error_count: 0 },
@@ -5403,8 +5512,8 @@ describe("Components", () => {
       if (command === "run_diagnostics") {
         return {
           status: "healthy",
-          provider_connected: true,
-          memory_connected: true,
+          provider_available: true,
+          memory_available: true,
           config_loaded: true,
           uptime_seconds: 1,
           metrics: { total_requests: 1, total_tokens: 2, avg_latency_ms: 3, error_count: 0 },
@@ -5486,8 +5595,8 @@ describe("Components", () => {
       if (command === "run_diagnostics") {
         return {
           status: "healthy",
-          provider_connected: true,
-          memory_connected: true,
+          provider_available: true,
+          memory_available: true,
           config_loaded: true,
           uptime_seconds: 1,
           metrics: { total_requests: 1, total_tokens: 2, avg_latency_ms: 3, error_count: 0 },
@@ -5534,8 +5643,8 @@ describe("Components", () => {
       if (command === "run_diagnostics") {
         return {
           status: "healthy",
-          provider_connected: true,
-          memory_connected: true,
+          provider_available: true,
+          memory_available: true,
           config_loaded: true,
           uptime_seconds: 1,
           metrics: { total_requests: 1, total_tokens: 2, avg_latency_ms: 3, error_count: 0 },
@@ -5600,8 +5709,8 @@ describe("Components", () => {
       if (command === "run_diagnostics") {
         return {
           status: "healthy",
-          provider_connected: true,
-          memory_connected: true,
+          provider_available: true,
+          memory_available: true,
           config_loaded: true,
           uptime_seconds: 1,
           metrics: { total_requests: 1, total_tokens: 2, avg_latency_ms: 3, error_count: 0 },
@@ -5672,8 +5781,8 @@ describe("Components", () => {
       if (command === "run_diagnostics") {
         return {
           status: "healthy",
-          provider_connected: true,
-          memory_connected: true,
+          provider_available: true,
+          memory_available: true,
           config_loaded: true,
           uptime_seconds: 1,
           metrics: null,
@@ -5726,8 +5835,8 @@ describe("Components", () => {
       if (command === "run_diagnostics") {
         return {
           status: "healthy",
-          provider_connected: true,
-          memory_connected: true,
+          provider_available: true,
+          memory_available: true,
           config_loaded: true,
           uptime_seconds: 1,
           metrics: null,
@@ -6246,5 +6355,64 @@ describe("Components", () => {
     expect(taskTable).not.toHaveTextContent("0ms");
     expect(taskTable).not.toHaveTextContent("nullms");
     expect(taskTable).not.toHaveTextContent("NaN");
+  });
+
+  it("shows provider availability without claiming a connection and retains log identity", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    useAppStore.setState({ loadGovernanceProposals: vi.fn().mockResolvedValue(undefined), governanceStatus: "ready", governanceProposals: [] });
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "run_diagnostics") return {
+        status: "healthy", provider_available: true, memory_available: true,
+        uptime_seconds: 1, metrics: null, issues: [],
+      };
+      if (command === "get_logs") return [{
+        timestamp: "2026-11-18T00:00:00Z", level: "warn", message: "inspect original run",
+        run_id: "run-original", trace_id: "trace-original",
+      }];
+      return {};
+    });
+    const { DebugPanel } = await import("@/components/debug/DebugPanel");
+    render(<DebugPanel />);
+    await screen.findByText("healthy");
+    const provider = screen.getByText("Provider").closest(".glass-panel");
+    expect(provider).toHaveTextContent("Available");
+    expect(provider).not.toHaveTextContent("Connected");
+    expect(provider).toHaveTextContent("Availability does not prove a request succeeded");
+    expect(screen.getByText(/run_id: run-original/)).toBeInTheDocument();
+    expect(screen.getByText(/trace_id: trace-original/)).toBeInTheDocument();
+  });
+
+  it("shows unchecked provider state without labeling it available or unavailable", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    useAppStore.setState({ loadGovernanceProposals: vi.fn().mockResolvedValue(undefined), governanceStatus: "ready", governanceProposals: [] });
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "run_diagnostics") return { status: "healthy", provider_available: null, memory_available: true, uptime_seconds: 1, metrics: null, issues: [] };
+      if (command === "get_logs") return [];
+      return {};
+    });
+    const { DebugPanel } = await import("@/components/debug/DebugPanel");
+    render(<DebugPanel />);
+    const label = await screen.findByText("Provider");
+    const card = label.closest(".glass-panel") as HTMLElement;
+    expect(card).toHaveTextContent("Not checked");
+    expect(card).not.toHaveTextContent("Available");
+    expect(card).not.toHaveTextContent("Unavailable");
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("run_diagnostics");
+  });
+
+  it("reports malformed diagnostic and log responses without crashing or showing healthy", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    useAppStore.setState({ loadGovernanceProposals: vi.fn().mockResolvedValue(undefined), governanceStatus: "ready", governanceProposals: [] });
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "run_diagnostics") return { status: "healthy", issues: null };
+      if (command === "get_logs") return [{ timestamp: "invalid", level: "warn", message: {} }];
+      return {};
+    });
+    const { DebugPanel } = await import("@/components/debug/DebugPanel");
+    render(<DebugPanel />);
+    await screen.findByText("Diagnostics did not match the desktop contract. Retry the panel.");
+    expect(screen.getByText("Logs did not match the desktop contract. Retry the panel.")).toBeInTheDocument();
+    expect(screen.queryByText("healthy")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh diagnostics" })).toBeEnabled();
   });
 });

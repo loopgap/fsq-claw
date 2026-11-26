@@ -2,15 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { isTauriRuntimeAvailable, useAppStore } from "../../store/appStore";
 import {
-  Database,
   Search,
-  Layers,
-  Clock,
-  HardDrive,
   RefreshCw,
   Archive,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
+import { StateNotice } from "@/components/ui/StateNotice";
+import type { MemorySearchResult } from "@/types/api";
 
 interface MemoryStats {
   total_sessions: number;
@@ -30,7 +28,7 @@ export function MemoryBrowser() {
   const [searchError, setSearchError] = useState<string | null>(null);
   const [compressionStatus, setCompressionStatus] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<any[]>([]);
+  const [searchResults, setSearchResults] = useState<MemorySearchResult[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [searchPhase, setSearchPhase] = useState<SearchPhase>("idle");
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -88,7 +86,7 @@ export function MemoryBrowser() {
         setSearchPhase("error");
         return;
       }
-      const results = await invoke<any[]>("search_memory", {
+      const results = await invoke<MemorySearchResult[]>("search_memory", {
         query,
         limit: 20,
       });
@@ -162,13 +160,15 @@ export function MemoryBrowser() {
     })();
   };
 
+  const statValue = (value: number | string) => (stats ? value : statsError ? t("common.unavailable") : t("panel.loadingShort"));
+
   return (
-    <div className="flex flex-col h-full overflow-hidden">
+    <div className="flex h-full flex-col overflow-hidden">
       {/* Header */}
-      <header className="flex items-center justify-between px-6 py-3 border-b border-border-primary bg-surface-secondary/50">
-        <div className="flex items-center gap-3">
-          <Database className="w-5 h-5 text-claw-400" />
-          <h1 className="text-lg font-semibold">{t("panel.memoryBrowser")}</h1>
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border-primary px-4 py-3 sm:px-6">
+        <div className="min-w-0">
+          <p className="page-eyebrow">{t("nav.operations")}</p>
+          <h1 className="ui-title mt-0.5">{t("panel.memoryBrowser")}</h1>
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -176,9 +176,9 @@ export function MemoryBrowser() {
             onClick={handleCompress}
             disabled={isCompressing}
             aria-busy={isCompressing}
-            className="flex min-h-11 items-center gap-2 rounded-lg bg-surface-tertiary px-3 py-1.5 text-sm transition-colors hover:bg-surface-hover disabled:cursor-wait disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-400"
+            className="ui-btn ui-btn-secondary min-h-11 px-3 text-sm"
           >
-            <Archive className="w-4 h-4" />
+            <Archive className="h-4 w-4" aria-hidden="true" />
             {isCompressing ? t("panel.compressing") : t("panel.compress")}
           </button>
           <button
@@ -187,94 +187,141 @@ export function MemoryBrowser() {
             onClick={() => { void loadStats().catch(() => undefined); }}
             disabled={isRefreshing}
             aria-busy={isRefreshing}
-            className="min-h-11 min-w-11 rounded-lg p-2 transition-colors hover:bg-surface-hover disabled:cursor-wait disabled:opacity-50"
+            className="ui-icon-btn min-h-11 min-w-11"
           >
-            <RefreshCw className={`w-4 h-4 ${isRefreshing ? "animate-spin motion-reduce:animate-none" : ""}`} />
+            <RefreshCw className={`h-4 w-4 ${isRefreshing ? "animate-spin motion-reduce:animate-none" : ""}`} aria-hidden="true" />
           </button>
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-6 space-y-6">
-        {/* Stats Grid */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <StatCard icon={Layers} label={t("panel.sessions")} value={stats ? stats.total_sessions : statsError ? t("common.unavailable") : t("panel.loadingShort")} />
-          <StatCard icon={Clock} label={t("panel.messages")} value={stats ? stats.total_messages : statsError ? t("common.unavailable") : t("panel.loadingShort")} />
-          <StatCard icon={Database} label={t("panel.tokens")} value={stats ? stats.total_tokens : statsError ? t("common.unavailable") : t("panel.loadingShort")} />
-          <StatCard
-            icon={HardDrive}
-            label="DB Size"
-            value={stats ? `${stats.db_size_mb.toFixed(2)} MB` : statsError ? t("common.unavailable") : t("panel.loadingShort")}
+      <div className="panel-scroll flex-1 space-y-4 overflow-y-auto p-4 sm:p-6">
+        {/* Stats band */}
+        {statsError ? (
+          <StateNotice
+            tone="warning"
+            code="Unavailable"
+            title={t("panel.memoryStatsTitle")}
+            description={statsError}
+            action={isTauriRuntimeAvailable() ? (
+              <button
+                type="button"
+                onClick={() => { void loadStats().catch(() => undefined); }}
+                disabled={isRefreshing}
+                aria-busy={isRefreshing}
+                className="ui-btn ui-btn-secondary min-h-11 px-3 text-xs"
+              >
+                {t("common.retry")}
+              </button>
+            ) : undefined}
           />
+        ) : (
+        <div className="meter-band">
+          <div className="meter-cell">
+            <div className="ui-label">{t("panel.sessions")}</div>
+            <div className="mt-1 font-mono text-base tabular-nums text-text-primary">
+              {statValue(stats ? stats.total_sessions : t("panel.loadingShort"))}
+            </div>
+          </div>
+          <div className="meter-cell">
+            <div className="ui-label">{t("panel.messages")}</div>
+            <div className="mt-1 font-mono text-base tabular-nums text-text-primary">
+              {statValue(stats ? stats.total_messages : t("panel.loadingShort"))}
+            </div>
+          </div>
+          <div className="meter-cell">
+            <div className="ui-label">{t("panel.tokens")}</div>
+            <div className="mt-1 font-mono text-base tabular-nums text-text-primary">
+              {statValue(stats ? stats.total_tokens : t("panel.loadingShort"))}
+            </div>
+          </div>
+          <div className="meter-cell">
+            <div className="ui-label">{t("panel.dbSize")}</div>
+            <div className="mt-1 font-mono text-base tabular-nums text-text-primary">
+              {statValue(stats ? `${stats.db_size_mb.toFixed(2)} MB` : t("panel.loadingShort"))}
+            </div>
+          </div>
         </div>
-        {statsError && (
-          <p role="alert" className="text-sm text-red-300">
-            {t("panel.memoryStatisticsUnavailable", { error: statsError })}
-          </p>
         )}
 
         {/* Search */}
-        <div className="glass-panel p-4">
-          <h3 className="text-sm font-medium text-text-secondary mb-3 flex items-center gap-2">
-            <Search className="w-4 h-4" />
-            {t("panel.semanticSearch")}
+        <div className="ui-panel p-3">
+          <h3 className="mb-2 flex items-center gap-2 text-sm font-medium text-text-secondary">
+            <Search className="h-4 w-4 text-text-muted" aria-hidden="true" />
+            {t("panel.memorySearch")}
           </h3>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <label htmlFor="memory-search" className="sr-only">{t("panel.searchMemory")}</label>
             <input
               id="memory-search"
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleSearch()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) handleSearch();
+              }}
               placeholder={t("panel.searchPlaceholder")}
-              className="flex-1 bg-surface-tertiary border border-border-primary rounded-lg px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-claw-500/50"
+              className="ui-field min-h-11 min-w-0 flex-1"
             />
             <button
               type="button"
               onClick={handleSearch}
               disabled={!searchQuery.trim() || activeSearchQuery.current === searchQuery.trim()}
               aria-busy={isSearching}
-              className="min-h-11 px-4 py-2 bg-claw-600 hover:bg-claw-500 disabled:cursor-not-allowed disabled:opacity-50 rounded-lg transition-colors text-sm"
+              className={"ui-btn min-h-11 px-4 text-sm " + (searchQuery.trim() ? "ui-btn-primary" : "ui-btn-secondary")}
             >
               {isSearching ? t("panel.searching") : t("panel.search")}
             </button>
           </div>
 
           {searchError && (
-            <div role="alert" className="mt-3 flex flex-wrap items-center justify-between gap-3 text-sm text-red-300">
-              <span className="break-words">{searchError}</span>
-              <button
-                type="button"
-                onClick={retrySearch}
-                disabled={isSearching}
-                aria-busy={isSearching}
-                className="inline-flex min-h-11 items-center rounded px-3 text-sm text-blue-400 hover:bg-blue-950/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-wait disabled:opacity-50"
-              >
-                {t("common.retry")}
-              </button>
+            <div className="mt-3">
+              <StateNotice
+                tone="danger"
+                title={searchError}
+                action={(
+                  <button
+                    type="button"
+                    onClick={retrySearch}
+                    disabled={isSearching}
+                    aria-busy={isSearching}
+                    className="ui-btn ui-btn-danger min-h-11 px-3 text-xs"
+                  >
+                    {t("common.retry")}
+                  </button>
+                )}
+              />
             </div>
           )}
 
+          {searchPhase !== "idle" && (
+            <p className="mt-3 min-w-0 break-words text-xs text-text-muted">
+              {t("panel.memoryQuery", { query: lastSearchQuery.current ?? "" })}
+            </p>
+          )}
           {/* Results */}
           {searchPhase === "success" && searchResults.length === 0 && (
-            <p role="status" className="mt-3 text-sm text-text-secondary">
+            <p role="status" className="ui-empty text-sm">
               {t("panel.memorySearchNoResults")}
             </p>
           )}
           {searchResults.length > 0 && (
-            <div className="mt-4 space-y-2">
-              {searchResults.map((result, i) => (
-                <div
-                  key={i}
-                  className="p-3 bg-surface-primary rounded-lg border border-border-primary"
-                >
-                  <div className="flex items-center justify-between mb-1">
-                    <span className="text-xs text-text-muted">{result.id}</span>
-                    <span className="text-xs text-claw-400">
-                      {t("panel.score", { value: (result.score * 100).toFixed(1) })}
+            <div className="mt-3 border-t border-border-primary">
+              <p className="py-2 text-xs text-text-muted">{t("panel.memoryEvidence")}</p>
+              {searchResults.map((result) => (
+                <div key={result.id} className="flex flex-col gap-1 border-b border-border-subtle py-2 last:border-b-0">
+                  <div className="flex min-w-0 items-center justify-between gap-3">
+                    <span className="min-w-0 truncate font-mono text-[11px] text-text-muted">{result.id}</span>
+                    <span className="shrink-0 font-mono text-[11px] text-text-secondary">
+                      {t("panel.memoryRelevance", { value: result.score.toPrecision(3) })}
                     </span>
                   </div>
-                  <p className="text-sm text-text-primary">{result.content}</p>
+                  <p className="min-w-0 break-words text-sm text-text-primary">{result.content}</p>
+                  <p className="min-w-0 whitespace-pre-wrap break-all text-xs text-text-muted">
+                    {t("panel.memorySource", { source: typeof result.metadata?.source === "string" && result.metadata.source ? result.metadata.source : t("common.unavailable") })}
+                  </p>
+                  <p className="text-xs text-text-muted">
+                    {t("panel.memoryRecorded")} {result.timestamp ? <time dateTime={result.timestamp}>{result.timestamp}</time> : t("common.unavailable")}
+                  </p>
                 </div>
               ))}
             </div>
@@ -282,55 +329,35 @@ export function MemoryBrowser() {
         </div>
 
         {/* Compression Info */}
-        <div className="glass-panel p-4">
-          <h3 className="text-sm font-medium text-text-secondary mb-3">
-            {t("panel.compressionStatus")}
-          </h3>
-          <div className="flex items-center gap-4">
-            <div className="flex-1">
-              <div className="flex justify-between text-sm mb-1">
-                <span className="text-text-muted">{t("panel.compressionRatio")}</span>
-                <span className="font-mono">
-                  {stats?.compression_ratio == null
-                    ? t("common.unavailable")
-                    : `${stats.compression_ratio.toFixed(2)}x`}
-                </span>
-              </div>
-              <div className="h-3 bg-surface-tertiary rounded-full overflow-hidden">
+        <div className="ui-panel">
+          <div className="ui-panel-header">
+            <h3 className="ui-label">{t("panel.compressionStatus")}</h3>
+          </div>
+          <div className="p-3">
+            <div className="flex items-center justify-between gap-3 text-sm">
+              <span className="text-text-muted">{t("panel.compressionRatio")}</span>
+              <span className="font-mono tabular-nums text-text-primary">
+                {stats?.compression_ratio == null
+                  ? t("common.unavailable")
+                  : `${stats.compression_ratio.toFixed(2)}x`}
+              </span>
+            </div>
+            {stats?.compression_ratio != null && (
+              <div className="mt-2 h-1.5 overflow-hidden rounded bg-surface-inset">
                 <div
-                  className="motion-progress h-full rounded-full bg-gradient-to-r from-claw-600 to-claw-400"
+                  className="motion-progress h-full bg-claw-500"
                   style={{
-                    transform: `scaleX(${Math.min((stats?.compression_ratio ?? 0) * 20, 100) / 100})`,
+                    transform: `scaleX(${Math.min(stats.compression_ratio * 20, 100) / 100})`,
                   }}
                 />
               </div>
-            </div>
+            )}
+            <p role="status" aria-live="polite" className="mt-2 min-h-5 text-sm text-text-muted">
+              {compressionStatus}
+            </p>
           </div>
-          <p role="status" aria-live="polite" className="mt-3 min-h-5 text-sm text-text-muted">
-            {compressionStatus}
-          </p>
         </div>
       </div>
-    </div>
-  );
-}
-
-function StatCard({
-  icon: Icon,
-  label,
-  value,
-}: {
-  icon: typeof Database;
-  label: string;
-  value: number | string;
-}) {
-  return (
-    <div className="glass-panel p-4">
-      <div className="flex items-center gap-2 mb-2">
-        <Icon className="w-4 h-4 text-text-muted" />
-        <span className="text-xs text-text-muted">{label}</span>
-      </div>
-      <span className="text-2xl font-bold">{value}</span>
     </div>
   );
 }

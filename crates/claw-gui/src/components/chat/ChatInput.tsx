@@ -68,7 +68,7 @@ export function ChatInput({ onSend, isLoading }: Props) {
   useEffect(() => {
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
-      textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 200)}px`;
+      textareaRef.current.style.height = Math.min(textareaRef.current.scrollHeight, 200) + "px";
     }
   }, [input]);
 
@@ -88,7 +88,7 @@ export function ChatInput({ onSend, isLoading }: Props) {
         0,
       );
       for (const file of selected) {
-        const id = `${file.name}:${file.lastModified}:${file.size}`;
+        const id = file.name + ":" + file.lastModified + ":" + file.size;
         if (attachments.some((attachment) => attachment.id === id) || next.some((attachment) => attachment.id === id)) {
           continue;
         }
@@ -196,10 +196,10 @@ export function ChatInput({ onSend, isLoading }: Props) {
     && !isPreparingAttachment;
 
   return (
-    <div className="border-t border-border-primary bg-surface-secondary/50 px-3 py-3 backdrop-blur-sm sm:px-6 sm:py-4">
-      <div className="mx-auto w-full max-w-5xl">
+    <footer className="composer-shell">
+      <div className="mx-auto w-full max-w-[46rem]">
         <div
-          className={`relative glass-panel transition-colors ${isDragging ? "border-accent-cyan bg-accent-cyan/5" : ""}`}
+          className={"composer-frame relative " + (isDragging ? "border-claw-400" : "")}
           onDragEnter={handleDragEnter}
           onDragOver={(event) => event.preventDefault()}
           onDragLeave={handleDragLeave}
@@ -207,22 +207,22 @@ export function ChatInput({ onSend, isLoading }: Props) {
         >
           <label htmlFor="chat-message" className="sr-only">{t("chat.messageLabel")}</label>
           {isDragging && (
-            <div className="pointer-events-none absolute inset-1 z-10 flex items-center justify-center rounded-lg border-2 border-dashed border-accent-cyan bg-surface-secondary/95 text-sm font-medium text-accent-cyan" role="status">
+            <div className="pointer-events-none absolute inset-1 z-10 flex items-center justify-center rounded-[4px] border border-dashed border-claw-400 bg-surface-primary/95 text-sm font-medium text-claw-600 dark:text-claw-300" role="status">
               <Paperclip className="mr-2 h-4 w-4" aria-hidden="true" />
               {t("chat.dropFiles")}
             </div>
           )}
           {attachments.length > 0 && (
-            <div className="flex flex-wrap gap-2 px-3 pt-3" aria-label={t("chat.attachments", { count: attachments.length })}>
+            <div className="flex flex-wrap gap-2 border-b border-border-subtle px-3 py-2" aria-label={t("chat.attachments", { count: attachments.length })}>
               {attachments.map((attachment) => (
-                <div key={attachment.id} className="inline-flex min-h-11 max-w-full items-center gap-2 rounded-lg border border-border-primary bg-surface-tertiary px-2 py-1.5 text-xs">
-                  {attachment.kind === "image" ? <ImagePlus className="h-4 w-4 shrink-0 text-accent-cyan" aria-hidden="true" /> : <FileText className="h-4 w-4 shrink-0 text-accent-cyan" aria-hidden="true" />}
+                <div key={attachment.id} className="inline-flex min-h-11 max-w-full items-center gap-2 rounded-[4px] border border-border-primary bg-surface-primary px-2 py-1.5 text-xs">
+                  {attachment.kind === "image" ? <ImagePlus className="h-4 w-4 shrink-0 text-text-muted" aria-hidden="true" /> : <FileText className="h-4 w-4 shrink-0 text-text-muted" aria-hidden="true" />}
                   <span className="max-w-48 truncate" title={attachment.name}>{attachment.name}</span>
-                  <span className="shrink-0 text-text-muted">{Math.max(1, Math.round(attachment.size / 1024))} KB</span>
+                  <span className="shrink-0 font-mono text-[11px] text-text-muted">{Math.max(1, Math.round(attachment.size / 1024))} KB</span>
                   <button
                     type="button"
                     onClick={() => removeAttachment(attachment.id)}
-                    className="motion-press inline-flex min-h-11 min-w-11 items-center justify-center rounded-md text-text-muted transition-colors duration-200 ease-out hover:bg-surface-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-cyan"
+                    className="ui-icon-btn"
                     aria-label={t("chat.removeAttachment", { name: attachment.name })}
                   >
                     <X className="h-4 w-4" aria-hidden="true" />
@@ -238,11 +238,11 @@ export function ChatInput({ onSend, isLoading }: Props) {
             onChange={(event) => setInput(event.target.value)}
             onKeyDown={handleKeyDown}
             placeholder={t("chat.messagePlaceholder")}
-            className="min-h-11 max-h-[200px] w-full resize-none bg-transparent px-4 py-3 pr-28 text-sm focus:outline-none"
+            className="min-h-[3.25rem] max-h-[200px] w-full resize-none bg-transparent px-4 py-3 pr-28 text-base leading-6 text-text-primary placeholder:text-text-muted focus:outline-none"
             rows={1}
             disabled={isLoading || isPreparingAttachment}
           />
-          <div className="absolute bottom-1 right-1 flex items-center gap-1">
+          <div className="absolute bottom-1.5 right-1.5 flex items-center gap-1">
             <input
               ref={fileInputRef}
               type="file"
@@ -258,7 +258,7 @@ export function ChatInput({ onSend, isLoading }: Props) {
               type="button"
               onClick={() => fileInputRef.current?.click()}
               disabled={isLoading || isPreparingAttachment || attachments.length >= MAX_ATTACHMENT_PARTS}
-              className="motion-press inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg text-text-muted transition-colors duration-200 ease-out hover:bg-surface-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-cyan"
+              className="ui-icon-btn min-h-11 min-w-11"
               aria-label={t("chat.attach")}
               title={t("chat.attach")}
             >
@@ -268,29 +268,25 @@ export function ChatInput({ onSend, isLoading }: Props) {
               type="button"
               onClick={() => void handleSend()}
               disabled={!canSend}
-              className={`motion-press inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg transition-colors ${
-                canSend
-                  ? "bg-claw-600 text-white hover:bg-claw-500 shadow-lg shadow-claw-600/20"
-                  : "text-text-muted cursor-not-allowed"
-              }`}
+              className={"ui-icon-btn min-h-11 min-w-11 rounded-[4px] " + (canSend ? "bg-claw-600 text-white hover:bg-claw-500" : "text-text-muted")}
               aria-label={isLoading || isPreparingAttachment ? t("chat.waiting") : t("chat.send")}
             >
               {isLoading || isPreparingAttachment ? (
-                <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" />
+                <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
               ) : (
-                <Send className="w-4 h-4" />
+                <Send className="h-4 w-4" aria-hidden="true" />
               )}
             </button>
           </div>
         </div>
-        <div className="mt-2 min-h-4 text-xs text-red-400" role={attachmentError ? "alert" : undefined} aria-live="polite">
+        <div className="mt-1.5 min-h-4 text-xs text-danger-500" role={attachmentError ? "alert" : undefined} aria-live="polite">
           {attachmentError}
         </div>
-        <div className="mt-2 flex items-center justify-between gap-3 text-xs text-text-muted">
+        <div className="mt-2 flex items-center justify-between gap-3 font-mono text-[10px] uppercase tracking-[0.04em] text-text-muted">
           <span className="truncate">{t("chat.composerHint")}</span>
-          <span className="shrink-0">{attachments.length > 0 ? t("chat.attachments", { count: attachments.length }) : t("chat.chars", { count: input.length })}</span>
+          <span className="shrink-0 tabular-nums">{attachments.length > 0 ? t("chat.attachments", { count: attachments.length }) : t("chat.chars", { count: input.length })}</span>
         </div>
       </div>
-    </div>
+    </footer>
   );
 }
