@@ -257,19 +257,23 @@ GC 每轮 32 对象的工作量限制保持。现存先取最旧 32 条再判断
 
 ## 11. 剩余实施批次与严谨 TODO
 
+存储框架提交 `ef93145` 已把无ACK沉降与WAL截断容量两项原反例设为必需；两平台各执行同一6项目标，10个缺失用例自检复用原parser。[过期报告归档](../../.tmp/closure-20261123/production-closure-20261127/expired-reports-application.json)只处理超过14天且不在最新20轮的12份报告，原失败与索引前像在单一ZIP中可恢复；不改变媒体/数据库回收。
+
+2026-11-27 当前源码已本地提交：`e643514`保存依赖完整基础，`0a8a053`保存原连接停止/owner/续期，`48fa758`保存启动预算与输出完成整合。[应用绑定](../../.tmp/closure-20261123/production-closure-20261127/startup-output-application.json)和[两平台验收凭据](../../.tmp/closure-20261123/production-closure-20261127/startup-output-commit.json)保留精确输入、合并冲突及首次Linux框架失败。本批冻结和实施直接推进，历史提案不再作为待答复阻塞；真实数据切换、外部发布与其他所有者文件仍不在本批范围。
+
 本节于 2026-11-26 按当前源码、原失败和最新板端记录重整。它规定实现与验收，勾选状态只在 [Microduck TODO](2026-11-19-microduck-runtime-todo.md) 维护。既有六批继续串行交付；共享文件由同一写入者负责。一个批次等待审批或设备条件时，可以推进后续的只读设计、夹具核对和独立测试，不能提前应用依赖它的候选。
 
 ### 当前缺口与依赖裁决
 
 | 工作 | 当前事实 | 本轮裁决与前置条件 |
 | --- | --- | --- |
-| 启动预算与准入投影 | 十文件候选已冻结并有隔离验证，生产未应用 | 按原待答复审批处理，精确前像核对后应用；不重复制作候选 |
-| 输出完成语义 | 七文件候选已冻结，依赖十文件候选后像 | 按依赖顺序合入；截断不成为 Completed，真实长回答仍需另验 |
+| 启动预算与准入投影 | 已与运动后像合并应用并完成两平台后验 | 复用真实请求固定成本估算，继续补动态分项、按run目录及真实model socket等待 |
+| 输出完成语义 | 已与启动修复合并提交为 `48fa758`，原截断及重启回归通过 | 保留明确Failed、零派发/重放；真实长回答和512上限仍需另验 |
 | 图中断、上下文、ACK、本地备份、WAL | 已定向批准应用，各有范围内后验 | 复用这些共享实现；旧文档的“待批”不再作为当前状态 |
 | context 分项与按 run 工具投影 | `RunDiagnostics` 有预算、沉降、动作及媒体；缺完整动态 context 分项。候选 startup 分项只描述固定成本 | 扩展原组装结果与投影，不增加第二估算器；固定成本不能代替历史、记忆、图片及实际 wire 成本 |
 | 相机、输入等待、任务经验 | 图片持久链及现有技能已接通；真实相机来源、有限补充输入和事件摘要尚未完整交付 | 补真正缺失的接口；预览、确认、压缩和备份已有路径只扩展回归 |
 | 原 r42/D15、未 ACK 连续请求 | 原facade普通/诊断无ACK软件回归已通过；板端无ACK记录仍有拒绝，原r42/D15缺匹配证据 | 区分软件许可与真实Host/model socket，保留原失败，不把ACK纪律当作统一根因 |
-| WAL截断后的容量恢复 | Windows/Linux真实回归复现零WAL、零写入预约仍被历史主库承诺阻挡；私有两函数候选通过隔离验证，生产未应用 | 在原共享结算入口按实际主库和剩余WAL核减已结算承诺；在途主库/WAL预约、owner与回执保持，定向批准后做原生后验 |
+| WAL截断后的容量恢复 | 两函数共享修复已应用并完成Windows后验，Linux同输入原证据保持 | 零WAL恢复合法容量，真实在途预约/owner及越界拒绝保持；不清空账本或扩大额度 |
 | 媒体 GC | 最旧 32 个受保护对象会阻塞后续对象；原候选用户暂缓 | 完整设计公平分页、孤儿和删除窗口，继续保持未应用；不以另一个补丁绕过暂缓 |
 | 升级、GUI、资源与发布 | 治理应用后标记 Applied 有跨阶段窗口；重启存在停止后申请失败记录；当前包、容量和完整门未收齐 | 先补恢复契约和消费者，再验实际产物；真机、长稳和发布资格分别登记 |
 
@@ -382,7 +386,7 @@ GC 每轮 32 对象的工作量限制保持。现存先取最旧 32 条再判断
    | move取消与stop竞争、旧future迟到退出、停止丢ACK及新lease | 连接生命周期与实际work沉降一致；旧身份不能删除新持有者；未知停止不重发，后续普通写仍按未决状态隔离 |
    | 意图/lease过期、人工接管和归还、session更换及renew | 过期资格不能复活；归还后显式重新取得资格；不重置250ms意图、sequence或任务预算；观察与物理unknown保持 |
 
-   上述行为已在隔离的11文件整批候选中实现，分别并入 `claw-tools` 的motion目标、原 `microduck_action_recovery` 和实际FakeIo socket/固定种子；同Mock成功不能替代真实两连接交换。[冻结提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/motion-owner-proposal-20261126.md)核对宿主一次绑定的已验证principal/peer UID、原facade control、完整GraphOwner、lease/profile、预算、动作参数与Prepared。共享位置仅存Weak引用，future Drop撤销资格，旧收尾不得清除新连接；跨owner、相同指纹、缺宿主绑定和错误快照均拒绝。停止使用原连接的后续sequence，move/stop分别持久化；停止ACK仍为unconfirmed。生产未应用，先取得该范围批准，再做应用后验；不改变当前生产身份或设备协议。
+   上述行为已在11文件整批修复中实现、应用并本地提交，分别并入 `claw-tools` 的motion目标、原 `microduck_action_recovery` 和实际FakeIo socket/固定种子；同Mock成功不能替代真实两连接交换。[冻结提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/motion-owner-proposal-20261126.md)核对宿主一次绑定的已验证principal/peer UID、原facade control、完整GraphOwner、lease/profile、预算、动作参数与Prepared。共享位置仅存Weak引用，future Drop撤销资格，旧收尾不得清除新连接；跨owner、相同指纹、缺宿主绑定和错误快照均拒绝。停止使用原连接的后续sequence，move/stop分别持久化；停止ACK仍为unconfirmed。生产未应用，先取得该范围批准，再做应用后验；不改变当前生产身份或设备协议。
 6. 停止/归还/关闭矩阵成立后才接 `agent.renew`，当前生产客户端与[daemon补丁](../../integrations/microduck/robotd-agent.patch)均无该方法。续期绑定原连接/owner/session/lease；`expires_ms` 是daemon时钟上的绝对期限，新的期限最多为接收时刻加1000 ms，且必须严格增加，不能在旧期限上累加。过期或已撤销lease不得复活，不重置动作sequence、观测或250 ms意图期限，也不延长任务期限或预算。即使控制 tick 尚未处理超期意图，续期入口也须检查原意图期限及观测年龄，保持过期控制撤销。续期丢ACK或请求取消前先失效本地资格，不自动重发move/stop。覆盖同/异连接、错session/lease、停止后续期、临界过期及请求取消；高频renew在既有控制持有者处理，不由LLM逐周期调用，不新增常驻运行时线程。SDK/daemon候选只能在隔离环境验证；普通工具仍每次新建连接，不能据此宣告已具备持续控制或跨连接急停。
 
    2026-11-26最终状态为停止、owner和续期整批候选已冻结，SDK不再作为单独启用草案。[冻结契约](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/motion-owner-contract-20261126.json)绑定11个前后像和实际执行来源：原恢复7项、装配9项、scope/health37项、stop/robot23项、SDK14项、显式FakeIo facade1项，运动工具23项按完整输入哈希复用；较早SDK27项不追加到当前覆盖。原停止丢ACK用例实际shutdown/drop并重开runtime，再按原请求重放，保持run_id/Uncertain且零新socket、零provider调用。强杀辅助入口改为由父测试显式运行，缺少隔离数据根拒绝；默认ignored不计功能通过。原两连接红测、closure-12未沉降失败、closure-13编译失败及早期环境失败全部保留。严格Clippy、消费者、范围格式和两平台框架通过，精确补丁在11份源副本实际应用并匹配全部后像；生产前像与index保持。客户端取消、丢回复、过期意图及daemon原仲裁锁下的身份/期限校验继续满足上段契约。整批仍待定向应用批准与Windows后验；不把候选验证当成生产、持续控制或50Hz验收。
@@ -405,7 +409,7 @@ GC 每轮 32 对象的工作量限制保持。现存先取最旧 32 条再判断
 
 GC完整候选需同时解决两种饥饿。对象按稳定 `created_at,id` 做keyset分页，每次至多32个对象；受保护项仍推进游标，页尾回绕，重开可安全重复，游标不授予删除权。目录不能每轮只取read_dir的相同前512项；在既有维护持有者中保留单一有界扫描进度，每轮最多512项，并覆盖目录变化/回绕。选择前像匹配的最小实现，不增加持久任务表或扫描线程。删除前重新核对真实引用和原操作锁；无法取得恢复写入预约时不删文件。
 
-90%高水位、75%目标低水位按联合128 MiB和文件32 MiB实际占用验收；SQLite未缩页或保护内容占满时可达不到低水位，明确拒绝新增媒体并保持现存可读。恢复预留不可挪用；离线压缩如确有必要，先计算临时空间、排空和独占，不在活跃任务中无预约VACUUM。所有GC变更待用户另行解除暂缓后再冻结审批，本轮不应用。
+90%高水位、75%目标低水位按联合128 MiB和文件32 MiB实际占用验收；SQLite未缩页或保护内容占满时可达不到低水位，明确拒绝新增媒体并保持现存可读。恢复预留不可挪用；离线压缩如确有必要，先计算临时空间、排空和独占，不在活跃任务中无预约VACUUM。GC完整设计和删除/恢复故障验收仍未收齐；当前不应用旧单文件候选。后续按整批可恢复证据推进，不再以本批再次确认为阻塞。
 
 | 真实窗口 | 子进程握手与故障后结果 | 原测试归属 |
 | --- | --- | --- |
@@ -440,15 +444,15 @@ GC完整候选需同时解决两种饥饿。对象按稳定 `created_at,id` 做k
 | --- | --- |
 | 部署/探测基础：`claw-deploy-core`、`claw-probe-core`、`xtask`和唯一镜像/门禁入口 | 先确认原暂存文件归属；Cargo workspace注册、lock及脚本调用链一并核对，manifest只纳入本批依赖变化。原产物逐字节回归、ShellCheck/自证及Docker契约通过；`deploy/`另一所有者内容继续单独交接。 |
 | 统一API与已批准运行时：`claw-api`、runtime/tool/graph/checkpoint/session/storage/media和受影响消费者 | 从已批准应用凭据提取精确差异；共享API的所有构造者、序列化及CLI/TUI/GUI消费者必须随同编译。先把这些前置实现纳入可编译内容树，再提交依赖它们的设备候选；媒体GC暂缓候选不混入。 |
-| 原连接停止、受信owner与续期11文件候选 | 本批定向批准、11前像/后像及Windows后验成立，原停止/恢复/取消和FakeIo框架实际执行。原35秒任务预算、250ms意图、停止unconfirmed及Uncertain零重发保持；不把原helper空跑计成功。 |
-| 启动可行性/实际准入及provider输出完成候选 | [启动/准入提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/runtime-readiness-proposal-20261126.md)和[输出完成提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/provider-completion-proposal-20261126.md)仍待各自批准。host/facade等交集按前序后像合并，重冻改变的前像及fingerprint，再验配置可行性、真实生效参数、非空/截断结果和恢复；旧候选不能直接叠加。 |
+| 原连接停止、受信owner与续期11文件候选 | 11前像/后像、Windows后验及Linux原输入核对成立，原停止/恢复/取消和FakeIo框架实际执行。原35秒任务预算、250ms意图、停止unconfirmed及Uncertain零重发保持；不把原helper空跑计成功。 |
+| 启动可行性/实际准入及provider输出完成候选 | [启动/准入提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/runtime-readiness-proposal-20261126.md)和[输出完成提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/provider-completion-proposal-20261126.md)已在运动后像上三方合并应用、两平台后验并提交 `48fa758`。合并绑定 `924afa9d5c6c6df7708c8ab105f1b34f2f96382f517dce65552ba676fec495c1`；保留原owner和恢复用例，旧候选未直接覆盖。 |
 | 测试/消费者与发布资格收口 | GUI、provider、restart、NPU与部署修改先取得所有者交接；真实待提交内容树经独立验证副本执行适用门，记录feature/profile、锁和输入。全库未追踪源码及夹具归属明确后才入库；先修失败，不绕过hook、静态门或required门。 |
 
 每笔源码提交须列出精确路径和必要hunk、原作者/当前写入者、前后像、依赖、命令/退出码、证据引用和撤销方法。暂存的内容树必须等于已验候选，任何未归属、未批准或后续写入都保留在原树并列为未解决项。专用分支上的commit只记录当前批次，main整合留到依赖与文件交接完成；本地提交授权不包含push、发布、切换真实数据或删除其他所有者文件。回退新增提交采用精确revert；提交前的错误只撤销本任务匹配的差异，不reset或覆盖原暂存区。
 
 文件按实际用途管理：功能源码/测试/config及合法夹具纳入Git；一次构建缓存由原所有权marker和容量守卫管理；`.tmp`仅保存一份必要输入、实际过程结果和可复现首错；`.sisyphus/evidence`集中保留摘要、输入/日志哈希、审批和恢复引用，不重复复制完整日志。runtime数据库、WAL、媒体、审计、备份与未决状态按原生命周期保护；根目录ONNX、GUI字体/图标和`deploy/`当前归属未交接，不能归为普通缓存。
 
-2026-11-27 已按[精确清理凭据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/generated-retirement-20261127.json)退休一份可重建编译缓存与11份补丁校验副本，逻辑279,567,198 B；D盘可用空间增加279,584,768 B。路径、SHA-256、生成来源、重建入口、零消费者和独占文件检查均登记，原缓存receipt、候选、红测与失败/恢复证据保留。[原容量门复验](../../.tmp/closure-20261123/workspace-management-20261127/capacity.json)仍退出1，target、`.tmp`、evidence及受管总量各自超限；它与2026-11-25历史测量不属同一状态，本批未重新测外置缓存。媒体 GC 保持暂缓，六份历史报告归档本批未获批准；后续先核对超限目录的当前所有者及实际消费者，保留来源不明与受保护内容，不通过扩大额度或删除保护内容获得整洁状态。
+2026-11-27 已按[精确清理凭据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/generated-retirement-20261127.json)退休一份可重建编译缓存与11份补丁校验副本，逻辑279,567,198 B；D盘可用空间增加279,584,768 B。路径、SHA-256、生成来源、重建入口、零消费者和独占文件检查均登记，原缓存receipt、候选、红测与失败/恢复证据保留。[原容量门复验](../../.tmp/closure-20261123/workspace-management-20261127/capacity.json)仍退出1，target、`.tmp`、evidence及受管总量各自超限；它与2026-11-25历史测量不属同一状态，本批未重新测外置缓存。媒体 GC 保持整批设计未完成状态；此前容量批未批准历史报告归档，本次12份过期报告已按最新直接推进授权统一归档；后续先核对超限目录的当前所有者及实际消费者，保留来源不明与受保护内容，不通过扩大额度或删除保护内容获得整洁状态。
 
 阶段验证复用原命令，新增场景并入这些目标及原host/gateway/GUI测试，以下名称不是新增完成数量：
 
