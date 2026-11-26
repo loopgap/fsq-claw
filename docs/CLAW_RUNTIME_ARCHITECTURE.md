@@ -10,9 +10,10 @@ Claw 当前采用 Windows-first 策略：先把桌面 Agent 的上下文、工�
 
 ```mermaid
 flowchart LR
-    CLI["CLI chat"] --> RC["RuntimeController"]
-    TUI["TUI"] --> RC
-    GUI["Tauri GUI"] --> RC
+    CLI["CLI chat / skill"] --> RF["RuntimeFacade"]
+    TUI["TUI"] --> RF
+    GUI["Tauri GUI"] --> RF
+    RF --> RC["RuntimeController"]
     RC --> SNAP["Immutable Snapshot / Lease"]
     SNAP --> AG["Agent"]
     RC --> REQ["Request Ledger"]
@@ -55,9 +56,11 @@ CLI、TUI 与 GUI 的 Agent 对话都应从 `RuntimeFacade` 进入，由 facade 
 
 Linux `claw serve` 也使用 `RuntimeFacade`。一个宿主绑定一个操作者身份和持久线程，socket 目录仅限其所有者访问。可选 Rust 网关核对 HTTP 凭据后转发身份，宿主核对同 UID 的 Unix 对端和运行所属线程。确认时还核对当前等待动作的快照指纹及事件序号，然后恢复原 `run_id`。每次订阅先发送快照，遇到序号缺口时重新读取快照。
 
-Microduck 巡检通过受信宿主指定 `robotd` socket 来启用。`RuntimeServices` 注册只读 `microduck_health`，并把规范化的 socket 路径加入新快照的指纹。工具仍由 `ExecutionKernel` 校验并审计。动作接管协议使用独立的 `robotd` 仿真补丁，生产宿主的巡检模式只授予 `device-read`。[开发说明](DEV.md#linux-无界面宿主) · [Microduck 仿真补丁](../integrations/microduck/README.md)
+Microduck 巡检通过受信宿主指定 `robotd` socket 来启用。`RuntimeServices` 注册只读 `microduck_health`，并把规范化的 socket 路径加入新快照的指纹。单独的巡检装配只授予 `device-read`；Linux 宿主同时指定独立 agent socket 并显式启用运动时，使用 `start_with_microduck_motion` 注册受限运动工具及其 capability。宿主把健康与运动工具绑定到同一物理资源，daemon session 和动作反馈另行核对；该端点绑定不证明真机设备身份或校准。工具仍由同一 `ExecutionKernel` 校验并审计。[开发说明](DEV.md#linux-无界面宿主) · [Microduck 仿真补丁](../integrations/microduck/README.md)
 
-已绑定 Microduck 的快照通过 `GET /v1/runtime` 提供 `microduck` 描述。描述列出健康工具的 RPC、权限名称、超时、帧限制和参数要求，并区分固定源码、FakeIo 和实机证据。API 47 是固定上游的参考版本。设备停止仍由 `robotd` 负责，`robot.stop` 的语义限于清除速度意图。实机运动限制未知，宿主的运动能力关闭。描述与已注册工具共享约束，旧版只读快照的指纹算法继续适用。[HTTP 契约](specs/claw-http-v1.openapi.json)
+已绑定 Microduck 的快照通过 `GET /v1/runtime` 提供 `microduck` 描述。描述列出健康工具的 RPC、权限名称、超时、帧限制和参数要求，并区分固定源码、FakeIo 和实机证据。API 47 是固定上游的参考版本。设备停止仍由 `robotd` 负责，`robot.stop` 的语义限于清除速度意图；停止 ACK 不证明安全状态已经确认。运动默认关闭，显式装配的动作证据目前仅在 `--fake` 中验证，实机运动限制与物理目标达到仍未验收。描述与已注册工具共享约束，旧版只读快照的指纹算法继续适用。[HTTP 契约](specs/claw-http-v1.openapi.json)
+
+显式 `CommandRequest.skill_invocations` 与模型调用 `skill_run` 共用冻结技能步骤和 GraphRunner。CLI `skill run` 与 HTTP 原请求入口保留去重、原 lease、预算、确认续跑及 ACK；显式技能执行不调用 provider。`agent.skill_guidance` 的 `structured`/`concise` 只选择目录投影，不改变执行或授权。`RuntimeFacade::preview_skills` 校验参数及工具可见性并生成有指纹的只读计划，前序步骤结果保持未绑定；预览不取得动作许可或保证运行成功。
 
 ## 2.1 Runtime snapshot 与配置切换
 
@@ -100,6 +103,10 @@ system messages
 
 这是一条容量安全不变量，不是计费精度保证。配置的 `agent.context_window = 0` 表示使用运行时 profile 默认值；非零值成为硬窗口。
 
+主请求在原共享 `TaskBudget` 中记录可选的 `ContextBudgetSnapshot`，并随原 `BudgetCheckpoint` 保存。它包含有效窗口、输出预留、headroom、system/catalog/input-parts、原始/保护/选中消息成本与数量、总上界及构建结果。成功沿原 provider 预算保存；拒绝在原 owner 的恢复写入额度内保存诊断后返回原错误，持久化失败显式返回。辅助反思/KGR 不覆盖主请求记录，文字流不计入未发送的工具目录。已持久化 User 媒体只在消息中计量一次。
+
+`RuntimeFacade::run_diagnostics` 先读取原活跃预算，再回退到持久记录；不重建提示、不刷新时钟，也不创建第二张预算表。旧记录缺值表示未知；恢复和 Session 写入校验分项算术。这些数值是保守估算，不能替代完整 wire 字节上限或厂商实际 token 使用量。该诊断供现有宿主适配使用，当前公共 HTTP 契约没有 run-diagnostics endpoint。
+
 ### 3.3 工具消息结构不可拆分
 
 Assistant 的 `tool_calls` 与所有匹配 `tool_call_id` 的 Tool 结果形成原子组。消息数量淘汰、token 淘汰和 provider request 选择必须整体处理该组。工具并发执行可以提升吞吐，但结果按 provider 声明的调用顺序写回上下文，使恢复后的消息序列确定。
@@ -137,7 +144,11 @@ Assistant 的 `tool_calls` 与所有匹配 `tool_call_id` 的 Tool 结果形成�
 
 自主迭代只能产生元数据提案，不能直接改变 prompt、model、permission、plugin、source 或 workspace rule。每个高风险提案写入 SQLite `governance_changes` ledger，内容只包含目标、摘要、请求者、前后 SHA-256 fingerprint、状态和审计引用，不保存原始 prompt、模型回复、源码或凭据。
 
-生效顺序固定为：`Proposed → 人工 Approve/Reject → fingerprint 再校验 → 原子应用 → Applied`。**当前没有任何宿主能走完后三步**：apply 方法无生产调用者，durable 提案是 metadata-only、不含候选值，所以链路实际止于 `Approved`，`Applied` 状态无法达到。审批必须有非空 reviewer identity；重复相同决定幂等，冲突决定返回 collision。运行时 snapshot 或候选内容发生变化时提案变为 stale，不能通过重新提交不同 payload 绕过审批。模型变更经过 `RuntimeController` 的 prepare/activate，工具 profile 只有在批准后影响新 lease；活跃 run 保持旧 snapshot/profile。ECC 审批与治理审批是两条独立链路，ECC 不得代替配置、权限、插件或源码审批。
+生效顺序固定为：`Proposed → 人工 Approve/Reject → fingerprint 再校验 → 实际应用 → Applied`。核心已实现 `RuntimeFacade::apply_approved_model_change` 和 `apply_approved_agent_tool_profile`；Tauri 的 `apply_model_change` 与 `apply_agent_tool_profile` 调用这些方法，并已注册到命令入口。当前 GUI 前端只调用 `review_governance_change`，未调用这两个应用命令，因此前端审批不构成端到端应用完成。不能把这个入口缺口描述成核心应用方法没有生产调用者，也不能从命令注册推断功能已可由用户完成。
+
+durable 提案只保存元数据；应用调用另行提供候选模型或 profile，核心重新核对前后 fingerprint。审批必须有非空 reviewer identity；重复相同决定幂等，冲突决定返回 collision。运行时 snapshot 或候选内容发生变化时提案变为 stale，不能通过重新提交不同 payload 绕过审批。模型变更经过 `RuntimeController` 的 prepare/activate，工具 profile 只有在批准后影响新 lease；活跃 run 保持旧 snapshot/profile。ECC 审批与治理审批是两条独立链路，ECC 不得代替配置、权限、插件或源码审批；这两个应用方法也不提供任意 prompt、源码或 workspace rule 的通用应用能力。
+
+当前应用顺序是先激活模型配置或持久更新并发布工具 profile，再写 `Applied` 记录。这两个阶段并非同一原子事务，后一阶段失败时不能推断实际配置保持旧值。该窗口的故障、重启对账和恢复验收仍未收齐，不能宣称治理变更具备完整回退保证。后续接通前端时须同时验证这一边界；进度见 [Microduck TODO](specs/2026-11-19-microduck-runtime-todo.md)。
 
 Tauri、TUI 和 GUI 只能通过 `RuntimeFacade`/governance commands 读取或修改治理状态。浏览器预览、自动任务和插件没有隐式 reviewer；不支持的能力返回明确错误或 `Unavailable`。路径类 source/rule target 必须落在受管工作区根内并拒绝绝对路径和 `..`，插件仍不得申请 protected core component。
 
@@ -276,7 +287,11 @@ Agent checkpoint/graph state 与长期记忆使用不同数据库，避免相互
 
 普通诊断日志由 Runtime 的 bounded writer 管理：`workspace.logs_dir` 可配置，默认保留 30 天、每 24 小时检查一次、队列容量 512。日志按 UTC 日期写入精确命名的 `claw-diagnostic-YYYY-MM-DD.jsonl`；队列满时非阻塞丢弃并累计 `dropped_records`，请求路径不会等待磁盘。只允许删除这个精确命名模式且早于 cutoff 的文件，`audit.jsonl`、checkpoint、backup、recovery 和未知文件永不进入该清理器。关闭时先 flush，再关闭 writer；Debug projection 展示清理错误和丢弃计数。
 
-GUI Tauri 只安装把结构化 `tracing` 事件转发到 Runtime writer 的 file layer，不初始化 stdout/stderr formatter，因此 Windows 桌面启动不会弹出终端面板。日志 visitor 只保留 level、target、message、error、reason、path、state 和 status 字段，不记录用户 prompt 或完整模型回复。
+GUI Tauri 只安装把结构化 `tracing` 事件转发到 Runtime writer 的 file layer，不初始化 stdout/stderr formatter，因此 Windows 桌面启动不会弹出终端面板。日志 visitor 只保留 level、target、message、error、reason、path、state、status 及可选的 `run_id`/`trace_id`，不记录用户 prompt 或完整模型回复；被排除字段在格式化之前就被跳过。运行身份来自 tracing span，事件字段可以覆盖 span 值；旧日志没有身份字段时仍可读取。
+
+`RuntimeProjectionService::diagnostics` 是诊断的共享实现，Tauri `run_diagnostics` 只适配返回类型并检查宿主是否已关闭。`provider_available` 和 `memory_available` 表示本地服务可用，不能证明远端模型已连通；尚未采集的请求、token 和延迟指标返回 `null`。快照 generation/fingerprint、日志 I/O 原因和需要人工核对的恢复状态来自运行时。GUI 将拉取失败与健康状态分开展示，不能继续用旧健康徽标表示当前拉取成功。
+
+最近日志从文件尾部以 8 KiB 块读取，按时间与过滤条件取得所需记录，避免每次刷新解析全部历史。单行上限为 128 KiB；超长行、UTF-8 或目录读取错误显式返回，诊断读取保留原有 flush 语义。此日志读取路径与审计、checkpoint 及其耐久规则分开管理。
 
 SQLite memory 的桌面默认连接池为 4（硬上限 8），嵌入式 profile 为 2，连接统一设置 5 秒 busy timeout；WAL/FULL 与启动 quick check 保持不变，优先保证可回溯性。TaskPool 维持固定 worker、bounded priority queue 和 condvar 唤醒，移除没有查询者的全局任务索引，避免每次提交额外的 HashMap 锁和 Arc 持有。
 
@@ -356,6 +371,8 @@ sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu
 ```
 
 脚本使用 AArch64 GNU linker，构建宿主、网关和同一锁定源码的私有 SQLite，核对实际加载路径与 GLIBC 要求，并通过 `readelf -h` 检查 `Machine: AArch64`。记录 SHA-256、toolchain、Cargo.lock 与 feature dependency tree，宿主超过 8,388,608 字节时失败（2026-11-12 裁决 diag-exp3-r1 将门槛由历史 5 MiB 修订为 8 MiB——原 5,242,880 字节自 2026-11-04 参考构建 6,180,136 字节起即不可满足，历史值保留于该裁决与 `.tmp/stage3/exp3-arm64.sh` 的注释中），库和网关单独计量。完整运行目录包含 `bin/` 与 `lib/claw/`；host-only `cargo check` 不能替代这些检查。
+
+上述 8 MiB 是该 Microduck 构建脚本的门槛；CI/发布矩阵仍独立执行 5 MiB 宿主守卫，见 [质量门禁](QUALITY_GATES.md)。必须按实际 target、feature 和 profile 分别验收，不能用一项通过替代另一项。
 
 ### 阶段 5：文件系统与掉电测试
 

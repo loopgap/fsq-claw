@@ -10,7 +10,9 @@
 
 ## 当前收口状态（2026-11-27）
 
-本次追加[存储框架后验](../../.tmp/closure-20261123/production-closure-20261127/closure-commits.json)：原6项集成两平台通过，297个Linux输入保持；两份框架后像相对12文件应用绑定已明确更新，其余十文件保持。[过期报告归档](../../.tmp/closure-20261123/production-closure-20261127/expired-reports-application.json)及[恢复验证](../../.tmp/closure-20261123/production-closure-20261127/expired-reports-validation.json)保留首个错误发布路径反例。源码已按功能/测试分批commit；已提交部分的工作树规范化仍待本次精确索引转换，不把commit数量当作完整验收。
+本次追加[存储框架后验](../../.tmp/closure-20261123/production-closure-20261127/closure-commits.json)：原6项集成两平台通过，297个Linux输入保持；两份框架后像相对12文件应用绑定已明确更新，其余十文件保持。[过期报告归档](../../.tmp/closure-20261123/production-closure-20261127/expired-reports-application.json)及[恢复验证](../../.tmp/closure-20261123/production-closure-20261127/expired-reports-validation.json)保留首个错误发布路径反例。源码已按功能/测试分批commit；[工作树规范化](../../.tmp/closure-20261123/production-closure-20261127/workspace-normalization.json)已完成精确索引转换，保留其他所有者条目。提交数量不代表完整验收。
+
+动态上下文诊断已提交为 `39f957af5b78eb249133df9bb116a98329927d0e`。原共享 `TaskBudget`/checkpoint 保存有效窗口、输出、headroom、system、catalog、输入及保护/选择消息成本；成功与拒绝都持久化，读取不重建 prompt 或刷新任务时钟。Windows/Linux 原预算、Agent、Session、存储集成和 graph 回归及严格 Clippy、消费者检查通过，详见[本批证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/context-budget-closure-20261127.json)。这只关闭数字诊断的软件缺口，真实长回答、按 run 目录选择、完整门及部署验收仍开放。
 
 本轮源码进度已保存于单一本地分支 `codex/workspace-closure-20261127`：依赖完整基础为 `e643514`，原连接停止/owner/续期为 `0a8a053`，启动预算/输出完成为 `48fa758`。[源码提交凭据](../../.tmp/closure-20261123/production-closure-20261127/source-commits.json)、[12文件提交凭据](../../.tmp/closure-20261123/production-closure-20261127/startup-output-commit.json)和[应用绑定](../../.tmp/closure-20261123/production-closure-20261127/startup-output-application.json)可复核。[Windows](../../.tmp/closure-20261123/production-closure-20261127/startup-native.json)49项与[桥](../../.tmp/closure-20261123/production-closure-20261127/startup-native-bridge.json)21项通过；[Linux](../../.tmp/closure-20261123/production-closure-20261127/linux-startup-output/summary.json)61项及严格Clippy通过，首次框架自检漏带依赖失败由[同命令后验](../../.tmp/closure-20261123/production-closure-20261127/linux-framework-followup/receipt.json)解决，299个产品输入保持。两平台与重跑不叠加为独立覆盖。全库fmt和Rust消费者通过；main引用保持；[工作树规范化凭据](../../.tmp/closure-20261123/production-closure-20261127/workspace-normalization.json)确认177个已提交路径归位、dirty从270降为93、其余397个index条目及工作文件字节保持。容量、完整门和外部验收仍未收齐，整体UNVERIFIED。冻结和实施不再等待本批用户确认。
 
@@ -116,7 +118,7 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 ### 预算与诊断
 
 - [x] 启动预算与输出完成两项候选已在运动后像上按三方合并应用、核对12文件后像并通过两平台后验；提交 `48fa75867c23b2202ce046f9840f8a784cb47fad`。原 Linux 自检因漏带三份依赖失败，补齐后的同命令通过，299个产品输入保持，原失败不覆盖。
-- [ ] 在原 `Agent::build_request` 保留动态context分项，进入原run/checkpoint诊断；读取不再组装prompt、不刷新预算，成功/拒绝都能重算。
+- [x] 在原 `Agent::build_request` 保留动态context分项，进入原run/checkpoint诊断；读取不再组装prompt、不刷新预算，成功/拒绝都能重算。提交 `39f957a` 的原两平台回归覆盖拒绝持久化、重启读取、旧记录缺值及元数据算术校验；不将估算称为模型实际 token 消耗。
 - [ ] 按run裁剪原 `AgentToolProfile` 的provider catalog，冻结原允许集合/技能依赖；执行仍检查原权限，禁用工具经技能/人工入口也拒绝。
 - [ ] 验实际window/output/headroom及钳制来源、schema与完整wire；4096/2048无余量、8192配置仍钳制、零边界和离线零provider分别验。
 - [ ] 在已通过的截断文字/流/工具参数、Failed重启零重放及Ollama完成语义回归之外，验证真实>512需求、慢生成、传输流中断和长回答质量；不能把明确拒绝截断等同于512足够。

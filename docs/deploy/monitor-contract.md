@@ -32,7 +32,8 @@
 | runtime_commands | `command -v bash sha256sum` | 两个命令都可用 | 无数值阈值 | 任一缺失 → FAIL |
 | python3（advisory） | `command -v python3` | 提示可用性，不计入退出码 | 无 | 只输出 ADV 行 |
 
-每个检查点独立判定：任一 FAIL 不中断其余检查点，全部跑完统一汇总。cgroup v2 与架构的平台依据见前置条件核对文档第 2 节（RK3566 四核 Cortex-A55，官方镜像含 cgroup v2 内核能力）。
+每个检查点独立判定：任一 FAIL 不中断其余检查点，全部跑完统一汇总。本脚本是**通用层**：只做与机型无关的检查，不含任何板卡型号/内存档位/单元路径硬编码。
+板卡专属判据放在 `deploy/<board-id>/preflight-board.sh`（首个实现 `deploy/radxa-zero3w/`）：它先调用本脚本、再追加机型判据，沿用同一 `PASS/FAIL/ADV` 与退出语义。机型平台依据见 `deploy/radxa-zero3w/README.md` 与前置条件核对文档第 2 节（RK3566 四核 Cortex-A55，官方镜像含 cgroup v2 内核能力）。
 
 ## 3. health-probe.sh 探测点
 
@@ -58,7 +59,7 @@
 
 ## 4. 建议节奏
 
-**部署机上脚本的位置来源**：部署包只含二进制、claw 的 NEEDED 共享库（lib/，由 deploy-bundle.sh 从 bin 目录运行布局或交叉工具链收集，并对包内 claw 做目标架构启动检查后才可出包）、配置模板与本文档副本（deploy-bundle.sh 的白名单里没有 scripts/），探测脚本本身**不在包内**——需随部署流程另行从仓库工作树拷贝 `scripts/deploy/preflight.sh` 与 `scripts/deploy/health-probe.sh` 到部署机（建议与部署包同放，下文 cron 示例中的 `./scripts/deploy/health-probe.sh` 即指该拷贝；仓库工作树里的原版是事实源，部署机拷贝升级时以同版本覆盖更新并保持本文档口径一致）。本文档其余各节提到的 `scripts/deploy/...` 命令均指这两个脚本在部署机上的拷贝。
+**部署机上脚本的位置来源**：部署包只含二进制、claw 的 NEEDED 共享库（子目录跟随 `bin/claw` 的 `$ORIGIN` 相对 RUNPATH：真实 linux-embedded 产物为 `$ORIGIN/../lib/claw`，故私有 SQLite 落在 `lib/claw/`；由 deploy-bundle.sh 从 bin 目录运行布局或交叉工具链收集，并对包内 claw 做目标架构启动检查后才可出包——启动检查不设 `LD_LIBRARY_PATH`，与上板真实解析路径一致）、配置模板与本文档副本（deploy-bundle.sh 的白名单里没有 scripts/），探测脚本本身**不在包内**——需随部署流程另行从仓库工作树拷贝 `scripts/deploy/preflight.sh` 与 `scripts/deploy/health-probe.sh` 到部署机（建议与部署包同放，下文 cron 示例中的 `./scripts/deploy/health-probe.sh` 即指该拷贝；仓库工作树里的原版是事实源，部署机拷贝升级时以同版本覆盖更新并保持本文档口径一致）。本文档其余各节提到的 `scripts/deploy/...` 命令均指这两个脚本在部署机上的拷贝。
 
 - **按需执行**（最低要求）：部署包组装后（deploy-bundle 通过后对包内 claw 跑 binary_alive）、部署机上架前（preflight）、升级/重启后与人工巡检时（health-probe）。
 - **cron 化**（可选）：真机运行期在部署机 crontab 加一行即可，例如每 5 分钟一轮并把 NDJSON 追加到部署侧日志：

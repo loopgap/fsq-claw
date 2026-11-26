@@ -1,6 +1,6 @@
 # 离线事件回放
 
-使用 Python 3.15.2；无需第三方包。先按[开发规范](../../docs/DEV.md#开发工具链)创建 `.tmp/venv-claw-dev`，以下命令从 `tools/embodied` 目录执行。输入是本地 NDJSON 文件，每行一个由 `claw_api::RuntimeEvent` 序列化的事件。程序不会连接设备或远程服务。`microduck_rl` 使用独立的 Python 3.12.16 环境，不要混用。
+使用[开发规范](../../docs/DEV.md#开发工具链)规定的受管 Python：本地门禁为 3.15.0b1，CI 为 3.15.2，按实际入口记录版本；无需第三方包。先创建 `.tmp/venv-claw-dev`，以下命令从 `tools/embodied` 目录执行。输入是本地 NDJSON 文件，每行一个由 `claw_api::RuntimeEvent` 序列化的事件。程序不会连接设备或远程服务。`microduck_rl` 使用独立的 Python 3.12.16 环境，不要混用。
 
 ```powershell
 $python = '../../.tmp/venv-claw-dev/Scripts/python.exe'
@@ -24,11 +24,21 @@ $python = '../../.tmp/venv-claw-dev/Scripts/python.exe'
 
 ## Rust 网关与官方仿真联调
 
-在 Linux 隔离环境中，从 `tools/embodied` 目录提供三个可执行文件的绝对路径。脚本占用本地端口 18585，启动模型替身和两个 `robotd --fake --no-policy` 进程，并在结束时关闭进程。它检查在线模型转发、离线巡检、SSE、ACK 和请求重放。以下命令使用已按开发规范创建的 Linux Python 环境。
+在 Linux 隔离环境中，从 `tools/embodied` 目录提供三个可执行文件的绝对路径。默认模式占用本地端口 18585，依次启动正常与强制不健康的 `robotd --fake --no-policy` 和真实宿主、网关，结束时关闭并等待全部子进程。它检查诊断巡检、非空 Assistant、SSE 身份与序号、ACK 后的持久 Completed 状态和同请求重放，并确认诊断模式拒绝在线模型、模型调用为零。`--inspection-only` 保留为兼容参数。以下命令使用已按开发规范创建的 Linux Python 环境。
 
 ```bash
 ../../.tmp/venv-claw-dev/bin/python -B smoke_gateway.py /path/to/claw /path/to/claw-gateway /path/to/robotd
 ```
+
+在线路径使用独立的 FakeIo daemon，宿主、网关和脚本处于同一受限服务组。提供该 daemon 的 socket 以及带 `headless` feature 的宿主和网关：
+
+```bash
+../../.tmp/venv-claw-dev/bin/python -B smoke_gateway.py --agent-robot-socket /work/daemon/robot.sock /work/claw /work/claw-gateway
+```
+
+该模式分别启动普通和流式 Agent 实例，配置与数据目录在启动前冻结。受控 HTTP 模型使用现有 Responses 转换器，检查 `max_tokens=512` 的配置上限、32768 context window 和 2 秒配置期限；覆盖文字、规划、64/128 合成 PNG、空结果、错误协议、超时、超帧图片及未授权 thread。文字和图片必须只投影一次，拒绝的输入不得调用模型，重放不得重新调用模型。这些配置是软件夹具参数，不代表真实模型的速度或能力。当前 `HostProvider` 将完整 socket 结果投影为单个 `StreamChunk`；该检查不证明上游 SSE 流式传输。超时检查只证明本地上游连接关闭，不证明远端生成已停止。
+
+在线模式要求核心返回 `online_allowed=true`，不使用 diagnostic 绕过。Docker 服务组使用 `--memory 128m --memory-swap 128m --cpus 1 --pids-limit 64` 和 `FSQ_RESOURCE_PROFILE=restricted`，daemon 位于另一组；共享测试卷并使用 `--pid host --cgroupns host`。跨组核对还需要只读可见的完整 cgroup 挂载。当前 Docker 的 cgroup v1 共同祖先/OOM 边界无法由核心确认，即使单容器限额已生效也会拒绝在线检查；完整在线验收须在可确认这些边界的 cgroup v2 环境执行。失败记录不能当作模型实际执行证据。
 
 用相同产物执行长程验证。输出目录必须不存在，两套实例就绪后计时。脚本记录健康与强制不健康、ACK、重放、RSS、累计 CPU、数据库及 WAL 大小和请求延迟分位数。设备周期耗时另行测量。
 

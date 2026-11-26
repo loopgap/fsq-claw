@@ -19,7 +19,9 @@
             "name": "storage",
             "in": "query",
             "required": false,
-            "schema": {"type": "string"},
+            "schema": {
+              "type": "string"
+            },
             "description": "Use storage=1 to request measured storage usage from the running host. Other values do not request a scan."
           }
         ],
@@ -30,8 +32,12 @@
               "application/json": {
                 "schema": {
                   "oneOf": [
-                    {"$ref": "#/components/schemas/Runtime"},
-                    {"$ref": "#/components/schemas/StorageRecoveryDiagnostic"}
+                    {
+                      "$ref": "#/components/schemas/Runtime"
+                    },
+                    {
+                      "$ref": "#/components/schemas/StorageRecoveryDiagnostic"
+                    }
                   ]
                 }
               }
@@ -221,6 +227,46 @@
           }
         }
       }
+    },
+    "/v1/skills/preview": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillPlanPreview"
+                }
+              }
+            },
+            "description": "Validated fixed plan"
+          },
+          "503": {
+            "description": "Runtime unavailable"
+          },
+          "403": {
+            "description": "Original agent profile excludes a step"
+          },
+          "400": {
+            "description": "Invalid arguments or unsupported skill"
+          },
+          "401": {
+            "description": "Authentication required"
+          }
+        },
+        "description": "Uses the authenticated host registry and current snapshot. No provider, device or task execution occurs. Prior-step result bindings remain unresolved. The ordinary private socket carries this operation; the control socket rejects it.",
+        "summary": "Validate and preview a fixed skill plan without executing it",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SkillPreviewRequest"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -242,7 +288,18 @@
     },
     "responses": {
       "Error": {
-        "description": "Structured runtime or gateway error. Common statuses are 400, 401, 403, 404, 409, 413, 429, 502, 503 and 504.",
+        "description": "Structured runtime or gateway error. Common statuses are 400, 401, 403, 404, 409, 413, 429, 502, 503 and 504. HTTP 413 uses invalid_request and retryable=false when the body or serialized host frame, including identity, budget and newline, exceeds 262144 bytes. This request is rejected before connecting to the host. Reduce a new request at its source; query an already accepted run without changing its original request_id or content.",
+        "headers": {
+          "Retry-After": {
+            "description": "Present only on HTTP 429 responses whose top-level retryable field is true. Wait at least one second, then query the original run or retry with the original request_id and unchanged content. This does not guarantee available capacity.",
+            "schema": {
+              "type": "integer",
+              "enum": [
+                1
+              ]
+            }
+          }
+        },
         "content": {
           "application/json": {
             "schema": {
@@ -279,67 +336,186 @@
           },
           "resource_usage": {
             "type": "object",
-            "required": ["active", "waiting", "available_active", "available_waiting"],
+            "required": [
+              "active",
+              "waiting",
+              "available_active",
+              "available_waiting"
+            ],
             "properties": {
-              "active": {"type": "integer", "minimum": 0},
-              "waiting": {"type": "integer", "minimum": 0},
-              "available_active": {"type": "integer", "minimum": 0},
-              "available_waiting": {"type": "integer", "minimum": 0}
+              "active": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "waiting": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "available_active": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "available_waiting": {
+                "type": "integer",
+                "minimum": 0
+              }
             }
           },
           "maintenance": {
             "type": "object",
             "description": "Actual maintenance counters from this running host instance.",
-            "required": ["attempts", "completed", "removed_requests", "probes_attempted", "busy", "deferred", "failures", "last_error"],
+            "required": [
+              "attempts",
+              "completed",
+              "removed_requests",
+              "probes_attempted",
+              "busy",
+              "deferred",
+              "failures",
+              "last_error"
+            ],
             "properties": {
-              "attempts": {"type": "integer", "minimum": 0},
-              "completed": {"type": "integer", "minimum": 0},
-              "removed_requests": {"type": "integer", "minimum": 0},
-              "probes_attempted": {"type": "integer", "minimum": 0},
-              "busy": {"type": "integer", "minimum": 0},
-              "deferred": {"type": "integer", "minimum": 0},
-              "failures": {"type": "integer", "minimum": 0},
-              "last_error": {"type": ["string", "null"]}
+              "attempts": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "completed": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "removed_requests": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "probes_attempted": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "busy": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "deferred": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "failures": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "last_error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
             }
           },
           "storage_status": {
-            "type": ["object", "null"],
+            "type": [
+              "object",
+              "null"
+            ],
             "description": "Only requested with storage=1. Actual measured bytes and outstanding reservations from this host; null means an older host did not provide the measurement. A failed measurement returns an error instead.",
-            "required": ["memory_database_bytes", "graph_database_bytes", "memory_wal_bytes", "graph_wal_bytes", "backup_temp_bytes", "logs_bytes", "unknown_bytes", "reserved_bytes", "reservations"],
+            "required": [
+              "memory_database_bytes",
+              "graph_database_bytes",
+              "memory_wal_bytes",
+              "graph_wal_bytes",
+              "backup_temp_bytes",
+              "logs_bytes",
+              "unknown_bytes",
+              "reserved_bytes",
+              "reservations"
+            ],
             "properties": {
-              "memory_database_bytes": {"type": "integer", "minimum": 0},
-              "graph_database_bytes": {"type": "integer", "minimum": 0},
-              "memory_wal_bytes": {"type": "integer", "minimum": 0},
-              "graph_wal_bytes": {"type": "integer", "minimum": 0},
-              "backup_temp_bytes": {"type": "integer", "minimum": 0},
-              "logs_bytes": {"type": "integer", "minimum": 0},
-              "unknown_bytes": {"type": "integer", "minimum": 0},
-              "reserved_bytes": {"type": "integer", "minimum": 0},
-              "reservations": {"type": "integer", "minimum": 0}
+              "memory_database_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "graph_database_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "memory_wal_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "graph_wal_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "backup_temp_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "logs_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "unknown_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "reserved_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "reservations": {
+                "type": "integer",
+                "minimum": 0
+              }
             }
           },
           "configuration": {
             "type": "object",
             "description": "Non-secret values from this host's active configuration snapshot.",
-            "required": ["runtime", "memory", "agent"],
+            "required": [
+              "runtime",
+              "memory",
+              "agent"
+            ],
             "properties": {
               "runtime": {
                 "type": "object",
-                "required": ["max_terminal_requests", "terminal_retention_days"],
+                "required": [
+                  "max_terminal_requests",
+                  "terminal_retention_days"
+                ],
                 "properties": {
-                  "max_terminal_requests": {"type": "integer", "minimum": 0},
-                  "terminal_retention_days": {"type": "integer", "minimum": 0}
+                  "max_terminal_requests": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "terminal_retention_days": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
                 }
               },
               "memory": {
                 "type": "object",
-                "required": ["max_entries"],
-                "properties": {"max_entries": {"type": "integer", "minimum": 0}}
+                "required": [
+                  "max_entries"
+                ],
+                "properties": {
+                  "max_entries": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
               },
               "agent": {
                 "type": "object",
-                "required": ["max_concurrent_runs"],
-                "properties": {"max_concurrent_runs": {"type": "integer", "minimum": 0}}
+                "required": [
+                  "max_concurrent_runs"
+                ],
+                "properties": {
+                  "max_concurrent_runs": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
               }
             }
           }
@@ -348,25 +524,93 @@
       "StorageRecoveryDiagnostic": {
         "type": "object",
         "description": "File-only diagnostic when storage needs recovery; no run, thread, health or maintenance state is synthesized.",
-        "required": ["mode", "reconciliation_required", "storage_diagnostic"],
+        "required": [
+          "mode",
+          "reconciliation_required",
+          "storage_diagnostic"
+        ],
         "properties": {
-          "mode": {"const": "storage_recovery"},
-          "reconciliation_required": {"const": true},
-          "startup_error": {"type": "string"},
+          "mode": {
+            "const": "storage_recovery"
+          },
+          "reconciliation_required": {
+            "const": true
+          },
+          "startup_error": {
+            "type": "string"
+          },
           "storage_diagnostic": {
             "type": "object",
-            "required": ["memory_path", "graph_path", "memory_bytes", "graph_bytes", "memory_wal_bytes", "graph_wal_bytes", "reconciliation_required", "memory_backup_manifests", "graph_backup_manifests", "errors"],
+            "required": [
+              "memory_path",
+              "graph_path",
+              "memory_bytes",
+              "graph_bytes",
+              "memory_wal_bytes",
+              "graph_wal_bytes",
+              "reconciliation_required",
+              "memory_backup_manifests",
+              "graph_backup_manifests",
+              "errors"
+            ],
             "properties": {
-              "memory_path": {"type": "string"},
-              "graph_path": {"type": "string"},
-              "memory_bytes": {"type": ["integer", "null"], "minimum": 0},
-              "graph_bytes": {"type": ["integer", "null"], "minimum": 0},
-              "memory_wal_bytes": {"type": ["integer", "null"], "minimum": 0},
-              "graph_wal_bytes": {"type": ["integer", "null"], "minimum": 0},
-              "reconciliation_required": {"type": "boolean"},
-              "memory_backup_manifests": {"type": ["integer", "null"], "minimum": 0},
-              "graph_backup_manifests": {"type": ["integer", "null"], "minimum": 0},
-              "errors": {"type": "array", "items": {"type": "string"}}
+              "memory_path": {
+                "type": "string"
+              },
+              "graph_path": {
+                "type": "string"
+              },
+              "memory_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "graph_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "memory_wal_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "graph_wal_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "reconciliation_required": {
+                "type": "boolean"
+              },
+              "memory_backup_manifests": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "graph_backup_manifests": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "errors": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
             }
           }
         }
@@ -374,42 +618,116 @@
       "MicroduckManifest": {
         "type": "object",
         "description": "Read-only binding metadata for a configured Microduck socket. The reference describes the source checked for this build. It does not report the connected device's negotiated version.",
+        "allOf": [{
+          "if": { "properties": { "motion_available": { "const": true } }, "required": ["motion_available"] },
+          "then": { "properties": { "motion": { "$ref": "#/components/schemas/MicroduckMotionManifest" } } },
+          "else": { "properties": { "motion": { "type": "null" } } }
+        }],
         "required": [
           "reference_commit",
           "reference_api_version",
           "health",
+          "motion",
           "motion_available",
           "physical_motion_limits",
           "stop",
           "evidence"
         ],
         "properties": {
-          "reference_commit": { "type": "string" },
-          "reference_api_version": { "type": "integer" },
+          "reference_commit": {
+            "type": "string"
+          },
+          "reference_api_version": {
+            "type": "integer"
+          },
           "health": {
             "type": "object",
-            "required": ["tool", "method", "capability", "timeout_ms", "max_response_frame_bytes", "arguments"],
+            "required": [
+              "tool",
+              "method",
+              "capability",
+              "timeout_ms",
+              "max_response_frame_bytes",
+              "arguments"
+            ],
             "properties": {
-              "tool": { "type": "string" },
-              "method": { "type": "string" },
-              "capability": { "type": "string" },
-              "timeout_ms": { "type": "integer", "minimum": 1 },
-              "max_response_frame_bytes": { "type": "integer", "minimum": 1 },
-              "arguments": { "type": "string" }
+              "tool": {
+                "type": "string"
+              },
+              "method": {
+                "type": "string"
+              },
+              "capability": {
+                "type": "string"
+              },
+              "timeout_ms": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "max_response_frame_bytes": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "arguments": {
+                "type": "string"
+              }
             }
           },
-          "motion_available": { "const": false },
-          "physical_motion_limits": { "type": "null" },
-          "stop": { "type": "string" },
+          "motion": {
+            "oneOf": [
+              { "type": "null" },
+              { "$ref": "#/components/schemas/MicroduckMotionManifest" }
+            ]
+          },
+          "motion_available": {
+            "type": "boolean"
+          },
+          "physical_motion_limits": {
+            "type": "null"
+          },
+          "stop": {
+            "type": "string"
+          },
           "evidence": {
             "type": "object",
-            "required": ["source", "fake_io", "physical"],
+            "required": [
+              "source",
+              "fake_io",
+              "physical"
+            ],
             "properties": {
-              "source": { "type": "string" },
-              "fake_io": { "type": "string" },
-              "physical": { "type": "string" }
+              "source": {
+                "type": "string"
+              },
+              "fake_io": {
+                "type": "string"
+              },
+              "physical": {
+                "type": "string"
+              }
             }
           }
+        }
+      },
+      "MicroduckMotionManifest": {
+        "type": "object",
+        "description": "Host-enabled agent-channel constraints. Binding metadata and fake-daemon feedback do not attest physical safety, calibration or task success.",
+        "required": ["tool", "methods", "feedback_method", "agent_socket", "capability", "timeout_ms", "deadline_horizon_ms", "max_velocity", "arguments"],
+        "properties": {
+          "tool": { "type": "string" },
+          "methods": {
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": { "type": "string" }
+          },
+          "feedback_method": { "type": "string" },
+          "agent_socket": { "type": "string" },
+          "capability": { "type": "string" },
+          "timeout_ms": { "type": "integer", "minimum": 1 },
+          "deadline_horizon_ms": { "type": "integer", "minimum": 1, "maximum": 250 },
+          "max_velocity": { "type": "number", "exclusiveMinimum": 0 },
+          "arguments": { "type": "string" }
         }
       },
       "RunRequest": {
@@ -444,6 +762,32 @@
             "type": "array",
             "items": {
               "type": "object"
+            }
+          },
+          "skill_invocations": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Explicit fixed skills bypass all model calls. Null is equivalent to omission. An empty array is rejected; text is explanatory only. Skill parameters participate in request identity and recovery.",
+            "minItems": 1,
+            "maxItems": 12,
+            "items": {
+              "type": "object",
+              "required": [
+                "skill",
+                "arguments"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "skill": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "arguments": {
+                  "type": "object"
+                }
+              }
             }
           }
         }
@@ -720,6 +1064,114 @@
       },
       "Empty": {
         "type": "null"
+      },
+      "SkillPreviewRequest": {
+        "additionalProperties": false,
+        "required": [
+          "agent_id",
+          "invocations"
+        ],
+        "type": "object",
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "invocations": {
+            "maxItems": 12,
+            "type": "array",
+            "items": {
+              "additionalProperties": false,
+              "required": [
+                "skill",
+                "arguments"
+              ],
+              "type": "object",
+              "properties": {
+                "arguments": {
+                  "type": "object"
+                },
+                "skill": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "minItems": 1
+          }
+        }
+      },
+      "SkillPlanPreview": {
+        "required": [
+          "snapshot_fingerprint",
+          "plan_fingerprint",
+          "invocations"
+        ],
+        "type": "object",
+        "properties": {
+          "snapshot_fingerprint": {
+            "type": "string"
+          },
+          "plan_fingerprint": {
+            "type": "string"
+          },
+          "invocations": {
+            "type": "array",
+            "items": {
+              "required": [
+                "skill",
+                "template_fingerprint",
+                "predicate",
+                "require_confirmation",
+                "steps"
+              ],
+              "type": "object",
+              "properties": {
+                "template_fingerprint": {
+                  "type": "string"
+                },
+                "require_confirmation": {
+                  "type": "boolean"
+                },
+                "predicate": {
+                  "type": "string",
+                  "enum": [
+                    "steps_finished",
+                    "microduck_health",
+                    "microduck_motion_observed",
+                    "microduck_stop_intent_cleared"
+                  ]
+                },
+                "steps": {
+                  "type": "array",
+                  "items": {
+                    "required": [
+                      "action",
+                      "arguments",
+                      "unresolved_arguments"
+                    ],
+                    "type": "object",
+                    "properties": {
+                      "action": {
+                        "type": "string"
+                      },
+                      "unresolved_arguments": {
+                        "type": "object",
+                        "description": "Prior-step result bindings retained without executing a step"
+                      },
+                      "arguments": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                },
+                "skill": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
       }
     }
   }

@@ -30,12 +30,12 @@ rustup show active-toolchain
 rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
 ```
 
-Claw 自有验证脚本用 uv 0.13.7 和 Python 3.15.2。虚拟环境放在 `.tmp`，用其中的解释器运行本仓脚本。
+Claw 自有验证脚本用 uv 0.13.7。Windows 本地门禁固定 Python 3.15.0b1，CI 固定 Python 3.15.2；两端各自严格探测和记录实际版本，不把不同解释器的结果视为等价。虚拟环境放在 `.tmp`，用其中的解释器运行本仓脚本。MuJoCo 使用独立的 Python 3.12.16 环境。
 
 ```powershell
 uv --version
-uv python install 3.15.2 3.12.16 --no-bin
-uv venv --managed-python --python 3.15.2 .tmp/venv-claw-dev
+uv python install 3.15.0b1 3.12.16 --no-bin
+uv venv --managed-python --python 3.15.0b1 .tmp/venv-claw-dev
 & ./.tmp/venv-claw-dev/Scripts/python.exe --version
 ```
 
@@ -64,7 +64,11 @@ install -d -m 0700 "$XDG_RUNTIME_DIR/claw"
 
 恢复旧数据库可能丢失快照之后的请求与动作记录。恢复前，备份目录会写入 `recovery-required-*.json`；恢复后及后续重启均暂停启动，等待人工核对已产生的外部效果。保持全部宿主停止，核对记录中的数据库、备份摘要、隔离原件和外部动作结果，再将对应记录的 `status` 改为 `reconciled`，填写非空 `reconciled_by` 与 `reconciliation_note`，保留文件并重新启动。无法确定结果时继续保留 `pending`。损坏或不完整的记录同样阻止启动；不要删除记录来绕过核对。
 
-`--microduck-socket` 只接入 `robot.health`。接管补丁在 `robotd --fake` 中验证，动作客户端尚未进入生产宿主的工具目录。[Microduck 兼容补丁](../integrations/microduck/README.md)
+单独使用 `--microduck-socket` 只装配健康工具 `microduck_health`，调用 `robot.health`。Linux 宿主同时提供 `--microduck-agent-socket` 与 `--allow-motion` 时，通过 `RuntimeServices::start_with_microduck_motion` 装配受限运动工具；两个 socket 必须不同，宿主显式关联其物理资源身份。当前动作反馈证据来自 `robotd --fake`，端点绑定不证明真机身份、校准或物理任务成功。[Microduck 兼容补丁](../integrations/microduck/README.md)
+
+`claw skill run <技能名> --args <JSON>` 使用 `RuntimeFacade` 执行已注册的固定技能，不调用模型；HTTP 请求在 `CommandRequest.skill_invocations` 中提供相同输入。权限、参数、预算、确认、取消和 ACK 仍走原执行链。Linux headless 的 `claw skill preview` 连接已有宿主，展示计划指纹、步骤和未绑定的前序结果字段，不执行工具、不确认动作，也不预约后续执行资源。实际运行继续检查权限及资源。
+
+`agent.skill_guidance` 默认为 `structured`，`concise` 仅缩短模型可见的技能目录；两者使用同一执行器和许可检查，配置更新只影响后续 lease。当前候选的压力、持久媒体和迁移验收进度见 [Microduck TODO](specs/2026-11-19-microduck-runtime-todo.md)，不能以这些入口已接通推断全部验收通过。
 
 ### Microduck API 47 离线验证
 
@@ -93,13 +97,12 @@ python3 -B tools/embodied/smoke_gateway.py /absolute/path/to/claw /absolute/path
 └── reports/     # 质量报告、优化报告
 ```
 
-### 空间预算（2026-11-07 起生效）
+### 空间预算
 
-- `.tmp/` 目录总量预算上限为 300 MB。接近预算线时按精确路径清理最旧的可再生项；独有失败证据先移入 `.sisyphus/evidence/` 再清理，不得静默删除。
-- npm 等包管理缓存不得放在工作区 `.tmp/` 内，使用用户主目录下的默认缓存位置。
-- `.tmp/optimization-20261106`（约 303 MB，工具链与构建产物）与 `.tmp/codegraph-plan-*`（约 135 MB，规划中间产物）在当前平台验收轮次结束后立即清理。
-- 编译型探针可执行文件只保留最新一版，旧版本随做随删。
-```
+当前预算以 `scripts/check-root-hygiene.ps1` 为准；`.tmp` 为 1 GiB，其他范围和合计上限见下文“当前门禁与证据边界”。这替代历史的 300 MB 约定，不改变运行时数据保护规则。
+
+- npm 缓存使用用户目录的默认位置；Rust 检查复用已登记的仓库外 Cargo 缓存。
+- 清理前逐项核对精确路径、来源、消费者和恢复方式；独有失败证据先移入 `.sisyphus/evidence/`，不得静默删除。
 
 ### 命名规范
 
@@ -145,6 +148,9 @@ quality_report.md
 ```
 scripts/
 ├── quality-check.ps1                  # 统一质量门禁入口（按 Stage 分阶段）
+├── gate.ps1 / gate.sh                # 统一镜像入口，转交同一质量门禁
+├── check-test-execution.ps1           # CI 复用 unittest/Vitest 执行计数，拒绝零测试或全部跳过
+├── capture-test-failure.py            # Linux Cargo 契约门失败后有界留存首份急停夹具
 ├── check-governance.ps1               # 协作与治理检查
 ├── check-workspace-inventory.ps1      # Cargo workspace 包归属/忽略检查
 ├── export-workspace-inventory.ps1     # 导出 workspace 清单
@@ -166,7 +172,7 @@ scripts/
     └── ast_duplicate_scan.py
 ```
 
-`scripts/deploy/` 下的 `preflight.sh`、`health-probe.sh`、`deploy-bundle.sh`、`test-health-probe.sh` 四个部署脚本的契约由 `check-deploy-contracts.ps1` 统一把关：`bash -n` 四脚本、shellcheck（warning 级，工具存在才跑、缺席如实登记）与 `test-health-probe.sh` 回归自证。本地 `hardware` 阶段以 advisory 运行（宿主无 bash 时记 advisory NotRun），CI `hardware-contracts` job 以 required 运行同一文件；探测协议口径见 [`docs/deploy/monitor-contract.md`](deploy/monitor-contract.md)。
+`check-deploy-contracts.ps1` 委托 `xtask shell-static` 检查 `scripts/deploy/` 与板卡目录：批量 `bash -n`、并行 shellcheck（warning 级，缺席如实登记）、`test-health-probe.sh` 回归自证及 `test-deploy-bundle.sh` 布局回归。本地 `hardware` 阶段以 advisory 运行（宿主无 bash 时记 advisory NotRun），CI `hardware-contracts` job 以 required 运行同一入口；探测协议口径见 [`docs/deploy/monitor-contract.md`](deploy/monitor-contract.md)。
 
 `gui-audit.ps1` 的覆盖面只到 npm advisory 解析，不覆盖许可证、install scripts、锁文件漂移或 GUI 源码审查；详见 `docs/QUALITY_GATES.md`。
 
@@ -244,6 +250,32 @@ pwsh -NoProfile -File scripts/quality-check.ps1 -Stage hygiene -AdvisoryFormat
 - **一批收口**（一个批次完成时）：按改动面归并验证——宿主或恢复语义改动跑对应阶段的契约测试目标，配置与持久化改动跑 config/file preimage 与 backup 契约，GUI 改动跑 `npm run typecheck`、`npm run lint`、`npm test -- --run`（必要时加 `npm run build`），部署脚本改动跑 `pwsh -NoProfile -File scripts/check-deploy-contracts.ps1`；同一配置的测试一轮执行、结论按类别归属，不为每类结论重复执行同一条命令。
 - **提交发布**（批次被接受、准备收口提交时）：完整门禁 `pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all -StrictGitState`，要求全程同一 HEAD、两份锁文件哈希一致、干净工作树，证据使用真实产物（`.sisyphus/evidence` 的证据 JSON/Markdown 与 `.tmp/quality` 的日志哈希）。partial 阶段的 `NotRun` 会使结果 `UNVERIFIED`，局部通过不能覆盖全局结论。
 
+### 静态审查、白盒与黑盒验证
+
+| 检查 | 实际证明的内容 | 入口 |
+|---|---|---|
+| 结构与静态审查 | CodeGraph 提供调用者和共享路径；Clippy、类型检查、governance 与 profile 依赖门分别检查源码约束 | 用 `quality-check.ps1 -Stage governance -PlanOnly` 查看实际命令，再执行对应检查 |
+| 白盒回归 | 函数、状态转换、错误传播和跨层契约 | Cargo 指定测试目标、GUI Vitest、Python unittest |
+| CLI 黑盒 | 真实 Agent 读取、拒绝写入、确认后写入；原请求不重复发送 | `tools/embodied/check_cli_agent.py` |
+| HTTP 黑盒 | 鉴权、运行与事件身份、SSE/快照一致、ACK 与 replay；诊断 profile 拒绝在线模型 | Linux 上的 `tools/embodied/smoke_gateway.py --inspection-only` |
+| 物理仿真 | 固定 MuJoCo 4.0.0 的原生接触求解与可选模型装载 | `integrations/microduck/test_mujoco4.py` |
+
+`check-test-execution.ps1` 与本地门禁共用 `Update-TestExecutionEvidence`。Cargo、unittest 和 Vitest 分别解析自己的输出；忽略、skip 和 todo 不算执行，只有进程成功且至少一项测试实际执行才通过。`tests/quality_test_execution.ps1` 验证正常、空套件、全部跳过、异常退出和格式不符，在本地 hygiene 与 CI 中登记。Cargo 的同次运行归属不会使用其他框架的汇总行。
+
+防劣化扫描器按根 `Cargo.toml` 的显式 workspace 成员扫描各自 `src`，同时扫描根 `src`；网关和 Tauri 源码因此与其他包使用同一清单，构建缓存不进入扫描。缺失目录、读取错误或无效 UTF-8 会让测试失败。它是正则检查，不能证明 Rust 语法、动态调用路径或运行行为。手工 `ast_duplicate_scan.py` 等脚本也不属于当前门禁，不可据此宣称架构已验证。
+
+黑盒测试使用私有配置、回环模型和独立数据目录。Rust 测试应在不含真实运行数据库的源码副本中执行，复用登记的 Cargo 缓存；复制后记录输入摘要。CLI 输出目录必须是仓库 `.tmp` 下的新目录，不能复用上次结果：
+
+```powershell
+uv run --no-project --offline --no-python-downloads --python 3.15.0b1 python -B tools/embodied/check_cli_agent.py C:/path/to/claw.exe .tmp/cli-agent-check
+```
+
+```bash
+/path/to/managed/python -B tools/embodied/smoke_gateway.py --inspection-only /path/to/claw /path/to/claw-gateway /path/to/robotd
+```
+
+CLI 的确认写入证据不能替代 HTTP 在线模型验证；diagnostic profile 的拒绝结果不能扩展成模型可用结论。浏览器 IPC 样本只证明界面布局与错误展示，MuJoCo 接触自检也不能替代 `body_server` 接通、机器人场景回归或 HIL。证据必须绑定实际命令、源码与产物哈希、解释器、feature/profile 和退出码。
+
 ### 当前门禁与证据边界
 
 质量报告由门禁生成到 `.sisyphus/evidence/`。按 `runStartedUtc` 找到本次报告，再核对 `stage`、提交、锁文件哈希、`status` 和 `repository.cleanStateStable`。候选只有在干净工作树上通过完整门禁后才可使用 `VERIFIED`。本地报告、CI 产物、原生分发、签名、SBOM 和 HIL 各有独立证据要求。报告解析规则见 [质量门禁](QUALITY_GATES.md)。
@@ -273,6 +305,8 @@ root hygiene 的体积守卫只扫描以下生成/临时 scope，并同时执行
 
 managed total 上限为 8,192 MiB（8 GiB）。单项预算之和可以高于合计预算，合计仍是硬上限；这些预算只约束生成/临时状态，不是当前占用快照。logs、memory、output、audit、checkpoint、backup、recovery/quarantine 等运行时受保护状态不计入，也不由该 guard 清理。
 
+Linux 验证的 Cargo home 与 target 共用仓库外的构建缓存，默认路径为 `<仓库绝对路径>-build-cache`，可用 `CLAW_VERIFY_CACHE_ROOT` 指定另一个仓库外的绝对路径。L0、L1 与 xtask 共用该路径，保留 `.fsq-claw-verification-cache-owner` 所有权标记，拒绝链接、外来缓存和未迁移的 `.tmp/container-cargo`、`.tmp/container-target`。两类缓存合计执行 8 GiB 守卫；容器通过只读 `/verify-cache` 计量，通过 `/cargo`、`/target` 写入。GUI 依赖及输出继续隔离在 `.tmp/container-gui`。移动缓存只改变仓库计量范围，不释放磁盘空间；清理仍须核对所有权和消费者。
+
 体积守卫的安全清单：
 
 - canonical root 必须是存在的目录，且根目录及其父路径不能是 reparse point；
@@ -299,7 +333,7 @@ pwsh -NoProfile -File scripts/generate-gui-icons.ps1
 
 ### Profile 与迁移验证
 
-本地 `profiles` 阶段验证 feature graph 和 `embedded-release` 配置。Linux 用固定构建镜像中的 GNU 链接器与 glibc 2.31 sysroot 生成双架构 ELF。在该构建环境中运行以下命令，脚本默认构建两个目标，也接受单个目标参数。[构建镜像](../integrations/microduck/embedded-builder.Dockerfile) · [CI 调用](../.github/workflows/quality.yml)
+本地 `profiles` 阶段验证 feature graph 和 `embedded-release` 配置。唯一的 [验证镜像](../docker/verify.Dockerfile) 使用现代 Linux 库做原生检查，并用隔离的 glibc 2.31 SDK 生成双架构部署 ELF。在该镜像中运行以下命令，脚本默认构建两个目标，也接受单个目标参数。[CI 调用](../.github/workflows/quality.yml) 使用同一配方。
 
 ```bash
 sh scripts/check-microduck-linux.sh
