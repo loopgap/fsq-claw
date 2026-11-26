@@ -4493,33 +4493,78 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_is_terminal_and_persisted() {
-        let (runner, store) = runner();
-        let _ = runner
-            .command(GraphCommand::Start {
-                run_id: "run-2".to_string(),
-                thread_id: "thread-2".to_string(),
-                goal: "confirm".to_string(),
-                action: Action::new(
-                    "action-2",
-                    ActionKind::Custom("confirm".to_string()),
-                    "confirm",
-                    serde_json::json!({}),
-                ),
-            })
-            .await;
-        assert!(matches!(
-            runner
-                .command(GraphCommand::Cancel {
-                    run_id: "run-2".to_string(),
-                    reason: "user cancelled".to_string()
-                })
-                .await,
-            GraphOutcome::Cancelled
-        ));
-        assert_eq!(
-            store.load("run-2").await.unwrap().unwrap().status,
-            RunStatus::Cancelled
-        );
+        for owner in [
+            None,
+            Some(GraphOwner {
+                namespace: "runtime".into(),
+                thread_id: "thread-2".into(),
+                request_id: "request-2".into(),
+                trace_id: "trace-2".into(),
+            }),
+        ] {
+            let (runner, store) = runner();
+            let budget =
+                TaskBudget::new(ResourceLimits::default(), std::time::Instant::now()).unwrap();
+            assert!(matches!(
+                runner
+                    .command_with_owner_and_budget(
+                        GraphCommand::Start {
+                            run_id: "run-2".into(),
+                            thread_id: "thread-2".into(),
+                            goal: "confirm".into(),
+                            action: Action::new(
+                                "action-2",
+                                ActionKind::Custom("confirm".into()),
+                                "confirm",
+                                serde_json::json!({}),
+                            ),
+                        },
+                        owner.clone(),
+                        budget.clone(),
+                    )
+                    .await,
+                GraphOutcome::Interrupted(Interrupt::Confirmation { .. })
+            ));
+            let cancel = GraphCommand::Cancel {
+                run_id: "run-2".into(),
+                reason: "user cancelled".into(),
+            };
+            assert!(matches!(
+                runner
+                    .command_with_owner_and_budget(cancel.clone(), owner.clone(), budget.clone())
+                    .await,
+                GraphOutcome::Cancelled
+            ));
+            let cancelled = store.load("run-2").await.unwrap().unwrap();
+            assert_eq!(cancelled.status, RunStatus::Cancelled);
+            assert_eq!(cancelled.owner, owner);
+            for command in [
+                cancel,
+                GraphCommand::Resume {
+                    run_id: "run-2".into(),
+                    approved: true,
+                },
+            ] {
+                assert!(matches!(
+                    runner
+                        .command_with_owner_and_budget(command, owner.clone(), budget.clone())
+                        .await,
+                    GraphOutcome::Cancelled
+                ));
+                assert_eq!(
+                    store.load("run-2").await.unwrap().unwrap().sequence,
+                    cancelled.sequence
+                );
+                assert_eq!(budget.snapshot().usage.tool_calls, 0);
+                assert!(
+                    store
+                        .load_action("run-2", "action-2")
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
     }
     #[tokio::test]
     async fn owned_graph_control_requires_the_complete_original_owner() {

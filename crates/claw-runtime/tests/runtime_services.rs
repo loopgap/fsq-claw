@@ -1430,8 +1430,8 @@ async fn facade_reject_cancels_the_durable_graph_run() {
         "rejecting a confirmation must cancel the durable graph run"
     );
 
-    // Re-cancelling through the graph runner is idempotent for an already
-    // cancelled run and reports `Failed("not found")` for a missing one.
+    // The unowned graph API cannot control a facade-owned run, even after
+    // cancellation. Owned terminal idempotence is covered in graph unit tests.
     let outcome = services
         .graph_runner()
         .command(GraphCommand::Cancel {
@@ -1440,19 +1440,24 @@ async fn facade_reject_cancels_the_durable_graph_run() {
         })
         .await;
     assert!(
-        matches!(outcome, GraphOutcome::Cancelled),
-        "cancelling an already cancelled run must stay idempotent: {outcome:?}"
+        matches!(&outcome, GraphOutcome::Failed(reason) if reason == "graph run owner does not match"),
+        "the unowned graph API must preserve the original owner: {outcome:?}"
     );
     assert!(matches!(
         services
             .graph_runner()
             .command(GraphCommand::Resume {
-                run_id: durable_run_id,
+                run_id: durable_run_id.clone(),
                 approved: true,
             })
             .await,
-        GraphOutcome::Cancelled
+        GraphOutcome::Failed(reason) if reason == "graph run owner does not match"
     ));
+    assert_eq!(
+        store.load(&durable_run_id).await.unwrap().unwrap().sequence,
+        checkpoint.sequence,
+        "unowned terminal commands must not modify the durable graph"
+    );
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1491,6 +1496,7 @@ async fn facade_reject_cancels_the_durable_graph_run() {
     assert!(audit.contains("confirmation_rejected"));
     assert!(!audit.contains("graph-audit-secret"));
     assert!(!attempted_path.exists());
+    store.close().await;
     std::fs::remove_dir_all(root).ok();
 }
 

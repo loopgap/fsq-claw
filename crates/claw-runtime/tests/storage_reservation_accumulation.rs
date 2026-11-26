@@ -49,13 +49,20 @@ const A2_SLACK_BYTES: i128 = 262_144;
 /// Valid controlled PNG, not the missing original board camera fixture.
 const CAMERA_PNG: &[u8] = include_bytes!("../../../tests/fixtures/embodied/camera-320-gray.png");
 
+struct ImageRequestSample {
+    latest_images: Vec<ContentPart>,
+    history_image_count: usize,
+    encoded_bytes: usize,
+    visible_tools: usize,
+}
+
 /// Deterministic text/vision fixture: no network, no real weights.
 #[derive(Default)]
 struct ScriptedProvider {
     gate: Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>,
     calls: AtomicUsize,
     max_tokens_samples: std::sync::Mutex<Vec<Option<u32>>>,
-    image_samples: std::sync::Mutex<Vec<(Vec<ContentPart>, usize)>>,
+    image_samples: std::sync::Mutex<Vec<ImageRequestSample>>,
 }
 
 #[async_trait]
@@ -86,7 +93,15 @@ impl Provider for ScriptedProvider {
             .lock()
             .unwrap()
             .push(request.max_tokens);
-        let images: Vec<_> = request
+        let is_image = |part: &&ContentPart| {
+            matches!(
+                part,
+                ContentPart::ImageBase64 { .. }
+                    | ContentPart::ImageRef { .. }
+                    | ContentPart::ImageUrl { .. }
+            )
+        };
+        let image_count = request
             .messages
             .iter()
             .filter_map(|message| match &message.content {
@@ -94,22 +109,26 @@ impl Provider for ScriptedProvider {
                 _ => None,
             })
             .flatten()
-            .filter(|part| {
-                matches!(
-                    part,
-                    ContentPart::ImageBase64 { .. }
-                        | ContentPart::ImageRef { .. }
-                        | ContentPart::ImageUrl { .. }
-                )
-            })
-            .cloned()
-            .collect();
-        if !images.is_empty() {
+            .filter(is_image)
+            .count();
+        if image_count > 0 {
             assert!(request.input_parts.is_none(), "images need one projection");
-            self.image_samples
-                .lock()
-                .unwrap()
-                .push((images, serde_json::to_vec(request).unwrap().len()));
+            let latest_images: Vec<_> = claw_api::latest_user_message_index(&request.messages)
+                .and_then(|index| match &request.messages[index].content {
+                    claw_api::MessageContent::User { parts, .. } => Some(parts),
+                    _ => None,
+                })
+                .into_iter()
+                .flatten()
+                .filter(is_image)
+                .cloned()
+                .collect();
+            self.image_samples.lock().unwrap().push(ImageRequestSample {
+                history_image_count: image_count - latest_images.len(),
+                latest_images,
+                encoded_bytes: serde_json::to_vec(request).unwrap().len(),
+                visible_tools: request.tools.as_ref().map_or(0, |tools| tools.len()),
+            });
         }
         if let Some((entered, release)) = &self.gate {
             entered.add_permits(1);
@@ -873,6 +892,33 @@ async fn camera_input_budget_persistence_and_fault_recovery_use_the_original_req
         });
         let (root, services, facade) =
             facade_fixture(context_window, max_tokens, provider.clone()).await;
+        // This fixture sends an existing frame to a model and performs no tools.
+        // Freeze that catalog instead of depending on platform-specific builtins.
+        let profile = claw_runtime::AgentToolProfile {
+            id: "camera-input-only".into(),
+            enabled_tools: Some(Default::default()),
+            ..claw_runtime::AgentToolProfile::all()
+        };
+        let proposal = facade
+            .propose_agent_tool_profile("default-agent", profile.clone(), "camera-fixture")
+            .await
+            .unwrap();
+        facade
+            .review_governance_change(
+                &proposal.proposal_id,
+                claw_api::GovernanceDecision::Approve,
+                "camera-fixture-reviewer",
+            )
+            .await
+            .unwrap();
+        facade
+            .apply_approved_agent_tool_profile(
+                &proposal.proposal_id,
+                "default-agent",
+                profile.clone(),
+            )
+            .await
+            .unwrap();
         let config = services.config().clone();
         services
             .session_manager()
@@ -924,6 +970,7 @@ async fn camera_input_budget_persistence_and_fault_recovery_use_the_original_req
             );
         }
         let record = record.unwrap().unwrap();
+        assert_eq!(record.tool_profile, profile);
         let [
             ContentPart::ImageRef {
                 reference, detail, ..
@@ -1010,6 +1057,10 @@ async fn camera_input_budget_persistence_and_fault_recovery_use_the_original_req
         drop(facade);
         drop(services);
         let (services, facade) = open_facade(config, provider.clone()).await;
+        assert_eq!(
+            facade.agent_tool_profile("default-agent").await.unwrap(),
+            profile
+        );
         let replay = facade.start(request.clone()).await.unwrap();
         assert!(replay.replay);
         assert_eq!(replay.run_id, accepted.run_id);
@@ -1097,16 +1148,25 @@ async fn camera_input_budget_persistence_and_fault_recovery_use_the_original_req
         );
         let samples = provider.image_samples.lock().unwrap();
         assert_eq!(samples.len(), 2);
-        for (images, encoded_bytes) in samples.iter() {
-            assert_eq!(
-                images, &request.input_parts,
-                "each explicit picture must reach the provider exactly once"
+        for (index, sample) in samples.iter().enumerate() {
+            assert!(
+                sample.latest_images == request.input_parts,
+                "each latest User picture must reach the provider exactly once (sample {index})"
             );
-            assert!(*encoded_bytes <= 256 * 1024);
+            assert_eq!(
+                sample.history_image_count,
+                usize::from(index > 0 && context_window == 16_384),
+                "older frames reach the wire only when both fit the original context budget"
+            );
+            assert!(sample.encoded_bytes <= 256 * 1024);
+            assert_eq!(
+                sample.visible_tools, 0,
+                "the original no-tool profile must reach the wire"
+            );
         }
         println!(
             "camera_persistence_stage={}",
-            json!({"context_window":context_window,"max_tokens":max_tokens,"run_id":accepted.run_id,"trace_id":accepted.trace_id,"reference":reference,"media_bytes":CAMERA_PNG.len(),"provider_frame_bytes":samples.iter().map(|(_,bytes)|bytes).collect::<Vec<_>>(),"faults":failures,"provider_calls":provider.calls.load(Ordering::SeqCst),"reservations":0})
+            json!({"context_window":context_window,"max_tokens":max_tokens,"run_id":accepted.run_id,"trace_id":accepted.trace_id,"reference":reference,"media_bytes":CAMERA_PNG.len(),"provider_frame_bytes":samples.iter().map(|sample|sample.encoded_bytes).collect::<Vec<_>>(),"history_images":samples.iter().map(|sample|sample.history_image_count).collect::<Vec<_>>(),"visible_tools":0,"faults":failures,"provider_calls":provider.calls.load(Ordering::SeqCst),"reservations":0})
         );
     }
 }
