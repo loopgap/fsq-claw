@@ -1,0 +1,574 @@
+# Microduck 集成运行时功能与调试接口 TODO（2026-11-19）
+
+当前剩余实施设计见 [Microduck 集成运行时设计与验证（2026-11-26 剩余工作整合）](D:/Destop/test/fsq-claw/docs/specs/2026-11-22-microduck-integrated-design.md)，包含完整接口契约、六个依赖有序批次、配套测试/自愈、资源边界与部署后升级。先统一设计再串行实现；本文件维护状态，设计规定验收，历史日期条目用于追溯，不另建待办。
+
+本清单覆盖用户已批准的六批软件闭环计划，以及支撑实现、调试和验收所需的接口。当前结果以“当前收口状态”为准，人工工具细节见后续实施节。初始未勾选列表和日期条目保留批次验收与历史状态，不能据此判断对应源码仍全部缺失。勾选只证明注明的实现或目标验证，不代表完整门或发布资格；接口已经存在时只扩展共享实现，不另建执行器。
+
+目标：无 GUI 的巡检、受限运动、动作后观测、停止、持久视觉、确认续跑和重启恢复。真机运动、移除 `--fake`、HIL、24 小时长测、常驻 VLA、训练流水线另行验收。公共类型变更仍验证 GUI/TUI 等全部消费者，完整门禁保留既有 GUI 要求。
+
+基线：HEAD `d7e1fdb217da165bfb1cc8a330582e8a42e33036`，工作树包含原有 staged、unstaged、untracked 改动。不得重置用户改动、推送或切换真实数据库。本地分批 commit 已授权；先核对文件归属及依赖，保留其他 Agent 在途内容和原暂存区。初始规划前 dirty 为360项：staged40、unstaged228、untracked102、deleted2，分类有重叠；2026-11-27 盘点为270项、staged40、unstaged228、untracked12、deleted2。来源为当前源码、调用链与已有失败日志；其他 Agent 的结论只作为核对线索。
+
+## 当前收口状态（2026-11-27）
+
+本轮在原存储集成目标追加了无ACK许可沉降和WAL截断后的容量回归。无ACK用例分别通过普通与只读诊断准入各30请求，检查真实工作沉降、尾记录和结果保护、ACK退休、原身份回放及零新增provider调用；加入容量反例前的Windows原五项目标和Linux原29项回归通过，见[原验证](../../.tmp/closure-20261123/no-ack-validation-20261126/linux-final/summary.json)。这证明该软件夹具不要求立即ACK来释放执行许可，不能代替板端普通model socket与D15实测。
+
+新增容量反例在Windows/Linux均实际复现：WAL与写入预约归零后，历史 `pending_main_growth` 仍让硬额度内申请被拒绝。已按本批“仅批准容量修复”将已有WAL对账移入共享 `realize_main_growth`；[应用凭据](../../.tmp/closure-20261123/no-ack-validation-20261126/main-growth-application-20261126.json)核对两函数冻结后像，[Windows后验](../../.tmp/closure-20261123/no-ack-validation-20261126/windows-post-approval-summary.json)原六项集成、64项存储/检查点单元及严格robot Clippy、范围格式均通过。Linux原63项单元、六项集成和八轮急停按构建输入一致性复用，[原候选验证](../../.tmp/closure-20261123/no-ack-validation-20261126/linux-main-growth-r2/summary.json)的停止p95为335.257ms。原红测和首轮测试预约类型错误保留；本次通过不关闭原r42，历史报告归档本批未获批准。
+
+原连接停止、受信 owner 与 SDK/daemon 续期已合并为 **11 文件整批候选**，隔离验证通过并冻结，生产未应用，待本批定向批准。[精确提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/motion-owner-proposal-20261126.md)与[冻结契约](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/motion-owner-contract-20261126.json)绑定 fingerprint `d6e5f97ff3dadbdbc097c524a263c67a6e209348bf12670d5ab2764c2ccbafca`、11 个前后像、锁文件、镜像及证据。候选复用原 facade controls、完整 GraphOwner 和预算，宿主只绑定已核验 principal/peer UID；合法 stop 使用原 move 连接、session/lease 和下一 sequence，move/stop 各自持久化，停止 ACK 仍为 `safe_state=unconfirmed`。future Drop 撤销资格，旧收尾不能清掉新连接；`agent.renew` 不复活过期控制、不延长250ms意图或原任务预算。
+
+[最终原恢复回归](../../.tmp/closure-20261123/motion-owner-20261126/linux-closure-15/summary.json)为 **7 passed / 2 ignored**；强杀辅助入口只由父测试显式启动，缺隔离数据根明确失败，不再默认空跑计通过。[原协议交叉](../../.tmp/closure-20261123/motion-owner-20261126/linux-closure-14/summary.json)实际执行装配9项、scope/health37项、stop/robot23项、SDK14项及显式FakeIo facade1项；运动工具23项按完整输入哈希复用。原停止丢ACK用例重开runtime后保持原run_id和Uncertain，零新socket、零provider调用。robot三包all-targets严格Clippy、runtime和embedded消费者、7 Rust文件格式及两平台框架通过；框架自检、ignored入口和旧SDK27项不叠加为当前功能覆盖。closure-12 的真实许可未沉降失败、closure-13 的私有接口编译失败及全部早期环境失败保留。原两连接红测仍字节一致；生产中的分连接缺口、Windows应用后验、50Hz、真机及完整门继续开放，续期不单独启用。历史[草案副本清理](../../.tmp/closure-20261123/lease-renewal-20261126/draft-patch-validation.json)为536,123B，保持原凭据，不重复删除。
+
+本轮精确删除三份无消费引用、逐字节相同的生成日志副本，共594,215B，保留原日志、结果和失败现场；[日志清理凭据](../../.tmp/closure-20261123/no-ack-validation-20261126/duplicate-log-retirement.json)。另精确退休本任务两处历史候选中的六份ONNX输入副本，共77,037,288B；逐字节匹配的根目录原件、其SHA-256及恢复方式保留，无源码/脚本消费引用或相关运行者，见[重复输入清理凭据](../../.tmp/closure-20261123/no-ack-validation-20261126/duplicate-model-copy-retirement.json)。证据目录仍略超64MiB；[历史门禁报告归档](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/old-quality-reports-proposal-20261126.md)已准备唯一ZIP并验证恢复，六个原件与历史索引尚未修改。整体继续 **UNVERIFIED**；其他所有者产物及媒体GC保持。
+
+r24 图中断和上下文管理候选均已按本批定向批准精确应用，见 [r24 应用凭据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/graph-r24-application.json) 与 [上下文应用凭据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/context-management-application.json)。上下文修复保护最新真实 User、pinned 和工具原子组，统一完整消息估算，压缩须有实际收益，手动压缩按原 Session 条件保存；额度、期限、格式和媒体 GC 保持。应用后 Windows/Linux 各 50 项合批回归通过，复用与新增执行分别登记，不能相加为独立功能覆盖。Linux 同字节候选的原 r24 单元 18 项和集成 58 项通过，原完整格式检查仍仅另一所有者 `restart.rs:77` 失败。
+
+原急停仍开放：[Linux 应用后诊断](../../.tmp/closure-20261123/context-closure-verification/stage-diagnostic-r2/summary.json) 在第 5 轮准备普通负载时复现一秒仅 3/4 工具进入，尚未提交停止；23 文件、2,315,694 B 的现场由原框架导出。首次阶段统计因账本根过滤错误为空，只能保留为测试失败，不能当作耗时零。[修正后的统计](../../.tmp/closure-20261123/context-closure-verification/stage-diagnostic-r3/summary.json) 有效：原八轮一次通过、停止 p95 463.440 ms，普通准备 713–747 ms；4,059 次账本发布中，文件与目录同步累计 26,923.694 ms，目录计量累计 438.663 ms。各阶段重叠，不能相加为墙钟或由独立通过关闭原失败。下一步核对每笔写入的预约、WAL 授权与结算转换，先证明取消和崩溃边界再优化事务次数。
+
+WAL 预约/授权优化已按 fingerprint `b991272ab4dcba7ca1bf87ee5e3c42b19ec2951ab8ab994fd2f7c3bd2ab6fc3a` 定向批准并应用[九文件候选](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/wal-write-proposal-20261126.md)，[应用凭据](../../.tmp/closure-20261123/wal-write-application-20261126.json)记录应用时九个前后像全部匹配。[Windows 后验](../../.tmp/closure-20261123/wal-write-native-20261126/summary.json)六阶段通过：存储 57、Memory 180、恢复/并发 38，共 275 个实际执行用例，以及严格 Clippy、全 workspace 消费者编译和原框架自检；Windows 的 Unix 恢复目标零执行不计通过，保留冻结候选的四项 Linux 证据。当前七个 Rust 后像仍匹配批准候选，两份框架随后补入健康契约，不能再称当前九文件全部等于冻结后像。隔离性能中位由 45.25976 降至 37.95345 s、账本发布 4,059 降至 2,822，仍只归属原输入；原一秒断言、额度及历史失败保持。原板端 r42/D15、相机、当前 WAL 产物 RSS/发布包、容量与完整门继续开放，媒体 GC 继续暂缓。
+
+本轮健康回归已在原 `microduck_health.rs` 与原框架沉淀：Linux 6/6 与严格 Clippy 通过，显式健康成功/失败均零 provider 调用，原模型路径仍核对两次调用和公开工具结果；显式结果从父请求的结构化步骤报告读取。超时 abort/join 模拟服务。FakeIo 补齐自然租约过期、旧租约拒绝、显式重新 acquire 后单次 stop及另一连接不能借用租约；人工交接复用原等待沉降后通过。两平台框架自检通过，产品结果与框架自检不合计；[健康及首次协议失败](../../.tmp/closure-20261123/board-runtime-20261126-retest/summary.json)和[协议修正后结果](../../.tmp/closure-20261123/board-runtime-20261126-protocol/summary.json)分别保留，前两轮健康失败目录也不删除。这些软件结果不证明真机、普通模型排队或活跃 move 与另一连接 stop 的并发接口已收口。
+
+急停测试的超时收尾已在原 `facade_estop_under_load.rs` 补齐并完成 Linux 后验：保留原 JoinHandle、超时 abort/join，共用失败收尾，以 RAII 归还活动计数；原六席、四持有者、八轮及一秒断言保持。[新旧故障对照及正常路径](../../.tmp/closure-20261123/context-closure-verification/cleanup-verification/summary.json)四阶段通过：旧测试停止不回复时缺少收尾；新测试同故障下 shutdown 成功，工具与 active/waiting 均归零；原八轮测试退出 0（33.01 秒，停止 p95 459.162 ms），严格 Clippy 退出 0。两个故障子测试按预期非零退出，不计为产品通过；原准备阶段间歇失败继续开放。[选择性清理](../../.tmp/closure-20261123/context-cleanup-receipt.json)已删除四份可再生 bytecode 与两个空目录，共 71,592 B；原 Windows 前像与所有失败/恢复现场保留。整体继续 **UNVERIFIED**。
+
+本次容量门仍退出 1：`.tmp` 为 2,969.47/1,024 MiB，受管总量为 10,230.28/8,192 MiB；外置 Cargo 缓存为 8,007,512,388/8,589,934,592 B，仍在原限值内。小范围缓存清理不能代替容量验收，其他所有者产物与保护数据保持。[当前容量凭据](../../.tmp/closure-20261123/estop-cleanup-final-capacity.json)保留原退出码；整体继续 **UNVERIFIED**。
+
+
+当前仍为 **UNVERIFIED**。最新实测汇总为 [TEST-REPORT.md（2026-11-23）](../../.sisyphus/evidence/full-stack-20261122/TEST-REPORT.md)，本轮只读核对了 10 分钟混合压力、相机、八并发与 provider 断供/恢复的原始记录。旧 [板端 D1–D15](../../.sisyphus/evidence/full-stack-20261122/archive/AGENT-DESIGN-DEFECTS.md) 及相关报告由另一任务移入 archive；八份旧文档与两份原始记录的 SHA-256 保持。板端 `b2e4884` 与本次冻结软件候选分别登记；目前缺该板端产物的完整源码输入摘要，不能推断包含后续全部修复。最新反例、精确候选和审批范围见 [r49 跟进契约](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261122-direct-tool-implementation/evidence-followup-contract-r49.md)，既有通过证据见 [主线收口记录](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261122-direct-tool-implementation/full-stack-mainline-summary.md)。
+
+| 问题 | 当前主线证据与实际边界 | 剩余验收 |
+| --- | --- | --- |
+| D1 空 Assistant | 已批准的 provider 空结果拒绝及 r47 正文/ACK/重启回归保持。r49 空 `REVISED:` 擦除正文缺陷已按定向批准修复；普通/流式四个反例转绿，合法多行改写、持久最终正文、唯一 Completed 和共享预算保持 | 用新产物逐字关联同一 run 的 provider、反思、最终消息、ACK 和重放。软件反例不能证明板端 D1 的唯一根因；当前完整模型隔离仍被共同 cgroup 祖先边界阻断 |
+| D2 并发差异 | 原四请求屏障证明单席真实工具占用期间仅一个进入，拒绝项零 claim。最新板端诊断路径实际仍为 1 active/0 waiting，但配置 `max_concurrent_runs=2` 时 API 报告 `available_active=2/available_waiting=16`；这是报告与执行不一致，不能归为用户配置错误 | 先报告所选准入通道及生效值，再以带 model socket 的隔离宿主验证普通队列、重放和许可沉降；归入下节准入任务，不从诊断结果扩大槽位 |
+| D3 database_lock | 获批 WAL 预约压力、尾部分配及 Windows SHM 修复保持；r46 原工作流 11 项实际通过 | 原板端锁竞争与组合准入慢的持有者、锁阶段及等待时间仍需实证，不能以一次通过宣告根因已修复 |
+| D4 观测积压 | 获批补丁在每次 `agent.observe` 时新建订阅，避免沿用闲置连接的旧积压；旧单次观测红测、候选 FakeIo、三个固定种子、13 项 daemon 单测及严格 Clippy 已登记 | 用匹配补丁的部署产物复测长时/切换场景；250 ms 等待与新鲜度不变，仍不承诺连续运动频率 |
+| D5 人工接管 | 实际人工 socket 方法是 `agent.release_manual`，不是 `robot.release_manual`；交接和未决动作继续阻断释放 | 在主 policy 下验证人工接管、显式归还、再次 acquire、断连与过期；不自动替操作者解除所有权 |
+| D6 health 延迟 | 原板端约 2.7–3.4 s 与深压 13–16 s 均保留；最新 10 分钟混合压力 health 44/44 非空并 ACK，延迟 2.997–4.442 s。这是监督查询，不能作为 50 Hz 安全回路，也不能证明 provider 已恢复 | 新产物按准入、持久写入、RPC、终态拆分计时；一次预热、三次同口径实测，不增加常驻计时线程 |
+| D7 成功边界 | 非空结果与纯工具调用分开验证；已接受、待 ACK、Failed、Uncertain 和物理目标 unknown 保持区分 | 客户端检查终态、错误和完整正文，HTTP 200/ACK/模型文字不能单独满足任务判据 |
+| D8 重启记录 | 由 `restart.rs` 与 deploy 的另一写入者负责，本轮只读；缺失记录、耗尽与掉电恢复不通过删除控制目录处理 | 对冻结候选验证同 boot、换 boot、旧活动 owner、损坏/缺失记录、额度耗尽及明确的人工对账路径 |
+| D9 构建缺 serve | 使用固定 feature/profile 的完整运行目录；默认 CLI 构建与 headless 部署不能混用 | 包内实际执行 `serve --help` 与 gateway 帮助，核对 feature、ELF、私有 SQLite、manifest 与产物 hash；不改变默认 feature |
+| D10 ACK 与重试 | 原 pending ACK 不占单席执行槽回归保持；r47 验证 ACK 不丢正文、不再次调用模型。网关仅在 HTTP 429 且顶层 `retryable=true` 时返回 `Retry-After: 1`；本次 Linux 网关 31 项及严格 Clippy通过，包含强化后的传输边界 | 部署复验未 ACK 后仍可提交、原结果可读、原身份重放零执行；1 秒是等待提示，不保证容量可用 |
+| D11 planning deadline | 原任务 35 s，恢复预留 5 s，provider 最多 30 s。仿真 4096 在 40 token/s 下约 103 s；`cloud_sim` 的非流式正文很短，usage 是用于模拟等待的计数，不能证明生成了对应 token 数。装配代码读取 `config.agent.max_tokens` | 保存实际 `[agent]` 配置位置、新 lease 指纹与 wire `max_tokens`；核对 512 改动确实生效后比较。先验最终正文非空，再验超时后上游关闭与许可，不直接放宽期限 |
+| D12 图片预算 | 获批去重及引用/Base64 同口径估算保持。8192 context/512 output 的 12,420 B 原红测通过；板端仍报告 3733/2742 token 拒绝。真实相机 PNG 574,862 B 超帧，165,143 B 经 Base64 为 220,192 B，能进入但仍被 context 拒绝 | 按下节“功能修复的后续验收”完成预算分项、持久图片与 provider 投影、明确 413 处理；复验原 16384/4096 及有效 512 配置。API 8 MiB 不能代替 256 KiB 帧限；相机来源与新鲜度另验，手工上传或仿真云 200 不证明视觉任务完成 |
+| D15 预约记录容量 | 真实限制为 64 条，合计普通预约、request tail 与 in-flight allocation；不是磁盘满。r49 已按定向批准修复最后普通写入结算未退休 Release 尾记录；四个同步/异步与 commit/release 反例转绿，未决写入及 AckPending 继续保护，两平台原 100 请求压力通过 | 按下节验证正常八并发及真实饱和，保存只读 ledger 分类、owner/run、结算阶段与产物输入。八请求 raw 为 4 条容量 429、2 条 Failed 容量错误、2 条空 Completed；目前不足以证明唯一根因。使用占用屏障，不规定错误的“最多一个成功”，不添加自动重试 |
+
+此前 Linux 组合 r46 实际执行 810 项，包含 runtime 库 740 项与工作流 11 项，零 ignored；原普通六席、四个普通工具持有者、八轮、饱和/停止各 1000 ms 的断言保持，停止 p95 为 620.853 ms。r42 原失败在同一秒内普通准入为 69/147/527/1101 ms，仅一个工具进入；其原因仍未确定。r44/r46 独立或组合通过只证明这些执行，不能删除原失败。r49 新增三项回归由两平台各 1 passed/2 failed 转为各 3 passed；原合并回归 Windows 84 项、Linux 83 项，零 failed/ignored，含各自原 100 请求压力。两平台第 100 次采样预约条数为零，所有采样尾记录为空。Windows 第 34 次采样有 1 条预约、额外 961 B，第 50/100 次归零；原采样未标识具体 writer，不据此认定根因。原增长判据通过；约 4 MiB WAL 增长预留是待检查点结算的增长承诺，不是预约记录泄漏。新回归并入原 failure-race-unit-contract，不新增 runner。随后仅修复两组 provider/反思测试的账本池收尾，两平台各 2 项及全目标严格 Clippy 通过，临时数据库无遗留；与之前合并回归分别绑定测试源码摘要。全库 fmt 复查只剩另一写入者 restart.rs:77 的导入顺序，未修改该文件。历史 9/0/2 不再作为当前未执行数量。
+
+最新板端 SIL 总报告补齐 10 分钟混合压力：11,991 次命令、11,966 accepted、25 次 robotd -32603 busy；120 个控制频率样本最低 49.854 Hz。相机 5,650 帧、零错误、平均 11.66 fps；health 44/44 非空并 ACK。五轮 policy 切换最低 49.811 Hz，仍有一次 tick skip 待定位；pickup/pet 仍为模型级。短时 101 样本的 claw PSS 最大 27,994 KiB 属于板端 `b2e4884`；它不代替当前候选 RSS、真机动作或长时验收。
+
+2026-11-24 的 [T13 满载分析](../../.sisyphus/evidence/npu-20261123/full-load-20261124/ANALYSIS.md) 是新的独立失败输入：五分钟 available 最低169.9 MiB、温度最高93.1°C，相机4.91 fps、NPU平均621.16 ms；另三分钟最高93.8°C，Microduck 7097次发送、7082次接受、15次busy，发送率39.4 Hz。系统内存不能替代 Agent RSS，RPC发送率不能替代 robotd 控制tick。原summary中429明确是单席 `runtime_tasks: 1/1` 的准入拒绝，503明确是诊断模式只接受health的限制；没有证据将它们归为模型连接失败。context原参数4096/2048、headroom256、fixed_input2164，固定输入已超过剩余1792 token，须先核对配置与wire。板端产物尚未匹配当前候选，不能由旧软件通过或无OOM覆盖。
+
+剩余推进以本节下方统一六批清单为准；以下是容量、功能和历史输入的事实核对，不另建执行清单：
+
+T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、真实热/内存参数与控制保障归第六批；不直接采用25–30 Hz、85°C或250 MiB建议。原满载证据、owner/session/sequence与250ms意图保持，原生命周期负责降载及恢复。
+工作区容量历史与当前缺口（归第六批）：2026-11-25 已按归属退休本批 claw-runtime/claw-api dev 产物并选择性删除三项 `.tmp` 缓存，原清理及失败证据保留。后者逻辑回收 245,322,624 B，D 盘可用空间实测增加 271,843,328 B；原锁、index、发布文件与测试哈希保持。[清理后计量](../../.tmp/closure-20261123/native-resource-r23/post-gate-capacity-final.json)为根 target 6,557,519,871 B、外置 cargo+target 8,330,799,363 B、`.tmp` 3,026,970,171 B、evidence 66,945,558 B，属于摘要更新前计量。`.tmp` 仍超过原 1 GiB，不能宣告空间门通过；其中 NPU 与 wheel 目录合计 2,064,047,715 B，仍由原所有者核对。根 target 与外置缓存已在原上限内，不重复清缓存。历史 facade 前像归档不重复操作，独有失败现场、DB/WAL、未决动作、恢复证据及其他所有者文件保持。
+- [x] Docker物理释放的历史核对：11 月 21 日已对 `D:/Docker/wsl/disk/docker_data.vhdx` 完成获准的 DiskPart 压缩、分离和 Desktop 恢复；恢复自检后净释放 17,354,981,376 B（约 16.16 GiB）。[本轮对账](../../.tmp/closure-20261123/native-resource-r23/docker-compaction-reconciliation-20261125.json)绑定四份原始凭据，关闭重复待办。当前数据盘长度 12,171,870,208 B 属于后续使用状态，不能否定历史压缩或计作本轮释放。本轮没有再次停机、调用压缩工具或操作 radxa-build。
+
+历史复盘表区分当时解决的问题与当前仍需验证的行为。各轮锁文件、dirty 输入和产物不同；同一 HEAD 不足以证明候选等价。
+
+| 历史阶段 | 已有成果与证据 | 对当前收口的约束 |
+| --- | --- | --- |
+| 2026-11-18 三步门禁 | [终版证据](../../.sisyphus/evidence/three-step-20261118/)：薄壳委托、Rust 静态编排和产物对拍 | 历史时效与体积不是当前 Agent 功能或发布证据；统一入口与原硬门继续使用 |
+| 2026-11-19–20 集成运行时 | 原六批计划接通固定技能、原 scope、结构化工具结果及受管媒体；历史实施记录在本文件下方 | 不恢复 SOP 直调、默认预算或临时图片旁路；真实补充输入和相机任务还要完整验收 |
+| 2026-11-21 生命周期 | [原子尾部分配与组合验证](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261121-tail-allocation-followup/report.md)、停止隔离与人工工具统一 | 准入和记录释放跟随真实工作；原失败、未决动作和 ACK 保护不因后续成功而删除 |
+| 2026-11-22–23 结果与容量 | [主线修复记录](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261122-direct-tool-implementation/full-stack-mainline-summary.md)：空 provider、空反思、完整正文/ACK/重放、图片预留和 Release 尾退休 | 软件反例已修复；板端 planning、图片、并发仍失败，缺当前候选的等价产物和完整链路 |
+| 2026-11-23 调度与记忆 | [当前应用链](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/scope-validation.json)：旧调度收敛、字面 FTS、LIMIT 前过滤、完整预算与 KGR 来源 | 复用已应用代码；不将词面召回当中文语义检索或实时观测。GC 分页仍按用户决定暂缓 |
+
+实际功能按下表收口，不以 HTTP 200、测试总数或镜像统一代替场景完成：
+
+| Agent 功能 | 当前可依据的能力 | 本轮必须补齐的行为与验收 |
+| --- | --- | --- |
+| 确定性工具与固定技能 | facade 统一请求、原 owner/预算、确认和 ACK；显式路径零 provider；板端 health 44/44 非空并 ACK | 保留参数错误零 I/O、原 child 续跑和重复请求零执行；按实际 profile 验本地巡检并测延迟阶段 |
+| 自然语言规划与结果报告 | 空 provider/空反思反例已修复，完整正文持久与重放已有软件回归 | 新产物贯穿有效配置、wire、非空最终正文、ACK 与重启；断供恢复后重新完成真实请求，不能只检查可用探针 |
+| 视觉观测与巡检 | ToolOutput、MediaRef、MCP/provider 投影、媒体与 checkpoint 已有实现及目标回归 | 合法真相机副本进入同一图和模型请求；宿主来源/session/sequence/时效与有限判据接通；413 和 context 拒绝可解释、草稿可修改且不自动重试 |
+| 受限动作与停止 | opt-in、匹配 FakeIo 写入、新观测、独立停止许可及未决停止隔离 | 原动作/停止记录分别保留；busy、丢 ACK、切换与人工归还联合验证，证据不足仍 unknown。50 Hz 和物理刹车归控制/HIL 验收 |
+| 人工确认与补充信息 | 原 run 确认、取消和恢复入口存在；`resume(run_id, approved)` 只处理 WaitingConfirmation | 补充输入功能尚未实现；区分运行、未沉降、确认、输入等待及 RecoveryRequired，保留原位置/计划/预算，输入不批准动作 |
+| 记忆与事件经验 | SQLite/FTS5、MemoryRouter、ECC 和 KGR 来源复用原实现，已批准读路径修复 | 从已提交事件形成有来源摘要，恢复/ACK 不重复抽取；验时间/设备查询与中文场景召回，失败经验保持待审 |
+| 资源保护与恢复 | WAL/SHM/尾退休及原 100 请求压力有目标证据；媒体保护和有界维护已存在 | 原 r42 与八并发的持有者/阶段定位；真饱和准确拒绝，沉降后恢复可用；备份/迁移/GC 崩溃窗口与重开验收，GC 暂缓继续阻断相应收口 |
+| 治理、客户端与交付 | 两个核心获批应用方法及 Tauri 注册存在；GUI 前端当前只调用审批；统一 Docker 和现有门禁复用 | 先验应用与 Applied 提交之间的失败/重启，再接通显式应用；GUI 错误适配、全库测试语义审查、当前资源与产物、完整门及干净树共同验收 |
+
+最新 [八并发原始记录](../../.sisyphus/evidence/full-stack-20261122/raw/agent_concurrency8.json) 可直接核对四条准入容量错误和两条 Failed 的 `resource_limit`/`retryable=false`；两条完成正文确实为空。旧 [四并发记录](../../.sisyphus/evidence/full-stack-20261122/raw/agent_concurrency_after.json) 的两条 Failed 没有 error 字段，不能用八并发错误补写其历史原因。两组均未记录具体预约持有者、写入阶段或有效容量快照，根因仍未收口。资源是否暂时可恢复须由实际生命周期决定；不能因为 HTTP 429 就自动添加 Retry-After 或重试。原缺陷报告的“最多一个成功”只在实际单席占用夹具内核对，不能作为八席场景的通用期望。
+
+- [x] Hindsight 轻量接点评估与本地检索修复：固定上游提交并核对 retain/recall/reflect、数据库、53 项直接基础依赖与模型声明；采用有界来源和证据整合思路，默认运行时不新增服务或模型。真实 FTS5 分数超过 1 被路由压平的红测已修复；两平台 memory 库各 172 项及 intelligence 组各 19 项通过，零 failed/ignored。后续事件摘要、时间/设备精确查询和外部服务均不据此视为完成；具体接点、成本与回归见 [Hindsight 核对](2026-11-23-hindsight-memory-review.md)。
+- [x] GUI 原测试夹具精度修正：仅修改 `store.test.ts` 的原用例，使用真实 RunSnapshot 形状，验证 gap 后正文/序号恢复，补齐合法快照调用，并在原 ACK 用例内验证等待、失败保留和显式重试；纠正只调用 start_run 的旧测试名称。原错误 mock 加正文断言后真实失败，候选五项 npm 检查全部 0，六文件/273 passed、零 failed/skipped；已应用且未增加用例或修改 GUI 产品代码。索引与锁文件保持；原 GUI quality 阶段仍受 evidence 容量守卫阻断，不能由这五项检查替代，见[单文件验证](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/gui-fixture-quality-validation.json)。
+### 依赖、当前候选与统一执行清单
+
+此处是当前唯一推进清单；[设计第11节](2026-11-22-microduck-integrated-design.md#11-剩余实施批次与严谨-todo)给出每项接口、故障与退出条件，[第12节](2026-11-22-microduck-integrated-design.md#12-部署后的升级回退与迭代)给出升级/回退。后续日期条目保留历史，未勾选不等于当前源码全部缺失。状态分为已实现待验、候选待批、待实现、证据缺口、外部验收及明确暂缓；不增加第二张完成表。
+
+两项待答复审批保持原范围：启动预算/实际准入十文件 fingerprint `66f40ea3479b08308bcb4280c4c5f3df2be24914e8e7cab1332b32c766b43a74`；输出完成七文件 fingerprint `482bba9269f84dedaed4bdaa6c739b9eed0439a34fd78aca30e94ff5cd93944d`。生产均未应用；七文件的重叠前像是十文件后像，按顺序合入，不能复制旧文件覆盖。原35项预算/准入及输出/桥/消费者验证保留，各目标重叠不累加；真实长回答仍未验收。提案分别见 [启动预算](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/runtime-readiness-proposal-20261126.md)、[输出完成](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/provider-completion-proposal-20261126.md)，不重复询问或重制候选。
+
+2026-11-26新增证据还包括 [30次无ACK](../../.sisyphus/evidence/npu-20261123/full-load-20261126b/probe-sustained-512.json)、[30次有ACK](../../.sisyphus/evidence/npu-20261123/full-load-20261126b/probe-sustained-512-ack.json)及 [重启空窗分析](../../.sisyphus/evidence/npu-20261123/full-load-20261126b/ANALYSIS.md)第6节。无ACK20次受理/10次429、有ACK30次受理，是阶段相关性证据；未采集正文、worker和许可，不能判定“完成态必持槽”或“512足够长回答”。当前 `register_current_process` 可消费有效permit_pending；是否重复申请或socket残留须在原脚本与对应产物上验证，不先扩重启额度。
+
+| 顺序 | 本批须形成的完整结果 | 继续条件 |
+| --- | --- | --- |
+| 预算与诊断 | 启动、动态context、工具schema、完整输出及实际准入都可解释 | 两份候选按审批顺序应用；未获批可继续独立诊断设计 |
+| 预约、取消与恢复生命周期 | 足够容量下正常并发、真饱和准确拒绝、沉降后恢复 | 原r42/94/96、D15、ACK及普通模型队列分别留证 |
+| context、传输与持久视觉 | 有来源观测进入原图、模型/规则、结果与恢复；超限可处理 | 上游端点和provider协议先核对，必需视觉不静默降级 |
+| 等待输入、技能与观测判据 | 原位置续跑、有限判据、停止/续期/接管闭环 | 先证明停止与owner仲裁，再启用renew |
+| 媒体、备份、迁移与事件记忆 | 已提交媒体可读、恢复源同代、历史可有界管理 | GC保持暂缓；真实数据切换另批授权 |
+| 测试框架、资源、清理与集成 | GUI/治理、资源、发布、升级、全门和源码归属收齐 | 所有者交接；不自动暂存/提交制造干净树 |
+
+### 预算与诊断
+
+- [ ] 按精确前像应用获批的启动预算十文件，再应用获批的输出完成七文件，核对后像及Windows/Linux对应后验；当前审批待答复。
+- [ ] 在原 `Agent::build_request` 保留动态context分项，进入原run/checkpoint诊断；读取不再组装prompt、不刷新预算，成功/拒绝都能重算。
+- [ ] 按run裁剪原 `AgentToolProfile` 的provider catalog，冻结原允许集合/技能依赖；执行仍检查原权限，禁用工具经技能/人工入口也拒绝。
+- [ ] 验实际window/output/headroom及钳制来源、schema与完整wire；4096/2048无余量、8192配置仍钳制、零边界和离线零provider分别验。
+- [ ] 验短/长回答、真实>512需求、截断/不完整工具参数、空输出、流中断与慢生成；截断持久Failed、拒绝成功ACK、原ID重放零调用。
+- [ ] 复验长线程目标保留、裁剪/压缩收益和真实history；`messages=1`、仿真usage或30次短health均不能关闭长回答能力。
+
+### 预约、取消与恢复生命周期
+
+- [ ] 原native TMPDIR、六席/四持有者/八轮、一秒准备与停止断言下定位r42；采样准入、claim、WAL授权、graph/Prepared、工具进入、终态和ACK的持有者/时延。保留第94/96及100请求旧失败。
+- [ ] 原足够空间active=8夹具证明八请求真实重叠，核对ordinary/tail/allocation/WAL峰值；ACK/沉降后回基线，64条真饱和准确拒绝，不扩大额度。
+- [x] 原facade夹具在普通和只读诊断准入各执行30个不ACK请求；真实工作和许可沉降、正文/尾记录保护、ACK退休、原身份回放及后续请求通过。仅关闭此软件回归，原输入和日志见本轮验证。
+- [ ] 复验板端同线程有/无ACK各30请求，补齐diagnostic槽、event/agent worker、retention caller、AckPending与真实HTTP/model socket归属；正文、ACK返回及关闭后账本一起留证，原20受理/10拒绝仍保留。
+- [x] 按[容量提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/main-growth-proposal-20261126.md)及本批“仅批准容量修复”精确应用共享WAL对账；[应用凭据](../../.tmp/closure-20261123/no-ack-validation-20261126/main-growth-application-20261126.json)核对两个函数的冻结后像。[Windows后验](../../.tmp/closure-20261123/no-ack-validation-20261126/windows-post-approval-summary.json)实际执行原六项集成、64项存储/检查点单元，严格robot Clippy及范围内格式检查均退出0。零WAL恢复合法容量、真实在途预约及越界拒绝保持；不清空账本、不提高额度。Linux原63项单元、六项集成和八轮急停按相同构建输入复用，新增容量用例不重复计数；原质量框架的必需用例登记仍待前置候选合并后收口。历史报告归档本批未获批准，原件、ZIP和索引保持。
+- [ ] 真实Unix model socket核对1 active/1 waiting、第三拒绝、FIFO、等待取消/过期、断供与原ID重放；取得active前无durable claim。
+- [ ] 完整Host模型路径验证同PID/UID、nonce、共同memory/pids cgroup、robotd隔离、swap和预留；直接facade软件回归不能替代OS/profile。
+- [ ] 冻结有来源、有上下界的Retry-After；仅顶层retryable的429可提示，错误/未知动作不自动重发。原1秒与1.9–4.2秒耗时分别保留。
+- [ ] 原取消、迟到结果、关闭补偿、ACK并发和重开联合通过；恢复资源需实际沉降和连续健康60秒，旧ID零执行、新请求非空持久成功。
+
+### context、传输与持久视觉
+
+- [ ] 冻结4096窗口下默认结构化感知事实及关键帧路径；有限规则有成功/失败/unknown，不声称任意视觉理解，不新增常驻模型。
+- [ ] 必需原图到视觉provider先核验尺寸/detail/真实协议成本；5120token估算与4096窗口不相容时明确不可用。估算/窗口调整须有候选资源与真实wire证据，不以缩字节自动推导预算可用。
+- [ ] 接通宿主核实的观测来源和capability，关联owner/run/action、设备session/sequence/同域采集时效；上传旧图和插件自报字段不成为设备事实。
+- [ ] 原320/640及受控帧分别进入原相机五场景；两帧聚合同时验传输和context，结果区分接受、写入、后观测、判据与物理unknown。
+- [ ] 原图/ToolOutput/MediaRef/checkpoint/provider/ACK/重启关联；缺失/损坏/过期/错owner/旧session失败，重放零重拍/动作，新合法请求验证恢复。
+- [ ] HTTP/宿主包装/checkpoint/MCP/桥真实JSON/Base64边界及多图/Unicode/chunked通过；413草稿可编辑，context失败可读，修改输入使用新ID。
+- [ ] context原子组、最新User、pinned、8引用窗口及完整召回预算复验；手动压缩真实收益和Session冲突保存，不能把旧证据变为新事实。
+
+### 等待输入、技能与观测判据
+
+- [ ] 原r24中断语义保持；仅受信技能声明的有限字段进入WaitingInput，参数非法仍在I/O前拒绝，确认不是补充输入。
+- [ ] 同批补 API 的WaitingInput、私有HostOperation、graph输入提交和全部消费者，共用原facade；旧ExternalInput仍为恢复隔离。submission_id/sequence/snapshot/values绑定服务端原owner与位置，同内容原回执零执行、异内容冲突，迟到新输入/取消/过期拒绝；完整包装≤262144 B。
+- [ ] 输入提交与原child推进持久顺序、强杀/重启、原预算/计划保持；输入不批准动作、不延长35秒，明确新根请求才有新预算。
+- [ ] 已有preview/structured/concise/固定技能复验，零预览I/O、模板更新不改活跃任务、未知前序值不编造；四项已有判据不冒充物理到达。
+- [ ] 真实Tool/Kernel两连接测试move持有时stop/acquire、原持有者停止、未决ACK、取消、连接关闭、过期与人工归还；现有move/stop各自新建连接，停止许可不等于daemon接受，不借用别人的lease。复用私有宿主已验证的principal/peer UID绑定，与原facade control和完整GraphOwner核对；ToolExecutionContext、CommandRequest及GraphOwner目前都不直接提供principal，不能从trace、线程字符串或相同指纹推断。原持有者的连接只能按受信绑定、原快照及新停止动作的独立许可派发。连接生命周期继续由执行future拥有，取消、迟到收尾和新租约不得互相覆盖。
+- [ ] 应用并后验原连接停止、受信 owner 与客户端/daemon `agent.renew` 的11文件整批候选；[冻结契约](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/motion-owner-contract-20261126.json)已绑定隔离验证与精确前后像，仍待本批定向批准。新绝对期限≤daemon接收时刻+1000ms，不累加旧期限、不复活过期lease或重置sequence，保持250ms意图与任务预算，续期丢ACK失效且零动作重发。获批后核对前像并执行Windows受影响消费者、严格Clippy、原框架及格式；Linux仅在逐文件后像和全部输入匹配时复用，50Hz保持独立验收。
+- [ ] FakeIo/API47固定种子复验busy、切换skip、旧观测和迟到结果；命令尝试/接受Hz与robotd tick分别测，50Hz/HIL及物理急停另验。
+
+### 媒体、备份、迁移与事件记忆
+
+- [ ] 原media同步/发布、graph引用/action事务各边界真实强杀；握手来自同一data_root，两次重开核对hash、身份、预约、锁与零重拍/执行。
+- [ ] 原备份媒体/DB/manifest发布、restore隔离/两DB激活、迁移提交/切换分别强杀；旧有效pair及一次preimage保留，不换空库或无限备份。
+- [ ] graph/checkpoint/ledger实际版本、读取者、旧文字/图片/技能/未知scope矩阵核对；新输入不兼容时明确拒绝。真实数据切换继续独立授权。
+- [ ] GC整批设计覆盖稳定对象keyset游标、32项工作量、回绕/重开、512项孤儿扫描进度、pending_delete与重新核对保护；用户暂缓保持，当前不应用。
+- [ ] 联合配额90%/75%、保护满额、恢复预约不足、SQLite未缩页、备份复制保护和原retention实测；目标不可达准确拒绝新增，已提交结果可读。
+- [ ] 文件回收按MediaStore、session/checkpoint、backup、FileTool/config、诊断/审计各责任核对；没有owner/receipt的相邻前像和未知文件不做全库自动删除。
+- [ ] 已提交事件有来源摘要、event/run/action去重、时间/设备过滤、冲突/过期/中文夹具与待审隔离；ACK/恢复不重复抽取或增模型调用，复用FTS5/MemoryRouter。
+
+### 测试框架、资源、清理与集成
+
+- [ ] 原治理应用与Applied之间注入持久失败/强杀；profile优先同库事务，模型复用原ledger/activation CAS对账，后像可证明才补Applied，零重复激活。
+- [ ] 接通已有Tauri应用消费者；413/ACK Busy/gap/确认/输入/恢复状态统一适配，正文与草稿保护。GUI五门和桌面/移动渲染、原生Tauri分别验证。
+- [ ] T13源端最新帧/每适配器一次在途、原生命周期降载/沉降/恢复；先从板卡规格、thermal trip、cgroup和原配置冻结热/内存参数，短测再8h/24h，不改变控制与250ms保障。
+- [ ] 当前release文字/技能/视觉/八并发/恢复分别测RSS/PSS、线程、CPU、模型/工具、payload、SQLite/WAL、媒体/备份；一次预热三次中位、压力p95/p99，旧dev采样不替代。
+- [ ] linked feature/依赖/link map定位5MiB差额，最小收敛且保留安全/恢复/serve/gateway；双架构私有SQLite/loader/manifest/probe及5MiB原守卫实际验。
+- [ ] 工作区容量与源码归属按所有者交接；每项旧路径/缓存/脚本检查静态和动态引用、生成来源、消费者及恢复方式后精确清理，保持唯一失败与未决数据。
+- [ ] [精确归档提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/old-quality-reports-proposal-20261126.md)本批未获批准，六个原件、暂存ZIP和历史索引保持。取得对应批准后再发布、校验、登记映射和精确退休，随后执行64MiB容量守卫；其他所有者的临时产物先归属。
+- [ ] 全库按实际模块审查独立断言/真实故障/执行归属，重复Mock测试并入产品目标；不同平台/feature/信任边界/helper不按名称删除。
+- [ ] 原框架合批、自检及同运行归属验证零执行/跳过/漏必需用例/子日志/截断/输入漂移都失败；合成自检和重跑不累加产品覆盖。
+- [ ] 两份已冻结框架候选合入后，在原存储目标强制登记 `unacknowledged_results_release_execution_slots_and_recover_after_ack` 和 `truncated_wal_does_not_keep_main_database_capacity_reserved`，执行每项缺失的拒绝反例；当前不修改其冻结前后像。
+- [ ] 升级预检实际config加载、模板有效预算、包/格式/容量及restart-state；旧宿主未退出不能申请许可，已有有效permit_pending不重复计数，前注册失败与socket残留后一次兼容回退完整演练。
+- [ ] `storage-migrate`串入排空/独占/一次preimage/迁移验证/服务切换/首启；损坏配置、意外fallback、pending恢复和新旧格式不兼容均明确处理，不重发未知动作。
+- [ ] 完整fmt、严格Clippy、workspace check/test、Unix/robot/headless/GUI/部署/静态时效/容量等required门绑定稳定输入；另一所有者restart格式失败先交接，不自动改文件。
+- [ ] 最后核对未跟踪功能源码、文档事实、锁/dirty及证据；不自动暂存/提交。软件、真机/HIL/长稳和发布资格独立验收，GC暂缓不自动勾掉。
+
+每项按“原反例、共享根因、最小实现、受影响目标、消费者/故障、资源、证据”交付。已通过且全部适用输入未变才引用原结果；失败保留原断言及一份必要现场，不扩大超时/额度、不重跑无关全库、不堆积候选或完整副本。
+
+### 2026-11-24–25 阶段验证记录（历史）
+
+以下为各阶段当时的输入与结果；当前推进以本节统一清单为准，历史独立通过不关闭旧失败。
+
+本阶段本地备份预约退休及ACK r5已按两份冻结契约精确应用，五文件后像全部匹配，index和锁文件不变。Windows/Linux各8条原合并命令退出0，各104项产品测试通过；两个ignored跨进程helper由通过的父测试实际启动，框架合成计数不累加。Linux实际急停八轮p95为416.795 ms，零饥饿和许可泄漏；原100请求、两配置八并发、相机/拒绝/ACK/重放及严格Clippy保持。原Linux首次编译读到隔离候选缓存的失败发生在任何产品测试之前；修正冻结副本mtime后相同字节输入转绿，原失败保留。记录合并到[本阶段应用与验证](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/recovery-validation.json)的`current_closure.stage_execution.approved_retirements`。图中断 r24 现已批准并应用，原确认/取消、ContextRecovery 投影与预算沉降已纳入本轮后验；有限补充输入仍待办。
+
+2026-11-25 原完整门失败项续验：原 workspace check 和严格 Clippy 已在精确退休污染缓存后退出 0；原 robot runtime 聚合的十六个独立 section 实际执行 864 项，863 passed/1 failed/0 ignored，原 100 请求与八并发通过。失败为普通饱和前置条件，不是停止延迟；原 JSON/日志保留，独立急停八轮复验 p95 492.154 ms 不覆盖聚合失败。两条原 GUI 联网审计均退出 0、漏洞计数为零；全库 fmt 仍仅报另一所有者 restart.rs:77 排序。当前驱动在容器退役前至多保留首份生成的饱和失败夹具，拒绝外来路径、链接与覆盖；七项自检不计产品数量。原生备份采样中的旧临时 SHM/WAL 也有 stdlib SQLite 3.50.4 机制复现：只读快检产生旁文件，随后只重命名 DB；原 `sqlite_backup::with_pair`/`publish_pair` 路径需在既有备份用例内继续核验生成、关闭、发布与崩溃边界，本轮未改存储源码或删除备份。证据并入[原账本](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/recovery-validation.json)的 `current_closure.stage_execution.post_gate_closure_20261125`，不另建待办或覆盖旧完整门失败。
+
+2026-11-25 备份原生续验已复现真实产品缺陷：新增 `wal_pair_verification_keeps_snapshots_self_contained` 在原生产实现上退出 101，报告临时 WAL 遗留。单文件隔离候选在复制完成、目标连接关闭前切换独立临时快照为 DELETE journal mode；20 项原备份/取消/热日志/双库恢复回归及 robot 全目标严格 Clippy 通过。新回归同时验证已提交业务数据、发布前故障、旧快照哈希及写锁释放，原容量/取消夹具补为 WAL 源库。本阶段已按[冻结提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/backup-sidecar-proposal-20261125.md)取得定向批准并直接应用，源码 SHA-256 与 18e414310380123a2ba042661fe8b122555a0c85957290d21efcd17f667f0712 一致；[Windows](../../.tmp/closure-20261123/native-resource-r23/backup-sidecar-applied-20261125-windows.json)和[Linux](../../.tmp/closure-20261123/native-resource-r23/backup-sidecar-applied-20261125-linux.json)应用后各为备份 20/0/0、恢复契约 12/0/0、原存储集成 4/0/0，框架、执行计数、修改文件格式及 diff 检查通过，Linux robot 全目标严格 Clippy 通过。前后 input/index/source 稳定，必需用例无缺漏且日志未截断；这些目标存在重叠，不合计唯一测试数。原候选 dev 缓存退休不重复执行，原失败和隔离结果保留于 `post_gate_closure_20261125.backup_sidecar_followup`，应用记录追加于 `backup_sidecar_application_20261125`。不新增产品 runner、依赖、长期工作树或备份，不修改源库模式、额度、期限、格式版本及发布门槛。
+
+[当前生产源码资源采样](../../.tmp/closure-20261123/native-resource-r23/native-resource-current-20261125.json)已收齐：Linux x86_64 dev/robot、2 CPU、1 GiB、512 pids，模拟 provider、无媒体或设备 I/O，一次预热和三次实测。进程生命周期峰值 RSS 62,926,848 B（60.012 MiB），容器峰值 74,031,104 B，采样线程均为 10；提交/终态/ACK/重放/总时长的三次中位数分别为 24.797/253.174/184.089/0.655/462.221 ms。夹具固定 `memory.max_entries=2`、`runtime.max_terminal_requests=2`、active=8、waiting=16，刻意触发保留清理压力，不能代表正常部署时延或视觉验收。四次 provider 进入并结束，工具响应为零，active/waiting 与预约条数归零；WAL 字节承诺单独保留。历史 r23 同公开配置中位 37.444 ms、RSS 68,161,536 B，源码不同，不能归因于本次备份修复或宣称改善；终态及 ACK 延迟纳入原锁/准入待办，下一步按同输入定位提交、等待与清理阶段。当前原 Linux 急停契约一项内部八轮通过，仍不关闭旧 r42 聚合间歇失败。
+
+原容量门随后实际退出 1：[原门禁记录](../../.tmp/closure-20261123/native-resource-r23/backup-sidecar-root-hygiene.json)报告 `.tmp` 2,889.18 MiB 超过 1,024 MiB，受管总量 9,390.36 MiB 超过 8,192 MiB；不以各目录单项通过替代总量门。[后续计量](../../.tmp/closure-20261123/native-resource-r23/backup-sidecar-final-capacity.json)显示外置 cargo+target 7,626,457,329 B、`.tmp` 3,027,243,785 B，唯一镜像且无容器、卷、build cache；不同采样时点分别保留。NPU/wheel 与 GUI 所有者产物继续保留，真实数据和证据不作为缓存处理；本轮没有再次 VHDX 压缩。
+
+失败立即回到本批定位：登记首次失败命令、退出码、输入摘要、实际资源与原run；保存一份必要现场，验证故障确实发生，找共享根因并在原目标中补反例，再修复和重测。未沉降工作、Prepared/Uncertain、AckPending和恢复证据继续保护。不得通过延长超时、降低门槛、忽略测试、换目录独立通过或删除旧失败关闭问题。
+
+审批、文件所有权、原输入缺失及真机条件是明确前置条件，保持对应待办开放，同时继续不依赖它们的工作。完整软件收口、实机/HIL/长稳与发布资格分别验收；任何阶段通过都不替代整体要求。
+
+本次框架续验已通过[原 runtime 聚合](../../.tmp/closure-20261123/native-resource-r23/data-framework-aggregate-20261125.json)：16 个独立执行段、864 passed/0 failed/0 ignored、必需用例无缺漏，前后输入一致，总墙钟 2,137.22 秒。库 750 项、原 100 请求、八并发、急停、确认、恢复和技能均实际执行；20 条契约引用共享这 16 个执行段，不重复计数。该结果不关闭此前 863/1 的急停饱和间歇失败，也不替代完整门或发布证据。
+
+- [x] 既有 `storage-recovery-window-contract` 纳入原源容量/取消、真实 VFS I/O 和 SQLite finish 三项回归；历史 11 项 Linux 全过，应用前 Windows 备份 19/0/0 保留。本阶段加入获批 WAL 自包含回归，当前 RequiredTests 为 12 项，对应框架断言同步更新；应用后 Windows/Linux 各 12/0/0、原存储集成各 4/0/0，已登记于 `backup_sidecar_application_20261125`。应用前 864/0/0 聚合只证明旧输入，不能当本次完整门结果。
+- [x] 首份失败夹具留证已接入 `Invoke-ContractTest`：最多 512 项、32 MiB，拒绝外来路径、链接及覆盖，失败仍保留原 Cargo 退出码。九项 Linux 合成自检与两平台原框架自检通过，辅助进程覆盖 `LASTEXITCODE` 的反例从红转绿；合成夹具不计产品测试。本次聚合通过，没有新增真实失败副本。
+
+上述应用前结果并入原账本 `post_gate_closure_20261125.data_framework`，日志只引用 `.tmp` 并登记哈希，新脚本已登记到 `docs/DEV.md`、未被 ignore，但尚未暂存。当时原容量门退出 1，`.tmp` 2,889.43 MiB/1,024 MiB、受管总量 9,542.62 MiB/8,192 MiB，记录保持。备份候选现已获批应用且通过上列两平台验证；图中断 r24 与上下文候选已批准应用，媒体 GC 暂缓及剩余验收仍开放，整体 UNVERIFIED。
+
+[应用后最终容量对账](../../.tmp/closure-20261123/native-resource-r23/backup-sidecar-applied-final-20261125.json)保持原守卫：根 target 6,607.51/7,168 MiB、evidence 63.90/64 MiB，外置 Cargo 缓存 8,372,516,099/8,589,934,592 B；`.tmp` 2,889.69/1,024 MiB、受管总量 9,744.68/8,192 MiB，原容量门退出 1。这些是各次采样时点的实际值；未删除 NPU/wheel、GUI 或唯一失败证据，未弱化缓存的链接保护。最终 Docker 为唯一 `fsq-claw-verify:20261119`、零容器/卷/构建缓存，本阶段未再清理已退休产物或压缩 VHDX；工作树仍 354 项 dirty，index 与两份锁文件保持。容量所有者交接、源码归属、原锁/准入定位与当前发布验收继续按原待办推进。
+
+## 功能修复的后续验收（2026-11-23）
+
+本节及后续原始清单/日期记录保留当时输入与审批状态，不作为第二份当前TODO；其中旧“待批/未实现”以顶部当前事实和统一六批清单校正。原失败与证据不删，不从历史checkbox推断当前功能缺失。
+
+用户补充的三项合并到 D15、D12 及既有锁/准入、模型/多模态待办。三项完整验收仍开放；本批已落实下面勾选的只读账本、预算拒绝及两配置文字回归，前像、后像、原失败与两平台验证统一见 [诊断与回归证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/diagnostics-validation.json)。板端依据仍为 `TEST-REPORT.md` 的 §5、§6.2、§6.3 和 `raw/agent_concurrency8.json`；新软件候选与该旧产物没有完整等价输入，不转记为板端根因已修复。
+
+1. [ ] **正常八并发不因预约记录异常耗尽而失败。** 先用明确允许八个活跃请求的冻结 profile、足够字节空间和无遗留未决任务的隔离库，同时提交八个独立文字/只读任务。以实际 provider 或持久写入屏障证明重叠，分别在 claim、WAL allocation、checkpoint、终态、ACK、关闭时采样 ordinary reservation、request tail、in-flight allocation、owner 和字节承诺，定位是否重复预约或结算后滞留。修复只落在原 StorageBudget/session/checkpoint/日志写入的共享责任点；保留 64 条硬限和数据保护。
+   - [x] 原账本只读分类接入 `StorageStatus.reservation_records` 与原 run 的 `storage_tail`，旧 JSON 缺字段为 None；三类相加与原预约总数一致，其余子集不重复计数。没有改分配、额度、格式、恢复或授权算法。
+   - [x] 原八请求屏障在 16384/4096 与 8192/512 均实际通过；真实 provider 请求采样、原 tail、非空结果、ACK、沉降与原身份重放一起验证，重放不增调用，最终预约及尾记录归零。旧诊断批次两平台各三项结果仍绑定原输入；本批原目标加入图片回归并保留旧断言。该勾选不关闭 r42、板端 D15 或下列全部故障窗口。
+   - [ ] 联合运行时的 ACK 收尾反例：原首次单尾日志缺 ACK 返回值，仍未闭合。后续 Linux Windows-bind-mount 运行中八个请求均完成，四个 ACK 成功、四个因全局 flush 超时拒绝；原库只读核对恰好四条 CompletedPendingAck 与 AckPending 尾、零普通预约，八条 provider 工作记录均为 completed。这次尾记录是未确认结果保护，不作为退休泄漏。原一秒急停窗口在 Linux 原生 `/tmp` 单独验证；文件系统与旧 r42/D15 输入分别保留。后续 ACK 候选必须同时保持终态事件顺序、单席准入和取消/关闭沉降，不能只改一个计数或延长超时。
+   - [x] 新增 `acknowledgement_retention_pressure_keeps_result_and_allows_explicit_retry`，Windows/Linux 原七项恢复用例实际通过。验证当前无关 caller 导致 ACK 拒绝、原结果与尾保护、解除压力后同 run 显式 ACK、持久会话正文不变及 provider 调用数仍为一。请求明细允许在 ACK 后回收，正文从原会话读取；未修改生产 ACK 实现。这是现有保护与恢复行为的证据，尚未实现上一项等待隔离。
+   - 验证：先证明八个任务实际进入且最终正文非空，再覆盖八并发 ACK、失败、取消、迟到结算和重启重放。确认排空后的记录回到基线；只有 ACK 完成且实际写入沉降时才能要求尾记录归零。原 100 请求累积/取消与 r42 锁/准入反例继续归属同一回归。另在真实 64 条饱和、字节满额、单席 profile 下断言准确资源类型、零越权 claim、活跃/Uncertain/AckPending 证据不被回收；同设备普通运动写入仍遵守单写槽。
+2. [ ] **context 预算可解释，合法图片能持久进入图和模型请求。** 在原 `Agent::build_request` 计算处形成只读分项：原 lease 指纹、context window、output reserve、headroom、system、tool schema、pinned、最新消息原子组、历史/记忆、媒体、最终估算和被裁剪原因。复用现有 TokenEstimator；文本按 UTF-8 字节上界加协议开销，图片按现有 detail/编码规则，不另建 chars/4 计数器。当前 `tool_schema_tokens` 实际采用序列化 JSON 字节长度加 32 的保守预留，诊断设计分别保存序列化字节和预留 token 数；保持现有换算，不未经行为验证直接除以 4。当前 headroom 为 `min(max(window / 20, 256), window / 4)`；证明分项与原最终检查一致，持久 User 图片只计一次。诊断只输出数字及媒体元数据，不导出 prompt、Base64 或其他 owner 的数据。
+   - [x] 三处原预算拒绝已包含实际计算参数，字段为 `input_parts_tokens`，不改变估算或额度。两平台原五项预算回归通过。新增两配置下 durable context refusal、拒绝及重放零 provider、后续合法请求可用与零预约遗留；夹具直接在 shutdown 前核对原 durable request。完整成功请求投影、相机输入及下列多媒体路径继续待验。
+   - [x] 受控合法 PNG 已进入原集成目标：320×240 灰度，77128 B，Base64 102840 B；两种可容纳配置各验原引用、checkpoint、真实 provider 请求大小、ACK、重开与零调用重放，以及缺失/同长度损坏、原 Failed 重放和修复后的新显式图片请求。8192/4096 的拒绝及原身份重放零 provider，合法文字后继可用。夹具 CRC/扫描行及 SHA-256 另验；它是用户图片测试输入，未证明设备来源或视觉任务目标。实际平台结果与源链登记在原收口目录，不把五个参数场景算作五项独立产品测试。
+   - [x] Responses 桥最终发送内容补齐到原 Python 测试：复用灰度夹具，并让同一原用例读取已有 165143 B 彩色 PNG；持久 User 与 Tool 来源、512/4096 输出参数、图片逐字节保留及工具 call_id 关联均验证。Windows/Linux 原文件各 21 项通过，测试数量未增；相同原用例的 RGB 四个子场景另外登记，不累加覆盖数量。图片遗漏的内存变异使四场景全部失败，恢复原转换器后通过；574862 B PNG 在 opener 前拒绝、零上游调用。仅使用模拟 HTTP opener，未发送外部 API、复制图片或更改生产桥。与实际 host/graph/模型运行的关联仍开放，见[桥验证](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/bridge-wire-validation.json)。
+   - 验证：复用 12,420 B PNG 原夹具、64/128 像素源端压缩帧及受控合法 PNG；165,143 B / 574,862 B 原真相机文件已定位于 full-stack-20261122/camera；320 像素原彩色帧已在 ACK r5 隔离候选上通过同一五场景回归，获批应用后仍需复验。574,862 B 超帧、实时来源和时效另验。以实际序列化结果判定准入，不只看分辨率。固定 8192/512 和原 16384/4096 两组输入，记录生效的 `[agent]` 配置、新 lease 与 wire `max_tokens`。共享记忆与历史一起计量；较早图片可被裁剪，不能把自由文字提及旧图当作必保引用。覆盖多图、ImageRef/Base64 等价、长来源 JSON、转义、context/编码超限、文本 provider 拒绝、最新请求/pinned/Assistant-Tool 原子组保护；不以删掉必需图片、降级纯文字或独立适配器成功关闭 D12。
+3. [ ] **HTTP 413 有明确限值和客户端处理。** HTTP body 与封装宿主帧超限已统一返回 413，`HOST_REQUEST_BYTES=262144` 保持，宿主帧含 principal/budget、JSON 包装及末尾换行；不重复修复旧 400。当前响应已有上限和缩小新请求/查询原 run 的说明，仍需补可消费的层级、可得编码大小及 GUI 处理，保留 `retryable=false`。durable input 与 provider bridge 分别验限；Python 桥实际为中立请求 JSON 262144 B、stdio 完整行 263168 B（含换行）、Responses 请求/响应 JSON 1048576 B，三层不能混为同一帧限。原 Python 三个用例已增强为各层边界减一/等于/加一、超限零发送和新显式连接恢复，Windows/Linux 各21项通过；这不替代 HTTP 413 客户端验收。API 8 MiB 媒体上限不是有效上传额度，也不能公布忽略文字和包装的固定原图上限。
+   - 验证：原网关用例已强化为 18 个子场景，覆盖 262143/262144/262145 B、Content-Length/chunked、Base64、多图、转义及完整宿主包装；Linux 31 项和严格 Clippy通过。真实 7 次合法宿主连接、7 次 chunked 请求已登记，超限零宿主 I/O，拒绝后合法请求仍可用。剩余实际 host/graph 准入与客户端链路：保留可编辑内容、显示限制、无自动循环或空成功，区分 413 和已接受后的 context Failed。已 claim 的 ID 不能换内容；先查原状态，修改内容明确提交新请求。
+
+配套实现与自动化复用现存入口：本批在原 `storage-accumulation-contract` 保留原两个必需用例并登记 durable context refusal；两平台原框架自检通过，实际 Linux 存储段恰好三项产品测试、无缺名，合成自检汇总不累加产品覆盖。预约反例继续使用 `storage_budget.rs`、`services/checkpoint_space_tests.rs`、`storage_reservation_accumulation` 与原 facade 并发目标；预算/媒体使用 `agent/tests.rs`、原 graph/media/provider 目标；413 使用 `claw-gateway` 原 Unix HTTP 测试与 `tools/embodied/tests`。GUI 适配在原 `components.test.tsx` 和既有 store 契约中追加唯一行为用例。以 `GET /v1/runtime`、run diagnostics 和事件提供相同只读事实，不增加第二账本、计数器、HTTP endpoint、runner 或镜像。
+
+本批相机输入回归加入原 `storage-accumulation-contract`，仍复用同一集成目标。恢复故障归属由 `storage-recovery-window-contract` 生产登记七项原库用例，冻结 ACK 候选增加实际 worker 收尾反例后为八项，与已有库测试批次合并；媒体链继续复用已有实际执行的 17 项契约及桥 21 项用例，不为相同窗口新增重复测试。`publish_pair` 已包含媒体独立复制、校验与共同 manifest；备份图片缺失/损坏拒绝已有实际回归。后续按[设计中的逐窗口归属](2026-11-22-microduck-integrated-design.md#媒体备份迁移与事件记忆批次)补强杀、原许可竞争、旧格式矩阵和再次恢复；受控失败不能替代全部崩溃窗口。GC 分页继续暂缓，生产 `media.rs` 保持原前像。
+
+2026-11-24 追加证据：Windows 七项恢复与严格 Clippy通过；Linux 原生 `/tmp` 的七项恢复、原八轮急停、四项存储集成、严格 Clippy和两项框架自检通过。四项集成包含原两个、durable context refusal 与相机持久链路；自检的合成输出不计产品测试。原急停 p50 为 430.716 ms、p95/p99 为 477.247 ms，八个样本、零饥饿和许可泄漏，原六席、四持有者与 1000 ms 门保持。原 Linux 挂载目录 ACK 超时仍保留，不能由原生目录通过覆盖。ACK 等待隔离还须覆盖 control 已退休而 supervisor 未结束的窗口；优先复用原生命周期信号，不新增另一张任务表。具体源码、日志与旧失败归属见[本轮收口记录](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/report.md)。
+
+2026-11-24 ACK 共享路径候选已完成隔离验证，生产尚未应用。r3 的 16 项收尾回归通过，原八并发在八个实际完成任务后出现一项 ACK 成功、七项精确 `runtime_tasks: 1/1` Busy；原错误期待已改为先验证拒绝保护，再作一次原 ID 显式重试，最终仍要求全部 ACK 成功、正文/身份不变与零模型重执行。r4 两配置通过但严格 Clippy 发现旧包装方法只剩测试调用；r5 将它限定为 `cfg(test)`，保留关闭时的全局排空。r5 六条命令均 exit 0：16 项收尾、四项存储集成、原八轮急停、严格 Clippy 与两项框架自检；急停 p95/p99 455.275 ms，饥饿与许可泄漏均零。提案与四个精确前像见 [ACK 定向提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/ack-retirement-proposal-r5.md)，fingerprint `e900c5131a91d437f14662e56f6c6b6b48afc0d9b60a31788f06fec65933c3c0`；生产应用等待本批定向审批。
+
+原 165143 B、320×240 RGB PNG 的两份副本 SHA-256 同为 `c76cfaff6c6f5ea90840448c3b8a1b1f203b623e20b1d772065d78e1042abaf0`。已在同一原相机五场景用例内替换隔离输入并通过，未新建测试目标或转码；实际内部 ChatRequest 序列化 JSON 最大222268 B，由原日志登记；选定 provider/bridge 的最终 wire 外壳继续单独验，Base64 本体为 220192 B。8192/4096 拒绝的实际参数为 headroom 409、tool_schema_tokens 1728、conversation_tokens 5165、剩余预算 1959，拒绝及重放零 provider，合法后继可用；这是 context 拒绝而非 413。该输入来自历史捕获，只证明原字节的软件链路，仍须原来源/session/sequence/时效与动作判据。本地备份退休与 ACK r5 已按前置批准应用，原彩色帧的 Responses 桥发送内容也已补验。永久 fixture 归属和同一 host/graph/模型运行关联仍开放；灰度旧输入的历史恢复来源核实后再清理。
+
+2026-11-24 同账本强杀追加核对：原 `restore_quarantines_hot_journal_before_activation` 与配对业务恢复测试改用 nonce 握手、父进程强杀自己的 Child 并 wait/reap，保留原 journal、pair 哈希及 run/action 断言，不增加产品故障接口。新增配对夹具曾把工作区根误作账本根，kill2/kill3 的容量释放结论作废，原日志保留；已改为实际 `RuntimeServices::data_root()` 并在强杀前后读取同一账本。
+
+- [ ] 修复强杀后本地备份预约滞留：修正后的原用例在 Windows/Linux 均失败，两次独占重开仍保留一条269,221,888 B预约，原 Uncertain 尾保持。冻结候选只在原独占 writer 启动阶段退休没有 owner/WAL receipt 的单项本地备份预约，保留实际文件、混合媒体、请求及未决记录；不改64条上限或字节额度。隔离候选83项库/装配回归及严格 Clippy通过，新边界旧实现为1 passed/1 failed。生产应用、Windows复验和原框架必需用例登记待收口；不由这些结果关闭全部强杀窗口。提案及当前输入见[本地备份预约提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/local-backup-retirement-proposal.md)与[统一恢复验证](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/recovery-validation.json)。
+
+本轮 Windows 原生 API 已测得 Docker 数据盘实际分配与 Length 均为 12171870208 B；非管理员令牌且无 Optimize-VHD，未停机或压缩。它与下方 2026-11-21 的一次历史压缩证据分开，见 [当前压缩条件](../../.tmp/closure-20261123/docker-compaction-preflight.json)。本轮测试继续使用唯一镜像和 `--rm`，最终容器与缓存状态另行核对。媒体 GC 暂缓、r42 原库缺失、板端 D15 等价输入、完整 required 门和干净树继续开放。
+
+工作区本批仅退休无引用、无消费者且可再生的 npm/npx 缓存与一份 Python 字节码，共 216 文件、53,830,635 逻辑字节；证据合并到原批次，不复制日志或新增归档。原 staged/unstaged/untracked、index、锁文件、故障库和恢复现场保持。根目录卫生通过，全库 fmt 的另一写入者 `restart.rs:77` 失败仍登记；Docker 唯一镜像保留，未执行 VHDX 压缩，不能将文件删除量当作虚拟磁盘实际释放。
+
+每项先保留可复现红测，再验证候选、跨层调用和故障场景；修改后执行受影响 Cargo 目标与严格 Clippy，GUI 变化执行原五门及实际渲染。Unix 用例必须在统一 Linux 镜像内非零执行，Windows 零测试不计通过。性能对照使用一次预热和三次实测中位数，并发压力的完整样本另记 p50/p95；同时记录 RSS/线程、WAL、预约峰值与编码开销。不把容量耗尽当磁盘满，不由局部通过覆盖原失败。新存储、预算或接口安全边界按 §8.3 冻结 proposal、fingerprint、范围与当前前像后定向审批，实施批次不重复备份或重置工作树。
+
+- [ ] 每项门限失败按[设计中的分类与有界自愈契约](2026-11-22-microduck-integrated-design.md#门限触发回退与有界自愈2026-11-23)核对：设计缺陷、参数不匹配、真实容量及暂时故障分开；保存实际限值、持有者与阶段。复用原故障窗口验证保护、释放和恢复后的合法请求，代码回退与持久数据恢复分别验收。不得通过延时、充值、删除未决证据或自动重发未知动作取得通过。
+
+## Hindsight 深评与 GUI 串行推进（2026-11-23）
+
+本批由主代理按下列顺序逐项写入和验证。GUI 写入范围仅为 `MemoryBrowser.tsx`、`i18n.tsx` 和原 `components.test.tsx`；复用 `types/api.ts` 中现存 `MemorySearchResult`，不修改原生接口、store、品牌样式、deploy、host/provider 或 restart。当前 HEAD 和两份锁文件保持，其他已有改动不覆盖。详细设计及技术依据继续使用 [Hindsight 核对](2026-11-23-hindsight-memory-review.md)，不建立另一份待办。
+
+1. [x] 深评与反例：校验固定上游源码；用隔离 SQLite 复现自然语言标点、中文词面、前八条待审候选及 JSON 预算差异。注明这是 SQLite 契约探针，不冒充 Rust 或 Hindsight 服务实测；核对检索深度、返回内容预算、时间窗口、后台任务和授权来源，生产修复仍属于第 5 项。
+2. [x] GUI 记忆投影：替换 `any[]`，使用现有结果类型；显示原来源、时间及有意义的相关性分数，删除百分比和“语义搜索”的虚假承诺。旧记录缺少出处时显示不可用，原文按 React 文字渲染，不能提升为当前设备事实。
+3. [x] GUI 输入和请求归属：中文输入法确认事件不提交搜索；正常 Enter 仍提交一次。结果标注实际已提交查询，编辑框变化不改写结果归属；原失败重试、单飞和过期响应保护已验证。浏览器 IME 为合成事件，真实 Windows 输入法仍未验。
+4. [x] GUI 集成验证：两项新增反例先红后绿，原记忆目标 9 项通过；完整 Vitest 6 个文件/273 passed/零 skipped，锁定安装、typecheck、lint、build、Tailwind 输出契约及现有 UI 静态门通过。Edge IPC 夹具实际检查 375/768/1024/1440 深浅色、横屏、200% 字号、焦点与 reduced-motion；不是原生 Tauri 验收。结果合并进原组件目标，未新增 runner、依赖或镜像。
+5. [x] 核心读路径实施：六文件候选已按 fingerprint `A0533A73E186B5A5953C466BB240399826594BD63C450D4D651FE6BB36709EDA` 定向批准并应用；六个后像与冻结契约匹配，调度前置、index 和锁文件保持。Linux 419 项、Windows 418 项均零失败，两平台三包全目标 robot 严格 Clippy通过；全库消费者编译、非零空壳检测和框架自检通过。两平台各两个 process helper 由父测试调用，Linux 停止耗尽专项已实际执行。字面查询、LIMIT 前过滤、完整消息成本及 KGR 出处已在共享路径修复，一般 GUI 检索仍可显示待审记录。此勾选仅覆盖该六文件修复，不包含中文分词、事件记忆、视觉context、预约容量、GUI413或完整门；应用链与日志摘要见 [本批汇总](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/scope-validation.json)。
+
+本批 GUI 结果见 [Hindsight 与 GUI 证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-hindsight-gui/report.md)，后续核心读修复见上项应用链。暗色分数字体对比度原为 3.58:1，使用既有次要文本 token 后约为 9.55:1，浅色约 9.91:1。勾选只证明注明范围，完整门和事件/视觉链仍开放。未安装 Hindsight、未外发记忆、未新增嵌入或重排模型，也未改额度、格式和发布门；旧记录作为历史保留，不复制一套成功报告。
+
+## 推进规则与文件责任
+
+本轮由主代理单独写入。实施使用 [karpathy-guidelines](C:/Users/32806/.agents/skills/karpathy-guidelines/SKILL.md) 与已启用的 Ponytail full：先核对共享根因和调用者，复用已有实现，保持最小完整改动，不新增通用工作流 DSL、第二套任务表、预算表或调试数据库。
+
+每项按“契约和反例、实现、目标测试、静态审查、跨层测试、资源证据”推进。勾选只代表所注明的范围通过，不能代表完整批次或发布资格。原失败不得由后续局部成功覆盖。新增接口及安全边界变化沿已批准计划落实；新增范围或实际不可逆操作另按 AGENTS.md 第 8.3 节登记具体 proposal、fingerprint、文件范围和授权，不从本清单推导额外权限。
+
+| 责任范围 | 当前共享实现与消费者 |
+| --- | --- |
+| 请求与类型 | [runtime.rs](D:/Destop/test/fsq-claw/crates/claw-api/src/runtime.rs)、[skill.rs](D:/Destop/test/fsq-claw/crates/claw-api/src/skill.rs)、[host.rs](D:/Destop/test/fsq-claw/crates/claw-api/src/host.rs)、[types.rs](D:/Destop/test/fsq-claw/crates/claw-api/src/types.rs)、[tool.rs](D:/Destop/test/fsq-claw/crates/claw-api/src/tool.rs) |
+| 执行与恢复 | [facade.rs](D:/Destop/test/fsq-claw/crates/claw-runtime/src/facade.rs)、[skill_run.rs](D:/Destop/test/fsq-claw/crates/claw-runtime/src/skill_run.rs)、[graph.rs](D:/Destop/test/fsq-claw/crates/claw-runtime/src/graph.rs)、[execution.rs](D:/Destop/test/fsq-claw/crates/claw-runtime/src/execution.rs)、[checkpoint.rs](D:/Destop/test/fsq-claw/crates/claw-runtime/src/checkpoint.rs)、[session.rs](D:/Destop/test/fsq-claw/crates/claw-runtime/src/session.rs)、[services.rs](D:/Destop/test/fsq-claw/crates/claw-runtime/src/services.rs) |
+| 技能与设备 | [skill_loader.rs](D:/Destop/test/fsq-claw/crates/claw-tools/src/skill_loader.rs)、[registry.rs](D:/Destop/test/fsq-claw/crates/claw-tools/src/registry.rs)、[robot.rs](D:/Destop/test/fsq-claw/crates/claw-tools/src/robot.rs)、[microduck_agent.rs](D:/Destop/test/fsq-claw/crates/claw-device-bridge/src/microduck_agent.rs)、[microduck_skills.rs](D:/Destop/test/fsq-claw/crates/claw-tools/src/microduck_skills.rs) |
+| CLI/HTTP 与配置 | [cli.rs](D:/Destop/test/fsq-claw/src/cli.rs)、[main.rs](D:/Destop/test/fsq-claw/src/main.rs)、[宿主](D:/Destop/test/fsq-claw/src/host.rs)、[宿主 provider](D:/Destop/test/fsq-claw/src/host/provider.rs)、[网关](D:/Destop/test/fsq-claw/services/gateway-rust/src/unix.rs)、[配置](D:/Destop/test/fsq-claw/crates/claw-config/src/config.rs)、[controller.rs](D:/Destop/test/fsq-claw/crates/claw-runtime/src/controller.rs) |
+| 视觉与 provider | [MCP 类型](D:/Destop/test/fsq-claw/crates/claw-api/src/mcp.rs)、[MCP 适配](D:/Destop/test/fsq-claw/crates/claw-tools/src/mcp.rs)、[OpenAI](D:/Destop/test/fsq-claw/crates/claw-providers/src/openai.rs)、[Anthropic](D:/Destop/test/fsq-claw/crates/claw-providers/src/anthropic.rs)、[Responses 实验桥](D:/Destop/test/fsq-claw/tools/embodied/openai_bridge.py) |
+| 存储、记忆与诊断 | [storage_budget.rs](D:/Destop/test/fsq-claw/crates/claw-runtime/src/storage_budget.rs)、[backup.rs](D:/Destop/test/fsq-claw/crates/claw-runtime/src/backup.rs)、[intelligence.rs](D:/Destop/test/fsq-claw/crates/claw-runtime/src/intelligence.rs)、[projection.rs](D:/Destop/test/fsq-claw/crates/claw-runtime/src/projection.rs)、[logging.rs](D:/Destop/test/fsq-claw/crates/claw-runtime/src/logging.rs) |
+
+## 现有接口与扩展位置
+
+以下表格保留实施起点及对应验收范围。HTTP 路径和 HostOperation 已存在；显式技能、CLI 和诊断投影已陆续接通，当前验证范围见后续按日期登记，不能将表中的基线缺口视为当前全部缺失。
+
+| 已存在入口 | 本轮需要补齐的行为 |
+| --- | --- |
+| `POST /v1/runs`、`HostOperation::Start`、`CommandRequest` | 增加显式技能字段，经原请求去重、原 lease 和 Agent 执行；无模型不再依赖特殊健康命令的 provider 解释 |
+| `GET /v1/runs/{id}`、`HostOperation::Snapshot` | 投影技能位置、父子动作、中断及分层结果证据；保持 owner 检查与有界响应 |
+| `GET /v1/runs/{id}/events`、`HostOperation::Events` | 扩展必要结构化事件；保留现有序号、断流补偿、快照重同步和 SSE 背压 |
+| `POST /v1/runs/{id}/confirm`、`HostOperation::Confirm` | 对原技能子步骤确认并续跑，继续检查 displayed sequence 和 snapshot fingerprint |
+| `POST /v1/runs/{id}/cancel`、`HostOperation::Cancel` | 排空父子工作；不能将取消或迟到结果变为技能成功 |
+| `POST /v1/runs/{id}/ack`、`HostOperation::Ack` | 精确确认原结果；媒体与必要恢复证据按原生命周期受保护 |
+| `GET /v1/runtime`、`HostOperation::Runtime` | 扩展技能/工具可用性及设备保证的只读投影；已有资源、maintenance、configuration 和可选 storage_status 继续复用 |
+| `RuntimeProjectionService::diagnostics`、`RuntimeFacade::read_logs` | 增加有真实来源的诊断和按任务关联的日志；现有 metrics=None 不能用固定数字替代 |
+| `RuntimeFacade::dispatch_skill_sequence` | 已经 `facade.start(CommandRequest)` 执行固定技能；继续核对失败、取消及压力回归，不再调用生产 SOP 同步执行器 |
+| CLI `serve --microduck-socket` | 当前生产宿主只装配健康查询；增加显式运动 opt-in 与无模型技能请求命令 |
+
+## 基础修复与基线
+
+- [ ] 验证：重新登记当前 HEAD、dirty 四类、两份锁文件哈希和本轮文件 preimage；验收为用户改动与 index 原有内容保持，失败现场可恢复。
+- [ ] 验证：原 `microduck_health` 和 `microduck_action_recovery` 在统一 Linux 镜像非零执行；单技能来源不再静默加载空集合。
+- [ ] 验证：运动装配经 durable GraphRunner 真正交换协议；缺物理身份、缺原快照和非法输入均零 socket I/O。
+- [ ] 验证：ACK 丢失和 Prepared 强杀后重开零重发；夹具必须真实声明 local_work/completion/query，不提升未知保证。
+- [ ] 验证：所有有界等待的模拟服务在超时及失败后 abort 并 join，资源许可与后台任务沉降；不通过提高超时掩盖任务泄漏。
+- [ ] 验证：规范化端点的物理身份与 daemon session 分别记录；端点哈希不作为真机设备或校准身份认证。
+- [ ] 实现与验证：同一设备的健康端点与 agent 端点由宿主显式绑定并关联设备/session 证据；不能靠不同 socket 名称推断同设备，也不能把 session 当物理资源身份。
+- [x] 实现与验证：技能加载器允许并严格校验 number 的 minimum/maximum，运行前检查所有 invocation，运动资产声明原 ±0.25 限值；上限、下限、边界、非法 schema 与“末项非法导致全部叶子零执行”通过本轮目标及集成测试，证据见推进记录。仅 TARGETED_VERIFIED。
+- [x] 实现与验证：`Tool::validate_arguments` 在共享 PolicyGate 进入确认及副作用窗口前执行，技能复用同一参数校验；非法输入记为拒绝，零工具预算申请且无 Uncertain。参数检查不授予权限，执行仍复验；完整 runtime robot 库、相关集成、消费者编译及严格 Clippy 通过。仅 TARGETED_VERIFIED。
+
+## 执行链与取消收敛
+
+2026-11-21 实测补充：`embodied_concurrency_contract` 九项在 Windows 和统一 Linux 镜像均实际执行通过，无 ignored；不覆盖下列压力回归失败。连续请求矩阵保持每项两阶段各五十轮，串行失败停止已通过，分支取消和工具争用在组合及单跑中仍触发 WAL 软限。详见本轮具身/预约压力证据；不能以九项通过覆盖全局失败。
+
+- [ ] 修复与验证：`RuntimeServices::checkpoint_wals_guarded` 已按定向批准将既有 reserved_bytes 纳入触发压力，Windows/Linux 原五项检查点回归通过；原全 workflow 仍为 6 passed / 3 failed / 2 ignored，触发修复不能覆盖持续写入与竞争失败。保持原额度、页约束及 100 轮压力；新写锁竞争反例仍失败，50ms 有界等待候选待独立审批和全组复验。
+- [ ] 修复与验证：终态投影排队时继承原有准入许可且不占 TaskBudget.active_work，避免原任务已结束后重新申请恢复工作。真实短反例已在诊断槽占用/原工作完成窗口复现缺许可，原请求尚未超时；原准入修复提案待独立审批。ECC、失败/恢复、Full/Closed、取消、恢复与关闭继续验证；不新建默认预算。
+
+2026-11-21 续接审查：终态反例改为关闭前查询 durable row，各有界等待出错后先解除故障屏障、释放 provider 和诊断槽并执行 shutdown，再报告失败。修正后的同一全名在 Windows/Linux 仍各实际执行一项并复现缺原许可，不能勾选上述修复。写锁反例的 PASSIVE 观察者会竞争检查点锁，SQLite 不为该锁竞争调用 busy handler；该夹具不能独自证明 50ms 候选有效，后续须核对同步机制并保留原 100 轮压力和锁等待上界。两项生产提案仍未批准，预约触发之外的生产路径保持原状。
+
+- [ ] 实现：`SkillRunTool` 的原 scope 解析接通全部生产调用者；验证缺 owner、control、父 graph、原工具 profile 或快照均拒绝，不能读取新配置或新建预算代替。
+- [ ] 验证：所有子步骤共享原 TaskBudget 的调用计数、输出预算、期限和恢复预留；多技能、多步骤、确认及续跑均不能重新充值。
+- [ ] 实现：冻结计划、参数、模板指纹、技能序号和步骤位置保存到 checkpoint；更新 SKILL.md 后等待中的任务仍执行原计划。
+- [ ] 验证：稳定子步骤身份保持既有存储所有权格式，碰撞、参数变化、跨 request/owner/trace 的重放都被拒绝。
+- [ ] 实现：子步骤 `ConfirmationRequired` 保留原 run_id/action/reason，经工具注册、kernel、graph、Agent、facade 和 HTTP 原样结构化传递，不转换为 failed_before_effect 普通文字。
+- [ ] 实现：子步骤 `RecoveryRequired` 保留原不确定记录及父子关系；父任务呈现待恢复，不丢失真实子动作。
+- [ ] 实现：确认完成后的父技能续跑从原子步骤继续；前面已提交结果重放，后面未开始步骤不提前执行，provider 不用于模拟续跑。
+- [ ] 实现：拒绝确认、取消等待确认和恢复拒绝均完成原记录终结与审计；不能回到新随机身份重试。
+- [ ] 实现：`SopEngine` 同步执行、`dispatch_skill_sequence` 和 `run_sequence_step` 转为同一受信技能步骤派发；保留失败语义，删除无执行器假成功及生产直 kernel 入口。
+- [ ] 验证：普通动作未决时同设备写入继续阻断；只读观测不占写槽；builtin 停止有独立有界许可，外部工具不能靠 safety_action 获取该许可。
+- [ ] 验证：停止记录的提交、释放、恢复和取消不覆盖原运动未决身份；同时未决普通动作与停止各自受保护。
+- [ ] 验证：父任务取消时子步骤进入原取消链，迟到结果不能覆盖 Cancelling/Cancelled/RecoveryRequired；durable 事件和工作释放都被等待。
+- [ ] 验证：`failure_terminal_revoke`、`resource_settlement`、`facade_estop_under_load`、关闭排空与连续取消原测试联合通过，不能只独立运行新技能用例。
+- [ ] 静态审查：生产 SOP/技能不存在默认预算、当前快照替代、随机身份 fallback 或直 kernel 执行；依赖方向、锁顺序、Weak ownership 与单 facade 装配保持一致。
+
+## 技能、反馈与无模型闭环
+
+- [ ] 实现：`CommandRequest.skill_invocations: Option<Vec<SkillInvocation>>`，明确 None、Some([])、未知字段、纯说明文字与媒体混合的契约；显式技能存在时文字不参与模型解释。
+- [ ] 实现：请求持久化、idempotency 碰撞比较、恢复读取、备份及所有 Rust 构造者同步携带显式技能；同 ID 不同技能或参数返回冲突，不复用旧结果。
+- [ ] 实现：Agent 复用原预算、context、工具派发、checkpoint 和终结/ACK 的无模型分支；不另建 provider→tool 循环或确定性 provider 假装零调用。
+- [ ] 验证：实际 provider 调用计数为零，包括工具选择、最终报告和 reflection；错误、确认、取消及重启路径也不得调用模型补流程。
+- [ ] 实现：CLI `claw skill run <name> --args <JSON>` 复用 facade 或既有宿主请求；提供稳定请求身份、状态、确认/取消/ACK 与结构化错误，不能绕过 owner。
+- [ ] 实现：HTTP 与私有 socket 透传同一显式技能请求；保留 HostRequest 版本兼容、principal/peer 验证、请求帧、总期限和原去重语义。
+- [ ] 实现：宿主离线准入识别显式技能，而不是只匹配 `microduck health` 字符串；无模型不代表诊断 profile 可以执行运动。
+- [ ] 实现：`serve` 增加运动 opt-in，默认仍只读；装配选择现有 `start_with_microduck_motion`，不注册隐藏运动工具或自动授予新权限。
+- [ ] 实现：模型 `skill_run` 与显式技能共用有限固定步骤派发；完整请求在首个 I/O 前检查未知/指导型技能、参数、允许工具和原 profile 可见性。
+- [ ] 实现与验证：invocation/步骤/参数与冻结计划的数量、深度和真实序列化字节受原任务及 checkpoint 预算限制；在构造大集合或开始动作前拒绝超限，不把引用计作零成本。
+- [ ] 验证：声明输入与 prior StepField 的失败传播正确；缺字段、错误 JSON pointer、错误结果、被裁剪结果均明确拒绝，不能使用空值或模型编造字段。
+- [ ] 实现：`agent.skill_guidance=structured|concise` 只改变提示投影，并接通配置序列化、patch、controller 指纹和 lease 快照；两种模式执行与权限结果等价。
+- [ ] 实现：健康判据检查实际字段、来源和新鲜度；健康查询成功不等于运动能力可用。
+- [ ] 实现：生产运动返回匹配的应用记录和新鲜观测证据，而不是仅 `intent_held_until_deadline`；缺证据继续 Unknown，query=None 保持真实能力。
+- [ ] 验证：请求接受、应用写入、后续观测与物理目标各有证据层级；错 action/session/sequence、旧观测、仅 ACK、限速和 daemon 重启不能提升保证。
+- [ ] 实现：停止报告区分接受、速度意图清除和安全状态观测；ACK 丢失不自动重发，停止预算或耐久存储不足明确失败。
+- [ ] 实现：有限目标判据由受信代码消费观测事实；自由目标没有判据时目标为未知，StepsFinished 不表示物理目标达到。
+- [ ] 实现：技能失败结果保留结构化 ToolOutput/is_error；明确 execution state、skill outcome 和 physical target status，不能将失败报告当作工具成功证明。
+- [ ] 实现与验证：现有 ECC/environment verdict 只接受匹配的真实证据，检查 DEVICE_ACK、TOOL_RETURN 与目标判据的区别；技能失败、Unknown 和只接受 ACK 不能被提升为物理目标成功或自动学习依据。
+- [ ] 验证：在原最多两次 provider 预算内完成模型选技能和结果读取；无模型结果报告确定性产生，不增加 reflection/model 路由。
+- [ ] 集成验收：串行完成巡检、受限运动、动作后观测、停止和结果报告；同一套用例同时检查确认、取消、原 run 恢复及资源耗尽。
+
+## 持久媒体完整链路
+
+- [ ] 实现：`ExecutionResult.output`、`ToolActionRecord.output`、`GraphOutcome::Recovered` 统一为 ToolOutput；修改 registry、kernel、graph、恢复、Agent、日志与全部消费者，文字仅来自 text_projection。
+- [ ] 实现：`Message.content` 持久文字/工具结果类型保留 tool_call_id、is_error 和媒体引用；不使用 String 旁路或伪造最后一条 User 消息。
+- [ ] 实现：宿主签发 MediaRef，记录 ID、MIME、长度、SHA-256；来源/run/action/session/observation 在对应可信记录中关联，外部路径与自签引用拒绝。
+- [ ] 实现：RuntimeServices 装配唯一 MediaStore；不新增每个 Agent 的媒体缓存或第二持久事实源。
+- [ ] 实现：Binary 由宿主在检查字节及 MIME 后存储并转换为引用；输入和工具输出的归属分别检查，不能借同名内容越权读取。
+- [ ] 实现与验证：源端输出有界压缩帧，默认低细节，按需请求更高细节；不支持格式或无法满足字节限值明确失败，首轮不添加主运行时图像转码依赖。
+- [ ] 实现：用户 input_parts 保持请求语义，但内部存储改为有界引用；去重核对媒体内容身份，不在请求/历史/checkpoint 重复保存 Base64。
+- [ ] 实现：McpContent 正确解析 mimeType、Base64、内容类型与顺序；McpToolAdapter 不再 filter_map(text) 丢弃图片或错误内容。
+- [ ] 验证：MCP 无效 MIME/Base64、混合多内容、isError、空内容、未知内容及 4 MiB 限制分别覆盖；解码前后与聚合 payload 都受原预算约束。
+- [ ] 实现：新增观测工具的 capability、risk、来源、物理绑定和 local_work 由宿主核实；不能把全部 MCP 工具标为只读、完成或可重试。
+- [ ] 实现：从持久 Message 临时生成 ProviderMessage，关联工具来源；provider 投影不写回用户历史，也不参与最新用户请求查找。
+- [ ] 实现：Anthropic 原生 tool_result 中携带合法媒体内容；多工具结果、错误结果和确认后恢复的关联一致。
+- [ ] 实现：OpenAI Chat 使用关联工具来源的独立观察消息；工具结果与观察投影原子保留，不假造用户指令。
+- [ ] 实现：Responses 实验桥支持合法 input_image 和 function_call_output 组合，保留调用关联、工具别名和错误；不将实验桥声明为生产训练框架。
+- [ ] 实现：HostProvider 的视觉能力只在完整宿主/网关桥接通并验证后声明；text-only 模型收到必需图片明确 Unavailable，不能静默丢图。
+- [ ] 验证：单项/总输出 256 KiB、checkpoint/模型桥帧 256 KiB、MCP 4 MiB 与请求媒体限值分别检查真实 JSON、编码和引用解析开销。
+- [ ] 实现：最多 8 个媒体引用的工作窗口与关键帧保留，保护 latest request、pinned 和 Assistant/Tool 原子组；不得拆散工具结果与关联图片。
+- [ ] 验证：通过真实 kernel/graph 测多媒体工具结果、多工具轮次、确认等待和 context 裁剪；不能只测试 standalone adapter。
+- [ ] 验证：重启重放原媒体与结果，不重拍、不重执行动作；缺失、损坏、过期或错误 owner 媒体不能形成成功恢复。
+- [ ] 清理：新全链路通过后删除媒体旁路、String-only 重复结果及过期兼容路径，并同步消费者和历史格式迁移。
+
+## 存储、记忆与一次迁移
+
+- [ ] 实现：图数据库内联不超过 64 KiB 的媒体，更大对象进入同一受管数据根；规范化路径、受管临时文件与发布名不接受外部拼接。
+- [ ] 实现：graph 与媒体共享原 128 MiB 配额，文件媒体子上限 32 MiB；新增 StorageClass/实际路径计量，不重复计费，不削减 1 GiB 总预算和恢复/WAL/备份预留。
+- [ ] 实现：预约、写临时文件、校验、sync、原子发布，再在图事务提交引用及动作结果；文件发布后的事务失败留下可识别孤儿。
+- [ ] 验证：逐个文件/数据库提交边界注入崩溃；重启不得出现已提交结果缺媒体，不用创建空库或旧执行器回退“修复”。
+- [ ] 实现：媒体保护引用绑定当前任务、Prepared/Uncertain 动作、收藏与有效恢复证据；ACK、取消和终结后的释放各有准确条件。
+- [ ] 实现：按事件及容量触发 GC，90% 高水位、75% 目标低水位，复用维护 worker；无引用对象和结束后的低优先软存档先回收。
+- [ ] 验证：保护内容占满或 SQLite 页不缩小时，GC 明确报告未达目标并拒绝新增；不强删、不在活跃任务内进行无预约大型压缩。
+- [ ] 实现：备份持 live 引用保护，复制独立媒体副本并核验 SHA-256，完整数据库/媒体/manifest 发布后释放保护；不以 hardlink 代替副本。
+- [ ] 验证：备份与 GC 并发、复制失败、满盘、额度预约失败和恢复缺文件，均保留原可恢复数据与结构化原因。
+- [ ] 实现：记忆复用 FTS5/bm25、MemoryRouter 和维护 worker，存摘要、来源、媒体引用与有界标签；不新增向量库。
+- [ ] 验证：失败经验默认为待审候选，未经批准不改变 skill、prompt、策略或模型路由；从不确定动作不得推导成功经验。
+- [ ] 实现：候选最终格式冻结为 graph v2、AgentCheckpoint v5、ledger v3，一次迁移；中间批次用隔离新库或旧库副本，不提前切换真实数据。
+- [ ] 实现：迁移停止/排空、独占写锁、preimage、转换、数据库检查、引用校验、重启验证及切换；明确旧普通/停止许可快照的兼容规则。
+- [ ] 验证：旧记录缺原预算、owner、快照或动作上下文进入 RecoveryRequired，不能按当前配置补出执行许可。
+- [ ] 实现：迁移失败保留原件、候选与只读诊断，提供恢复方法；不静默删除现场、创建空库或回退旧执行链。
+- [ ] 验证：原第 96 请求存储累积/取消失败通过同输入复现、修复并联合回归；不延长超时、忽略用例或只跑一次独立成功结果。
+
+## 调试接口与诊断契约
+
+本节每项是上述功能对应的只读诊断或测试机制，不建立特权执行入口。优先扩展 RuntimeProjectionService、现有 runtime/run 快照与事件；是否需要新的 HTTP 路径，应由已冻结的数据契约决定，不能为每个字段新增 endpoint。CLI 使用一个 debug 命令族消费相同投影。故障注入只在测试或明确隔离的离线验证进程启用。
+
+| 诊断对象 | 必需内容 | 共享来源与验收 |
+| --- | --- | --- |
+| Runtime 能力 | feature/profile、技能可执行性、工具来源/capability、Unavailable 原因、快照身份 | controller lease、registry、skill loader；声明与真实装配一致 |
+| Skill 计划 | 输入 schema、固定步骤、绑定来源、判据、计划/模板指纹 | 冻结 SkillTemplate；检查或预览不得 provider/工具 I/O |
+| Run 时间线 | 原 owner、父子 run/action、技能位置、等待原因、checkpoint phase、终结与 ACK | controls 和 durable graph/ledger；同 principal、同序号范围 |
+| 预算与取消 | 原期限、普通/恢复余额、实际 provider/tools/output/retained、取消与工作沉降 | TaskBudget、admission、OS/profile；读诊断不充值或消费动作许可 |
+| Microduck 反馈 | 端点绑定、session/action/observation、请求/应用/观测各层证据、未知原因 | 真实设备协议与动作记录；不包含 lease secret，不把 fake 当真机 |
+| 物理隔离 | 普通写槽、停止槽、未决动作、停止是否确认、允许读取/写入原因 | 同一 PhysicalResource；只读，不提供强制清除或重发 |
+| 媒体 | ID/MIME/长度/hash、归属、完整性、引用保护/窗口、缺失原因 | MediaStore 与 durable 引用；默认不导出原图/Base64/任意路径 |
+| 存储与恢复 | DB/WAL/media/backup/log 实际占用、预约、GC 结果、迁移与 reconciliation 状态 | 既有 StorageStatus/backup/ledger；缺测量返回 unavailable/None |
+| 日志与证据 | 时间、run/action、阶段、结构化错误、日志丢失、候选输入摘要 | RuntimeLogManager、事件和证据文件；有界并去除秘密，不复制用户全文 |
+
+- [ ] 实现：技能目录只读投影区分 guidance/executable/unavailable，返回参数和判据、加载诊断与宿主核实的能力；不能将存在 SKILL.md 等同可执行。
+- [ ] 实现：工具目录投影显示当前 lease 的可见性与执行所需能力、来源、恢复保证和限制；profile 可见性与安全授权分开展示。
+- [ ] 实现：固定计划预览复用生产参数绑定与校验；无 I/O、无 provider、无新预算，缺 prior 结果的动态字段明确待解析。
+- [ ] 实现：运行诊断显示原父子身份、原冻结指纹、技能及步骤位置；活跃任务读取原 lease，不能以 current_snapshot 伪装原计划。
+- [ ] 实现：等待确认/恢复的诊断返回真正子步骤 run_id、action_id、原因与原 sequence；客户端操作只能经现有 confirm/cancel。
+- [ ] 实现：RunSnapshot 与 RuntimeEventKind 携带必要的分层结果及证据引用；保持 durable 写入与事件投影顺序，不只写临时日志。
+- [ ] 实现：有界时间线查询和 SSE 断流重同步能读到父子步骤与媒体事件，继承原事件页的行数、字节和 owner 限制。
+- [ ] 实现：读取原 TaskBudget 的真实用量/期限/恢复预留及 admission 状态；不可由诊断接口重置预算、刷新期限或建立第二计数器。
+- [ ] 实现：取消/关闭诊断展示 active work、待沉降任务和 durability 等待状态；已取消但未排空不能显示资源已经释放。
+- [ ] 实现：物理许可诊断只暴露本 owner 可见的普通/停止未决状态与隔离原因；没有 force-clear、自动 resend 或“ACK 代替安全状态”的操作。
+- [ ] 实现：Microduck 分层证据投影记录真实 action/session/sequence、新鲜度、cap/limited_by 与未知原因，明确 fake/真机证据来源。
+- [ ] 实现：媒体元数据/完整性诊断复用 MediaStore，有界检查且不默认展开媒体内容；缺失/损坏/错误 owner 的读取被拒绝或明确错误。
+- [ ] 实现：联合存储诊断包括图/媒体、内联/文件、保护引用、GC 回收与未达水位原因；物理占用和逻辑删除分别报告。
+- [ ] 实现：备份/迁移诊断显示格式、数据库和媒体摘要、保护状态、reconciliation 原因及回滚 preimage；不允许从诊断接口修改 SQL 或 reconciliation 文件。
+- [ ] 实现：运行关联日志读取与证据摘要导出按已有身份、有界页和内容保护规则实现；不得暴露 provider key、daemon lease、完整 prompt 或其他 owner 数据。
+- [ ] 实现：资源统计逐项接入真实来源，缺失时返回 None/Unavailable；不能填充 RuntimeDiagnostics.metrics 的固定值。累计、单任务、窗口和冷/热缓存口径明确。
+- [ ] 实现：诊断的主动 provider/device 探测明确可选并有界；默认快照读取不启动任务、拍照、动作或隐式模型调用，无模型计数不被探测伪装。
+- [ ] 实现：CLI debug 命令族消费上述同一投影，支持有界结构化输出、明确错误及退出码；不直接访问核心数据库或执行叶子工具。
+- [ ] 实现：私有 socket/HTTP 调试扩展同步类型、参数解析、身份、响应上限及网关测试；新字段版本兼容，不扩大控制 socket 可接受操作。
+- [ ] 验证：调试的跨 owner 读取、非法游标、聚合超限、SSE 背压、并发写入与取消不影响原任务、权限和预算；不写第二审计/状态库。
+- [ ] 验证：诊断读取与“只重放已保存证据”不产生新观测或新动作；检查恢复失败的只读行为，不用重新执行来补缺证据。
+- [ ] 实现与验证：测试专用故障注入覆盖持久失败、发送后丢 ACK、Prepared 强杀、迟到结果、session 更换、媒体存储与备份/GC 边界；生产 CLI/HTTP 不暴露注入开关。
+- [ ] 验证：真实失败种子、夹具、阶段、run/action/session/sequence、退出码及日志哈希可由测试复现；诊断投影与持久事实逐字段一致。
+
+## 历史清理与集成收口
+
+2026-11-21 文档核对：L3 表与历史静态/自证口径已修正；interface 账本新增锁文件历史说明，integrated 账本补登已有 Windows r2 691 项复验；Microduck README 改用统一镜像的 `--rm --network none` 自检并实际执行通过。当时 Docker 只有统一镜像，无容器、卷和构建缓存；VHDX 当时未压缩。当前实施与失败结果统一登记在本节的 Docker 验收证据，避免重复累计。
+
+- [ ] 清理前核对：每个旧源码入口、脚本和构建文件列精确路径、调用者、配置/动态引用、生成来源、恢复方式和删除前行为；不凭文件名或旧日期删除。
+- [ ] 清理：统一执行链验证后删除 SOP 直 kernel、默认预算/随机身份 fallback、无执行器假成功及对应过时测试夹具，保留非持久兼容入口的真实限制。
+- [ ] 清理：媒体迁移验证后删除 String-only 结果旁路和假用户观察消息；工具错误、原子消息组及原请求输入语义继续保留。
+- [x] Docker 构建入口收敛：唯一配方为 docker/verify.Dockerfile；CI 和当前 DEV/Microduck README 已迁移，两份旧 Dockerfile 在真实双架构验收后删除。原内容与精确调用依据合并保留于统一镜像证据的 retired-dockerfiles.json，不增设兼容脚本或重复安装层。
+- [ ] 验证：镜像钉值、L0 gate.ps1/gate.sh、quality-check -InContainer、xtask shell-static 和硬件隔离契约一致；无 Docker 时显式 NotRun，不回退伪通过。
+- [x] 统一镜像工具补齐：rg、cargo-audit、Node/npm 离线缓存、两版门禁 Python 与现代 GLib/GTK/WebKit 已安装；原生 workspace check/Clippy、GUI 五门及离线 RustSec 审计实际通过。GUI 的在线 npm audit 和全部 required 门仍须独立验收，不从工具在位推断发布资格。证据见 [统一镜像记录](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261121-unified-image/report.md)。
+- [x] Docker 逻辑清理：已验证统一镜像替换旧镜像，删除无消费者的旧 ID 与本轮 candidate 标签，本轮 BuildKit 缓存回收 11.61 GB。统一镜像与同一个受管 Cargo 缓存保留；测试容器均已按 --rm 退役。VHDX 物理回收单独计量。
+- [x] Windows Docker VHDX 物理压缩：已定位 D:/Docker/wsl/disk/docker_data.vhdx、正常停止并独占维护，DiskPart 压缩和分离均成功，Desktop 已恢复，原镜像契约 rc=0。压缩瞬间释放17,388,535,808 B（约16.19 GiB）；恢复自检后净减少17,354,981,376 B（约16.16 GiB）。一个镜像、零容器/卷/构建缓存，radxa-build 未操作；原输出与两种计量口径并入统一镜像记录，不重复压缩或建整盘备份。
+- [ ] 归属：本任务十个既有新文件已纳入版本控制，八个已审阅门禁/Docker 暂存版本及两份 Dockerfile 退役已收拢；AM/AD 为零，严格 workspace inventory 18包通过。范围外原 index 与 tracked 差异保持，不通过 gitignore 隐藏源码；剩余75个 untracked 均属另一 Agent 的 deploy/，由其负责人独立归属，不纳入来源不明板端数据。完整输入冻结与发布资格继续待验收，精确范围及安全清理证据复用统一镜像记录。
+- [ ] 文档：更新 README/DEV/架构/QUALITY_GATES/STATUS/SECURITY 与实际入口和保证一致；历史审计带日期，不用静态测试数量长期冒充当前证据。
+- [ ] 文档核对：QUALITY_GATES 的 L3 及静态/自证历史口径已于 2026-11-21 修正；继续逐项核对其他文档与当前源码、实测及历史记录的时效，不能以本次修正覆盖完整事实审查。
+- [ ] 验证：部署包真实重打包、manifest 未覆盖文件拒绝和 FILE-COUNT 溢出结构化错误原回归继续通过；原批准修复与本轮变更分别登记。
+- [ ] 测量：aarch64 产物、依赖、RSS、线程、provider/tool 调用、payload、序列化、SQLite/WAL、媒体和备份占用实际登记；纯文字路径与视觉增量分别比较。
+- [ ] 测量：保留静态层≤2秒、自证层≤8秒；预热一次与三次实测中位数，冷/热分开，全路径约8.5秒只登记实际值。
+- [ ] 体积门收口：当前隔离 r23 的 embedded-release/linux-embedded AArch64 `bin/claw` 为 6,972,064 B，5 MiB（5,242,880 B）守卫失败；8 MiB 实验门不能代替。两架构装载和 probe 通过不代表体积通过。二进制没有 debug/symtab，不能用再次 strip 宣告优化；旧依赖 z 实验因实测性能损失已撤销，保留现行 profile 与安全保证。
+- [ ] 验证：完成 fmt、严格 clippy、workspace check/test、Linux 专项与全部适用 required stage；GUI 产品功能不扩展，但公共 API 消费者和原门必须实际运行。
+- [ ] 验证：robot、headless、linux-embedded 的条件编译和相关专项分别实际执行并登记非零计数，普通 workspace 默认 feature 的成功不能覆盖缺失 feature 路径。
+- [ ] 证据：最终同 HEAD、同 dirty 差异、锁文件、工具链、feature/profile、夹具、产物和日志哈希登记；保留所有原始失败、未运行及外部限制。
+- [ ] 发布资格：只有干净树、所有 required 门及适用原生/人工证据匹配才可 VERIFIED；dirty 候选局部通过仅 TARGETED_VERIFIED，不能自动提交制造干净树。
+
+## 每批验证入口
+
+2026-11-21 测试框架收敛：补齐媒体批量入口，本地完整门及 CI 合并 execution/skills/media/storage 的兼容目标；独立阶段与逐目标明细保留。恢复/安全专项复用现有执行证据解析器，删除两份重复 awk 计数实现；批量 Cargo 收齐失败。新增父测试汇总缺失与同计数子进程的失败反例及完整输出成功对照。删除仅验证自写 MockMemory 的 e2e 测试与替身，把更新/检索契约合入真实 SQLite 集成目标。框架自测、Linux 实际结果及剩余失败继续登记在既有统一镜像证据目录，完整候选仍 UNVERIFIED。
+
+- [x] 专项执行精度：纯库批次只执行全部明确必需用例，混合批次及 workspace 保持完整范围；媒体专项实际通过，不覆盖原整库关闭失败。自测的合成日志随隔离夹具退出清理，公共日志目录未增长。
+- [x] 已证明冗余项清理：删去仅测试旧模拟实现的环境/密钥列表、重复构造与关闭烟雾测试；文件树创建断言并入已有真实刷新用例，任务池关闭复用既有排队取消用例，增加零派发与线程收尾断言，通知替换忙等。保留共享断言入口、跨进程 helper、真实密钥环和软件能力反例。路径、前像、恢复来源与逐项裁决见统一镜像证据的 test-cleanup-scope.json、test-source-audit.json。
+- [x] 原关闭失败回归修正（2026-11-21）：故障脚本覆盖 event/agent 两个 supervisor 的补偿失败，等待两者收尾与 diagnostic 许可归还后恢复存储；保留 durable Accepted、Quiescing、原 100ms shutdown 和重开 Failed 断言。Windows/Linux 各四项关闭回归通过；同一输入的 Linux 完整 runtime 库 729/0/0 通过。仅修改测试前提与同步，未改生产关闭路径；未声称已捕获历史偶发 Busy 的真实许可持有者。
+
+- [ ] 测试精度收口：继续逐项检查断言是否触达产品、期望值是否独立、故障是否实际发生，以及平台/feature/环境跳过归属；入口与代表性测试审查不证明全部用例已逐个审完。2026-11-21 的两个 ignored 和急停失败是历史状态；当前工作流已全部执行通过，满载原组合间歇失败仍按“当前收口状态”保留，不能删除或放宽断言。
+
+2026-11-20 更新：结构化子步骤确认已贯通，Windows scope 九项及 Linux 共享 skills 三目标十五项主套件验证通过；批准后原子动作只执行一次，拒绝及等待取消核对父子持久终结，普通并发上限为一仍可执行技能。CLI/TUI/Tauri 的新错误类型消费者已适配，全工作区严格 Clippy 通过。仅覆盖这些目标，不勾选包含尚未实现恢复、重启、迟到结果或完整无模型链路的整项 TODO。
+
+2026-11-20：这三个原 ignored 反例已实际执行。前两项转入 facade 的私有钩子库测试，保留原名并删除集成 panic 占位；第三项移除 ignore，副作用和恢复登记断言完整保留。内部库与集成目标都已加入默认测试门。其他 ignored 能力反例已重新枚举，仍须逐项复验；不能以这三项的通过覆盖全部并发/恢复缺口。当前实现与失败证据见 [本轮执行记录](D:/Destop/test/fsq-claw/.sisyphus/evidence/microduck-integrated-20261119/report.md)。
+
+先执行受影响目标，再按批次边界扩大；新故障导致修复后复验相关命令，不无理由重复全套长测。
+
+```text
+cargo test --locked -p claw-tools --features robot skill_loader
+cargo test --locked -p claw-tools --features robot microduck
+cargo test --locked -p claw-runtime --features robot --lib skill_run
+cargo test --locked -p claw-runtime --features robot --test skill_scope --test microduck_health --test microduck_action_recovery
+cargo test --locked -p claw-runtime --features robot --test facade_skill_sequence --test concurrent_workflow_matrix --test embodied_concurrency_contract
+cargo test --locked -p claw-runtime --features robot --test execution_recovery_contract --test resource_settlement --test facade_estop_under_load --test failure_terminal_revoke
+cargo test --locked -p claw-runtime --features robot --test storage_reservation_accumulation --test storage_growth --test storage_acceptance
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo check --locked --workspace --all-targets
+cargo test --locked --workspace
+pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all -StrictGitState
+```
+
+上述是验证计划，不表示已运行。Unix 专项在 `fsq-claw-verify:20261119` 内实际非零执行，源码只读、`--rm --network none`、日志与缓存使用受管工作区挂载。新媒体测试、迁移崩溃测试及诊断契约测试随对应实现增加并登记命令；不能编造不存在的测试目标已经通过。
+
+执行顺序：基础修复和参数契约；原步骤中断/续跑及 SOP 收敛；显式技能请求和反馈判据；结构化媒体；联合存储和一次迁移；精确清理与全门。调试投影和故障验证随每个功能同时交付，不能留到演示完成以后再补。
+
+当前进度与日志登记在 [.sisyphus/evidence/microduck-interface-todo-20261119](D:/Destop/test/fsq-claw/.sisyphus/evidence/microduck-interface-todo-20261119/report.md)。整套候选仍 UNVERIFIED。
+
+## 2026-11-20 继续实施状态
+
+显式技能、原 scope/冻结计划、CLI/宿主透传、SOP 收敛和输入 envelope v3 已接通；新增核心复验和发现的问题见 [实施记录](D:/Destop/test/fsq-claw/.sisyphus/evidence/microduck-integrated-20261119/report.md)。graph 当前目标 v2、AgentCheckpoint v5；输入 envelope v3 不代表完整 storage ledger v3 或一次迁移已验收。
+
+- [x] 修复并用内部故障钩子执行 `failed_write_pause_keeps_single_persisted_terminal` 与 `failed_commit_then_old_worker_resume_commits_nothing`，移除不可执行的占位，不扩展生产故障注入接口。
+- [x] 执行 `injected_unterminable_task_is_isolated_without_side_effect_growth`：原不确定动作及唯一副作用保留，无关请求可 ACK；默认门必须执行该用例。
+- [x] 统一 ACK/GC 的 graph 身份、终态步骤与 FailedBeforeEffect 判定；Prepared/Uncertain/缺失记录继续拒绝，分批 GC 保留持久 fence。
+- [x] 缺原预算时持久化 ContextRecoveryRequired；零 provider，无新 control，无虚构动作。快照/ownership 和完整旧库迁移验收继续属于原未勾选事项。
+- [x] 新增实测 WAL 检查点及活跃 reader 延后回归；不放宽页/空间预算，重新测量实际 WAL/main growth。
+- [ ] 收齐独立 execution/backup 锁后的 Windows 全库复验、Linux 输入稳定测试门，以及其余并发、关闭和恢复反例。首轮全库 3 个失败必须由对应修复和同目标复验解决。
+- [ ] 完成原列表中的媒体、诊断、反馈判据、skill_guidance、迁移、profile/资源与清理事项；本节不能替代它们的实现和跨层验收。
+
+所有完整批次仍待集成与全门验收，候选 UNVERIFIED。旧失败和过程输入持续保留；未提交、推送、迁移真实库或执行真机。
+## 2026-11-20 媒体及反馈实施补充
+
+本轮已接通 ToolOutput/MessageContent、MCP原生媒体、持久MediaRef/MediaStore、文件备份/恢复与保守GC、取消后重开零重拍、八引用与真实编码帧预算。Microduck实际内置工具已核验fake写记录和新观测，停止同调用读guard；共享设备绑定，不将其当作真机校准。嵌套确认在resume投影时持久保留child run，锁顺序问题已用实际两级确认运动回归复验。
+
+- [x] 内置运动工具经过facade、两次实际审批、一次动作、匹配fake写记录和新观测；原模型调用数零，物理目标unknown。
+- [x] 新MCP及provider结果保留顺序/isError/调用身份，多工具图片不拆散原子工具组；Responses桥离线20用例通过。
+- [x] 新媒体单事务动作引用校验、发布后取消、重开不重拍、错误owner/缺失/损坏及编码窗口目标回归执行；细节和失败链见实施记录。
+- [ ] 用户input_parts已接入宿主引用、原输入去重、历史/checkpoint及重开投影；继续补齐旧图片迁移、存储失败/崩溃边界、GC水位及备份保留验收。
+- [ ] skill_guidance、统一只读调试/计划预览/预算和许可诊断、其余ignored并发能力反例、原生/包体/资源测量及最终全门未完成。
+
+历史Linux全库707项的11失败已由后续冻结全库复验解决（证据见实施记录）；该结果不覆盖后续用户图片和诊断变更，新的全库及required输入稳定证据继续登记。候选dirty，未提交/推送/迁移真实库，继续UNVERIFIED。
+
+## 2026-11-20 存储、用户图片与维护继续收敛
+
+- [x] 媒体GC持有图操作锁时不等待内存写锁；锁被请求占用则立即busy并释放图锁。目标回归验证写槽占用、后续获取图锁及回收继续执行。
+- [x] 最新用户请求的所有图片必须容纳；按实际Base64与JSON增量计算帧，边界恰好通过、少1字节拒绝、失败预约归零，较早用户图片可按工作窗口省略。
+- [x] 同一GC有界回收无引用的宿主正式/临时媒体文件；保护历史、请求、graph/step/action和checkpoint引用，未知文件及符号链接保持。回收字节按实际删除计数，重复回收为零。
+- [x] 用户图片和孤儿回收回归加入现有required-case清单，门禁契约测试验证不能遗失这些用例。
+- [ ] 新增只读实际StorageStatus及维护上次媒体报告/时间；媒体busy与有界扫描延后参与整体维护状态。目标媒体回归通过，完整消费者静态检查、scope和Linux全库尚待收齐。
+- [ ] 原第94请求终态超时仍保留为间歇失败。原临时磁盘路径复验100/100通过，未确定独立根因；测试失败现在保留run/budget/维护计数与临时库。两次改变磁盘路径的复验仅为诊断，不当作原场景通过证据。
+
+这些目标不能替代完整迁移、GC水位、备份/崩溃验收、物理许可诊断、其余并发反例、所有feature/profile/包与完整门。该批次当时 Docker 为唯一镜像、零容器/卷/cache；当前磁盘维护结果见本清单的 Docker 收口条目。
+
+## 2026-11-21 原子尾部分配与组合验证
+
+获批的原子尾部分配已接通三个恢复写入者，原共享额度、owner/receipt、错误分类和未决动作不重发保持。Windows reader 原反例在只有尾部分配时仍失败，按既有相同前像授权继续 SHM 单次原生回调修复；组合检查点、备份、受管 VFS、具身目标和两平台原 100 请求存储压力通过。完整工作流各 9 passed / 0 failed / 2 ignored。结果及旧失败保留于 [组合验证记录](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261121-tail-allocation-followup/report.md)，候选继续 UNVERIFIED。
+
+- [x] 旧无 owner 入口已由获批 r3 的 `start_tool` 与原请求/lease/profile/TaskBudget 替代，四个旁路生产调用归零。旧三次失败仍是修复基线；原六个普通准入占满、八轮一秒停止已通过。当前集成验收与其余限制见下方人工工具状态，不能以此勾选覆盖完整门。
+- [x] Linux GUI 原生环境缺口已修复：现代 Debian 库满足 GLib 2.70+，部署另用隔离 glibc 2.31 SDK，不更改 Rust 或板端 sysroot。TUI 原 I/O 错误转换的六项编译失败同时修复；workspace check/Clippy 实际通过。全库已实际执行且仍失败；E2E 与取消审计夹具已修复并复验，急停/robot_brain、包体门与发布资格仍独立登记。
+- [ ] 最终输入冻结后统一复验：本次历史 Linux workflow 期间仅改变了另一个急停目标的失败诊断，故 9/0/2 只证明当时目标行为；两个旧 ignored 的后续实际执行见当前收口条目。另一 Agent 的板端报告变化与原暂存内容保持。完整 required 门、媒体迁移/崩溃/GC 水位及 profile/包体/资源继续待办。Docker 仅有逻辑清理与数据盘路径预检证据，VHDX 尚未压缩，不能复用为物理释放验收。
+
+## 人工工具入口当前实施与验收状态（2026-11-22）
+
+当前仍为 UNVERIFIED。人工工具 r3 已获定向批准，指纹 `B6868CB7F873EE637C61EF17402F047A71C581E009C36AA84F8045E3251689DE`，范围和批准见 [proposal-r3.md](D:/Destop/test/fsq-claw/.sisyphus/evidence/microduck-integrated-20261119/validation/20261121-direct-tool-design/proposal-r3.md) 与 [approval.json](D:/Destop/test/fsq-claw/.sisyphus/evidence/microduck-integrated-20261119/validation/20261122-direct-tool-implementation/approval.json)。原尾部分配、Windows SHM、services 修复及另一 Agent 的 deploy/、src/host.rs、restart.rs 保持；不提交、暂存或迁移真实库。
+
+独立清理：删除 `sandbox.rs` 的未使用 Unix CommandExt 导入，修正 `claw-sandbox/src/lib.rs` 过时的资源保证说明。两平台原测试各报告 39 passed；Windows 两项 sh 探测提前返回，不计 Unix 行为证据。最终严格 Clippy 两平台通过，完整门仍未执行。当前命令和源哈希登记在 `20261121-direct-tool-design`。
+
+- [x] 人工单工具 `start_tool` 复用原 facade request/lease/Agent/预算，使用真实 session 与稳定 request ID；四个旧生产入口及原调用者已迁移，当前源码扫描无旧调用。
+- [x] 单工具与技能互斥；参数、原 profile/快照、ActionKind 在 I/O 前验证；显式路径的选择、反思与报告 provider 计数为零。
+- [x] 完整输入摘要覆盖调用 ID、工具名、参数及媒体；ACK 前后和媒体规范化后改变参数均冲突，重复原请求只重放结果。
+- [x] 原请求 envelope、AgentCheckpoint 和子 graph 保存并恢复同一执行模式；未知/丢失上下文明确拒绝，不转自由对话或新默认预算。完整旧库迁移仍独立待验收。
+- [x] 一席零等待停止准入已接通；原普通六席、一秒八轮、来源/能力/物理身份/profile/存储检查和未决记录不变。Linux 原满载回归通过，35.80 秒为整项测试墙钟，不是单次停止延迟。Unix + robot 的停止饱和/客户端超时回归保留并由 Linux 实际执行，Windows 不编译该用例。
+- [x] 只读 `tool_outcome` 核对原 owner；持久结果元数据保留真实 metrics，输出仍唯一 ToolOutput，旧无测量结果不补零；GUI/TUI 使用原父 run 确认、取消和结果 ACK。
+- [x] ExecuteTool 原步骤、下一序号预算及 Prepared 合并为同一 SQLite 事务，保留原步骤和顺序；两平台故障注入验证第一步骤、第二步骤与 Prepared INSERT 失败全部回滚。默认非 SQLite 适配器仍按原顺序写入。
+- [ ] 以最终输入收齐 runtime robot、全部共享消费者、存储/取消/备份故障及完整门。已有两平台消费者通过、当前 Windows 原100请求通过、严格 runtime Clippy 与主程序集成通过；最终命令及退出码统一登记在 [r3 实施证据](D:/Destop/test/fsq-claw/.sisyphus/evidence/microduck-integrated-20261119/validation/20261122-direct-tool-implementation/)，旧输入结果不作为新输入资格。
+- [ ] Linux GUI GLib 2.70+ 环境已由统一镜像验收；独立收口仍包括原组合准入慢的根因、graph ExternalInput 展平、媒体/备份/GC/迁移全验收、profile/包体/资源及完整 required 门。两个旧 ignored 的当前执行见“当前收口状态”；环境通过不覆盖这些功能缺口。
+- [ ] 部署实测回归：保留四并发 hello 的503和健康查询三个429原现场。先收齐模型 socket 具体连接错误、gateway现场日志、原profile/快照与 `runtime_tasks: 1/1` 来源，再冻结共享主干修复；不直接放宽身份或额度。camera→Agent 的真实观测接口及来源/时效/媒体预算与恢复验收仍待补齐。
+
+2026-11-22收口补充：用户已批准 `provider-response-proposal.md`（9BEA1AAD…BBAEF01）和 `audit-retirement-proposal-r10.md`（0BD54080…654E61），receipt见同目录 `approval-r31.json`。共享provider空chat/完整空stream在worker收尾后明确失败，九种空结果无额外模型调用、无Assistant/Completed；合法纯工具调用保留。原反思测试改为验证空critique错误，正常OK与禁用反思原样返回保持。两平台provider/反思各16项通过，人工工具Windows12项/Linux13项通过；Linux停止耗尽实际执行。新用例合入原required清单和框架自测。撤回GHSA的代码与JSON例外均为空，原解析和漏洞门槛不变，联网full audit为零漏洞、rc=0；不升级锁文件。
+
+最新板端 D1 空回复仍须部署所有者按新产物复验；D3 锁现场、D4/D5 主 policy 场景、D8 重启记录与相机入口的当前状态已合并到前面的逐项表。资源采集器未更新共享 samples 的根因已定位，过程文件只读，原生 RSS 尚未取得。embedded 依赖 z 候选减 465,048 B 但 qemu probe 慢 28.79%，按契约撤销两行，未降低 5 MiB 守卫。完整 required 门、媒体/迁移/GC/备份、调度 fallback 和结构化中断继续独立收口；旧 ignored 数量不再作为当前缺口。
+
+## 2026-11-21 停止隔离与原失败回归
+
+- [x] 按 fingerprint `F5927F6F68F3F16333CD7A62C36D82CF3D8DDC55879153064E583D6910752283` 的定向批准修复 `execution.rs` 两处共享许可检查。未决停止阻断普通物理写入；写许可取得后、发送前仍再检查停止状态。普通未决动作与停止记录分别保留，只读观测仍可用。
+- [x] 两个新增物理反例在旧实现实际失败，补丁后两平台各 26 项执行/关闭回归通过；Linux 恢复 17、健康 4、动作恢复 4、robot_brain 22 项通过。Windows 恢复 17 与 robot_brain 22 项通过，两个 Unix 专项为零执行，由 Linux 实测补足。两平台 runtime robot 全目标严格 Clippy 通过。
+- [x] 三项 robot_brain 旧契约改为核对 FailedBeforeEffect、无输出、真实错误及零 I/O，或核对独立受信停止和原运动记录完整不变。剩余 alias 越过未决停止的真实缺陷由获批补丁修复。原红证据和完整运行日志保留。
+- [x] 新回归并入原 physical-permit-contract 与 failure-race-unit-contract，同运行归属、非零执行、必需用例和旧门槛保持，无新增 runner。两平台框架自测通过。
+- [x] 人工单工具入口已按独立 r3 批准并入原请求/owner/预算/恢复链，原满载急停通过。旧停止隔离批准与新入口批准分别保留，当前完整验收仍见上方人工工具状态。
+- [x] 两个旧 ignored 已在当前工作流中实际执行，r46 全目标 11/11；固定技能失败终结与自由模型只读纠错继续分别验收。保留历史红测，原混合负载的准入慢仍未确定根因，不能以测试数通过宣告全局收口。
+
+证据复用 [统一镜像验证记录](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261121-unified-image/report.md)。本批 Linux 完整库前后输入一致；较早四目标与 Clippy 期间另一 Agent 两份板端文档变化已登记，源码差异及锁文件保持。候选仍为 dirty/UNVERIFIED，未提交；真机、完整 required 门、5MiB 发布守卫及其余 TODO 保持独立验收。
+
+## 图中断与前像归档深审续验（2026-11-24）
+
+以下为 2026-11-24 的历史隔离 r23 审查；当时十八文件的生产补丁尚未应用。当前 r24 应用状态见本文件顶部。原十七文件候选与 r22 逐字节相同，真实工作结束通知及重新准入核对已通过原反例；新增范围仅原重连测试及 import。原 r22 Windows 序号失败经分项诊断确认为两次独立读取跨过 Completed/AckRequired 的两笔提交，r23 等待原已提交事件后保留严格相等、连续性、ACK 清理和调用次数断言，两平台各执行 100 轮。Linux 扩大覆盖复用 337 项并替换重连 1 项，Windows 保留 318 个原通过，补重连 1 项及剩余 13 项；两平台消费者与范围内格式检查已收齐。框架合成汇总不计产品测试，原关闭、重新准入及重连失败现场继续保留。历史前像归档已定向批准并执行，不再待批或重复归档。精确范围、风险和当前待批提案见[审查](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/graph-interruption-review-20261124.md)及[r23 提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/graph-interruption-proposal-r23.md)，机器摘要为同目录 `recovery-validation.json`。真实补充输入、r42/板端 D15、相机任务与视觉资源增量、5 MiB 发布门、完整 required 门、干净树及真机仍未收口。当前隔离候选的文字 RSS 与两架构产物已登记；VHDX 历史压缩已对账，本轮不重复维护。媒体 GC 继续暂缓，整体 UNVERIFIED。
