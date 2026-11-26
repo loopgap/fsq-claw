@@ -49,7 +49,8 @@ try {
     }
     $batches = @(Get-RuntimeContractBatches -Contracts $skills)
     $storage = @($contracts | Where-Object Name -eq 'storage-accumulation-contract')
-    $requiredStorageCases = @('acknowledged_requests_must_not_accumulate_storage_reservations','eight_concurrent_requests_preserve_owners_and_retire_reservations_after_ack','context_refusal_is_durable_and_replay_does_not_retry_the_provider','camera_input_budget_persistence_and_fault_recovery_use_the_original_request')
+    $addedStorageCases = @('unacknowledged_results_release_execution_slots_and_recover_after_ack','truncated_wal_does_not_keep_main_database_capacity_reserved')
+    $requiredStorageCases = @('acknowledged_requests_must_not_accumulate_storage_reservations','eight_concurrent_requests_preserve_owners_and_retire_reservations_after_ack','context_refusal_is_durable_and_replay_does_not_retry_the_provider','camera_input_budget_persistence_and_fault_recovery_use_the_original_request') + $addedStorageCases
     if ($storage.Count -ne 1 -or $storage[0].SectionKind -ne 'tests/storage_reservation_accumulation.rs' -or
         (($storage[0].RequiredTests | Sort-Object) -join ',') -cne (($requiredStorageCases | Sort-Object) -join ',')) {
         throw 'Sequential, concurrent, context-refusal and persistent-picture regressions must remain required in one target'
@@ -243,21 +244,25 @@ try {
         @($completionRuntimeCases | Where-Object { $failureUnit[0].RequiredTests -notcontains $_ }).Count) {
         throw 'Provider completion must require actual adapter and durable runtime cases'
     }
-    foreach ($definition in @($failureUnit[0], $completionProvider[0])) {
+    foreach ($definition in @($failureUnit[0], $completionProvider[0], $storage[0])) {
         $expected = @($definition.RequiredTests)
-        $added = if ($definition.Package -eq 'claw-runtime') { $completionRuntimeCases } else { $completionProviderCases }
-        $completionLog = Join-Path $fixtureRoot ($definition.Package + '-completion.log')
+        $added = switch ($definition.Name) {
+            'provider-completion-contract' { $completionProviderCases }
+            'storage-accumulation-contract' { $addedStorageCases }
+            default { $completionRuntimeCases }
+        }
+        $completionLog = Join-Path $fixtureRoot ($definition.Name + '-required.log')
         foreach ($missingCase in @($null) + $added) {
             $present = @($expected | Where-Object { $_ -cne $missingCase })
-            $lines = @("    Running unittests src/lib.rs (target/debug/deps/$($definition.SectionBin)-fixture)", "running $($present.Count) tests")
+            $lines = @("    Running $($definition.SectionKind) (target/debug/deps/$($definition.SectionBin)-fixture)", "running $($present.Count) tests")
             $lines += @($present | ForEach-Object { "test $_ ... ok" })
             $lines += "test result: ok. $($present.Count) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
             [IO.File]::WriteAllLines($completionLog, $lines)
             $evidence = Get-TestSectionEvidence -LogPath $completionLog -SectionKind $definition.SectionKind -SectionBin $definition.SectionBin -RequiredTests $expected
             if ($null -eq $missingCase) {
-                if ($evidence.MissingTests.Count) { throw 'Complete provider completion evidence was rejected' }
+                if ($evidence.MissingTests.Count) { throw 'Complete required-case evidence was rejected' }
             } elseif ($evidence.MissingTests.Count -ne 1 -or $evidence.MissingTests[0] -cne $missingCase) {
-                throw "Missing provider completion case was accepted: $missingCase"
+                throw "Missing required case was accepted: $missingCase"
             }
         }
     }
@@ -269,7 +274,8 @@ try {
         ((@($providerMedia[0].RequiredTests) + @($completionProvider[0].RequiredTests) | Sort-Object -Unique) -join ',')) {
         throw 'Compatible provider completion and media cases must share one execution'
     }
-    Write-Output 'Provider completion parser self-checks passed; eight missing-case negatives; product tests=0.'
+    $missingCaseCount = $completionRuntimeCases.Count + $completionProviderCases.Count + $addedStorageCases.Count
+    Write-Output "Completion and storage parser self-checks passed; $missingCaseCount missing-case negatives; product tests=0."
 
     $walWriteCases = @(
         'storage_budget::tests::fused_wal_independent_handoff_is_durable_and_single_use',
