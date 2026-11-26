@@ -8,6 +8,7 @@ pub mod execution;
 pub mod governance;
 pub mod host;
 pub mod mcp;
+pub mod media;
 pub mod memory;
 pub mod microduck;
 pub mod model_roles;

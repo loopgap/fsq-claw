@@ -12,7 +12,7 @@ use claw_api::budget::StorageLimits;
 use claw_api::storage_budget::{
     RequestWalTail, RequestWalTailAllocation, RequestWalTailOutcome, RequestWalTailStatus,
     StorageClass, StorageDemand, StorageLimiter, StorageReservation, WalAllocation,
-    WalAllocationReceipt, WalDatabase,
+    WalAllocationReceipt, WalDatabase, WalWriteScope,
 };
 use serde::{Deserialize, Serialize};
 
@@ -111,6 +111,8 @@ pub(crate) struct StorageBudget {
     recoverable: Arc<Mutex<BTreeSet<String>>>,
     #[cfg(test)]
     scan_remove_after_enumeration: Arc<Mutex<Option<PathBuf>>>,
+    #[cfg(test)]
+    wal_write_after_publish: Arc<Mutex<Option<WalWritePublishBarrier>>>,
 }
 
 /// Current observed file sizes and outstanding durable reservations.
@@ -118,6 +120,7 @@ pub(crate) struct StorageBudget {
 pub struct StorageStatus {
     pub memory_database_bytes: u64,
     pub graph_database_bytes: u64,
+    pub media_file_bytes: u64,
     pub memory_wal_bytes: u64,
     pub graph_wal_bytes: u64,
     pub backup_temp_bytes: u64,
@@ -125,6 +128,26 @@ pub struct StorageStatus {
     pub unknown_bytes: u64,
     pub reserved_bytes: u64,
     pub reservations: usize,
+    /// Record categories and settlement states from the same ledger read.
+    /// Missing in older diagnostic records; absence does not mean zero usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_records: Option<StorageRecordCounts>,
+}
+
+/// Bounded ledger occupancy. The first three categories sum to `reservations`;
+/// WAL and terminal counts describe subsets, not additional capacity usage.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageRecordCounts {
+    pub ordinary_reservations: usize,
+    pub request_tails: usize,
+    pub in_flight_allocations: usize,
+    /// Ordinary VFS writes whose reservation has not settled its receipt.
+    pub ordinary_wal_writes: usize,
+    /// Tail allocations issued to the VFS and awaiting receipt settlement.
+    pub allocation_wal_writes: usize,
+    pub ack_pending_tails: usize,
+    pub release_pending_tails: usize,
+    pub capacity: usize,
 }
 
 struct Reservation {
@@ -132,6 +155,13 @@ struct Reservation {
     kind: ReservationKind,
     finished: bool,
     wal_expected: Option<WalExpected>,
+    ready_allocation: Option<WalAllocation>,
+}
+
+#[cfg(test)]
+struct WalWritePublishBarrier {
+    published: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
 }
 
 struct WalExpected {
@@ -207,12 +237,28 @@ impl StorageBudget {
             recoverable: Arc::new(Mutex::new(BTreeSet::new())),
             #[cfg(test)]
             scan_remove_after_enumeration: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            wal_write_after_publish: Arc::new(Mutex::new(None)),
         };
         if exclusive {
             let _ledger_guard = budget.lock()?;
             let mut ledger = budget.read_ledger()?;
-            if ledger.version == 1 {
-                ledger.version = 2;
+            if ledger.version != 3 {
+                return Err(ClawError::Config(
+                    "storage ledger requires the explicit offline format migration".into(),
+                ));
+            }
+            // Exclusive writer ownership proves local backup workers have exited.
+            // Keep request/WAL receipts and account partial files by their actual size.
+            let ordinary_before = ledger.reservations.len();
+            ledger.reservations.retain(|id, demands| {
+                !matches!(demands.as_slice(), [StorageDemand {
+                    class: StorageClass::BackupsAndTemporary, bytes,
+                }] if *bytes > 0)
+                    || ledger.wal_issued.contains(id)
+                    || ledger.request_wal_owners.contains_key(id)
+            });
+            if ledger.reservations.len() != ordinary_before {
                 budget.write_ledger(&ledger)?;
             }
             let mut recoverable = budget.recoverable.lock().map_err(|_| {
@@ -226,7 +272,7 @@ impl StorageBudget {
                 .map_err(|error| ClawError::Io(format!("release storage writer lock: {error}")))?;
         } else {
             let _ledger_guard = budget.lock()?;
-            if budget.read_ledger()?.version != 2 {
+            if budget.read_ledger()?.version != 3 {
                 return Err(ClawError::Busy {
                     scope: "storage_ledger_migration".to_string(),
                     limit: 1,
@@ -258,6 +304,7 @@ impl StorageBudget {
             Ok(StorageStatus {
                 memory_database_bytes: usage.classes[0],
                 graph_database_bytes: usage.classes[1],
+                media_file_bytes: usage.classes[6],
                 memory_wal_bytes: usage.classes[2],
                 graph_wal_bytes: usage.classes[3],
                 backup_temp_bytes: usage.classes[4],
@@ -265,10 +312,54 @@ impl StorageBudget {
                 unknown_bytes: usage.unknown,
                 reserved_bytes,
                 reservations: ledger_entries(&ledger),
+                reservation_records: Some(StorageRecordCounts {
+                    ordinary_reservations: ledger.reservations.len(),
+                    request_tails: ledger.request_tails.len(),
+                    in_flight_allocations: ledger
+                        .request_tails
+                        .values()
+                        .map(|record| record.in_flight.len())
+                        .sum(),
+                    ordinary_wal_writes: ledger.wal_issued.len(),
+                    allocation_wal_writes: ledger
+                        .request_tails
+                        .values()
+                        .flat_map(|record| record.in_flight.values())
+                        .filter(|allocation| allocation.receipt_required)
+                        .count(),
+                    ack_pending_tails: ledger
+                        .request_tails
+                        .values()
+                        .filter(|record| {
+                            record.terminal == Some(TerminalTailRetirement::AckPending)
+                        })
+                        .count(),
+                    release_pending_tails: ledger
+                        .request_tails
+                        .values()
+                        .filter(|record| record.terminal == Some(TerminalTailRetirement::Release))
+                        .count(),
+                    capacity: MAX_RESERVATIONS,
+                }),
             })
         })
         .await
         .map_err(|error| ClawError::Io(format!("storage status worker failed: {error}")))?
+    }
+
+    /// Reconcile a maintenance checkpoint against actual files and the existing database envelope.
+    pub(crate) async fn reconcile_checkpoint_capacity(&self) -> Result<(), ClawError> {
+        let budget = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = budget.lock()?;
+            let mut ledger = budget.read_current_ledger()?;
+            let actual = budget.realize_main_growth(&mut ledger)?;
+            let (usage, active) = ledger_usage(actual, &ledger)?;
+            budget.check_capacity(actual, usage, usage, active, &[])?;
+            budget.write_ledger(&ledger)
+        })
+        .await
+        .map_err(|error| ClawError::Io(format!("checkpoint accounting worker failed: {error}")))?
     }
 
     // Tuple order releases the OS lock before another local writer can enter.
@@ -316,121 +407,10 @@ impl StorageBudget {
     }
 
     fn read_ledger(&self) -> Result<Ledger, ClawError> {
-        let path = self.layout.root.join(".claw-storage-ledger.json");
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Ledger {
-                    version: 1,
-                    layout: self.layout.clone(),
-                    reservations: BTreeMap::new(),
-                    request_tails: BTreeMap::new(),
-                    pending_main_growth: BTreeMap::new(),
-                    main_growth_baseline: BTreeMap::new(),
-                    wal_issued: BTreeSet::new(),
-                    request_wal_owners: BTreeMap::new(),
-                });
-            }
-            Err(error) => return Err(ClawError::Io(format!("inspect storage ledger: {error}"))),
-        };
-        if !metadata.is_file() || metadata.len() > MAX_LEDGER_BYTES {
-            return Err(ClawError::ResourceLimit(
-                "storage ledger is too large or invalid".to_string(),
-            ));
-        }
-        let bytes = fs::read(&path)
-            .map_err(|error| ClawError::Io(format!("read storage ledger: {error}")))?;
-        if u64::try_from(bytes.len()).ok() != Some(metadata.len()) {
-            return Err(ClawError::Execution(
-                "storage ledger changed during read".to_string(),
-            ));
-        }
-        let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
-            ClawError::Serialization(format!("invalid storage ledger: {error}"))
-        })?;
-        let version = value.get("version").and_then(serde_json::Value::as_u64);
-        if version == Some(1) {
-            // Version 1 did not persist these limits. Adopt the current validated
-            // configuration without changing any old reservation or old limit.
-            let configured = serde_json::to_value(self.layout.limits)
-                .map_err(|error| ClawError::Serialization(error.to_string()))?;
-            let saved = value
-                .get_mut("layout")
-                .and_then(|layout| layout.get_mut("limits"))
-                .and_then(serde_json::Value::as_object_mut)
-                .ok_or_else(|| ClawError::Config("storage ledger has no limits".to_string()))?;
-            for field in [
-                "wal_per_database_soft_bytes",
-                "wal_per_database_hard_bytes",
-                "wal_transaction_growth_bytes",
-                "backup_read_bytes_per_second",
-                "backup_write_bytes_per_second",
-                "backup_deadline_ms",
-                "backup_burst_bytes",
-            ] {
-                if !saved.contains_key(field) {
-                    saved.insert(field.to_string(), configured[field].clone());
-                }
-            }
-        }
-        if version == Some(2)
-            && !value
-                .get("request_tails")
-                .is_some_and(serde_json::Value::is_object)
-        {
+        let ledger = decode_storage_ledger(&self.layout)?;
+        if ledger.layout != self.layout {
             return Err(ClawError::Config(
-                "storage ledger is missing request tails".to_string(),
-            ));
-        }
-        let ledger: Ledger = serde_json::from_value(value).map_err(|error| {
-            ClawError::Serialization(format!("invalid storage ledger: {error}"))
-        })?;
-        let mut allocation_ids = BTreeSet::new();
-        let mut entries = ledger
-            .reservations
-            .len()
-            .saturating_add(ledger.request_tails.len());
-        for (trace_id, tail) in &ledger.request_tails {
-            if !valid_identity(trace_id) {
-                return Err(ClawError::Config("invalid request tail owner".to_string()));
-            }
-            entries = entries.saturating_add(tail.in_flight.len());
-            for (id, allocation) in &tail.in_flight {
-                if !valid_identity(id)
-                    || !allocation_ids.insert(id.clone())
-                    || if allocation.initial {
-                        !tail_is_empty(allocation.tail)
-                            || !valid_initial_demands(&allocation.demands)
-                    } else {
-                        tail_is_empty(allocation.tail)
-                            || !valid_non_wal_demands(&allocation.demands)
-                    }
-                {
-                    return Err(ClawError::Config(
-                        "invalid in-flight request tail".to_string(),
-                    ));
-                }
-            }
-        }
-        if !matches!(ledger.version, 1 | 2)
-            || (ledger.version == 1
-                && (!ledger.request_tails.is_empty()
-                    || !ledger.wal_issued.is_empty()
-                    || !ledger.request_wal_owners.is_empty()))
-            || ledger
-                .wal_issued
-                .iter()
-                .any(|id| !ledger.reservations.contains_key(id))
-            || ledger.request_wal_owners.iter().any(|(id, trace)| {
-                !ledger.reservations.contains_key(id)
-                    || !valid_identity(trace)
-                    || !ledger.request_tails.contains_key(trace)
-            })
-            || ledger.layout != self.layout
-            || entries > MAX_RESERVATIONS
-        {
-            return Err(ClawError::Config(
-                "storage ledger does not match this data layout".to_string(),
+                "storage ledger does not match this data layout".into(),
             ));
         }
         Ok(ledger)
@@ -438,7 +418,7 @@ impl StorageBudget {
 
     fn read_current_ledger(&self) -> Result<Ledger, ClawError> {
         let ledger = self.read_ledger()?;
-        if ledger.version != 2 {
+        if ledger.version != 3 {
             return Err(ClawError::Config(
                 "storage ledger requires exclusive migration".to_string(),
             ));
@@ -497,6 +477,7 @@ impl StorageBudget {
             wal_hard,
             limits.backup_temp_bytes,
             limits.logs_bytes,
+            limits.graph_db_bytes / 4,
         ];
         let total_wal = usage.classes[2]
             .checked_add(usage.classes[3])
@@ -520,6 +501,7 @@ impl StorageBudget {
                 "graph_wal",
                 "backups_and_temporary",
                 "logs_and_audit",
+                "media_files",
             ];
             Some((
                 names[index],
@@ -527,6 +509,17 @@ impl StorageBudget {
                 with_reserved.classes[index],
                 usage.classes[index],
                 class_limits[index],
+            ))
+        } else if usage.classes[1]
+            .checked_add(usage.classes[6])
+            .is_none_or(|bytes| bytes > limits.graph_db_bytes)
+        {
+            Some((
+                "graph_database_and_media",
+                actual.classes[1].saturating_add(actual.classes[6]),
+                with_reserved.classes[1].saturating_add(with_reserved.classes[6]),
+                usage.classes[1].saturating_add(usage.classes[6]),
+                limits.graph_db_bytes,
             ))
         } else if total_wal > wal_hard || (ordinary_wal && total_wal > limits.wal_soft_bytes) {
             let (dimension, limit) = if total_wal > wal_hard {
@@ -663,19 +656,20 @@ impl StorageBudget {
         demands: &[StorageDemand],
         request_trace_id: Option<&str>,
     ) -> Result<String, ClawError> {
-        if !valid_demands(demands) || demands.is_empty() {
-            return Err(ClawError::Config("invalid storage reservation".to_string()));
-        }
-        if let Some(trace_id) = request_trace_id {
-            if !valid_identity(trace_id) || !valid_initial_demands(demands) {
-                return Err(ClawError::Config(
-                    "invalid ordinary request reservation".to_string(),
-                ));
-            }
-            wal_from_demands(demands)?;
-        }
+        validate_storage_reservation(demands, request_trace_id)?;
         let _guard = self.lock()?;
         let mut ledger = self.read_current_ledger()?;
+        let result = self.reserve_in_ledger(&mut ledger, demands, request_trace_id)?;
+        self.write_ledger(&ledger)?;
+        Ok(result)
+    }
+
+    fn reserve_in_ledger(
+        &self,
+        ledger: &mut Ledger,
+        demands: &[StorageDemand],
+        request_trace_id: Option<&str>,
+    ) -> Result<String, ClawError> {
         let request_owner = match request_trace_id {
             Some(trace_id) => Some(
                 ledger
@@ -690,17 +684,16 @@ impl StorageBudget {
             ),
             None => None,
         };
-        ensure_capacity(&ledger, 1)?;
-        let actual = self.realize_main_growth(&mut ledger)?;
-        let (with_reserved, _) = ledger_usage(actual, &ledger)?;
+        ensure_capacity(ledger, 1)?;
+        let actual = self.realize_main_growth(ledger)?;
+        let (with_reserved, _) = ledger_usage(actual, ledger)?;
         let id = uuid::Uuid::new_v4().to_string();
         ledger.reservations.insert(id.clone(), demands.to_vec());
         if let Some(owner) = request_owner {
             ledger.request_wal_owners.insert(id.clone(), owner);
         }
-        let (usage, active) = ledger_usage(actual, &ledger)?;
+        let (usage, active) = ledger_usage(actual, ledger)?;
         self.check_capacity(actual, with_reserved, usage, active, demands)?;
-        self.write_ledger(&ledger)?;
         Ok(id)
     }
 
@@ -710,6 +703,16 @@ impl StorageBudget {
     ) -> Result<WalAllocation, ClawError> {
         let _guard = self.lock()?;
         let mut ledger = self.read_current_ledger()?;
+        let allocation = self.prepare_wal_allocation(&mut ledger, kind)?;
+        self.write_ledger(&ledger)?;
+        Ok(allocation)
+    }
+
+    fn prepare_wal_allocation(
+        &self,
+        ledger: &mut Ledger,
+        kind: &ReservationKind,
+    ) -> Result<WalAllocation, ClawError> {
         let (id, database, bytes, request_trace_id) = match kind {
             ReservationKind::Ordinary(id) => {
                 if ledger.wal_issued.contains(id) {
@@ -786,8 +789,96 @@ impl StorageBudget {
                 slice.receipt_required = true;
             }
         }
-        self.write_ledger(&ledger)?;
         Ok(allocation)
+    }
+
+    fn reserve_wal_write_sync(
+        &self,
+        scope: WalWriteScope,
+        demands: &[StorageDemand],
+    ) -> Result<Reservation, ClawError> {
+        match &scope {
+            WalWriteScope::Independent => validate_storage_reservation(demands, None)?,
+            WalWriteScope::Request { trace_id } => {
+                validate_storage_reservation(demands, Some(trace_id))?
+            }
+            WalWriteScope::InitialRequest { trace_id, tail } => {
+                validate_initial_tail(trace_id, *tail, Some(demands))?
+            }
+        }
+        wal_from_demands(demands)?;
+        let _guard = self.lock()?;
+        let mut ledger = self.read_current_ledger()?;
+        let kind = match scope {
+            WalWriteScope::Independent => {
+                ReservationKind::Ordinary(self.reserve_in_ledger(&mut ledger, demands, None)?)
+            }
+            WalWriteScope::Request { trace_id } => ReservationKind::Ordinary(
+                self.reserve_in_ledger(&mut ledger, demands, Some(&trace_id))?,
+            ),
+            WalWriteScope::InitialRequest { trace_id, tail } => {
+                let allocation_id = self
+                    .reserve_tail_in_ledger(&mut ledger, &trace_id, tail, Some(demands))?
+                    .ok_or_else(|| {
+                        ClawError::Execution("initial storage allocation is missing".to_string())
+                    })?;
+                ReservationKind::Tail {
+                    trace_id,
+                    allocation_id,
+                }
+            }
+        };
+        let allocation = self.prepare_wal_allocation(&mut ledger, &kind)?;
+        self.write_ledger(&ledger)?;
+        #[cfg(test)]
+        self.wait_after_wal_publish();
+        Ok(Reservation {
+            budget: Arc::new(self.clone()),
+            kind,
+            finished: false,
+            wal_expected: None,
+            ready_allocation: Some(allocation),
+        })
+    }
+
+    fn replenish_request_tail_and_wal_sync(
+        &self,
+        trace_id: &str,
+        tail: RequestWalTail,
+        demands: &[StorageDemand],
+    ) -> Result<Option<Reservation>, ClawError> {
+        validate_tail_consumption(trace_id, tail, demands)?;
+        let _guard = self.lock()?;
+        let mut ledger = self.read_current_ledger()?;
+        let Some(allocation_id) =
+            self.consume_tail_in_ledger(&mut ledger, trace_id, tail, None, demands)?
+        else {
+            return Ok(None);
+        };
+        let kind = ReservationKind::Tail {
+            trace_id: trace_id.to_string(),
+            allocation_id,
+        };
+        let allocation = self.prepare_wal_allocation(&mut ledger, &kind)?;
+        self.write_ledger(&ledger)?;
+        #[cfg(test)]
+        self.wait_after_wal_publish();
+        Ok(Some(Reservation {
+            budget: Arc::new(self.clone()),
+            kind,
+            finished: false,
+            wal_expected: None,
+            ready_allocation: Some(allocation),
+        }))
+    }
+
+    #[cfg(test)]
+    fn wait_after_wal_publish(&self) {
+        let barrier = self.wal_write_after_publish.lock().unwrap().take();
+        if let Some(barrier) = barrier {
+            barrier.published.send(()).unwrap();
+            barrier.resume.recv().unwrap();
+        }
     }
 
     fn finish_sync(&self, id: &str, measured_wal_growth: Option<u64>) -> Result<(), ClawError> {
@@ -804,7 +895,19 @@ impl StorageBudget {
             ));
         }
         ledger.wal_issued.remove(id);
-        ledger.request_wal_owners.remove(id);
+        // Failed requests do not ACK; their last ordinary writer must retire the tail.
+        if let Some(trace_id) = ledger.request_wal_owners.remove(id)
+            && ledger.request_tails.get(&trace_id).is_some_and(|record| {
+                record.terminal == Some(TerminalTailRetirement::Release)
+                    && record.in_flight.is_empty()
+            })
+            && !ledger
+                .request_wal_owners
+                .values()
+                .any(|owner| owner == &trace_id)
+        {
+            ledger.request_tails.remove(&trace_id);
+        }
         if measured_wal_growth.is_some() {
             let actual = self.realize_main_growth(&mut ledger)?;
             let (usage, active) = ledger_usage(actual, &ledger)?;
@@ -819,25 +922,30 @@ impl StorageBudget {
         tail: RequestWalTail,
         demands: Option<&[StorageDemand]>,
     ) -> Result<Option<String>, ClawError> {
-        if !valid_identity(trace_id)
-            || tail_is_empty(tail)
-            || demands.is_some_and(|items| !valid_initial_demands(items))
-        {
-            return Err(ClawError::Config(
-                "invalid request tail reservation".to_string(),
-            ));
-        }
+        validate_initial_tail(trace_id, tail, demands)?;
         let _guard = self.lock()?;
         let mut ledger = self.read_current_ledger()?;
+        let result = self.reserve_tail_in_ledger(&mut ledger, trace_id, tail, demands)?;
+        self.write_ledger(&ledger)?;
+        Ok(result)
+    }
+
+    fn reserve_tail_in_ledger(
+        &self,
+        ledger: &mut Ledger,
+        trace_id: &str,
+        tail: RequestWalTail,
+        demands: Option<&[StorageDemand]>,
+    ) -> Result<Option<String>, ClawError> {
         if ledger.request_tails.contains_key(trace_id) {
             return Err(ClawError::Execution(
                 "request tail already exists".to_string(),
             ));
         }
-        ensure_capacity(&ledger, if demands.is_some() { 2 } else { 1 })?;
-        let before_tail = request_tail_committed_bytes(&ledger)?;
-        let actual = self.realize_main_growth(&mut ledger)?;
-        let (before, _) = ledger_usage(actual, &ledger)?;
+        ensure_capacity(ledger, if demands.is_some() { 2 } else { 1 })?;
+        let before_tail = request_tail_committed_bytes(ledger)?;
+        let actual = self.realize_main_growth(ledger)?;
+        let (before, _) = ledger_usage(actual, ledger)?;
         let mut record = TailRecord {
             remaining: tail,
             in_flight: BTreeMap::new(),
@@ -857,10 +965,9 @@ impl StorageBudget {
             id
         });
         ledger.request_tails.insert(trace_id.to_string(), record);
-        self.check_request_tail_growth(before_tail, &ledger)?;
-        let (usage, active) = ledger_usage(actual, &ledger)?;
+        self.check_request_tail_growth(before_tail, ledger)?;
+        let (usage, active) = ledger_usage(actual, ledger)?;
         self.check_capacity(actual, before, usage, active, demands.unwrap_or(&[]))?;
-        self.write_ledger(&ledger)?;
         Ok(allocation_id)
     }
 
@@ -868,24 +975,47 @@ impl StorageBudget {
         &self,
         trace_id: &str,
         tail: RequestWalTail,
-        top_up: RequestWalTail,
+        top_up: Option<RequestWalTail>,
         demands: &[StorageDemand],
-    ) -> Result<String, ClawError> {
-        if !valid_identity(trace_id) || tail_is_empty(tail) || !valid_non_wal_demands(demands) {
-            return Err(ClawError::Config(
-                "invalid request tail consumption".to_string(),
-            ));
-        }
+    ) -> Result<Option<String>, ClawError> {
+        validate_tail_consumption(trace_id, tail, demands)?;
         let _guard = self.lock()?;
         let mut ledger = self.read_current_ledger()?;
-        ensure_capacity(&ledger, 1)?;
-        let before_tail = request_tail_committed_bytes(&ledger)?;
-        let actual = self.realize_main_growth(&mut ledger)?;
-        let (before, _) = ledger_usage(actual, &ledger)?;
+        let result = self.consume_tail_in_ledger(&mut ledger, trace_id, tail, top_up, demands)?;
+        if result.is_some() {
+            self.write_ledger(&ledger)?;
+        }
+        Ok(result)
+    }
+
+    fn consume_tail_in_ledger(
+        &self,
+        ledger: &mut Ledger,
+        trace_id: &str,
+        tail: RequestWalTail,
+        top_up: Option<RequestWalTail>,
+        demands: &[StorageDemand],
+    ) -> Result<Option<String>, ClawError> {
+        if top_up.is_none() && !ledger.request_tails.contains_key(trace_id) {
+            return Ok(None);
+        }
+        ensure_capacity(ledger, 1)?;
+        let before_tail = request_tail_committed_bytes(ledger)?;
+        let actual = self.realize_main_growth(ledger)?;
+        let (before, _) = ledger_usage(actual, ledger)?;
         let record = ledger
             .request_tails
             .get_mut(trace_id)
             .ok_or_else(|| ClawError::NotFound("request tail".to_string()))?;
+        // Compute the deficit under the same lock that allocates this writer.
+        let top_up = top_up.unwrap_or_else(|| RequestWalTail {
+            memory_bytes: tail
+                .memory_bytes
+                .saturating_sub(record.remaining.memory_bytes),
+            graph_bytes: tail
+                .graph_bytes
+                .saturating_sub(record.remaining.graph_bytes),
+        });
         record.remaining.memory_bytes = record
             .remaining
             .memory_bytes
@@ -916,11 +1046,10 @@ impl StorageBudget {
                 receipt_required: false,
             },
         );
-        self.check_request_tail_growth(before_tail, &ledger)?;
-        let (usage, active) = ledger_usage(actual, &ledger)?;
+        self.check_request_tail_growth(before_tail, ledger)?;
+        let (usage, active) = ledger_usage(actual, ledger)?;
         self.check_capacity(actual, before, usage, active, &[])?;
-        self.write_ledger(&ledger)?;
-        Ok(id)
+        Ok(Some(id))
     }
 
     fn finish_tail_sync(
@@ -1249,7 +1378,7 @@ impl StorageBudget {
     /// Realize pending main-growth commitments against freshly measured main
     /// database sizes: growth above the recorded baseline consumes the
     /// commitment (the checkpoint has moved those pages into the main
-    /// database), and the baseline advances to the new measurement. The
+    /// database), and remaining WAL bounds the unconsumed commitment. The
     /// realized ledger stays in memory only - the caller persists it with its
     /// own write_ledger, so a capacity rejection still leaves the ledger file
     /// untouched.
@@ -1276,6 +1405,16 @@ impl StorageBudget {
                     .insert(key.to_string(), measured_main);
             }
         }
+        // Copied or overwritten frames cannot require more future main growth than the remaining WAL.
+        for (database, wal) in [("memory", actual.classes[2]), ("graph", actual.classes[3])] {
+            if let Some(pending) = ledger.pending_main_growth.get_mut(database) {
+                *pending = (*pending).min(wal);
+                if *pending == 0 {
+                    ledger.pending_main_growth.remove(database);
+                    ledger.main_growth_baseline.remove(database);
+                }
+            }
+        }
         Ok(actual)
     }
     fn classify(&self, path: &Path) -> usize {
@@ -1297,8 +1436,10 @@ impl StorageBudget {
             4
         } else if path.starts_with(&self.layout.logs) {
             5
-        } else {
+        } else if path.starts_with(self.layout.root.join("media")) {
             6
+        } else {
+            7
         }
     }
 
@@ -1332,7 +1473,7 @@ fn live_file_size(path: &Path) -> std::io::Result<u64> {
 
 #[derive(Clone, Copy, Default)]
 struct Usage {
-    classes: [u64; 6],
+    classes: [u64; 7],
     unknown: u64,
 }
 
@@ -1354,6 +1495,206 @@ impl Usage {
             .try_fold(self.unknown, |sum, value| sum.checked_add(*value))
             .ok_or_else(|| ClawError::ResourceLimit("storage accounting overflow".to_string()))
     }
+}
+
+fn decode_storage_ledger(layout: &StorageLayout) -> Result<Ledger, ClawError> {
+    let path = layout.root.join(".claw-storage-ledger.json");
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Ledger {
+                version: 3,
+                layout: layout.clone(),
+                reservations: BTreeMap::new(),
+                request_tails: BTreeMap::new(),
+                pending_main_growth: BTreeMap::new(),
+                main_growth_baseline: BTreeMap::new(),
+                wal_issued: BTreeSet::new(),
+                request_wal_owners: BTreeMap::new(),
+            });
+        }
+        Err(error) => return Err(ClawError::Io(format!("inspect storage ledger: {error}"))),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_LEDGER_BYTES {
+        return Err(ClawError::ResourceLimit(
+            "storage ledger is too large or invalid".to_string(),
+        ));
+    }
+    let bytes =
+        fs::read(&path).map_err(|error| ClawError::Io(format!("read storage ledger: {error}")))?;
+    if u64::try_from(bytes.len()).ok() != Some(metadata.len()) {
+        return Err(ClawError::Execution(
+            "storage ledger changed during read".to_string(),
+        ));
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| ClawError::Serialization(format!("invalid storage ledger: {error}")))?;
+    let version = value.get("version").and_then(serde_json::Value::as_u64);
+    if version == Some(1) {
+        // Version 1 did not persist these limits. Adopt the current validated
+        // configuration without changing any old reservation or old limit.
+        let configured = serde_json::to_value(layout.limits)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        let saved = value
+            .get_mut("layout")
+            .and_then(|layout| layout.get_mut("limits"))
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or_else(|| ClawError::Config("storage ledger has no limits".to_string()))?;
+        for field in [
+            "wal_per_database_soft_bytes",
+            "wal_per_database_hard_bytes",
+            "wal_transaction_growth_bytes",
+            "backup_read_bytes_per_second",
+            "backup_write_bytes_per_second",
+            "backup_deadline_ms",
+            "backup_burst_bytes",
+        ] {
+            if !saved.contains_key(field) {
+                saved.insert(field.to_string(), configured[field].clone());
+            }
+        }
+    }
+    if matches!(version, Some(2 | 3))
+        && !value
+            .get("request_tails")
+            .is_some_and(serde_json::Value::is_object)
+    {
+        return Err(ClawError::Config(
+            "storage ledger is missing request tails".to_string(),
+        ));
+    }
+    let ledger: Ledger = serde_json::from_value(value)
+        .map_err(|error| ClawError::Serialization(format!("invalid storage ledger: {error}")))?;
+    let mut allocation_ids = BTreeSet::new();
+    let mut entries = ledger
+        .reservations
+        .len()
+        .saturating_add(ledger.request_tails.len());
+    for (trace_id, tail) in &ledger.request_tails {
+        if !valid_identity(trace_id) {
+            return Err(ClawError::Config("invalid request tail owner".to_string()));
+        }
+        entries = entries.saturating_add(tail.in_flight.len());
+        for (id, allocation) in &tail.in_flight {
+            if !valid_identity(id)
+                || !allocation_ids.insert(id.clone())
+                || if allocation.initial {
+                    !tail_is_empty(allocation.tail) || !valid_initial_demands(&allocation.demands)
+                } else {
+                    tail_is_empty(allocation.tail) || !valid_non_wal_demands(&allocation.demands)
+                }
+            {
+                return Err(ClawError::Config(
+                    "invalid in-flight request tail".to_string(),
+                ));
+            }
+        }
+    }
+    if !matches!(ledger.version, 1..=3)
+        || (ledger.version == 1
+            && (!ledger.request_tails.is_empty()
+                || !ledger.wal_issued.is_empty()
+                || !ledger.request_wal_owners.is_empty()))
+        || ledger
+            .wal_issued
+            .iter()
+            .any(|id| !ledger.reservations.contains_key(id))
+        || ledger.request_wal_owners.iter().any(|(id, trace)| {
+            !ledger.reservations.contains_key(id)
+                || !valid_identity(trace)
+                || !ledger.request_tails.contains_key(trace)
+        })
+        || entries > MAX_RESERVATIONS
+    {
+        return Err(ClawError::Config(
+            "storage ledger does not match this data layout".to_string(),
+        ));
+    }
+    Ok(ledger)
+}
+
+/// Convert only an isolated candidate ledger; normal startup never upgrades old state.
+pub(crate) fn migrate_candidate_ledger(
+    candidate_root: &Path,
+    original_root: &Path,
+    candidate_memory: &Path,
+    candidate_graph: &Path,
+    candidate_logs: &Path,
+    limits: StorageLimits,
+) -> Result<(), ClawError> {
+    let layout = StorageLayout {
+        root: canonical_directory(candidate_root)?,
+        memory: canonical_database(candidate_memory)?,
+        graph: canonical_database(candidate_graph)?,
+        memory_backups: canonical_directory(&candidate_root.join("memory-backups"))?,
+        graph_backups: canonical_directory(&candidate_root.join("backups"))?,
+        logs: canonical_directory(candidate_logs)?,
+        limits,
+    };
+    let mut ledger = decode_storage_ledger(&layout)?;
+    if ledger.layout.root != original_root {
+        return Err(ClawError::Config(
+            "candidate ledger belongs to a different original data root".into(),
+        ));
+    }
+    ledger.layout.limits.validate().map_err(ClawError::Config)?;
+    if ledger.layout.limits != limits {
+        return Err(ClawError::Config(
+            "migration must preserve the original storage limits".into(),
+        ));
+    }
+    ledger.version = 3;
+    ledger.layout = layout;
+    let encoded =
+        serde_json::to_vec(&ledger).map_err(|error| ClawError::Serialization(error.to_string()))?;
+    if encoded.len() as u64 > MAX_LEDGER_BYTES {
+        return Err(ClawError::ResourceLimit(
+            "migrated ledger exceeds its byte limit".into(),
+        ));
+    }
+    let destination = candidate_root.join(".claw-storage-ledger.json");
+    let temporary = candidate_root.join(".claw-storage-ledger.migrating");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| ClawError::Io(error.to_string()))?;
+    file.write_all(&encoded)
+        .and_then(|_| file.sync_all())
+        .map_err(|error| ClawError::Io(error.to_string()))?;
+    drop(file);
+    fs::rename(temporary, destination).map_err(|error| ClawError::Io(error.to_string()))?;
+    #[cfg(unix)]
+    File::open(candidate_root)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| ClawError::Io(error.to_string()))?;
+    Ok(())
+}
+
+pub(crate) fn original_ledger_paths(
+    root: &Path,
+    limits: StorageLimits,
+) -> Result<(PathBuf, PathBuf, PathBuf), ClawError> {
+    let placeholder = StorageLayout {
+        root: root.into(),
+        memory: PathBuf::new(),
+        graph: PathBuf::new(),
+        memory_backups: PathBuf::new(),
+        graph_backups: PathBuf::new(),
+        logs: PathBuf::new(),
+        limits,
+    };
+    let ledger = decode_storage_ledger(&placeholder)?;
+    if ledger.layout.root != root || ledger.layout.memory == ledger.layout.graph {
+        return Err(ClawError::Config(
+            "invalid original migration layout".into(),
+        ));
+    }
+    Ok((
+        ledger.layout.memory,
+        ledger.layout.graph,
+        ledger.layout.logs,
+    ))
 }
 
 fn valid_identity(id: &str) -> bool {
@@ -1394,7 +1735,7 @@ fn tail_is_empty(tail: RequestWalTail) -> bool {
 }
 
 fn valid_demands(demands: &[StorageDemand]) -> bool {
-    demands.len() <= 6 && demands.iter().all(|demand| demand.bytes > 0)
+    demands.len() <= 7 && demands.iter().all(|demand| demand.bytes > 0)
 }
 
 fn valid_non_wal_demands(demands: &[StorageDemand]) -> bool {
@@ -1556,6 +1897,7 @@ fn class_index(class: StorageClass) -> usize {
         StorageClass::GraphWalRecovery => 3,
         StorageClass::BackupsAndTemporary => 4,
         StorageClass::LogsAndAudit => 5,
+        StorageClass::MediaFiles => 6,
     }
 }
 
@@ -1604,6 +1946,7 @@ impl StorageLimiter for StorageBudget {
             kind: ReservationKind::Ordinary(id),
             finished: false,
             wal_expected: None,
+            ready_allocation: None,
         }))
     }
 
@@ -1624,7 +1967,41 @@ impl StorageLimiter for StorageBudget {
             kind: ReservationKind::Ordinary(id),
             finished: false,
             wal_expected: None,
+            ready_allocation: None,
         }))
+    }
+
+    async fn reserve_wal_write(
+        &self,
+        scope: WalWriteScope,
+        demands: &[StorageDemand],
+    ) -> Result<Box<dyn StorageReservation>, ClawError> {
+        let budget = self.clone();
+        let demands = demands.to_vec();
+        let reservation =
+            tokio::task::spawn_blocking(move || budget.reserve_wal_write_sync(scope, &demands))
+                .await
+                .map_err(|error| {
+                    ClawError::Io(format!("WAL reservation worker failed: {error}"))
+                })??;
+        Ok(Box::new(reservation))
+    }
+
+    async fn replenish_request_tail_and_wal(
+        &self,
+        trace_id: &str,
+        tail: RequestWalTail,
+        demands: &[StorageDemand],
+    ) -> Result<Option<Box<dyn StorageReservation>>, ClawError> {
+        let budget = self.clone();
+        let trace_id = trace_id.to_string();
+        let demands = demands.to_vec();
+        let reservation = tokio::task::spawn_blocking(move || {
+            budget.replenish_request_tail_and_wal_sync(&trace_id, tail, &demands)
+        })
+        .await
+        .map_err(|error| ClawError::Io(format!("WAL reservation worker failed: {error}")))??;
+        Ok(reservation.map(|reservation| Box::new(reservation) as Box<dyn StorageReservation>))
     }
 
     fn reserve_request_write_blocking(
@@ -1638,6 +2015,7 @@ impl StorageLimiter for StorageBudget {
             kind: ReservationKind::Ordinary(id),
             finished: false,
             wal_expected: None,
+            ready_allocation: None,
         }))
     }
 
@@ -1661,6 +2039,7 @@ impl StorageLimiter for StorageBudget {
             kind: ReservationKind::Ordinary(id),
             finished: false,
             wal_expected: None,
+            ready_allocation: None,
         }))
     }
 
@@ -1703,6 +2082,7 @@ impl StorageLimiter for StorageBudget {
             },
             finished: false,
             wal_expected: None,
+            ready_allocation: None,
         }))
     }
 
@@ -1738,7 +2118,9 @@ impl StorageLimiter for StorageBudget {
         let worker_trace = trace_id.clone();
         let demands = demands.to_vec();
         let allocation_id = tokio::task::spawn_blocking(move || {
-            worker.consume_tail_sync(&worker_trace, tail, top_up, &demands)
+            worker
+                .consume_tail_sync(&worker_trace, tail, Some(top_up), &demands)
+                .and_then(|id| id.ok_or_else(|| ClawError::NotFound("request tail".to_string())))
         })
         .await
         .map_err(|error| ClawError::Io(format!("storage tail worker failed: {error}")))??;
@@ -1750,6 +2132,37 @@ impl StorageLimiter for StorageBudget {
             },
             finished: false,
             wal_expected: None,
+            ready_allocation: None,
+        }))
+    }
+
+    async fn replenish_request_tail_and_write(
+        &self,
+        trace_id: &str,
+        tail: RequestWalTail,
+        demands: &[StorageDemand],
+    ) -> Result<Option<Box<dyn StorageReservation>>, ClawError> {
+        let budget = Arc::new(self.clone());
+        let worker = Arc::clone(&budget);
+        let trace_id = trace_id.to_string();
+        let worker_trace = trace_id.clone();
+        let demands = demands.to_vec();
+        let allocation_id = tokio::task::spawn_blocking(move || {
+            worker.consume_tail_sync(&worker_trace, tail, None, &demands)
+        })
+        .await
+        .map_err(|error| ClawError::Io(format!("storage tail worker failed: {error}")))??;
+        Ok(allocation_id.map(|allocation_id| {
+            Box::new(Reservation {
+                budget,
+                kind: ReservationKind::Tail {
+                    trace_id,
+                    allocation_id,
+                },
+                finished: false,
+                wal_expected: None,
+                ready_allocation: None,
+            }) as Box<dyn StorageReservation>
         }))
     }
 
@@ -1782,7 +2195,9 @@ impl StorageLimiter for StorageBudget {
         top_up: RequestWalTail,
         demands: &[StorageDemand],
     ) -> Result<Box<dyn StorageReservation>, ClawError> {
-        let allocation_id = self.consume_tail_sync(trace_id, tail, top_up, demands)?;
+        let allocation_id = self
+            .consume_tail_sync(trace_id, tail, Some(top_up), demands)?
+            .ok_or_else(|| ClawError::NotFound("request tail".to_string()))?;
         Ok(Box::new(Reservation {
             budget: Arc::new(self.clone()),
             kind: ReservationKind::Tail {
@@ -1791,6 +2206,7 @@ impl StorageLimiter for StorageBudget {
             },
             finished: false,
             wal_expected: None,
+            ready_allocation: None,
         }))
     }
 
@@ -1926,6 +2342,9 @@ impl StorageReservation for Reservation {
 
     async fn wal_allocation(&mut self) -> Result<WalAllocation, ClawError> {
         self.ensure_can_issue()?;
+        if let Some(allocation) = self.ready_allocation.take() {
+            return Ok(self.remember_allocation(allocation));
+        }
         let budget = Arc::clone(&self.budget);
         let kind = self.kind.clone();
         let allocation =
@@ -1939,6 +2358,9 @@ impl StorageReservation for Reservation {
 
     fn wal_allocation_blocking(&mut self) -> Result<WalAllocation, ClawError> {
         self.ensure_can_issue()?;
+        if let Some(allocation) = self.ready_allocation.take() {
+            return Ok(self.remember_allocation(allocation));
+        }
         let allocation = self.budget.issue_wal_allocation_sync(&self.kind)?;
         Ok(self.remember_allocation(allocation))
     }
@@ -2077,6 +2499,53 @@ impl Reservation {
     }
 }
 
+fn validate_storage_reservation(
+    demands: &[StorageDemand],
+    request_trace_id: Option<&str>,
+) -> Result<(), ClawError> {
+    if !valid_demands(demands) || demands.is_empty() {
+        return Err(ClawError::Config("invalid storage reservation".to_string()));
+    }
+    if let Some(trace_id) = request_trace_id {
+        if !valid_identity(trace_id) || !valid_initial_demands(demands) {
+            return Err(ClawError::Config(
+                "invalid ordinary request reservation".to_string(),
+            ));
+        }
+        wal_from_demands(demands)?;
+    }
+    Ok(())
+}
+
+fn validate_initial_tail(
+    trace_id: &str,
+    tail: RequestWalTail,
+    demands: Option<&[StorageDemand]>,
+) -> Result<(), ClawError> {
+    if !valid_identity(trace_id)
+        || tail_is_empty(tail)
+        || demands.is_some_and(|items| !valid_initial_demands(items))
+    {
+        return Err(ClawError::Config(
+            "invalid request tail reservation".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tail_consumption(
+    trace_id: &str,
+    tail: RequestWalTail,
+    demands: &[StorageDemand],
+) -> Result<(), ClawError> {
+    if !valid_identity(trace_id) || tail_is_empty(tail) || !valid_non_wal_demands(demands) {
+        return Err(ClawError::Config(
+            "invalid request tail consumption".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn finish_reservation(
     budget: &StorageBudget,
     kind: &ReservationKind,
@@ -2139,6 +2608,652 @@ mod tests {
         )
         .unwrap();
         (directory, budget, memory)
+    }
+
+    fn fused_memory_demands() -> [StorageDemand; 2] {
+        [
+            StorageDemand {
+                class: StorageClass::MemoryDatabase,
+                bytes: 128 * 1024,
+            },
+            StorageDemand {
+                class: StorageClass::MemoryWal,
+                bytes: 256 * 1024,
+            },
+        ]
+    }
+
+    fn fused_ledger_preimage(path: &Path) -> Option<Vec<u8>> {
+        match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("cannot inspect ledger preimage: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fused_wal_independent_handoff_is_durable_and_single_use() {
+        let (directory, budget, _) = fixture();
+        let mut reserved = budget
+            .reserve_wal_write(WalWriteScope::Independent, &fused_memory_demands())
+            .await
+            .unwrap();
+        let counts = budget.status().await.unwrap().reservation_records.unwrap();
+        assert_eq!(
+            counts.ordinary_wal_writes, 1,
+            "WAL issuance must be durable before handoff"
+        );
+        let ledger = directory.path().join(".claw-storage-ledger.json");
+        let published = fs::read(&ledger).unwrap();
+        assert!(
+            reserved.release().await.is_err(),
+            "issued WAL requires a real receipt"
+        );
+        let allocation = reserved.wal_allocation().await.unwrap();
+        assert_eq!(allocation.database(), WalDatabase::Memory);
+        assert_eq!(allocation.request_trace_id(), None);
+        assert_eq!(
+            fs::read(&ledger).unwrap(),
+            published,
+            "handoff must not publish again"
+        );
+        assert!(reserved.wal_allocation().await.is_err());
+        let grant = claw_memory::sqlite_vfs::WalGrant::new(allocation).unwrap();
+        grant.finish_unbound().unwrap();
+        let receipts = grant.take_receipts().unwrap();
+        assert_eq!(receipts.receipts.len(), 1);
+        reserved
+            .release_with_wal_receipt(&receipts.receipts[0])
+            .await
+            .unwrap();
+        assert_eq!(budget.status().await.unwrap().reservations, 0);
+    }
+
+    #[tokio::test]
+    async fn fused_wal_initial_and_request_writes_keep_owner_and_future_tail() {
+        let (directory, budget, _) = fixture();
+        let tail = RequestWalTail {
+            memory_bytes: 100_000,
+            graph_bytes: 100_000,
+        };
+        let mut initial = budget
+            .reserve_wal_write(
+                WalWriteScope::InitialRequest {
+                    trace_id: "original".to_string(),
+                    tail,
+                },
+                &fused_memory_demands(),
+            )
+            .await
+            .unwrap();
+        let status = budget
+            .request_tail_status("original")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.in_flight[0].receipt_required);
+        assert_eq!(status.remaining, tail);
+        let ledger = directory.path().join(".claw-storage-ledger.json");
+        let published = fs::read(&ledger).unwrap();
+        let allocation = initial.wal_allocation_blocking().unwrap();
+        assert_eq!(allocation.request_trace_id(), Some("original"));
+        assert_eq!(fs::read(&ledger).unwrap(), published);
+        let grant = claw_memory::sqlite_vfs::WalGrant::new(allocation).unwrap();
+        grant.finish_unbound().unwrap();
+        let receipt = grant.take_receipts().unwrap();
+        initial
+            .release_with_wal_receipt(&receipt.receipts[0])
+            .await
+            .unwrap();
+        assert_eq!(
+            budget
+                .request_tail_status("original")
+                .await
+                .unwrap()
+                .unwrap()
+                .remaining,
+            tail
+        );
+        let mut ordinary = budget
+            .reserve_wal_write(
+                WalWriteScope::Request {
+                    trace_id: "original".to_string(),
+                },
+                &fused_memory_demands(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            budget
+                .status()
+                .await
+                .unwrap()
+                .reservation_records
+                .unwrap()
+                .ordinary_wal_writes,
+            1
+        );
+        let allocation = ordinary.wal_allocation().await.unwrap();
+        assert_eq!(allocation.request_trace_id(), Some("original"));
+        let grant = claw_memory::sqlite_vfs::WalGrant::new(allocation).unwrap();
+        grant.finish_unbound().unwrap();
+        let receipt = grant.take_receipts().unwrap();
+        ordinary
+            .release_with_wal_receipt(&receipt.receipts[0])
+            .await
+            .unwrap();
+        budget.release_request_tail("original").await.unwrap();
+        assert_eq!(budget.status().await.unwrap().reservations, 0);
+    }
+
+    #[tokio::test]
+    async fn fused_wal_replenishment_does_not_recreate_retired_requests() {
+        let (directory, budget, _) = fixture();
+        let ledger = directory.path().join(".claw-storage-ledger.json");
+        let tail = RequestWalTail {
+            memory_bytes: 200_000,
+            graph_bytes: 0,
+        };
+        let original = fused_ledger_preimage(&ledger);
+        assert!(
+            budget
+                .replenish_request_tail_and_wal("retired", tail, &[])
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fused_ledger_preimage(&ledger), original);
+        budget.reserve_request_tail("active", tail).await.unwrap();
+        let mut writer = budget
+            .replenish_request_tail_and_wal("active", tail, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        let status = budget.request_tail_status("active").await.unwrap().unwrap();
+        assert_eq!(status.in_flight.len(), 1);
+        assert!(status.in_flight[0].receipt_required);
+        let published = fs::read(&ledger).unwrap();
+        let allocation = writer.wal_allocation().await.unwrap();
+        assert_eq!(allocation.request_trace_id(), Some("active"));
+        assert_eq!(fs::read(&ledger).unwrap(), published);
+        budget
+            .settle_request_tail_without_acknowledgment("active")
+            .await
+            .unwrap();
+        assert!(
+            budget
+                .request_tail_status("active")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let grant = claw_memory::sqlite_vfs::WalGrant::new(allocation).unwrap();
+        grant.finish_unbound().unwrap();
+        let receipt = grant.take_receipts().unwrap();
+        writer
+            .release_with_wal_receipt(&receipt.receipts[0])
+            .await
+            .unwrap();
+        assert!(
+            budget
+                .request_tail_status("active")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(budget.status().await.unwrap().reservations, 0);
+    }
+
+    #[tokio::test]
+    async fn fused_wal_rejects_invalid_demands_owner_and_capacity_before_publication() {
+        let (directory, budget, _) = fixture();
+        let ledger = directory.path().join(".claw-storage-ledger.json");
+        let original = fused_ledger_preimage(&ledger);
+        for demands in [
+            vec![StorageDemand {
+                class: StorageClass::MemoryDatabase,
+                bytes: 1,
+            }],
+            vec![
+                StorageDemand {
+                    class: StorageClass::MemoryWal,
+                    bytes: 1,
+                },
+                StorageDemand {
+                    class: StorageClass::GraphWal,
+                    bytes: 1,
+                },
+            ],
+            vec![StorageDemand {
+                class: StorageClass::MemoryWal,
+                bytes: u64::MAX,
+            }],
+        ] {
+            assert!(
+                budget
+                    .reserve_wal_write(WalWriteScope::Independent, &demands)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fused_ledger_preimage(&ledger), original);
+        }
+        assert!(
+            budget
+                .reserve_wal_write(
+                    WalWriteScope::Request {
+                        trace_id: "missing-owner".to_string(),
+                    },
+                    &fused_memory_demands()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(fused_ledger_preimage(&ledger), original);
+        assert_eq!(budget.status().await.unwrap().reservations, 0);
+        // The original reservation-only contract remains usable without a VFS grant.
+        let mut plain = budget
+            .reserve(&[StorageDemand {
+                class: StorageClass::MemoryDatabase,
+                bytes: 1,
+            }])
+            .await
+            .unwrap();
+        plain.release().await.unwrap();
+        assert_eq!(budget.status().await.unwrap().reservations, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fused_wal_publication_survives_waiter_cancellation() {
+        let (_directory, budget, memory) = fixture();
+        let (published, received) = std::sync::mpsc::channel();
+        let (resume, continued) = std::sync::mpsc::channel();
+        *budget.wal_write_after_publish.lock().unwrap() = Some(WalWritePublishBarrier {
+            published,
+            resume: continued,
+        });
+        let worker = Arc::clone(&budget);
+        let waiter = tokio::spawn(async move {
+            worker
+                .reserve_wal_write(
+                    WalWriteScope::InitialRequest {
+                        trace_id: "cancelled".to_string(),
+                        tail: RequestWalTail {
+                            memory_bytes: 100_000,
+                            graph_bytes: 0,
+                        },
+                    },
+                    &fused_memory_demands(),
+                )
+                .await
+        });
+        let observed = received.recv_timeout(std::time::Duration::from_secs(5));
+        waiter.abort();
+        let cancelled = waiter.await;
+        resume.send(()).unwrap();
+        observed.unwrap();
+        assert!(matches!(cancelled, Err(error) if error.is_cancelled()));
+        let status = budget
+            .request_tail_status("cancelled")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.in_flight.len(), 1);
+        assert!(status.in_flight[0].receipt_required);
+        assert!(budget.release_request_tail("cancelled").await.is_err());
+        assert_eq!(
+            fs::metadata(memory).unwrap().len(),
+            0,
+            "cancelled caller must not start SQLite"
+        );
+    }
+
+    #[tokio::test]
+    async fn fused_wal_grant_rejects_wrong_database_and_owner_without_releasing_evidence() {
+        let (_directory, budget, _) = fixture();
+        budget
+            .reserve_request_tail(
+                "owner",
+                RequestWalTail {
+                    memory_bytes: 100_000,
+                    graph_bytes: 0,
+                },
+            )
+            .await
+            .unwrap();
+        for (database, owner) in [
+            (WalDatabase::Graph, Some("owner")),
+            (WalDatabase::Memory, Some("other")),
+        ] {
+            let guard = budget
+                .reserve_wal_write(
+                    WalWriteScope::Request {
+                        trace_id: "owner".to_string(),
+                    },
+                    &fused_memory_demands(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                claw_memory::sqlite::ManagedWalReservation::new(guard, database, owner)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            budget
+                .status()
+                .await
+                .unwrap()
+                .reservation_records
+                .unwrap()
+                .ordinary_wal_writes,
+            2
+        );
+        assert!(budget.release_request_tail("owner").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn fused_wal_settles_real_sqlite_transaction_and_keeps_unknown_io_reserved() {
+        use claw_memory::sqlite::{ManagedWalOutcome, ManagedWalReservation};
+        use sqlx::{Connection, sqlite::SqliteConnectOptions};
+        let (_directory, budget, memory) = fixture();
+        let vfs = claw_memory::sqlite_vfs::WalVfsDatabase::register(
+            &memory,
+            WalDatabase::Memory,
+            budget.layout.limits.wal_per_database_hard_bytes,
+        )
+        .unwrap();
+        let guard = budget
+            .reserve_wal_write(WalWriteScope::Independent, &fused_memory_demands())
+            .await
+            .unwrap();
+        let mut reserved = ManagedWalReservation::new(guard, WalDatabase::Memory, None)
+            .await
+            .unwrap();
+        let (options, bootstrap) = vfs
+            .bootstrap_options(
+                SqliteConnectOptions::new()
+                    .filename(&memory)
+                    .create_if_missing(true),
+                reserved.grant(),
+            )
+            .unwrap();
+        let mut connection = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA journal_mode=WAL")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("CREATE TABLE fused_test (value TEXT)")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO fused_test VALUES ('actual')")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        let wal_path = memory.with_file_name("memory.db-wal");
+        assert!(fs::metadata(&wal_path).unwrap().len() > 0);
+        vfs.unbind(&mut connection, reserved.grant()).await.unwrap();
+        reserved.settle(ManagedWalOutcome::Committed).await.unwrap();
+        assert_eq!(budget.status().await.unwrap().reservations, 0);
+        let value: String = sqlx::query_scalar("SELECT value FROM fused_test")
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(value, "actual");
+        drop(bootstrap);
+        connection.close().await.unwrap();
+        // An unknown writer never produces a receipt and cannot free its promise.
+        let mut unknown = budget
+            .reserve_wal_write(WalWriteScope::Independent, &fused_memory_demands())
+            .await
+            .unwrap();
+        drop(unknown.wal_allocation().await.unwrap());
+        assert!(unknown.commit().await.is_err());
+        assert!(unknown.release().await.is_err());
+        assert_eq!(
+            budget
+                .status()
+                .await
+                .unwrap()
+                .reservation_records
+                .unwrap()
+                .ordinary_wal_writes,
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fused_wal_process_kill_keeps_issued_recovery_boundary() {
+        const CHILD_ROOT: &str = "CLAW_FUSED_WAL_KILL_TEST_ROOT";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = PathBuf::from(root);
+            let budget = StorageBudget::new(
+                &root,
+                &root.join("memory.db"),
+                &root.join("graph.db"),
+                &root.join("memory-backups"),
+                &root.join("graph-backups"),
+                &root.join("logs"),
+                limits(),
+            )
+            .unwrap();
+            let _reservation = budget
+                .reserve_wal_write_sync(
+                    WalWriteScope::InitialRequest {
+                        trace_id: "killed".to_string(),
+                        tail: RequestWalTail {
+                            memory_bytes: 100_000,
+                            graph_bytes: 0,
+                        },
+                    },
+                    &fused_memory_demands(),
+                )
+                .unwrap();
+            let mut marker = File::create(root.join("wal-published.marker")).unwrap();
+            marker.write_all(b"published").unwrap();
+            marker.sync_all().unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        let (directory, budget, _) = fixture();
+        let layout = budget.layout.clone();
+        drop(budget);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage_budget::tests::fused_wal_process_kill_keeps_issued_recovery_boundary",
+            ])
+            .env(CHILD_ROOT, directory.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        while !directory.path().join("wal-published.marker").exists()
+            && started.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let published = directory.path().join("wal-published.marker").exists();
+        let killed = child.kill();
+        let exited = child.wait();
+        assert!(published, "child never reached the durable boundary");
+        killed.unwrap();
+        assert!(!exited.unwrap().success());
+        let reopened = StorageBudget::new(
+            &layout.root,
+            &layout.memory,
+            &layout.graph,
+            &layout.memory_backups,
+            &layout.graph_backups,
+            &layout.logs,
+            layout.limits,
+        )
+        .unwrap();
+        let current = reopened
+            .request_tail_status("killed")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.in_flight.len(), 1);
+        assert!(current.in_flight[0].receipt_required);
+        assert!(current.in_flight[0].recovery_eligible);
+        assert!(
+            reopened
+                .recover_request_tail_step(
+                    "killed",
+                    &current.in_flight[0].allocation_id,
+                    RequestWalTailOutcome::RolledBack
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            reopened
+                .request_tail_status("killed")
+                .await
+                .unwrap()
+                .unwrap(),
+            current
+        );
+    }
+
+    #[tokio::test]
+    async fn exclusive_restart_retires_local_backups_and_preserves_recovery_records() {
+        let (_directory, budget, _) = fixture();
+        let layout = budget.layout.clone();
+        let local = budget
+            .reserve_sync(
+                &[StorageDemand {
+                    class: StorageClass::BackupsAndTemporary,
+                    bytes: 8192,
+                }],
+                None,
+            )
+            .unwrap();
+        let partial = layout.graph_backups.join("interrupted.sqlite3");
+        fs::write(&partial, vec![0_u8; 4096]).unwrap();
+        for class in [
+            StorageClass::MemoryDatabase,
+            StorageClass::GraphDatabase,
+            StorageClass::MediaFiles,
+            StorageClass::LogsAndAudit,
+        ] {
+            budget
+                .reserve_sync(&[StorageDemand { class, bytes: 128 }], None)
+                .unwrap();
+        }
+        budget
+            .reserve_sync(
+                &[
+                    StorageDemand {
+                        class: StorageClass::BackupsAndTemporary,
+                        bytes: 128,
+                    },
+                    StorageDemand {
+                        class: StorageClass::MediaFiles,
+                        bytes: 128,
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+        budget
+            .reserve_request_tail(
+                "protected-trace",
+                RequestWalTail {
+                    memory_bytes: 8192,
+                    graph_bytes: 8192,
+                },
+            )
+            .await
+            .unwrap();
+        let wal = budget
+            .reserve_sync(
+                &[StorageDemand {
+                    class: StorageClass::MemoryWal,
+                    bytes: 128,
+                }],
+                Some("protected-trace"),
+            )
+            .unwrap();
+        budget
+            .issue_wal_allocation_sync(&ReservationKind::Ordinary(wal))
+            .unwrap();
+        let mut expected = budget.read_current_ledger().unwrap();
+        expected.reservations.remove(&local).unwrap();
+        let expected = serde_json::to_value(expected).unwrap();
+        drop(budget);
+        for _ in 0..2 {
+            let reopened = StorageBudget::new(
+                &layout.root,
+                &layout.memory,
+                &layout.graph,
+                &layout.memory_backups,
+                &layout.graph_backups,
+                &layout.logs,
+                layout.limits,
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(reopened.read_current_ledger().unwrap()).unwrap(),
+                expected
+            );
+            let status = reopened.status().await.unwrap();
+            assert_eq!(
+                status.backup_temp_bytes, 4096,
+                "partial files remain accounted"
+            );
+            assert_eq!(status.reservation_records.unwrap().ordinary_reservations, 6);
+            assert_eq!(fs::metadata(&partial).unwrap().len(), 4096);
+            drop(reopened);
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_restart_keeps_live_local_backup_reservation() {
+        let (_directory, budget, _) = fixture();
+        let layout = budget.layout.clone();
+        let local = budget
+            .reserve_sync(
+                &[StorageDemand {
+                    class: StorageClass::BackupsAndTemporary,
+                    bytes: 8192,
+                }],
+                None,
+            )
+            .unwrap();
+        let ledger_path = layout.root.join(".claw-storage-ledger.json");
+        let before = fs::read(&ledger_path).unwrap();
+        let shared = StorageBudget::new(
+            &layout.root,
+            &layout.memory,
+            &layout.graph,
+            &layout.memory_backups,
+            &layout.graph_backups,
+            &layout.logs,
+            layout.limits,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&ledger_path).unwrap(), before);
+        assert_eq!(
+            shared
+                .status()
+                .await
+                .unwrap()
+                .reservation_records
+                .unwrap()
+                .ordinary_reservations,
+            1
+        );
+        budget.finish_sync(&local, None).unwrap();
+        assert_eq!(shared.status().await.unwrap().reservations, 0);
     }
 
     #[test]
@@ -2466,6 +3581,7 @@ mod tests {
             accounting: Arc::clone(&budget.accounting),
             recoverable: Arc::clone(&budget.recoverable),
             scan_remove_after_enumeration: Arc::clone(&budget.scan_remove_after_enumeration),
+            wal_write_after_publish: Arc::clone(&budget.wal_write_after_publish),
         };
         assert!(matches!(
             other_process.reserve(&demand(100_000)).await,
@@ -2617,6 +3733,206 @@ mod tests {
             Err(ClawError::ResourceLimit(_))
         ));
         asynchronous.release().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reservation_record_capacity_preserves_live_owners_and_recovers_after_release() {
+        let (directory, budget, _) = fixture();
+        let tail = RequestWalTail {
+            memory_bytes: 8192,
+            graph_bytes: 8192,
+        };
+        budget
+            .reserve_request_tail("protected-trace", tail)
+            .await
+            .unwrap();
+        let mut writer = budget
+            .consume_request_tail(
+                "protected-trace",
+                RequestWalTail {
+                    memory_bytes: 1,
+                    graph_bytes: 0,
+                },
+            )
+            .await
+            .unwrap();
+        let demand = [StorageDemand {
+            class: StorageClass::LogsAndAudit,
+            bytes: 1,
+        }];
+        let mut reservations = Vec::new();
+        for _ in 0..MAX_RESERVATIONS - 2 {
+            reservations.push(budget.reserve_blocking(&demand).unwrap());
+        }
+        let status = budget.status().await.unwrap();
+        assert_eq!(status.reservations, MAX_RESERVATIONS);
+        assert!(status.reserved_bytes < limits().wal_soft_bytes);
+        let encoded = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            encoded["reservation_records"],
+            serde_json::json!({
+                "ordinary_reservations": MAX_RESERVATIONS - 2,
+                "request_tails": 1,
+                "in_flight_allocations": 1,
+                "ordinary_wal_writes": 0,
+                "allocation_wal_writes": 0,
+                "ack_pending_tails": 0,
+                "release_pending_tails": 0,
+                "capacity": MAX_RESERVATIONS,
+            }),
+        );
+        let mut legacy = encoded;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("reservation_records");
+        let legacy: StorageStatus = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.reservation_records.is_none());
+        let ledger_path = directory.path().join(".claw-storage-ledger.json");
+        let before = fs::read(&ledger_path).unwrap();
+        budget.status().await.unwrap();
+        assert_eq!(fs::read(&ledger_path).unwrap(), before);
+        assert!(matches!(
+            budget.reserve_blocking(&demand),
+            Err(ClawError::ResourceLimit(ref message))
+                if message == "storage reservation capacity is full"
+        ));
+        assert!(matches!(
+            budget.reserve_request_tail_and_write(
+                "rejected-trace",
+                tail,
+                &[StorageDemand { class: StorageClass::MemoryWal, bytes: 1 }],
+            ).await,
+            Err(ClawError::ResourceLimit(ref message))
+                if message == "storage reservation capacity is full"
+        ));
+        assert_eq!(fs::read(&ledger_path).unwrap(), before);
+        assert!(
+            budget
+                .request_tail_status("rejected-trace")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            budget
+                .request_tail_status("protected-trace")
+                .await
+                .unwrap()
+                .unwrap()
+                .in_flight
+                .len(),
+            1,
+        );
+        assert!(matches!(
+            budget.release_request_tail("protected-trace").await,
+            Err(ClawError::Busy { .. })
+        ));
+        reservations.pop().unwrap().release_blocking().unwrap();
+        let mut replacement = budget.reserve_blocking(&demand).unwrap();
+        replacement.release_blocking().unwrap();
+        writer.release().await.unwrap();
+        budget
+            .release_request_tail("protected-trace")
+            .await
+            .unwrap();
+        for mut reservation in reservations {
+            reservation.release_blocking().unwrap();
+        }
+        assert_eq!(budget.status().await.unwrap().reservations, 0);
+    }
+
+    #[tokio::test]
+    async fn terminal_tail_waits_for_last_ordinary_writer_and_preserves_ack() {
+        let mut stranded = Vec::new();
+        for ack_pending in [false, true] {
+            for blocking in [false, true] {
+                for committed in [false, true] {
+                    let (_directory, budget, _) = fixture();
+                    budget
+                        .reserve_request_tail(
+                            "terminal-trace",
+                            RequestWalTail {
+                                memory_bytes: 8192,
+                                graph_bytes: 8192,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let demand = [StorageDemand {
+                        class: StorageClass::MemoryWal,
+                        bytes: 1,
+                    }];
+                    let mut first = budget
+                        .reserve_request_write("terminal-trace", &demand)
+                        .await
+                        .unwrap();
+                    let mut last = budget
+                        .reserve_request_write("terminal-trace", &demand)
+                        .await
+                        .unwrap();
+                    let mut tail_writer = budget
+                        .consume_request_tail(
+                            "terminal-trace",
+                            RequestWalTail {
+                                memory_bytes: 0,
+                                graph_bytes: 1,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    if ack_pending {
+                        budget.settle_request_tail("terminal-trace").await.unwrap();
+                    } else {
+                        budget
+                            .settle_request_tail_without_acknowledgment("terminal-trace")
+                            .await
+                            .unwrap();
+                    }
+                    let records = budget.status().await.unwrap().reservation_records.unwrap();
+                    assert_eq!(records.ordinary_reservations, 2);
+                    assert_eq!(records.request_tails, 1);
+                    assert_eq!(records.in_flight_allocations, 1);
+                    assert_eq!(records.ack_pending_tails, usize::from(ack_pending));
+                    assert_eq!(records.release_pending_tails, usize::from(!ack_pending));
+                    tail_writer.release().await.unwrap();
+                    first.release().await.unwrap();
+                    assert!(
+                        budget
+                            .request_tail_status("terminal-trace")
+                            .await
+                            .unwrap()
+                            .is_some()
+                    );
+                    assert!(matches!(
+                        budget.release_request_tail("terminal-trace").await,
+                        Err(ClawError::Busy { .. })
+                    ));
+                    match (blocking, committed) {
+                        (true, true) => last.commit_blocking().unwrap(),
+                        (true, false) => last.release_blocking().unwrap(),
+                        (false, true) => last.commit().await.unwrap(),
+                        (false, false) => last.release().await.unwrap(),
+                    }
+                    let retained = budget
+                        .request_tail_status("terminal-trace")
+                        .await
+                        .unwrap()
+                        .is_some();
+                    if retained != ack_pending {
+                        stranded.push((ack_pending, blocking, committed));
+                    }
+                    if ack_pending {
+                        budget.release_request_tail("terminal-trace").await.unwrap();
+                        assert_eq!(budget.status().await.unwrap().reservations, 0);
+                    }
+                }
+            }
+        }
+        assert!(
+            stranded.is_empty(),
+            "unexpected terminal tail retention (ack_pending, blocking, committed): {stranded:?}"
+        );
     }
 
     #[tokio::test]
@@ -3205,6 +4521,187 @@ mod tests {
         }
         assert_eq!(reopened.status().await.unwrap().reserved_bytes, 100_000);
         assert!(reopened.request_tail_owners().await.unwrap().is_empty());
+    }
+
+    async fn recovery_tail_capacity_after_interleaved_writer(tail: RequestWalTail) {
+        let (directory, budget, _) = fixture();
+        budget.reserve_request_tail("trace", tail).await.unwrap();
+        let observed = budget.request_tail_status("trace").await.unwrap().unwrap();
+        // Hold the competing writer after the caller read its tail snapshot.
+        let mut first = budget.consume_request_tail("trace", tail).await.unwrap();
+        assert_eq!(observed.remaining, tail);
+        let before = fs::read(directory.path().join(".claw-storage-ledger.json")).unwrap();
+        assert!(matches!(
+            budget.consume_request_tail("trace", tail).await,
+            Err(ClawError::ResourceLimit(_))
+        ));
+        assert_eq!(
+            fs::read(directory.path().join(".claw-storage-ledger.json")).unwrap(),
+            before
+        );
+        let mut second = budget
+            .replenish_request_tail_and_write("trace", tail, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        let status = budget.request_tail_status("trace").await.unwrap().unwrap();
+        assert_eq!(status.remaining, RequestWalTail::default());
+        assert_eq!(status.in_flight.len(), 2);
+        for writer in [&mut first, &mut second] {
+            let allocation = writer.wal_allocation().await.unwrap();
+            assert_eq!(allocation.request_trace_id(), Some("trace"));
+            let receipt = allocation.receipt_from_vfs(0).unwrap(); // No SQLite writer started.
+            writer.release_with_wal_receipt(&receipt).await.unwrap();
+        }
+        budget.release_request_tail("trace").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_memory_tail_capacity_survives_another_writer() {
+        recovery_tail_capacity_after_interleaved_writer(RequestWalTail {
+            memory_bytes: 200_000,
+            graph_bytes: 0,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn recovery_graph_tail_capacity_survives_another_writer() {
+        recovery_tail_capacity_after_interleaved_writer(RequestWalTail {
+            memory_bytes: 0,
+            graph_bytes: 200_000,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn replenishment_does_not_recreate_retired_tails_or_accept_invalid_demands() {
+        let (directory, budget, _) = fixture();
+        let tail = RequestWalTail {
+            memory_bytes: 200_000,
+            graph_bytes: 0,
+        };
+        budget.reserve_request_tail("trace", tail).await.unwrap();
+        let ledger = directory.path().join(".claw-storage-ledger.json");
+        let before = fs::read(&ledger).unwrap();
+        for (trace, demand, items) in [
+            ("", tail, Vec::new()),
+            ("trace", RequestWalTail::default(), Vec::new()),
+            (
+                "trace",
+                tail,
+                vec![StorageDemand {
+                    class: StorageClass::MemoryWal,
+                    bytes: 1,
+                }],
+            ),
+            (
+                "trace",
+                tail,
+                vec![StorageDemand {
+                    class: StorageClass::MemoryDatabase,
+                    bytes: u64::MAX,
+                }],
+            ),
+        ] {
+            assert!(
+                budget
+                    .replenish_request_tail_and_write(trace, demand, &items)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read(&ledger).unwrap(), before);
+        }
+        budget.release_request_tail("trace").await.unwrap();
+        let before = fs::read(&ledger).unwrap();
+        assert!(
+            budget
+                .replenish_request_tail_and_write("trace", tail, &[])
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fs::read(&ledger).unwrap(), before);
+        assert!(budget.request_tail_status("trace").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn replenishment_cannot_exceed_the_existing_shared_tail_limit() {
+        const MIB: u64 = 1024 * 1024;
+        let (directory, budget, _) = fixture_with_limits(StorageLimits {
+            wal_reserve_bytes: 8 * MIB,
+            ..Default::default()
+        });
+        budget
+            .reserve_request_tail(
+                "trace",
+                RequestWalTail {
+                    memory_bytes: 6 * MIB,
+                    graph_bytes: 2 * MIB,
+                },
+            )
+            .await
+            .unwrap();
+        let mut first = budget
+            .consume_request_tail(
+                "trace",
+                RequestWalTail {
+                    memory_bytes: 6 * MIB,
+                    graph_bytes: 0,
+                },
+            )
+            .await
+            .unwrap();
+        let ledger = directory.path().join(".claw-storage-ledger.json");
+        let before = fs::read(&ledger).unwrap();
+        assert!(
+            matches!(budget.replenish_request_tail_and_write("trace", RequestWalTail { memory_bytes: MIB, graph_bytes: 0 }, &[]).await,
+            Err(ClawError::ResourceLimit(ref message)) if message.contains("dimension=request_tail_shared"))
+        );
+        assert_eq!(fs::read(&ledger).unwrap(), before);
+        first.release().await.unwrap(); // No VFS grant or SQLite writer was started.
+        budget.release_request_tail("trace").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_replenishment_preserves_each_writer_and_receipt_owner() {
+        let (_directory, budget, _) = fixture();
+        let tail = RequestWalTail {
+            memory_bytes: 0,
+            graph_bytes: 200_000,
+        };
+        budget.reserve_request_tail("trace", tail).await.unwrap();
+        let mut first = budget.consume_request_tail("trace", tail).await.unwrap();
+        let (left, right) = tokio::join!(
+            budget.replenish_request_tail_and_write("trace", tail, &[]),
+            budget.replenish_request_tail_and_write("trace", tail, &[])
+        );
+        let mut left = left.unwrap().unwrap();
+        let mut right = right.unwrap().unwrap();
+        let status = budget.request_tail_status("trace").await.unwrap().unwrap();
+        assert_eq!(status.remaining, RequestWalTail::default());
+        assert_eq!(status.in_flight.len(), 3);
+        assert_eq!(
+            status
+                .in_flight
+                .iter()
+                .map(|writer| writer.tail.graph_bytes)
+                .sum::<u64>(),
+            600_000
+        );
+        for writer in [&mut first, &mut left, &mut right] {
+            let allocation = writer.wal_allocation().await.unwrap();
+            assert_eq!(allocation.request_trace_id(), Some("trace"));
+            assert_eq!(allocation.database(), WalDatabase::Graph);
+            writer
+                .release_with_wal_receipt(&allocation.receipt_from_vfs(0).unwrap())
+                .await
+                .unwrap();
+        }
+        let status = budget.request_tail_status("trace").await.unwrap().unwrap();
+        assert!(status.in_flight.is_empty());
+        assert_eq!(status.remaining.graph_bytes, 600_000);
+        budget.release_request_tail("trace").await.unwrap();
     }
 
     #[tokio::test]
@@ -3923,20 +5420,55 @@ mod tests {
             old
         );
         drop(old_writer);
-        let reopened = StorageBudget::new(
+        assert!(
+            StorageBudget::new(
+                &layout.root,
+                &layout.memory,
+                &layout.graph,
+                &layout.memory_backups,
+                &layout.graph_backups,
+                &layout.logs,
+                layout.limits
+            )
+            .is_err(),
+            "normal startup must not migrate an old ledger"
+        );
+        let candidate = directory.path().join("candidate");
+        fs::create_dir(&candidate).unwrap();
+        for name in ["backups", "memory-backups", "logs"] {
+            fs::create_dir(candidate.join(name)).unwrap();
+        }
+        fs::copy(&layout.memory, candidate.join("memory.db")).unwrap();
+        fs::copy(&layout.graph, candidate.join("graph.db")).unwrap();
+        let candidate_ledger = candidate.join(".claw-storage-ledger.json");
+        fs::copy(&path, &candidate_ledger).unwrap();
+        migrate_candidate_ledger(
+            &candidate,
             &layout.root,
-            &layout.memory,
-            &layout.graph,
-            &layout.memory_backups,
-            &layout.graph_backups,
-            &layout.logs,
+            &candidate.join("memory.db"),
+            &candidate.join("graph.db"),
+            &candidate.join("logs"),
+            layout.limits,
+        )
+        .unwrap();
+        let reopened = StorageBudget::new(
+            &candidate,
+            &candidate.join("memory.db"),
+            &candidate.join("graph.db"),
+            &candidate.join("memory-backups"),
+            &candidate.join("backups"),
+            &candidate.join("logs"),
             layout.limits,
         )
         .unwrap();
         let migrated: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(migrated["version"], 2);
+            serde_json::from_slice(&fs::read(&candidate_ledger).unwrap()).unwrap();
+        assert_eq!(migrated["version"], 3);
         assert_eq!(migrated["reservations"], original);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap(),
+            old
+        );
         assert_eq!(reopened.status().await.unwrap().reserved_bytes, 800_000);
         assert!(matches!(
             reopened.reserve_blocking(&[StorageDemand {
@@ -3948,25 +5480,28 @@ mod tests {
         drop(reopened);
         let mut corrupt = migrated;
         corrupt.as_object_mut().unwrap().remove("request_tails");
-        fs::write(&path, serde_json::to_vec(&corrupt).unwrap()).unwrap();
+        fs::write(&candidate_ledger, serde_json::to_vec(&corrupt).unwrap()).unwrap();
         assert!(
-            StorageBudget::new(
+            migrate_candidate_ledger(
+                &candidate,
                 &layout.root,
-                &layout.memory,
-                &layout.graph,
-                &layout.memory_backups,
-                &layout.graph_backups,
-                &layout.logs,
+                &candidate.join("memory.db"),
+                &candidate.join("graph.db"),
+                &candidate.join("logs"),
                 layout.limits
             )
             .is_err()
         );
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&fs::read(candidate_ledger).unwrap())
+                .unwrap(),
             corrupt
         );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap(),
+            old
+        );
     }
-
     #[tokio::test]
     async fn stale_reservations_remain_after_the_actual_writer_exits() {
         let (_directory, budget, _) = fixture();
@@ -4057,15 +5592,20 @@ mod tests {
                 bytes: 800_000,
             }])
             .unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "storage_budget::tests::storage_writer_lifecycle_is_shared_between_processes",
             ])
             .env(CHILD_ROOT, directory.path())
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        assert!(
+            output.status.success(),
+            "child failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         drop(reservation);
     }
 
@@ -4119,19 +5659,25 @@ mod tests {
                     memory_bytes: 50_000,
                     graph_bytes: 0,
                 },
-                RequestWalTail::default(),
+                Some(RequestWalTail::default()),
                 &[],
             )
+            .unwrap()
             .unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "storage_budget::tests::request_tail_is_shared_between_processes",
             ])
             .env(CHILD_ROOT, directory.path())
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        assert!(
+            output.status.success(),
+            "child failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         budget
             .finish_tail_sync(
                 "trace",
@@ -4207,15 +5753,20 @@ mod tests {
                 },
             )
             .unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "storage_budget::tests::request_tail_shared_limit_is_enforced_between_processes",
             ])
             .env(CHILD_ROOT, directory.path())
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        assert!(
+            output.status.success(),
+            "child failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         writer.release_blocking().unwrap();
         budget.release_tail_sync("parent").unwrap();
         budget.release_tail_sync("child").unwrap();

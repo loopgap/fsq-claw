@@ -135,7 +135,7 @@ impl Provider for ProbeProvider {
             .messages
             .last()
             .filter(|message| message.role == Role::User)
-            .and_then(|message| match message.content.as_str() {
+            .and_then(|message| match message.content.text_projection().as_ref() {
                 "probe-effect-queryable" => Some(("probe_queryable", "{}")),
                 "probe-effect-unqueryable" => Some(("probe_unqueryable", "{}")),
                 "probe-read-queryable" => Some(("probe_queryable", "{\"read\":true}")),
@@ -232,6 +232,7 @@ impl Probe {
         match op {
             "start" => {
                 let request = CommandRequest {
+                    skill_invocations: None,
                     thread_id: THREAD.to_string(),
                     request_id: text(&input, "request_id")?.to_string(),
                     user_message: text(&input, "message")?.to_string(),
@@ -747,13 +748,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(ProviderState::default());
     let provider: Arc<dyn Provider> = Arc::new(ProbeProvider(Arc::clone(&state)));
     let factory = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(controller, Arc::clone(&services));
     facade.initialize().await?;
     let probe = Arc::new(Probe {

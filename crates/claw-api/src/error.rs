@@ -87,6 +87,14 @@ pub enum ClawError {
         tool_name: String,
     },
 
+    /// The original execution context cannot be proven; resume must not use a new snapshot or budget.
+    #[error("Original context recovery required: {reason} (trace: {trace_id}, run: {run_id})")]
+    ContextRecoveryRequired {
+        trace_id: String,
+        run_id: String,
+        reason: String,
+    },
+
     #[error("Not found: {0}")]
     NotFound(String),
 

@@ -98,6 +98,14 @@ fn response(status: StatusCode, data: Value) -> Response<Body> {
         hyper::header::CONTENT_TYPE,
         hyper::header::HeaderValue::from_static("application/json"),
     );
+    if status == StatusCode::TOO_MANY_REQUESTS
+        && data.get("retryable").and_then(Value::as_bool) == Some(true)
+    {
+        response.headers_mut().insert(
+            hyper::header::RETRY_AFTER,
+            hyper::header::HeaderValue::from_static("1"),
+        );
+    }
     response
 }
 
@@ -133,11 +141,17 @@ fn route(method: &Method, path: &str) -> Option<(HostOperation, String)> {
     match (method, parts.as_slice()) {
         (&Method::GET, ["", "v1", "runtime"]) => Some((HostOperation::Runtime, String::new())),
         (&Method::POST, ["", "v1", "runs"]) => Some((HostOperation::Start, String::new())),
+        (&Method::POST, ["", "v1", "skills", "preview"]) => {
+            Some((HostOperation::SkillPreview, String::new()))
+        }
         (&Method::GET, ["", "v1", "runs", id]) if valid_id(id) => {
             Some((HostOperation::Snapshot, (*id).into()))
         }
         (&Method::GET, ["", "v1", "runs", id, "events"]) if valid_id(id) => {
             Some((HostOperation::Events, (*id).into()))
+        }
+        (&Method::GET, ["", "v1", "runs", id, "diagnostics"]) if valid_id(id) => {
+            Some((HostOperation::RunDiagnostics, (*id).into()))
         }
         (&Method::POST, ["", "v1", "runs", id, action]) if valid_id(id) => {
             let op = match *action {
@@ -162,6 +176,13 @@ fn valid_body(op: HostOperation, body: &Value) -> bool {
         HostOperation::Confirm => serde_json::from_value::<HostConfirmation>(body.clone())
             .is_ok_and(|v| !v.snapshot_fingerprint.is_empty()),
         HostOperation::Cancel => serde_json::from_value::<HostCancellation>(body.clone()).is_ok(),
+        HostOperation::SkillPreview => serde_json::from_value::<claw_api::host::HostSkillPreview>(
+            body.clone(),
+        )
+        .is_ok_and(|preview| {
+            !preview.agent_id.is_empty()
+                && claw_api::skill::validate_invocations(&preview.invocations).is_ok()
+        }),
         _ => true,
     }
 }
@@ -216,7 +237,7 @@ impl Gateway {
             bail!("request frame exceeds limit");
         }
         let control = control_socket_path(&self.socket).context("无法确定控制 socket 路径")?;
-        let socket_path = if op == HostOperation::Start {
+        let socket_path = if matches!(op, HostOperation::Start | HostOperation::SkillPreview) {
             &self.socket
         } else {
             &control
@@ -339,7 +360,10 @@ impl Gateway {
             };
         let body = if matches!(
             op,
-            HostOperation::Start | HostOperation::Confirm | HostOperation::Cancel
+            HostOperation::Start
+                | HostOperation::Confirm
+                | HostOperation::Cancel
+                | HostOperation::SkillPreview
         ) {
             let result = timeout_at(
                 deadline,
@@ -352,7 +376,9 @@ impl Gateway {
                     return failure(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "invalid_request",
-                        "请求体超过字节上限，请缩小请求后重试。",
+                        &format!(
+                            "请求体超过 {HOST_REQUEST_BYTES} 字节上限，本次未提交到宿主。请缩小新请求；已受理的请求请查询原 run_id，保持原 request_id 和内容。"
+                        ),
                     );
                 }
                 Ok(Err(_)) => {
@@ -410,9 +436,11 @@ impl Gateway {
         };
         if envelope.map_or(true, |bytes| bytes.len() >= HOST_REQUEST_BYTES) {
             return failure(
-                StatusCode::BAD_REQUEST,
+                StatusCode::PAYLOAD_TOO_LARGE,
                 "invalid_request",
-                "request frame too large",
+                &format!(
+                    "请求封装后超过 {HOST_REQUEST_BYTES} 字节上限，本次未提交到宿主。请缩小新请求；已受理的请求请查询原 run_id，保持原 request_id 和内容。"
+                ),
             );
         }
         if op == HostOperation::Events {
@@ -1325,6 +1353,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retry_after_is_only_present_for_retryable_429() {
+        for (status, data, expected) in [
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"retryable": true}),
+                Some("1"),
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"retryable": false}),
+                None,
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"retryable": "true"}),
+                None,
+            ),
+            (StatusCode::TOO_MANY_REQUESTS, json!({"retryable": 1}), None),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"retryable": null}),
+                None,
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"error": {"retryable": true}}),
+                None,
+            ),
+            (StatusCode::TOO_MANY_REQUESTS, json!({}), None),
+            (StatusCode::OK, json!({"retryable": true}), None),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"retryable": true}),
+                None,
+            ),
+        ] {
+            let reply = response(status, data.clone());
+            assert_eq!(reply.status(), status);
+            assert_eq!(
+                reply
+                    .headers()
+                    .get(hyper::header::RETRY_AFTER)
+                    .map(|value| value.to_str().unwrap()),
+                expected,
+                "status={status}, data={data}"
+            );
+        }
+    }
+
+    #[test]
     fn reception_budget_includes_clock_sampling_time() {
         let clock = claw_platform::resource::BootClock {
             boot_id: "boot".into(),
@@ -1397,6 +1475,294 @@ mod tests {
         assert_eq!(reply.data["message"], "stale");
         backend.await.expect("backend task");
         std::fs::remove_file(control_path).expect("remove test socket");
+    }
+
+    #[tokio::test]
+    async fn http_oversized_body_and_envelope_return_413_before_host_io() {
+        use futures::FutureExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut rejected = Vec::new();
+        for target_bytes in [
+            HOST_REQUEST_BYTES - 1,
+            HOST_REQUEST_BYTES,
+            HOST_REQUEST_BYTES + 1,
+        ] {
+            let mut body = json!({
+                "thread_id":"size-thread", "request_id":"size-request",
+                "user_message":"", "snapshot_fingerprint":"fp",
+            });
+            let overhead = serde_json::to_vec(&body).unwrap().len();
+            body["user_message"] = json!("x".repeat(target_bytes - overhead));
+            let bytes = serde_json::to_vec(&body).unwrap();
+            assert_eq!(bytes.len(), target_bytes);
+            rejected.push(bytes);
+        }
+        // Escaping and Base64 are part of the transport cost, even when the source fits.
+        let escaped = "\n\"\\中".repeat(HOST_REQUEST_BYTES / 8);
+        assert!(escaped.len() < HOST_REQUEST_BYTES);
+        let escaped = serde_json::to_vec(&json!({"user_message": escaped})).unwrap();
+        assert!(escaped.len() > HOST_REQUEST_BYTES);
+        rejected.push(escaped);
+        let encoded = "AAAA".repeat(HOST_REQUEST_BYTES / 6);
+        assert!(2 * (encoded.len() / 4 * 3) < HOST_REQUEST_BYTES);
+        let images = serde_json::to_vec(&json!({"input_parts": [
+            {"type":"image_base64", "mime_type":"image/png", "data":encoded},
+            {"type":"image_base64", "mime_type":"image/png", "data":encoded},
+        ]}))
+        .unwrap();
+        assert!(images.len() > HOST_REQUEST_BYTES);
+        rejected.push(images);
+        let http_requests = rejected.len() * 2 + 5;
+
+        let path = std::env::temp_dir().join(format!(
+            "claw-gateway-size-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let backend = UnixListener::bind(&path).unwrap();
+        let gateway = Arc::new(Gateway {
+            socket: path.clone(),
+            principal: "trusted".into(),
+            token: "secret".into(),
+            profile: ResourceProfile::Diagnostic,
+            starts: Arc::new(Semaphore::new(HTTP_START_CONNECTIONS)),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let chunked_seen = Arc::new(AtomicUsize::new(0));
+        let server_chunked = Arc::clone(&chunked_seen);
+        let server_gateway = Arc::clone(&gateway);
+        let mut server = tokio::spawn(async move {
+            for _ in 0..http_requests {
+                let (socket, _) = listener.accept().await.unwrap();
+                let gateway = Arc::clone(&server_gateway);
+                let chunked = Arc::clone(&server_chunked);
+                http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(socket),
+                        service_fn(move |request: Request<Incoming>| {
+                            if request
+                                .headers()
+                                .get(hyper::header::TRANSFER_ENCODING)
+                                .is_some_and(|value| value == "chunked")
+                            {
+                                chunked.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Arc::clone(&gateway).handle(request)
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let mut backend_task = None;
+        let exercise = async {
+            let mut results = Vec::new();
+            for chunked in [false, true] {
+                for bytes in &rejected {
+                    let payload = if chunked {
+                        reqwest::Body::wrap_stream(futures::stream::iter(
+                            bytes
+                                .chunks(4096)
+                                .map(|chunk| Ok::<_, io::Error>(Bytes::copy_from_slice(chunk)))
+                                .collect::<Vec<_>>(),
+                        ))
+                    } else {
+                        reqwest::Body::from(bytes.clone())
+                    };
+                    let response = client
+                        .post(format!("http://{address}/v1/runs"))
+                        .bearer_auth("secret")
+                        .header(hyper::header::CONNECTION, "close")
+                        .body(payload)
+                        .send()
+                        .await?;
+                    let status = response.status();
+                    let data: Value = response.json().await?;
+                    results.push((bytes.len(), status, data));
+                    anyhow::ensure!(
+                        backend.accept().now_or_never().is_none(),
+                        "oversized request connected to host"
+                    );
+                }
+            }
+            let backend_connections = Arc::clone(&connections);
+            backend_task = Some(tokio::spawn(async move {
+                for _ in 0..7 {
+                    let (socket, _) = backend.accept().await.unwrap();
+                    backend_connections.fetch_add(1, Ordering::SeqCst);
+                    let mut reader = BufReader::new(socket);
+                    let bytes = read_frame(&mut reader, HOST_REQUEST_BYTES).await.unwrap();
+                    let request: HostRequestV2 = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(request.principal, "trusted");
+                    assert_eq!(request.op, HostOperation::Start);
+                    let reply = json!({"type":"result", "data":{
+                        "run_id":"original", "request_id":request.body["request_id"],
+                        "request_bytes":bytes.len(),
+                    }});
+                    reader
+                        .get_mut()
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+            }));
+            for chunked in [false, true] {
+                for target_bytes in [HOST_REQUEST_BYTES - 1, HOST_REQUEST_BYTES] {
+                    let mut bytes = serde_json::to_vec(&json!({
+                        "thread_id":"size-thread", "request_id":"small-request",
+                        "user_message":"bounded request", "snapshot_fingerprint":"fp",
+                    }))?;
+                    bytes.resize(target_bytes, b' ');
+                    let payload = if chunked {
+                        reqwest::Body::wrap_stream(futures::stream::iter(
+                            bytes
+                                .chunks(4096)
+                                .map(|chunk| Ok::<_, io::Error>(Bytes::copy_from_slice(chunk)))
+                                .collect::<Vec<_>>(),
+                        ))
+                    } else {
+                        reqwest::Body::from(bytes)
+                    };
+                    let response = client
+                        .post(format!("http://{address}/v1/runs"))
+                        .bearer_auth("secret")
+                        .header(hyper::header::CONNECTION, "close")
+                        .body(payload)
+                        .send()
+                        .await?;
+                    anyhow::ensure!(
+                        response.status() == StatusCode::OK,
+                        "legal padded HTTP body was rejected"
+                    );
+                    let reply: Value = response.json().await?;
+                    anyhow::ensure!(
+                        reply["request_id"] == "small-request",
+                        "request identity changed"
+                    );
+                }
+            }
+            let response = client
+                .post(format!("http://{address}/v1/runs"))
+                .bearer_auth("secret")
+                .header(hyper::header::CONNECTION, "close")
+                .json(&json!({
+                    "thread_id":"size-thread", "request_id":"small-request",
+                    "user_message":"bounded request", "snapshot_fingerprint":"fp",
+                }))
+                .send()
+                .await?;
+            anyhow::ensure!(
+                response.status() == StatusCode::OK,
+                "small request was rejected after saturation"
+            );
+            anyhow::ensure!(
+                response.json::<Value>().await?["run_id"] == "original",
+                "small reply missing"
+            );
+
+            let budget = budget_at_receipt(
+                claw_platform::resource::read_boot_clock()?,
+                Duration::ZERO,
+                ResourceProfile::Diagnostic,
+            )
+            .ok_or_else(|| anyhow::anyhow!("test reception budget unavailable"))?;
+            for frame_bytes in [
+                HOST_REQUEST_BYTES - 1,
+                HOST_REQUEST_BYTES,
+                HOST_REQUEST_BYTES + 1,
+            ] {
+                let mut body = json!({
+                    "thread_id":"size-thread", "request_id":"frame-request",
+                    "user_message":"", "snapshot_fingerprint":"fp",
+                });
+                let overhead = serde_json::to_vec(&HostRequestV2 {
+                    version: HOST_BUDGET_PROTOCOL_VERSION,
+                    principal: "trusted".into(),
+                    op: HostOperation::Start,
+                    run_id: String::new(),
+                    body: body.clone(),
+                    budget: budget.clone(),
+                })?
+                .len()
+                    + 1;
+                body["user_message"] = json!("x".repeat(frame_bytes - overhead));
+                let reply = gateway
+                    .call(
+                        HostOperation::Start,
+                        String::new(),
+                        body,
+                        Some(budget.clone()),
+                    )
+                    .await;
+                if frame_bytes > HOST_REQUEST_BYTES {
+                    let error = reply
+                        .err()
+                        .ok_or_else(|| anyhow::anyhow!("oversized frame reached host"))?;
+                    anyhow::ensure!(
+                        error.to_string().contains("request frame exceeds limit"),
+                        "wrong oversized frame error"
+                    );
+                } else {
+                    let reply = reply?;
+                    anyhow::ensure!(
+                        reply.data["request_bytes"] == frame_bytes,
+                        "complete frame cost differs"
+                    );
+                    anyhow::ensure!(
+                        reply.data["request_id"] == "frame-request",
+                        "frame identity changed"
+                    );
+                }
+            }
+            Ok::<_, anyhow::Error>(results)
+        }
+        .await;
+        let server_result = timeout(Duration::from_secs(5), &mut server).await;
+        if server_result.is_err() {
+            server.abort();
+            let _ = server.await;
+        }
+        let backend_result = if let Some(mut task) = backend_task {
+            let result = timeout(Duration::from_secs(5), &mut task).await;
+            if result.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+            Some(result)
+        } else {
+            None
+        };
+        std::fs::remove_file(path).unwrap();
+        let results =
+            exercise.expect("all transport cases should complete after worker settlement");
+        assert!(matches!(server_result, Ok(Ok(()))), "{server_result:?}");
+        assert!(
+            matches!(backend_result, Some(Ok(Ok(())))),
+            "{backend_result:?}"
+        );
+        assert_eq!(connections.load(Ordering::SeqCst), 7);
+        assert_eq!(chunked_seen.load(Ordering::SeqCst), rejected.len() + 2);
+        for (bytes, status, data) in results {
+            assert_eq!(
+                status,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body={bytes}, {data}"
+            );
+            assert_eq!(data["code"], "invalid_request");
+            assert_eq!(data["retryable"], false);
+            assert!(data["message"].as_str().unwrap().contains("262144"));
+            assert!(data["message"].as_str().unwrap().contains("未提交到宿主"));
+        }
     }
 
     #[tokio::test]
@@ -1525,6 +1891,116 @@ mod tests {
         backend_task.await.unwrap();
         server.await.unwrap();
         std::fs::remove_file(control_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn skill_preview_http_uses_authenticated_ordinary_socket_without_a_task_budget() {
+        let directory = std::env::temp_dir().join(format!(
+            "claw-preview-http-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("runtime.sock");
+        let backend = UnixListener::bind(&path).unwrap();
+        let control = UnixListener::bind(control_socket_path(&path).unwrap()).unwrap();
+        let gateway = Arc::new(Gateway {
+            socket: path,
+            principal: "trusted".into(),
+            token: "secret".into(),
+            profile: ResourceProfile::Diagnostic,
+            starts: Arc::new(Semaphore::new(HTTP_START_CONNECTIONS)),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (socket, _) = timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let gateway = gateway.clone();
+                http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(socket),
+                        service_fn(move |request| gateway.clone().handle(request)),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        async fn send(address: std::net::SocketAddr, auth: &str, body: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(format!("POST /v1/skills/preview HTTP/1.1\r\nHost: local\r\nAuthorization: {auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            let mut bytes = Vec::new();
+            timeout(Duration::from_secs(5), stream.read_to_end(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            String::from_utf8(bytes).unwrap()
+        }
+        let body =
+            r#"{"agent_id":"default-agent","invocations":[{"skill":"inspect","arguments":{}}]}"#;
+        assert!(
+            send(address, "Bearer wrong", body)
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
+        assert!(
+            send(
+                address,
+                "Bearer secret",
+                r#"{"agent_id":"default-agent","invocations":[],"force":true}"#
+            )
+            .await
+            .starts_with("HTTP/1.1 400")
+        );
+        assert!(
+            timeout(Duration::from_millis(25), backend.accept())
+                .await
+                .is_err()
+        );
+        let mut backend_task = tokio::spawn(async move {
+            let (socket, _) = timeout(Duration::from_secs(5), backend.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            let bytes = read_frame(&mut reader, HOST_REQUEST_BYTES).await.unwrap();
+            let request: HostRequest = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request.version, HOST_PROTOCOL_VERSION);
+            assert_eq!(request.op, HostOperation::SkillPreview);
+            assert_eq!(request.principal, "trusted");
+            assert!(request.run_id.is_empty());
+            assert_eq!(request.body, serde_json::from_str::<Value>(body).unwrap());
+            reader.get_mut().write_all(b"{\"type\":\"result\",\"data\":{\"plan_fingerprint\":\"fixed-plan\",\"invocations\":[]}}\n").await.unwrap();
+        });
+        let reply = send(address, "Bearer secret", body).await;
+        assert!(reply.starts_with("HTTP/1.1 200"));
+        assert!(reply.contains("fixed-plan"));
+        assert!(
+            timeout(Duration::from_millis(25), control.accept())
+                .await
+                .is_err()
+        );
+        for task in [&mut server, &mut backend_task] {
+            match timeout(Duration::from_secs(5), &mut *task).await {
+                Ok(joined) => joined.unwrap(),
+                Err(_) => {
+                    task.abort();
+                    let _ = task.await;
+                    panic!("preview test task did not finish");
+                }
+            }
+        }
+        drop(control);
+        std::fs::remove_file(directory.join("runtime.sock")).unwrap();
+        std::fs::remove_file(control_socket_path(&directory.join("runtime.sock")).unwrap())
+            .unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[tokio::test]
@@ -1771,6 +2247,11 @@ mod tests {
             .unwrap();
         assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 429"));
         assert!(String::from_utf8_lossy(&reply).contains("\"retryable\":true"));
+        assert!(
+            String::from_utf8_lossy(&reply)
+                .to_ascii_lowercase()
+                .contains("\r\nretry-after: 1\r\n")
+        );
         assert!(
             timeout(Duration::from_millis(100), ordinary_backend.accept())
                 .await
@@ -2788,6 +3269,23 @@ mod tests {
 
     #[test]
     fn routes_and_bodies() {
+        assert_eq!(
+            route(&Method::POST, "/v1/skills/preview"),
+            Some((HostOperation::SkillPreview, String::new()))
+        );
+        assert!(route(&Method::GET, "/v1/skills/preview").is_none());
+        assert!(valid_body(
+            HostOperation::SkillPreview,
+            &json!({"agent_id":"default-agent","invocations":[{"skill":"inspect","arguments":{}}]})
+        ));
+        assert!(!valid_body(
+            HostOperation::SkillPreview,
+            &json!({"agent_id":"default-agent","invocations":[]})
+        ));
+        assert!(!valid_body(
+            HostOperation::SkillPreview,
+            &json!({"agent_id":"default-agent","invocations":[{"skill":"inspect","arguments":{}}],"force":true})
+        ));
         assert_eq!(
             route(&Method::POST, "/v1/runs/r/confirm"),
             Some((HostOperation::Confirm, "r".into()))

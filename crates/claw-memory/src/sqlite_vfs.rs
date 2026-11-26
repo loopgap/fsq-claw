@@ -106,7 +106,36 @@ forward_file!(file_control, xFileControl, (operation: c_int, argument: *mut c_vo
 forward_file!(sector_size, xSectorSize, () -> c_int, 0);
 forward_file!(device_characteristics, xDeviceCharacteristics, () -> c_int, 0);
 forward_file!(shm_map, xShmMap, (page: c_int, size: c_int, extend: c_int, output: *mut *mut c_void) -> c_int, ffi::SQLITE_IOERR_SHMMAP);
-forward_file!(shm_lock, xShmLock, (offset: c_int, count: c_int, flags: c_int) -> c_int, ffi::SQLITE_IOERR_SHMLOCK);
+/// Forward a shared-memory lock without racing Windows' native lock bookkeeping.
+///
+/// # Safety
+/// SQLite must provide a live FilePrefix and valid lock arguments.
+#[doc(hidden)]
+pub unsafe extern "C" fn shm_lock(
+    file: *mut ffi::sqlite3_file,
+    offset: c_int,
+    count: c_int,
+    flags: c_int,
+) -> c_int {
+    // shortcut: serialize SQLite 3.51.3 Windows SHM bookkeeping; remove after a verified native fix.
+    #[cfg(windows)]
+    static SHM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[cfg(windows)]
+    let _guard = match SHM_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(_) => return ffi::SQLITE_IOERR_SHMLOCK,
+    };
+    // SAFETY: the delegated file and its method table remain live until close.
+    unsafe {
+        let prefix = file.cast::<FilePrefix>();
+        let delegated = ptr::addr_of!((*prefix).delegated).read();
+        let methods = ptr::addr_of!((*delegated).pMethods).read();
+        match ptr::addr_of!((*methods).xShmLock).read() {
+            Some(callback) => callback(delegated, offset, count, flags),
+            None => ffi::SQLITE_IOERR_SHMLOCK,
+        }
+    }
+}
 forward_file!(shm_barrier, xShmBarrier, () -> (), ());
 forward_file!(shm_unmap, xShmUnmap, (delete: c_int) -> c_int, ffi::SQLITE_IOERR_SHMOPEN);
 

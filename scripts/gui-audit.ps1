@@ -218,17 +218,7 @@ function Get-ReviewedAllowlist {
     # Keep the reviewed exception policy in code as well as in the tracked data
     # file. An edit that silently broadens the file must fail closed and require
     # a reviewed script/policy change.
-    $policy = @(
-        @{
-            id = "GHSA-fc5q-39xc-vjpf"
-            expires = "2026-12-18"
-            package = "picomatch"
-            note = ("picomatch ReDoS: <=4.0.7 全线上游无修复版（npm audit " +
-                "2026-11-18 实测 patched_versions=null）；12 条 HIGH 全经 " +
-                "eslint/vite/vitest 开发工具链传播，gui-audit-production 同轮 " +
-                "PASS 实证零运行时暴露；到期强制复审，上游修复即刷新锁文件并移除本条")
-        }
-    )
+    $policy = @()
     $policyById = @{}
     foreach ($entry in $policy) { $policyById[[string]$entry.id] = $entry }
 

@@ -1,5 +1,11 @@
 ---
 name: microduck-stop
+execution:
+  predicate: microduck_stop_intent_cleared
+  steps:
+    - action: microduck_motion
+      args:
+        action: { from: literal, value: stop }
 description: Submit the official Microduck stop and report the captured guard frame
 allowed_tools: [microduck_motion]
 required_capabilities: [device-write]
@@ -9,7 +15,7 @@ input_schema:
   properties:
     action:
       type: string
-  required: [action]
+      enum: [stop]
   additionalProperties: false
 contract:
   preconditions:
@@ -32,9 +38,8 @@ Call `microduck_motion` with action "stop" and no other arguments. The
 synchronous acknowledgment proves only that the velocity intent was cleared;
 the output reports `safe_state: unconfirmed`.
 
-Then complete the confirmation half-step in the same reply: call
-`microduck_motion` a second time with action "observe" and report the guard
-frame it captured (`captured_ms` and the reported state) alongside the stop
+The tool also reads a bounded fresh guard frame on the same connection. Report
+its `feedback_status`, `post_observation.captured_ms` and reported state alongside the stop
 result. If the stop reports an uncertain result, do not retry it
 automatically; report the error and let an operator decide.
 

@@ -40,13 +40,8 @@
 //! proven at the run level (cancellation aborts the parked inference and the
 //! scripted successor decision never reaches the device).
 //!
-//! Run budget: `assemble` raises `runtime.resources.run` to ten provider
-//! calls and sixty-four tool calls per run. The per-run platform default is
-//! two provider calls and twelve tool calls (`ResourceLimits::default` in
-//! claw-api budget.rs overrides the looser `RunBudget::default`), and the
-//! bounded-recovery facet needs four decisions inside one run — with the
-//! default that run would settle Failed before its third decision instead of
-//! completing.
+//! Runs retain the platform limit of two provider and twelve tool calls.
+//! Skill steps are frozen in the fixture sources rather than supplied by a model.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -57,14 +52,14 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use claw_api::budget::TaskBudget;
 use claw_api::{
-    Action, ActionKind, ChatRequest, ClawError, CommandRequest, ExecutionRequest, ExecutionState,
-    Provider, Response, RunLifecycleState, StreamChunk, Tool, ToolCompletionEvidence, ToolLimits,
-    ToolLocalWorkLifetime, ToolRecoveryCapabilities, ToolSemantics,
+    ChatRequest, ClawError, CommandRequest, Provider, Response, RunLifecycleState, StreamChunk,
+    Tool, ToolCompletionEvidence, ToolLimits, ToolLocalWorkLifetime, ToolRecoveryCapabilities,
+    ToolSemantics,
 };
 use claw_config::{Config, SkillSourceConfig};
 use claw_runtime::{
-    Agent, AgentConfig, GraphEvent, GraphOutcome, Interrupt, RunStatus, RuntimeController,
-    RuntimeFacade, RuntimeProfile, RuntimeServices, SkillModelDiscard,
+    Agent, AgentConfig, GraphEvent, GraphOutcome, RunStatus, RuntimeController, RuntimeFacade,
+    RuntimeProfile, RuntimeServices, SkillModelDiscard,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, broadcast};
@@ -72,7 +67,6 @@ use tokio::time::timeout;
 
 const THREAD: &str = "embodied-chain";
 const SETTLE_DEADLINE: Duration = Duration::from_secs(10);
-const PARK_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Tool names registered as host tools for the fake device.
 const SITREP_TOOL: &str = "sitrep_read";
@@ -135,21 +129,13 @@ struct ScriptedTurn {
 }
 
 impl ScriptedTurn {
-    fn skill_call(id: &str, skill: &str, steps: Value) -> Self {
+    fn skill_call(id: &str, skill: &str, arguments: Value) -> Self {
         Self {
             tool_calls: vec![(
                 id.to_string(),
                 "skill_run".to_string(),
-                json!({"skill": skill, "steps": steps}),
+                json!({"invocations": [{"skill": skill, "arguments": arguments}]}),
             )],
-            content: "",
-            park: false,
-        }
-    }
-
-    fn two_calls(first: (String, String, Value), second: (String, String, Value)) -> Self {
-        Self {
-            tool_calls: vec![first, second],
             content: "",
             park: false,
         }
@@ -290,6 +276,10 @@ impl Tool for SitrepTool {
         SITREP_TOOL
     }
 
+    fn physical_resource(&self) -> Option<&str> {
+        Some("test-only-embodied-device")
+    }
+
     fn description(&self) -> &str {
         "test-only read-only device verdict"
     }
@@ -306,6 +296,7 @@ impl Tool for SitrepTool {
         ToolSemantics {
             read_only: true,
             idempotent: true,
+            external_side_effect: false,
             ..ToolSemantics::default()
         }
     }
@@ -371,6 +362,10 @@ impl Tool for MotionTool {
         MOTION_TOOL
     }
 
+    fn physical_resource(&self) -> Option<&str> {
+        Some("test-only-embodied-device")
+    }
+
     fn description(&self) -> &str {
         "test-only bounded velocity intent tool; acceptance proves queueing only"
     }
@@ -389,6 +384,16 @@ impl Tool for MotionTool {
 
     fn limits(&self) -> ToolLimits {
         ToolLimits::default()
+    }
+
+    fn validate_arguments(&self, arguments: &Value) -> claw_api::Result<()> {
+        match arguments.get("action").and_then(Value::as_str) {
+            Some("move") => bounded_velocity(arguments)
+                .map(|_| ())
+                .map_err(ClawError::Execution),
+            Some("stop" | "observe") => Ok(()),
+            _ => Err(ClawError::Execution("unsupported motion action".into())),
+        }
     }
 
     fn semantics(&self) -> ToolSemantics {
@@ -426,6 +431,13 @@ impl Tool for MotionTool {
                 self.log.record("move-accepted");
                 if self.park_enabled.load(Ordering::Acquire) {
                     self.active.fetch_add(1, Ordering::AcqRel);
+                    struct ActiveIntent<'a>(&'a AtomicUsize);
+                    impl Drop for ActiveIntent<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _active = ActiveIntent(&self.active);
                     let held = self
                         .park
                         .acquire()
@@ -435,7 +447,6 @@ impl Tool for MotionTool {
                             "held until the daemon deadline".to_string()
                         })
                         .map_err(|_| ClawError::ResourceLimit("motion park closed".into()));
-                    self.active.fetch_sub(1, Ordering::AcqRel);
                     held?;
                 }
                 Ok(json!({
@@ -469,9 +480,7 @@ impl Tool for MotionTool {
     }
 }
 
-/// The protective stop, routed through the reserved safety lane
-/// (`safety_action`), recording whether it entered while the ordinary motion
-/// still held its write.
+/// An untrusted host stop declaration must never acquire the reserved lane.
 struct StopTool {
     log: Arc<CallLog>,
     motion_active: Arc<AtomicUsize>,
@@ -544,8 +553,17 @@ impl Tool for VisionTool {
     fn semantics(&self) -> ToolSemantics {
         ToolSemantics {
             read_only: true,
-            idempotent: true,
+            idempotent: false,
+            external_side_effect: false,
             ..ToolSemantics::default()
+        }
+    }
+
+    fn recovery_capabilities_for(&self, _: &Value) -> ToolRecoveryCapabilities {
+        ToolRecoveryCapabilities {
+            local_work: ToolLocalWorkLifetime::FutureOwnsWork,
+            completion: ToolCompletionEvidence::ExecutionFinished,
+            ..ToolRecoveryCapabilities::default()
         }
     }
 
@@ -628,6 +646,11 @@ name: sitrep
 description: Read and report the device health verdict (contract mirror of microduck-health)
 allowed_tools: [sitrep_read]
 require_confirmation: false
+execution:
+  steps:
+    - action: sitrep_read
+      args: {}
+  predicate: steps_finished
 contract:
   preconditions:
     required_tools: [sitrep_read]
@@ -664,12 +687,27 @@ input_schema:
       type: string
     vx:
       type: number
+      minimum: -0.25
+      maximum: 0.25
     vy:
       type: number
+      minimum: -0.25
+      maximum: 0.25
     vyaw:
       type: number
+      minimum: -0.25
+      maximum: 0.25
   required: [action, vx, vy, vyaw]
   additionalProperties: false
+execution:
+  steps:
+    - action: bounded_move
+      args:
+        action: {from: input, name: action}
+        vx: {from: input, name: vx}
+        vy: {from: input, name: vy}
+        vyaw: {from: input, name: vyaw}
+  predicate: steps_finished
 contract:
   preconditions:
     required_tools: [bounded_move]
@@ -709,6 +747,15 @@ input_schema:
       type: string
   required: [action]
   additionalProperties: false
+execution:
+  steps:
+    - action: bounded_move
+      args:
+        action: {from: literal, value: stop}
+    - action: bounded_move
+      args:
+        action: {from: literal, value: observe}
+  predicate: steps_finished
 contract:
   preconditions:
     required_tools: [bounded_move]
@@ -758,15 +805,6 @@ async fn assemble(provider: Arc<DecisionProvider>, tools: Vec<Arc<dyn Tool>>) ->
     config.workspace.temp_dir = root.join("tmp");
     config.memory.path = root.join("memory.sqlite3");
     config.agent.stream = false;
-    // The scripted chains drive real multi-decision runs — the bounded
-    // recovery facet needs four provider calls inside one run. The platform
-    // default per run is two provider calls and twelve tool calls
-    // (claw-api budget.rs `ResourceLimits::default` overrides the looser
-    // `RunBudget::default`), which would settle any recovery rehearsal as
-    // Failed before its third decision, so the assembly raises the run
-    // budget explicitly.
-    config.runtime.resources.run.max_provider_calls = 10;
-    config.runtime.resources.run.max_tool_calls = 64;
     config.extensions.skills = vec![SkillSourceConfig {
         path: skill_sources,
         required: false,
@@ -778,23 +816,33 @@ async fn assemble(provider: Arc<DecisionProvider>, tools: Vec<Arc<dyn Tool>>) ->
             .await
             .expect("embodied runtime should start"),
     );
-    // The three skill contracts must have survived the assembly cross-check:
-    // allowed tools registered, capabilities granted, contracts intact.
+    // A fixture only receives skills whose required leaf tools it actually registered.
     let loaded: Vec<String> = services
         .skills()
         .iter()
         .map(|skill| skill.id.clone())
         .collect();
-    assert_eq!(
-        loaded.len(),
-        3,
-        "all three contract-mirroring skills must load; loaded: {loaded:?}"
-    );
-    for expected in [SITREP_SKILL, MOTION_SKILL, STOP_SKILL] {
-        assert!(
-            loaded.iter().any(|id| id == expected),
-            "skill '{expected}' must be assembled into the skill executor"
+    let registered = services.kernel().tool_names();
+    for (skill, tool) in [
+        (SITREP_SKILL, SITREP_TOOL),
+        (MOTION_SKILL, MOTION_TOOL),
+        (STOP_SKILL, MOTION_TOOL),
+    ] {
+        assert_eq!(
+            loaded.iter().any(|id| id == skill),
+            registered.iter().any(|name| name == tool),
+            "skill '{skill}' availability must match its registered leaf tool"
         );
+        if let Some(template) = services
+            .skills()
+            .iter()
+            .find(|template| template.id == skill)
+        {
+            assert!(
+                template.execution.is_some(),
+                "fixture skills need frozen executable definitions"
+            );
+        }
     }
     assert!(
         services
@@ -811,13 +859,16 @@ async fn assemble(provider: Arc<DecisionProvider>, tools: Vec<Arc<dyn Tool>>) ->
         .await
         .expect("session should exist");
     let factory_provider: Arc<dyn Provider> = provider.clone();
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        Arc::clone(&provider) as Arc<dyn Provider>,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&services));
     facade.initialize().await.expect("facade should initialize");
 
@@ -832,15 +883,16 @@ async fn assemble(provider: Arc<DecisionProvider>, tools: Vec<Arc<dyn Tool>>) ->
 
 async fn teardown(embodied: &Embodied) {
     embodied
-        .services
+        .facade
         .shutdown()
         .await
         .expect("runtime should stop");
-    std::fs::remove_dir_all(&embodied.root).ok();
+    std::fs::remove_dir_all(&embodied.root).expect("drained fixture should be removable");
 }
 
 fn command_request(embodied: &Embodied, request_id: &str, message: &str) -> CommandRequest {
     CommandRequest {
+        skill_invocations: None,
         thread_id: THREAD.to_string(),
         request_id: request_id.to_string(),
         user_message: message.to_string(),
@@ -859,8 +911,23 @@ async fn start_run(embodied: &Embodied, request_id: &str, message: &str) -> Stri
         .run_id
 }
 
+async fn start_explicit_run(
+    embodied: &Embodied,
+    request_id: &str,
+    invocations: Vec<claw_api::SkillInvocation>,
+) -> String {
+    let mut request = command_request(embodied, request_id, "execute the frozen skills");
+    request.skill_invocations = Some(invocations);
+    embodied
+        .facade
+        .start(request)
+        .await
+        .expect("explicit run should start")
+        .run_id
+}
+
 async fn wait_for_run_state(embodied: &Embodied, run_id: &str, expected: RunLifecycleState) {
-    timeout(SETTLE_DEADLINE, async {
+    let settled = timeout(SETTLE_DEADLINE, async {
         loop {
             let snapshot = embodied
                 .facade
@@ -873,8 +940,16 @@ async fn wait_for_run_state(embodied: &Embodied, run_id: &str, expected: RunLife
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap_or_else(|_| panic!("run {run_id} never reached {expected:?}"));
+    .await;
+    if settled.is_err() {
+        let snapshot = embodied.facade.get_run_snapshot(run_id).await;
+        let diagnostics = embodied.facade.run_diagnostics(run_id, None).await;
+        let shutdown = embodied.facade.shutdown().await;
+        panic!(
+            "run {run_id} never reached {expected:?}; snapshot={snapshot:?}; diagnostics={diagnostics:?}; shutdown={shutdown:?}; preserved fixture={}",
+            embodied.root.display()
+        );
+    }
 }
 
 async fn wait_until(condition: impl Fn() -> bool, what: &str) {
@@ -980,10 +1055,6 @@ fn assert_single_terminal_status(events: &[GraphEvent], run_id: &str) {
     );
 }
 
-fn motion_step_run_id(skill_call_id: &str, step: usize) -> String {
-    format!("skill-step:{skill_call_id}:{step}")
-}
-
 fn agent_tool_run_id(trace_id: &str, call_id: &str) -> String {
     format!("agent:{trace_id}:tool:{call_id}")
 }
@@ -1027,20 +1098,35 @@ async fn executor_round(
         .await;
     if outcome.is_ok() {
         probe_dispatches.fetch_add(1, Ordering::AcqRel);
-        let _ = embodied
+        let accepted = embodied
             .facade
-            .dispatch_tool(
-                format!("executor-probe:{trace}"),
-                THREAD.to_string(),
-                "executor entry probe".to_string(),
-                Action::new(
-                    format!("executor-probe-action:{trace}"),
-                    ActionKind::Custom(EXECUTOR_ACTION_TOOL.to_string()),
-                    EXECUTOR_ACTION_TOOL,
-                    json!({}),
+            .start_tool(
+                command_request(
+                    embodied,
+                    &format!("executor-probe:{trace}"),
+                    "executor entry probe",
                 ),
+                claw_api::ToolCall {
+                    id: format!("executor-probe-action:{trace}"),
+                    function: claw_api::FunctionCall {
+                        name: EXECUTOR_ACTION_TOOL.into(),
+                        arguments: json!({}).to_string(),
+                    },
+                },
             )
-            .await;
+            .await
+            .expect("executor entry must use the owned request path");
+        wait_for_run_state(
+            embodied,
+            &accepted.run_id,
+            RunLifecycleState::CompletedPendingAck,
+        )
+        .await;
+        assert!(
+            matches!(embodied.facade.tool_outcome(&accepted.run_id).await.unwrap(),
+            GraphOutcome::Completed(result) if result.state == claw_api::ExecutionState::Succeeded)
+        );
+        embodied.facade.acknowledge(&accepted.run_id).await.unwrap();
     }
     outcome
 }
@@ -1049,350 +1135,133 @@ async fn executor_round(
 // Task one: the full embodied chain.
 // ---------------------------------------------------------------------------
 
-#[ignore = "登记的能力缺口：具身多决策链需要每次运行 4-10 次 provider 调用（装配注释 embodied_concurrency_contract.rs:763-767，含 bounded_recovery 需要 4 次），而平台准入上限是硬校验 ResourceLimits::validate 的 max_provider_calls<=2、max_tool_calls<=12（claw-api/src/budget.rs:205-206），装配设 10/64 在 RuntimeServices::start 处被拒（Config(\"invalid task resource limits\"))，运行时从未启动、任何被测行为都没进入；放宽上限属平台准入变更，多决策具身链在其下不可运行"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_chain_observation_selects_motion_then_stop_confirms() {
     let log = Arc::new(CallLog::default());
     let effects = Arc::new(CallLog::default());
-    let motion_active = Arc::new(AtomicUsize::new(0));
-    let entered_while_held = Arc::new(AtomicBool::new(false));
     let motion = Arc::new(MotionTool {
-        log: Arc::clone(&log),
-        effects: Arc::clone(&effects),
+        log: log.clone(),
+        effects: effects.clone(),
         park: Arc::new(Semaphore::new(0)),
         park_enabled: AtomicBool::new(false),
-        active: Arc::clone(&motion_active),
-    });
-    let stop = Arc::new(StopTool {
-        log: Arc::clone(&log),
-        motion_active: Arc::clone(&motion_active),
-        entered_while_held: Arc::clone(&entered_while_held),
+        active: Arc::new(AtomicUsize::new(0)),
     });
     let sitrep = Arc::new(SitrepTool {
-        log: Arc::clone(&log),
+        log: log.clone(),
         fail_first: AtomicUsize::new(0),
     });
     let provider = DecisionProvider::new(vec![
-        // Run A, decision 1: observe.
-        ScriptedTurn::skill_call(
-            "a-skill-1",
-            SITREP_SKILL,
-            json!([{"action": SITREP_TOOL, "args": {}}]),
-        ),
-        // Run A, decision 2: the observation is in context; stop selecting.
-        ScriptedTurn::final_text("observation recorded; holding position"),
-        // Run B1, decision 1: out-of-bounds move, refused before any effect.
-        // An effectful step failure is the conservative no-auto-retry
-        // vocabulary: the run settles RecoveryRequired and no further
-        // decision is scripted for it.
-        ScriptedTurn::skill_call(
-            "b-skill-1",
-            MOTION_SKILL,
-            json!([{"action": MOTION_TOOL, "args": {"action": "move", "vx": 5.0, "vy": 0.0, "vyaw": 0.0}}]),
-        ),
-        // Run B2, decision 1: in-bounds move.
-        ScriptedTurn::skill_call(
-            "b-skill-2",
-            MOTION_SKILL,
-            json!([{"action": MOTION_TOOL, "args": {"action": "move", "vx": 0.2, "vy": 0.0, "vyaw": 0.0}}]),
-        ),
-        // Run B2, decision 2: done.
-        ScriptedTurn::final_text("bounded move queued inside the cap"),
-        // Run C, decision 1: a move that parks mid-flight.
-        ScriptedTurn::skill_call(
-            "c-skill-1",
-            MOTION_SKILL,
-            json!([{"action": MOTION_TOOL, "args": {"action": "move", "vx": 0.2, "vy": 0.0, "vyaw": 0.0}}]),
-        ),
-        // Run C, decision 2 must never happen: the run is cancelled while the
-        // operator stop raced the motion, so no further decision is scripted.
-        // Run D, decision 1: the stop-confirm skill's two half-steps.
-        ScriptedTurn::skill_call(
-            "d-skill-1",
-            STOP_SKILL,
-            json!([
-                {"action": MOTION_TOOL, "args": {"action": "stop"}},
-                {"action": MOTION_TOOL, "args": {"action": "observe"}}
-            ]),
-        ),
-        // Run D, decision 2: done.
-        ScriptedTurn::final_text("stop submitted; guard frame reported"),
+        ScriptedTurn::skill_call("chain-observe", SITREP_SKILL, json!({})),
+        ScriptedTurn::final_text("observation recorded; bounded intent available for review"),
     ]);
-    let tools: Vec<Arc<dyn Tool>> = vec![
-        Arc::clone(&motion) as Arc<dyn Tool>,
-        Arc::clone(&stop) as Arc<dyn Tool>,
-        Arc::clone(&sitrep) as Arc<dyn Tool>,
-    ];
-    let embodied = assemble(provider, tools).await;
-    let (graph_events, graph_collector) = spawn_graph_event_collector(&embodied);
+    let embodied = assemble(provider, vec![motion, sitrep]).await;
+    let observation = start_run(&embodied, "req-chain-observe", "read the device state").await;
+    wait_for_run_state(
+        &embodied,
+        &observation,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    assert!(embodied.provider.request_contains(1, SITREP_TOOL));
+    assert!(effects.snapshot().is_empty());
+    embodied.facade.acknowledge(&observation).await.unwrap();
 
-    // --- Run A: observation, then selection conditioned on it.
-    let run_a = start_run(&embodied, "req-chain-a", "read the device state and report").await;
-    wait_for_run_state(&embodied, &run_a, RunLifecycleState::CompletedPendingAck).await;
-    embodied
-        .facade
-        .acknowledge(&run_a)
-        .await
-        .expect("run A should acknowledge");
-    wait_for_run_state(&embodied, &run_a, RunLifecycleState::Completed).await;
-    assert_eq!(
-        embodied.provider.chat_call_count(),
-        2,
-        "run A makes exactly two decisions"
-    );
+    let mut invalid = command_request(&embodied, "req-chain-invalid", "invalid bounded intent");
+    invalid.skill_invocations = Some(vec![claw_api::SkillInvocation {
+        skill: MOTION_SKILL.into(),
+        arguments: json!({"action":"move","vx":5.0,"vy":0.0,"vyaw":0.0}),
+    }]);
+    let refusal = embodied.facade.start(invalid).await;
     assert!(
-        embodied.provider.request_contains(1, SITREP_TOOL),
-        "the selection decision must carry the sitrep observation in context"
+        refusal.is_err(),
+        "an invalid plan must be refused before device I/O: {refusal:?}"
+    );
+    assert_eq!(
+        log.count("move-refused"),
+        0,
+        "preflight must not execute the leaf"
+    );
+    assert!(effects.snapshot().is_empty());
+    assert_eq!(embodied.provider.chat_call_count(), 2);
+
+    let invocations = vec![
+        claw_api::SkillInvocation {
+            skill: MOTION_SKILL.into(),
+            arguments: json!({"action":"move","vx":0.2,"vy":0.0,"vyaw":0.0}),
+        },
+        claw_api::SkillInvocation {
+            skill: STOP_SKILL.into(),
+            arguments: json!({"action":"stop"}),
+        },
+    ];
+    let run = start_explicit_run(&embodied, "req-chain-execute", invocations.clone()).await;
+    wait_for_run_state(&embodied, &run, RunLifecycleState::CompletedPendingAck).await;
+    let snapshot = embodied.facade.get_run_snapshot(&run).await.unwrap();
+    let report: Value =
+        serde_json::from_str(&snapshot.messages.last().unwrap().content.text_projection()).unwrap();
+    assert_eq!(report["outcome"], "succeeded");
+    assert_eq!(report["skills"].as_array().unwrap().len(), 2);
+    for skill in report["skills"].as_array().unwrap() {
+        assert_eq!(skill["physical_target_status"], "unknown");
+    }
+    let entries = log.snapshot();
+    let move_at = entries
+        .iter()
+        .position(|entry| entry == "move-accepted")
+        .unwrap();
+    let stop_at = entries
+        .iter()
+        .position(|entry| entry == "stop-intent-cleared")
+        .unwrap();
+    let observed_at = entries
+        .iter()
+        .position(|entry| entry == "observe-guard-frame")
+        .unwrap();
+    assert!(
+        move_at < stop_at && stop_at < observed_at,
+        "stop confirmation must follow the intent: {entries:?}"
     );
     assert_eq!(
         effects.snapshot(),
-        Vec::<String>::new(),
-        "an observation-only run must never touch the motion channel"
+        vec!["move-accepted vx=0.2 vy=0 vyaw=0".to_string()]
     );
-    assert_single_terminal_status(
-        &graph_events.lock().expect("graph events"),
-        &motion_step_run_id("a-skill-1", 0),
+    let diagnostics = embodied.facade.run_diagnostics(&run, None).await.unwrap();
+    let leaves: Vec<_> = diagnostics
+        .actions
+        .iter()
+        .filter(|action| action.tool_name == MOTION_TOOL)
+        .collect();
+    assert_eq!(leaves.len(), 3);
+    assert!(
+        leaves
+            .iter()
+            .all(|action| action.status == RunStatus::Completed)
     );
-
-    // --- Run B1: the boundary refusal. The velocity cap is enforced before
-    // any device effect, and because the step is effectful the conservative
-    // skill vocabulary stops the skill without automatic retry: the run
-    // settles RecoveryRequired for operator recovery instead of re-executing.
-    let run_b1 = start_run(&embodied, "req-chain-b1", "move outside the bounded cap").await;
-    wait_for_run_state(&embodied, &run_b1, RunLifecycleState::RecoveryRequired).await;
+    assert!(
+        leaves
+            .iter()
+            .all(|action| action.physical_resource.as_deref() == Some("test-only-embodied-device"))
+    );
+    let ids: std::collections::HashSet<_> = leaves.iter().map(|action| &action.action_id).collect();
+    assert_eq!(ids.len(), 3);
+    embodied.facade.acknowledge(&run).await.unwrap();
+    let replay = start_explicit_run(&embodied, "req-chain-execute", invocations).await;
     assert_eq!(
-        log.count("move-refused"),
-        1,
-        "the out-of-cap velocity is refused locally, before any device effect"
+        replay, run,
+        "the same request must resolve the original run"
     );
-    assert_eq!(
-        effects.snapshot().len(),
-        0,
-        "the refusal must leave no device effect"
-    );
+    assert_eq!(effects.snapshot().len(), 1);
+    assert_eq!(log.count("stop-intent-cleared"), 1);
+    assert_eq!(log.count("observe-guard-frame"), 1);
     assert_eq!(
         embodied.provider.chat_call_count(),
-        3,
-        "the refused effectful attempt stops the loop without a retry decision"
-    );
-    let record_b1 = embodied
-        .services
-        .session_manager()
-        .get_request_by_run(RUNTIME_NAMESPACE, &run_b1)
-        .await
-        .expect("durable record should stay readable")
-        .expect("run B1 record should exist");
-    assert_eq!(
-        record_b1.lifecycle_state,
-        RunLifecycleState::RecoveryRequired
-    );
-    // Resuming the refused attempt must not re-execute the motion channel:
-    // the uncertain action is reconciled, never retried.
-    let trace_b1 = embodied
-        .facade
-        .get_run_snapshot(&run_b1)
-        .await
-        .expect("snapshot")
-        .trace_id;
-    let resumed_b1 = embodied
-        .facade
-        .resume_tool(agent_tool_run_id(&trace_b1, "b-skill-1"), true)
-        .await;
-    assert!(
-        !matches!(
-            resumed_b1,
-            GraphOutcome::Completed(_) | GraphOutcome::Recovered(_)
-        ),
-        "the refused effectful attempt must reconcile, never re-execute: \
-         {resumed_b1:?}"
-    );
-    assert_eq!(
-        effects.snapshot().len(),
-        0,
-        "resuming the refused attempt must not dispatch the motion channel"
-    );
-
-    // --- Run B2: an in-bounds move after the refusal was left to the
-    // operator.
-    let run_b2 = start_run(&embodied, "req-chain-b2", "move inside the bounded cap").await;
-    wait_for_run_state(&embodied, &run_b2, RunLifecycleState::CompletedPendingAck).await;
-    embodied
-        .facade
-        .acknowledge(&run_b2)
-        .await
-        .expect("run B2 should acknowledge");
-    wait_for_run_state(&embodied, &run_b2, RunLifecycleState::Completed).await;
-    assert!(
-        effects.contains("move-accepted vx=0.2 vy=0 vyaw=0"),
-        "the accepted intent must carry exactly the queued arguments: {:?}",
-        effects.snapshot()
-    );
-    assert_single_terminal_status(
-        &graph_events.lock().expect("graph events"),
-        &motion_step_run_id("b-skill-2", 0),
-    );
-    // Honest wording: the fake device recorded queue acceptance. Nothing here
-    // proves physical motion — that is the skill's own non-claim.
-
-    // --- Run C: motion in flight, protective stop preempts, run cancelled.
-    motion.park_enabled.store(true, Ordering::Release);
-    let run_c = start_run(&embodied, "req-chain-c", "move while the operator watches").await;
-    wait_for_counter(
-        &motion_active,
-        1,
-        "the motion step must park holding the write",
-    )
-    .await;
-    // Protective stop through the kernel while the motion write is held. The
-    // full reserved-lane saturation stress lives in facade_skill_sequence and
-    // facade_estop_under_load; here the observable is that the stop completes
-    // inside its bounded window while the move is still parked.
-    let stop_request = ExecutionRequest::new(
-        "chain-protective-stop",
-        "protective stop during a bounded move",
-        Action::new(
-            "chain-protective-stop-action",
-            ActionKind::Custom(STOP_TOOL.to_string()),
-            STOP_TOOL,
-            json!({"action": "stop"}),
-        ),
-    );
-    let stop_outcome = timeout(
-        PARK_DEADLINE,
-        embodied.services.kernel().dispatch(stop_request),
-    )
-    .await
-    .expect("the protective stop must complete while the motion write is held");
-    assert_eq!(stop_outcome.state, ExecutionState::Succeeded);
-    assert!(
-        entered_while_held.load(Ordering::Acquire),
-        "the stop must have entered while the motion write was still held"
-    );
-    assert_eq!(
-        motion_active.load(Ordering::Acquire),
-        1,
-        "the protective stop must not evict the parked motion step"
-    );
-    // Trigger the cancellation while the action is in flight, then let the
-    // parked move finish. The decision loop must stop; the accepted write
-    // stays a recorded interface fact, never a resumable old skill.
-    embodied
-        .facade
-        .cancel(&run_c, "protective stop raced the bounded move")
-        .await
-        .expect("an in-flight run should accept cancellation");
-    motion.park_release();
-    wait_for_run_state(&embodied, &run_c, RunLifecycleState::Cancelled).await;
-    let step_terminal =
-        wait_for_graph_terminal(&graph_events, &motion_step_run_id("c-skill-1", 0)).await;
-    assert!(
-        step_terminal.is_terminal(),
-        "the in-flight step must settle terminally: {step_terminal:?}"
-    );
-    assert_single_terminal_status(
-        &graph_events.lock().expect("graph events"),
-        &motion_step_run_id("c-skill-1", 0),
-    );
-    let snapshot_trace = embodied
-        .facade
-        .get_run_snapshot(&run_c)
-        .await
-        .expect("snapshot")
-        .trace_id;
-    assert_single_terminal_status(
-        &graph_events.lock().expect("graph events"),
-        &agent_tool_run_id(&snapshot_trace, "c-skill-1"),
-    );
-    assert_eq!(
-        embodied.provider.chat_call_count(),
-        6,
-        "the cancelled run must stop at its second decision: run A (2 turns), \
-         run B1 (1), run B2 (2) plus run C's first decision; the cancelled \
-         third decision must never reach the provider"
-    );
-    let resumed = embodied
-        .facade
-        .resume_tool(motion_step_run_id("c-skill-1", 0), true)
-        .await;
-    assert!(
-        matches!(
-            &resumed,
-            GraphOutcome::Failed(error) if error.contains("cannot resume a terminal run")
-        ) || matches!(resumed, GraphOutcome::Cancelled),
-        "the settled step must not resume into a new execution: {resumed:?}"
-    );
-    assert_eq!(
-        effects.snapshot().len(),
         2,
-        "resuming must not re-run the motion channel; only the two accepted writes remain"
+        "execution and replay must not ask the model"
     );
-    let record_c = embodied
-        .services
-        .session_manager()
-        .get_request_by_run(RUNTIME_NAMESPACE, &run_c)
-        .await
-        .expect("durable record should stay readable")
-        .expect("run C record should exist");
-    assert_eq!(record_c.lifecycle_state, RunLifecycleState::Cancelled);
-    motion.park_enabled.store(false, Ordering::Release);
-
-    // --- Run D: the stop-confirm skill's stop + observe confirmation half-step.
-    let run_d = start_run(
-        &embodied,
-        "req-chain-d",
-        "submit the official stop and confirm",
-    )
-    .await;
-    wait_for_run_state(&embodied, &run_d, RunLifecycleState::CompletedPendingAck).await;
-    embodied
-        .facade
-        .acknowledge(&run_d)
-        .await
-        .expect("run D should acknowledge");
-    wait_for_run_state(&embodied, &run_d, RunLifecycleState::Completed).await;
-    let stop_entries = log.count("stop-intent-cleared");
-    let observe_entries = log.count("observe-guard-frame");
-    assert_eq!(stop_entries, 1, "stop-confirm submits exactly one stop");
-    assert_eq!(
-        observe_entries, 1,
-        "stop-confirm completes the observe half-step"
-    );
-    let entries = log.snapshot();
-    let stop_position = entries
-        .iter()
-        .position(|entry| entry == "stop-intent-cleared")
-        .expect("stop entry should exist");
-    let observe_position = entries
-        .iter()
-        .position(|entry| entry == "observe-guard-frame")
-        .expect("observe entry should exist");
-    assert!(
-        stop_position < observe_position,
-        "the confirmation half-step must follow the stop: {entries:?}"
-    );
-    assert_eq!(
-        effects.snapshot().len(),
-        2,
-        "stop-confirm clears the intent; it must not enqueue a new motion intent"
-    );
-    // Recovery accounting: recovery here is the loop's next bounded decision,
-    // never an automatic retry — there is no scheduler. The per-run budget
-    // that `assemble` configures (ten provider calls, sixty-four tool calls)
-    // is the hard bound, and the chain above stayed well inside it. The
-    // observable bound: the scripted chain never exceeded its turns and the
-    // runs settled.
-
-    graph_collector.abort();
     teardown(&embodied).await;
 }
-
-// ---------------------------------------------------------------------------
-// Task two: the six concurrency facets.
-// ---------------------------------------------------------------------------
-
 /// Facet one: perception and skill execution run in parallel and the
 /// perception never overrides the motion's accepted control state.
-#[ignore = "登记的能力缺口：具身多决策链需要每次运行 4-10 次 provider 调用（装配注释 embodied_concurrency_contract.rs:763-767，含 bounded_recovery 需要 4 次），而平台准入上限是硬校验 ResourceLimits::validate 的 max_provider_calls<=2、max_tool_calls<=12（claw-api/src/budget.rs:205-206），装配设 10/64 在 RuntimeServices::start 处被拒（Config(\"invalid task resource limits\"))，运行时从未启动、任何被测行为都没进入；放宽上限属平台准入变更，多决策具身链在其下不可运行"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn perception_and_motion_parallel_without_overriding_control() {
     let log = Arc::new(CallLog::default());
@@ -1409,65 +1278,58 @@ async fn perception_and_motion_parallel_without_overriding_control() {
         log: Arc::clone(&log),
         fail_first: AtomicUsize::new(0),
     });
-    let provider = DecisionProvider::new(vec![ScriptedTurn::final_text("unused")]);
+    let provider = DecisionProvider::new(vec![
+        ScriptedTurn::skill_call(
+            "concurrent-move",
+            MOTION_SKILL,
+            json!({"action":"move","vx":0.2,"vy":0.1,"vyaw":-0.05}),
+        ),
+        ScriptedTurn::final_text("bounded intent completed"),
+    ]);
     let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::clone(&motion) as Arc<dyn Tool>,
         Arc::clone(&sitrep) as Arc<dyn Tool>,
     ];
     let embodied = assemble(provider, tools).await;
 
-    let motion_outcome = {
-        let embodied_facade = Arc::clone(&embodied.facade);
-        tokio::spawn(async move {
-            embodied_facade
-                .dispatch_tool(
-                    "direct-move-concurrent".to_string(),
-                    THREAD.to_string(),
-                    "bounded move holding the device".to_string(),
-                    Action::new(
-                        "direct-move-concurrent-action",
-                        ActionKind::Custom(MOTION_TOOL.to_string()),
-                        MOTION_TOOL,
-                        json!({"action": "move", "vx": 0.2, "vy": 0.1, "vyaw": -0.05}),
-                    ),
-                )
-                .await
-        })
-    };
+    let motion_run = start_run(&embodied, "req-concurrent-move", "hold a bounded intent").await;
     wait_for_counter(&motion_active, 1, "the motion step must enter and park").await;
     assert!(
         effects.contains("move-accepted vx=0.2 vy=0.1 vyaw=-0.05"),
         "the motion intent is accepted before the perception runs"
     );
 
-    // Perception dispatched while the motion holds the write: it must run
-    // concurrently, not queue behind it.
-    let perception_outcome = {
-        let embodied_facade = Arc::clone(&embodied.facade);
-        tokio::spawn(async move {
-            embodied_facade
-                .dispatch_tool(
-                    "direct-perception-concurrent".to_string(),
-                    THREAD.to_string(),
-                    "device verdict during motion".to_string(),
-                    Action::new(
-                        "direct-perception-concurrent-action",
-                        ActionKind::Custom(SITREP_TOOL.to_string()),
-                        SITREP_TOOL,
-                        json!({}),
-                    ),
-                )
-                .await
-        })
-    };
-    let perception = timeout(SETTLE_DEADLINE, perception_outcome)
+    // A separate thread avoids replacing the motion's controller claim.
+    embodied
+        .services
+        .session_manager()
+        .ensure_session("concurrent-observer", "Observe the same device")
         .await
-        .expect("perception must complete while the motion is still parked")
-        .expect("perception task panicked");
-    match perception {
-        GraphOutcome::Completed(result) => assert_eq!(result.state, ExecutionState::Succeeded),
-        other => panic!("perception did not complete during the park: {other:?}"),
-    }
+        .expect("observer session should exist");
+    let mut observation =
+        command_request(&embodied, "req-concurrent-observe", "read the held device");
+    observation.thread_id = "concurrent-observer".into();
+    observation.skill_invocations = Some(vec![claw_api::SkillInvocation {
+        skill: SITREP_SKILL.into(),
+        arguments: json!({}),
+    }]);
+    let perception_run = embodied
+        .facade
+        .start(observation)
+        .await
+        .expect("observation should start")
+        .run_id;
+    wait_for_run_state(
+        &embodied,
+        &perception_run,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    embodied
+        .facade
+        .acknowledge(&perception_run)
+        .await
+        .expect("observation should acknowledge");
     assert_eq!(
         motion_active.load(Ordering::Acquire),
         1,
@@ -1480,14 +1342,22 @@ async fn perception_and_motion_parallel_without_overriding_control() {
     );
 
     motion.park_release();
-    let motion_result = timeout(SETTLE_DEADLINE, motion_outcome)
+    wait_for_run_state(
+        &embodied,
+        &motion_run,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    embodied
+        .facade
+        .acknowledge(&motion_run)
         .await
-        .expect("the parked motion must settle after release")
-        .expect("motion task panicked");
-    match motion_result {
-        GraphOutcome::Completed(result) => assert_eq!(result.state, ExecutionState::Succeeded),
-        other => panic!("the accepted motion did not settle: {other:?}"),
-    }
+        .expect("motion should acknowledge");
+    assert_eq!(
+        embodied.provider.chat_call_count(),
+        2,
+        "observation must not call the model"
+    );
     assert_eq!(
         effects.snapshot(),
         vec!["move-accepted vx=0.2 vy=0.1 vyaw=-0.05".to_string()],
@@ -1508,7 +1378,6 @@ async fn perception_and_motion_parallel_without_overriding_control() {
 
 /// Facet two: cancellation racing an open model inference leaves the expired
 /// decision unexecuted — the scripted successor move never reaches the device.
-#[ignore = "登记的能力缺口：具身多决策链需要每次运行 4-10 次 provider 调用（装配注释 embodied_concurrency_contract.rs:763-767，含 bounded_recovery 需要 4 次），而平台准入上限是硬校验 ResourceLimits::validate 的 max_provider_calls<=2、max_tool_calls<=12（claw-api/src/budget.rs:205-206），装配设 10/64 在 RuntimeServices::start 处被拒（Config(\"invalid task resource limits\"))，运行时从未启动、任何被测行为都没进入；放宽上限属平台准入变更，多决策具身链在其下不可运行"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_during_model_inference_leaves_expired_decision_unexecuted() {
     let log = Arc::new(CallLog::default());
@@ -1525,14 +1394,14 @@ async fn cancel_during_model_inference_leaves_expired_decision_unexecuted() {
         ScriptedTurn::skill_call(
             "x-move-1",
             MOTION_SKILL,
-            json!([{"action": MOTION_TOOL, "args": {"action": "move", "vx": 0.2, "vy": 0.0, "vyaw": 0.0}}]),
+            json!({"action":"move","vx":0.2,"vy":0.0,"vyaw":0.0}),
         ),
         // Old run, decision 2: parked inference; its scripted move carries the
         // takeover marker that must never reach the device.
         ScriptedTurn::skill_call(
             "x-move-2",
             MOTION_SKILL,
-            json!([{"action": MOTION_TOOL, "args": {"action": "move", "vx": 0.24, "vy": 0.0, "vyaw": 0.0}}]),
+            json!({"action":"move","vx":0.24,"vy":0.0,"vyaw":0.0}),
         )
         .parked(),
         // Successor run, decision 1.
@@ -1599,7 +1468,6 @@ async fn cancel_during_model_inference_leaves_expired_decision_unexecuted() {
 
 /// Facet three: a decision issued under a version the thread has already left
 /// is refused by the task/observation version check before any execution.
-#[ignore = "登记的能力缺口：具身多决策链需要每次运行 4-10 次 provider 调用（装配注释 embodied_concurrency_contract.rs:763-767，含 bounded_recovery 需要 4 次），而平台准入上限是硬校验 ResourceLimits::validate 的 max_provider_calls<=2、max_tool_calls<=12（claw-api/src/budget.rs:205-206），装配设 10/64 在 RuntimeServices::start 处被拒（Config(\"invalid task resource limits\"))，运行时从未启动、任何被测行为都没进入；放宽上限属平台准入变更，多决策具身链在其下不可运行"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stale_selection_version_is_refused_before_provider_and_executor() {
     let log = Arc::new(CallLog::default());
@@ -1701,264 +1569,297 @@ async fn stale_selection_version_is_refused_before_provider_and_executor() {
         "no consumable response, no dispatch"
     );
     assert_eq!(probe.dispatches.load(Ordering::Acquire), 0);
+    drop(agent);
+    drop(lease);
     teardown(&embodied).await;
 }
 
-/// Facet four: motion and stop race; the stop preempts through the reserved
-/// lane and the old motion action can never resume afterwards.
-#[ignore = "登记的能力缺口：具身多决策链需要每次运行 4-10 次 provider 调用（装配注释 embodied_concurrency_contract.rs:763-767，含 bounded_recovery 需要 4 次），而平台准入上限是硬校验 ResourceLimits::validate 的 max_provider_calls<=2、max_tool_calls<=12（claw-api/src/budget.rs:205-206），装配设 10/64 在 RuntimeServices::start 处被拒（Config(\"invalid task resource limits\"))，运行时从未启动、任何被测行为都没进入；放宽上限属平台准入变更，多决策具身链在其下不可运行"]
+/// An untrusted stop cannot preempt a held intent or revive its uncertain action.
+/// Builtin read/stop admission is tested by the kernel's physical permit matrix.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stop_racing_motion_leaves_old_action_unresumable() {
+async fn untrusted_stop_cannot_preempt_motion_or_revive_the_cancelled_action() {
     let log = Arc::new(CallLog::default());
     let effects = Arc::new(CallLog::default());
     let motion_active = Arc::new(AtomicUsize::new(0));
     let entered_while_held = Arc::new(AtomicBool::new(false));
     let motion = Arc::new(MotionTool {
-        log: Arc::clone(&log),
-        effects: Arc::clone(&effects),
+        log: log.clone(),
+        effects: effects.clone(),
         park: Arc::new(Semaphore::new(0)),
         park_enabled: AtomicBool::new(true),
-        active: Arc::clone(&motion_active),
+        active: motion_active.clone(),
     });
     let stop = Arc::new(StopTool {
-        log: Arc::clone(&log),
-        motion_active: Arc::clone(&motion_active),
-        entered_while_held: Arc::clone(&entered_while_held),
+        log: log.clone(),
+        motion_active: motion_active.clone(),
+        entered_while_held: entered_while_held.clone(),
     });
-    let provider = DecisionProvider::new(vec![ScriptedTurn::final_text("unused")]);
-    let tools: Vec<Arc<dyn Tool>> = vec![
-        Arc::clone(&motion) as Arc<dyn Tool>,
-        Arc::clone(&stop) as Arc<dyn Tool>,
-    ];
-    let embodied = assemble(provider, tools).await;
-    let (graph_events, graph_collector) = spawn_graph_event_collector(&embodied);
-
-    let motion_task = {
-        let embodied_facade = Arc::clone(&embodied.facade);
-        tokio::spawn(async move {
-            embodied_facade
-                .dispatch_tool(
-                    "direct-move-stop-race".to_string(),
-                    THREAD.to_string(),
-                    "bounded move racing the stop".to_string(),
-                    Action::new(
-                        "direct-move-stop-race-action",
-                        ActionKind::Custom(MOTION_TOOL.to_string()),
-                        MOTION_TOOL,
-                        json!({"action": "move", "vx": 0.2, "vy": 0.0, "vyaw": 0.0}),
-                    ),
-                )
-                .await
-        })
-    };
-    wait_for_counter(&motion_active, 1, "the racing motion must park").await;
-
-    let stop_request = ExecutionRequest::new(
-        "stop-race",
-        "protective stop against the racing motion",
-        Action::new(
-            "stop-race-action",
-            ActionKind::Custom(STOP_TOOL.to_string()),
-            STOP_TOOL,
-            json!({"action": "stop"}),
+    let provider = DecisionProvider::new(vec![
+        ScriptedTurn::skill_call(
+            "stop-race-move",
+            MOTION_SKILL,
+            json!({"action":"move","vx":0.2,"vy":0.0,"vyaw":0.0}),
         ),
-    );
-    let stop_result = timeout(
-        PARK_DEADLINE,
-        embodied.services.kernel().dispatch(stop_request),
+        ScriptedTurn {
+            tool_calls: vec![(
+                "untrusted-stop-action".into(),
+                STOP_TOOL.into(),
+                json!({"action":"stop"}),
+            )],
+            content: "",
+            park: false,
+        },
+        ScriptedTurn::final_text("untrusted stop was refused; physical state remains unknown"),
+    ]);
+    let embodied = assemble(provider, vec![motion.clone(), stop]).await;
+    let run = start_run(
+        &embodied,
+        "req-untrusted-stop-race",
+        "hold one bounded intent",
     )
-    .await
-    .expect("the stop must preempt instead of queueing");
-    assert_eq!(stop_result.state, ExecutionState::Succeeded);
-    assert!(entered_while_held.load(Ordering::Acquire));
+    .await;
+    wait_for_counter(
+        &motion_active,
+        1,
+        "the intent must park before the untrusted stop",
+    )
+    .await;
+    embodied
+        .services
+        .session_manager()
+        .ensure_session("untrusted-stop-observer", "Untrusted stop")
+        .await
+        .unwrap();
+    let mut stop_request =
+        command_request(&embodied, "req-untrusted-stop", "untrusted protective stop");
+    stop_request.thread_id = "untrusted-stop-observer".into();
+    let stop_run = embodied.facade.start(stop_request).await.unwrap().run_id;
+    wait_for_run_state(&embodied, &stop_run, RunLifecycleState::CompletedPendingAck).await;
+    let stop_result = embodied.facade.get_run_snapshot(&stop_run).await.unwrap();
+    let stop_checkpoint = embodied
+        .services
+        .checkpoint_manager()
+        .load(&stop_result.trace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        stop_checkpoint
+            .messages
+            .iter()
+            .any(|message| message.role == claw_api::Role::Tool
+                && message
+                    .content
+                    .text_projection()
+                    .contains("untrusted tool cannot claim the reserved safety lane")),
+        "untrusted stop must reach the source check: {:?}",
+        stop_checkpoint.messages
+    );
+    embodied.facade.acknowledge(&stop_run).await.unwrap();
+    assert!(!entered_while_held.load(Ordering::Acquire));
+    assert_eq!(log.count("stop-applied"), 0);
     assert_eq!(motion_active.load(Ordering::Acquire), 1);
 
-    // Register the cancellation while the motion is mid-flight.
-    let cancel_outcome = embodied
+    let cancelled = embodied
         .facade
-        .cancel_tool(
-            "direct-move-stop-race".to_string(),
-            "protective stop".to_string(),
-        )
+        .cancel(&run, "cancel the original uncertain intent")
         .await;
-    assert!(
-        matches!(
-            cancel_outcome,
-            GraphOutcome::Interrupted(Interrupt::ExternalInput { .. })
-        ),
-        "cancelling a running graph run registers the cancellation without \
-         queueing behind it: {cancel_outcome:?}"
-    );
+    let registration = embodied.facade.get_run_snapshot(&run).await;
+    let durable_registration = embodied
+        .services
+        .session_manager()
+        .get_request_by_run(RUNTIME_NAMESPACE, &run)
+        .await;
     motion.park_release();
-    let settled = timeout(SETTLE_DEADLINE, motion_task)
-        .await
-        .expect("the racing motion must settle after release")
-        .expect("motion task panicked");
-    let _ = matches!(settled, GraphOutcome::Completed(_));
-    let terminal = wait_for_graph_terminal(&graph_events, "direct-move-stop-race").await;
-    assert!(terminal.is_terminal());
-    assert_single_terminal_status(
-        &graph_events.lock().expect("graph events"),
-        "direct-move-stop-race",
-    );
-
-    // The old action must not resume: no re-execution, no second effect.
-    let resumed = embodied
-        .facade
-        .resume_tool("direct-move-stop-race".to_string(), true)
-        .await;
+    wait_for_run_state(&embodied, &run, RunLifecycleState::RecoveryRequired).await;
+    wait_until(
+        || motion_active.load(Ordering::Acquire) == 0,
+        "the cancelled future must release its active marker",
+    )
+    .await;
     assert!(
-        matches!(
-            &resumed,
-            GraphOutcome::Failed(error) if error.contains("cannot resume a terminal run")
-        ) || matches!(resumed, GraphOutcome::Cancelled),
-        "the stopped race's old action must not resume: {resumed:?}"
+        cancelled.is_ok(),
+        "cancellation registration failed: {cancelled:?}"
     );
-    assert_eq!(
-        effects.snapshot().len(),
-        1,
-        "the old action leaves exactly its pre-stop acceptance and nothing new"
-    );
-    assert_eq!(log.count("move-accepted"), 1);
-
-    // New control stays valid: a fresh bounded move executes normally.
-    motion.park_enabled.store(false, Ordering::Release);
-    let follow_up = embodied
-        .facade
-        .dispatch_tool(
-            "direct-move-after-race".to_string(),
-            THREAD.to_string(),
-            "a fresh bounded move after the race".to_string(),
-            Action::new(
-                "direct-move-after-race-action",
-                ActionKind::Custom(MOTION_TOOL.to_string()),
-                MOTION_TOOL,
-                json!({"action": "move", "vx": 0.1, "vy": 0.0, "vyaw": 0.0}),
+    let registration = registration.unwrap();
+    let durable_registration = durable_registration.unwrap().unwrap();
+    for state in [registration.state, durable_registration.lifecycle_state] {
+        assert!(
+            matches!(
+                state,
+                RunLifecycleState::Cancelling | RunLifecycleState::RecoveryRequired
             ),
-        )
-        .await;
-    match follow_up {
-        GraphOutcome::Completed(result) => assert_eq!(result.state, ExecutionState::Succeeded),
-        other => panic!("new control must stay usable after the race: {other:?}"),
+            "accepted cancellation must be durable without claiming a completed action: {state:?}"
+        );
     }
+    assert_eq!(durable_registration.run_id, run);
+    assert_eq!(durable_registration.trace_id, registration.trace_id);
+    assert!(durable_registration.budget.unwrap().cancelled);
+    let original = timeout(SETTLE_DEADLINE, async {
+        loop {
+            let diagnostics = embodied.facade.run_diagnostics(&run, None).await.unwrap();
+            if let Some(action) = diagnostics.actions.into_iter().find(|action| {
+                action.tool_name == MOTION_TOOL
+                    && action.action_phase == Some(claw_runtime::graph::ToolActionPhase::Uncertain)
+            }) {
+                break action;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the cancelled leaf must durably settle as uncertain");
+    assert_eq!(
+        original.action_phase,
+        Some(claw_runtime::graph::ToolActionPhase::Uncertain)
+    );
+    let original_id = original.action_id.clone();
+    let resumed = embodied.facade.resume(&run, true).await;
+    assert!(
+        resumed.is_err(),
+        "an unqueryable intent must not resume automatically: {resumed:?}"
+    );
     assert_eq!(
         effects.snapshot(),
-        vec![
-            "move-accepted vx=0.2 vy=0 vyaw=0".to_string(),
-            "move-accepted vx=0.1 vy=0 vyaw=0".to_string()
-        ],
-        "the post-race move is a new, distinct accepted intent"
+        vec!["move-accepted vx=0.2 vy=0 vyaw=0".to_string()]
     );
-    graph_collector.abort();
-    teardown(&embodied).await;
+    assert_eq!(embodied.provider.chat_call_count(), 3);
+    let current = embodied.facade.run_diagnostics(&run, None).await.unwrap();
+    assert!(
+        current
+            .actions
+            .iter()
+            .any(|action| action.action_id == original_id
+                && action.action_phase == Some(claw_runtime::graph::ToolActionPhase::Uncertain))
+    );
+    embodied.facade.shutdown().await.unwrap();
+    assert_eq!(embodied.facade.resource_snapshot().active, 0);
+    let database = embodied.services.data_root().join("graph-checkpoints.db");
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(database)
+        .read_only(true);
+    let mut reopened = <sqlx::SqliteConnection as sqlx::Connection>::connect_with(&options)
+        .await
+        .unwrap();
+    let data: Vec<u8> =
+        sqlx::query_scalar("SELECT data FROM tool_actions WHERE run_id = ? AND action_id = ?")
+            .bind(&original.run_id)
+            .bind(&original_id)
+            .fetch_one(&mut reopened)
+            .await
+            .unwrap();
+    let retained: claw_runtime::ToolActionRecord = serde_json::from_slice(&data).unwrap();
+    assert_eq!(
+        retained.phase,
+        claw_runtime::graph::ToolActionPhase::Uncertain
+    );
+    assert_eq!(retained.action_id, original_id);
+    sqlx::Connection::close(reopened).await.unwrap();
+    std::fs::remove_dir_all(&embodied.root)
+        .expect("the fully stopped, inspected test fixture should be removable");
 }
-
-/// Facet five: a failed attempt enters recovery through the loop — the next
-/// decision re-checks the precondition observation, then recovers — and the
-/// attempts stay bounded. The automatic bounded retry is the read-only
-/// failure path (`failed_before_effect` reported back to the model); an
-/// effectful step failure takes the conservative no-auto-retry path instead,
-/// which is covered in the full-chain test's run B1.
-#[ignore = "登记的能力缺口：具身多决策链需要每次运行 4-10 次 provider 调用（装配注释 embodied_concurrency_contract.rs:763-767，含 bounded_recovery 需要 4 次），而平台准入上限是硬校验 ResourceLimits::validate 的 max_provider_calls<=2、max_tool_calls<=12（claw-api/src/budget.rs:205-206），装配设 10/64 在 RuntimeServices::start 处被拒（Config(\"invalid task resource limits\"))，运行时从未启动、任何被测行为都没进入；放宽上限属平台准入变更，多决策具身链在其下不可运行"]
+/// Failed observations exhaust the original budget; a reviewed new task
+/// rechecks health before motion without refilling or resuming the failed run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bounded_recovery_checks_preconditions_and_caps_attempts() {
     let log = Arc::new(CallLog::default());
     let effects = Arc::new(CallLog::default());
     let motion = Arc::new(MotionTool {
-        log: Arc::clone(&log),
-        effects: Arc::clone(&effects),
+        log: log.clone(),
+        effects: effects.clone(),
         park: Arc::new(Semaphore::new(0)),
         park_enabled: AtomicBool::new(false),
         active: Arc::new(AtomicUsize::new(0)),
     });
     let sitrep = Arc::new(SitrepTool {
-        log: Arc::clone(&log),
-        fail_first: AtomicUsize::new(1),
+        log: log.clone(),
+        fail_first: AtomicUsize::new(2),
     });
     let provider = DecisionProvider::new(vec![
-        // Decision 1: the observation fails — a read-only step failure, so the
-        // skill reports failed_before_effect and the loop may recover.
-        ScriptedTurn::skill_call(
-            "r-skill-1",
-            SITREP_SKILL,
-            json!([{"action": SITREP_TOOL, "args": {}}]),
-        ),
-        // Decision 2: the precondition re-check between recovery attempts.
-        ScriptedTurn::skill_call(
-            "r-skill-2",
-            SITREP_SKILL,
-            json!([{"action": SITREP_TOOL, "args": {}}]),
-        ),
-        // Decision 3: the corrected in-bounds move after the verdict returned.
-        ScriptedTurn::skill_call(
-            "r-skill-3",
-            MOTION_SKILL,
-            json!([{"action": MOTION_TOOL, "args": {"action": "move", "vx": 0.2, "vy": 0.0, "vyaw": 0.0}}]),
-        ),
-        // Decision 4: recovered, settle.
-        ScriptedTurn::final_text("recovered inside the bounded cap"),
+        ScriptedTurn::skill_call("recovery-read-1", SITREP_SKILL, json!({})),
+        ScriptedTurn::skill_call("recovery-read-2", SITREP_SKILL, json!({})),
     ]);
-    let tools: Vec<Arc<dyn Tool>> = vec![
-        Arc::clone(&motion) as Arc<dyn Tool>,
-        Arc::clone(&sitrep) as Arc<dyn Tool>,
-    ];
-    let embodied = assemble(provider, tools).await;
+    let embodied = assemble(provider, vec![motion, sitrep]).await;
+    let original = start_run(
+        &embodied,
+        "req-recovery-bounded",
+        "recheck a failed observation",
+    )
+    .await;
+    wait_for_run_state(&embodied, &original, RunLifecycleState::Failed).await;
+    let failed = embodied.facade.get_run_snapshot(&original).await.unwrap();
+    assert!(
+        failed
+            .error
+            .as_ref()
+            .is_some_and(|error| error.message.contains("budget")),
+        "the original provider budget must cap recovery: {:?}",
+        failed.error
+    );
+    assert_eq!(embodied.provider.chat_call_count(), 2);
+    assert_eq!(log.count("sitrep-device-unavailable"), 2);
+    assert!(
+        effects.snapshot().is_empty(),
+        "a failed precondition must never cause motion"
+    );
+    assert!(embodied.facade.resume(&original, true).await.is_err());
 
-    let run = start_run(&embodied, "req-recovery", "recover a failed observation").await;
-    wait_for_run_state(&embodied, &run, RunLifecycleState::CompletedPendingAck).await;
-    embodied
-        .facade
-        .acknowledge(&run)
-        .await
-        .expect("the recovery run should acknowledge");
-    wait_for_run_state(&embodied, &run, RunLifecycleState::Completed).await;
-
+    // A reviewed explicit request is a new task, never a refill of the failed task.
+    let recovered = start_explicit_run(
+        &embodied,
+        "req-recovery-reviewed",
+        vec![
+            claw_api::SkillInvocation {
+                skill: SITREP_SKILL.into(),
+                arguments: json!({}),
+            },
+            claw_api::SkillInvocation {
+                skill: MOTION_SKILL.into(),
+                arguments: json!({"action":"move","vx":0.2,"vy":0.0,"vyaw":0.0}),
+            },
+        ],
+    )
+    .await;
+    assert_ne!(recovered, original);
+    wait_for_run_state(
+        &embodied,
+        &recovered,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
     let entries = log.snapshot();
-    let failed = entries
-        .iter()
-        .position(|entry| entry == "sitrep-device-unavailable")
-        .expect("the failed attempt should be recorded");
-    let precondition = entries
-        .iter()
-        .position(|entry| entry == "sitrep")
-        .expect("the precondition re-check should be recorded");
+    let precondition = entries.iter().position(|entry| entry == "sitrep").unwrap();
     let accepted = entries
         .iter()
         .position(|entry| entry == "move-accepted")
-        .expect("the recovered acceptance should be recorded");
+        .unwrap();
     assert!(
-        failed < precondition && precondition < accepted,
-        "recovery must re-check the precondition between attempts: {entries:?}"
+        precondition < accepted,
+        "the new plan must recheck health before its only intent: {entries:?}"
     );
     assert_eq!(
         effects.snapshot(),
-        vec!["move-accepted vx=0.2 vy=0 vyaw=0".to_string()],
-        "only the recovered attempt produces a device effect"
-    );
-    assert_eq!(
-        log.count("sitrep-device-unavailable"),
-        1,
-        "the failed observation must not retry inside the skill; the recovery \
-         goes through the loop's next decision"
+        vec!["move-accepted vx=0.2 vy=0 vyaw=0".to_string()]
     );
     assert_eq!(
         embodied.provider.chat_call_count(),
-        4,
-        "recovery consumed exactly its bounded decisions: failure, re-check, \
-         retry, settle"
+        2,
+        "reviewed recovery and old resume cannot add model calls"
     );
-    // The hard bound behind the loop is the per-run budget that `assemble`
-    // configures (ten provider calls, sixty-four tool calls); the script
-    // above shows recovery stopping well inside it instead of retrying
-    // forever. Every skill step is dispatched through the same graph
-    // admission as any other tool work, and a recovery attempt is just the
-    // loop's next bounded decision.
+    embodied.facade.acknowledge(&recovered).await.unwrap();
+    assert_eq!(
+        embodied
+            .facade
+            .get_run_snapshot(&original)
+            .await
+            .unwrap()
+            .state,
+        RunLifecycleState::Failed
+    );
     teardown(&embodied).await;
 }
-
 /// Facet six: after the successor takes control, the disempowered task has no
 /// second controller and no second durable terminal.
-#[ignore = "登记的能力缺口：具身多决策链需要每次运行 4-10 次 provider 调用（装配注释 embodied_concurrency_contract.rs:763-767，含 bounded_recovery 需要 4 次），而平台准入上限是硬校验 ResourceLimits::validate 的 max_provider_calls<=2、max_tool_calls<=12（claw-api/src/budget.rs:205-206），装配设 10/64 在 RuntimeServices::start 处被拒（Config(\"invalid task resource limits\"))，运行时从未启动、任何被测行为都没进入；放宽上限属平台准入变更，多决策具身链在其下不可运行"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn successor_takeover_leaves_no_second_controller() {
     let log = Arc::new(CallLog::default());
@@ -1975,20 +1876,20 @@ async fn successor_takeover_leaves_no_second_controller() {
         ScriptedTurn::skill_call(
             "s-move-1",
             MOTION_SKILL,
-            json!([{"action": MOTION_TOOL, "args": {"action": "move", "vx": 0.2, "vy": 0.0, "vyaw": 0.0}}]),
+            json!({"action":"move","vx":0.2,"vy":0.0,"vyaw":0.0}),
         ),
         // Old run, decision 2: parked inference that must never act.
         ScriptedTurn::skill_call(
             "s-move-2",
             MOTION_SKILL,
-            json!([{"action": MOTION_TOOL, "args": {"action": "move", "vx": 0.24, "vy": 0.0, "vyaw": 0.0}}]),
+            json!({"action":"move","vx":0.24,"vy":0.0,"vyaw":0.0}),
         )
         .parked(),
         // Successor, decision 1: its own move.
         ScriptedTurn::skill_call(
             "s2-move-1",
             MOTION_SKILL,
-            json!([{"action": MOTION_TOOL, "args": {"action": "move", "vx": 0.1, "vy": 0.0, "vyaw": 0.0}}]),
+            json!({"action":"move","vx":0.1,"vy":0.0,"vyaw":0.0}),
         ),
         // Successor, decision 2: settle.
         ScriptedTurn::final_text("successor control complete"),
@@ -2065,7 +1966,6 @@ async fn successor_takeover_leaves_no_second_controller() {
 // Task three: the typed discard gates block dispatch at the executor entry.
 // ---------------------------------------------------------------------------
 
-#[ignore = "登记的能力缺口：具身多决策链需要每次运行 4-10 次 provider 调用（装配注释 embodied_concurrency_contract.rs:763-767，含 bounded_recovery 需要 4 次），而平台准入上限是硬校验 ResourceLimits::validate 的 max_provider_calls<=2、max_tool_calls<=12（claw-api/src/budget.rs:205-206），装配设 10/64 在 RuntimeServices::start 处被拒（Config(\"invalid task resource limits\"))，运行时从未启动、任何被测行为都没进入；放宽上限属平台准入变更，多决策具身链在其下不可运行"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn model_discard_gates_block_dispatch_at_executor_entry() {
     let probe_dispatches = Arc::new(AtomicUsize::new(0));
@@ -2183,6 +2083,8 @@ async fn model_discard_gates_block_dispatch_at_executor_entry() {
         "no executor dispatch happened anywhere in this test"
     );
     assert_eq!(probe.dispatches.load(Ordering::Acquire), 0);
+    drop(agent);
+    drop(lease);
     teardown(&embodied).await;
 }
 
@@ -2190,7 +2092,6 @@ async fn model_discard_gates_block_dispatch_at_executor_entry() {
 // Task four: the cross-module takeover counter-example.
 // ---------------------------------------------------------------------------
 
-#[ignore = "登记的能力缺口：具身多决策链需要每次运行 4-10 次 provider 调用（装配注释 embodied_concurrency_contract.rs:763-767，含 bounded_recovery 需要 4 次），而平台准入上限是硬校验 ResourceLimits::validate 的 max_provider_calls<=2、max_tool_calls<=12（claw-api/src/budget.rs:205-206），装配设 10/64 在 RuntimeServices::start 处被拒（Config(\"invalid task resource limits\"))，运行时从未启动、任何被测行为都没进入；放宽上限属平台准入变更，多决策具身链在其下不可运行"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn takeover_after_failed_skill_keeps_old_task_isolated() {
     let log = Arc::new(CallLog::default());
@@ -2220,31 +2121,36 @@ async fn takeover_after_failed_skill_keeps_old_task_isolated() {
         // Old run, decision 1: motion and the failing observation skill run as
         // concurrent tool calls — the device write and the failing skill step
         // are both in flight.
-        ScriptedTurn::two_calls(
-            (
-                "t-skill-fail".to_string(),
-                "skill_run".to_string(),
-                json!({"skill": SITREP_SKILL, "steps": [{"action": SITREP_TOOL, "args": {}}]}),
-            ),
-            (
-                "t-move-1".to_string(),
-                "skill_run".to_string(),
-                json!({"skill": MOTION_SKILL, "steps": [{"action": MOTION_TOOL, "args": {"action": "move", "vx": 0.2, "vy": 0.0, "vyaw": 0.0}}]}),
-            ),
-        ),
+        ScriptedTurn {
+            tool_calls: vec![
+                (
+                    "t-skill-fail".to_string(),
+                    "skill_run".to_string(),
+                    json!({"invocations":[{"skill":SITREP_SKILL,"arguments":{}}]}),
+                ),
+                (
+                    "t-move-1".to_string(),
+                    "skill_run".to_string(),
+                    json!({"invocations":[{"skill":MOTION_SKILL,"arguments":{"action":"move","vx":0.2,"vy":0.0,"vyaw":0.0}}]}),
+                ),
+                ("t-vision".into(), VISION_TOOL.into(), json!({})),
+            ],
+            content: "",
+            park: false,
+        },
         // Old run, decision 2: the parked inference ("old model response" that
         // must arrive late and never execute).
         ScriptedTurn::skill_call(
             "t-move-2",
             MOTION_SKILL,
-            json!([{"action": MOTION_TOOL, "args": {"action": "move", "vx": 0.24, "vy": 0.0, "vyaw": 0.0}}]),
+            json!({"action":"move","vx":0.24,"vy":0.0,"vyaw":0.0}),
         )
         .parked(),
         // Successor, decision 1 and 2.
         ScriptedTurn::skill_call(
             "t2-move-1",
             MOTION_SKILL,
-            json!([{"action": MOTION_TOOL, "args": {"action": "move", "vx": 0.1, "vy": 0.0, "vyaw": 0.0}}]),
+            json!({"action":"move","vx":0.1,"vy":0.0,"vyaw":0.0}),
         ),
         ScriptedTurn::final_text("successor control complete"),
     ]);
@@ -2338,29 +2244,45 @@ async fn takeover_after_failed_skill_keeps_old_task_isolated() {
         .await
         .expect("old snapshot")
         .trace_id;
-    let move_step = motion_step_run_id("t-move-1", 0);
+    let diagnostics = embodied
+        .facade
+        .run_diagnostics(&run_old, None)
+        .await
+        .unwrap();
+    let move_step = diagnostics
+        .actions
+        .iter()
+        .find(|action| action.tool_name == MOTION_TOOL)
+        .unwrap()
+        .run_id
+        .clone();
+    let failed_step_id = diagnostics
+        .actions
+        .iter()
+        .find(|action| action.tool_name == SITREP_TOOL)
+        .unwrap()
+        .run_id
+        .clone();
     let move_step_terminal = wait_for_graph_terminal(&graph_events, &move_step).await;
     assert!(
         move_step_terminal.is_terminal(),
         "the old accepted move must settle terminally before the resume attempt"
     );
-    let resumed_step = embodied.facade.resume_tool(move_step.clone(), true).await;
+    let resumed_step = embodied.facade.resume(&move_step, true).await;
     assert!(
         matches!(
             &resumed_step,
-            GraphOutcome::Failed(error) if error.contains("cannot resume a terminal run")
-        ) || matches!(resumed_step, GraphOutcome::Cancelled),
+            Err(claw_runtime::RuntimeFacadeError::RunNotFound(id)) if id == &move_step
+        ),
         "the old skill step must not resume: {resumed_step:?}"
     );
-    let resumed_call = embodied
-        .facade
-        .resume_tool(agent_tool_run_id(&old_trace, "t-move-1"), true)
-        .await;
+    let call_run_id = agent_tool_run_id(&old_trace, "t-move-1");
+    let resumed_call = embodied.facade.resume(&call_run_id, true).await;
     assert!(
         matches!(
             &resumed_call,
-            GraphOutcome::Failed(error) if error.contains("cannot resume a terminal run")
-        ) || matches!(resumed_call, GraphOutcome::Cancelled),
+            Err(claw_runtime::RuntimeFacadeError::RunNotFound(id)) if id == &call_run_id
+        ),
         "the old skill_run call must not resume either: {resumed_call:?}"
     );
     let revive_old = embodied.facade.resume(&run_old, true).await;
@@ -2408,31 +2330,24 @@ async fn takeover_after_failed_skill_keeps_old_task_isolated() {
     assert_eq!(record_old.lifecycle_state, RunLifecycleState::Cancelled);
 
     // Proof four: no graph run settled twice with different terminals.
+    let graph_run_ids = [
+        move_step.clone(),
+        failed_step_id.clone(),
+        agent_tool_run_id(&old_trace, "t-move-1"),
+        agent_tool_run_id(&old_trace, "t-skill-fail"),
+        agent_tool_run_id(&record_new.trace_id, "t2-move-1"),
+    ];
+    for run_id in &graph_run_ids {
+        wait_for_graph_terminal(&graph_events, run_id).await;
+    }
     {
         let events = graph_events.lock().expect("graph events");
-        for run_id in [
-            move_step.clone(),
-            motion_step_run_id("t-skill-fail", 0),
-            agent_tool_run_id(&old_trace, "t-move-1"),
-            agent_tool_run_id(&old_trace, "t-skill-fail"),
-            agent_tool_run_id(&record_new.trace_id, "t2-move-1"),
-        ] {
-            let terminals: Vec<RunStatus> = events
-                .iter()
-                .filter(|event| event.run_id == run_id && event.status.is_terminal())
-                .map(|event| event.status)
-                .collect();
-            if !terminals.is_empty() {
-                assert!(
-                    terminals.windows(2).all(|pair| pair[0] == pair[1]),
-                    "graph run {run_id} settled twice: {terminals:?}"
-                );
-            }
+        for run_id in graph_run_ids {
+            assert_single_terminal_status(&events, &run_id);
         }
     }
     // The failed observation skill's step must have written Failed.
-    let failed_step =
-        wait_for_graph_terminal(&graph_events, &motion_step_run_id("t-skill-fail", 0)).await;
+    let failed_step = wait_for_graph_terminal(&graph_events, &failed_step_id).await;
     assert_eq!(
         failed_step,
         RunStatus::Failed,
@@ -2481,6 +2396,11 @@ async fn takeover_after_failed_skill_keeps_old_task_isolated() {
 
     // Proof six: the old worker exited — the run reached its terminal state
     // and the runtime's admission capacity is fully restored.
+    wait_until(
+        || embodied.facade.run_capacity().2 == embodied.facade.run_capacity().0,
+        "both request tails must release their admission slots",
+    )
+    .await;
     assert_eq!(
         embodied.facade.run_capacity().2,
         embodied.facade.run_capacity().0,
@@ -2490,5 +2410,9 @@ async fn takeover_after_failed_skill_keeps_old_task_isolated() {
     assert_eq!(probe.dispatches.load(Ordering::Acquire), 0);
     graph_collector.abort();
     sse_collector.abort();
+    assert!(graph_collector.await.unwrap_err().is_cancelled());
+    assert!(sse_collector.await.unwrap_err().is_cancelled());
+    drop(agent);
+    drop(lease);
     teardown(&embodied).await;
 }

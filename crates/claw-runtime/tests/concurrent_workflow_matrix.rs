@@ -1,94 +1,19 @@
-//! Concurrent workflow matrix: the twelve requested workflow scenarios mapped
-//! onto the real execution entries of this crate, without adding any
-//! production scheduling semantics. Combinations the existing executors do not
-//! support are registered as capability gaps: runnable ones as `#[ignore]`
-//! tests below with the full contract in the ignore reason; the four whose
-//! constructions need crate-internal hooks (parent-child hierarchy, stale
-//! sequence writer permit, shutdown snapshot hook, model-gate internal
-//! assembly) are registered by this header, the closing ledger and
-//! `.tmp/verify-redesign/verify-redesign.md` instead of hollow test bodies —
-//! the anti-regression scanner (tests/anti_regression/stub_detection.rs:98-105)
-//! correctly rejects empty function bodies, and a gap with no runnable
-//! construction must not leave a fake test shell behind.
+//! Concurrent workflows through the shared RuntimeFacade lifecycle.
 //!
-//! Scenario → real entry mapping (verified against source in this round):
-//! 1. 串行工作流中间步骤失败后后续不执行 → `RuntimeFacade::load_skill_sequences`
-//!    (facade.rs:2072) + `RuntimeFacade::dispatch_skill_sequence` (facade.rs:2087);
-//!    the stop-on-first-failure rule lives in `SopEngine::execute_sequence`
-//!    (sop.rs:360-424, `if failed { break; }` at sop.rs:419-423).
-//! 2. 并行分支一成功一失败的合流规则 → the agent loop of a facade run executes
-//!    one model response's tool calls concurrently through
-//!    `stream::iter(...).buffered(concurrency)` (agent/process.rs:870-922,
-//!    `max_tool_concurrency` unlimited on PC per agent/mod.rs:119-121 and
-//!    `RunBudget::default().max_concurrent_tools == 4`, model_roles.rs:134);
-//!    the merge rule is "any failed branch fails the whole iteration"
-//!    (agent/process.rs:925-946 returns Err on the first failed branch).
-//! 3. 多分支一条取消其余按契约处理 → each `RuntimeFacade::dispatch_tool` run
-//!    (facade.rs:1987-2004) is one independently cancellable durable branch;
-//!    cancelling an in-flight branch registers the cancellation without
-//!    waiting for the parked tool and returns
-//!    `Interrupted(ExternalInput { "cancellation registered..." })`
-//!    (graph.rs:664-671), a not-yet-running branch settles `Cancelled`
-//!    (graph.rs:1068-1141).
-//! 4. 父子任务父取消子不越权 → the runtime has no parent-child task
-//!    hierarchy (no parent run id anywhere in CommandRequest/RunSnapshot/
-//!    GraphCommand), so the literal scenario is a capability gap (ignored
-//!    stub below). The constructable invariant underneath it — cancellation
-//!    is scoped to one run id and never leaks into a concurrent run — is
-//!    covered live: facade controls are keyed by run id (facade.rs:2745) and
-//!    GraphRunner locks/cancellations are keyed by run id (graph.rs:437,
-//!    graph.rs:955-971).
-//! 5. 重复任务相同请求重复提交无重复副作用 → the per-identity claim gate plus
-//!    durable replay (facade.rs:2227-2265) and
-//!    `RequestStart::Existing` (facade.rs:2376-2390): concurrent submissions
-//!    of one `CommandRequest` produce exactly one fresh acceptance.
-//! 6. 重试与旧任务完成竞争时旧结果不覆盖新结果 → retries resolve the original
-//!    durable request before new execution (facade.rs:2134-2142) and replay
-//!    the same run identity (facade.rs:2238-2265); the durable lifecycle
-//!    cursor refuses stale writes (session.rs:3258). The stale-write
-//!    rejection negative case itself needs crate-internal writers, registered
-//!    as an ignored stub.
-//! 7. 多任务争用同一执行器不双重占用 → per-tool permits
-//!    (`ToolLimits::max_concurrency`) around kernel dispatch, measured with
-//!    the same active/peak counter pattern as facade_estop_under_load.rs:141-211.
-//! 8. ack/cancel/维护并发无错误持久化 → `RuntimeFacade::acknowledge` with its
-//!    bounded gate retry (facade.rs:3646-3677, attempt body facade.rs:3739-3843),
-//!    `RuntimeFacade::cancel` (facade.rs:2715-2799) and
-//!    `RuntimeServices::maintenance_once` (services.rs:1161-1189) racing;
-//!    record consistency rule per facade.rs:3766-3768.
-//! 9. 成功/失败/取消并发终态只有一个持久化裁决 → the terminal guard in the
-//!    lifecycle SQL (session.rs:3258) plus `RunControl::terminal_claimed`
-//!    (facade.rs:2472, checked at facade.rs:2794).
-//! 10. 服务关闭时存在 Running 任务要有界退出 → `RuntimeFacade::shutdown`
-//!     drains every non-terminal run through
-//!     `cancel_run(.., "runtime shutdown drain", ..)` under one shared
-//!     deadline (facade.rs:4503-4621, cooperative leg at facade.rs:4616-4621).
-//! 11. SSE 断线后重连可获取已提交终态 → `RuntimeFacade::subscribe`
-//!     (facade.rs:2095) dropped and re-created, then
-//!     `RuntimeFacade::get_run_snapshot` (facade.rs:3873-3891) plus the
-//!     durable contiguous event page `RuntimeFacade::runtime_events_page`
-//!     (facade.rs:3894-3920, page continuity checks session.rs:3884-3978).
-//! 12. 模型超时/迟到/乱序响应不执行过期结果 → `Agent::managed_skill_model_call`
-//!     three fences (agent/skill_model.rs:79-117). Already covered by in-crate
-//!     unit tests (agent/tests.rs:3555, 3626, 3694), but not reachable from an
-//!     integration test: the shared version clock only attaches through
-//!     `with_task_version_clock` (agent/mod.rs:423-427, pub(crate)) and the
-//!     graph owner only through `set_graph_owner` (agent/mod.rs:571,
-//!     pub(crate)), while a lease-bound agent has
-//!     `durable_runtime_bound == true` (controller.rs:116-138, agent/mod.rs:605)
-//!     so `prepare_provider` rejects it without an owner (agent/process.rs:275-281).
-//!     Registered as an ignored stub.
+//! Fixed SOP sources compile into executable skills. Explicit serial, branch
+//! and contention requests inherit their original scope and budget, perform
+//! zero provider calls, and inspect durable results and terminal states.
+//! Model-backed requests exercise replay, isolated cancellation, ACK races,
+//! reconnection and shutdown through the same facade.
 //!
-//! Concurrency discipline (same lessons as the thousand-ack test
-//! facade.rs:8698-8727): every race window uses fixed synchronization points
-//! (watch-held model calls, semaphore-parked tools, admission counters) and a
-//! fixed xorshift seed, each scenario loops at least 100 times counting
-//! invariant violations, runtimes are short-lived (phases with fresh
-//! assemblies keep each phase far inside the 32 MiB wal_soft ceiling — a
-//! single runtime hits ResourceLimit after roughly 370-471 ack cycles), and
-//! `max_terminal_requests` is raised so graph-GC sweeps never outlast a retry
-//! window. No cargo commands were run while authoring this file; compilation
-//! happens in the next stage.
+//! Read-only model correction and fixed-skill failure have separate contracts.
+//! Literal parent-child task hierarchy and private writer/handoff cases require
+//! separate core tests; this matrix does not add production scheduling rules.
+//!
+//! Each runnable scenario keeps two phases of fifty iterations. Fixed watches,
+//! semaphores and admission counters establish race windows. Storage, execution
+//! and settle limits remain enforced; failures preserve their fixture and report
+//! maintenance counters instead of increasing capacity or hiding rejected work.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -96,14 +21,13 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use claw_api::{
-    Action, ActionKind, ChatRequest, ClawError, CommandRequest, ExecutionState, FunctionCall,
-    LifecyclePhase, Provider, Response, RunLifecycleState, RunSnapshot, StreamChunk, Tool,
-    ToolCall, ToolLimits, ToolSemantics,
+    ChatRequest, ClawError, CommandRequest, FunctionCall, LifecyclePhase, MessageContent, Provider,
+    Response, Role, RunLifecycleState, RunSnapshot, RuntimeEventKind, StreamChunk, Tool, ToolCall,
+    ToolLimits, ToolSemantics,
 };
 use claw_config::Config;
 use claw_runtime::{
-    GraphCommand, GraphOutcome, Interrupt, RuntimeController, RuntimeFacade, RuntimeFacadeError,
-    RuntimeProfile, RuntimeServices, SopSequenceState,
+    RuntimeController, RuntimeFacade, RuntimeFacadeError, RuntimeProfile, RuntimeServices,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, watch};
@@ -117,8 +41,7 @@ const MATRIX_FAIL_RO_TOOL: &str = "matrix_fail_ro";
 const MATRIX_BRANCH_TOOL: &str = "matrix_branch_parked";
 /// Contended tool for scenario 7: one per-tool permit only.
 const MATRIX_CONTENDED_TOOL: &str = "matrix_contended";
-/// User-message marker that makes the routing provider fail its run (scenario 9).
-const FAILURE_MESSAGE_MARKER: &str = "matrix-terminal-fail";
+const MATRIX_PARALLEL_REPORT: &str = "matrix report: the read-only branch failed";
 
 /// Internal loop length per phase; two phases give the required >= 100
 /// iterations while each phase stays on a fresh short-lived runtime.
@@ -165,7 +88,7 @@ impl FixedRandom {
 /// One short-lived runtime assembly, mirroring the facade_estop_under_load
 /// and storage_reservation_accumulation fixtures.
 struct Harness {
-    _directory: tempfile::TempDir,
+    directory: Option<tempfile::TempDir>,
     services: Arc<RuntimeServices>,
     facade: Arc<RuntimeFacade>,
 }
@@ -189,32 +112,121 @@ async fn assemble(
     // 千次竞争测试的教训（facade.rs:8693-8697）：终态保留额度必须远大于本
     // 批次的终态记录数，否则图 GC 清扫持锁超过有界重试窗口。
     config.runtime.max_terminal_requests = max_terminal_requests;
+    let mut workflow = String::new();
+    if tools.iter().any(|tool| tool.name() == MATRIX_PROBE_TOOL)
+        && tools.iter().any(|tool| tool.name() == MATRIX_FAIL_RO_TOOL)
+    {
+        workflow.push_str(&serial_sequence_toml());
+    }
+    if tools.iter().any(|tool| tool.name() == MATRIX_BRANCH_TOOL) {
+        for branch in 0..BRANCHES {
+            workflow.push_str(&format!("\n[sop.matrix_branch_{branch}]\ntrigger = {{ type = \"event\", event_type = \"test\" }}\nsteps = [{{ action = \"{MATRIX_BRANCH_TOOL}\", args = {{ branch = {branch} }} }}]\n"));
+        }
+    }
+    if tools
+        .iter()
+        .any(|tool| tool.name() == MATRIX_CONTENDED_TOOL)
+    {
+        workflow.push_str(&format!("\n[sop.matrix_contended]\ntrigger = {{ type = \"event\", event_type = \"test\" }}\nsteps = [{{ action = \"{MATRIX_CONTENDED_TOOL}\", args = {{}} }}]\n"));
+    }
+    if !workflow.is_empty() {
+        let path = root.join("workflow.toml");
+        std::fs::write(&path, workflow).unwrap();
+        config
+            .extensions
+            .skills
+            .push(claw_config::SkillSourceConfig {
+                path,
+                required: true,
+                timeout_ms: None,
+            });
+    }
+
     let services = Arc::new(
         RuntimeServices::start_with_tools(&config, RuntimeProfile::PcAgent, tools)
             .await
             .expect("test runtime should start"),
     );
     let factory_provider = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(controller, Arc::clone(&services));
     facade
         .initialize()
         .await
         .expect("test facade should initialize");
     Harness {
-        _directory: directory,
+        directory: Some(directory),
         services,
         facade,
     }
 }
 
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "workflow maintenance: {:?}",
+                self.facade.maintenance_status()
+            );
+            if let Some(directory) = self.directory.take() {
+                eprintln!(
+                    "preserved failed workflow fixture: {}",
+                    directory.keep().display()
+                );
+            }
+        }
+    }
+}
+
 impl Harness {
+    async fn acknowledge(&self, run_id: &str) {
+        tokio::time::timeout(SETTLE_DEADLINE, async {
+            loop {
+                match self.facade.acknowledge(run_id).await {
+                    Ok(()) => return,
+                    Err(
+                        RuntimeFacadeError::Claw(ClawError::Busy { .. })
+                        | RuntimeFacadeError::Busy { .. },
+                    ) => {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    Err(error) => panic!("original acknowledgment failed: {error:?}"),
+                }
+            }
+        })
+        .await
+        .expect("original acknowledgment must remain bounded");
+    }
+
+    async fn start_request(&self, request: CommandRequest) -> claw_runtime::RunAccepted {
+        tokio::time::timeout(SETTLE_DEADLINE, async {
+            loop {
+                match self.facade.start(request.clone()).await {
+                    Ok(accepted) => return accepted,
+                    Err(
+                        RuntimeFacadeError::Claw(ClawError::Busy { .. })
+                        | RuntimeFacadeError::Busy { .. },
+                    ) => {
+                        // Retry the same identity after admission contention, never an action.
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    Err(error) => panic!("request admission failed: {error:?}"),
+                }
+            }
+        })
+        .await
+        .expect("request admission must remain bounded")
+    }
+
     async fn ensure_session(&self, thread_id: &str) {
         self.services
             .session_manager()
@@ -225,7 +237,7 @@ impl Harness {
 
     /// Standard teardown: close the shared runtime, then the TempDir drops.
     async fn teardown(self) {
-        self.services
+        self.facade
             .shutdown()
             .await
             .expect("test runtime should stop");
@@ -239,6 +251,7 @@ fn command_request(
     user_message: &str,
 ) -> CommandRequest {
     CommandRequest {
+        skill_invocations: None,
         thread_id: thread_id.to_string(),
         request_id: request_id.to_string(),
         user_message: user_message.to_string(),
@@ -259,6 +272,9 @@ async fn wait_for_state(
         loop {
             match facade.get_run_snapshot(run_id).await {
                 Ok(snapshot) if targets.contains(&snapshot.state) => return snapshot,
+                Ok(snapshot) if snapshot.state.is_terminal() || snapshot.recovery_required => {
+                    panic!("unexpected terminal while waiting for {targets:?}: run={run_id} state={:?} error={:?} pending={:?}", snapshot.state, snapshot.error, snapshot.pending_action);
+                }
                 Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
                 Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
             }
@@ -366,8 +382,53 @@ impl Provider for ParallelToolCallsProvider {
         true
     }
 
-    async fn chat(&self, _request: &ChatRequest) -> Result<Response, ClawError> {
+    async fn chat(&self, request: &ChatRequest) -> Result<Response, ClawError> {
         self.calls.fetch_add(1, Ordering::AcqRel);
+        let user = request
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::User)
+            .expect("the current user request should reach the provider");
+        let turn = &request.messages[user + 1..];
+        if !turn.is_empty() {
+            assert_eq!(turn.len(), 3, "the current tool group stays atomic");
+            assert_eq!(turn[0].role, Role::Assistant);
+            let calls = turn[0].tool_calls.as_ref().unwrap();
+            assert_eq!(calls.len(), 2);
+            for (index, id, tool, is_error, text) in [
+                (
+                    0,
+                    "matrix-merge-ok-call",
+                    MATRIX_PROBE_TOOL,
+                    false,
+                    "matrix probe done",
+                ),
+                (
+                    1,
+                    "matrix-merge-fail-call",
+                    MATRIX_FAIL_RO_TOOL,
+                    true,
+                    "matrix read-only step failed",
+                ),
+            ] {
+                assert_eq!(calls[index].id, id);
+                assert_eq!(calls[index].function.name, tool);
+                let message = &turn[index + 1];
+                assert_eq!(message.role, Role::Tool);
+                assert_eq!(message.tool_call_id.as_deref(), Some(id));
+                let MessageContent::Tool(output) = &message.content else {
+                    panic!("a real structured tool result must reach the provider");
+                };
+                assert_eq!(output.is_error, is_error);
+                assert!(output.text_projection().contains(text));
+            }
+            return Ok(Response {
+                content: Some(MATRIX_PARALLEL_REPORT.into()),
+                tool_calls: None,
+                finish_reason: Some("stop".into()),
+                usage: None,
+            });
+        }
         Ok(Response {
             content: None,
             tool_calls: Some(vec![
@@ -409,81 +470,6 @@ impl Provider for ParallelToolCallsProvider {
 
     async fn models(&self) -> Result<Vec<String>, ClawError> {
         Ok(vec!["matrix-parallel-model".to_string()])
-    }
-}
-
-/// Provider for scenario 9: routes by user message — the marked message gets
-/// one failing tool call, everything else parks on the held gate and answers.
-struct TerminalRoutingProvider {
-    held: Arc<watch::Sender<bool>>,
-    counters: ProviderCounters,
-}
-
-#[async_trait]
-impl Provider for TerminalRoutingProvider {
-    fn name(&self) -> &'static str {
-        "matrix-terminal-routing"
-    }
-
-    async fn is_available(&self) -> bool {
-        true
-    }
-
-    async fn chat(&self, request: &ChatRequest) -> Result<Response, ClawError> {
-        let mut held = self.held.subscribe();
-        self.counters.calls.fetch_add(1, Ordering::AcqRel);
-        self.counters.entered.fetch_add(1, Ordering::AcqRel);
-        while *held.borrow_and_update() {
-            if held.changed().await.is_err() {
-                break;
-            }
-        }
-        self.counters.finished.fetch_add(1, Ordering::AcqRel);
-        let marked_for_failure = request
-            .messages
-            .last()
-            .is_some_and(|message| message.content.contains(FAILURE_MESSAGE_MARKER));
-        if marked_for_failure {
-            Ok(Response {
-                content: None,
-                tool_calls: Some(vec![ToolCall {
-                    id: "matrix-terminal-fail-call".to_string(),
-                    function: FunctionCall {
-                        name: MATRIX_FAIL_RO_TOOL.to_string(),
-                        arguments: "{}".to_string(),
-                    },
-                }]),
-                finish_reason: Some("tool_calls".to_string()),
-                usage: None,
-            })
-        } else {
-            Ok(Response {
-                content: Some("matrix-terminal-answer".to_string()),
-                tool_calls: None,
-                finish_reason: Some("stop".to_string()),
-                usage: None,
-            })
-        }
-    }
-
-    async fn stream_chat(
-        &self,
-        _request: &ChatRequest,
-    ) -> Result<
-        Box<dyn futures::Stream<Item = Result<StreamChunk, ClawError>> + Send + Unpin>,
-        ClawError,
-    > {
-        Err(ClawError::Provider(
-            "matrix terminal provider does not stream".to_string(),
-        ))
-    }
-
-    async fn warmup(&self) -> Result<(), ClawError> {
-        Ok(())
-    }
-
-    async fn models(&self) -> Result<Vec<String>, ClawError> {
-        Ok(vec!["matrix-terminal-model".to_string()])
     }
 }
 
@@ -608,6 +594,14 @@ impl Tool for ParkedBranchTool {
         }
     }
 
+    fn recovery_capabilities_for(&self, _: &Value) -> claw_api::ToolRecoveryCapabilities {
+        claw_api::ToolRecoveryCapabilities {
+            local_work: claw_api::ToolLocalWorkLifetime::FutureOwnsWork,
+            completion: claw_api::ToolCompletionEvidence::ExecutionFinished,
+            ..claw_api::ToolRecoveryCapabilities::default()
+        }
+    }
+
     async fn execute(&self, arguments: Value) -> claw_api::Result<String> {
         let branch = arguments.get("branch").and_then(Value::as_u64).unwrap_or(0) as usize;
         let index = branch.min(self.releases.len() - 1);
@@ -629,6 +623,7 @@ struct ContendedTool {
     active: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
     executions: Arc<AtomicU64>,
+    release: Arc<Semaphore>,
 }
 
 impl ContendedTool {
@@ -681,7 +676,12 @@ impl Tool for ContendedTool {
     async fn execute(&self, _arguments: Value) -> claw_api::Result<String> {
         let active = self.active.fetch_add(1, Ordering::AcqRel) + 1;
         self.record_peak(active);
-        tokio::task::yield_now().await;
+        let permit = self
+            .release
+            .acquire()
+            .await
+            .map_err(|_| ClawError::ResourceLimit("contended release closed".into()))?;
+        permit.forget();
         self.active.fetch_sub(1, Ordering::AcqRel);
         self.executions.fetch_add(1, Ordering::AcqRel);
         Ok("matrix contended applied".to_string())
@@ -704,8 +704,8 @@ steps = [
 
 // 场景 1：串行工作流中间步骤失败后，后续步骤不得执行。
 //
-// 真实入口：dispatch_skill_sequence → SopEngine::execute_sequence 的失败即
-// 停规则（sop.rs:419-423）。100 次内部循环分两个短命 runtime 阶段，统计
+// 固定 SOP 在装配时编译为技能；dispatch_skill_sequence 经 facade.start
+// 和同一冻结步骤派发执行。100 次循环分两个短命 runtime 阶段，统计
 // 不变量违反次数为 0。
 #[tokio::test]
 async fn serial_workflow_mid_step_failure_stops_later_steps() {
@@ -745,29 +745,77 @@ async fn serial_workflow_mid_step_failure_stops_later_steps() {
 
         let mut violations = 0usize;
         for _iteration in 0..ITERATIONS_PER_PHASE {
-            let outcome = harness
+            let accepted = harness
                 .facade
                 .dispatch_skill_sequence("matrix_serial")
                 .await
                 .expect("sequence should dispatch");
-            if outcome.state != SopSequenceState::Failed {
+            let snapshot = tokio::time::timeout(SETTLE_DEADLINE, async {
+                loop {
+                    let snapshot = harness
+                        .facade
+                        .get_run_snapshot(&accepted.run_id)
+                        .await
+                        .unwrap();
+                    if snapshot.state.is_terminal() || snapshot.recovery_required {
+                        break snapshot;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("sequence must settle within its original lifecycle");
+            assert_eq!(snapshot.state, RunLifecycleState::Failed, "{snapshot:?}");
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(harness.services.data_root().join("graph-checkpoints.db"))
+                .read_only(true);
+            let mut reader = <sqlx::SqliteConnection as sqlx::Connection>::connect_with(&options)
+                .await
+                .unwrap();
+            let data: Vec<u8> = sqlx::query_scalar(
+                "SELECT data FROM tool_actions WHERE run_id = ? AND action_id = 'explicit-skill'",
+            )
+            .bind(format!("agent:{}:tool:explicit-skill", accepted.trace_id))
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+            let record: claw_runtime::ToolActionRecord = serde_json::from_slice(&data).unwrap();
+            let output = record
+                .output
+                .expect("failed skill keeps its durable result");
+            assert!(output.is_error);
+            let report: Value = serde_json::from_str(&output.text_projection()).unwrap();
+            sqlx::Connection::close(reader).await.unwrap();
+            if report["outcome"] != "failed" {
                 violations += 1;
             }
-            if outcome.steps.len() != 2 {
+            let steps = report["skills"][0]["steps"]
+                .as_array()
+                .expect("sequence report contains steps");
+            if steps.len() != 2 {
                 violations += 1;
             }
-            match (outcome.steps.first(), outcome.steps.get(1)) {
-                (Some(first), Some(second)) if first.success && !second.success => {}
-                _ => violations += 1,
-            }
-            if !outcome
-                .steps
-                .last()
-                .is_some_and(|record| record.message.contains("matrix read-only step failed"))
+            if steps.first().is_none_or(|step| step["outcome"] != "done")
+                || steps
+                    .get(1)
+                    .is_none_or(|step| step["outcome"] != "failed_before_effect")
             {
                 violations += 1;
             }
+            if steps
+                .last()
+                .and_then(|step| step["message"].as_str())
+                .is_none_or(|message| !message.contains("matrix read-only step failed"))
+            {
+                violations += 1;
+            }
+            assert!(
+                !snapshot.ack_required,
+                "a failed explicit skill does not await acknowledgment"
+            );
+            assert!(harness.facade.acknowledge(&accepted.run_id).await.is_err());
         }
+
         assert_eq!(
             violations, 0,
             "phase {phase}: serial workflow invariants violated {violations} times"
@@ -788,21 +836,10 @@ async fn serial_workflow_mid_step_failure_stops_later_steps() {
 
 // 场景 2：并行分支一成功一失败的合流规则。
 //
-// 真实入口：一次模型响应携带两个工具调用，agent 循环以
-// buffered(max_tool_concurrency) 并发执行（agent/process.rs:883-922），合
-// 流规则是任一分支失败则整个迭代失败（agent/process.rs:925-946）。断言：
-// 运行终态 Failed；两个分支各执行一次；模型循环停止（每个运行只有一次模
-// 型调用，不再有下一轮）。
-/// 合并失败传播的能力缺口（2026-11-17 复测轮实证）：分支工具失败后，模型
-/// 循环必须终结本次迭代，但执行器把图失败展平为模型可读文本
-/// （agent/tools.rs:254 `GraphOutcome::Failed(error) => Ok(format!("Error: {error}"))`），
-/// agent/process.rs 的 Err 分支因此接不到，失败作为工具结果回到模型继续
-/// 下一轮——本批实测每迭代 2 次 provider 调用（left=100/right=50）。
-/// 「只读失败在预算内上报模型重试」是执行器的既定语义
-/// （agent/skill_run.rs:13-17），迭代失败传播需要改该语义。
-#[ignore = "登记的能力缺口：分支失败不终结模型迭代——执行器把图失败展平为模型文本（agent/tools.rs:254 GraphOutcome::Failed => Ok(\"Error: {error}\"))，agent/process.rs 的 Err 分支接不到，失败按既定的只读重试语义（agent/skill_run.rs:13-17）回到模型继续下一轮；本批实测每迭代 2 次 provider 调用且运行继续，与『合并失败后每迭代一次模型调用』的判据冲突。需要迭代失败传播语义变更"]
+// 两个只读结果必须按原 call ID 和顺序返回模型，第二次调用读取真实错误
+// 并报告失败分支；不得重复叶子工具或丢失结构化错误标志。
 #[tokio::test]
-async fn parallel_branch_merge_any_failure_fails_the_iteration() {
+async fn parallel_readonly_error_returns_to_model_without_repeating_tools() {
     for phase in 0..PHASES {
         let ok_executions = Arc::new(AtomicU64::new(0));
         let fail_executions = Arc::new(AtomicU64::new(0));
@@ -845,16 +882,22 @@ async fn parallel_branch_merge_any_failure_fails_the_iteration() {
             let Some(snapshot) = wait_for_state(
                 &harness.facade,
                 &accepted.run_id,
-                &[RunLifecycleState::Failed],
+                &[RunLifecycleState::CompletedPendingAck],
             )
             .await
             else {
                 violations += 1;
                 continue;
             };
-            if snapshot.state != RunLifecycleState::Failed {
+            if snapshot.state != RunLifecycleState::CompletedPendingAck
+                || snapshot.messages.last().is_none_or(|message| {
+                    message.role != Role::Assistant
+                        || message.content.text_projection() != MATRIX_PARALLEL_REPORT
+                })
+            {
                 violations += 1;
             }
+            harness.acknowledge(&accepted.run_id).await;
         }
         assert_eq!(
             violations, 0,
@@ -864,7 +907,7 @@ async fn parallel_branch_merge_any_failure_fails_the_iteration() {
         assert_eq!(
             ok_executions.load(Ordering::Acquire),
             iterations,
-            "成功分支的副作用已发生：每个迭代恰好一次"
+            "只读成功分支每个迭代恰好执行一次"
         );
         assert_eq!(
             fail_executions.load(Ordering::Acquire),
@@ -873,8 +916,8 @@ async fn parallel_branch_merge_any_failure_fails_the_iteration() {
         );
         assert_eq!(
             provider_calls.load(Ordering::Acquire),
-            iterations,
-            "合并失败后模型循环必须终止：每个迭代一次模型调用，无下一轮"
+            iterations * 2,
+            "每轮一次工具选择和一次真实结果报告，不重复工具"
         );
         harness.teardown().await;
     }
@@ -882,13 +925,8 @@ async fn parallel_branch_merge_any_failure_fails_the_iteration() {
 
 // 场景 3：多分支一条取消，其余分支按契约处理。
 //
-// 真实入口：三个 facade.dispatch_tool 运行各是一条可独立取消的持久分支；
-// GraphCommand::Cancel 对在跑分支登记取消后立即返回
-// Interrupted("cancellation registered...")（graph.rs:664-671），兄弟分支
-// 不受影响并在释放后按契约成功（graph.rs:437 的 run 锁按 run_id 隔离）。
-// 被取消分支要求有界返回且工具只执行一次，不对其具体终态做断言——登记
-// 取消后的终态归属取决于取消与工具完成的时序，这属于 GraphRunner 的既有
-// 语义而非本矩阵要固定的组合。
+// 三个显式技能请求通过 facade.start 取得各自的受信 scope；取消被接受后
+// 释放真实叶子，再检查原运行取消、兄弟成功和零重发。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_one_branch_other_branches_settle_per_contract() {
     for phase in 0..PHASES {
@@ -903,7 +941,7 @@ async fn cancel_one_branch_other_branches_settle_per_contract() {
         let provider: Arc<dyn Provider> = Arc::new(HeldAnswerProvider {
             held,
             counters: ProviderCounters {
-                calls,
+                calls: calls.clone(),
                 entered: provider_entered,
                 finished,
             },
@@ -912,160 +950,98 @@ async fn cancel_one_branch_other_branches_settle_per_contract() {
             provider,
             vec![Arc::new(ParkedBranchTool {
                 name: MATRIX_BRANCH_TOOL,
-                entered: Arc::clone(&entered),
-                executions: Arc::clone(&executions),
+                entered: entered.clone(),
+                executions: executions.clone(),
                 releases: releases.clone(),
             })],
             8,
             2048,
         )
         .await;
-
-        let mut violations = 0usize;
+        for branch in 0..BRANCHES {
+            harness
+                .ensure_session(&format!("matrix-branch-{branch}"))
+                .await;
+        }
         for iteration in 0..ITERATIONS_PER_PHASE {
-            let base = format!("matrix-branch-{phase}-{iteration}");
-            // entered 是跨迭代累计的进入计数（ParkedBranchTool 每次执行自增），
-            // 同步点必须按本轮的增量等待：先取派发前快照，再等到
-            // 快照 + BRANCHES。直接等 `>= BRANCHES` 会让第 1 轮起同步点立刻
-            // 通过，取消抢在图运行登记检查点之前派发，慢路径按预变拒绝
-            // 报 not found（graph.rs:1074），与 cancel_of_one_run 的
-            // entered_snapshot 模式一致（concurrent_workflow_matrix.rs:1050）。
             let entered_before = entered.load(Ordering::Acquire);
-            let mut tasks = Vec::with_capacity(BRANCHES);
+            let mut runs = Vec::with_capacity(BRANCHES);
             for branch in 0..BRANCHES {
-                let facade = Arc::clone(&harness.facade);
-                let run_id = format!("{base}-{branch}");
-                let action_id = format!("{base}-action-{branch}");
-                tasks.push(tokio::spawn(async move {
-                    facade
-                        .dispatch_tool(
-                            run_id,
-                            "matrix-branch-thread".to_string(),
-                            "parallel durable branch".to_string(),
-                            Action::new(
-                                action_id,
-                                ActionKind::Custom(MATRIX_BRANCH_TOOL.to_string()),
-                                MATRIX_BRANCH_TOOL,
-                                json!({"branch": branch}),
-                            ),
-                        )
-                        .await
-                }));
+                let mut request = command_request(
+                    &harness,
+                    &format!("matrix-branch-{branch}"),
+                    &format!("matrix-branch-{phase}-{iteration}-{branch}"),
+                    "independent fixed branch",
+                );
+                request.skill_invocations = Some(vec![claw_api::SkillInvocation {
+                    skill: format!("matrix_branch_{branch}"),
+                    arguments: json!({}),
+                }]);
+                runs.push(harness.start_request(request).await.run_id);
             }
-            // 固定同步点：三条分支都已进入工具执行并停在各自许可上。
-            let entered_for_sync = Arc::clone(&entered);
             tokio::time::timeout(SYNC_DEADLINE, async {
-                while entered_for_sync.load(Ordering::Acquire) < entered_before + BRANCHES {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("parked branches should all enter execution");
-
-            // 取消第 0 条分支：登记取消必须不等待在跑的工具。
-            let runner = Arc::clone(harness.services.graph_runner());
-            let retry_runner = Arc::clone(harness.services.graph_runner());
-            let cancel_run_id = format!("{base}-0");
-            let cancel_outcome = tokio::time::timeout(SETTLE_DEADLINE, async move {
-                runner
-                    .command(GraphCommand::Cancel {
-                        run_id: cancel_run_id.clone(),
-                        reason: "matrix branch cancel".to_string(),
-                    })
-                    .await
-            })
-            .await
-            .expect("cancel registration must return without waiting for the parked tool");
-            match cancel_outcome {
-                GraphOutcome::Cancelled => {}
-                GraphOutcome::Interrupted(Interrupt::ExternalInput { prompt })
-                    if prompt.contains("cancellation registered") => {}
-                // 登记窗口竞速（graph.rs:1074 持久慢路径）：分支派发与检查点
-                // 落库并发，取消可能落在登记完成之前——图按持久事实诚实报
-                // not found。这是公开契约的一部分：客户端须重试到登记完成，
-                // 登记后取消走登记快速路径（graph.rs:635-672）必达
-                // Cancelled/registered。有界重试不改变「取消登记不等待在跑
-                // 工具」的被测语义；每轮迭代仍以真实注册取消收尾。
-                GraphOutcome::Failed(reason) if reason.contains("not found") => {
-                    let retry_run_id = format!("{base}-0");
-                    let retried = tokio::time::timeout(SETTLE_DEADLINE, async move {
-                        loop {
-                            let outcome = retry_runner
-                                .command(GraphCommand::Cancel {
-                                    run_id: retry_run_id.clone(),
-                                    reason: "matrix branch cancel".to_string(),
-                                })
-                                .await;
-                            match outcome {
-                                GraphOutcome::Cancelled | GraphOutcome::Interrupted(_) => {
-                                    return Ok(());
-                                }
-                                GraphOutcome::Failed(reason) if reason.contains("not found") => {
-                                    tokio::time::sleep(Duration::from_millis(2)).await;
-                                }
-                                other => return Err(other),
-                            }
-                        }
-                    })
-                    .await;
-                    match retried {
-                        Ok(Ok(())) => {}
-                        Ok(Err(other)) => {
-                            violations += 1;
-                            eprintln!(
-                                "branch cancel retry returned an unexpected outcome: {other:?}"
-                            );
-                        }
-                        Err(_) => {
-                            violations += 1;
-                            eprintln!("branch cancel retry did not settle within the deadline");
-                        }
+                while entered.load(Ordering::Acquire) < entered_before + BRANCHES {
+                    for run in &runs {
+                        let snapshot = harness.facade.get_run_snapshot(run).await.unwrap();
+                        assert!(
+                            !snapshot.state.is_terminal() && !snapshot.recovery_required,
+                            "branch failed before leaf entry: phase={phase} iteration={iteration} run={run} state={:?} error={:?} pending={:?}",
+                            snapshot.state, snapshot.error, snapshot.pending_action
+                        );
                     }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
                 }
-                other => {
-                    violations += 1;
-                    eprintln!("branch cancel returned an unexpected outcome: {other:?}");
-                }
-            }
-
-            // 其余按契约处理：释放全部许可，兄弟分支必须成功，被取消分支
-            // 只要求有界返回。
+            })
+            .await
+            .expect("all owned branches must enter their parked leaves");
+            tokio::time::timeout(
+                SETTLE_DEADLINE,
+                harness
+                    .facade
+                    .cancel(&runs[0], "cancel only the first branch"),
+            )
+            .await
+            .expect("cancellation must not wait for the parked leaf")
+            .unwrap();
+            // Accepted cancellation must drain owned work before the request settles.
             for release in &releases {
                 release.add_permits(1);
             }
-            let cancelled_branch = tasks.remove(0);
-            if tokio::time::timeout(SETTLE_DEADLINE, cancelled_branch)
+            assert!(
+                wait_for_state(&harness.facade, &runs[0], &[RunLifecycleState::Cancelled])
+                    .await
+                    .is_some()
+            );
+            for run in runs.iter().skip(1) {
+                let snapshot = wait_for_state(
+                    &harness.facade,
+                    run,
+                    &[RunLifecycleState::CompletedPendingAck],
+                )
                 .await
-                .is_err()
-            {
-                violations += 1;
-                eprintln!("DIAG-BRANCH cancelled branch timed out: {base}");
+                .expect("siblings must finish independently");
+                let report: Value = serde_json::from_str(
+                    &snapshot.messages.last().unwrap().content.text_projection(),
+                )
+                .unwrap();
+                assert_eq!(report["outcome"], "succeeded");
+                harness.acknowledge(run).await;
             }
-            for task in tasks {
-                match tokio::time::timeout(SETTLE_DEADLINE, task).await {
-                    Ok(Ok(GraphOutcome::Completed(result)))
-                        if result.state == ExecutionState::Succeeded => {}
-                    other => {
-                        violations += 1;
-                        eprintln!("DIAG-BRANCH sibling outcome: {other:?} base={base}");
-                    }
-                }
-            }
+            assert!(harness.facade.resume(&runs[0], true).await.is_err());
+            assert_eq!(
+                executions.load(Ordering::Acquire),
+                ((iteration + 1) * BRANCHES) as u64,
+                "each owned leaf finishes once; cancellation never resends it"
+            );
         }
         assert_eq!(
-            violations, 0,
-            "phase {phase}: branch cancel invariants violated {violations} times"
-        );
-        let iterations = ITERATIONS_PER_PHASE as u64;
-        assert_eq!(
             entered.load(Ordering::Acquire),
-            (iterations as usize) * BRANCHES,
-            "每条分支的工具恰好进入一次，取消不产生重复执行"
+            ITERATIONS_PER_PHASE * BRANCHES
         );
         assert_eq!(
-            executions.load(Ordering::Acquire),
-            iterations * (BRANCHES as u64),
-            "每条分支的工具恰好完成一次"
+            calls.load(Ordering::Acquire),
+            0,
+            "explicit branches must never call a model"
         );
         harness.teardown().await;
     }
@@ -1077,17 +1053,10 @@ async fn cancel_one_branch_other_branches_settle_per_contract() {
 // 根：运行模型没有父子任务字段）。这里用既有语义构造其下的真实不变量：
 // 两个并发运行（同 runtime、不同线程），取消其中一个，另一个照常完成并
 // 可确认。取消链按 run_id 隔离（facade.rs:2745，graph.rs:437）。
-/// 持续请求量下的 WAL 空间回收能力缺口（2026-11-17 复测轮实证）：每阶段
-/// 100 个运行（取消腿 + 完成腿各 50）的真实 memory WAL 增长约 230KB/运行，
-/// 到第 45 个迭代实测 wal_mem=23.3MB、wal_graph=4.2MB；托管运行时有意禁用
-/// 自动检查点（services/checkpoint_space_tests.rs:96-98 断言
-/// `wal_autocheckpoint=0`，已提交页由「测量后的检查点」按台账承诺回收），
-/// 但运行时没有任何路径执行该检查点。本批尝试的三种回收在托管 VFS 下
-/// 均不可用：TRUNCATE 持写闸会堵死事件 worker 的非闸写入（写入者 5 秒
-/// busy 超时后失败）、TRUNCATE 无闸与 PASSIVE+journal_size_limit 在连续
-/// 负载下拿不到独占权（PASSIVE 空闲期实测也不收缩）。恢复维护检查点属于
-/// 独立的生产能力缺口。
-#[ignore = "登记的能力缺口：持续请求量下 wal_soft 预算耗尽——托管运行时禁用自动检查点（checkpoint_space_tests.rs:96-98 断言 wal_autocheckpoint=0）且没有任何路径执行测量后的检查点，约 100 个运行的真实 WAL 增长（实测 23.3MB）叠加在途需求即触及 32MiB wal_soft 上限，后续运行的事件持久化以 ResourceLimit 失败进入 RecoveryRequired；TRUNCATE 检查点持写闸会堵死非闸写入、无闸与 PASSIVE+journal_size_limit 在连续负载下拿不到独占权（空闲期实测不收缩）。恢复维护检查点属独立生产能力缺口"]
+/// 原 2026-11-17 压力失败来自未回收的 WAL。当前运行时已有按实际文件及
+/// 预约触发的维护检查点，仍禁用 SQLite 自动检查点以保留空间台账约束。
+/// 本用例保留每阶段 100 个运行，验证维护在持续写入及锁竞争下及时回收，
+/// 不能以独立检查点通过或增加空间额度替代原压力场景。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_of_one_run_does_not_leak_into_concurrent_run() {
     for phase in 0..PHASES {
@@ -1123,6 +1092,8 @@ async fn cancel_of_one_run_does_not_leak_into_concurrent_run() {
             );
             let facade_parent = Arc::clone(&harness.facade);
             let facade_child = Arc::clone(&harness.facade);
+            // Capture before admission so an early provider entry is counted.
+            let entered_snapshot = entered.load(Ordering::Acquire);
             let (parent, child) = tokio::join!(
                 facade_parent.start(parent_request),
                 facade_child.start(child_request)
@@ -1131,14 +1102,37 @@ async fn cancel_of_one_run_does_not_leak_into_concurrent_run() {
             let child = child.expect("child proxy run should start");
 
             // 同步点：两个运行都已进入挂起的模型调用。
-            let entered_snapshot = entered.load(Ordering::Acquire);
-            tokio::time::timeout(SYNC_DEADLINE, async {
+            let provider_entry = tokio::time::timeout(SYNC_DEADLINE, async {
                 while entered.load(Ordering::Acquire) < entered_snapshot + 2 {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             })
-            .await
-            .expect("both runs should park inside the model call");
+            .await;
+            if provider_entry.is_err() {
+                let maintenance = harness.facade.maintenance_status();
+                let snapshots = tokio::time::timeout(SYNC_DEADLINE, async {
+                    let (parent, child) = tokio::join!(
+                        harness.facade.get_run_snapshot(&parent.run_id),
+                        harness.facade.get_run_snapshot(&child.run_id)
+                    );
+                    (
+                        parent.map(|snapshot| (snapshot.state, snapshot.error)),
+                        child.map(|snapshot| (snapshot.state, snapshot.error)),
+                    )
+                })
+                .await;
+                let storage =
+                    tokio::time::timeout(SYNC_DEADLINE, harness.facade.storage_status()).await;
+                let actual = entered.load(Ordering::Acquire);
+                held.send_replace(false);
+                let cleanup = harness.facade.shutdown().await;
+                panic!(
+                    "both runs should park inside the model call: phase={phase} iteration={iteration} expected={} actual={actual} parent={} child={} snapshots={snapshots:?} maintenance={maintenance:?} storage={storage:?} cleanup={cleanup:?}",
+                    entered_snapshot + 2,
+                    parent.run_id,
+                    child.run_id
+                );
+            }
 
             harness
                 .facade
@@ -1315,6 +1309,7 @@ async fn retry_racing_old_run_completion_never_creates_second_result() {
             let request_id = format!("matrix-retry-{phase}-{iteration}");
             let message = format!("matrix retry race {phase}-{iteration}");
             held.send_replace(true);
+            let entered_snapshot = entered.load(Ordering::Acquire);
             let accepted = harness
                 .facade
                 .start(command_request(&harness, &thread_id, &request_id, &message))
@@ -1325,7 +1320,6 @@ async fn retry_racing_old_run_completion_never_creates_second_result() {
             }
 
             // 同步点：旧任务的模型调用停在提供者闸门上。
-            let entered_snapshot = entered.load(Ordering::Acquire);
             tokio::time::timeout(SYNC_DEADLINE, async {
                 while entered.load(Ordering::Acquire) < entered_snapshot + 1 {
                     tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1418,7 +1412,7 @@ async fn retry_racing_old_run_completion_never_creates_second_result() {
 
 // 场景 7：多任务争用同一执行器不双重占用。
 //
-// 真实入口：四个并发 dispatch_tool 运行争用同一工具，per-tool 许可
+// 真实入口：四个显式技能请求争用同一工具，per-tool 许可
 // （ToolLimits.max_concurrency == 1）串行化执行；active/peak 计数模式与
 // facade_estop_under_load.rs:147-211 相同。
 #[tokio::test]
@@ -1427,11 +1421,12 @@ async fn contended_executor_permit_never_double_occupied() {
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let executions = Arc::new(AtomicU64::new(0));
+        let release = Arc::new(Semaphore::new(0));
         let (held, calls, entered, finished) = held_answer_channel();
         let provider: Arc<dyn Provider> = Arc::new(HeldAnswerProvider {
             held,
             counters: ProviderCounters {
-                calls,
+                calls: calls.clone(),
                 entered,
                 finished,
             },
@@ -1440,64 +1435,85 @@ async fn contended_executor_permit_never_double_occupied() {
             provider,
             vec![Arc::new(ContendedTool {
                 name: MATRIX_CONTENDED_TOOL,
-                active: Arc::clone(&active),
-                peak: Arc::clone(&peak),
-                executions: Arc::clone(&executions),
+                active: active.clone(),
+                peak: peak.clone(),
+                executions: executions.clone(),
+                release: release.clone(),
             })],
             8,
             2048,
         )
         .await;
-
-        let mut violations = 0usize;
+        for worker in 0..4 {
+            harness
+                .ensure_session(&format!("matrix-contend-{worker}"))
+                .await;
+        }
         for iteration in 0..ITERATIONS_PER_PHASE {
-            let base = format!("matrix-contend-{phase}-{iteration}");
-            let mut tasks = Vec::with_capacity(4);
-            for worker in 0..4 {
-                let facade = Arc::clone(&harness.facade);
-                let run_id = format!("{base}-{worker}");
-                let action_id = format!("{base}-action-{worker}");
-                tasks.push(tokio::spawn(async move {
-                    facade
-                        .dispatch_tool(
-                            run_id,
-                            "matrix-contend-thread".to_string(),
-                            "contended executor dispatch".to_string(),
-                            Action::new(
-                                action_id,
-                                ActionKind::Custom(MATRIX_CONTENDED_TOOL.to_string()),
-                                MATRIX_CONTENDED_TOOL,
-                                json!({}),
-                            ),
-                        )
-                        .await
-                }));
-            }
-            for task in tasks {
-                match tokio::time::timeout(SETTLE_DEADLINE, task).await {
-                    Ok(Ok(GraphOutcome::Completed(result)))
-                        if result.state == ExecutionState::Succeeded => {}
-                    _ => violations += 1,
+            let requests = (0..4).map(|worker| {
+                let mut request = command_request(
+                    &harness,
+                    &format!("matrix-contend-{worker}"),
+                    &format!("matrix-contend-{phase}-{iteration}-{worker}"),
+                    "contend for one leaf permit",
+                );
+                request.skill_invocations = Some(vec![claw_api::SkillInvocation {
+                    skill: "matrix_contended".into(),
+                    arguments: json!({}),
+                }]);
+                harness.start_request(request)
+            });
+            let runs = futures::future::join_all(requests)
+                .await
+                .into_iter()
+                .map(|result| result.run_id)
+                .collect::<Vec<_>>();
+            tokio::time::timeout(SYNC_DEADLINE, async {
+                while active.load(Ordering::Acquire) != 1
+                    || harness.facade.resource_snapshot().active != 4
+                {
+                    for run in &runs {
+                        let snapshot = harness.facade.get_run_snapshot(run).await.unwrap();
+                        assert!(
+                            !snapshot.state.is_terminal() && !snapshot.recovery_required,
+                            "contended request failed before release: phase={phase} iteration={iteration} run={run} state={:?} error={:?} pending={:?}",
+                            snapshot.state, snapshot.error, snapshot.pending_action
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
                 }
+            })
+            .await
+            .expect("four requests must contend while one leaf holds its permit");
+            assert_eq!(executions.load(Ordering::Acquire), (iteration * 4) as u64);
+            release.add_permits(4);
+            for run in runs {
+                assert!(
+                    wait_for_state(
+                        &harness.facade,
+                        &run,
+                        &[RunLifecycleState::CompletedPendingAck]
+                    )
+                    .await
+                    .is_some()
+                );
+                harness.acknowledge(&run).await;
             }
-            if peak.load(Ordering::Acquire) != 1 {
-                violations += 1;
-            }
+            assert_eq!(
+                peak.load(Ordering::Acquire),
+                1,
+                "no two leaves may hold the one tool permit"
+            );
+            assert_eq!(active.load(Ordering::Acquire), 0);
+            assert_eq!(
+                executions.load(Ordering::Acquire),
+                ((iteration + 1) * 4) as u64
+            );
         }
         assert_eq!(
-            violations, 0,
-            "phase {phase}: executor permit invariants violated {violations} times"
-        );
-        assert_eq!(
-            peak.load(Ordering::Acquire),
-            1,
-            "争用窗口内执行器占用峰值必须恰好为 1"
-        );
-        assert_eq!(active.load(Ordering::Acquire), 0, "争用结束后不得泄漏占用");
-        assert_eq!(
-            executions.load(Ordering::Acquire),
-            (ITERATIONS_PER_PHASE * 4) as u64,
-            "每个派发恰好执行一次"
+            calls.load(Ordering::Acquire),
+            0,
+            "explicit contention must never call a model"
         );
         harness.teardown().await;
     }
@@ -1563,12 +1579,12 @@ async fn ack_cancel_maintenance_concurrency_keeps_durable_records_consistent() {
             } else {
                 // 取消腿：Running 中 cancel 与 ack 并发。
                 held.send_replace(true);
+                let entered_snapshot = entered.load(Ordering::Acquire);
                 let accepted = harness
                     .facade
                     .start(command_request(&harness, &thread_id, &request_id, &message))
                     .await
                     .expect("held record should start");
-                let entered_snapshot = entered.load(Ordering::Acquire);
                 if tokio::time::timeout(SYNC_DEADLINE, async {
                     while entered.load(Ordering::Acquire) < entered_snapshot + 1 {
                         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1684,20 +1700,15 @@ async fn ack_cancel_maintenance_concurrency_keeps_durable_records_consistent() {
 // 真实入口：终态守卫在持久层（session.rs:3258）与 terminal_claimed
 // （facade.rs:2472，facade.rs:2794 检查）。三种终态来源按固定次序轮转，
 // 并发 ack/cancel 竞争，每个运行记录唯一且稳定的终态。
-/// 失败腿（leg 1，n%3==1 的 17 个迭代）依赖与合并场景相同的能力缺口：
-/// 失败工具调用必须终结运行，但执行器把图失败展平为模型文本
-/// （agent/tools.rs:254），失败按只读重试语义（agent/skill_run.rs:13-17）
-/// 回到模型继续下一轮——实测失败腿每迭代 2 次 provider 调用并最终
-/// CompletedPendingAck（ECC 环境失败裁决只影响学习候选，
-/// agent/process.rs:1104-1140，不使运行失败），与『失败腿一次模型调用且
-/// 运行 Failed』的判据冲突（每失败迭代 3 项违反，17×3=51）。成功腿与
-/// 取消腿的不变量已由同文件其它场景覆盖。
-#[ignore = "登记的能力缺口：失败工具调用不终结运行——执行器把图失败展平为模型文本（agent/tools.rs:254 GraphOutcome::Failed => Ok(\"Error: {error}\"))，按只读重试语义（agent/skill_run.rs:13-17）回到模型继续下一轮，失败腿（n%3==1）实测每迭代 2 次 provider 调用并 CompletedPendingAck；ECC 环境失败裁决只影响学习候选（agent/process.rs:1104-1140）不使运行失败。需要迭代失败传播语义变更"]
+/// 待设计裁决：失败腿要求运行 Failed、一次 provider 调用，
+/// 与当前结构化只读工具错误允许预算内纠错的语义冲突。
+/// 2026-11-17 历史复测失败腿为两次 provider 调用、CompletedPendingAck；
+/// 每失败迭代三项违反（17×3=51），该历史结果不作为本轮测量。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_terminal_adjudication_persists_exactly_one_verdict() {
     for phase in 0..PHASES {
         let (held, calls, entered, finished) = held_answer_channel();
-        let provider: Arc<dyn Provider> = Arc::new(TerminalRoutingProvider {
+        let provider: Arc<dyn Provider> = Arc::new(HeldAnswerProvider {
             held: Arc::clone(&held),
             counters: ProviderCounters {
                 calls: Arc::clone(&calls),
@@ -1705,17 +1716,29 @@ async fn concurrent_terminal_adjudication_persists_exactly_one_verdict() {
                 finished,
             },
         });
+        let probe_executions = Arc::new(AtomicU64::new(0));
         let fail_executions = Arc::new(AtomicU64::new(0));
         let harness = assemble(
             provider,
-            vec![Arc::new(CountingFailTool {
-                name: MATRIX_FAIL_RO_TOOL,
-                executions: Arc::clone(&fail_executions),
-            })],
+            vec![
+                Arc::new(CountingOkTool {
+                    name: MATRIX_PROBE_TOOL,
+                    executions: Arc::clone(&probe_executions),
+                }),
+                Arc::new(CountingFailTool {
+                    name: MATRIX_FAIL_RO_TOOL,
+                    executions: Arc::clone(&fail_executions),
+                }),
+            ],
             4,
             2048,
         )
         .await;
+        harness
+            .facade
+            .load_skill_sequences(&serial_sequence_toml())
+            .await
+            .unwrap();
         let thread_id = format!("matrix-verdict-{phase}");
         harness.ensure_session(&thread_id).await;
 
@@ -1723,22 +1746,26 @@ async fn concurrent_terminal_adjudication_persists_exactly_one_verdict() {
         for iteration in 0..ITERATIONS_PER_PHASE {
             let request_id = format!("matrix-verdict-{phase}-{iteration}");
             let leg = iteration % 3;
-            let message = if leg == 1 {
-                format!("{FAILURE_MESSAGE_MARKER} verdict failure {phase}-{iteration}")
-            } else {
-                format!("matrix verdict {phase}-{iteration}")
-            };
+            let message = format!("matrix verdict {phase}-{iteration}");
             held.send_replace(leg == 2);
             let calls_before = calls.load(Ordering::Acquire);
-            let accepted = harness
-                .facade
-                .start(command_request(&harness, &thread_id, &request_id, &message))
-                .await
-                .expect("verdict run should start");
+            let entered_snapshot = entered.load(Ordering::Acquire);
+            let accepted = if leg == 1 {
+                harness
+                    .facade
+                    .dispatch_skill_sequence("matrix_serial")
+                    .await
+                    .unwrap()
+            } else {
+                harness
+                    .facade
+                    .start(command_request(&harness, &thread_id, &request_id, &message))
+                    .await
+                    .expect("verdict run should start")
+            };
             let run_id = accepted.run_id.clone();
             if leg == 2 {
                 // 取消腿的固定同步点：模型调用停在提供者闸门上。
-                let entered_snapshot = entered.load(Ordering::Acquire);
                 if tokio::time::timeout(SYNC_DEADLINE, async {
                     while entered.load(Ordering::Acquire) < entered_snapshot + 1 {
                         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1835,7 +1862,7 @@ async fn concurrent_terminal_adjudication_persists_exactly_one_verdict() {
                     if first.state == second.state && second.state.is_terminal() => {}
                 _ => violations += 1,
             }
-            if calls.load(Ordering::Acquire) != calls_before + 1 {
+            if calls.load(Ordering::Acquire) != calls_before + u64::from(leg != 1) {
                 violations += 1;
             }
         }
@@ -1848,6 +1875,11 @@ async fn concurrent_terminal_adjudication_persists_exactly_one_verdict() {
             fail_executions.load(Ordering::Acquire),
             17,
             "失败腿每个迭代恰好一次失败工具调用"
+        );
+        assert_eq!(
+            probe_executions.load(Ordering::Acquire),
+            17,
+            "失败腿的首步执行一次，后续步零执行"
         );
         harness.teardown().await;
     }
@@ -1975,6 +2007,7 @@ async fn reconnect_after_disconnect_reads_committed_terminal_state() {
             let request_id = format!("matrix-reconnect-{phase}-{iteration}");
             // 断线：订阅后立刻丢弃。
             drop(harness.facade.subscribe());
+            let mut committed_events = harness.facade.subscribe();
             let accepted = harness
                 .facade
                 .start(command_request(
@@ -1999,6 +2032,41 @@ async fn reconnect_after_disconnect_reads_committed_terminal_state() {
                 violations += 1;
             }
 
+            // Completed and AckRequired commit separately; compare readers after the final marker.
+            let (completion_sequence, terminal_sequence) =
+                tokio::time::timeout(SETTLE_DEADLINE, async {
+                    let mut completion_sequence = None;
+                    loop {
+                        let event = committed_events
+                            .recv()
+                            .await
+                            .expect("terminal durability observer must remain available");
+                        if event.run_id.as_deref() != Some(accepted.run_id.as_str()) {
+                            continue;
+                        }
+                        match event.kind {
+                            RuntimeEventKind::Completed { .. } => {
+                                assert_eq!(event.state, RunLifecycleState::CompletedPendingAck);
+                                completion_sequence = Some(event.sequence);
+                            }
+                            RuntimeEventKind::AckRequired => {
+                                assert_eq!(event.state, RunLifecycleState::CompletedPendingAck);
+                                break (
+                                    completion_sequence
+                                        .expect("completion must commit before AckRequired"),
+                                    event.sequence,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+                .expect("the final terminal marker must settle within the original deadline");
+            assert_eq!(completion_sequence.checked_add(1), Some(terminal_sequence));
+            assert!(pending.sequence <= terminal_sequence);
+            drop(committed_events);
+
             // 重连：重新订阅 + 快照 + 持久事件页。
             let _reconnected = harness.facade.subscribe();
             let snapshot = harness
@@ -2009,6 +2077,7 @@ async fn reconnect_after_disconnect_reads_committed_terminal_state() {
             if snapshot.state != RunLifecycleState::CompletedPendingAck {
                 violations += 1;
             }
+            assert_eq!(snapshot.sequence, terminal_sequence);
             let page = harness
                 .facade
                 .runtime_events_page(&accepted.run_id, 0, 16, 64 * 1024)

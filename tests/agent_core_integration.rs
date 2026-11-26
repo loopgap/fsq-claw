@@ -91,7 +91,7 @@ impl Provider for RecordingProvider {
             request
                 .messages
                 .iter()
-                .map(|message| message.content.clone())
+                .map(|message| message.content.text_projection().into_owned())
                 .collect(),
         );
         Ok(Response {
@@ -138,7 +138,7 @@ fn context_token_awareness_and_pinning() {
     for i in 0..20 {
         ctx.add_message(Message {
             role: Role::User,
-            content: format!("message {i}"),
+            content: format!("message {i}").into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -147,7 +147,7 @@ fn context_token_awareness_and_pinning() {
 
     // Pinned message survives
     assert_eq!(ctx.pinned_count(), 1);
-    assert_eq!(ctx.messages()[0].content, "You are helpful");
+    assert_eq!(ctx.messages()[0].content, "You are helpful".into());
 
     // Token tracking works
     assert!(ctx.estimated_tokens() > 0);
@@ -182,7 +182,7 @@ fn context_compress_to_fit_preserves_pins() {
     for i in 0..10 {
         ctx.add_message(Message {
             role: Role::User,
-            content: format!("long message number {i} with extra content to fill tokens"),
+            content: format!("long message number {i} with extra content to fill tokens").into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -192,7 +192,7 @@ fn context_compress_to_fit_preserves_pins() {
     let evicted = ctx.compress_to_fit();
     assert!(evicted > 0);
     // Pinned message must survive
-    assert_eq!(ctx.messages()[0].content, "pinned");
+    assert_eq!(ctx.messages()[0].content, "pinned".into());
 }
 
 // ── Checkpoint Integration ──
@@ -203,6 +203,8 @@ async fn checkpoint_save_load_resume_cycle() {
 
     // Save initial checkpoint
     let cp = AgentCheckpoint {
+        skill_invocations: None,
+        tool_call: None,
         version: AGENT_CHECKPOINT_VERSION,
         trace_id: "test-trace".into(),
         user_message: "hello".into(),
@@ -263,6 +265,8 @@ async fn agent_process_with_trace_resumes_matching_checkpoint() {
     original_budget.charge_provider().unwrap();
     let original_deadline = original_budget.checkpoint().unwrap().deadline_utc;
     mgr.save(&AgentCheckpoint {
+        skill_invocations: None,
+        tool_call: None,
         version: AGENT_CHECKPOINT_VERSION,
         trace_id: trace_id.into(),
         user_message: "resume this".into(),
@@ -339,11 +343,11 @@ async fn agent_process_with_trace_resumes_matching_checkpoint() {
     assert_eq!(
         messages
             .iter()
-            .filter(|message| message.role == Role::User && message.content == "resume this")
+            .filter(|message| message.role == Role::User && message.content == "resume this".into())
             .count(),
         1
     );
-    assert_eq!(messages.last().unwrap().content, "resumed");
+    assert_eq!(messages.last().unwrap().content, "resumed".into());
     assert!(mgr.has_checkpoint(trace_id).await.unwrap());
     assert!(agent.acknowledge_completed(trace_id).await.unwrap());
     assert!(!mgr.has_checkpoint(trace_id).await.unwrap());
@@ -354,6 +358,8 @@ async fn agent_process_with_trace_rejects_mismatched_checkpoint_message() {
     let mgr = Arc::new(CheckpointManager::new("sqlite::memory:").await.unwrap());
     let trace_id = "agent:agent-1:session:mismatch";
     mgr.save(&AgentCheckpoint {
+        skill_invocations: None,
+        tool_call: None,
         version: AGENT_CHECKPOINT_VERSION,
         trace_id: trace_id.into(),
         user_message: "original request".into(),

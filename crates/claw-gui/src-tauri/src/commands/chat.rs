@@ -69,6 +69,7 @@ async fn start_run_inner(
     let accepted = state
         .facade
         .start(CommandRequest {
+            skill_invocations: None,
             thread_id,
             request_id,
             user_message: content,
@@ -271,7 +272,7 @@ pub(crate) fn to_chat_message(
     ChatMessage {
         id: uuid::Uuid::new_v4().to_string(),
         role: role.to_string(),
-        content: message.content.clone(),
+        content: message.content.text_projection().into_owned(),
         timestamp,
         tool_calls: message
             .tool_calls

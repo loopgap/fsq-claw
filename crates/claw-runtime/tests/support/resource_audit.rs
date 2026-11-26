@@ -287,13 +287,16 @@ impl SettlementHarness {
                 .expect("审计运行时应当启动"),
         );
         let factory_provider = Arc::clone(&provider);
-        let controller = Arc::new(RuntimeController::new(
-            root.join("config.toml"),
-            config,
-            provider,
-            services.runtime_bindings(),
-            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-        ));
+        let controller = Arc::new(
+            RuntimeController::new(
+                root.join("config.toml"),
+                config,
+                provider,
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+            )
+            .unwrap(),
+        );
         let facade = RuntimeFacade::new(controller, Arc::clone(&services));
         facade
             .initialize()
@@ -329,6 +332,7 @@ impl SettlementHarness {
     ) -> claw_runtime::RunAccepted {
         self.facade
             .start(CommandRequest {
+                skill_invocations: None,
                 thread_id: thread_id.to_string(),
                 request_id: request_id.to_string(),
                 user_message: message.to_string(),

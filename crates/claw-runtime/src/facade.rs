@@ -13,7 +13,7 @@ use crate::governance::{
 use crate::intelligence::EccClosure;
 use crate::{
     Agent, AgentToolProfile, RuntimeController, RuntimeControllerError, RuntimeLease,
-    RuntimeServices, SopSequenceOutcome,
+    RuntimeServices,
 };
 use crate::{RuntimeLogEntry, RuntimeLogStatus, RuntimeRecoveryStatus};
 use claw_api::{
@@ -21,12 +21,12 @@ use claw_api::{
     EccCycleProjection, EccReviewDecision, EccReviewStatus, EccStage, ExecutionRequest,
     GovernanceDecision, GovernanceDomain, GovernanceProposal, GovernanceStatus, LifecyclePhase,
     Message, PolicyDecision, RunLifecycleState, RunSnapshot, RuntimeErrorInfo, RuntimeEvent,
-    RuntimeEventKind, RuntimeLifecycleSnapshot, StepEvent, TaskBudget, ToolSemantics,
+    RuntimeEventKind, RuntimeLifecycleSnapshot, StepEvent, TaskBudget, ToolCall, ToolSemantics,
 };
 use futures::FutureExt;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
-    Arc, Mutex as StdMutex,
+    Arc, Mutex as StdMutex, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Instant;
@@ -158,6 +158,56 @@ struct PendingEvent {
     kind: RuntimeEventKind,
     ecc: Option<EccCycleProjection>,
     action_id: Option<String>,
+}
+
+impl PendingEvent {
+    fn interruption(error: &ClawError) -> Option<Self> {
+        let (state, kind, run_id) = match error {
+            ClawError::ConfirmationRequired {
+                run_id,
+                tool_name,
+                reason,
+                ..
+            } => (
+                RunLifecycleState::WaitingConfirmation,
+                RuntimeEventKind::ConfirmationRequired {
+                    tool_name: tool_name.clone(),
+                    reason: reason.clone(),
+                },
+                run_id,
+            ),
+            ClawError::RecoveryRequired {
+                run_id,
+                action_id,
+                tool_name,
+                ..
+            } => (
+                RunLifecycleState::RecoveryRequired,
+                RuntimeEventKind::RecoveryRequired {
+                    action_id: action_id.clone(),
+                    tool_name: tool_name.clone(),
+                },
+                run_id,
+            ),
+            ClawError::ContextRecoveryRequired { .. } => {
+                return Some(Self {
+                    state: RunLifecycleState::RecoveryRequired,
+                    kind: RuntimeEventKind::Failed {
+                        error: RuntimeErrorInfo::from_error(error),
+                    },
+                    ecc: None,
+                    action_id: None,
+                });
+            }
+            _ => return None,
+        };
+        Some(Self {
+            state,
+            kind,
+            ecc: None,
+            action_id: Some(run_id.clone()),
+        })
+    }
 }
 
 struct QueuedEvent {
@@ -352,6 +402,19 @@ pub(crate) struct ProviderWorkerTeardown {
 /// into and the shutdown takeover path drains.
 pub(crate) type ProviderWorkerTeardownSlot = Arc<std::sync::Mutex<Option<ProviderWorkerTeardown>>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunAdmission {
+    Ordinary,
+    Diagnostic,
+    Stop,
+}
+
+struct RequestAdmission {
+    waiting: WaitingPermit,
+    mode: RunAdmission,
+    generation: u64,
+}
+
 struct RunControl {
     request: CommandRequest,
     run_id: String,
@@ -359,9 +422,11 @@ struct RunControl {
     agent_id: String,
     _lease: RuntimeLease,
     agent: Arc<Mutex<Agent>>,
+    visible_tool_names: Arc<std::collections::BTreeSet<String>>,
     session: Arc<crate::SessionManager>,
     task_budget: Option<TaskBudget>,
-    diagnostic: bool,
+    projection_admission: StdMutex<Weak<ActivePermit>>,
+    admission_mode: RunAdmission,
     dedupe_expires_at: Option<String>,
     event_tx: mpsc::Sender<QueuedEvent>,
     sequence: AtomicU64,
@@ -711,14 +776,8 @@ impl RunControl {
         }
         let recovery = crate::session::runtime_event_uses_recovery(event.state, &event.kind);
         let supplied_work = supplied.is_some();
-        // A non-gating ECC projection is volatile quality telemetry: it must
-        // never pin the run's task work while its persist waits, because a
-        // blocked write would keep `active_work` from ever converging. The
-        // event worker carries it on the control admission instead. The agent
-        // finish's terminal failure projections share the same property: their
-        // persist waits on the same single-flight worker, so pinning the task
-        // budget (or the diagnostic slot from send time) would keep
-        // `active_work` from converging while the write is blocked.
+        // These projections retain original admission until persisted or drained,
+        // without keeping the task's active_work above zero.
         let volatile_ecc_projection = self.session.managed_wal_enabled()
             && (matches!(event.kind, RuntimeEventKind::EccUpdated { .. })
                 || matches!(
@@ -732,7 +791,18 @@ impl RunControl {
             }
             Some(permit)
         } else if volatile_ecc_projection {
-            None
+            let permit = match self.projection_admission.lock() {
+                Ok(admission) => admission.upgrade(),
+                Err(_) => {
+                    self.fail_event_stream("projection admission lock is poisoned", None);
+                    return false;
+                }
+            };
+            let Some(permit) = permit else {
+                self.fail_event_stream("original projection admission is unavailable", None);
+                return false;
+            };
+            Some(EventPermit::Control(permit))
         } else {
             match self.event_work(recovery) {
                 Ok(work) => work,
@@ -771,21 +841,23 @@ impl RunControl {
         match self.event_tx.try_send(queued) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(queued)) => {
-                let failure_work = if supplied_work {
-                    queued.work.clone()
-                } else {
-                    self.event_work(true).ok().flatten()
-                };
+                let failure_work =
+                    if supplied_work || matches!(queued.work, Some(EventPermit::Control(_))) {
+                        queued.work.clone()
+                    } else {
+                        self.event_work(true).ok().flatten()
+                    };
                 drop(queued);
                 self.fail_event_stream("runtime event queue capacity exceeded", failure_work);
                 false
             }
             Err(mpsc::error::TrySendError::Closed(queued)) => {
-                let failure_work = if supplied_work {
-                    queued.work.clone()
-                } else {
-                    self.event_work(true).ok().flatten()
-                };
+                let failure_work =
+                    if supplied_work || matches!(queued.work, Some(EventPermit::Control(_))) {
+                        queued.work.clone()
+                    } else {
+                        self.event_work(true).ok().flatten()
+                    };
                 drop(queued);
                 self.fail_event_stream("runtime event worker closed unexpectedly", failure_work);
                 false
@@ -1027,6 +1099,7 @@ pub struct RuntimeFacade {
     run_admission_gate: RwLock<()>,
     run_slots: Arc<AdmissionBudget>,
     diagnostic_slots: Arc<AdmissionBudget>,
+    stop_slots: Arc<AdmissionBudget>,
     optional_work_paused: AtomicBool,
     optional_work_generation: AtomicU64,
     resource_config_error: Option<String>,
@@ -1071,7 +1144,7 @@ pub struct ContextCompressionResult {
 }
 
 /// Observed work performed by this facade's periodic maintenance worker.
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct MaintenanceStatus {
     pub attempts: u64,
     pub completed: u64,
@@ -1081,9 +1154,101 @@ pub struct MaintenanceStatus {
     pub deferred: u64,
     pub failures: u64,
     pub last_error: Option<String>,
+    /// Last observed media collection report; absent before any report arrives.
+    #[serde(default)]
+    pub last_media: Option<crate::media::MediaGcReport>,
+    /// Capture time of the last successful maintenance report, including busy/deferred work.
+    #[serde(default)]
+    pub last_report_at: Option<String>,
 }
 
 impl RuntimeFacade {
+    /// Resolve only an action already admitted by this facade's original control.
+    pub(crate) async fn resolve_skill_scope(
+        &self,
+        context: &claw_api::ToolExecutionContext,
+        arguments: &serde_json::Value,
+    ) -> Result<crate::skill_run::RunScope, ClawError> {
+        let control = self
+            .controls
+            .read()
+            .await
+            .values()
+            .find(|control| control.trace_id == context.trace_id)
+            .cloned()
+            .ok_or_else(|| {
+                ClawError::PermissionDenied("skill parent control is unavailable".into())
+            })?;
+        let budget = control
+            .task_budget
+            .clone()
+            .ok_or_else(|| ClawError::ResourceLimit("skill parent budget is unavailable".into()))?;
+        if control.cancelled.load(Ordering::Acquire) || budget.is_cancelled() {
+            return Err(ClawError::ResourceLimit(
+                "skill parent was cancelled".into(),
+            ));
+        }
+        let fingerprint = control._lease.fingerprint();
+        if context.snapshot_fingerprint.as_deref() != Some(fingerprint) {
+            return Err(ClawError::PermissionDenied(
+                "skill snapshot does not match the original lease".into(),
+            ));
+        }
+        let run_id = context.run_id.as_deref().ok_or_else(|| {
+            ClawError::PermissionDenied("skill parent graph is unavailable".into())
+        })?;
+        let checkpoint =
+            crate::CheckpointStore::load(self.services.checkpoint_store().as_ref(), run_id)
+                .await?
+                .ok_or_else(|| {
+                    ClawError::PermissionDenied("skill parent graph was not persisted".into())
+                })?;
+        let owner = crate::GraphOwner {
+            namespace: RUNTIME_NAMESPACE.into(),
+            thread_id: control.request.thread_id.clone(),
+            request_id: control.request.request_id.clone(),
+            trace_id: control.trace_id.clone(),
+        };
+        if checkpoint.owner.as_ref() != Some(&owner)
+            || checkpoint.state.snapshot_fingerprint.as_deref() != Some(fingerprint)
+            || checkpoint.state.action.id != context.action_id
+            || checkpoint.state.action.name != crate::skill_run::SKILL_RUN_TOOL
+            || checkpoint.state.action.arguments != *arguments
+        {
+            return Err(ClawError::PermissionDenied(
+                "skill action does not match the original durable request".into(),
+            ));
+        }
+        let plan = checkpoint
+            .state
+            .skill_plan
+            .ok_or_else(|| ClawError::RecoveryRequired {
+                trace_id: control.trace_id.clone(),
+                run_id: run_id.into(),
+                action_id: context.action_id.clone(),
+                tool_name: crate::skill_run::SKILL_RUN_TOOL.into(),
+            })?;
+        let size = plan.verify(
+            arguments,
+            budget
+                .checkpoint()
+                .map_err(|error| ClawError::ResourceLimit(error.to_string()))?
+                .limits
+                .max_item_bytes,
+        )?;
+        let plan_bytes = budget
+            .reserve_bytes(size)
+            .map_err(|error| ClawError::ResourceLimit(error.to_string()))?;
+        Ok(crate::skill_run::RunScope {
+            owner,
+            snapshot_fingerprint: fingerprint.into(),
+            budget,
+            visible_tools: Arc::clone(&control.visible_tool_names),
+            plan,
+            _plan_bytes: plan_bytes,
+        })
+    }
+
     #[must_use]
     pub fn new(controller: Arc<RuntimeController>, services: Arc<RuntimeServices>) -> Arc<Self> {
         let (events, _) = broadcast::channel(256);
@@ -1145,6 +1310,10 @@ impl RuntimeFacade {
                 tracing::error!(%error, "diagnostic admission unavailable");
                 AdmissionBudget::closed()
             })),
+            stop_slots: Arc::new(AdmissionBudget::new(1, 0).unwrap_or_else(|error| {
+                tracing::error!(%error, "stop admission unavailable");
+                AdmissionBudget::closed()
+            })),
             optional_work_paused: AtomicBool::new(false),
             optional_work_generation: AtomicU64::new(0),
             resource_config_error,
@@ -1173,7 +1342,10 @@ impl RuntimeFacade {
         facade
             .services
             .set_robot_safety_snapshot_fingerprint(&snapshot_fingerprint);
-        facade.start_maintenance_worker();
+        match facade.services.skill_run_wiring.bind_facade(&facade) {
+            Ok(()) => facade.start_maintenance_worker(),
+            Err(error) => tracing::error!(%error, "skill facade binding rejected"),
+        }
         facade
     }
 
@@ -1224,6 +1396,12 @@ impl RuntimeFacade {
         self.run_slots.snapshot()
     }
 
+    /// Live counters for the independent, non-queued trusted-stop admission.
+    #[must_use]
+    pub fn stop_resource_snapshot(&self) -> AdmissionSnapshot {
+        self.stop_slots.snapshot()
+    }
+
     /// Maintenance counters for this same runtime instance, never estimates.
     #[must_use]
     pub fn maintenance_status(&self) -> MaintenanceStatus {
@@ -1270,6 +1448,8 @@ impl RuntimeFacade {
                                 status.probes_attempted = status.probes_attempted.saturating_add(report.probes_attempted);
                                 status.busy = status.busy.saturating_add(u64::from(report.busy));
                                 status.deferred = status.deferred.saturating_add(u64::from(report.deferred));
+                                status.last_media = Some(report.media);
+                                status.last_report_at = Some(chrono::Utc::now().to_rfc3339());
                                 facade.retention_deleted_total.fetch_add(
                                     u64::try_from(report.removed_requests).unwrap_or(u64::MAX), Ordering::AcqRel);
                             }
@@ -1577,13 +1757,29 @@ impl RuntimeFacade {
         let lease = self.controller.lease().await?;
         let agent_id = session.agent_id.as_deref().unwrap_or("default-agent");
         let mut agent = self.bind_agent_for(&lease, agent_id).await?;
-        agent.replace_messages(session.messages);
-        let before_messages = agent.messages();
-        let before_tokens = crate::TokenEstimator::estimate_messages(&before_messages);
-        let entries_removed = agent.compress_to_fit();
+        let before_tokens = crate::TokenEstimator::estimate_messages(&session.messages);
+        agent.replace_messages(session.messages.clone());
+        agent.compress_to_fit();
         let messages = agent.messages();
         let after_tokens = crate::TokenEstimator::estimate_messages(&messages);
-        self.save_session_messages(session_id, &messages).await?;
+        if after_tokens > agent.context.token_budget() {
+            return Err(ClawError::ResourceLimit(
+                "protected context exceeds the configured token budget".to_string(),
+            )
+            .into());
+        }
+        if !self
+            .services
+            .session_manager()
+            .save_messages_if_unchanged(&session, &messages)
+            .await?
+        {
+            return Err(ClawError::Execution(
+                "session changed or has pending work; reload before compressing".to_string(),
+            )
+            .into());
+        }
+        let entries_removed = session.messages.len().saturating_sub(messages.len());
         Ok(ContextCompressionResult {
             messages,
             before_tokens,
@@ -1981,72 +2177,36 @@ impl RuntimeFacade {
             .map(|tool| tool.parameters())
     }
 
-    /// Start one durable tool action through GraphRunner. Confirmation and
-    /// cancellation are completed with [`Self::resume_tool`] and
-    /// [`Self::cancel_tool`] using the same run ID.
-    pub async fn dispatch_tool(
-        &self,
-        run_id: String,
-        thread_id: String,
-        goal: String,
-        action: Action,
-    ) -> crate::GraphOutcome {
-        self.services
-            .graph_runner()
-            .command(crate::GraphCommand::StartWithSnapshot {
-                run_id,
-                thread_id,
-                goal,
-                action,
-                snapshot_fingerprint: self.current_snapshot().fingerprint.clone(),
-            })
-            .await
-    }
-
-    /// Start a tool action on behalf of one Agent profile.
-    ///
-    /// This is the presentation-safe variant for agent-facing tool surfaces.
-    /// It applies the profile before GraphRunner so a hidden/disabled tool
-    /// cannot be reached by manually crafting an IPC request.
-    pub async fn dispatch_tool_for_agent(
+    /// Validate and preview an explicit fixed plan without model, tool, or persistent writes.
+    pub async fn preview_skills(
         &self,
         agent_id: &str,
-        run_id: String,
-        thread_id: String,
-        goal: String,
-        action: Action,
-    ) -> crate::GraphOutcome {
-        let profile = match self.agent_tool_profile(agent_id).await {
-            Ok(profile) => profile,
-            Err(error) => return crate::GraphOutcome::Failed(error.to_string()),
-        };
-        let catalog = self.services.kernel().tool_catalog();
-        match profile.resolve(&catalog) {
-            Ok(resolved) if resolved.exposes(&action.name) => {
-                self.dispatch_tool(run_id, thread_id, goal, action).await
-            }
-            Ok(_) => crate::GraphOutcome::Failed(format!(
-                "tool '{}' is disabled by agent profile '{}'",
-                action.name, profile.id
-            )),
-            Err(error) => crate::GraphOutcome::Failed(error.to_string()),
-        }
-    }
-
-    /// Resume the original durable tool action after trusted confirmation.
-    pub async fn resume_tool(&self, run_id: String, approved: bool) -> crate::GraphOutcome {
-        self.services
-            .graph_runner()
-            .command(crate::GraphCommand::Resume { run_id, approved })
+        invocations: &[claw_api::SkillInvocation],
+    ) -> Result<crate::SkillPlanPreview, RuntimeFacadeError> {
+        claw_api::skill::validate_invocations(invocations)?;
+        let lease = self.controller.lease().await?;
+        let snapshot = lease.snapshot();
+        let profile = self
+            .tool_profiles
+            .read()
             .await
-    }
-
-    /// Cancel the original durable tool action without creating a new run.
-    pub async fn cancel_tool(&self, run_id: String, reason: String) -> crate::GraphOutcome {
-        self.services
-            .graph_runner()
-            .command(crate::GraphCommand::Cancel { run_id, reason })
-            .await
+            .get(agent_id)
+            .cloned()
+            .ok_or_else(|| ClawError::NotFound(format!("agent '{agent_id}'")))?;
+        let resolved = profile
+            .resolve(&self.services.kernel().tool_catalog())
+            .map_err(|error| ClawError::PermissionDenied(error.to_string()))?;
+        let arguments = serde_json::json!({"invocations":invocations});
+        let plan = crate::skill_run::freeze_plan(
+            snapshot.skill_templates(),
+            &arguments,
+            snapshot.config.runtime.resources.max_item_bytes,
+        )?;
+        crate::skill_run::validate_plan_visibility(&plan, &resolved.visible_tools)?;
+        Ok(crate::skill_run::preview_plan(
+            &plan,
+            snapshot.fingerprint.clone(),
+        )?)
     }
 
     /// Record a rejected tool confirmation on the shared audit chain.
@@ -2062,33 +2222,59 @@ impl RuntimeFacade {
             .confirmation_rejected(&ExecutionRequest::new(trace_id, goal, action), reason)
     }
 
-    /// Load skill sequence (SOP) definitions from a TOML document into the
-    /// runtime-owned sequence engine. Sequence definitions are
-    /// host-provisioned; model output never writes them.
+    /// Check an already provisioned SOP source without changing live bindings.
+    /// New TOML sources are configured in `extensions.skills` before assembly.
     ///
     /// # Errors
-    ///
-    /// Returns the engine parse error untouched.
+    /// Rejects a source that was not captured by the runtime's immutable bindings.
     pub async fn load_skill_sequences(&self, toml: &str) -> Result<(), RuntimeFacadeError> {
-        Ok(self.services.load_skill_sequences(toml).await?)
+        use sha2::{Digest, Sha256};
+        if toml.len() > 256 * 1024 {
+            return Err(ClawError::ResourceLimit("SOP source exceeds 256 KiB".into()).into());
+        }
+        let fingerprint = format!("{:x}", Sha256::digest(toml.as_bytes()));
+        if self.services.skills().iter().any(|skill| {
+            skill
+                .source
+                .extension()
+                .is_some_and(|extension| extension == "toml")
+                && skill.fingerprint == fingerprint
+        }) {
+            return Ok(());
+        }
+        Err(ClawError::Execution("SOP sources are immutable after assembly; configure extensions.skills with the TOML path before starting the runtime".into()).into())
     }
 
-    /// Execute one registered skill sequence step by step through the
-    /// runtime-owned kernel.
-    ///
-    /// Every step re-evaluates policy and occupies the same dispatch lanes as
-    /// any other kernel dispatch, so an emergency-stop step or an out-of-band
-    /// stop keeps its reserved safety-lane permit while a sequence step holds
-    /// the ordinary lane. Concurrent sequences serialize on the engine.
+    /// Start a provisioned fixed skill through the canonical request lifecycle.
+    /// Observe, confirm, cancel and acknowledge the returned original run via the facade.
     ///
     /// # Errors
-    ///
-    /// Returns an error when the sequence name is not loaded.
+    /// Rejects unknown skills or any failure of the original request admission.
     pub async fn dispatch_skill_sequence(
-        &self,
+        self: &Arc<Self>,
         name: &str,
-    ) -> Result<SopSequenceOutcome, RuntimeFacadeError> {
-        Ok(self.services.dispatch_skill_sequence(name).await?)
+    ) -> Result<RunAccepted, RuntimeFacadeError> {
+        if !self.services.skills().iter().any(|skill| skill.id == name) {
+            return Err(ClawError::Tool(format!("unknown skill '{name}'")).into());
+        }
+        let thread_id = "skill-sequences";
+        self.services
+            .session_manager()
+            .ensure_session(thread_id, "Skill sequences")
+            .await?;
+        self.start(CommandRequest {
+            thread_id: thread_id.into(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            user_message: format!("Run fixed skill {name}"),
+            snapshot_fingerprint: self.current_snapshot().fingerprint.clone(),
+            agent_id: None,
+            input_parts: Vec::new(),
+            skill_invocations: Some(vec![claw_api::SkillInvocation {
+                skill: name.into(),
+                arguments: serde_json::json!({}),
+            }]),
+        })
+        .await
     }
 
     #[must_use]
@@ -2100,6 +2286,12 @@ impl RuntimeFacade {
     /// host startup. Existing agents remain intact; the default identity is
     /// created only when the database has no such record.
     pub async fn initialize(&self) -> Result<(), RuntimeFacadeError> {
+        if !self.services.skill_run_wiring.belongs_to(self) {
+            return Err(ClawError::Execution(
+                "runtime services belong to another live facade".into(),
+            )
+            .into());
+        }
         let _caller_pending = self.register_retention_caller().await?;
         if self.services.reconciliation_required() {
             return self.sync_agents_from_store().await;
@@ -2138,7 +2330,102 @@ impl RuntimeFacade {
         request: CommandRequest,
         budget: TaskBudget,
     ) -> Result<RunAccepted, RuntimeFacadeError> {
-        self.start_in_mode(request, budget, false).await
+        self.start_in_mode(request, budget, None, RunAdmission::Ordinary)
+            .await
+    }
+
+    /// Start one frozen tool through the original request, lease and durable Agent chain.
+    ///
+    /// # Errors
+    /// Rejects mixed modes, invalid tools, missing context, or exhausted admission.
+    /// Retrying the original request identity never repeats a committed action.
+    pub async fn start_tool(
+        self: &Arc<Self>,
+        request: CommandRequest,
+        tool_call: ToolCall,
+    ) -> Result<RunAccepted, RuntimeFacadeError> {
+        request.validate()?;
+        if request.skill_invocations.is_some() {
+            return Err(
+                ClawError::Config("explicit request modes are mutually exclusive".into()).into(),
+            );
+        }
+        let tool_call = crate::session::normalize_tool_call(&tool_call)?;
+        let mode = self.single_tool_admission(&tool_call);
+        let budget = TaskBudget::new(
+            self.controller.current().config.runtime.resources.clone(),
+            Instant::now(),
+        )
+        .map_err(|error| ClawError::Execution(error.to_string()))?;
+        self.start_in_mode(request, budget, Some(tool_call), mode)
+            .await
+    }
+
+    fn single_tool_admission(&self, call: &ToolCall) -> RunAdmission {
+        if call.function.name == "microduck_motion"
+            && self
+                .services
+                .kernel()
+                .tool_registration_source(&call.function.name)
+                == Some("builtin")
+            && let Ok(arguments) =
+                serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+            && arguments.get("action").and_then(serde_json::Value::as_str) == Some("stop")
+            && self
+                .services
+                .kernel()
+                .recovery_snapshot_for(&call.function.name, &arguments)
+                .is_some_and(|snapshot| {
+                    snapshot.physical_resource.is_some() && snapshot.safety_action
+                })
+        {
+            return RunAdmission::Stop;
+        }
+        RunAdmission::Ordinary
+    }
+
+    fn enter_admission(&self, mode: RunAdmission) -> Result<WaitingPermit, RuntimeFacadeError> {
+        match mode {
+            RunAdmission::Ordinary => self.enter_run(),
+            RunAdmission::Diagnostic => self.diagnostic_slots.try_enter().map_err(Into::into),
+            RunAdmission::Stop => self.stop_slots.try_enter().map_err(Into::into),
+        }
+    }
+
+    /// Inspect a single-tool parent's owned result without executing or charging a new task.
+    ///
+    /// # Errors
+    /// Rejects unknown parents, missing original modes, and inconsistent durable identities.
+    pub async fn tool_outcome(
+        &self,
+        parent_run_id: &str,
+    ) -> Result<crate::GraphOutcome, RuntimeFacadeError> {
+        let record = self
+            .services
+            .session_manager()
+            .get_request_by_run(RUNTIME_NAMESPACE, parent_run_id)
+            .await?
+            .ok_or_else(|| ClawError::NotFound(parent_run_id.into()))?;
+        validate_durable_replay_identity(&record)?;
+        let call = record.tool_call.as_ref().ok_or_else(|| {
+            ClawError::Execution("request has no retained single-tool identity".into())
+        })?;
+        let owner = crate::GraphOwner {
+            namespace: record.namespace.clone(),
+            thread_id: record.thread_id.clone(),
+            request_id: record.request_id.clone(),
+            trace_id: record.trace_id.clone(),
+        };
+        self.services
+            .graph_runner()
+            .owned_tool_outcome(
+                &format!("agent:{}:tool:{}", record.trace_id, call.id),
+                call,
+                &owner,
+                &record.snapshot_fingerprint,
+            )
+            .await
+            .map_err(Into::into)
     }
 
     /// Admit a trusted host's local diagnostic through one non-queued slot.
@@ -2149,17 +2436,19 @@ impl RuntimeFacade {
         budget: TaskBudget,
     ) -> Result<RunAccepted, RuntimeFacadeError> {
         budget.restrict_to_read_only();
-        self.start_in_mode(request, budget, true).await
+        self.start_in_mode(request, budget, None, RunAdmission::Diagnostic)
+            .await
     }
 
     async fn start_in_mode(
         self: &Arc<Self>,
         request: CommandRequest,
         budget: TaskBudget,
-        diagnostic: bool,
+        tool_call: Option<ToolCall>,
+        admission_mode: RunAdmission,
     ) -> Result<RunAccepted, RuntimeFacadeError> {
         let admission_generation = self.optional_work_generation.load(Ordering::Acquire);
-        self.check_optional_admission(diagnostic)?;
+        self.check_optional_admission(admission_mode)?;
         let mut allowed = self.controller.current().config.runtime.resources.clone();
         let requested = budget
             .checkpoint()
@@ -2178,11 +2467,7 @@ impl RuntimeFacade {
             )
             .into());
         }
-        let waiting = if diagnostic {
-            self.diagnostic_slots.try_enter()?
-        } else {
-            self.enter_run()?
-        };
+        let waiting = self.enter_admission(admission_mode)?;
         let remaining = budget.remaining(BudgetPhase::Ordinary);
         let facade = Arc::clone(self);
         let worker_budget = budget.clone();
@@ -2192,9 +2477,12 @@ impl RuntimeFacade {
                 .start_budgeted_inner(
                     request,
                     worker_budget,
-                    waiting,
-                    diagnostic,
-                    admission_generation,
+                    tool_call,
+                    RequestAdmission {
+                        waiting,
+                        mode: admission_mode,
+                        generation: admission_generation,
+                    },
                 )
                 .await
         });
@@ -2207,12 +2495,16 @@ impl RuntimeFacade {
 
     async fn start_budgeted_inner(
         self: &Arc<Self>,
-        request: CommandRequest,
+        mut request: CommandRequest,
         budget: TaskBudget,
-        waiting: WaitingPermit,
-        diagnostic: bool,
-        admission_generation: u64,
+        tool_call: Option<ToolCall>,
+        admission: RequestAdmission,
     ) -> Result<RunAccepted, RuntimeFacadeError> {
+        let RequestAdmission {
+            waiting,
+            mode: admission_mode,
+            generation: admission_generation,
+        } = admission;
         let _run_admission = self.run_admission_gate.read().await;
         let _agent_state = self.agent_state_gate.read().await;
         request.validate()?;
@@ -2241,10 +2533,12 @@ impl RuntimeFacade {
             .get_request(RUNTIME_NAMESPACE, &request.thread_id, &request.request_id)
             .await?
         {
-            if !crate::session::request_payload_matches(
+            if !crate::session::request_payload_matches_with_tool(
                 &record,
                 &request.user_message,
                 &request.input_parts,
+                request.skill_invocations.as_deref(),
+                tool_call.as_ref(),
             ) {
                 return Err(RuntimeFacadeError::Claw(ClawError::IdempotencyConflict {
                     thread_id: request.thread_id.clone(),
@@ -2275,10 +2569,6 @@ impl RuntimeFacade {
             .or(session.agent_id.clone())
             .unwrap_or_else(|| "default-agent".to_string());
         self.ensure_agent_active_unlocked(&agent_id).await?;
-        // Fresh (non-replay) claim: the thread's volatile version moves once,
-        // so any in-flight skill model call issued before this point can
-        // detect that its thread moved on before consuming its response.
-        self.task_versions.bump(&request.thread_id);
         let trace_id = uuid::Uuid::new_v4().to_string();
         let run_id = format!("agent:{trace_id}");
         let tool_profile = self.agent_tool_profile_unlocked(&agent_id).await?;
@@ -2296,8 +2586,62 @@ impl RuntimeFacade {
             .bind_agent()?
             .with_tool_profile(tool_profile.clone())?
             .with_input_parts(request.input_parts.clone())?
+            .with_skill_invocations(request.skill_invocations.clone())?
+            .with_tool_call(tool_call.clone())?
             .with_task_budget(budget.clone())
             .with_request_ledger(Arc::clone(self.services.session_manager()));
+        if let Some(call) = &tool_call {
+            let bytes = claw_api::budget::serialized_json_size(
+                &(&request, call),
+                budget
+                    .checkpoint()
+                    .map_err(|error| ClawError::ResourceLimit(error.to_string()))?
+                    .limits
+                    .max_item_bytes,
+            )?;
+            budget
+                .check_item_bytes(bytes)
+                .map_err(|error| ClawError::ResourceLimit(error.to_string()))?;
+            if admission_mode == RunAdmission::Stop {
+                let arguments = serde_json::from_str(&call.function.arguments)
+                    .map_err(|error| ClawError::Serialization(error.to_string()))?;
+                let tool = self
+                    .services
+                    .kernel()
+                    .get_tool(&call.function.name)
+                    .ok_or_else(|| ClawError::NotFound(call.function.name.clone()))?;
+                let execution = ExecutionRequest::new(
+                    &trace_id,
+                    &request.user_message,
+                    Action::new(&call.id, tool.action_kind(), &call.function.name, arguments),
+                )
+                .with_snapshot_fingerprint(request.snapshot_fingerprint.clone());
+                let prepared = self
+                    .services
+                    .kernel()
+                    .prepare_tool(&execution, None)
+                    .await?;
+                if let PolicyDecision::Deny { reason } = self
+                    .services
+                    .kernel()
+                    .selected_policy_decision(&prepared, &execution.action.arguments)
+                {
+                    return Err(ClawError::PermissionDenied(reason).into());
+                }
+            }
+        }
+        if let Some(invocations) = &request.skill_invocations {
+            let plan = crate::skill_run::freeze_plan(
+                self.services.skills(),
+                &serde_json::json!({"invocations":invocations}),
+                budget
+                    .checkpoint()
+                    .map_err(|error| ClawError::ResourceLimit(error.to_string()))?
+                    .limits
+                    .max_item_bytes,
+            )?;
+            crate::skill_run::validate_plan_visibility(&plan, &agent.visible_tool_names)?;
+        }
         agent.replace_messages(session.messages);
 
         let permit = Arc::new(self.start_admitted_work(waiting, &budget).await?);
@@ -2353,6 +2697,8 @@ impl RuntimeFacade {
                 &run_id,
                 &tool_profile,
                 &request.input_parts,
+                request.skill_invocations.as_deref(),
+                tool_call.as_ref(),
                 Some(outstanding_limit),
                 &budget_checkpoint,
                 budget.clone(),
@@ -2390,9 +2736,14 @@ impl RuntimeFacade {
             crate::RequestStart::Created(record) => record,
         };
 
+        // Only a created claim can supersede an in-flight model decision.
+        self.task_versions.bump(&request.thread_id);
+
         let dedupe_expires_at = created_record
             .dedupe_expires_at
             .map(|time| time.to_rfc3339());
+        agent.bind_saved_input_parts(created_record.input_parts.clone())?;
+        request.input_parts.clone_from(&created_record.input_parts);
         agent.set_graph_owner(crate::GraphOwner {
             namespace: created_record.namespace,
             thread_id: created_record.thread_id,
@@ -2401,6 +2752,7 @@ impl RuntimeFacade {
         });
 
         let provider_cancel = agent.provider_cancel_signal();
+        let visible_tool_names = Arc::clone(&agent.visible_tool_names);
         let agent = Arc::new(Mutex::new(agent));
         let snapshot = RunSnapshot {
             thread_id: request.thread_id.clone(),
@@ -2427,10 +2779,12 @@ impl RuntimeFacade {
             trace_id,
             agent_id,
             _lease: lease,
+            visible_tool_names,
             agent,
             session: Arc::clone(self.services.session_manager()),
             task_budget: Some(budget),
-            diagnostic,
+            projection_admission: StdMutex::new(Arc::downgrade(&permit)),
+            admission_mode,
             dedupe_expires_at: dedupe_expires_at.clone(),
             event_tx,
             sequence: AtomicU64::new(0),
@@ -2542,7 +2896,7 @@ impl RuntimeFacade {
                 .into());
             }
         }
-        if !self.spawn_agent_run(Arc::clone(&control), permit) {
+        if !self.spawn_agent_run(Arc::clone(&control), permit, None) {
             let error = ClawError::Execution("agent worker spawn was rejected".to_string());
             // Drain/drop the Accepted event before compensating the durable
             // claim.  Otherwise that already queued event could be persisted
@@ -2663,11 +3017,38 @@ impl RuntimeFacade {
                 dedupe_expires_at: control.dedupe_expires_at.clone(),
             });
         }
-        self.check_optional_admission(control.diagnostic)?;
+        self.check_optional_admission(control.admission_mode)?;
+        let record = self
+            .services
+            .session_manager()
+            .get_request_by_run(RUNTIME_NAMESPACE, run_id)
+            .await?
+            .ok_or_else(|| ClawError::NotFound(run_id.into()))?;
+        if let Some(reason) = self.request_mode_error(&record).await? {
+            return Err(ClawError::ContextRecoveryRequired {
+                trace_id: record.trace_id,
+                run_id: record.run_id,
+                reason,
+            }
+            .into());
+        }
         if control.execution_active.load(Ordering::Acquire) {
             return Err(RuntimeFacadeError::Claw(ClawError::Config(format!(
                 "run '{run_id}' is already being resumed"
             ))));
+        }
+        {
+            let agent = control.agent.lock().await;
+            if agent.tool_call != record.tool_call
+                || agent.skill_invocations != record.skill_invocations
+            {
+                return Err(ClawError::ContextRecoveryRequired {
+                    trace_id: record.trace_id,
+                    run_id: record.run_id,
+                    reason: "saved request mode differs from its original lease".into(),
+                }
+                .into());
+            }
         }
         // Reacquire the run slot before resolving the graph confirmation: the
         // approval path may execute the durable tool immediately.
@@ -2680,22 +3061,19 @@ impl RuntimeFacade {
             )
             .into());
         }
-        let permit = Arc::new(self.start_admitted_work(self.enter_run()?, budget).await?);
+        let permit = Arc::new(
+            self.start_admitted_work(self.enter_admission(control.admission_mode)?, budget)
+                .await?,
+        );
         let lifetime: Arc<dyn Send + Sync> = permit.clone();
         budget
             .attach_work_lifetime(lifetime)
             .map_err(|error| ClawError::Execution(error.to_string()))?;
-        let agent = Arc::clone(&control.agent);
-        if let Err(error) = agent
-            .lock()
-            .await
-            .resolve_tool_confirmation(&durable_run_id, true)
-            .await
-        {
-            drop(permit);
-            return Err(error.into());
-        }
-        if !self.spawn_agent_run(control.clone(), permit) {
+        *control.projection_admission.lock().map_err(|_| {
+            ClawError::Execution("projection admission lock is poisoned".to_string())
+        })? = Arc::downgrade(&permit);
+        // The original worker owns approval execution, cancellation and final projection.
+        if !self.spawn_agent_run(control.clone(), permit, Some(durable_run_id)) {
             return Err(RuntimeFacadeError::Claw(ClawError::Config(format!(
                 "run '{run_id}' is already being resumed"
             ))));
@@ -2954,30 +3332,31 @@ impl RuntimeFacade {
                 Ok(Err(_)) => "the event worker discarded the projection without persisting it",
                 Err(_) => "the reply deadline elapsed",
             };
-            // A lost notification or an elapsed deadline means "unknown",
-            // not "failed": the ledger is the authority. The mandatory
-            // projection commits before its oneshot can fire, so a record
-            // that advanced to Cancelling or beyond proves the write landed —
-            // rediscover it instead of blind-retrying (2026-11-15 执行书 §三
-            // rule 4). A latched stream (queue failure or worker stop) means
-            // the discard was real: the record's advance cannot be trusted to
-            // cover THIS waiter, so the honest undecided reply stands.
+            // A durable terminal winner remains authoritative after its event worker stops.
             let stream_healthy = !control.event_failed.load(Ordering::Acquire)
                 && !control.worker_stop.load(Ordering::Acquire);
-            let committed = stream_healthy
-                && self
-                    .services
-                    .session_manager()
-                    .get_request_by_run(RUNTIME_NAMESPACE, &control.run_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|record| {
-                        record.lifecycle_state == RunLifecycleState::Cancelling
-                            || is_terminal(record.lifecycle_state)
-                    });
-            if committed {
-                continue;
+            if let Some(record) = self
+                .services
+                .session_manager()
+                .get_request_by_run(RUNTIME_NAMESPACE, &control.run_id)
+                .await?
+                && record.trace_id == control.trace_id
+                && record.thread_id == control.request.thread_id
+                && record.request_id == control.request.request_id
+            {
+                if record.lifecycle_state == RunLifecycleState::Cancelled
+                    || (record.lifecycle_state == RunLifecycleState::Cancelling && stream_healthy)
+                {
+                    continue;
+                }
+                if is_terminal(record.lifecycle_state) {
+                    outcome = Err(ClawError::Config(format!(
+                        "run '{}' is already terminal ({:?})",
+                        control.run_id, record.lifecycle_state
+                    ))
+                    .into());
+                    break;
+                }
             }
             tracing::error!(
                 run_id = %control.run_id,
@@ -3222,16 +3601,31 @@ impl RuntimeFacade {
         if let Some(sender) = &control.provider_cancel {
             sender.send_replace(true);
         }
-        let outcome = self
-            .services
-            .graph_runner()
-            .command(crate::GraphCommand::Cancel {
-                run_id: durable_run_id.clone(),
-                reason: reason.to_string(),
-            })
-            .await;
+        let command = crate::GraphCommand::Cancel {
+            run_id: durable_run_id.clone(),
+            reason: reason.to_string(),
+        };
+        let outcome = if let Some(budget) = &control.task_budget {
+            self.services
+                .graph_runner()
+                .command_with_owner_and_budget(
+                    command,
+                    Some(crate::GraphOwner {
+                        namespace: RUNTIME_NAMESPACE.into(),
+                        thread_id: control.request.thread_id.clone(),
+                        request_id: control.request.request_id.clone(),
+                        trace_id: control.trace_id.clone(),
+                    }),
+                    budget.clone(),
+                )
+                .await
+        } else {
+            self.services.graph_runner().command(command).await
+        };
         match outcome {
             crate::GraphOutcome::Cancelled => {
+                self.cancel_waiting_skill_parents(control, &durable_run_id, reason)
+                    .await?;
                 let cancelled_sent = control.send_tracked_cancellation_event(
                     PendingEvent {
                         state: RunLifecycleState::Cancelled,
@@ -3334,7 +3728,7 @@ impl RuntimeFacade {
                 }
                 Ok(CancelDisposition::Accepted)
             }
-            crate::GraphOutcome::Completed(_) => {
+            crate::GraphOutcome::Completed(_) | crate::GraphOutcome::Recovered(_) => {
                 // Defensive: the cancel command never answers Completed. A
                 // graph-level refusal leaves the run's own lifecycle intact,
                 // so the reply stays an honest retryable error and queues no
@@ -3360,17 +3754,14 @@ impl RuntimeFacade {
                     "durable cancellation failed for run '{run_id}': {message}"
                 ))))
             }
-            outcome @ (crate::GraphOutcome::Interrupted(_) | crate::GraphOutcome::Recovered(_)) => {
-                let (action_id, tool_name) = match outcome {
-                    crate::GraphOutcome::Interrupted(crate::Interrupt::UncertainSideEffect {
-                        action_id,
-                        tool_name,
-                    }) => (action_id, tool_name),
-                    _ => action_hint
-                        .as_ref()
-                        .map(|action| (action.action_id.clone(), action.tool_name.clone()))
-                        .unwrap_or_else(|| (durable_run_id.clone(), "runtime_cancel".to_string())),
-                };
+            crate::GraphOutcome::Interrupted(crate::Interrupt::Busy { .. }) => {
+                // Cancellation is registered; the original worker still owns its permits.
+                Ok(CancelDisposition::Accepted)
+            }
+            crate::GraphOutcome::Interrupted(crate::Interrupt::UncertainSideEffect {
+                action_id,
+                tool_name,
+            }) => {
                 let action = ActionSummary {
                     run_id: durable_run_id.clone(),
                     action_id: action_id.clone(),
@@ -3392,7 +3783,137 @@ impl RuntimeFacade {
                 );
                 Err(control.recovery_error(&action).into())
             }
+            crate::GraphOutcome::Interrupted(interrupt) => Err(interrupt
+                .into_error(control.trace_id.clone(), durable_run_id)
+                .into()),
         }
+    }
+
+    async fn cancel_waiting_skill_parents(
+        &self,
+        control: &RunControl,
+        child_run_id: &str,
+        reason: &str,
+    ) -> Result<(), RuntimeFacadeError> {
+        let Some(checkpoint) = self
+            .services
+            .checkpoint_manager()
+            .load(&control.trace_id)
+            .await?
+        else {
+            return Ok(());
+        };
+        let owner = crate::GraphOwner {
+            namespace: RUNTIME_NAMESPACE.into(),
+            thread_id: control.request.thread_id.clone(),
+            request_id: control.request.request_id.clone(),
+            trace_id: control.trace_id.clone(),
+        };
+        for call in checkpoint.pending_tool_calls {
+            if call.function.name != crate::skill_run::SKILL_RUN_TOOL {
+                continue;
+            }
+            let parent_run = format!("agent:{}:tool:{}", control.trace_id, call.id);
+            let Some(parent) = crate::CheckpointStore::load(
+                self.services.checkpoint_store().as_ref(),
+                &parent_run,
+            )
+            .await?
+            else {
+                continue;
+            };
+            let Some(crate::Interrupt::Child(interruption)) = &parent.interrupt else {
+                continue;
+            };
+            if interruption.run_id() != child_run_id {
+                continue;
+            }
+            if parent.owner.as_ref() != Some(&owner) {
+                return Err(ClawError::PermissionDenied(
+                    "skill cancellation owner mismatch".into(),
+                )
+                .into());
+            }
+            let budget = control.task_budget.as_ref().ok_or_else(|| {
+                ClawError::Execution("skill cancellation requires its original budget".into())
+            })?;
+            let child = self
+                .services
+                .graph_runner()
+                .child_checkpoint(&parent, interruption, budget)
+                .await
+                .map_err(ClawError::Execution)?;
+            if child.status != crate::RunStatus::Cancelled {
+                return Err(ClawError::Execution(
+                    "skill child cancellation has not settled".into(),
+                )
+                .into());
+            }
+            match self
+                .services
+                .graph_runner()
+                .command_with_owner_and_budget(
+                    crate::GraphCommand::Cancel {
+                        run_id: parent_run,
+                        reason: reason.into(),
+                    },
+                    Some(owner.clone()),
+                    budget.clone(),
+                )
+                .await
+            {
+                crate::GraphOutcome::Cancelled => {}
+                outcome => {
+                    return Err(ClawError::Execution(format!(
+                        "skill parent cancellation did not settle: {outcome:?}"
+                    ))
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn request_mode_error(
+        &self,
+        record: &crate::RequestRecord,
+    ) -> Result<Option<String>, ClawError> {
+        let checkpoint = self
+            .services
+            .checkpoint_manager()
+            .load(&record.trace_id)
+            .await?;
+        Ok(match checkpoint {
+            Some(checkpoint)
+                if checkpoint.phase == crate::AgentCheckpointPhase::ToolsPending
+                    && checkpoint.tool_call.as_ref().is_some_and(|call| {
+                        checkpoint.pending_tool_calls.as_slice() != std::slice::from_ref(call)
+                    }) =>
+            {
+                Some("single-tool checkpoint lost its original pending action".into())
+            }
+            Some(checkpoint)
+                if checkpoint.tool_call != record.tool_call
+                    || checkpoint.skill_invocations != record.skill_invocations =>
+            {
+                Some("request and checkpoint execution modes do not match".into())
+            }
+            Some(checkpoint)
+                if checkpoint.phase == crate::AgentCheckpointPhase::ToolsPending
+                    && checkpoint.tool_call.is_none()
+                    && checkpoint.skill_invocations.is_none()
+                    && record
+                        .budget
+                        .as_ref()
+                        .is_some_and(|budget| budget.usage.provider_calls == 0) =>
+            {
+                Some("pending tool has no established request mode".into())
+            }
+            None if record.tool_call.is_some() => {
+                Some("single-tool checkpoint is unavailable".into())
+            }
+            _ => None,
+        })
     }
 
     /// Rebuild an in-memory control for an active durable run after a host
@@ -3409,8 +3930,57 @@ impl RuntimeFacade {
             .session_manager()
             .get_ecc_cycle(RUNTIME_NAMESPACE, &record.run_id)
             .await?;
+        let lease = self.controller.lease_for(&record.snapshot_fingerprint);
+        let task_budget = record
+            .budget
+            .as_ref()
+            .map(|checkpoint| {
+                TaskBudget::from_checkpoint(checkpoint.clone(), Instant::now(), chrono::Utc::now())
+                    .map_err(|error| ClawError::Execution(error.to_string()))
+            })
+            .transpose();
+        let tracked = self
+            .services
+            .session_manager()
+            .graph_retention_tracked(&record.namespace, &record.thread_id, &record.request_id)
+            .await?;
+        let mode_error = self.request_mode_error(&record).await?;
+        let reason = match (&lease, &task_budget) {
+            (Err(RuntimeControllerError::SnapshotNotFound { .. }), _) => {
+                Some("original runtime snapshot is unavailable".to_string())
+            }
+            (_, Ok(None)) => Some("original task budget is unavailable".to_string()),
+            (_, Err(error)) => Some(format!("original task budget cannot be restored: {error}")),
+            _ if !tracked => Some("original graph ownership is unavailable".to_string()),
+            _ if mode_error.is_some() => mode_error,
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            let error = ClawError::ContextRecoveryRequired {
+                trace_id: record.trace_id.clone(),
+                run_id: record.run_id.clone(),
+                reason,
+            };
+            let owner = crate::GraphOwner {
+                namespace: record.namespace.clone(),
+                thread_id: record.thread_id.clone(),
+                request_id: record.request_id.clone(),
+                trace_id: record.trace_id.clone(),
+            };
+            self.services
+                .session_manager()
+                .restore_request_recovery(
+                    &owner,
+                    &record.snapshot_fingerprint,
+                    record.recovery_action.as_ref(),
+                    Some(&RuntimeErrorInfo::from_error(&error)),
+                )
+                .await?;
+            return Err(error.into());
+        }
+        let lease = lease?;
+        let task_budget = task_budget?;
         self.ensure_agent_active_unlocked(&record.agent_id).await?;
-        let lease = self.controller.lease_for(&record.snapshot_fingerprint)?;
         let session = self
             .services
             .session_manager()
@@ -3420,26 +3990,15 @@ impl RuntimeFacade {
         let mut agent = lease
             .bind_agent()?
             .with_tool_profile(record.tool_profile.clone())?
-            .with_input_parts(record.input_parts.clone())?;
-        let task_budget = record
-            .budget
-            .as_ref()
-            .map(|checkpoint| {
-                TaskBudget::from_checkpoint(checkpoint.clone(), Instant::now(), chrono::Utc::now())
-                    .map_err(|error| ClawError::Execution(error.to_string()))
-            })
-            .transpose()?;
+            .with_restored_skill_invocations(record.skill_invocations.clone())?
+            .with_tool_call(record.tool_call.clone())?;
+        agent.bind_saved_input_parts(record.input_parts.clone())?;
         if let Some(budget) = &task_budget {
             agent = agent.with_task_budget(budget.clone());
         }
         agent = agent.with_request_ledger(Arc::clone(self.services.session_manager()));
         agent.replace_messages(session.messages);
-        if self
-            .services
-            .session_manager()
-            .graph_retention_tracked(&record.namespace, &record.thread_id, &record.request_id)
-            .await?
-        {
+        if tracked {
             agent.set_graph_owner(crate::GraphOwner {
                 namespace: record.namespace.clone(),
                 thread_id: record.thread_id.clone(),
@@ -3448,14 +4007,26 @@ impl RuntimeFacade {
             });
         }
         let provider_cancel = agent.provider_cancel_signal();
+        let visible_tool_names = Arc::clone(&agent.visible_tool_names);
         let agent = Arc::new(Mutex::new(agent));
         let snapshot = record_to_snapshot(record.clone());
+        let admission_mode = if task_budget.as_ref().is_some_and(TaskBudget::is_read_only) {
+            RunAdmission::Diagnostic
+        } else {
+            record
+                .tool_call
+                .as_ref()
+                .map_or(RunAdmission::Ordinary, |call| {
+                    self.single_tool_admission(call)
+                })
+        };
         let known_recovery = (snapshot.state == RunLifecycleState::RecoveryRequired)
             .then(|| snapshot.pending_action.clone())
             .flatten();
         let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
         let control = Arc::new(RunControl {
             request: CommandRequest {
+                skill_invocations: record.skill_invocations.clone(),
                 thread_id: record.thread_id.clone(),
                 request_id: record.request_id.clone(),
                 user_message: record.user_message.clone(),
@@ -3467,10 +4038,12 @@ impl RuntimeFacade {
             trace_id: record.trace_id.clone(),
             agent_id: record.agent_id,
             _lease: lease,
+            visible_tool_names,
             agent,
             session: Arc::clone(self.services.session_manager()),
-            diagnostic: task_budget.as_ref().is_some_and(TaskBudget::is_read_only),
+            admission_mode,
             task_budget,
+            projection_admission: StdMutex::new(Weak::new()),
             dedupe_expires_at: record.dedupe_expires_at.map(|time| time.to_rfc3339()),
             event_tx,
             sequence: AtomicU64::new(snapshot.sequence),
@@ -3533,7 +4106,7 @@ impl RuntimeFacade {
             let mut controls = self.controls.write().await;
             let existing = controls.get(&control.run_id).cloned();
             let selected = existing.clone().unwrap_or_else(|| Arc::clone(&control));
-            if !selected.diagnostic
+            if selected.admission_mode == RunAdmission::Ordinary
                 && (self.optional_work_paused.load(Ordering::Acquire)
                     || self.optional_work_generation.load(Ordering::Acquire)
                         != admission_generation)
@@ -3571,7 +4144,17 @@ impl RuntimeFacade {
         // the event worker has committed the complete terminal sequence before
         // advancing the request ledger, otherwise a late AckRequired event
         // could reopen an already acknowledged run.
-        let flushed = self.flush_pending_events().await;
+        let control = { self.controls.read().await.get(run_id).cloned() };
+        let flushed = if let Some(control) = control {
+            timeout_at(TokioInstant::now() + WORKER_STOP_TIMEOUT, async {
+                self.wait_event_worker_completion(&control).await;
+                self.wait_agent_worker_completion(&control).await;
+            })
+            .await
+            .is_ok()
+        } else {
+            true
+        };
         // Register after the flush so this call does not wait on itself, but
         // before touching the request ledger or starting retention.
         let caller_pending = self.register_retention_caller().await?;
@@ -3602,6 +4185,33 @@ impl RuntimeFacade {
                 "run '{run_id}' is not awaiting acknowledgment"
             ))));
         }
+        if snapshot.pending_action.is_some() || snapshot.recovery_required {
+            return Err(ClawError::Execution(
+                "request still requires recovery; acknowledgment is unavailable".into(),
+            )
+            .into());
+        }
+        if let Some(control) = self.controls.read().await.get(run_id).cloned()
+            && control.task_budget.as_ref().is_some_and(|budget| {
+                budget.active_work() > 0 || budget.snapshot().retained_work > 0
+            })
+        {
+            return Err(ClawError::Execution(
+                "original task still has retained work; acknowledgment is unavailable".into(),
+            )
+            .into());
+        }
+        let owner = crate::GraphOwner {
+            namespace: RUNTIME_NAMESPACE.into(),
+            thread_id: snapshot.thread_id.clone(),
+            request_id: snapshot.request_id.clone(),
+            trace_id: snapshot.trace_id.clone(),
+        };
+        let operation = self
+            .services
+            .checkpoint_manager()
+            .verify_owner_has_no_recovery(&owner)
+            .await?;
         self.services
             .session_manager()
             .update_request_lifecycle_for_trace(
@@ -3618,6 +4228,7 @@ impl RuntimeFacade {
                 &snapshot.trace_id,
             )
             .await?;
+        drop(operation);
         // The durable completion receipt is separate from the request ledger.
         // Clear it only after the ledger has recorded the ACK; if this cleanup
         // fails, a retry remains safe and the completed request is not replayed
@@ -3786,6 +4397,20 @@ impl RuntimeFacade {
                 "original request WAL tail is unavailable".to_string(),
             )));
         }
+        let operation = services
+            .checkpoint_manager()
+            .verify_owner_has_no_recovery(&owner)
+            .await
+            .map_err(ManagedAckError::Rejected)?;
+        if let Some(control) = controls.read().await.get(run_id).cloned()
+            && control.task_budget.as_ref().is_some_and(|budget| {
+                budget.active_work() > 0 || budget.snapshot().retained_work > 0
+            })
+        {
+            return Err(ManagedAckError::Rejected(ClawError::Execution(
+                "original task still has retained work; acknowledgment is unavailable".into(),
+            )));
+        }
         if has_tail {
             session
                 .acknowledge_request_with_control(
@@ -3803,6 +4428,8 @@ impl RuntimeFacade {
                     permit,
                 )
                 .await?;
+            // The durable completed fence now rejects any new graph write by this owner.
+            drop(operation);
             services
                 .checkpoint_manager()
                 .acknowledge_completed(&owner.trace_id)
@@ -3822,6 +4449,8 @@ impl RuntimeFacade {
                     permit,
                 )
                 .await?;
+        } else {
+            drop(operation);
         }
         let operation = services
             .checkpoint_manager()
@@ -3832,6 +4461,10 @@ impl RuntimeFacade {
             .release_acknowledged_tail_with_control(&owner, permit)
             .await?;
         drop(operation);
+        services
+            .checkpoint_wals_guarded(Arc::clone(&maintenance))
+            .await
+            .map_err(ManagedAckError::Incomplete)?;
         drop(maintenance);
         let control = { controls.read().await.get(run_id).cloned() };
         if let Some(control) = control {
@@ -3890,6 +4523,105 @@ impl RuntimeFacade {
         Ok(record_to_snapshot(record))
     }
 
+    /// Read bounded original run/child identities and accounting without executing anything.
+    pub async fn run_diagnostics(
+        &self,
+        run_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<crate::RunDiagnostics, RuntimeFacadeError> {
+        let record = self
+            .services
+            .session_manager()
+            .get_request_by_run(RUNTIME_NAMESPACE, run_id)
+            .await?
+            .ok_or_else(|| RuntimeFacadeError::RunNotFound(run_id.into()))?;
+        let owner = crate::GraphOwner {
+            namespace: record.namespace.clone(),
+            thread_id: record.thread_id.clone(),
+            request_id: record.request_id.clone(),
+            trace_id: record.trace_id.clone(),
+        };
+        let storage_tail = self
+            .services
+            .storage_limiter()
+            .request_tail_status(&record.trace_id)
+            .await?;
+        let control = self.controls.read().await.get(run_id).cloned();
+        let budget = control
+            .as_ref()
+            .and_then(|control| control.task_budget.as_ref())
+            .map(TaskBudget::snapshot);
+        let cancelled = control
+            .as_ref()
+            .is_some_and(|control| control.cancelled.load(Ordering::Acquire))
+            || record
+                .budget
+                .as_ref()
+                .is_some_and(|budget| budget.cancelled);
+        let worker_settled = control.as_ref().map(|control| {
+            control.worker_done_flag.load(Ordering::Acquire)
+                && control.agent_done_flag.load(Ordering::Acquire)
+                && !control.execution_active.load(Ordering::Acquire)
+        });
+        let page = self.services.diagnostic_graph_page(&owner, cursor).await?;
+        let mut actions = Vec::new();
+        for checkpoint in page.checkpoints {
+            let action = self
+                .services
+                .graph_runner()
+                .load_owned_action(&checkpoint.run_id, &checkpoint.state.action.id, &owner)
+                .await?;
+            let media = action
+                .as_ref()
+                .and_then(|action| action.output.as_ref())
+                .into_iter()
+                .flat_map(|output| output.content.iter())
+                .filter_map(|content| match content {
+                    claw_api::ToolContent::Media { reference } => Some(reference.clone()),
+                    _ => None,
+                })
+                .collect();
+            actions.push(crate::RunActionDiagnostic {
+                run_id: checkpoint.run_id,
+                parent_run_id: record.run_id.clone(),
+                action_id: checkpoint.state.action.id,
+                tool_name: checkpoint.state.action.name,
+                status: checkpoint.status,
+                node: checkpoint.current_node,
+                sequence: checkpoint.sequence,
+                action_phase: action.as_ref().map(|action| action.phase),
+                plan_fingerprint: checkpoint
+                    .state
+                    .skill_plan
+                    .as_ref()
+                    .map(|plan| plan.fingerprint.clone()),
+                completion_evidence: action
+                    .as_ref()
+                    .and_then(|action| action.recovery.as_ref())
+                    .map(|recovery| recovery.capabilities.completion),
+                physical_resource: action
+                    .as_ref()
+                    .and_then(|action| action.recovery.as_ref())
+                    .and_then(|recovery| recovery.physical_resource.clone()),
+                media,
+                updated_at: checkpoint.updated_at,
+            });
+        }
+        let result = crate::RunDiagnostics {
+            run_id: record.run_id,
+            snapshot_fingerprint: record.snapshot_fingerprint,
+            budget,
+            persisted_budget: record.budget,
+            storage_tail,
+            cancelled,
+            worker_settled,
+            actions,
+            next_graph_cursor: page.next_run_id,
+        };
+        claw_api::budget::serialized_json_size(&result, 256 * 1024)?;
+        Ok(result)
+    }
+
     /// Read an owned event page before a host starts any network write.
     pub async fn runtime_events_page(
         &self,
@@ -3945,7 +4677,7 @@ impl RuntimeFacade {
             self.optional_work_generation.fetch_add(1, Ordering::AcqRel);
             let ordinary: Vec<_> = controls
                 .values()
-                .filter(|control| !control.diagnostic)
+                .filter(|control| control.admission_mode == RunAdmission::Ordinary)
                 .cloned()
                 .collect();
             for control in &ordinary {
@@ -3998,14 +4730,19 @@ impl RuntimeFacade {
         Ok(())
     }
 
-    fn check_optional_admission(&self, diagnostic: bool) -> Result<(), RuntimeFacadeError> {
+    fn check_optional_admission(
+        &self,
+        admission_mode: RunAdmission,
+    ) -> Result<(), RuntimeFacadeError> {
         if self.services.reconciliation_required() {
             return Err(ClawError::Execution(
                 "存储恢复尚待核对，暂停新对话；请读取存储诊断".into(),
             )
             .into());
         }
-        if !diagnostic && self.optional_work_paused.load(Ordering::Acquire) {
+        if admission_mode == RunAdmission::Ordinary
+            && self.optional_work_paused.load(Ordering::Acquire)
+        {
             return Err(
                 ClawError::Execution("资源条件未恢复，暂停新任务；只读诊断仍可用".into()).into(),
             );
@@ -4078,7 +4815,7 @@ impl RuntimeFacade {
         self.wait_registration_hook().await;
         {
             let mut controls = self.controls.write().await;
-            if !control.diagnostic
+            if control.admission_mode == RunAdmission::Ordinary
                 && (self.optional_work_paused.load(Ordering::Acquire)
                     || self.optional_work_generation.load(Ordering::Acquire)
                         != admission_generation)
@@ -4836,7 +5573,7 @@ impl RuntimeFacade {
         // work converge inside the same shutdown deadline; the accounting
         // check below stays the fail-closed backstop.
         let _drained_slots = timeout_at(graceful_deadline, async {
-            while self.run_slots.snapshot().active != 0 {
+            while self.run_slots.snapshot().active != 0 || self.stop_slots.snapshot().active != 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -4844,6 +5581,7 @@ impl RuntimeFacade {
         if self.controller.active_lease_count() != 0
             || self.run_slots.snapshot().available_active != self.run_capacity
             || self.diagnostic_slots.snapshot().active != 0
+            || self.stop_slots.snapshot().active != 0
             || self.pending_events.load(Ordering::Acquire) != 0
         {
             *self.phase.write().await = LifecyclePhase::Quiescing;
@@ -5104,10 +5842,21 @@ impl RuntimeFacade {
             ))));
         }
 
+        if control
+            .task_budget
+            .as_ref()
+            .is_some_and(|budget| budget.active_work() != 0)
+        {
+            return Err(RuntimeFacadeError::Claw(ClawError::Execution(format!(
+                "runtime work is still active for run {}",
+                control.run_id
+            ))));
+        }
         self.remove_control(control).await;
         Ok(())
     }
 
+    #[cfg(test)]
     async fn flush_pending_events(&self) -> bool {
         self.flush_pending_events_until(TokioInstant::now() + WORKER_STOP_TIMEOUT)
             .await
@@ -5405,7 +6154,15 @@ impl RuntimeFacade {
         if !event_stopped {
             return false;
         }
-        event_stopped && self.wait_agent_worker_until(control, deadline).await
+        if !self.wait_agent_worker_until(control, deadline).await {
+            return false;
+        }
+        match &control.task_budget {
+            Some(budget) => timeout_at(deadline, budget.wait_for_work_settlement())
+                .await
+                .is_ok_and(|result| result.is_ok()),
+            None => true,
+        }
     }
 
     async fn ensure_agent_active_unlocked(&self, agent_id: &str) -> Result<(), RuntimeFacadeError> {
@@ -5463,16 +6220,12 @@ impl RuntimeFacade {
                     biased;
                     _ = control.worker_stop_notify.notified() => None,
                     event = rx.recv() => event.map(|event| EventWorkItem::Event(Box::new(event))),
-                    _ = control.failure_notify.notified(),
-                        if control.failure_pending.load(Ordering::Acquire) => {
+                    _ = control.failure_notify.notified() => {
                         control.take_failure_marker().map(|(pending, work)| {
                             EventWorkItem::QueueFailure(control.failure_reason(), pending, work)
                         })
                     }
-                    // Keep the stop branch unconditional. A conditional
-                    // branch would be disabled when the select starts with
-                    // `worker_stop == false`, and a later notification could
-                    // then be lost indefinitely.
+                    // Notification branches stay enabled so idle workers receive later stops and failures.
                 };
                 let Some(work) = work else {
                     facade.stop_event_worker(&control, rx);
@@ -5530,13 +6283,8 @@ impl RuntimeFacade {
                         facade.stop_event_worker(&control, rx);
                         break;
                     }
-                    // An event queued without task work (a volatile ECC
-                    // projection or a terminal failure projection) is carried
-                    // on the control admission at persist time so a blocked
-                    // write pins the one-slot diagnostic budget instead of the
-                    // run's `active_work`. Degrade to recovery-phase task work
-                    // when the control slot is contended rather than failing
-                    // the stream over a projection.
+                    // Queued projections already hold original admission;
+                    // legacy work-less events retain the existing fallback.
                     let persist_permit: Option<EventPermit> = match event_work.as_ref() {
                         None => match facade.diagnostic_slots.try_enter() {
                             Ok(waiting) => match waiting.start().await {
@@ -5764,8 +6512,8 @@ impl RuntimeFacade {
                         RunLifecycleState::Cancelled | RunLifecycleState::Failed
                     )
                 {
-                    // 失败终态的失权联动（2026-11-17 计划 §4.3）：终态已落库、控制
-                    // 块即将摘除，此刻 agent 可能仍停靠在 provider 内或正要发起下
+                    // 失败终态的失权联动（2026-11-17 计划 §4.3）：终态已落库，控制
+                    // 块由 supervisor 在工作沉降后摘除；agent 可能仍停靠在 provider 内或正要发起下
                     // 一次调用。复用取消路径 `cancel_control_inner` 开头的同一对失权
                     // 动作，让旧执行者失去提交权限：`budget.cancel()` 使 Ordinary
                     // 相位的下一次 provider 调用（`prepare_provider` 的
@@ -5786,7 +6534,6 @@ impl RuntimeFacade {
                         }
                     }
                     facade.stop_event_worker(&control, rx);
-                    facade.remove_control(&control).await;
                     break;
                 }
             }
@@ -5937,6 +6684,34 @@ impl RuntimeFacade {
             // accounting cannot remain stranded.
             drop(control.take_failure_marker());
             control.worker_done.notify_waiters();
+            let state = control.snapshot.lock().await.state;
+            if matches!(
+                state,
+                RunLifecycleState::CompletedPendingAck
+                    | RunLifecycleState::Completed
+                    | RunLifecycleState::Cancelled
+                    | RunLifecycleState::Failed
+            ) {
+                supervisor_facade
+                    .wait_agent_worker_completion(&control)
+                    .await;
+                if let Some(budget) = &control.task_budget
+                    && let Err(error) = budget.wait_for_work_settlement().await
+                {
+                    tracing::error!(run_id = %control.run_id, %error, "request work settlement failed");
+                    *supervisor_facade.phase.write().await = LifecyclePhase::Quiescing;
+                    return;
+                }
+                if !control.event_compensation_failed.load(Ordering::Acquire)
+                    && !control.agent_compensation_failed.load(Ordering::Acquire)
+                    && control
+                        .task_budget
+                        .as_ref()
+                        .is_none_or(|budget| budget.active_work() == 0)
+                {
+                    supervisor_facade.remove_control(&control).await;
+                }
+            }
         });
     }
 
@@ -6339,6 +7114,14 @@ impl RuntimeFacade {
     }
 
     async fn remove_control(&self, control: &Arc<RunControl>) {
+        if control.execution_active.load(Ordering::Acquire)
+            || control
+                .task_budget
+                .as_ref()
+                .is_some_and(|budget| budget.active_work() != 0)
+        {
+            return;
+        }
         let mut controls = self.controls.write().await;
         if controls
             .get(&control.run_id)
@@ -6352,6 +7135,7 @@ impl RuntimeFacade {
         self: &Arc<Self>,
         control: Arc<RunControl>,
         permit: Arc<ActivePermit>,
+        confirmation_run_id: Option<String>,
     ) -> bool {
         if control.execution_active.swap(true, Ordering::AcqRel) {
             return false;
@@ -6479,109 +7263,115 @@ impl RuntimeFacade {
             }
             let (result, messages) = {
                 let mut agent = control.agent.lock().await;
-                let result = agent
-                    .process_with_trace_and_events_with_ecc_and_input(
-                        &trace_id,
-                        &message,
-                        &control.request.input_parts,
-                        |event| {
-                            let pending = match event {
-                                StepEvent::Started { .. } if managed => None,
-                                StepEvent::Started { .. } => Some(PendingEvent {
-                                    state: RunLifecycleState::Running,
-                                    kind: RuntimeEventKind::Accepted,
-                                    ecc: None,
-                                    action_id: None,
-                                }),
-                                StepEvent::TextDelta { content, .. } => Some(PendingEvent {
-                                    state: RunLifecycleState::Running,
-                                    kind: RuntimeEventKind::Token { content },
-                                    ecc: None,
-                                    action_id: None,
-                                }),
-                                StepEvent::ToolCallPending {
-                                    call_id,
-                                    tool_name,
-                                    arguments,
-                                    ..
-                                } => {
-                                    let semantics = facade
-                                        .services
-                                        .kernel()
-                                        .tool_semantics_for(&tool_name, &arguments);
-                                    control.mark_inflight_action(InflightAction {
-                                        action_id: call_id.clone(),
-                                        tool_name: tool_name.clone(),
-                                        semantics,
-                                    });
-                                    Some(PendingEvent {
+                let result = async {
+                    if let Some(run_id) = confirmation_run_id.as_deref() {
+                        agent.resolve_tool_confirmation(run_id, true).await?;
+                    }
+                    agent
+                        .process_with_trace_and_events_with_ecc_and_input(
+                            &trace_id,
+                            &message,
+                            &control.request.input_parts,
+                            |event| {
+                                let pending = match event {
+                                    StepEvent::Started { .. } if managed => None,
+                                    StepEvent::Started { .. } => Some(PendingEvent {
                                         state: RunLifecycleState::Running,
-                                        kind: RuntimeEventKind::ToolStarted {
+                                        kind: RuntimeEventKind::Accepted,
+                                        ecc: None,
+                                        action_id: None,
+                                    }),
+                                    StepEvent::TextDelta { content, .. } => Some(PendingEvent {
+                                        state: RunLifecycleState::Running,
+                                        kind: RuntimeEventKind::Token { content },
+                                        ecc: None,
+                                        action_id: None,
+                                    }),
+                                    StepEvent::ToolCallPending {
+                                        call_id,
+                                        tool_name,
+                                        arguments,
+                                        ..
+                                    } => {
+                                        let semantics = facade
+                                            .services
+                                            .kernel()
+                                            .tool_semantics_for(&tool_name, &arguments);
+                                        control.mark_inflight_action(InflightAction {
+                                            action_id: call_id.clone(),
+                                            tool_name: tool_name.clone(),
+                                            semantics,
+                                        });
+                                        Some(PendingEvent {
+                                            state: RunLifecycleState::Running,
+                                            kind: RuntimeEventKind::ToolStarted {
+                                                action_id: call_id.clone(),
+                                                tool_name,
+                                            },
+                                            ecc: None,
+                                            action_id: Some(call_id),
+                                        })
+                                    }
+                                    StepEvent::ToolCallCompleted {
+                                        call_id,
+                                        tool_name,
+                                        output_summary,
+                                        ..
+                                    } => Some(PendingEvent {
+                                        state: RunLifecycleState::Running,
+                                        kind: RuntimeEventKind::ToolCompleted {
                                             action_id: call_id.clone(),
                                             tool_name,
+                                            output: output_summary,
+                                            is_error: false,
                                         },
                                         ecc: None,
                                         action_id: Some(call_id),
-                                    })
+                                    }),
+                                    StepEvent::ToolCallFailed {
+                                        call_id,
+                                        tool_name,
+                                        error,
+                                        ..
+                                    } => Some(PendingEvent {
+                                        state: RunLifecycleState::Running,
+                                        kind: RuntimeEventKind::ToolCompleted {
+                                            action_id: call_id.clone(),
+                                            tool_name,
+                                            output: error,
+                                            is_error: true,
+                                        },
+                                        ecc: None,
+                                        action_id: Some(call_id),
+                                    }),
+                                    StepEvent::Completed { .. }
+                                    | StepEvent::MaxIterationsReached { .. }
+                                    | StepEvent::Error { .. } => None,
+                                };
+                                if let Some(pending) = pending {
+                                    let _ = control.send_event(pending);
                                 }
-                                StepEvent::ToolCallCompleted {
-                                    call_id,
-                                    tool_name,
-                                    output_summary,
-                                    ..
-                                } => Some(PendingEvent {
-                                    state: RunLifecycleState::Running,
-                                    kind: RuntimeEventKind::ToolCompleted {
-                                        action_id: call_id.clone(),
-                                        tool_name,
-                                        output: output_summary,
-                                        is_error: false,
+                            },
+                            |closure, candidate_reference| {
+                                let cycle = ecc_projection(&control, closure, candidate_reference);
+                                let state = if cycle.stage == EccStage::Escalated {
+                                    RunLifecycleState::RecoveryRequired
+                                } else {
+                                    RunLifecycleState::Running
+                                };
+                                let _ = control.send_event(PendingEvent {
+                                    state,
+                                    kind: RuntimeEventKind::EccUpdated {
+                                        cycle: Box::new(cycle.clone()),
                                     },
-                                    ecc: None,
-                                    action_id: Some(call_id),
-                                }),
-                                StepEvent::ToolCallFailed {
-                                    call_id,
-                                    tool_name,
-                                    error,
-                                    ..
-                                } => Some(PendingEvent {
-                                    state: RunLifecycleState::Running,
-                                    kind: RuntimeEventKind::ToolCompleted {
-                                        action_id: call_id.clone(),
-                                        tool_name,
-                                        output: error,
-                                        is_error: true,
-                                    },
-                                    ecc: None,
-                                    action_id: Some(call_id),
-                                }),
-                                StepEvent::Completed { .. }
-                                | StepEvent::MaxIterationsReached { .. }
-                                | StepEvent::Error { .. } => None,
-                            };
-                            if let Some(pending) = pending {
-                                let _ = control.send_event(pending);
-                            }
-                        },
-                        |closure, candidate_reference| {
-                            let cycle = ecc_projection(&control, closure, candidate_reference);
-                            let state = if cycle.stage == EccStage::Escalated {
-                                RunLifecycleState::RecoveryRequired
-                            } else {
-                                RunLifecycleState::Running
-                            };
-                            let _ = control.send_event(PendingEvent {
-                                state,
-                                kind: RuntimeEventKind::EccUpdated {
-                                    cycle: Box::new(cycle.clone()),
-                                },
-                                ecc: Some(cycle),
-                                action_id: None,
-                            });
-                        },
-                    )
-                    .await;
+                                    ecc: Some(cycle),
+                                    action_id: None,
+                                });
+                            },
+                        )
+                        .await
+                }
+                .await;
                 let messages = agent.messages();
                 (result, messages)
             };
@@ -6752,7 +7542,7 @@ impl RuntimeFacade {
                                         kind: RuntimeEventKind::Completed {
                                             message: Message {
                                                 role: claw_api::Role::Assistant,
-                                                content: response,
+                                                content: response.into(),
                                                 name: None,
                                                 tool_call_id: None,
                                                 tool_calls: None,
@@ -6840,7 +7630,7 @@ impl RuntimeFacade {
                         kind: RuntimeEventKind::Completed {
                             message: Message {
                                 role: claw_api::Role::Assistant,
-                                content: response,
+                                content: response.into(),
                                 name: None,
                                 tool_call_id: None,
                                 tool_calls: None,
@@ -6862,41 +7652,16 @@ impl RuntimeFacade {
                     }
                 }
                 Err(error) => {
-                    let (state, kind, action_id) = match &error {
-                        ClawError::ConfirmationRequired {
-                            run_id,
-                            tool_name,
-                            reason,
-                            ..
-                        } => (
-                            RunLifecycleState::WaitingConfirmation,
-                            RuntimeEventKind::ConfirmationRequired {
-                                tool_name: tool_name.clone(),
-                                reason: reason.clone(),
-                            },
-                            Some(run_id.clone()),
-                        ),
-                        ClawError::RecoveryRequired {
-                            run_id,
-                            action_id,
-                            tool_name,
-                            ..
-                        } => (
-                            RunLifecycleState::RecoveryRequired,
-                            RuntimeEventKind::RecoveryRequired {
-                                action_id: action_id.clone(),
-                                tool_name: tool_name.clone(),
-                            },
-                            Some(run_id.clone()),
-                        ),
-                        _ => (
-                            RunLifecycleState::Failed,
-                            RuntimeEventKind::Failed {
+                    let pending =
+                        PendingEvent::interruption(&error).unwrap_or_else(|| PendingEvent {
+                            state: RunLifecycleState::Failed,
+                            kind: RuntimeEventKind::Failed {
                                 error: RuntimeErrorInfo::from_error(&error),
                             },
-                            None,
-                        ),
-                    };
+                            ecc: None,
+                            action_id: None,
+                        });
+                    let state = pending.state;
                     if matches!(
                         state,
                         RunLifecycleState::WaitingConfirmation
@@ -6904,20 +7669,8 @@ impl RuntimeFacade {
                     ) {
                         control.clear_all_inflight_actions();
                     }
-                    let pending = PendingEvent {
-                        state,
-                        kind,
-                        ecc: None,
-                        action_id,
-                    };
-                    // A terminal failure projection must not occupy the
-                    // task budget's work slots: a persistence task that is
-                    // still running would keep `active_work` from converging
-                    // before its permit is released. Under managed WAL the
-                    // send queues it without task work and the single-flight
-                    // event worker carries the write on the control admission
-                    // at persist time (see `send_event_inner`); the legacy
-                    // path keeps the direct send.
+                    // Retain original admission for the queued terminal write,
+                    // without extending the task's active_work lifetime.
                     if control.send_event(pending) {
                         if state == RunLifecycleState::Failed {
                             control.terminal_claimed.store(true, Ordering::Release);
@@ -7554,6 +8307,99 @@ mod configured_model_tests {
         }
     }
 
+    #[tokio::test]
+    async fn manual_compression_reports_original_context_without_provider_calls() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (facade, _services, _directory) =
+            test_facade_with_provider_count(None, None, Some(Arc::clone(&calls))).await;
+        let messages: Vec<_> = (0..105)
+            .map(|index| Message {
+                role: claw_api::Role::User,
+                content: format!("request {index}").into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            })
+            .collect();
+        facade
+            .save_session_messages("fault-thread", &messages)
+            .await
+            .unwrap();
+        let result = facade
+            .compress_session_to_fit("fault-thread")
+            .await
+            .unwrap();
+        let saved = facade.get_session("fault-thread").await.unwrap().unwrap();
+        facade.shutdown().await.unwrap();
+        assert_eq!(
+            result.before_tokens,
+            crate::TokenEstimator::estimate_messages(&messages)
+        );
+        assert_eq!(result.entries_removed, 5);
+        assert_eq!(result.messages.len(), 100);
+        assert_eq!(
+            result.after_tokens,
+            crate::TokenEstimator::estimate_messages(&result.messages)
+        );
+        assert_eq!(saved.messages, result.messages);
+        assert_eq!(result.messages.last(), messages.last());
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn manual_compression_refuses_oversized_protected_context_without_saving() {
+        let (facade, _services, _directory) = test_facade().await;
+        let lease = facade.controller.lease().await.unwrap();
+        let budget = facade
+            .bind_agent_for(&lease, "default-agent")
+            .await
+            .unwrap()
+            .context
+            .token_budget();
+        drop(lease);
+        let messages = [Message {
+            role: claw_api::Role::User,
+            content: "x".repeat(budget + 1).into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        facade
+            .save_session_messages("fault-thread", &messages)
+            .await
+            .unwrap();
+        let result = facade.compress_session_to_fit("fault-thread").await;
+        let saved = facade.get_session("fault-thread").await.unwrap().unwrap();
+        facade.shutdown().await.unwrap();
+        assert!(matches!(
+            result,
+            Err(RuntimeFacadeError::Claw(ClawError::ResourceLimit(_)))
+        ));
+        assert_eq!(saved.messages, messages);
+    }
+
+    #[tokio::test]
+    async fn manual_compression_preserves_the_history_of_an_active_request() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (facade, _services, _directory) =
+            test_facade_with_chat_notification(Some(Arc::clone(&entered)), Some(release)).await;
+        start_never_run(&facade).await;
+        timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        let before = facade.get_session("fault-thread").await.unwrap().unwrap();
+        let result = facade.compress_session_to_fit("fault-thread").await;
+        let after = facade.get_session("fault-thread").await.unwrap().unwrap();
+        facade.shutdown().await.unwrap();
+        assert!(matches!(
+            result,
+            Err(RuntimeFacadeError::Claw(ClawError::Execution(_)))
+        ));
+        assert_eq!(before.messages, after.messages);
+        assert_eq!(before.updated_at, after.updated_at);
+    }
+
     async fn test_facade() -> (Arc<RuntimeFacade>, Arc<RuntimeServices>, tempfile::TempDir) {
         test_facade_with_chat_notification(None, None).await
     }
@@ -7591,13 +8437,16 @@ mod configured_model_tests {
             calls,
         });
         let factory_provider = Arc::clone(&provider);
-        let controller = Arc::new(RuntimeController::new(
-            root.join("config.toml"),
-            config,
-            provider,
-            services.runtime_bindings(),
-            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-        ));
+        let controller = Arc::new(
+            RuntimeController::new(
+                root.join("config.toml"),
+                config,
+                provider,
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+            )
+            .unwrap(),
+        );
         let facade = RuntimeFacade::new(controller, Arc::clone(&services));
         facade.initialize().await.expect("facade should initialize");
         services
@@ -7691,25 +8540,28 @@ mod configured_model_tests {
             }
         }
 
-        async fn consume_request_tail_with_top_up(
+        async fn replenish_request_tail_and_write(
             &self,
             trace_id: &str,
             tail: claw_api::storage_budget::RequestWalTail,
-            top_up: claw_api::storage_budget::RequestWalTail,
             demands: &[claw_api::storage_budget::StorageDemand],
-        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>, ClawError> {
+        ) -> Result<Option<Box<dyn claw_api::storage_budget::StorageReservation>>, ClawError>
+        {
             let guard = self
                 .inner
-                .consume_request_tail_with_top_up(trace_id, tail, top_up, demands)
+                .replenish_request_tail_and_write(trace_id, tail, demands)
                 .await?;
+            let Some(guard) = guard else {
+                return Ok(None);
+            };
             if self.pause_receipt.swap(false, Ordering::AcqRel) {
-                Ok(Box::new(EventTestReservation {
+                Ok(Some(Box::new(EventTestReservation {
                     inner: guard,
                     receipt_entered: Arc::clone(&self.receipt_entered),
                     receipt_release: Arc::clone(&self.receipt_release),
-                }))
+                })))
             } else {
-                Ok(guard)
+                Ok(Some(guard))
             }
         }
 
@@ -7808,13 +8660,16 @@ mod configured_model_tests {
             calls,
         });
         let factory_provider = Arc::clone(&provider);
-        let controller = Arc::new(RuntimeController::new(
-            root.join("config.toml"),
-            config,
-            provider,
-            services.runtime_bindings(),
-            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-        ));
+        let controller = Arc::new(
+            RuntimeController::new(
+                root.join("config.toml"),
+                config,
+                provider,
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+            )
+            .unwrap(),
+        );
         let facade = RuntimeFacade::new(controller, Arc::clone(&services));
         (facade, services, directory, entered, release, limiter)
     }
@@ -7854,6 +8709,8 @@ mod configured_model_tests {
                 &profile,
                 &[],
                 None,
+                None,
+                None,
                 &checkpoint,
                 budget.clone(),
                 claim_work,
@@ -7889,20 +8746,26 @@ mod configured_model_tests {
             .unwrap();
         services
             .checkpoint_manager()
-            .save(&AgentCheckpoint {
-                version: AGENT_CHECKPOINT_VERSION,
-                trace_id: trace_id.to_string(),
-                user_message: "acknowledgment input".to_string(),
-                input_parts: Vec::new(),
-                messages: Vec::new(),
-                iteration: 1,
-                tool_calls_received: 0,
-                phase: AgentCheckpointPhase::Completed,
-                pending_tool_calls: Vec::new(),
-                final_response: Some("done".to_string()),
-                saved_at: chrono::Utc::now().to_rfc3339(),
-                estimated_tokens: 0,
-            })
+            .save_for_request(
+                &AgentCheckpoint {
+                    tool_call: None,
+                    skill_invocations: None,
+                    version: AGENT_CHECKPOINT_VERSION,
+                    trace_id: trace_id.to_string(),
+                    user_message: "acknowledgment input".to_string(),
+                    input_parts: Vec::new(),
+                    messages: Vec::new(),
+                    iteration: 1,
+                    tool_calls_received: 0,
+                    phase: AgentCheckpointPhase::Completed,
+                    pending_tool_calls: Vec::new(),
+                    final_response: Some("done".to_string()),
+                    saved_at: chrono::Utc::now().to_rfc3339(),
+                    estimated_tokens: 0,
+                },
+                &budget,
+                None,
+            )
             .await
             .unwrap();
         drop(event_work);
@@ -7942,6 +8805,8 @@ mod configured_model_tests {
                 &AgentToolProfile::all(),
                 &[],
                 None,
+                None,
+                None,
                 &checkpoint,
                 budget,
                 work,
@@ -7950,6 +8815,45 @@ mod configured_model_tests {
             .unwrap();
         drop(permit);
         run_id
+    }
+
+    #[tokio::test]
+    async fn missing_original_budget_persists_context_recovery_without_provider_io() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (facade, services, _directory, _, _, _) =
+            test_managed_event_facade_with_calls(Some(Arc::clone(&calls))).await;
+        let run_id = seed_managed_cancel_request(
+            &facade,
+            &services,
+            "legacy-context",
+            "legacy-context-trace",
+        )
+        .await;
+        let mut record = services
+            .session_manager()
+            .get_request_by_run(RUNTIME_NAMESPACE, &run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        // Exercise the decoded legacy row before the one-time format migration.
+        record.budget = None;
+        let result = facade.attach_durable_control(record, 0).await;
+        assert!(
+            matches!(result, Err(RuntimeFacadeError::Claw(ClawError::ContextRecoveryRequired { run_id: original, .. })) if original == run_id)
+        );
+        let snapshot = facade.get_run_snapshot(&run_id).await.unwrap();
+        assert_eq!(snapshot.state, RunLifecycleState::RecoveryRequired);
+        assert!(snapshot.recovery_required);
+        assert_eq!(snapshot.pending_action, None);
+        assert_eq!(snapshot.error.unwrap().code, "context_recovery_required");
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        assert!(facade.controls.read().await.is_empty());
+        assert!(facade.acknowledge(&run_id).await.is_err());
+        assert_eq!(
+            facade.get_run_snapshot(&run_id).await.unwrap().state,
+            RunLifecycleState::RecoveryRequired
+        );
+        services.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8268,7 +9172,7 @@ mod configured_model_tests {
         assert_eq!(
             saved
                 .iter()
-                .filter(|message| message.content == "released test provider")
+                .filter(|message| message.content == "released test provider".into())
                 .count(),
             1
         );
@@ -8350,6 +9254,11 @@ mod configured_model_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn managed_event_closed_send_retains_committed_work_until_receipt() {
+        closed_send_retains_committed_work(false).await;
+        closed_send_retains_committed_work(true).await;
+    }
+
+    async fn closed_send_retains_committed_work(projection: bool) {
         use sqlx::Connection;
 
         let (facade, services, directory, _entered, release, limiter) =
@@ -8405,8 +9314,20 @@ mod configured_model_tests {
         .expect("the closed receiver supervisor must reach the barrier");
         assert!(control.event_tx.is_closed());
         assert!(!control.send_event(PendingEvent {
-            state: RunLifecycleState::Running,
-            kind: RuntimeEventKind::Accepted,
+            state: if projection {
+                RunLifecycleState::Failed
+            } else {
+                RunLifecycleState::Running
+            },
+            kind: if projection {
+                RuntimeEventKind::Failed {
+                    error: RuntimeErrorInfo::from_error(&ClawError::Execution(
+                        "closed queue".into(),
+                    )),
+                }
+            } else {
+                RuntimeEventKind::Accepted
+            },
             ecc: None,
             action_id: None,
         }));
@@ -8414,6 +9335,17 @@ mod configured_model_tests {
             .take_failure_marker()
             .expect("closed send records failure");
         assert!(failed_marker.1.is_some());
+        if projection {
+            let original = control
+                .projection_admission
+                .lock()
+                .unwrap()
+                .upgrade()
+                .unwrap();
+            assert!(
+                matches!(&failed_marker.1, Some(EventPermit::Control(permit)) if Arc::ptr_eq(permit, &original))
+            );
+        }
         drop(failed_marker);
         let shutdown = timeout(
             Duration::from_secs(2),
@@ -8459,6 +9391,11 @@ mod configured_model_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn managed_event_full_queue_drops_the_unwritten_work() {
+        full_queue_drops_unwritten_work(false).await;
+        full_queue_drops_unwritten_work(true).await;
+    }
+
+    async fn full_queue_drops_unwritten_work(projection: bool) {
         let (facade, _services, _directory, _entered, release, limiter) =
             test_managed_event_facade().await;
         limiter.pause_receipt.store(true, Ordering::Release);
@@ -8505,8 +9442,18 @@ mod configured_model_tests {
         assert!(filled > 0);
         assert_eq!(control.event_tx.capacity(), 0);
         assert!(!control.send_event(PendingEvent {
-            state: RunLifecycleState::Running,
-            kind: RuntimeEventKind::Accepted,
+            state: if projection {
+                RunLifecycleState::Failed
+            } else {
+                RunLifecycleState::Running
+            },
+            kind: if projection {
+                RuntimeEventKind::Failed {
+                    error: RuntimeErrorInfo::from_error(&ClawError::Execution("full queue".into())),
+                }
+            } else {
+                RuntimeEventKind::Accepted
+            },
             ecc: None,
             action_id: None,
         }));
@@ -8514,6 +9461,17 @@ mod configured_model_tests {
             .take_failure_marker()
             .expect("full queue records failure");
         assert!(failed_marker.1.is_some());
+        if projection {
+            let original = control
+                .projection_admission
+                .lock()
+                .unwrap()
+                .upgrade()
+                .unwrap();
+            assert!(
+                matches!(&failed_marker.1, Some(EventPermit::Control(permit)) if Arc::ptr_eq(permit, &original))
+            );
+        }
         drop(failed_marker);
         budget.cancel();
         if let Some(cancel) = &control.provider_cancel {
@@ -8762,13 +9720,16 @@ mod configured_model_tests {
                 calls: None,
             });
             let factory_provider = Arc::clone(&provider);
-            let controller = Arc::new(RuntimeController::new(
-                root.join("config.toml"),
-                config,
-                provider,
-                services.runtime_bindings(),
-                Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-            ));
+            let controller = Arc::new(
+                RuntimeController::new(
+                    root.join("config.toml"),
+                    config,
+                    provider,
+                    services.runtime_bindings(),
+                    Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+                )
+                .unwrap(),
+            );
             let facade = RuntimeFacade::new(controller, Arc::clone(&services));
             facade.initialize().await.expect("facade should initialize");
             services
@@ -9014,10 +9975,10 @@ mod configured_model_tests {
                 .await,
             "the idle event worker must stop cleanly before removal"
         );
-        facade.remove_control(&control).await;
+        drop(facade.controls.write().await.remove(&run_id));
         assert!(
             facade.controls.read().await.get(&run_id).is_none(),
-            "the control block must be gone after removal"
+            "the injected missing-control fault must remove the control"
         );
         let after_removal = durable_record(&services, &run_id);
         assert_eq!(after_removal.last_sequence, before.last_sequence);
@@ -9091,27 +10052,8 @@ mod configured_model_tests {
         facade.shutdown().await.unwrap();
     }
 
-    /// 失败终态摘除点的失权联动（2026-11-17 计划 §4.3 的 crate 内直测）。
-    ///
-    /// 构造「Failed 已落库而 agent 仍停靠 provider 内」的重叠：`fail_event_stream`
-    /// 在停靠期间合成 Failed 终态，事件 worker 持久化后走到摘除分支
-    /// （`stop_event_worker` + `remove_control`）。修复前该分支不做任何失权：
-    /// `budget.cancel()` 只在取消路径（`cancel_control_inner` 开头）调用，
-    /// `provider_cancel` 信号不发，停靠的 agent 在放行后走 Ok 完成路径，
-    /// 经 `save_messages_for_request`（不拒绝终态行，session.rs:1782）把对话
-    /// 消息提交到已 Failed 的持久化记录上。修复后摘除点先执行与取消路径同一对
-    /// 失权动作再摘除：
-    /// - `budget.cancel()`：下一次 provider 调用被 `prepare_provider` 的
-    ///   `is_cancelled` 拒绝（agent/process.rs:283），工具/skill_run/robot 派发被
-    ///   `remaining(Ordinary)=0` 与 `try_begin_tool_work` 的 Cancelled 拒绝
-    ///   （execution.rs:1755-1774、claw-api budget.rs:763）；
-    /// - `provider_cancel`：`await_provider` 立即放弃在途调用
-    ///   （agent/mod.rs:278-298），agent 以 Err 收尾，不再进入完成路径；
-    /// - 事件提交：`stop_event_worker` 置 `worker_stop` 后由 `send_event_inner`
-    ///   拒绝（facade.rs:666）。
-    /// 断言：失权原语已落地（预算被取消、取消信号已置位）、旧执行者零副作用
-    /// （provider 不重入、终态记录冻结、无第二终态）、失败不冒充用户取消
-    /// （`cancelled` 保持 false）、租约恰好释放一次。
+    /// A failed terminal revokes execution while the original provider work still owns its lease.
+    /// The supervisor retires the control only after that work settles; late results cannot commit.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn failure_terminal_removal_revokes_executor_commit_authority() {
         let (facade, services, _directory, control, chat_release, calls) =
@@ -9136,13 +10078,7 @@ mod configured_model_tests {
             "the parked run holds its lease"
         );
 
-        // 让事件流在 agent 停靠 provider 期间死亡。先用具内故障钩子把事件 worker
-        // 停在一条普通事件的持久化里，再合成失败 marker——worker 此刻不在
-        // select 循环里，marker 的 Notify 许可落进 Notify 内部队列；放行写入后
-        // worker 回到 select，首轮轮询即消费存量许可并取走 marker。若不先阻塞
-        // worker，空闲 select 的失败分支带前置条件（facade.rs:5467），从未轮询的
-        // `notified()` 未登记为等待者，`notify_one` 只会存下无人消费的许可，
-        // marker 永远不被取走（空闲丢唤醒是既有形态，不是本修复引入的）。
+        // Fail during an ordinary SQL write while original provider work is still pending.
         let faults = services.session_manager().test_lifecycle_write_faults();
         faults
             .arm(&[crate::session::LifecycleWriteFault::BlockBeforeSql])
@@ -9168,20 +10104,16 @@ mod configured_model_tests {
                     .await
                     .expect("the durable request should stay readable")
                     .expect("the durable request should exist");
-                if record.lifecycle_state == RunLifecycleState::Failed
-                    && facade.controls.read().await.get(&run_id).is_none()
-                {
+                if record.lifecycle_state == RunLifecycleState::Failed {
                     return record;
                 }
                 sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("the failed terminal must settle and the control block must be removed");
+        .expect("the failed terminal must be durably committed");
 
-        // 失权原语已落地：与取消路径同一对动作（修复前这两项均为否定）。
-        // 摘除分支里 revocation 先于 remove_control（同一任务内的程序序），
-        // 有界轮询只吸收全量并发套件下的调度抖动，不改判据。
+        // Revocation precedes retirement; held work must retain the original control.
         let revoked = timeout(Duration::from_secs(5), async {
             loop {
                 if budget.is_cancelled() && *cancellation.borrow_and_update() {
@@ -9224,6 +10156,11 @@ mod configured_model_tests {
         assert!(
             !control.cancelled.load(Ordering::Acquire),
             "a failed run must not masquerade as a user cancellation"
+        );
+
+        assert!(
+            facade.controls.read().await.contains_key(&run_id) && budget.active_work() > 0,
+            "the failed run must retain its control while original provider work is unsettled"
         );
 
         // 放行停靠的 provider：被失权的旧执行者不得再提交任何东西。
@@ -9284,6 +10221,13 @@ mod configured_model_tests {
             "a failed run must not carry a competing terminal projection: {events:?}"
         );
 
+        timeout(Duration::from_secs(15), async {
+            while facade.controls.read().await.contains_key(&run_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the supervisor must retire the original control after work settles");
         // 租约恰好释放一次，控制块不会重现。
         drop(control);
         assert_eq!(
@@ -9293,6 +10237,73 @@ mod configured_model_tests {
         );
         assert!(facade.controls.read().await.get(&run_id).is_none());
         facade.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_event_stream_failure_revokes_before_original_work_settles() {
+        let (facade, services, _directory, control, chat_release, calls) =
+            test_facade_with_parked_agent().await;
+        let run_id = control.run_id.clone();
+        let budget = control.task_budget.as_ref().unwrap().clone();
+        let mut cancellation = control.provider_cancel.as_ref().unwrap().subscribe();
+        assert_eq!(control.pending_events.load(Ordering::Acquire), 0);
+        // No unrelated event should be needed to consume this idle stream failure.
+        tokio::task::yield_now().await;
+        control.fail_event_stream("idle event stream failure", None);
+        let failed = timeout(Duration::from_secs(5), async {
+            loop {
+                let record = services
+                    .session_manager()
+                    .get_request_by_run(RUNTIME_NAMESPACE, &run_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if record.lifecycle_state == RunLifecycleState::Failed
+                    && budget.is_cancelled()
+                    && *cancellation.borrow_and_update()
+                {
+                    return record;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let retained =
+            facade.controls.read().await.contains_key(&run_id) && budget.active_work() > 0;
+        let user_cancelled = control.cancelled.load(Ordering::Acquire);
+        // Release and drain even when the idle-wakeup assertion is red.
+        chat_release.notify_one();
+        let settled = timeout(Duration::from_secs(15), async {
+            while budget.active_work() != 0 || !control.agent_done_flag.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let after = services
+            .session_manager()
+            .get_request_by_run(RUNTIME_NAMESPACE, &run_id)
+            .await;
+        drop(control);
+        let shutdown = facade.shutdown().await;
+        let failed =
+            failed.expect("an idle event worker must consume the failure and revoke execution");
+        assert!(
+            retained,
+            "unfinished provider work must retain its original control"
+        );
+        assert!(
+            !user_cancelled,
+            "event failure must not become a user cancellation"
+        );
+        assert!(settled.is_ok(), "released provider work must settle");
+        let after = after.unwrap().unwrap();
+        assert_eq!(after.lifecycle_state, RunLifecycleState::Failed);
+        assert_eq!(after.last_sequence, failed.last_sequence);
+        assert_eq!(after.messages, failed.messages);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        shutdown.unwrap();
+        assert_eq!(facade.controller.active_lease_count(), 0);
+        assert!(!facade.controls.read().await.contains_key(&run_id));
     }
 
     async fn wait_for_flag(flag: &std::sync::atomic::AtomicBool) {
@@ -9389,6 +10400,7 @@ mod configured_model_tests {
     async fn start_never_run(facade: &Arc<RuntimeFacade>) -> RunAccepted {
         facade
             .start(claw_api::CommandRequest {
+                skill_invocations: None,
                 thread_id: "fault-thread".to_string(),
                 request_id: uuid::Uuid::new_v4().to_string(),
                 user_message: "exercise lifecycle compensation".to_string(),
@@ -9398,6 +10410,54 @@ mod configured_model_tests {
             })
             .await
             .expect("test request should be accepted")
+    }
+
+    #[tokio::test]
+    async fn task_version_advances_only_for_a_created_request() {
+        let (facade, services, _directory) = test_facade().await;
+        let request = claw_api::CommandRequest {
+            skill_invocations: None,
+            thread_id: "fault-thread".into(),
+            request_id: "request-version-rejected".into(),
+            user_message: "exercise request versions".into(),
+            snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+            agent_id: None,
+            input_parts: Vec::new(),
+        };
+        let before = facade.task_versions.current(&request.thread_id);
+        let rejected = facade
+            .start_tool(
+                request.clone(),
+                claw_api::ToolCall {
+                    id: "unknown-tool-call".into(),
+                    function: claw_api::FunctionCall {
+                        name: "unknown-tool".into(),
+                        arguments: "{}".into(),
+                    },
+                },
+            )
+            .await;
+        let after_rejection = facade.task_versions.current(&request.thread_id);
+        let rejected_record = services
+            .session_manager()
+            .get_request(RUNTIME_NAMESPACE, &request.thread_id, &request.request_id)
+            .await
+            .unwrap();
+        let mut accepted_request = request;
+        accepted_request.request_id = "request-version-created".into();
+        let accepted = facade.start(accepted_request.clone()).await.unwrap();
+        let after_creation = facade.task_versions.current(&accepted_request.thread_id);
+        let replay = facade.start(accepted_request.clone()).await.unwrap();
+        let after_replay = facade.task_versions.current(&accepted_request.thread_id);
+        facade.shutdown().await.unwrap();
+
+        assert!(rejected.is_err());
+        assert!(rejected_record.is_none());
+        assert_eq!(after_rejection, before);
+        assert_eq!(after_creation, before + 1);
+        assert!(replay.replay);
+        assert_eq!(replay.run_id, accepted.run_id);
+        assert_eq!(after_replay, after_creation);
     }
 
     /// 终态运行的存储预留必须归还基线（2026-11-17 复测轮登记的共享根因的
@@ -9623,6 +10683,7 @@ mod configured_model_tests {
                 .unwrap();
             let result = facade
                 .start(claw_api::CommandRequest {
+                    skill_invocations: None,
                     thread_id: "fault-thread".to_string(),
                     request_id: request_id.to_string(),
                     user_message: "legacy input".to_string(),
@@ -9686,6 +10747,7 @@ mod configured_model_tests {
         });
         *facade.registration_hook.lock().unwrap() = Some(Arc::clone(&hook));
         let request = claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "fault-thread".to_string(),
             request_id: "dropped-start-waiter".to_string(),
             user_message: "preserve the original claim".to_string(),
@@ -9912,13 +10974,16 @@ mod configured_model_tests {
             calls: Some(Arc::clone(&calls)),
         });
         let factory_provider = Arc::clone(&provider);
-        let controller = Arc::new(RuntimeController::new(
-            root.join("config.toml"),
-            config.clone(),
-            provider,
-            services.runtime_bindings(),
-            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-        ));
+        let controller = Arc::new(
+            RuntimeController::new(
+                root.join("config.toml"),
+                config.clone(),
+                provider,
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+            )
+            .unwrap(),
+        );
         let facade = RuntimeFacade::new(controller, Arc::clone(&services));
         let mut observer = sqlx::SqliteConnection::connect_with(
             &sqlx::sqlite::SqliteConnectOptions::new().filename(&config.memory.path),
@@ -9927,6 +10992,7 @@ mod configured_model_tests {
         .unwrap();
         limiter.pause_after_reserve.store(true, Ordering::Release);
         let legacy_request = claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "fault-thread".to_string(),
             request_id: "legacy-race".to_string(),
             user_message: "legacy race input".to_string(),
@@ -9998,6 +11064,7 @@ mod configured_model_tests {
         .await
         .unwrap();
         let request = claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "fault-thread".to_string(),
             request_id: "claim-settlement-failure".to_string(),
             user_message: "preserve incomplete claim".to_string(),
@@ -10164,6 +11231,8 @@ mod configured_model_tests {
                 &profile,
                 &[],
                 None,
+                None,
+                None,
                 &budget.checkpoint().unwrap(),
                 budget.clone(),
                 claim_work,
@@ -10253,7 +11322,11 @@ mod configured_model_tests {
             .suspend_optional_work("ordinary capacity unavailable")
             .await
             .unwrap();
-        assert!(facade.check_optional_admission(false).is_err());
+        assert!(
+            facade
+                .check_optional_admission(RunAdmission::Ordinary)
+                .is_err()
+        );
         let budget = TaskBudget::new(
             facade.current_snapshot().config.runtime.resources.clone(),
             Instant::now(),
@@ -10262,6 +11335,7 @@ mod configured_model_tests {
         let accepted = facade
             .start_read_only_with_budget(
                 CommandRequest {
+                    skill_invocations: None,
                     thread_id: "fault-thread".into(),
                     request_id: "diagnostic-while-full".into(),
                     user_message: "local diagnostic".into(),
@@ -10283,7 +11357,7 @@ mod configured_model_tests {
             .get(&accepted.run_id)
             .cloned()
             .unwrap();
-        assert!(control.diagnostic);
+        assert_eq!(control.admission_mode, RunAdmission::Diagnostic);
         facade
             .suspend_optional_work("still unavailable")
             .await
@@ -10429,6 +11503,355 @@ mod configured_model_tests {
         .unwrap_or_else(|_| panic!("event worker should persist sequence {sequence}"));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn terminal_projection_keeps_original_admission_when_diagnostics_are_busy() {
+        let (facade, services, _directory, control, release, calls) =
+            test_facade_with_parked_agent().await;
+        let diagnostic = facade
+            .diagnostic_slots
+            .try_enter()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let faults = services.session_manager().test_lifecycle_write_faults();
+        let budget = control.task_budget.as_ref().unwrap().clone();
+        let observed = async {
+            faults
+                .arm(&[crate::session::LifecycleWriteFault::BlockBeforeSql])
+                .map_err(|error| error.to_string())?;
+            if !control.send_event(PendingEvent {
+                state: RunLifecycleState::Running,
+                kind: RuntimeEventKind::ToolCompleted {
+                    action_id: "projection-barrier".into(),
+                    tool_name: "read-only-test".into(),
+                    output: "completed".into(),
+                    is_error: false,
+                },
+                ecc: None,
+                action_id: None,
+            }) {
+                return Err("the projection barrier must be queued".to_string());
+            }
+            timeout(Duration::from_secs(5), faults.wait_until_blocked())
+                .await
+                .map_err(|_| "the event must reach the pre-SQL barrier".to_string())?;
+            control.provider_cancel.as_ref().unwrap().send_replace(true);
+            timeout(Duration::from_secs(5), async {
+                while !control.agent_done_flag.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .map_err(|_| "the original agent must finish".to_string())?;
+            release.notify_one();
+            timeout(Duration::from_secs(5), async {
+                while budget.active_work() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .map_err(|_| "only the earlier event may retain task work".to_string())?;
+            // Only the earlier event holds task work; the terminal projection is queued behind it.
+            if !budget.has_work_lifetime() || facade.diagnostic_slots.snapshot().active != 1 {
+                return Err("the original admission and diagnostic contention must remain".into());
+            }
+            faults.release();
+            let snapshot = timeout(Duration::from_secs(5), async {
+                loop {
+                    let snapshot = control.snapshot.lock().await.clone();
+                    if snapshot.state.is_terminal() || snapshot.recovery_required {
+                        break snapshot;
+                    }
+                    sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .map_err(|_| "the terminal event must settle".to_string())?;
+            let record = services
+                .session_manager()
+                .get_request_by_run(RUNTIME_NAMESPACE, &control.run_id)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "the durable request must remain readable".to_string())?;
+            Ok::<_, String>((snapshot, record))
+        }
+        .await;
+        // Release every parked worker before reporting an assertion or timeout failure.
+        faults.clear();
+        release.notify_one();
+        drop(diagnostic);
+        drop(control);
+        let cleanup = facade.shutdown().await;
+        let (snapshot, record) = observed.expect("the terminal projection must be observed");
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            1,
+            "projection cannot re-enter the provider"
+        );
+        assert_eq!(budget.active_work(), 0);
+        assert_eq!(
+            snapshot.state,
+            RunLifecycleState::Failed,
+            "the original failure must remain a durable failure under diagnostic contention: {:?}",
+            snapshot.error
+        );
+        assert_eq!(record.lifecycle_state, RunLifecycleState::Failed);
+        cleanup.expect("the terminal projection must release every original admission");
+        assert_eq!(facade.run_slots.snapshot().active, 0);
+        assert_eq!(facade.controller.active_lease_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn acknowledgement_retention_pressure_keeps_result_and_allows_explicit_retry() {
+        let (facade, services, _directory, control, release, calls) =
+            test_facade_with_parked_agent().await;
+        release.notify_one();
+        wait_for_flag(&control.agent_done_flag).await;
+        wait_for_flag(&control.worker_done_flag).await;
+        assert!(facade.flush_pending_events().await);
+        let session = services.session_manager();
+        let original = session
+            .get_request_by_run(RUNTIME_NAMESPACE, &control.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            original.lifecycle_state,
+            RunLifecycleState::CompletedPendingAck
+        );
+        assert!(original.ack_required);
+        assert!(
+            original
+                .messages
+                .iter()
+                .any(|message| message.role == claw_api::Role::Assistant)
+        );
+        let original_history = facade
+            .get_session(&original.thread_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .messages;
+        assert!(
+            original
+                .messages
+                .iter()
+                .all(|message| original_history.contains(message))
+        );
+        let diagnostic = facade
+            .diagnostic_slots
+            .try_enter()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let refused = facade.acknowledge(&control.run_id).await;
+        let protected = session
+            .get_request_by_run(RUNTIME_NAMESPACE, &control.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let tail_protected = session.has_request_tail(&control.trace_id).await.unwrap();
+        drop(diagnostic);
+        let unrelated = facade.register_retention_caller().await.unwrap();
+        let retry = facade.acknowledge(&control.run_id).await;
+        drop(unrelated);
+        let settled = session
+            .get_request_by_run(RUNTIME_NAMESPACE, &control.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let tail_retired = !session.has_request_tail(&control.trace_id).await.unwrap();
+        let settled_history = facade
+            .get_session(&original.thread_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .messages;
+        drop(control);
+        let shutdown = facade.shutdown().await;
+        assert!(
+            matches!(refused, Err(RuntimeFacadeError::Claw(ClawError::Busy { ref scope, limit: 1, active: 1 }))
+            if scope == "runtime_tasks")
+        );
+        assert_eq!(
+            protected.lifecycle_state,
+            RunLifecycleState::CompletedPendingAck
+        );
+        assert!(protected.ack_required && tail_protected);
+        assert_eq!(protected.trace_id, original.trace_id);
+        assert_eq!(protected.messages, original.messages);
+        retry.expect("explicit retry acknowledges the original result while an unrelated caller remains active");
+        assert_eq!(settled.lifecycle_state, RunLifecycleState::Completed);
+        assert!(!settled.ack_required && tail_retired);
+        assert_eq!(settled.trace_id, original.trace_id);
+        assert_eq!(settled_history, original_history);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        shutdown.expect("all original work must settle after the explicit ACK retry");
+        assert_eq!(facade.pending_events.load(Ordering::Acquire), 0);
+        assert_eq!(facade.controller.active_lease_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn acknowledgement_waits_for_original_terminal_worker_before_cleanup() {
+        let (facade, services, _directory, control, release, calls) =
+            test_facade_with_parked_agent().await;
+        let hook = Arc::new(EventWorkerMarkerHook {
+            after_initial_drain: Notify::new(),
+            release_after_initial_drain: Notify::new(),
+        });
+        control.install_marker_test_hook(Arc::clone(&hook));
+        release.notify_one();
+        let reached = timeout(WORKER_STOP_TIMEOUT, hook.after_initial_drain.notified()).await;
+        if reached.is_err() {
+            hook.release_after_initial_drain.notify_one();
+            facade.abort_agent_worker(&control);
+            let _ = facade.shutdown().await;
+            panic!("the real terminal event worker must reach the supervisor barrier");
+        }
+        wait_for_flag(&control.agent_done_flag).await;
+        let worker_still_owned = facade
+            .controls
+            .read()
+            .await
+            .get(&control.run_id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &control));
+        let worker_unsettled = !control.worker_done_flag.load(Ordering::Acquire);
+        let original = services
+            .session_manager()
+            .get_request_by_run(RUNTIME_NAMESPACE, &control.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let refused = facade.acknowledge(&control.run_id).await;
+        let protected = services
+            .session_manager()
+            .get_request_by_run(RUNTIME_NAMESPACE, &control.run_id)
+            .await
+            .unwrap();
+        let tail_protected = services
+            .session_manager()
+            .has_request_tail(&control.trace_id)
+            .await
+            .unwrap();
+        hook.release_after_initial_drain.notify_one();
+        wait_for_flag(&control.worker_done_flag).await;
+        let retry = facade.acknowledge(&control.run_id).await;
+        let tail_retired = !services
+            .session_manager()
+            .has_request_tail(&control.trace_id)
+            .await
+            .unwrap();
+        let history = facade
+            .get_session(&original.thread_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .messages;
+        drop(control);
+        let shutdown = facade.shutdown().await;
+        assert!(worker_still_owned && worker_unsettled);
+        assert!(
+            matches!(refused, Err(RuntimeFacadeError::Claw(ClawError::Execution(ref message)))
+            if message == "runtime event flush timed out before acknowledgement")
+        );
+        let protected = protected.expect("refused ACK must keep the original result");
+        assert_eq!(
+            protected.lifecycle_state,
+            RunLifecycleState::CompletedPendingAck
+        );
+        assert!(protected.ack_required && tail_protected);
+        assert_eq!(protected.messages, original.messages);
+        retry.expect("the original ACK becomes available after actual settlement");
+        assert!(tail_retired);
+        assert!(
+            original
+                .messages
+                .iter()
+                .all(|message| history.contains(message))
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        shutdown.expect("the original workers and permits must settle");
+        assert_eq!(facade.pending_events.load(Ordering::Acquire), 0);
+        assert_eq!(facade.controller.active_lease_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn initialized_and_cancelled_facade_do_not_pin_idle_memory_snapshots() {
+        use sqlx::Connection;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (facade, services, _directory) = test_facade_with_chat_notification(
+            Some(Arc::clone(&entered)),
+            Some(Arc::clone(&release)),
+        )
+        .await;
+        services
+            .memory()
+            .store(
+                "after facade initialization ".repeat(8_000),
+                claw_api::MemoryMetadata {
+                    source: "idle-checkpoint-test".into(),
+                    timestamp: chrono::Utc::now(),
+                    tags: Vec::new(),
+                    importance: 0.5,
+                },
+            )
+            .await
+            .unwrap();
+        let mut connection = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(facade.memory_database_path())
+                .busy_timeout(Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        let checkpoint: (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
+        let accepted = start_never_run(&facade).await;
+        let control = facade
+            .controls
+            .read()
+            .await
+            .get(&accepted.run_id)
+            .cloned()
+            .unwrap();
+        timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        facade
+            .cancel(&accepted.run_id, "idle snapshot test")
+            .await
+            .unwrap();
+        release_test_provider(&control, &release, true).await;
+        assert!(facade.flush_pending_events().await);
+        drop(control);
+        let cancelled_checkpoint: (i64, i64, i64) =
+            sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+                .fetch_one(&mut connection)
+                .await
+                .unwrap();
+        connection.close().await.unwrap();
+        let count = services.memory().count().await.unwrap();
+        let cleanup = facade.shutdown().await;
+        assert_eq!(
+            checkpoint,
+            (0, 0, 0),
+            "an idle initialized facade must release SQLite read snapshots"
+        );
+        assert_eq!(count, 1);
+        assert_eq!(
+            cancelled_checkpoint,
+            (0, 0, 0),
+            "a fully settled cancellation must release SQLite read snapshots"
+        );
+        cleanup.unwrap();
+    }
+
     fn durable_record(services: &Arc<RuntimeServices>, run_id: &str) -> crate::RequestRecord {
         futures::executor::block_on(async {
             services
@@ -10468,14 +11891,14 @@ mod configured_model_tests {
         vec![
             Message {
                 role: claw_api::Role::User,
-                content: "run the tool".to_string(),
+                content: "run the tool".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
             },
             Message {
                 role: claw_api::Role::Assistant,
-                content: String::new(),
+                content: String::new().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![claw_api::ToolCall {
@@ -10488,7 +11911,7 @@ mod configured_model_tests {
             },
             Message {
                 role: claw_api::Role::Tool,
-                content: "tool result".to_string(),
+                content: "tool result".to_string().into(),
                 name: Some(tool_name.to_string()),
                 tool_call_id: Some(action_id.to_string()),
                 tool_calls: None,
@@ -11421,8 +12844,12 @@ mod configured_model_tests {
         assert_eq!(record.recovery_action.unwrap().run_id, graph_run_id);
 
         *facade.shutdown_snapshot_hook.lock().unwrap() = None;
-        assert!(facade.stop_control_worker_and_wait(&control).await);
+        assert!(
+            !facade.stop_control_worker_and_wait(&control).await,
+            "the parked provider still owns work, so the control cannot retire"
+        );
         release_test_provider(&control, &chat_release, true).await;
+        assert!(facade.stop_control_worker_and_wait(&control).await);
         let database_path = directory.path().join("memory.sqlite3");
         drop(control);
         facade.shutdown().await.unwrap();
@@ -11603,7 +13030,7 @@ mod configured_model_tests {
                     kind: RuntimeEventKind::Completed {
                         message: Message {
                             role: claw_api::Role::Assistant,
-                            content: "final answer".to_string(),
+                            content: "final answer".to_string().into(),
                             name: None,
                             tool_call_id: None,
                             tool_calls: None,
@@ -11627,7 +13054,7 @@ mod configured_model_tests {
         let mut expected = conversation;
         expected.push(Message {
             role: claw_api::Role::Assistant,
-            content: "final answer".to_string(),
+            content: "final answer".to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -11644,6 +13071,74 @@ mod configured_model_tests {
             .shutdown()
             .await
             .expect("ownership regression run should shut down cleanly");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_preserves_control_until_original_budget_work_settles() {
+        let (facade, _services, _directory, control, release, calls) =
+            test_facade_with_parked_agent().await;
+        let budget = control.task_budget.clone().unwrap();
+        let checkpoint = budget.checkpoint().unwrap();
+        let run_id = control.run_id.clone();
+        let original_control = Arc::downgrade(&control);
+        let work = budget.try_begin_work(BudgetPhase::Recovery).unwrap();
+        drop(control);
+
+        let first = facade.shutdown().await;
+        let controls_before_release = facade.controls.read().await.len();
+        let preserved = facade
+            .controls
+            .read()
+            .await
+            .get(&run_id)
+            .is_some_and(|control| Weak::ptr_eq(&original_control, &Arc::downgrade(control)));
+        let active_work_before_release = budget.active_work();
+        let phase_before_release = *facade.phase.read().await;
+        let after_shutdown = budget.checkpoint();
+        let calls_before_release = calls.load(Ordering::Acquire);
+
+        // Release the real work and finish shutdown before asserting the failure.
+        drop(work);
+        release.notify_one();
+        let retry = facade.shutdown().await;
+        eprintln!(
+            "shutdown_retained_work_diagnostics {}",
+            serde_json::json!({
+                "first_error": first.as_ref().err().map(ToString::to_string),
+                "controls_before_release": controls_before_release,
+                "original_control_preserved": preserved,
+                "active_work_before_release": active_work_before_release,
+                "active_work_after_release": budget.active_work(),
+                "retry_error": retry.as_ref().err().map(ToString::to_string),
+                "available_permits_after_retry": facade.run_slots.snapshot().available_active,
+                "provider_calls": calls.load(Ordering::Acquire),
+            })
+        );
+        retry.expect("settled original work must permit a safe shutdown retry");
+        assert!(
+            first.is_err(),
+            "live work must prevent a successful shutdown"
+        );
+        assert!(active_work_before_release > 0);
+        assert!(
+            preserved,
+            "shutdown must retain the original control while its work remains"
+        );
+        assert_eq!(controls_before_release, 1);
+        assert_eq!(phase_before_release, LifecyclePhase::Quiescing);
+        let after_shutdown = after_shutdown.unwrap();
+        assert_eq!(after_shutdown.received_at_utc, checkpoint.received_at_utc);
+        assert_eq!(after_shutdown.deadline_utc, checkpoint.deadline_utc);
+        assert_eq!(after_shutdown.limits, checkpoint.limits);
+        assert!(after_shutdown.cancelled);
+        assert_eq!(calls_before_release, 1);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert_eq!(budget.active_work(), 0);
+        assert_eq!(
+            facade.run_slots.snapshot().available_active,
+            facade.run_capacity
+        );
+        assert_eq!(*facade.phase.read().await, LifecyclePhase::Closed);
     }
 
     /// An escalated cycle has to reach the durable `ecc_cycles` table.
@@ -11976,6 +13471,132 @@ mod configured_model_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failed_write_pause_keeps_single_persisted_terminal() {
+        let (facade, services, _directory, control, release, calls) =
+            test_facade_with_parked_agent().await;
+        let faults = services.session_manager().test_lifecycle_write_faults();
+        faults
+            .arm(&[crate::session::LifecycleWriteFault::BlockBeforeSql])
+            .unwrap();
+        assert!(control.send_event(PendingEvent {
+            state: RunLifecycleState::Failed,
+            kind: RuntimeEventKind::Failed {
+                error: RuntimeErrorInfo::from_error(&ClawError::Provider(
+                    "injected terminal failure".into()
+                ))
+            },
+            action_id: None,
+            ecc: None,
+        }));
+        timeout(Duration::from_secs(2), faults.wait_until_blocked())
+            .await
+            .unwrap();
+        let cancellation = {
+            let facade = Arc::clone(&facade);
+            let run_id = control.run_id.clone();
+            tokio::spawn(async move { facade.cancel(&run_id, "racing failed write").await })
+        };
+        wait_for_flag(&control.cancelled).await;
+        faults.release();
+        let cancellation = timeout(Duration::from_secs(10), cancellation)
+            .await
+            .unwrap()
+            .unwrap();
+        release.notify_one();
+        wait_for_flag(&control.agent_done_flag).await;
+        wait_for_flag(&control.worker_done_flag).await;
+        wait_for_pending_events(&facade, &control).await;
+        let record = durable_record(&services, &control.run_id);
+        assert!(matches!(
+            record.lifecycle_state,
+            RunLifecycleState::Failed | RunLifecycleState::Cancelled
+        ));
+        if record.lifecycle_state == RunLifecycleState::Cancelled {
+            assert!(
+                cancellation.is_ok(),
+                "cancelled winner must be acknowledged: {cancellation:?}"
+            );
+        } else {
+            assert!(
+                matches!(cancellation, Err(RuntimeFacadeError::Claw(ClawError::Config(ref reason))) if reason.contains("already terminal")),
+                "failed winner must be reported without a false timeout: {cancellation:?}"
+            );
+        }
+        let events = services
+            .session_manager()
+            .runtime_events_since(RUNTIME_NAMESPACE, &record.thread_id, &record.request_id, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event.state,
+                    RunLifecycleState::Failed | RunLifecycleState::Cancelled
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert!(
+            record
+                .messages
+                .iter()
+                .all(|message| message.role != claw_api::Role::Assistant)
+        );
+        drop(control);
+        facade.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failed_commit_then_old_worker_resume_commits_nothing() {
+        let (facade, services, _directory, control, release, calls) =
+            test_facade_with_parked_agent().await;
+        let memories = services.memory().count().await.unwrap();
+        assert!(control.send_event(PendingEvent {
+            state: RunLifecycleState::Failed,
+            kind: RuntimeEventKind::Failed {
+                error: RuntimeErrorInfo::from_error(&ClawError::Provider(
+                    "injected terminal failure".into()
+                ))
+            },
+            action_id: None,
+            ecc: None,
+        }));
+        wait_for_flag(&control.worker_done_flag).await;
+        wait_for_pending_events(&facade, &control).await;
+        let before = durable_record(&services, &control.run_id);
+        assert_eq!(before.lifecycle_state, RunLifecycleState::Failed);
+        assert!(control.task_budget.as_ref().unwrap().is_cancelled());
+        release.notify_one();
+        wait_for_flag(&control.agent_done_flag).await;
+        assert!(!control.send_event(PendingEvent {
+            state: RunLifecycleState::CompletedPendingAck,
+            kind: RuntimeEventKind::Completed {
+                message: Message {
+                    role: claw_api::Role::Assistant,
+                    content: "late result".into(),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: None
+                }
+            },
+            action_id: None,
+            ecc: None,
+        }));
+        let after = durable_record(&services, &control.run_id);
+        assert_eq!(after.lifecycle_state, before.lifecycle_state);
+        assert_eq!(after.last_sequence, before.last_sequence);
+        assert_eq!(after.messages, before.messages);
+        assert_eq!(after.ack_required, before.ack_required);
+        assert_eq!(after.recovery_action, before.recovery_action);
+        assert_eq!(services.memory().count().await.unwrap(), memories);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        drop(control);
+        facade.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn aborted_failed_event_stream_releases_failure_marker() {
         let (facade, services, _directory) = test_facade().await;
         let faults = services.session_manager().test_lifecycle_write_faults();
@@ -12033,8 +13654,9 @@ mod configured_model_tests {
             .arm(&[
                 crate::session::LifecycleWriteFault::BlockBeforeSql,
                 crate::session::LifecycleWriteFault::FailBeforeSql,
+                crate::session::LifecycleWriteFault::FailBeforeSql,
             ])
-            .expect("the bounded two-step fault script should be accepted");
+            .expect("the bounded supervisor fault script should be accepted");
         let accepted = start_never_run(&facade).await;
         faults.wait_until_blocked().await;
 
@@ -12047,7 +13669,10 @@ mod configured_model_tests {
             .expect("started run should have an in-memory control");
         facade.abort_event_worker(&control);
         wait_for_flag(&control.worker_done_flag).await;
+        // Both supervisors can compensate; storage recovers only after they settle.
+        wait_for_flag(&control.agent_done_flag).await;
         wait_for_pending_events(&facade, &control).await;
+        assert_eq!(facade.diagnostic_slots.snapshot().active, 0);
         faults.clear();
 
         let record = services

@@ -2,7 +2,7 @@
 
 use crate::execution::ExecutionKernel;
 use crate::{GraphCommand, GraphOutcome, GraphRunner, Interrupt};
-use claw_api::budget::{ResourceLimits, TaskBudget};
+use claw_api::budget::TaskBudget;
 use claw_api::{Action, ClawError};
 #[cfg(test)]
 use claw_api::{ExecutionRequest, ExecutionState};
@@ -24,26 +24,7 @@ impl Agent {
 
     fn interrupt_error(run_id: String, interrupt: Interrupt) -> ClawError {
         let trace_id = Self::trace_id_for_run(&run_id);
-        match interrupt {
-            Interrupt::Confirmation { tool_name, reason } => ClawError::ConfirmationRequired {
-                trace_id,
-                run_id,
-                tool_name,
-                reason,
-            },
-            Interrupt::UncertainSideEffect {
-                action_id,
-                tool_name,
-            } => ClawError::RecoveryRequired {
-                trace_id,
-                run_id,
-                action_id,
-                tool_name,
-            },
-            Interrupt::ExternalInput { prompt } => {
-                ClawError::Execution(format!("durable tool run '{run_id}' needs input: {prompt}"))
-            }
-        }
+        interrupt.into_error(trace_id, run_id)
     }
 
     /// Build tool definitions once and cache them
@@ -95,54 +76,6 @@ impl Agent {
         kernel.dispatch(request).await
     }
 
-    pub(super) async fn execute_scheduled_tool(
-        &self,
-        tool_name: &str,
-        arguments: Value,
-    ) -> Result<String, ClawError> {
-        let operation_id = uuid::Uuid::new_v4().to_string();
-        let tool_call = claw_api::ToolCall {
-            id: format!("scheduled-{operation_id}"),
-            function: claw_api::FunctionCall {
-                name: tool_name.to_string(),
-                arguments: serde_json::to_string(&arguments)
-                    .map_err(|error| ClawError::Serialization(error.to_string()))?,
-            },
-        };
-        if self.kernel.get_tool(tool_name).is_some() && !self.visible_tool_names.contains(tool_name)
-        {
-            return Err(ClawError::PermissionDenied(format!(
-                "tool '{tool_name}' is disabled by agent profile '{}'",
-                self.tool_profile.id
-            )));
-        }
-        let budget = match &self.task_budget {
-            Some(budget) => budget.clone(),
-            None => TaskBudget::new(ResourceLimits::default(), std::time::Instant::now())
-                .map_err(|error| ClawError::ResourceLimit(error.to_string()))?,
-        };
-        let result = Self::execute_tool_with_runtime_and_budget(
-            &self.kernel,
-            self.graph_runner.as_ref(),
-            self.visible_tool_names.as_ref(),
-            &format!("scheduled-{operation_id}"),
-            &tool_call,
-            self.snapshot_fingerprint.as_deref(),
-            None,
-            budget,
-        )
-        .await?;
-        if result.starts_with("Tool not found:")
-            || (result.starts_with("Error:") && result.contains("not found"))
-        {
-            Err(ClawError::Agent(format!("Tool not found: {tool_name}")))
-        } else if let Some(error) = result.strip_prefix("Error: ") {
-            Err(ClawError::Agent(error.to_string()))
-        } else {
-            Ok(result)
-        }
-    }
-
     /// Execute a tool call
     #[cfg(test)]
     #[tracing::instrument(skip(self, tool_call))]
@@ -180,7 +113,7 @@ impl Agent {
 
         if result.state == ExecutionState::Succeeded {
             debug!("Tool {} executed successfully", tool_name);
-            Ok(result.output)
+            Ok(result.output.text_projection())
         } else if result
             .error
             .as_deref()
@@ -191,6 +124,7 @@ impl Agent {
         } else {
             let message = result
                 .error
+                .map(|error| error.to_string())
                 .unwrap_or_else(|| result.output_summary.clone());
             warn!("Tool {} execution failed: {}", tool_name, message);
             Ok(format!("Error: {message}"))
@@ -208,7 +142,7 @@ impl Agent {
         snapshot_fingerprint: Option<&str>,
         owner: Option<crate::GraphOwner>,
         budget: TaskBudget,
-    ) -> Result<String, ClawError> {
+    ) -> Result<claw_api::ToolOutput, ClawError> {
         let tool_name = &tool_call.function.name;
         if kernel.get_tool(tool_name).is_some() && !visible_tool_names.contains(tool_name) {
             return Err(ClawError::PermissionDenied(format!(
@@ -250,8 +184,8 @@ impl Agent {
             GraphOutcome::Completed(result) => Ok(result.output),
             GraphOutcome::Recovered(output) => Ok(output),
             GraphOutcome::Interrupted(interrupt) => Err(Self::interrupt_error(run_id, interrupt)),
-            GraphOutcome::Cancelled => Ok("Tool execution cancelled".to_string()),
-            GraphOutcome::Failed(error) => Ok(format!("Error: {error}")),
+            GraphOutcome::Cancelled => Ok(claw_api::ToolOutput::error("Tool execution cancelled")),
+            GraphOutcome::Failed(error) => Ok(claw_api::ToolOutput::error(error)),
         }
     }
 
@@ -278,6 +212,48 @@ impl Agent {
             ClawError::ResourceLimit("confirmation has no trusted parent task budget".to_string())
         })?;
         let graph_runner = self.graph_runner.as_ref();
+        let trace_id = Self::trace_id_for_run(run_id);
+        let invalid_context = || ClawError::ContextRecoveryRequired {
+            trace_id: trace_id.clone(),
+            run_id: run_id.into(),
+            reason: "confirmation has no matching original pending request".into(),
+        };
+        let owner = self.graph_owner.as_ref().ok_or_else(invalid_context)?;
+        let manager = self
+            .checkpoint_manager
+            .as_ref()
+            .ok_or_else(invalid_context)?;
+        let checkpoint = manager.load(&trace_id).await?.ok_or_else(invalid_context)?;
+        if owner.trace_id != trace_id
+            || checkpoint.trace_id != trace_id
+            || checkpoint.phase != crate::AgentCheckpointPhase::ToolsPending
+            || checkpoint.tool_call != self.tool_call
+            || checkpoint.skill_invocations != self.skill_invocations
+            || checkpoint.tool_call.as_ref().is_some_and(|call| {
+                checkpoint.pending_tool_calls.as_slice() != std::slice::from_ref(call)
+            })
+        {
+            return Err(invalid_context());
+        }
+        let mut matched = false;
+        for call in &checkpoint.pending_tool_calls {
+            if graph_runner
+                .validate_tool_confirmation(
+                    run_id,
+                    call,
+                    owner,
+                    self.snapshot_fingerprint.as_deref(),
+                    &budget,
+                )
+                .await?
+            {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return Err(invalid_context());
+        }
         let command = if approved {
             GraphCommand::Resume {
                 run_id: run_id.to_string(),
@@ -300,6 +276,41 @@ impl Agent {
                 Err(Self::interrupt_error(run_id.to_string(), interrupt))
             }
             GraphOutcome::Failed(error) => Err(ClawError::Execution(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod interruption_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_graph_input_requires_original_context_recovery() {
+        let run_id = "agent:original-trace:tool:original-action";
+        for prompt in [
+            "confirmation is required",
+            "this run is already in progress",
+            "work may still be running",
+            "arbitrary legacy display text",
+        ] {
+            let error = Agent::interrupt_error(
+                run_id.into(),
+                crate::Interrupt::ExternalInput {
+                    prompt: prompt.into(),
+                },
+            );
+            match error {
+                ClawError::ContextRecoveryRequired {
+                    trace_id,
+                    run_id: recovered_run,
+                    reason,
+                } => {
+                    assert_eq!(trace_id, "original-trace");
+                    assert_eq!(recovered_run, run_id);
+                    assert!(!reason.is_empty());
+                }
+                other => panic!("legacy display text is not an input contract: {other:?}"),
+            }
         }
     }
 }

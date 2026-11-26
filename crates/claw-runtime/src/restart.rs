@@ -129,15 +129,20 @@ mod linux {
         }
     }
 
-    fn age(now: &Now, attempt: &Stamp) -> Result<u64, RestartError> {
+    fn age(now: &Now, attempt: &Stamp, record: &Record) -> Result<u64, RestartError> {
         if attempt.boot_id == now.boot.boot_id {
             now.boot
                 .uptime_ms
                 .checked_sub(attempt.uptime_ms)
                 .ok_or(RestartError::ClockRollback)
         } else {
-            // A previous boot's attempt is conservatively at least as recent as boot.
-            Ok(now.boot.uptime_ms)
+            // Attempts from an earlier boot have no uptime comparable to this
+            // boot.  Use the wall clock recorded with the latest attempt so a
+            // reboot does not turn the whole 15-minute window into "age 0" and
+            // permanently exhaust the budget before claw-host can start.
+            now.wall_ms
+                .checked_sub(record.last_wall_ms)
+                .ok_or(RestartError::ClockRollback)
         }
     }
 
@@ -154,7 +159,7 @@ mod linux {
         let mut quarter = 0;
         let mut hour = 0;
         for attempt in &record.attempts {
-            let age = age(now, attempt)?;
+            let age = age(now, attempt, record)?;
             quarter += usize::from(age < QUARTER_HOUR_MS);
             hour += usize::from(age < HOUR_MS);
         }
@@ -407,7 +412,7 @@ mod linux {
             }
             let mut kept = Vec::with_capacity(4);
             for attempt in &record.attempts {
-                if age(&now, attempt)? < HOUR_MS {
+                if age(&now, attempt, &record)? < HOUR_MS {
                     kept.push(attempt.clone());
                 }
             }
@@ -516,11 +521,11 @@ mod linux {
                 (2, 2)
             );
             assert_eq!(
-                counts(&record, &fake_now("boot-b", QUARTER_HOUR_MS, 5_000_001)).unwrap(),
+                counts(&record, &fake_now("boot-b", 0, 5_000_000 + QUARTER_HOUR_MS),).unwrap(),
                 (0, 2)
             );
             assert_eq!(
-                counts(&record, &fake_now("boot-b", HOUR_MS, 5_000_001)).unwrap(),
+                counts(&record, &fake_now("boot-b", 0, 5_000_000 + HOUR_MS)).unwrap(),
                 (0, 0)
             );
             record.last_clock.uptime_ms = 4_000_000;

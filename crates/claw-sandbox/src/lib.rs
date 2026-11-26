@@ -8,15 +8,22 @@
 //!
 //! **Enforced limits**:
 //! - **Time limit** (`SandboxConfig::time_limit`): enforced via `tokio::time::timeout`.
-//!   Process is force-killed on expiry.
-//! - **Output bytes** (`ResourceLimits::output_bytes`): enforced via `truncate_output()`.
+//!   Process is force-killed on expiry; process groups on Unix and Job Objects
+//!   on Windows contain the lifetime of descendants.
+//! - **Output bytes** (`ResourceLimits::output_bytes`): bounded pipe reads and
+//!   UTF-8-safe truncation limit returned output.
+//! - **Memory** (`ResourceLimits::memory_mb`): Unix `RLIMIT_AS` bounds each
+//!   process's address space; Windows Job Objects bound each assigned process
+//!   and total memory in the job.
+//! - **CPU time** (`ResourceLimits::cpu_secs`): Unix `RLIMIT_CPU` bounds each
+//!   process's CPU time. Windows relies on the wall-clock timeout.
 //!
 //! **NOT enforced** (declared but dead config):
-//! - `SandboxConfig::memory_limit` — no cgroup/rlimit integration.
+//! - `SandboxConfig::memory_limit` — command execution uses `ResourceLimits::memory_mb`.
 //! - `SandboxConfig::fuel_limit` — WASM fuel metering requires a WASM runtime
 //!   (e.g., Wasmtime/Wasmer), which is not currently linked.
-//! - `ResourceLimits::memory_mb` — no runtime memory monitoring.
-//! - `ResourceLimits::cpu_secs` — only wall-clock timeout, no CPU-time accounting.
+//!
+//! Unix per-process limits do not bound aggregate memory or CPU across descendants.
 //!
 //! # Security Posture
 //!
@@ -26,7 +33,7 @@
 //! - Filesystem access beyond the workspace
 //! - Network access
 //! - Privilege escalation
-//! - Resource exhaustion (memory, CPU cores, disk)
+//! - Aggregate resource exhaustion (process count, CPU cores, disk)
 //!
 //! For production embedded targets, pair this sandbox with:
 //! - `PolicyGate` for tool-level authorization

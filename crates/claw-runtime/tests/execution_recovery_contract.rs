@@ -123,13 +123,16 @@ async fn facade_with_provider_and_tools(
             .unwrap(),
     );
     let factory_provider = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(controller, Arc::clone(&services));
     facade.initialize().await.unwrap();
     services
@@ -146,6 +149,7 @@ async fn start_facade_test(
 ) -> claw_runtime::RunAccepted {
     facade
         .start(claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "facade-graph-thread".to_string(),
             request_id: request_id.to_string(),
             user_message: "perform the test action".to_string(),
@@ -543,7 +547,9 @@ async fn repeated_start_reads_original_after_entry_and_rejects_when_queue_is_ful
     let replay = tokio::time::timeout(Duration::from_millis(300), runner.command(original.clone()))
         .await
         .expect("replay waited for an execution slot");
-    assert!(matches!(replay, GraphOutcome::Recovered(ref output) if output == "diagnostic-ok"));
+    assert!(
+        matches!(replay, GraphOutcome::Recovered(ref output) if output.text_projection() == "diagnostic-ok")
+    );
     assert_eq!(admission.snapshot().waiting, 15);
     waiting.push(admission.try_enter().unwrap());
     assert!(matches!(
@@ -715,7 +721,7 @@ async fn same_production_contract(queryable: bool) {
     assert_eq!(admission.snapshot().active, 0);
     assert!(matches!(
         runner.command_with_budget(independent, budget()).await,
-        GraphOutcome::Completed(ref result) if result.output == "diagnostic-ok"
+        GraphOutcome::Completed(ref result) if result.output.text_projection() == "diagnostic-ok"
     ));
     assert_eq!(
         kernel.recovery_status().isolated_physical_resources,
@@ -733,7 +739,9 @@ async fn same_production_contract(queryable: bool) {
         )
         .await;
     if queryable {
-        assert!(matches!(resumed, GraphOutcome::Recovered(ref text) if text == "finished"));
+        assert!(
+            matches!(resumed, GraphOutcome::Recovered(ref text) if text.text_projection() == "finished")
+        );
         assert_eq!(kernel.recovery_status().isolated_physical_resources, 0);
         assert!(fixture.queries.load(Ordering::Acquire) > 0);
     } else {
@@ -862,10 +870,10 @@ async fn cancellation_registers_without_waiting_for_the_running_graph() {
     )
     .await
     .expect("cancellation waited for in-flight work");
-    assert!(matches!(
-        cancel,
-        GraphOutcome::Interrupted(Interrupt::ExternalInput { .. })
-    ));
+    let cancel_reply = match &cancel {
+        GraphOutcome::Interrupted(interrupt) => serde_json::to_value(interrupt).unwrap(),
+        other => panic!("cancellation must report its unsettled work: {other:?}"),
+    };
     let repeated = tokio::time::timeout(
         Duration::from_millis(300),
         runner.command(GraphCommand::Cancel {
@@ -875,10 +883,10 @@ async fn cancellation_registers_without_waiting_for_the_running_graph() {
     )
     .await
     .expect("repeated cancellation registration");
-    assert!(matches!(
-        repeated,
-        GraphOutcome::Interrupted(Interrupt::ExternalInput { .. })
-    ));
+    let repeated_reply = match &repeated {
+        GraphOutcome::Interrupted(interrupt) => serde_json::to_value(interrupt).unwrap(),
+        other => panic!("cancellation must report its unsettled work: {other:?}"),
+    };
     assert!(task_budget.is_cancelled());
     assert!(task_budget.snapshot().active_work >= 1);
     assert!(task_budget.snapshot().retained_work >= 1);
@@ -900,6 +908,13 @@ async fn cancellation_registers_without_waiting_for_the_running_graph() {
         1,
         "one cancellation must produce one audit entry: {audit}; checkpoint={checkpoint:?}; action={action:?}"
     );
+    let expected =
+        serde_json::json!({"type":"busy", "scope":"graph_run:cancel-run", "active":1, "limit":1});
+    assert_eq!(
+        cancel_reply, expected,
+        "cancellation acknowledgement must not ask for input"
+    );
+    assert_eq!(repeated_reply, expected);
 }
 
 #[tokio::test]
@@ -936,7 +951,11 @@ async fn cancellation_before_tool_start_prevents_any_side_effect() {
     .expect("cancellation registration");
     assert!(matches!(
         cancelled,
-        GraphOutcome::Interrupted(Interrupt::ExternalInput { .. })
+        GraphOutcome::Interrupted(Interrupt::Busy {
+            limit: 1,
+            active: 1,
+            ..
+        })
     ));
     store.release.add_permits(1);
     let outcome = first.await.expect("graph task");
@@ -1032,7 +1051,7 @@ async fn readonly_budget_rejects_effectful_tool_and_allows_diagnostic() {
         .dispatch_with_budget(request("independent_read"), task_budget)
         .await;
     assert_eq!(read.state, ExecutionState::Succeeded);
-    assert_eq!(read.output, "diagnostic-ok");
+    assert_eq!(read.output, claw_api::ToolOutput::text("diagnostic-ok"));
 }
 
 #[tokio::test]
@@ -1097,13 +1116,26 @@ async fn facade_cancel_keeps_original_graph_identity_and_durable_recovery() {
         )
         .await
         .expect("cancel waited for the tool");
-        assert!(
-            matches!(result,
-            Err(RuntimeFacadeError::Claw(ClawError::RecoveryRequired { ref run_id, ref action_id, .. }))
-                if run_id == &expected_run && action_id == "blocked-call"),
-            "{result:?}"
-        );
+        result.expect("in-flight cancellation must durably register without waiting for the tool");
     }
+    let cancelling = services
+        .session_manager()
+        .get_request_by_run("runtime", &accepted.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cancelling.lifecycle_state,
+        claw_api::RunLifecycleState::Cancelling
+    );
+    assert_eq!(cancelling.trace_id, accepted.trace_id);
+    assert!(cancelling.budget.unwrap().cancelled);
+    assert!(cancelling.recovery_action.is_none());
+    assert_eq!(fixture.calls.load(Ordering::Acquire), 1);
+    fixture.release_one();
+    tokio::time::timeout(Duration::from_secs(5), fixture.finished.notified())
+        .await
+        .expect("tool did not finish");
     let record = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let record = services
@@ -1127,19 +1159,23 @@ async fn facade_cancel_keeps_original_graph_identity_and_durable_recovery() {
     assert_eq!(action.action_id, "blocked-call");
     assert!(record.budget.unwrap().cancelled);
     assert_eq!(fixture.calls.load(Ordering::Acquire), 1);
-    fixture.release_one();
-    tokio::time::timeout(Duration::from_secs(5), fixture.finished.notified())
-        .await
-        .expect("tool did not finish");
+    let repeated = facade
+        .cancel(&accepted.run_id, "repeat after recovery")
+        .await;
+    assert!(
+        matches!(repeated,
+        Err(RuntimeFacadeError::Claw(ClawError::RecoveryRequired { ref run_id, ref action_id, .. }))
+            if run_id == &expected_run && action_id == "blocked-call"),
+        "{repeated:?}"
+    );
     tokio::time::timeout(Duration::from_secs(5), async {
-        let mut recoveries = 0;
-        while recoveries < 2 {
+        loop {
             let event = events.recv().await.unwrap();
             if matches!(
                 event.kind,
                 claw_api::RuntimeEventKind::RecoveryRequired { .. }
             ) {
-                recoveries += 1;
+                break;
             }
         }
     })

@@ -95,6 +95,7 @@ pub struct AgentConfig {
     /// Tool-bearing turns stay on the durable request/response path until the
     /// provider adapter exposes a fully verified streamed tool-call contract.
     pub stream: bool,
+    pub skill_guidance: claw_api::skill::SkillGuidance,
     /// Explicit model routing plan captured by the runtime lease.
     pub model_roles: ModelRolePlan,
     /// Hard per-run ceilings derived from this immutable configuration.
@@ -116,6 +117,7 @@ impl Default for AgentConfig {
             request_timeout: Duration::from_secs(120),
             max_retries: 3,
             system_prompt: None,
+            skill_guidance: claw_api::skill::SkillGuidance::Structured,
             max_tool_concurrency: usize::MAX,    // unlimited on PC
             max_tool_calls_per_turn: usize::MAX, // unlimited on PC
             max_concurrent_runs: 4,
@@ -140,6 +142,7 @@ impl AgentConfig {
     #[must_use]
     pub fn for_embedded() -> Self {
         Self {
+            skill_guidance: claw_api::skill::SkillGuidance::Structured,
             max_iterations: 5,
             timeout: Duration::from_mins(1),
             max_tokens: EMBEDDED_MAX_TOKENS,
@@ -251,6 +254,9 @@ pub struct Agent {
     /// Request-scoped multimodal input. Kept outside historical text messages
     /// so context compression and session storage remain backward compatible.
     pub(crate) pending_input_parts: Option<Arc<Vec<claw_api::ContentPart>>>,
+    pub(crate) media_store: Option<Arc<crate::media::MediaStore>>,
+    pub(crate) skill_invocations: Option<Vec<claw_api::SkillInvocation>>,
+    pub(crate) tool_call: Option<claw_api::ToolCall>,
     /// Host-authenticated identity of the immutable runtime lease used by
     /// this Agent. It is never sourced from provider output or tool
     /// arguments. `None` is retained for compatibility-created agents; a
@@ -371,6 +377,9 @@ impl Agent {
             checkpoint_manager: None,
             durable_runtime_bound: false,
             pending_input_parts: None,
+            media_store: None,
+            skill_invocations: None,
+            tool_call: None,
             snapshot_fingerprint: None,
             graph_owner: None,
             provider_cancellation: None,
@@ -409,6 +418,9 @@ impl Agent {
             checkpoint_manager: None,
             durable_runtime_bound: false,
             pending_input_parts: None,
+            media_store: None,
+            skill_invocations: None,
+            tool_call: None,
             snapshot_fingerprint: None,
             graph_owner: None,
             provider_cancellation: None,
@@ -529,6 +541,19 @@ impl Agent {
             |error: CapabilityProfileError| ClawError::PermissionDenied(error.to_string()),
         )?;
         self.cached_tool_defs = Arc::new(resolved.tool_definitions);
+        if resolved
+            .visible_tools
+            .contains(crate::skill_run::SKILL_RUN_TOOL)
+        {
+            for definition in Arc::make_mut(&mut self.cached_tool_defs) {
+                if definition.function.name == crate::skill_run::SKILL_RUN_TOOL {
+                    definition.function.description = crate::skill_run::guidance_description(
+                        self.graph_runner.skill_templates(),
+                        self.config.skill_guidance,
+                    )?;
+                }
+            }
+        }
         self.visible_tool_names = Arc::new(resolved.visible_tools);
         self.tool_profile = profile;
         Ok(self)
@@ -557,6 +582,111 @@ impl Agent {
         } else {
             Some(Arc::new(parts))
         };
+        Ok(self)
+    }
+
+    pub(crate) fn bind_saved_input_parts(
+        &mut self,
+        parts: Vec<claw_api::ContentPart>,
+    ) -> Result<(), ClawError> {
+        if parts.len() > claw_api::MAX_MULTIMODAL_PARTS {
+            return Err(ClawError::ResourceLimit(
+                "saved input part count exceeds its original limit".into(),
+            ));
+        }
+        for part in &parts {
+            if !matches!(part, claw_api::ContentPart::ImageRef { .. }) {
+                part.validate().map_err(ClawError::Config)?;
+            }
+        }
+        self.pending_input_parts = (!parts.is_empty()).then(|| Arc::new(parts));
+        Ok(())
+    }
+
+    pub(crate) fn with_skill_invocations(
+        self,
+        invocations: Option<Vec<claw_api::SkillInvocation>>,
+    ) -> Result<Self, ClawError> {
+        let agent = self.with_restored_skill_invocations(invocations)?;
+        if let Some(invocations) = &agent.skill_invocations {
+            let tool = agent
+                .kernel
+                .get_tool(crate::skill_run::SKILL_RUN_TOOL)
+                .ok_or_else(|| ClawError::NotFound("skill_run".into()))?;
+            tool.validate_arguments(&serde_json::json!({"invocations":invocations}))?;
+        }
+        Ok(agent)
+    }
+
+    pub(crate) fn with_restored_skill_invocations(
+        mut self,
+        invocations: Option<Vec<claw_api::SkillInvocation>>,
+    ) -> Result<Self, ClawError> {
+        if let Some(invocations) = &invocations {
+            if self.tool_call.is_some() {
+                return Err(ClawError::Config(
+                    "explicit skills and a single tool request are mutually exclusive".into(),
+                ));
+            }
+            claw_api::skill::validate_invocations(invocations)?;
+            if !self
+                .visible_tool_names
+                .contains(crate::skill_run::SKILL_RUN_TOOL)
+            {
+                return Err(ClawError::PermissionDenied(
+                    "explicit skills are disabled by the original agent profile".into(),
+                ));
+            }
+        }
+        self.skill_invocations = invocations;
+        Ok(self)
+    }
+
+    pub(crate) fn with_tool_call(
+        mut self,
+        tool_call: Option<claw_api::ToolCall>,
+    ) -> Result<Self, ClawError> {
+        if let Some(call) = tool_call {
+            if self.skill_invocations.is_some() {
+                return Err(ClawError::Config(
+                    "explicit skills and a single tool request are mutually exclusive".into(),
+                ));
+            }
+            let call = crate::session::normalize_tool_call(&call)?;
+            let name = &call.function.name;
+            let tool = self
+                .kernel
+                .get_tool(name)
+                .ok_or_else(|| ClawError::NotFound(name.clone()))?;
+            if !self.visible_tool_names.contains(name) {
+                return Err(ClawError::PermissionDenied(format!(
+                    "tool '{name}' is disabled by the original agent profile"
+                )));
+            }
+            let arguments = serde_json::from_str(&call.function.arguments)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            tool.validate_arguments(&arguments)?;
+            if tool
+                .required_capability_names_for(&arguments)
+                .iter()
+                .any(|capability| {
+                    matches!(
+                        capability.as_str(),
+                        "device-read" | "device-write" | "device-motion"
+                    )
+                })
+                && self
+                    .kernel
+                    .recovery_snapshot_for(name, &arguments)
+                    .and_then(|snapshot| snapshot.physical_resource)
+                    .is_none()
+            {
+                return Err(ClawError::PermissionDenied(
+                    "physical tool has no host-bound resource identity".into(),
+                ));
+            }
+            self.tool_call = Some(call);
+        }
         Ok(self)
     }
 
@@ -703,15 +833,22 @@ impl Agent {
         self.scheduler.enqueue(task).await
     }
 
-    /// Process the next task in the scheduler queue
-    /// Returns None if queue is empty, Some(Ok(result)) or Some(Err(error)) otherwise
+    /// Process the next legacy chat task. Runtime requests must enter through
+    /// `RuntimeFacade`; queued tasks carry no durable request identity.
     pub async fn process_next_task(&mut self) -> Option<Result<String, ClawError>> {
         let task = self.scheduler.dequeue().await?;
-        match task {
-            Task::Chat(msg) => Some(self.process(&msg).await),
-            Task::Tool(name, args) => Some(self.execute_scheduled_tool(&name, args).await),
-            Task::Memory(content) => Some(self.store_scheduled_memory(&content).await),
-        }
+        let ephemeral = !self.durable_runtime_bound
+            && self.checkpoint_manager.is_none()
+            && self.graph_owner.is_none()
+            && self.snapshot_fingerprint.is_none()
+            && (self.task_budget.is_none() || self.implicit_budget_trace.is_some());
+        Some(match task {
+            Task::Chat(message) if ephemeral => self.process(&message).await,
+            _ => Err(ClawError::Scheduler(
+                "scheduled execution unavailable without a durable request identity; submit through RuntimeFacade"
+                    .into(),
+            )),
+        })
     }
 
     /// Get the number of pending tasks in the scheduler

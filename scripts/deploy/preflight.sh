@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # ============================================================================
-# preflight.sh —— 部署机预检（目标：Radxa Zero 3W，RK3566，aarch64 原生 Debian/Ubuntu）
+# preflight.sh —— 部署机预检（通用层：任意 aarch64 原生 Linux）
+#
+# 本脚本只做与机型无关的检查。板卡专属判据（SoC/device-tree 型号、内存档位、镜像 glibc
+# 下限、单元调参）放在 deploy/<board-id>/，由那边的 preflight-board.sh 先调用本脚本、
+# 再追加板卡判据。通用层不认知任何具体板卡型号。
 #
 # 检查点（每个独立判定：任一 FAIL 不中断其余检查点，全部跑完后统一汇总）：
 #   arch_aarch64          架构必须是 aarch64（uname -m）
@@ -21,9 +25,9 @@
 #   PREFLIGHT_MIN_FREE_MIB     空闲水位，缺省 512（MiB）
 #                              出处：本部署任务书预检口径"数据分区空闲 ≥512MiB"。
 #
-# 平台依据（docs/specs/2026-11-17-radxa-zero3w-microduck-preconditions.md）：
-#   RK3566 四核 Cortex-A55（aarch64），官方 Debian/Ubuntu 镜像为 arm64 原生 Linux，
-#   含 cgroup v2 内核能力（该文档第 2 节）。
+# 平台依据：aarch64 原生 Linux 应提供 cgroup v2 统一层（/sys/fs/cgroup/cgroup.controllers）。
+#   具体机型的镜像事实（SoC、内存档位、glibc 下限）见 deploy/<board-id>/board.env，
+#   具体机型的平台事实由 deploy/<board-id>/materials/ 与对应 spec 承载。
 # ============================================================================
 set -u
 
@@ -44,7 +48,7 @@ check_arch() {
     if [ "$arch" = "aarch64" ]; then
         pass "arch_aarch64" "uname -m = $arch"
     else
-        fail "arch_aarch64" "uname -m = $arch，期望 aarch64（Radxa Zero 3W 为 RK3566 四核 Cortex-A55，arm64 原生系统）"
+        fail "arch_aarch64" "uname -m = $arch，期望 aarch64（部署目标是 aarch64 原生 Linux；Windows/x86 宿主上必然 FAIL）"
     fi
 }
 
@@ -118,7 +122,7 @@ report_python3_advisory() {
 }
 
 # ---- 主流程：四个检查点独立执行，互不短路 ------------------------------------
-printf '== 部署机预检（目标：Radxa Zero 3W aarch64 原生 Linux）==\n'
+printf '== 部署机预检（通用层：aarch64 原生 Linux；板卡判据见 deploy/<board-id>/preflight-board.sh）==\n'
 printf '数据分区: %s    水位: ≥%sMiB\n\n' "$PREFLIGHT_DATA_PARTITION" "$PREFLIGHT_MIN_FREE_MIB"
 
 check_arch

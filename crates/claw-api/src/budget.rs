@@ -5,9 +5,42 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use futures::future::{FutureExt, Shared};
+use futures::task::AtomicWaker;
 use serde::{Deserialize, Serialize};
 
 use crate::{RunBudget, RunBudgetDimension, RunBudgetExceeded, RunBudgetUsage};
+
+/// Measure the actual JSON payload without allocating an encoded copy beyond its limit.
+pub fn serialized_json_size<T: Serialize + ?Sized>(
+    value: &T,
+    limit: usize,
+) -> crate::Result<usize> {
+    struct Counter {
+        bytes: usize,
+        limit: usize,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let total = self
+                .bytes
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("serialized item exceeds byte limit"))?;
+            if total > self.limit {
+                return Err(std::io::Error::other("serialized item exceeds byte limit"));
+            }
+            self.bytes = total;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter { bytes: 0, limit };
+    serde_json::to_writer(&mut counter, value)
+        .map_err(|error| crate::ClawError::ResourceLimit(error.to_string()))?;
+    Ok(counter.bytes)
+}
 
 /// Storage categories within the configured data volume.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -322,6 +355,7 @@ struct BudgetState {
     unclaimed_retained_bytes: AtomicUsize,
     active_work: AtomicUsize,
     retained_work: AtomicUsize,
+    work_settled: AtomicWaker,
     work_owners: Mutex<WorkOwners>,
 }
 
@@ -329,6 +363,31 @@ struct BudgetState {
 struct WorkOwners {
     lifetime: Option<Weak<dyn Send + Sync>>,
     work: Vec<Weak<WorkState>>,
+    settlement: Option<Shared<WorkSettlement>>,
+}
+
+#[derive(Debug)]
+struct WorkSettlement {
+    budget: Weak<BudgetState>,
+}
+
+impl std::future::Future for WorkSettlement {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let Some(budget) = self.budget.upgrade() else {
+            return std::task::Poll::Ready(());
+        };
+        budget.work_settled.register(context.waker());
+        if budget.active_work.load(Ordering::Acquire) & WORK_COUNT_MASK == 0 {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }
 }
 
 // The high bit and the work count share one atomic so cancellation and work
@@ -413,6 +472,7 @@ impl TaskBudget {
                 unclaimed_retained_bytes: AtomicUsize::new(retained),
                 active_work: AtomicUsize::new(0),
                 retained_work: AtomicUsize::new(0),
+                work_settled: AtomicWaker::new(),
                 work_owners: Mutex::new(WorkOwners::default()),
             }),
         })
@@ -824,6 +884,39 @@ impl TaskBudget {
         self.state.active_work.load(Ordering::Acquire) & WORK_COUNT_MASK
     }
 
+    /// Wait until real work and its admission lifetimes have been released.
+    /// Callers share one notification; abandoning a wait never cancels work.
+    /// The caller remains responsible for its own shutdown deadline.
+    pub async fn wait_for_work_settlement(&self) -> Result<(), BudgetError> {
+        loop {
+            let settlement = {
+                let mut owners = self.state.work_owners.lock().map_err(|_| {
+                    BudgetError::Invalid("work lifetime lock is poisoned".to_string())
+                })?;
+                if self.active_work() == 0 {
+                    return Ok(());
+                }
+                if owners
+                    .settlement
+                    .as_ref()
+                    .is_some_and(|settlement| settlement.peek().is_some())
+                {
+                    owners.settlement = None;
+                }
+                owners
+                    .settlement
+                    .get_or_insert_with(|| {
+                        WorkSettlement {
+                            budget: Arc::downgrade(&self.state),
+                        }
+                        .shared()
+                    })
+                    .clone()
+            };
+            settlement.await;
+        }
+    }
+
     /// Read the shared counters and the remaining reservations.
     #[must_use]
     pub fn snapshot(&self) -> BudgetSnapshot {
@@ -929,7 +1022,10 @@ impl Drop for WorkState {
             self.budget.retained_work.fetch_sub(1, Ordering::AcqRel);
         }
         drop(self.lifetime.take());
-        self.budget.active_work.fetch_sub(1, Ordering::AcqRel);
+        let previous = self.budget.active_work.fetch_sub(1, Ordering::AcqRel);
+        if previous & WORK_COUNT_MASK == 1 {
+            self.budget.work_settled.wake();
+        }
     }
 }
 
@@ -957,6 +1053,142 @@ impl Drop for ByteReservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::task::{Context, Wake, Waker};
+
+    #[derive(Default)]
+    struct SettlementWake(AtomicUsize);
+
+    impl Wake for SettlementWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn work_settlement_waits_for_all_owners_and_wakes_every_waiter() {
+        struct Lifetime(Arc<AtomicBool>);
+        impl Drop for Lifetime {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let lifetime = Arc::new(Lifetime(Arc::clone(&released)));
+        budget.attach_work_lifetime(lifetime.clone()).unwrap();
+        let work = budget.try_begin_work(BudgetPhase::Ordinary).unwrap();
+        let retained_owner = work.clone();
+        drop(lifetime);
+        budget.cancel();
+        let recovery = budget.try_begin_work(BudgetPhase::Recovery).unwrap();
+        let signals = [
+            Arc::new(SettlementWake::default()),
+            Arc::new(SettlementWake::default()),
+        ];
+        let wakers = signals.clone().map(Waker::from);
+        let mut first = Box::pin(budget.wait_for_work_settlement());
+        let mut second = Box::pin(budget.wait_for_work_settlement());
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(&wakers[0]))
+                .is_pending()
+        );
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(&wakers[1]))
+                .is_pending()
+        );
+        drop(work);
+        drop(recovery);
+        assert_eq!(budget.active_work(), 1);
+        assert!(!released.load(Ordering::Acquire));
+        assert!(
+            signals
+                .iter()
+                .all(|signal| signal.0.load(Ordering::Acquire) == 0)
+        );
+        drop(retained_owner);
+        assert!(released.load(Ordering::Acquire));
+        assert_eq!(budget.snapshot().active_work, 0);
+        assert_eq!(budget.snapshot().retained_work, 0);
+        assert!(
+            signals
+                .iter()
+                .all(|signal| signal.0.load(Ordering::Acquire) > 0)
+        );
+        assert!(matches!(
+            first.as_mut().poll(&mut Context::from_waker(&wakers[0])),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            second.as_mut().poll(&mut Context::from_waker(&wakers[1])),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(budget.is_cancelled());
+    }
+
+    #[test]
+    fn work_settlement_survives_an_abandoned_wait_and_a_new_work_generation() {
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let signal = Arc::new(SettlementWake::default());
+        let waker = Waker::from(Arc::clone(&signal));
+        let mut context = Context::from_waker(&waker);
+        let work = budget.try_begin_work(BudgetPhase::Ordinary).unwrap();
+        let mut abandoned = Box::pin(budget.wait_for_work_settlement());
+        assert!(abandoned.as_mut().poll(&mut context).is_pending());
+        drop(abandoned);
+        assert_eq!(budget.active_work(), 1);
+        assert!(!budget.is_cancelled());
+        let mut replacement = Box::pin(budget.wait_for_work_settlement());
+        let mut lagging = Box::pin(budget.wait_for_work_settlement());
+        assert!(replacement.as_mut().poll(&mut context).is_pending());
+        assert!(lagging.as_mut().poll(&mut context).is_pending());
+        drop(work);
+        assert!(signal.0.load(Ordering::Acquire) > 0);
+        assert!(matches!(
+            replacement.as_mut().poll(&mut context),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        drop(replacement);
+        let new_work = budget.try_begin_work(BudgetPhase::Ordinary).unwrap();
+        assert!(
+            lagging.as_mut().poll(&mut context).is_pending(),
+            "an earlier completion must not settle newly admitted real work"
+        );
+        let mut next = Box::pin(budget.wait_for_work_settlement());
+        assert!(next.as_mut().poll(&mut context).is_pending());
+        drop(new_work);
+        assert!(matches!(
+            lagging.as_mut().poll(&mut context),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            next.as_mut().poll(&mut context),
+            std::task::Poll::Ready(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn work_settlement_handles_release_before_subscription_without_new_admission() {
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let work = budget.try_begin_work(BudgetPhase::Ordinary).unwrap();
+        let mut waiting = Box::pin(budget.wait_for_work_settlement());
+        drop(work);
+        budget.cancel();
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            waiting.as_mut().poll(&mut context),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(budget.is_cancelled());
+        assert_eq!(budget.active_work(), 0);
+        assert_eq!(budget.snapshot().usage.provider_calls, 0);
+        assert_eq!(budget.snapshot().usage.tool_calls, 0);
+    }
 
     #[test]
     fn zero_item_limit_is_rejected_before_a_task_budget_is_created() {

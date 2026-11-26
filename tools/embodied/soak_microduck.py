@@ -64,7 +64,7 @@ def health_run(port, forced, context=None):
         assert time.monotonic() < deadline, snapshot
         time.sleep(0.05)
     terminal = time.monotonic()
-    content = snapshot['messages'][-1]['content']
+    content = smoke_gateway.final_assistant_text(snapshot)
     context['phase'] = 'health'
     smoke_gateway.verify_health(content, forced)
     health = json.loads(content)

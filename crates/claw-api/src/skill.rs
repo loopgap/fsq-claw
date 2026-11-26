@@ -9,6 +9,15 @@
 use crate::error::ClawError;
 use crate::tool::{ToolCompletionEvidence, ToolLocalWorkLifetime};
 use serde::{Deserialize, Serialize};
+
+/// Provider-visible skill catalog projection; execution and authorization are unchanged.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillGuidance {
+    #[default]
+    Structured,
+    Concise,
+}
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -38,6 +47,55 @@ pub struct SkillTemplate {
     /// template is offered.
     #[serde(default)]
     pub contract: Option<SkillContract>,
+    /// Fixed data-only steps. Guidance without this definition is not executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<SkillExecution>,
+}
+
+/// Explicit invocation used by model-selected and model-free skill requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillInvocation {
+    pub skill: String,
+    pub arguments: Value,
+}
+
+/// An ordered plan frozen with the skill template's source fingerprint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillExecution {
+    pub steps: Vec<SkillExecutableStep>,
+    #[serde(default)]
+    pub predicate: SkillPredicate,
+}
+
+/// One registered tool call with bounded, deterministic argument bindings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillExecutableStep {
+    pub action: String,
+    #[serde(default)]
+    pub args: std::collections::BTreeMap<String, SkillArgument>,
+}
+
+/// No expressions, scripts or arbitrary code are evaluated by a binding.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "from", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SkillArgument {
+    Literal { value: Value },
+    Input { name: String },
+    StepField { step: usize, pointer: String },
+}
+
+/// Finite checks implemented by the runtime; none claims physical target attainment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillPredicate {
+    #[default]
+    StepsFinished,
+    MicroduckHealth,
+    MicroduckMotionObserved,
+    MicroduckStopIntentCleared,
 }
 
 /// Tools and capabilities the host must have registered and granted before a
@@ -146,6 +204,24 @@ pub enum SkillError {
 
     #[error("Tool error: {0}")]
     Tool(#[from] ClawError),
+}
+
+/// Validate the bounded request shape shared by explicit and model-selected skills.
+pub fn validate_invocations(invocations: &[SkillInvocation]) -> crate::Result<()> {
+    if invocations.is_empty() || invocations.len() > 12 {
+        return Err(crate::ClawError::Config(
+            "skill request must contain between 1 and 12 invocations".into(),
+        ));
+    }
+    for invocation in invocations {
+        if invocation.skill.trim().is_empty() || !invocation.arguments.is_object() {
+            return Err(crate::ClawError::Config(
+                "skill invocation requires a name and object arguments".into(),
+            ));
+        }
+    }
+    crate::budget::serialized_json_size(invocations, 256 * 1024)?;
+    Ok(())
 }
 
 #[cfg(test)]

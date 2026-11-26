@@ -10,8 +10,8 @@ use claw_api::budget::{
     BudgetCheckpoint, BudgetPhase, ResourceLimits, TaskBudget, WorkReservation,
 };
 use claw_api::{
-    Action, ExecutionRequest, ExecutionResult, ExecutionState, PolicyDecision, ToolActionQuery,
-    ToolCompletionEvidence, ToolRecoveryCapabilities, ToolSemantics,
+    Action, ClawError, ExecutionRequest, ExecutionResult, ExecutionState, PolicyDecision,
+    ToolActionQuery, ToolCompletionEvidence, ToolRecoveryCapabilities, ToolSemantics,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ use tokio::sync::{Mutex, Semaphore, broadcast};
 
 use crate::ExecutionKernel;
 
-pub const GRAPH_VERSION: u32 = 1;
+pub const GRAPH_VERSION: u32 = 2;
 
 pub type RunId = String;
 pub type ThreadId = String;
@@ -47,11 +47,11 @@ impl Drop for GraphRunGuard {
     }
 }
 
-/// Keeps a graph command's existing work and locks alive through durable writes.
+/// Keeps a graph command's existing work and run lock alive through durable writes.
 pub struct GraphWriteGuard {
     run_id: String,
     work: Option<Arc<WorkReservation>>,
-    operation: Option<std::fs::File>,
+    _execution: Option<std::fs::File>,
     _run_lock: tokio::sync::OwnedMutexGuard<()>,
     _run: GraphRunGuard,
     cancel_slot: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -59,11 +59,11 @@ pub struct GraphWriteGuard {
 
 impl GraphWriteGuard {
     pub(crate) fn permits_request_write(&self, run_id: &str) -> bool {
-        self.run_id == run_id && self.work.is_some() && self.operation.is_some()
+        self.run_id == run_id && self.work.is_some()
     }
 
     pub(crate) fn permits_cancel(&self, run_id: &str) -> bool {
-        self.run_id == run_id && self.cancel_slot.is_some() && self.operation.is_some()
+        self.run_id == run_id && self.cancel_slot.is_some()
     }
 }
 
@@ -115,17 +115,77 @@ impl RunStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Interrupt {
+    /// A host-verified durable child controls continuation of its parent skill.
+    Child(claw_api::ToolInterruption),
     Confirmation {
         tool_name: String,
         reason: String,
     },
+    /// Legacy records have no trusted input schema or waiting position.
     ExternalInput {
         prompt: String,
+    },
+    /// One live command already owns this run; no new execution was admitted.
+    Busy {
+        scope: String,
+        limit: usize,
+        active: usize,
+    },
+    /// Original control data cannot be proven; approval cannot replace it.
+    ContextRecovery {
+        reason: String,
     },
     UncertainSideEffect {
         action_id: String,
         tool_name: String,
     },
+}
+
+impl Interrupt {
+    /// Preserve the original run's interruption in the shared runtime error contract.
+    /// Conversion grants no permission to resume or repeat work.
+    #[must_use]
+    pub fn into_error(self, trace_id: String, run_id: String) -> ClawError {
+        match self {
+            Self::Child(interruption) => interruption.as_error(),
+            Self::Confirmation { tool_name, reason } => ClawError::ConfirmationRequired {
+                trace_id,
+                run_id,
+                tool_name,
+                reason,
+            },
+            Self::UncertainSideEffect {
+                action_id,
+                tool_name,
+            } => ClawError::RecoveryRequired {
+                trace_id,
+                run_id,
+                action_id,
+                tool_name,
+            },
+            Self::Busy {
+                scope,
+                limit,
+                active,
+            } => ClawError::Busy {
+                scope,
+                limit,
+                active,
+            },
+            Self::ContextRecovery { reason } => ClawError::ContextRecoveryRequired {
+                trace_id,
+                run_id,
+                reason,
+            },
+            Self::ExternalInput { prompt } => ClawError::ContextRecoveryRequired {
+                trace_id,
+                run_id,
+                reason: format!(
+                    "legacy input marker has no trusted continuation contract: {prompt}"
+                ),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +233,9 @@ pub struct GraphState {
     /// Original parent budget, absent in legacy checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetCheckpoint>,
+    /// Present only for a host-frozen executable skill; absent legacy plans cannot be rebuilt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_plan: Option<Arc<crate::FrozenSkillPlan>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +255,18 @@ pub struct GraphCheckpoint {
     /// The action and step records have been collected for an acknowledged request.
     #[serde(default)]
     pub collected: bool,
+}
+
+impl GraphCheckpoint {
+    fn missing_skill_plan_interrupt(&self) -> Option<Interrupt> {
+        (!self.status.is_terminal()
+            && self.state.action.name == crate::skill_run::SKILL_RUN_TOOL
+            && self.state.skill_plan.is_none())
+        .then(|| Interrupt::UncertainSideEffect {
+            action_id: self.state.action.id.clone(),
+            tool_name: self.state.action.name.clone(),
+        })
+    }
 }
 
 /// Durable request that owns an agent tool graph.
@@ -223,6 +298,8 @@ pub enum ToolActionPhase {
     Committed,
     FailedBeforeEffect,
     Uncertain,
+    /// The dispatcher ended locally, but its original child awaits an operator.
+    AwaitingChild,
 }
 
 /// Host-selected resource and executor guarantees frozen before dispatch.
@@ -230,6 +307,9 @@ pub enum ToolActionPhase {
 pub struct ToolRecoverySnapshot {
     /// Host-registered physical resource, if the action uses one.
     pub physical_resource: Option<String>,
+    /// Resource lane frozen before dispatch. Legacy records remain ordinary and fail closed.
+    #[serde(default)]
+    pub safety_action: bool,
     /// Executor guarantees captured before the action starts.
     pub capabilities: ToolRecoveryCapabilities,
     /// Start of the conservative query-retention window.
@@ -244,12 +324,39 @@ pub struct ToolActionRecord {
     pub idempotency_key: String,
     pub semantics: ToolSemantics,
     pub phase: ToolActionPhase,
-    pub output: Option<String>,
-    pub error: Option<String>,
+    pub output: Option<claw_api::ToolOutput>,
+    pub error: Option<claw_api::ExecutionFailure>,
     pub updated_at: DateTime<Utc>,
     /// Missing in legacy records and never inferred from a new invocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<ToolRecoverySnapshot>,
+    /// Actual execution measurements, absent from older records. Output stays unique.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_metadata: Option<ToolResultMetadata>,
+}
+
+/// Durable non-payload fields of an actual tool result; never synthesized on recovery.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolResultMetadata {
+    pub state: ExecutionState,
+    pub decision: PolicyDecision,
+    pub output_summary: String,
+    pub raw_output_truncated: bool,
+    pub metrics: claw_api::ToolMetrics,
+    pub next_steps: Vec<String>,
+}
+
+impl From<&ExecutionResult> for ToolResultMetadata {
+    fn from(result: &ExecutionResult) -> Self {
+        Self {
+            state: result.state,
+            decision: result.decision.clone(),
+            output_summary: result.output_summary.clone(),
+            raw_output_truncated: result.raw_output_truncated,
+            metrics: result.metrics,
+            next_steps: result.next_steps.clone(),
+        }
+    }
 }
 
 /// Business refusal carried in `GraphOutcome::Failed` when a cancel targets a
@@ -264,7 +371,7 @@ pub(crate) const CANCEL_FAILED_RUN_REFUSAL: &str = "has no uncertain side effect
 #[derive(Debug, Clone)]
 pub enum GraphOutcome {
     Completed(ExecutionResult),
-    Recovered(String),
+    Recovered(claw_api::ToolOutput),
     Interrupted(Interrupt),
     Cancelled,
     Failed(String),
@@ -280,7 +387,7 @@ pub struct GraphEvent {
     pub at: DateTime<Utc>,
 }
 
-fn same_action(left: &Action, right: &Action) -> bool {
+pub(crate) fn same_action(left: &Action, right: &Action) -> bool {
     left.id == right.id
         && left.kind == right.kind
         && left.name == right.name
@@ -310,9 +417,14 @@ pub trait CheckpointStore: Send + Sync {
         false
     }
 
-    /// Hold a shared operation lock for the whole graph command when needed.
+    /// Acquire the store's shared write window. Persistent adapters retain it through actual writer settlement.
     async fn lock_operation(&self) -> claw_api::Result<Option<std::fs::File>> {
         Ok(None)
+    }
+
+    /// Hold the execution/backup boundary while a command is active, independently of its write windows.
+    async fn lock_execution(&self) -> claw_api::Result<Option<std::fs::File>> {
+        self.lock_operation().await
     }
 
     async fn save(
@@ -344,6 +456,24 @@ pub trait CheckpointStore: Send + Sync {
         _guard: Option<Arc<GraphWriteGuard>>,
     ) -> claw_api::Result<()> {
         self.save_action(action).await
+    }
+
+    /// Persist the original budget checkpoint and its matching Prepared action before dispatch.
+    /// SQLite commits both together; existing adapters retain their ordered writes.
+    async fn save_prepared_action(
+        &self,
+        checkpoint: &GraphCheckpoint,
+        step: &GraphStep,
+        action: &ToolActionRecord,
+        previous: Option<(&GraphCheckpoint, &GraphStep)>,
+        guard: Option<Arc<GraphWriteGuard>>,
+    ) -> claw_api::Result<()> {
+        if let Some((checkpoint, step)) = previous {
+            self.save(checkpoint, step, guard.clone()).await?;
+        }
+        self.save(checkpoint, step, guard.clone()).await?;
+        self.save_action_for_owner(action, checkpoint.owner.as_ref(), guard)
+            .await
     }
 
     async fn load_action(
@@ -437,9 +567,309 @@ pub struct GraphRunner {
     run_locks: RunLocks,
     run_cancellations: RunCancellations,
     cancellation_slots: Arc<Semaphore>,
+    skills: Arc<Vec<claw_api::SkillTemplate>>,
+    media: Option<Arc<crate::media::MediaStore>>,
 }
 
 impl GraphRunner {
+    pub(crate) fn skill_templates(&self) -> &[claw_api::SkillTemplate] {
+        &self.skills
+    }
+    pub(crate) async fn load_owned_action(
+        &self,
+        run_id: &str,
+        action_id: &str,
+        owner: &GraphOwner,
+    ) -> claw_api::Result<Option<ToolActionRecord>> {
+        let checkpoint = self
+            .store
+            .load(run_id)
+            .await?
+            .ok_or_else(|| ClawError::NotFound(run_id.into()))?;
+        if checkpoint.owner.as_ref() != Some(owner) {
+            return Err(ClawError::PermissionDenied(
+                "action inspection owner mismatch".into(),
+            ));
+        }
+        self.store.load_action(run_id, action_id).await
+    }
+
+    pub(crate) async fn owned_tool_outcome(
+        &self,
+        run_id: &str,
+        call: &claw_api::ToolCall,
+        owner: &GraphOwner,
+        snapshot_fingerprint: &str,
+    ) -> claw_api::Result<GraphOutcome> {
+        let checkpoint = self
+            .store
+            .load(run_id)
+            .await?
+            .ok_or_else(|| ClawError::NotFound(run_id.into()))?;
+        let arguments: serde_json::Value = serde_json::from_str(&call.function.arguments)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        if checkpoint.owner.as_ref() != Some(owner)
+            || checkpoint.state.action.id != call.id
+            || checkpoint.state.action.name != call.function.name
+            || checkpoint.state.action.arguments != arguments
+            || checkpoint.state.snapshot_fingerprint.as_deref() != Some(snapshot_fingerprint)
+        {
+            return Err(ClawError::PermissionDenied(
+                "tool outcome does not match its original request".into(),
+            ));
+        }
+        if checkpoint.collected {
+            return Err(ClawError::Execution(
+                "tool outcome has been collected".into(),
+            ));
+        }
+        if let Some(interrupt) = checkpoint.interrupt {
+            return Ok(GraphOutcome::Interrupted(interrupt));
+        }
+        if checkpoint.status == RunStatus::Cancelled {
+            return Ok(GraphOutcome::Cancelled);
+        }
+        let record = self
+            .store
+            .load_action(run_id, &call.id)
+            .await?
+            .ok_or_else(|| ClawError::NotFound("durable tool result".into()))?;
+        if record.run_id != run_id
+            || record.action_id != call.id
+            || record.tool_name != call.function.name
+        {
+            return Err(ClawError::PermissionDenied(
+                "tool outcome action identity mismatch".into(),
+            ));
+        }
+        if record.phase == ToolActionPhase::Uncertain {
+            return Ok(GraphOutcome::Interrupted(Interrupt::UncertainSideEffect {
+                action_id: record.action_id,
+                tool_name: record.tool_name,
+            }));
+        }
+        if checkpoint.status != RunStatus::Completed || record.phase != ToolActionPhase::Committed {
+            return Ok(GraphOutcome::Failed(record.error.map_or_else(
+                || "tool work has no committed outcome".into(),
+                |error| error.to_string(),
+            )));
+        }
+        let output = record
+            .output
+            .ok_or_else(|| ClawError::Execution("committed tool output is missing".into()))?;
+        let Some(metadata) = record.result_metadata else {
+            return Ok(GraphOutcome::Recovered(output));
+        };
+        if metadata.state != ExecutionState::Succeeded {
+            return Err(ClawError::Execution(
+                "committed tool measurements contradict its state".into(),
+            ));
+        }
+        Ok(GraphOutcome::Completed(ExecutionResult {
+            trace_id: checkpoint.thread_id,
+            action_id: record.action_id,
+            tool_name: record.tool_name,
+            state: metadata.state,
+            decision: metadata.decision,
+            output,
+            output_summary: metadata.output_summary,
+            raw_output_truncated: metadata.raw_output_truncated,
+            error: record.error,
+            metrics: metadata.metrics,
+            next_steps: metadata.next_steps,
+        }))
+    }
+    pub(crate) async fn child_checkpoint(
+        &self,
+        parent: &GraphCheckpoint,
+        interruption: &claw_api::ToolInterruption,
+        budget: &TaskBudget,
+    ) -> Result<GraphCheckpoint, String> {
+        Self::check_existing_budget(parent, budget)?;
+        let owner = parent
+            .owner
+            .as_ref()
+            .ok_or("child boundary has no original owner")?;
+        if interruption.trace_id() != owner.trace_id {
+            return Err("child trace does not match its parent".into());
+        }
+        let plan = parent
+            .state
+            .skill_plan
+            .as_ref()
+            .ok_or("child boundary has no frozen parent plan")?;
+        let limit = budget
+            .checkpoint()
+            .map_err(|error| error.to_string())?
+            .limits
+            .max_item_bytes;
+        plan.verify(&parent.state.action.arguments, limit)
+            .map_err(|error| error.to_string())?;
+        let mut expected_step = None;
+        for (index, invocation) in plan.invocations.iter().enumerate() {
+            let execution = invocation
+                .template
+                .execution
+                .as_ref()
+                .ok_or("frozen skill is not executable")?;
+            for step in 0..execution.steps.len() {
+                let action = plan
+                    .child_action_id(
+                        &parent.run_id,
+                        &parent.state.action.id,
+                        index as u64,
+                        step,
+                        limit,
+                    )
+                    .map_err(|error| error.to_string())?;
+                if interruption.run_id() == format!("agent:{}:tool:{action}", owner.trace_id) {
+                    expected_step = Some((action, index, invocation, step));
+                    break;
+                }
+            }
+            if expected_step.is_some() {
+                break;
+            }
+        }
+        let Some((expected_action, invocation_index, invocation, step_index)) = expected_step
+        else {
+            return Err("child identity does not belong to the frozen parent action".into());
+        };
+        let steps = &invocation
+            .template
+            .execution
+            .as_ref()
+            .ok_or("frozen skill is not executable")?
+            .steps;
+        let expected_tool = steps[step_index].action.as_str();
+        let mut outputs = Vec::new();
+        let fingerprint = parent
+            .state
+            .snapshot_fingerprint
+            .as_deref()
+            .ok_or("child boundary has no original snapshot")?;
+        for (index, definition) in steps.iter().take(step_index).enumerate() {
+            let records: Vec<_> = outputs.iter().collect();
+            let arguments = crate::skill_run::bound_arguments(
+                definition,
+                &invocation.invocation.arguments,
+                &records,
+            )
+            .map_err(|error| error.to_string())?;
+            let action_id = plan
+                .child_action_id(
+                    &parent.run_id,
+                    &parent.state.action.id,
+                    invocation_index as u64,
+                    index,
+                    limit,
+                )
+                .map_err(|error| error.to_string())?;
+            let run_id = format!("agent:{}:tool:{action_id}", owner.trace_id);
+            let call = claw_api::ToolCall {
+                id: action_id,
+                function: claw_api::FunctionCall {
+                    name: definition.action.clone(),
+                    arguments: arguments.to_string(),
+                },
+            };
+            let output = match self
+                .owned_tool_outcome(&run_id, &call, owner, fingerprint)
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                GraphOutcome::Completed(result) => result.output,
+                GraphOutcome::Recovered(output) => output,
+                _ => return Err("prior skill step has no committed result".into()),
+            };
+            if output.is_error {
+                return Err("prior skill step did not succeed".into());
+            }
+            outputs.push(output);
+        }
+        let records: Vec<_> = outputs.iter().collect();
+        let arguments = crate::skill_run::bound_arguments(
+            &steps[step_index],
+            &invocation.invocation.arguments,
+            &records,
+        )
+        .map_err(|error| error.to_string())?;
+        let child = self
+            .store
+            .load(interruption.run_id())
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("original child checkpoint is unavailable")?;
+        if child.run_id != interruption.run_id()
+            || child.thread_id != parent.thread_id
+            || child.state.action.id != expected_action
+            || child.owner.as_ref() != Some(owner)
+            || child.state.snapshot_fingerprint != parent.state.snapshot_fingerprint
+            || child.state.action.name != expected_tool
+            || child.state.action.arguments != arguments
+            || interruption
+                .tool_name()
+                .is_some_and(|tool| tool != expected_tool)
+        {
+            return Err(
+                "child identity, ownership or snapshot does not match its frozen step".into(),
+            );
+        }
+        if let claw_api::ToolInterruption::Recovery { action_id, .. } = interruption
+            && action_id != &child.state.action.id
+        {
+            return Err("child action does not match its recovery identity".into());
+        }
+        Ok(child)
+    }
+
+    pub(crate) async fn validate_tool_confirmation(
+        &self,
+        run_id: &str,
+        call: &claw_api::ToolCall,
+        owner: &GraphOwner,
+        fingerprint: Option<&str>,
+        budget: &TaskBudget,
+    ) -> claw_api::Result<bool> {
+        let parent_run = format!("agent:{}:tool:{}", owner.trace_id, call.id);
+        let Some(parent) = self.store.load(&parent_run).await? else {
+            return Ok(false);
+        };
+        let arguments: serde_json::Value = serde_json::from_str(&call.function.arguments)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        if parent.run_id != parent_run
+            || parent.thread_id != owner.trace_id
+            || parent.owner.as_ref() != Some(owner)
+            || parent.state.action.id != call.id
+            || parent.state.action.name != call.function.name
+            || parent.state.action.arguments != arguments
+            || parent.state.snapshot_fingerprint.as_deref() != fingerprint
+            || parent.collected
+        {
+            return Err(ClawError::ContextRecoveryRequired {
+                trace_id: owner.trace_id.clone(),
+                run_id: run_id.into(),
+                reason: "confirmation does not match its original pending tool call".into(),
+            });
+        }
+        Self::check_existing_budget(&parent, budget).map_err(ClawError::Execution)?;
+        if parent_run == run_id {
+            return Ok(true);
+        }
+        if let Some(Interrupt::Child(interruption)) = &parent.interrupt
+            && interruption.run_id() == run_id
+        {
+            self.child_checkpoint(&parent, interruption, budget)
+                .await
+                .map_err(|reason| ClawError::ContextRecoveryRequired {
+                    trace_id: owner.trace_id.clone(),
+                    run_id: run_id.into(),
+                    reason,
+                })?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
     #[must_use]
     pub fn new(kernel: Arc<ExecutionKernel>, store: Arc<dyn CheckpointStore>) -> Self {
         let (events, _) = broadcast::channel(256);
@@ -450,7 +880,22 @@ impl GraphRunner {
             run_locks: Arc::new(Mutex::new(HashMap::new())),
             run_cancellations: Arc::new(Mutex::new(HashMap::new())),
             cancellation_slots: Arc::new(Semaphore::new(8)),
+            skills: Arc::new(Vec::new()),
+            media: None,
         }
+    }
+
+    pub(crate) fn with_skill_templates(
+        mut self,
+        skills: Arc<Vec<claw_api::SkillTemplate>>,
+    ) -> Self {
+        self.skills = skills;
+        self
+    }
+
+    pub(crate) fn with_media_store(mut self, media: Arc<crate::media::MediaStore>) -> Self {
+        self.media = Some(media);
+        self
     }
 
     #[must_use]
@@ -569,7 +1014,7 @@ impl GraphRunner {
                 Ok(waiting) => waiting,
                 Err(error) => return GraphOutcome::Failed(error.to_string()),
             };
-            let remaining = budget.remaining(phase);
+            let remaining = budget.remaining(BudgetPhase::Recovery);
             if remaining.is_zero() {
                 return GraphOutcome::Failed("task budget expired before admission".to_string());
             }
@@ -625,10 +1070,7 @@ impl GraphRunner {
         let cancellation = self
             .run_cancellation(&run_id, &budget, owner.as_ref())
             .await;
-        if owner
-            .as_ref()
-            .is_some_and(|owner| cancellation.owner.as_ref() != Some(owner))
-        {
+        if cancellation.owner.as_ref() != owner.as_ref() {
             return GraphOutcome::Failed("graph run owner does not match".to_string());
         }
         match cancellation.cancelled.lock() {
@@ -661,13 +1103,10 @@ impl GraphRunner {
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_err()
                 {
-                    return GraphOutcome::Interrupted(Interrupt::ExternalInput {
-                        prompt: if is_cancel {
-                            "cancellation registered; underlying work may still be running"
-                        } else {
-                            "this run is already in progress"
-                        }
-                        .to_string(),
+                    return GraphOutcome::Interrupted(Interrupt::Busy {
+                        scope: format!("graph_run:{run_id}"),
+                        limit: 1,
+                        active: 1,
                     });
                 }
                 if !is_cancel {
@@ -727,41 +1166,11 @@ impl GraphRunner {
                 waiting.work.take();
                 GraphOutcome::Failed(format!("graph worker failed: {error}"))
             }
-            None => GraphOutcome::Interrupted(Interrupt::ExternalInput {
-                prompt:
+            None => GraphOutcome::Interrupted(Interrupt::ContextRecovery {
+                reason:
                     "graph wait expired; work may still be running and the outcome is unconfirmed"
                         .to_string(),
             }),
-        }
-    }
-
-    /// Acquire the graph store's single operation slot. A cancel under load
-    /// can lose the slot to a concurrent write; the refusal is pre-mutation
-    /// (nothing happened), so the cancel path retries a bounded number of
-    /// times instead of surfacing a transient busy as a terminal failure
-    /// (2026-11-15 sse-1 root cause: "database_lock: 1/1" under the four-load
-    /// window, recorded verbatim in exp2-window-fix2's cancel observation).
-    /// Non-cancel commands keep the fail-fast refusal unchanged.
-    async fn acquire_operation_lock(
-        &self,
-        is_cancel: bool,
-    ) -> claw_api::Result<Option<std::fs::File>> {
-        const CANCEL_LOCK_RETRIES: u32 = 5;
-        const CANCEL_LOCK_RETRY_BACKOFF: std::time::Duration =
-            std::time::Duration::from_millis(100);
-        match self.store.lock_operation().await {
-            Ok(guard) => Ok(guard),
-            Err(error) if !is_cancel => Err(error),
-            Err(mut last) => {
-                for _ in 0..CANCEL_LOCK_RETRIES {
-                    tokio::time::sleep(CANCEL_LOCK_RETRY_BACKOFF).await;
-                    match self.store.lock_operation().await {
-                        Ok(guard) => return Ok(guard),
-                        Err(error) => last = error,
-                    }
-                }
-                Err(last)
-            }
         }
     }
 
@@ -778,10 +1187,10 @@ impl GraphRunner {
         cancel_slot: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> GraphOutcome {
         let is_cancel = matches!(&command, GraphCommand::Cancel { .. });
-        let operation = match self.acquire_operation_lock(is_cancel).await {
-            Ok(guard) => guard,
+        let execution = match self.store.lock_execution().await {
+            Ok(lock) => lock,
             Err(error) => {
-                return GraphOutcome::Failed(format!("graph operation lock failed: {error}"));
+                return GraphOutcome::Failed(format!("graph execution lock failed: {error}"));
             }
         };
         let run_lock = self.run_lock(&run_id).await;
@@ -789,7 +1198,7 @@ impl GraphRunner {
         let guard = Arc::new(GraphWriteGuard {
             run_id: run_id.clone(),
             work,
-            operation,
+            _execution: execution,
             _run_lock: run_lock,
             _run: run_guard,
             cancel_slot,
@@ -892,18 +1301,26 @@ impl GraphRunner {
             || existing.state.goal != *goal
             || !same_action(&existing.state.action, action)
             || existing.state.snapshot_fingerprint.as_deref() != snapshot
-            || owner.is_some_and(|owner| existing.owner.as_ref() != Some(owner))
+            || existing.owner.as_ref() != owner
         {
             return Some(GraphOutcome::Failed(format!(
                 "idempotency key collision for run '{run_id}'"
             )));
         }
+        if let Some(interrupt) = existing.missing_skill_plan_interrupt() {
+            return Some(GraphOutcome::Interrupted(interrupt));
+        }
+        if matches!(existing.interrupt, Some(Interrupt::Child(_)))
+            && existing.status == RunStatus::Waiting
+        {
+            return None;
+        }
         Some(match existing.status {
-            RunStatus::Waiting => {
-                GraphOutcome::Interrupted(existing.interrupt.unwrap_or(Interrupt::ExternalInput {
-                    prompt: "confirmation is required".to_string(),
-                }))
-            }
+            RunStatus::Waiting => GraphOutcome::Interrupted(existing.interrupt.unwrap_or(
+                Interrupt::ContextRecovery {
+                    reason: "original confirmation context is unavailable".to_string(),
+                },
+            )),
             RunStatus::Completed => match self.store.load_action(run_id, &action.id).await {
                 Ok(Some(record)) if record.phase == ToolActionPhase::Committed => {
                     GraphOutcome::Recovered(record.output.unwrap_or_default())
@@ -924,6 +1341,7 @@ impl GraphRunner {
                 Ok(Some(record)) => GraphOutcome::Failed(
                     record
                         .error
+                        .map(|error| error.to_string())
                         .unwrap_or_else(|| "tool execution failed".to_string()),
                 ),
                 Ok(None) => GraphOutcome::Failed("tool execution failed".to_string()),
@@ -946,8 +1364,8 @@ impl GraphRunner {
                     })
                 }
                 Err(error) => GraphOutcome::Failed(format!("durable action load failed: {error}")),
-                _ => GraphOutcome::Interrupted(Interrupt::ExternalInput {
-                    prompt: "the original run is still active or requires recovery".to_string(),
+                _ => GraphOutcome::Interrupted(Interrupt::ContextRecovery {
+                    reason: "the original run is still active or requires recovery".to_string(),
                 }),
             },
         })
@@ -1051,11 +1469,7 @@ impl GraphRunner {
                 Ok(Some(checkpoint)) if checkpoint.collected => {
                     GraphOutcome::Failed(format!("run '{run_id}' has been collected"))
                 }
-                Ok(Some(checkpoint))
-                    if owner
-                        .as_ref()
-                        .is_some_and(|owner| checkpoint.owner.as_ref() != Some(owner)) =>
-                {
+                Ok(Some(checkpoint)) if checkpoint.owner.as_ref() != owner.as_ref() => {
                     GraphOutcome::Failed("graph run owner does not match".to_string())
                 }
                 Ok(Some(checkpoint)) => {
@@ -1074,10 +1488,7 @@ impl GraphRunner {
                     Ok(None) => return GraphOutcome::Failed(format!("run '{run_id}' not found")),
                     Err(error) => return GraphOutcome::Failed(error.to_string()),
                 };
-                if owner
-                    .as_ref()
-                    .is_some_and(|owner| existing.owner.as_ref() != Some(owner))
-                {
+                if existing.owner.as_ref() != owner.as_ref() {
                     return GraphOutcome::Failed("graph run owner does not match".to_string());
                 }
                 match existing.status {
@@ -1143,6 +1554,48 @@ impl GraphRunner {
         }
     }
 
+    async fn fail_before_dispatch(
+        &self,
+        checkpoint: GraphCheckpoint,
+        error: ClawError,
+        guard: &Arc<GraphWriteGuard>,
+    ) -> GraphOutcome {
+        let action = &checkpoint.state.action;
+        let record = ToolActionRecord {
+            result_metadata: None,
+            run_id: checkpoint.run_id.clone(),
+            action_id: action.id.clone(),
+            tool_name: action.name.clone(),
+            idempotency_key: format!("{}:{}", checkpoint.run_id, action.id),
+            semantics: self
+                .kernel
+                .tool_semantics_for(&action.name, &action.arguments),
+            phase: ToolActionPhase::FailedBeforeEffect,
+            output: None,
+            error: Some(claw_api::ExecutionFailure::from_error(&error)),
+            updated_at: Utc::now(),
+            recovery: self
+                .kernel
+                .recovery_snapshot_for(&action.name, &action.arguments),
+        };
+        if let Err(persistence) = self
+            .store
+            .save_action_for_owner(&record, checkpoint.owner.as_ref(), Some(Arc::clone(guard)))
+            .await
+        {
+            return GraphOutcome::Failed(format!(
+                "before-dispatch failure persistence failed: {persistence}"
+            ));
+        }
+        match self
+            .persist_terminal(checkpoint, RunStatus::Failed, guard)
+            .await
+        {
+            Ok(()) => GraphOutcome::Failed(error.to_string()),
+            Err(persistence) => GraphOutcome::Failed(persistence),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn start(
         &self,
@@ -1170,19 +1623,25 @@ impl GraphRunner {
                 || existing.state.goal != goal
                 || !same_action(&existing.state.action, &action)
                 || existing.state.snapshot_fingerprint != snapshot_fingerprint
-                || owner
-                    .as_ref()
-                    .is_some_and(|owner| existing.owner.as_ref() != Some(owner))
+                || existing.owner.as_ref() != owner.as_ref()
             {
                 return GraphOutcome::Failed(format!(
                     "idempotency key collision for run '{run_id}'"
                 ));
             }
+            if let Some(interrupt) = existing.missing_skill_plan_interrupt() {
+                return GraphOutcome::Interrupted(interrupt);
+            }
             match existing.status {
                 RunStatus::Waiting => {
+                    if matches!(existing.interrupt, Some(Interrupt::Child(_))) {
+                        return self
+                            .resume(existing, false, budget, cancellation, guard)
+                            .await;
+                    }
                     return GraphOutcome::Interrupted(existing.interrupt.unwrap_or(
-                        Interrupt::ExternalInput {
-                            prompt: "confirmation is required".to_string(),
+                        Interrupt::ContextRecovery {
+                            reason: "original confirmation context is unavailable".to_string(),
                         },
                     ));
                 }
@@ -1215,6 +1674,7 @@ impl GraphRunner {
                         Ok(Some(record)) => GraphOutcome::Failed(
                             record
                                 .error
+                                .map(|error| error.to_string())
                                 .unwrap_or_else(|| "tool execution failed".into()),
                         ),
                         Ok(None) => GraphOutcome::Failed("tool execution failed".into()),
@@ -1261,6 +1721,7 @@ impl GraphRunner {
             current_node: NodeId::PrepareContext,
             sequence: 0,
             state: GraphState {
+                skill_plan: None,
                 goal,
                 action,
                 parent_namespace: Vec::new(),
@@ -1291,6 +1752,37 @@ impl GraphRunner {
         cancellation: &Arc<RunCancellation>,
         guard: &Arc<GraphWriteGuard>,
     ) -> GraphOutcome {
+        if let Some(interrupt) = checkpoint.missing_skill_plan_interrupt() {
+            return GraphOutcome::Interrupted(interrupt);
+        }
+        if let Some(
+            interrupt @ (Interrupt::ExternalInput { .. } | Interrupt::ContextRecovery { .. }),
+        ) = checkpoint.interrupt.clone()
+        {
+            return GraphOutcome::Interrupted(interrupt);
+        }
+        if let Some(Interrupt::Child(interruption)) = checkpoint.interrupt.clone() {
+            let child = match self
+                .child_checkpoint(&checkpoint, &interruption, budget)
+                .await
+            {
+                Ok(child) => child,
+                Err(reason) => {
+                    return GraphOutcome::Interrupted(Interrupt::ContextRecovery { reason });
+                }
+            };
+            if child.status != RunStatus::Completed {
+                return GraphOutcome::Interrupted(Interrupt::Child(interruption));
+            }
+            return Box::pin(self.advance(
+                checkpoint,
+                NodeId::ExecuteTool,
+                RunStatus::Running,
+                None,
+                (budget, cancellation, guard),
+            ))
+            .await;
+        }
         if checkpoint.status == RunStatus::Failed
             && let Ok(Some(action)) = self
                 .store
@@ -1315,10 +1807,24 @@ impl GraphRunner {
                 GraphOutcome::Failed("cannot resume a terminal run".to_string())
             };
         }
-        if checkpoint.current_node == NodeId::AwaitConfirmation && !approved {
+        let confirmation_requested = checkpoint.current_node == NodeId::AwaitConfirmation
+            && checkpoint.status == RunStatus::Waiting
+            && !checkpoint.state.confirmation_granted
+            && matches!(&checkpoint.interrupt, Some(Interrupt::Confirmation { tool_name, .. })
+                if tool_name == &checkpoint.state.action.name);
+        if (checkpoint.current_node == NodeId::AwaitConfirmation
+            || checkpoint.status == RunStatus::Waiting
+            || matches!(&checkpoint.interrupt, Some(Interrupt::Confirmation { .. })))
+            && !confirmation_requested
+        {
+            return GraphOutcome::Interrupted(Interrupt::ContextRecovery {
+                reason: "original confirmation contract is missing or inconsistent".into(),
+            });
+        }
+        if confirmation_requested && !approved {
             return GraphOutcome::Interrupted(checkpoint.interrupt.unwrap_or(
-                Interrupt::ExternalInput {
-                    prompt: "confirmation is required".to_string(),
+                Interrupt::ContextRecovery {
+                    reason: "original confirmation context is unavailable".to_string(),
                 },
             ));
         }
@@ -1330,6 +1836,26 @@ impl GraphRunner {
             {
                 Ok(Some(action)) if action.phase == ToolActionPhase::Committed => {
                     let output = action.output.clone().unwrap_or_default();
+                    if output.content.iter().any(|content| {
+                        matches!(
+                            content,
+                            claw_api::ToolContent::Media { .. }
+                                | claw_api::ToolContent::Binary { .. }
+                        )
+                    }) {
+                        let valid = match (&self.media, checkpoint.owner.as_ref()) {
+                            (Some(media), Some(owner)) => {
+                                media.verify_output(owner, &output).await.is_ok()
+                            }
+                            _ => false,
+                        };
+                        if !valid {
+                            return GraphOutcome::Interrupted(Interrupt::UncertainSideEffect {
+                                action_id: action.action_id,
+                                tool_name: action.tool_name,
+                            });
+                        }
+                    }
                     let potentially_effectful =
                         action.semantics.external_side_effect && !action.semantics.read_only;
                     let recovery = action.recovery.clone();
@@ -1405,7 +1931,8 @@ impl GraphRunner {
                         .await;
                 }
                 Ok(Some(action))
-                    if action.phase == ToolActionPhase::Prepared && !action.semantics.read_only =>
+                    if action.phase == ToolActionPhase::Prepared
+                        && !(action.semantics.read_only && action.semantics.idempotent) =>
                 {
                     let mut uncertain = action;
                     uncertain.phase = ToolActionPhase::Uncertain;
@@ -1447,7 +1974,7 @@ impl GraphRunner {
                         .get_tool(&checkpoint.state.action.name)
                         .is_some_and(|tool| {
                             let semantics = tool.semantics_for(&checkpoint.state.action.arguments);
-                            semantics.read_only
+                            semantics.read_only && semantics.idempotent
                         });
                     if !replayable {
                         return GraphOutcome::Interrupted(Interrupt::UncertainSideEffect {
@@ -1463,7 +1990,7 @@ impl GraphRunner {
         if let Err(error) = Self::check_existing_budget(&checkpoint, budget) {
             return GraphOutcome::Failed(error);
         }
-        checkpoint.state.confirmation_granted |= approved;
+        checkpoint.state.confirmation_granted |= approved && confirmation_requested;
         self.advance(
             checkpoint,
             NodeId::ExecuteTool,
@@ -1482,17 +2009,7 @@ impl GraphRunner {
             "legacy graph has no trusted parent budget; automatic replay is unavailable".to_string()
         })?;
         let current = budget.checkpoint().map_err(|error| error.to_string())?;
-        if current.deadline_utc > old.deadline_utc
-            || current.usage.provider_calls < old.usage.provider_calls
-            || current.usage.tool_calls < old.usage.tool_calls
-            || current.usage.tool_output_bytes < old.usage.tool_output_bytes
-            || current.usage.reflection_rounds < old.usage.reflection_rounds
-            || current.usage.compactions < old.usage.compactions
-            || current.usage.elapsed_ms < old.usage.elapsed_ms
-        {
-            return Err("resumed graph budget would increase available resources".to_string());
-        }
-        Ok(())
+        crate::session::validate_budget_advance(old, &current).map_err(|error| error.to_string())
     }
 
     async fn advance(
@@ -1504,6 +2021,30 @@ impl GraphRunner {
         run: (&TaskBudget, &Arc<RunCancellation>, &Arc<GraphWriteGuard>),
     ) -> GraphOutcome {
         let (budget, cancellation, guard) = run;
+        if node == NodeId::AuthorizeTool
+            && checkpoint.state.action.name == crate::skill_run::SKILL_RUN_TOOL
+            && checkpoint.state.skill_plan.is_none()
+        {
+            if checkpoint.graph_version < GRAPH_VERSION {
+                return GraphOutcome::Interrupted(Interrupt::UncertainSideEffect {
+                    action_id: checkpoint.state.action.id.clone(),
+                    tool_name: checkpoint.state.action.name.clone(),
+                });
+            }
+            let limit = match budget.checkpoint() {
+                Ok(saved) => saved.limits.max_item_bytes,
+                Err(error) => return GraphOutcome::Failed(error.to_string()),
+            };
+            let plan = match crate::skill_run::freeze_plan(
+                &self.skills,
+                &checkpoint.state.action.arguments,
+                limit,
+            ) {
+                Ok(plan) => plan,
+                Err(error) => return GraphOutcome::Failed(error.to_string()),
+            };
+            checkpoint.state.skill_plan = Some(Arc::new(plan));
+        }
         checkpoint.sequence += 1;
         checkpoint.current_node = node;
         checkpoint.status = status;
@@ -1519,21 +2060,34 @@ impl GraphRunner {
             committed: false,
             created_at: checkpoint.updated_at,
         };
-        if let Err(error) = self
-            .store
-            .save(&checkpoint, &step, Some(Arc::clone(guard)))
-            .await
-        {
-            return GraphOutcome::Failed(format!("durable checkpoint failed: {error}"));
+        // ExecuteTool's two original steps commit with Prepared before leaf I/O.
+        if node != NodeId::ExecuteTool {
+            if let Err(error) = self
+                .store
+                .save(&checkpoint, &step, Some(Arc::clone(guard)))
+                .await
+            {
+                return GraphOutcome::Failed(format!("durable checkpoint failed: {error}"));
+            }
+            self.emit(&checkpoint);
         }
-        self.emit(&checkpoint);
 
         match node {
             NodeId::AuthorizeTool => {
-                let decision = self.kernel.policy_decision(
-                    &checkpoint.state.action.name,
-                    &checkpoint.state.action.arguments,
-                );
+                let prepared = match self
+                    .kernel
+                    .prepare_tool(
+                        &request_for_checkpoint(&checkpoint),
+                        Some(&checkpoint.run_id),
+                    )
+                    .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(error) => return self.fail_before_dispatch(checkpoint, error, guard).await,
+                };
+                let decision = self
+                    .kernel
+                    .selected_policy_decision(&prepared, &checkpoint.state.action.arguments);
                 match decision {
                     PolicyDecision::Confirm { reason } => {
                         let interrupt = Interrupt::Confirmation {
@@ -1555,14 +2109,13 @@ impl GraphRunner {
                             .kernel
                             .dispatch_with_budget(request, budget.clone())
                             .await;
-                        let outcome = GraphOutcome::Failed(result.error.unwrap_or(reason));
-                        if let Err(error) = self
-                            .persist_terminal(checkpoint, RunStatus::Failed, guard)
-                            .await
-                        {
-                            return GraphOutcome::Failed(error);
-                        }
-                        return outcome;
+                        let error = ClawError::PermissionDenied(
+                            result
+                                .error
+                                .map(|error| error.to_string())
+                                .unwrap_or(reason),
+                        );
+                        return self.fail_before_dispatch(checkpoint, error, guard).await;
                     }
                     PolicyDecision::Allow => {}
                 }
@@ -1576,24 +2129,76 @@ impl GraphRunner {
                 .await
             }
             NodeId::AwaitConfirmation => GraphOutcome::Interrupted(checkpoint.interrupt.unwrap_or(
-                Interrupt::ExternalInput {
-                    prompt: "confirmation is required".to_string(),
+                Interrupt::ContextRecovery {
+                    reason: "original confirmation context is unavailable".to_string(),
                 },
             )),
             NodeId::ExecuteTool => {
-                let semantics = self
-                    .kernel
-                    .get_tool(&checkpoint.state.action.name)
-                    .map_or_else(ToolSemantics::default, |tool| {
-                        tool.semantics_for(&checkpoint.state.action.arguments)
-                    });
-                let Some(recovery) = self.kernel.recovery_snapshot_for(
-                    &checkpoint.state.action.name,
-                    &checkpoint.state.action.arguments,
-                ) else {
-                    return GraphOutcome::Failed("tool disappeared from the registry".to_string());
+                let setup = async {
+                    if let Some(interrupt) = checkpoint.missing_skill_plan_interrupt() {
+                        return Err(GraphOutcome::Interrupted(interrupt));
+                    }
+                    let plan_bytes = if let Some(plan) = &checkpoint.state.skill_plan {
+                        let size = budget
+                            .checkpoint()
+                            .map_err(|error| error.to_string())
+                            .and_then(|saved| {
+                                plan.verify(
+                                    &checkpoint.state.action.arguments,
+                                    saved.limits.max_item_bytes,
+                                )
+                                .map_err(|error| error.to_string())
+                            })
+                            .map_err(GraphOutcome::Failed)?;
+                        Some(
+                            budget
+                                .reserve_bytes(size)
+                                .map_err(|error| GraphOutcome::Failed(error.to_string()))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let prepared = self
+                        .kernel
+                        .prepare_tool(
+                            &request_for_checkpoint(&checkpoint),
+                            Some(&checkpoint.run_id),
+                        )
+                        .await
+                        .map_err(|error| GraphOutcome::Failed(error.to_string()))?;
+                    let recovery = self
+                        .kernel
+                        .recovery_snapshot_for(
+                            &checkpoint.state.action.name,
+                            &checkpoint.state.action.arguments,
+                        )
+                        .ok_or_else(|| {
+                            GraphOutcome::Failed("tool disappeared from the registry".to_string())
+                        })?;
+                    Ok((plan_bytes, prepared, recovery))
+                }
+                .await;
+                let (_plan_bytes, prepared, recovery) = match setup {
+                    Ok(setup) => setup,
+                    Err(outcome) => {
+                        if let Err(error) = self
+                            .store
+                            .save(&checkpoint, &step, Some(Arc::clone(guard)))
+                            .await
+                        {
+                            return GraphOutcome::Failed(format!(
+                                "durable checkpoint failed: {error}"
+                            ));
+                        }
+                        self.emit(&checkpoint);
+                        return outcome;
+                    }
                 };
+                let semantics = prepared
+                    .tool()
+                    .semantics_for(&checkpoint.state.action.arguments);
                 let mut action_record = ToolActionRecord {
+                    result_metadata: None,
                     run_id: checkpoint.run_id.clone(),
                     action_id: checkpoint.state.action.id.clone(),
                     tool_name: checkpoint.state.action.name.clone(),
@@ -1614,8 +2219,8 @@ impl GraphRunner {
                 // an uncertain side effect.
                 let mut permit = match self
                     .kernel
-                    .acquire_tool_permit_for(
-                        &checkpoint.state.action.name,
+                    .acquire_selected_tool_permit(
+                        prepared,
                         &checkpoint.state.action.arguments,
                         budget,
                     )
@@ -1623,33 +2228,38 @@ impl GraphRunner {
                 {
                     Ok(permit) => permit,
                     Err(error) => {
-                        return GraphOutcome::Failed(error.to_string());
+                        if let Err(error) = self
+                            .store
+                            .save(&checkpoint, &step, Some(Arc::clone(guard)))
+                            .await
+                        {
+                            return GraphOutcome::Failed(format!(
+                                "durable checkpoint failed: {error}"
+                            ));
+                        }
+                        self.emit(&checkpoint);
+                        return self.fail_before_dispatch(checkpoint, error, guard).await;
                     }
                 };
                 permit.expect_recovery(recovery.clone());
+                let previous = checkpoint.clone();
                 if let Err(error) = self
-                    .persist_budget_for_action(&mut checkpoint, budget, guard)
+                    .persist_budget_for_action(
+                        &mut checkpoint,
+                        budget,
+                        guard,
+                        Some(&action_record),
+                        Some((&previous, &step)),
+                    )
                     .await
                 {
                     return GraphOutcome::Failed(error);
                 }
-                if let Err(error) = self
-                    .store
-                    .save_action_for_owner(
-                        &action_record,
-                        checkpoint.owner.as_ref(),
-                        Some(Arc::clone(guard)),
-                    )
-                    .await
-                {
-                    return GraphOutcome::Failed(format!(
-                        "durable action checkpoint failed: {error}"
-                    ));
-                }
+                self.emit(&previous);
                 let request = request_for_checkpoint(&checkpoint);
                 let recovery_request = request.clone();
                 let recovery_run_id = checkpoint.run_id.clone();
-                let result = self
+                let mut result = self
                     .kernel
                     .dispatch_with_permit(
                         request,
@@ -1659,8 +2269,58 @@ impl GraphRunner {
                         (Arc::clone(cancellation), recovery_run_id.clone()),
                     )
                     .await;
+                if result.output.content.iter().any(|content| {
+                    matches!(
+                        content,
+                        claw_api::ToolContent::Binary { .. } | claw_api::ToolContent::Media { .. }
+                    )
+                }) {
+                    let Some(media) = &self.media else {
+                        return GraphOutcome::Interrupted(Interrupt::UncertainSideEffect {
+                            action_id: action_record.action_id,
+                            tool_name: action_record.tool_name,
+                        });
+                    };
+                    let Some(owner) = checkpoint.owner.as_ref() else {
+                        return GraphOutcome::Interrupted(Interrupt::UncertainSideEffect {
+                            action_id: action_record.action_id,
+                            tool_name: action_record.tool_name,
+                        });
+                    };
+                    if budget.is_cancelled() {
+                        result.output = claw_api::ToolOutput::default();
+                    } else {
+                        match media
+                            .normalize(
+                                owner,
+                                &action_record,
+                                std::mem::take(&mut result.output),
+                                Arc::clone(guard),
+                            )
+                            .await
+                        {
+                            Ok(output) => result.output = output,
+                            Err(_) => {
+                                return GraphOutcome::Interrupted(Interrupt::UncertainSideEffect {
+                                    action_id: action_record.action_id,
+                                    tool_name: action_record.tool_name,
+                                });
+                            }
+                        }
+                    }
+                }
+                if budget.is_cancelled() && result.state == ExecutionState::Succeeded {
+                    result.state = if action_record.semantics.external_side_effect
+                        && !action_record.semantics.read_only
+                    {
+                        ExecutionState::Failed
+                    } else {
+                        ExecutionState::Cancelled
+                    };
+                    result.error = Some("run cancelled while persisting the tool result".into());
+                }
                 if let Err(error) = self
-                    .persist_budget_for_action(&mut checkpoint, budget, guard)
+                    .persist_budget_for_action(&mut checkpoint, budget, guard, None, None)
                     .await
                 {
                     if action_record.semantics.external_side_effect
@@ -1672,6 +2332,60 @@ impl GraphRunner {
                         });
                     }
                     return GraphOutcome::Failed(error);
+                }
+                if let Some(interruption) = result
+                    .error
+                    .as_ref()
+                    .and_then(|error| error.interruption.as_deref().cloned())
+                    && checkpoint.state.action.name == crate::skill_run::SKILL_RUN_TOOL
+                    && self
+                        .kernel
+                        .tool_registration_source(&checkpoint.state.action.name)
+                        == Some("builtin")
+                {
+                    if let Err(error) = self
+                        .child_checkpoint(&checkpoint, &interruption, budget)
+                        .await
+                    {
+                        return GraphOutcome::Failed(error);
+                    }
+                    action_record.phase = ToolActionPhase::AwaitingChild;
+                    action_record.error = result.error.clone();
+                    action_record.updated_at = Utc::now();
+                    if let Err(error) = self
+                        .store
+                        .save_action_for_owner(
+                            &action_record,
+                            checkpoint.owner.as_ref(),
+                            Some(Arc::clone(guard)),
+                        )
+                        .await
+                    {
+                        return GraphOutcome::Failed(format!(
+                            "durable child boundary failed: {error}"
+                        ));
+                    }
+                    // The dispatcher ended; the child retains its own unresolved effect.
+                    if action_record.semantics.external_side_effect
+                        && !action_record.semantics.read_only
+                        && let Err(error) = self.kernel.release_reconciled_resource(
+                            &recovery_run_id,
+                            &request_for_checkpoint(&checkpoint),
+                            &recovery,
+                        )
+                    {
+                        return GraphOutcome::Failed(format!(
+                            "skill dispatcher settlement failed: {error}"
+                        ));
+                    }
+                    return Box::pin(self.advance(
+                        checkpoint,
+                        NodeId::AwaitConfirmation,
+                        RunStatus::Waiting,
+                        Some(Interrupt::Child(interruption)),
+                        (budget, cancellation, guard),
+                    ))
+                    .await;
                 }
                 let potentially_effectful = action_record.semantics.external_side_effect
                     && !action_record.semantics.read_only;
@@ -1698,12 +2412,14 @@ impl GraphRunner {
                         result
                             .error
                             .clone()
+                            .map(|error| error.to_string())
                             .unwrap_or_else(|| result.output_summary.clone()),
                     ),
                 };
                 action_record.updated_at = Utc::now();
                 action_record.output = Some(result.output.clone());
                 action_record.error = result.error.clone();
+                action_record.result_metadata = Some(ToolResultMetadata::from(&result));
                 // Idempotency permits a deliberate retry after reconciliation;
                 // it does not prove that a failed dispatch produced no effect.
                 // Any non-read-only external action must therefore remain
@@ -1797,6 +2513,8 @@ impl GraphRunner {
         checkpoint: &mut GraphCheckpoint,
         budget: &TaskBudget,
         guard: &Arc<GraphWriteGuard>,
+        prepared: Option<&ToolActionRecord>,
+        previous: Option<(&GraphCheckpoint, &GraphStep)>,
     ) -> Result<(), String> {
         checkpoint.state.budget = Some(budget.checkpoint().map_err(|error| error.to_string())?);
         checkpoint.sequence += 1;
@@ -1811,10 +2529,25 @@ impl GraphRunner {
             committed: false,
             created_at: checkpoint.updated_at,
         };
-        self.store
-            .save(checkpoint, &step, Some(Arc::clone(guard)))
-            .await
-            .map_err(|error| format!("durable budget checkpoint failed: {error}"))
+        let result = match prepared {
+            Some(action) => {
+                self.store
+                    .save_prepared_action(
+                        checkpoint,
+                        &step,
+                        action,
+                        previous,
+                        Some(Arc::clone(guard)),
+                    )
+                    .await
+            }
+            None => {
+                self.store
+                    .save(checkpoint, &step, Some(Arc::clone(guard)))
+                    .await
+            }
+        };
+        result.map_err(|error| format!("durable budget checkpoint failed: {error}"))
     }
 
     async fn reconcile_action(
@@ -1855,7 +2588,7 @@ impl GraphRunner {
                 break;
             }
             if self
-                .persist_budget_for_action(&mut checkpoint, budget, guard)
+                .persist_budget_for_action(&mut checkpoint, budget, guard, None, None)
                 .await
                 .is_err()
             {
@@ -1866,13 +2599,45 @@ impl GraphRunner {
                 .query_original_action(&recovery_run_id, &request, &recovery, budget)
                 .await
             {
-                Ok(ToolActionQuery::Finished { output, .. }) if !output.is_error => {
-                    let output = output.text_projection();
-                    if budget.charge_output(output.len()).is_err() {
+                Ok(ToolActionQuery::Finished { mut output, .. }) if !output.is_error => {
+                    let saved = match budget.checkpoint() {
+                        Ok(saved) => saved,
+                        Err(_) => return uncertain(),
+                    };
+                    let bytes = match claw_api::budget::serialized_json_size(
+                        &output,
+                        saved.limits.max_item_bytes,
+                    ) {
+                        Ok(bytes) => bytes,
+                        Err(_) => return uncertain(),
+                    };
+                    if budget.charge_output(bytes).is_err() {
                         return uncertain();
                     }
+                    if output.content.iter().any(|content| {
+                        matches!(
+                            content,
+                            claw_api::ToolContent::Binary { .. }
+                                | claw_api::ToolContent::Media { .. }
+                        )
+                    }) {
+                        let (Some(media), Some(owner)) = (&self.media, checkpoint.owner.as_ref())
+                        else {
+                            return uncertain();
+                        };
+                        if budget.is_cancelled() {
+                            return uncertain();
+                        }
+                        output = match media
+                            .normalize(owner, &action, output, Arc::clone(guard))
+                            .await
+                        {
+                            Ok(output) => output,
+                            Err(_) => return uncertain(),
+                        };
+                    }
                     if self
-                        .persist_budget_for_action(&mut checkpoint, budget, guard)
+                        .persist_budget_for_action(&mut checkpoint, budget, guard, None, None)
                         .await
                         .is_err()
                     {
@@ -1970,6 +2735,134 @@ impl GraphRunner {
 
 #[cfg(test)]
 mod tests {
+    struct UnfrozenSkillTool(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl claw_api::Tool for UnfrozenSkillTool {
+        fn recovery_capabilities_for(
+            &self,
+            _: &serde_json::Value,
+        ) -> claw_api::ToolRecoveryCapabilities {
+            claw_api::ToolRecoveryCapabilities {
+                local_work: claw_api::ToolLocalWorkLifetime::FutureOwnsWork,
+                completion: claw_api::ToolCompletionEvidence::ExecutionFinished,
+                ..Default::default()
+            }
+        }
+        fn name(&self) -> &str {
+            crate::skill_run::SKILL_RUN_TOOL
+        }
+        fn description(&self) -> &str {
+            "Detect forbidden dispatch of an unknown legacy plan"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        fn semantics(&self) -> claw_api::ToolSemantics {
+            claw_api::ToolSemantics {
+                read_only: true,
+                idempotent: true,
+                destructive: false,
+                external_side_effect: false,
+                safety_action: false,
+            }
+        }
+        async fn execute(&self, _: serde_json::Value) -> claw_api::Result<String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("executed".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_skill_without_frozen_plan_never_rebuilds_or_dispatches() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = ToolRegistry::with_tools(vec![Arc::new(UnfrozenSkillTool(calls.clone()))]);
+        let store = Arc::new(MemoryCheckpointStore::default());
+        let template: claw_api::SkillTemplate = serde_json::from_value(serde_json::json!({
+            "id":"legacy", "description":"new template", "prompt":"new plan",
+            "source":"/tmp/legacy/SKILL.md", "fingerprint":"new-template",
+            "input_schema":{"type":"object","properties":{}}, "allowed_tools":["leaf"],
+            "execution":{"steps":[{"action":"leaf","args":{}}]}
+        }))
+        .unwrap();
+        let runner = GraphRunner::new(
+            Arc::new(ExecutionKernel::new(registry, PolicyGate::default())),
+            store.clone(),
+        )
+        .with_skill_templates(Arc::new(vec![template]));
+        let budget = TaskBudget::new(ResourceLimits::default(), std::time::Instant::now()).unwrap();
+        let action = Action::new(
+            "legacy-action",
+            ActionKind::Custom(crate::skill_run::SKILL_RUN_TOOL.into()),
+            crate::skill_run::SKILL_RUN_TOOL,
+            serde_json::json!({"invocations":[{"skill":"legacy","arguments":{}}]}),
+        );
+        let checkpoint = GraphCheckpoint {
+            graph_version: 1,
+            run_id: "legacy-run".into(),
+            thread_id: "legacy-thread".into(),
+            status: RunStatus::Running,
+            current_node: NodeId::AuthorizeTool,
+            sequence: 1,
+            state: GraphState {
+                goal: "legacy skill".into(),
+                action: action.clone(),
+                parent_namespace: vec![],
+                confirmation_granted: false,
+                snapshot_fingerprint: None,
+                budget: Some(budget.checkpoint().unwrap()),
+                skill_plan: None,
+            },
+            interrupt: None,
+            updated_at: Utc::now(),
+            owner: None,
+            collected: false,
+        };
+        let step = GraphStep {
+            run_id: checkpoint.run_id.clone(),
+            sequence: 1,
+            node: NodeId::AuthorizeTool,
+            status: RunStatus::Running,
+            action_id: action.id.clone(),
+            idempotency_key: "legacy-run:legacy-action".into(),
+            committed: false,
+            created_at: Utc::now(),
+        };
+        store.save(&checkpoint, &step, None).await.unwrap();
+        for command in [
+            GraphCommand::Start {
+                run_id: "legacy-run".into(),
+                thread_id: "legacy-thread".into(),
+                goal: "legacy skill".into(),
+                action,
+            },
+            GraphCommand::Resume {
+                run_id: "legacy-run".into(),
+                approved: true,
+            },
+        ] {
+            let outcome = runner.command_with_budget(command, budget.clone()).await;
+            assert!(
+                matches!(
+                    outcome,
+                    GraphOutcome::Interrupted(Interrupt::UncertainSideEffect { .. })
+                ),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            store
+                .load("legacy-run")
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                .skill_plan
+                .is_none()
+        );
+    }
+
     use super::*;
     use async_trait::async_trait;
     use claw_api::{
@@ -2210,6 +3103,292 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_confirmation_cannot_be_replaced_by_an_approval_boolean() {
+        for mismatch in [
+            "wrong-node",
+            "missing",
+            "wrong-tool",
+            "wrong-status",
+            "already-granted",
+            "missing-node",
+        ] {
+            let (runner, store) = runner();
+            let budget =
+                TaskBudget::new(ResourceLimits::default(), std::time::Instant::now()).unwrap();
+            let run_id = "missing-original-confirmation";
+            let first = runner
+                .command_with_budget(
+                    GraphCommand::Start {
+                        run_id: run_id.into(),
+                        thread_id: "original-thread".into(),
+                        goal: "original goal".into(),
+                        action: Action::new(
+                            "original-action",
+                            ActionKind::Custom("confirm".into()),
+                            "confirm",
+                            serde_json::json!({}),
+                        ),
+                    },
+                    budget.clone(),
+                )
+                .await;
+            assert!(matches!(
+                first,
+                GraphOutcome::Interrupted(Interrupt::Confirmation { .. })
+            ));
+            let mut checkpoint = store.load(run_id).await.unwrap().unwrap();
+            match mismatch {
+                "wrong-node" => checkpoint.current_node = NodeId::AuthorizeTool,
+                "missing" => checkpoint.interrupt = None,
+                "wrong-tool" => {
+                    checkpoint.interrupt = Some(Interrupt::Confirmation {
+                        tool_name: "another-tool".into(),
+                        reason: "original".into(),
+                    })
+                }
+                "wrong-status" => checkpoint.status = RunStatus::Running,
+                "already-granted" => checkpoint.state.confirmation_granted = true,
+                "missing-node" => {
+                    checkpoint.interrupt = None;
+                    checkpoint.current_node = NodeId::PrepareContext;
+                }
+                _ => unreachable!(),
+            }
+            let before = checkpoint.clone();
+            store
+                .checkpoints
+                .lock()
+                .await
+                .insert(run_id.into(), checkpoint);
+            let mut events = runner.subscribe();
+            let reply = runner
+                .command_with_budget(
+                    GraphCommand::Resume {
+                        run_id: run_id.into(),
+                        approved: true,
+                    },
+                    budget,
+                )
+                .await;
+            let persisted = store.load(run_id).await.unwrap().unwrap();
+            assert!(
+                store
+                    .load_action(run_id, "original-action")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{mismatch}: approval without the original contract prepared or dispatched work: {reply:?}"
+            );
+            assert_eq!(persisted.sequence, before.sequence, "{mismatch}");
+            assert_eq!(persisted.status, before.status, "{mismatch}");
+            assert_eq!(
+                persisted.state.confirmation_granted, before.state.confirmation_granted,
+                "{mismatch}"
+            );
+            assert_eq!(persisted.state.budget, before.state.budget, "{mismatch}");
+            assert!(
+                matches!(
+                    reply,
+                    GraphOutcome::Interrupted(Interrupt::ContextRecovery { .. })
+                ),
+                "{mismatch}: {reply:?}"
+            );
+            assert!(
+                matches!(
+                    events.try_recv(),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                ),
+                "{mismatch}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn frozen_child_control_rejects_payload_identity_mismatch() {
+        let (runner, store) = runner();
+        let budget = TaskBudget::new(ResourceLimits::default(), std::time::Instant::now()).unwrap();
+        let owner = GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "request-thread".into(),
+            request_id: "original-request".into(),
+            trace_id: "original-trace".into(),
+        };
+        let template: claw_api::SkillTemplate = serde_json::from_value(serde_json::json!({
+            "id":"boundary", "description":"original skill", "prompt":"original plan",
+            "source":"/tmp/boundary/SKILL.md", "fingerprint":"original-template",
+            "input_schema":{"type":"object","properties":{}}, "allowed_tools":["confirm"],
+            "execution":{"steps":[{"action":"confirm","args":{}}]}
+        }))
+        .unwrap();
+        let arguments = serde_json::json!({"invocations":[{"skill":"boundary","arguments":{}}]});
+        let plan = crate::skill_run::freeze_plan(
+            &[template],
+            &arguments,
+            budget.checkpoint().unwrap().limits.max_item_bytes,
+        )
+        .unwrap();
+        let mut parent = GraphCheckpoint {
+            graph_version: GRAPH_VERSION,
+            run_id: "parent-run".into(),
+            thread_id: "original-thread".into(),
+            status: RunStatus::Waiting,
+            current_node: NodeId::ExecuteTool,
+            sequence: 1,
+            state: GraphState {
+                goal: "original goal".into(),
+                action: Action::new(
+                    "outer-action",
+                    ActionKind::Custom(crate::skill_run::SKILL_RUN_TOOL.into()),
+                    crate::skill_run::SKILL_RUN_TOOL,
+                    arguments,
+                ),
+                parent_namespace: vec![],
+                confirmation_granted: false,
+                snapshot_fingerprint: Some("original-snapshot".into()),
+                budget: Some(budget.checkpoint().unwrap()),
+                skill_plan: Some(Arc::new(plan)),
+            },
+            interrupt: None,
+            updated_at: Utc::now(),
+            owner: Some(owner.clone()),
+            collected: false,
+        };
+        let action_id = parent
+            .state
+            .skill_plan
+            .as_ref()
+            .unwrap()
+            .child_action_id(
+                &parent.run_id,
+                &parent.state.action.id,
+                0,
+                0,
+                budget.checkpoint().unwrap().limits.max_item_bytes,
+            )
+            .unwrap();
+        let child_run_id = format!("agent:{}:tool:{action_id}", owner.trace_id);
+        let first = runner
+            .command_with_owner_and_budget(
+                GraphCommand::StartWithSnapshot {
+                    run_id: child_run_id.clone(),
+                    thread_id: parent.thread_id.clone(),
+                    goal: "original child".into(),
+                    action: Action::new(
+                        action_id.clone(),
+                        ActionKind::Custom("confirm".into()),
+                        "confirm",
+                        serde_json::json!({}),
+                    ),
+                    snapshot_fingerprint: "original-snapshot".into(),
+                },
+                Some(owner.clone()),
+                budget.clone(),
+            )
+            .await;
+        let GraphOutcome::Interrupted(Interrupt::Confirmation { tool_name, reason }) = first else {
+            panic!("expected an original child confirmation: {first:?}")
+        };
+        let interruption = claw_api::ToolInterruption::Confirmation {
+            trace_id: owner.trace_id.clone(),
+            run_id: child_run_id.clone(),
+            tool_name,
+            reason,
+        };
+        parent.interrupt = Some(Interrupt::Child(interruption.clone()));
+        store
+            .checkpoints
+            .lock()
+            .await
+            .insert(parent.run_id.clone(), parent.clone());
+        let original = store.load(&child_run_id).await.unwrap().unwrap();
+        assert!(
+            runner
+                .child_checkpoint(&parent, &interruption, &budget)
+                .await
+                .is_ok()
+        );
+        for mismatch in [
+            "action_id",
+            "run_id",
+            "thread_id",
+            "tool",
+            "owner",
+            "snapshot",
+            "arguments",
+        ] {
+            let mut child = original.clone();
+            match mismatch {
+                "action_id" => child.state.action.id = "different-action".into(),
+                "run_id" => child.run_id = "different-run".into(),
+                "thread_id" => child.thread_id = "different-thread".into(),
+                "tool" => child.state.action.name = "different-tool".into(),
+                "owner" => child.owner = None,
+                "snapshot" => child.state.snapshot_fingerprint = None,
+                "arguments" => child.state.action.arguments = serde_json::json!({"changed": true}),
+                _ => unreachable!(),
+            }
+            store
+                .checkpoints
+                .lock()
+                .await
+                .insert(child_run_id.clone(), child);
+            assert!(
+                runner
+                    .child_checkpoint(&parent, &interruption, &budget)
+                    .await
+                    .is_err(),
+                "{mismatch}"
+            );
+            let reply = runner
+                .command_with_owner_and_budget(
+                    GraphCommand::Resume {
+                        run_id: parent.run_id.clone(),
+                        approved: true,
+                    },
+                    Some(owner.clone()),
+                    budget.clone(),
+                )
+                .await;
+            assert!(
+                matches!(
+                    reply,
+                    GraphOutcome::Interrupted(Interrupt::ContextRecovery { .. })
+                ),
+                "{mismatch}: {reply:?}"
+            );
+            let retained = store.load(&parent.run_id).await.unwrap().unwrap();
+            assert_eq!(retained.sequence, parent.sequence);
+            assert_eq!(retained.state.budget, parent.state.budget);
+            assert!(
+                store
+                    .load_action(&child_run_id, &action_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                store
+                    .load_action(&parent.run_id, &parent.state.action.id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!budget.is_cancelled());
+        }
+        store
+            .checkpoints
+            .lock()
+            .await
+            .insert(child_run_id, original);
+        assert!(
+            runner
+                .child_checkpoint(&parent, &interruption, &budget)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
     async fn different_runs_in_same_thread_share_tool_execution_identity() {
         let trace_ids = Arc::new(Mutex::new(Vec::new()));
         let mut registry = ToolRegistry::new();
@@ -2417,6 +3596,7 @@ mod tests {
                 step: &GraphStep,
                 guard: Option<Arc<GraphWriteGuard>>,
             ) -> claw_api::Result<()> {
+                let _operation = self.lock_operation().await?;
                 self.inner.save(checkpoint, step, guard).await
             }
 
@@ -2430,6 +3610,7 @@ mod tests {
                 reason: &str,
                 guard: Option<Arc<GraphWriteGuard>>,
             ) -> claw_api::Result<Option<GraphCheckpoint>> {
+                let _operation = self.lock_operation().await?;
                 assert!(
                     guard
                         .as_ref()
@@ -2647,7 +3828,7 @@ mod tests {
         ));
         assert!(matches!(
             runner.command(command()).await,
-            GraphOutcome::Recovered(ref output) if output == "1"
+            GraphOutcome::Recovered(ref output) if output == &claw_api::ToolOutput::text("1")
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
@@ -2727,6 +3908,7 @@ mod tests {
             current_node: NodeId::ExecuteTool,
             sequence: 1,
             state: GraphState {
+                skill_plan: None,
                 goal: "count once".to_string(),
                 action: action.clone(),
                 parent_namespace: Vec::new(),
@@ -2758,6 +3940,7 @@ mod tests {
             .unwrap();
         store
             .save_action(&ToolActionRecord {
+                result_metadata: None,
                 run_id: checkpoint.run_id.clone(),
                 action_id: action.id.clone(),
                 tool_name: action.name.clone(),
@@ -2818,6 +4001,7 @@ mod tests {
             current_node: NodeId::Complete,
             sequence: 2,
             state: GraphState {
+                skill_plan: None,
                 goal: "recover an older uncertain checkpoint".to_string(),
                 action: action.clone(),
                 parent_namespace: Vec::new(),
@@ -2849,6 +4033,7 @@ mod tests {
             .unwrap();
         store
             .save_action(&ToolActionRecord {
+                result_metadata: None,
                 run_id: checkpoint.run_id.clone(),
                 action_id: action.id.clone(),
                 tool_name: action.name.clone(),
@@ -2856,7 +4041,7 @@ mod tests {
                 semantics: ToolSemantics::default(),
                 phase: ToolActionPhase::Uncertain,
                 output: None,
-                error: Some("older runtime marked the graph failed".to_string()),
+                error: Some("older runtime marked the graph failed".into()),
                 updated_at: now,
                 recovery: None,
             })
@@ -3092,6 +4277,7 @@ mod tests {
             current_node: NodeId::ExecuteTool,
             sequence: 1,
             state: GraphState {
+                skill_plan: None,
                 goal: "count once".to_string(),
                 action: action.clone(),
                 parent_namespace: Vec::new(),
@@ -3125,6 +4311,7 @@ mod tests {
         // The real record exists, but this store never exposes it.
         inner
             .save_action(&ToolActionRecord {
+                result_metadata: None,
                 run_id: checkpoint.run_id.clone(),
                 action_id: action.id.clone(),
                 tool_name: action.name.clone(),
@@ -3136,7 +4323,7 @@ mod tests {
                     ..ToolSemantics::default()
                 },
                 phase: ToolActionPhase::Committed,
-                output: Some("done".to_string()),
+                output: Some(claw_api::ToolOutput::text("done")),
                 error: None,
                 updated_at: now,
                 recovery: None,
@@ -3197,6 +4384,7 @@ mod tests {
             current_node: NodeId::ExecuteTool,
             sequence: 1,
             state: GraphState {
+                skill_plan: None,
                 goal: "confirm".to_string(),
                 action: action.clone(),
                 parent_namespace: Vec::new(),
@@ -3332,5 +4520,217 @@ mod tests {
             store.load("run-2").await.unwrap().unwrap().status,
             RunStatus::Cancelled
         );
+    }
+    #[tokio::test]
+    async fn owned_graph_control_requires_the_complete_original_owner() {
+        for command_kind in ["resume", "cancel", "start"] {
+            for mismatch in [
+                "namespace",
+                "thread_id",
+                "request_id",
+                "trace_id",
+                "missing",
+            ] {
+                let (runner, store) = runner();
+                let budget =
+                    TaskBudget::new(ResourceLimits::default(), std::time::Instant::now()).unwrap();
+                let owner = GraphOwner {
+                    namespace: "runtime".into(),
+                    thread_id: "original-thread".into(),
+                    request_id: "original-request".into(),
+                    trace_id: "original-trace".into(),
+                };
+                let run_id = "owned-confirmation";
+                let start = GraphCommand::Start {
+                    run_id: run_id.into(),
+                    thread_id: owner.thread_id.clone(),
+                    goal: "original goal".into(),
+                    action: Action::new(
+                        "original-action",
+                        ActionKind::Custom("confirm".into()),
+                        "confirm",
+                        serde_json::json!({}),
+                    ),
+                };
+                assert!(matches!(
+                    runner
+                        .command_with_owner_and_budget(
+                            start.clone(),
+                            Some(owner.clone()),
+                            budget.clone()
+                        )
+                        .await,
+                    GraphOutcome::Interrupted(Interrupt::Confirmation { .. })
+                ));
+                let before = store.load(run_id).await.unwrap().unwrap();
+                let mut supplied = owner.clone();
+                match mismatch {
+                    "namespace" => supplied.namespace = "other".into(),
+                    "thread_id" => supplied.thread_id = "other".into(),
+                    "request_id" => supplied.request_id = "other".into(),
+                    "trace_id" => supplied.trace_id = "other".into(),
+                    "missing" => {}
+                    _ => unreachable!(),
+                }
+                let supplied = (mismatch != "missing").then_some(supplied);
+                let command = match command_kind {
+                    "resume" => GraphCommand::Resume {
+                        run_id: run_id.into(),
+                        approved: true,
+                    },
+                    "cancel" => GraphCommand::Cancel {
+                        run_id: run_id.into(),
+                        reason: "forged".into(),
+                    },
+                    "start" => start,
+                    _ => unreachable!(),
+                };
+                let result = runner
+                    .command_with_owner_and_budget(command, supplied, budget.clone())
+                    .await;
+                let after = store.load(run_id).await.unwrap().unwrap();
+                assert!(
+                    matches!(result, GraphOutcome::Failed(_)),
+                    "{command_kind}/{mismatch}: {result:?}"
+                );
+                assert_eq!(after.sequence, before.sequence, "{command_kind}/{mismatch}");
+                assert_eq!(after.owner, Some(owner.clone()));
+                assert_eq!(after.status, RunStatus::Waiting);
+                assert!(!budget.is_cancelled());
+                assert!(
+                    store
+                        .load_action(run_id, "original-action")
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    matches!(
+                        runner
+                            .command_with_owner_and_budget(
+                                GraphCommand::Resume {
+                                    run_id: run_id.into(),
+                                    approved: true
+                                },
+                                Some(owner.clone()),
+                                budget.clone()
+                            )
+                            .await,
+                        GraphOutcome::Completed(_)
+                    ),
+                    "the original owner lost its ability to confirm"
+                );
+                let completed = store.load(run_id).await.unwrap().unwrap();
+                assert!(matches!(
+                    runner
+                        .command_with_owner_and_budget(
+                            GraphCommand::Resume {
+                                run_id: run_id.into(),
+                                approved: true
+                            },
+                            Some(owner),
+                            budget
+                        )
+                        .await,
+                    GraphOutcome::Failed(_)
+                ));
+                assert_eq!(
+                    store.load(run_id).await.unwrap().unwrap().sequence,
+                    completed.sequence
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_resume_rejects_changed_original_resource_limits() {
+        for dimension in [
+            "provider", "tools", "output", "item", "retained", "recovery",
+        ] {
+            let (runner, store) = runner();
+            let budget = TaskBudget::new(
+                ResourceLimits {
+                    run: claw_api::RunBudget {
+                        max_provider_calls: 1,
+                        max_tool_calls: 4,
+                        max_tool_output_bytes: 128 * 1024,
+                        ..ResourceLimits::default().run
+                    },
+                    max_item_bytes: 128 * 1024,
+                    max_retained_bytes: 1024 * 1024,
+                    ..ResourceLimits::default()
+                },
+                std::time::Instant::now(),
+            )
+            .unwrap();
+            let run_id = "frozen-budget-confirmation";
+            assert!(matches!(
+                runner
+                    .command_with_budget(
+                        GraphCommand::Start {
+                            run_id: run_id.into(),
+                            thread_id: "original-thread".into(),
+                            goal: "original".into(),
+                            action: Action::new(
+                                "original-action",
+                                ActionKind::Custom("confirm".into()),
+                                "confirm",
+                                serde_json::json!({})
+                            ),
+                        },
+                        budget.clone()
+                    )
+                    .await,
+                GraphOutcome::Interrupted(Interrupt::Confirmation { .. })
+            ));
+            let before = store.load(run_id).await.unwrap().unwrap();
+            let mut forged = before.state.budget.clone().unwrap();
+            match dimension {
+                "provider" => forged.limits.run.max_provider_calls += 1,
+                "tools" => forged.limits.run.max_tool_calls += 1,
+                "output" => forged.limits.run.max_tool_output_bytes += 1,
+                "item" => forged.limits.max_item_bytes += 1,
+                "retained" => forged.limits.max_retained_bytes += 1,
+                "recovery" => forged.limits.recovery_reserved_tools -= 1,
+                _ => unreachable!(),
+            }
+            let forged =
+                TaskBudget::from_checkpoint(forged, std::time::Instant::now(), Utc::now()).unwrap();
+            let result = runner
+                .command_with_budget(
+                    GraphCommand::Resume {
+                        run_id: run_id.into(),
+                        approved: true,
+                    },
+                    forged,
+                )
+                .await;
+            assert!(
+                matches!(result, GraphOutcome::Failed(_)),
+                "{dimension}: {result:?}"
+            );
+            let after = store.load(run_id).await.unwrap().unwrap();
+            assert_eq!(after.sequence, before.sequence);
+            assert!(!after.state.confirmation_granted);
+            assert!(
+                store
+                    .load_action(run_id, "original-action")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(matches!(
+                runner
+                    .command_with_budget(
+                        GraphCommand::Resume {
+                            run_id: run_id.into(),
+                            approved: true
+                        },
+                        budget
+                    )
+                    .await,
+                GraphOutcome::Completed(_)
+            ));
+        }
     }
 }

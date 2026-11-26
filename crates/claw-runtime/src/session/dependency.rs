@@ -5,6 +5,7 @@ use super::{
 use crate::GraphOwner;
 use claw_api::ClawError;
 use claw_api::budget::{BudgetCheckpoint, ResourceLimits, WorkReservation};
+use claw_api::storage_budget::WalWriteScope;
 use claw_api::storage_budget::{RequestWalTail, StorageClass, WalDatabase};
 use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome, ManagedWalReservation};
 use sqlx::{Connection, Sqlite, SqliteConnection, Transaction};
@@ -372,7 +373,14 @@ impl SessionManager {
             let mut request_bound = true;
             let guard = if recovery {
                 demands.retain(|demand| demand.class != StorageClass::MemoryWalRecovery);
-                match limiter.request_tail_status(trace_id).await? {
+                let tail = RequestWalTail {
+                    memory_bytes: limits.wal_transaction_growth_bytes,
+                    graph_bytes: 0,
+                };
+                match limiter
+                    .replenish_request_tail_and_wal(trace_id, tail, &demands)
+                    .await?
+                {
                     // The request's tail record already retired (a failed or
                     // cancelled terminal released it). Reserve the same
                     // single-transaction WAL growth ceiling on the shared
@@ -389,23 +397,11 @@ impl SessionManager {
                                 demand.bytes = limits.wal_transaction_growth_bytes;
                             }
                         }
-                        limiter.reserve(&fallback).await?
-                    }
-                    Some(available) => {
-                        let tail = RequestWalTail {
-                            memory_bytes: limits.wal_transaction_growth_bytes,
-                            graph_bytes: 0,
-                        };
-                        let top_up = RequestWalTail {
-                            memory_bytes: tail
-                                .memory_bytes
-                                .saturating_sub(available.remaining.memory_bytes),
-                            graph_bytes: 0,
-                        };
                         limiter
-                            .consume_request_tail_with_top_up(trace_id, tail, top_up, &demands)
+                            .reserve_wal_write(WalWriteScope::Independent, &fallback)
                             .await?
                     }
+                    Some(guard) => guard,
                 }
             } else {
                 for demand in &mut demands {
@@ -413,7 +409,14 @@ impl SessionManager {
                         demand.bytes = limits.wal_transaction_growth_bytes;
                     }
                 }
-                limiter.reserve_request_write(trace_id, &demands).await?
+                limiter
+                    .reserve_wal_write(
+                        WalWriteScope::Request {
+                            trace_id: trace_id.to_string(),
+                        },
+                        &demands,
+                    )
+                    .await?
             };
             let reservation = ManagedWalReservation::new(
                 guard,

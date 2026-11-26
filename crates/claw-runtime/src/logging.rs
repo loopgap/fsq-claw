@@ -9,9 +9,8 @@ use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use claw_api::storage_budget::{StorageClass, StorageDemand, StorageLimiter, StorageReservation};
 use claw_api::{ClawError, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError, sync_channel};
@@ -22,6 +21,10 @@ use std::time::{Duration, Instant};
 const FILE_PREFIX: &str = "claw-diagnostic-";
 const FILE_SUFFIX: &str = ".jsonl";
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+const LOG_READ_CHUNK_BYTES: usize = 8 * 1024;
+// Includes worst-case JSON escaping of the bounded message and identity fields.
+const MAX_LOG_LINE_BYTES: usize = 128 * 1024;
+const LOG_BATCH_RECORDS: usize = 16;
 const WORKER_TICK: Duration = Duration::from_millis(250);
 
 /// One structured, non-audit diagnostic record.
@@ -32,6 +35,10 @@ pub struct RuntimeLogEntry {
     pub target: String,
     pub message: String,
     pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 /// Runtime logging health and retention projection.
@@ -52,6 +59,8 @@ enum LogCommand {
         level: String,
         target: String,
         message: String,
+        run_id: Option<String>,
+        trace_id: Option<String>,
     },
     Flush(SyncSender<std::result::Result<(), String>>),
     Cleanup(SyncSender<std::result::Result<usize, String>>),
@@ -178,6 +187,18 @@ impl RuntimeLogManager {
     /// Queue a record without blocking the caller. Full queues are counted and
     /// dropped; request execution must never wait for diagnostic I/O.
     pub fn record(&self, level: &str, target: &str, message: &str) {
+        self.record_for_run(level, target, message, None, None);
+    }
+
+    /// Queue a bounded diagnostic record associated with its original run.
+    pub fn record_for_run(
+        &self,
+        level: &str,
+        target: &str,
+        message: &str,
+        run_id: Option<&str>,
+        trace_id: Option<&str>,
+    ) {
         if self.state.closed.load(Ordering::Acquire) {
             return;
         }
@@ -186,6 +207,8 @@ impl RuntimeLogManager {
             level: bounded_string(level, 32),
             target: bounded_string(target, 128),
             message: bounded_string(message, MAX_MESSAGE_BYTES),
+            run_id: run_id.map(|value| bounded_string(value, 128)),
+            trace_id: trace_id.map(|value| bounded_string(value, 128)),
         };
         match self.sender.try_send(command) {
             Ok(()) => {}
@@ -339,45 +362,93 @@ fn run_writer(
     let mut dirty = false;
     let mut pending_commits: Vec<Box<dyn StorageReservation>> = Vec::new();
     let mut pending_releases: Vec<Box<dyn StorageReservation>> = Vec::new();
+    let mut pending_command = None;
 
     loop {
         retry_log_commits(&mut pending_commits, &state);
         retry_log_releases(&mut pending_releases, &state);
-        match receiver.recv_timeout(WORKER_TICK) {
-            Ok(LogCommand::Record {
-                timestamp,
-                level,
-                target,
-                message,
-            }) => {
+        let command = pending_command
+            .take()
+            .map(Ok)
+            .unwrap_or_else(|| receiver.recv_timeout(WORKER_TICK));
+        match command {
+            Ok(command @ LogCommand::Record { timestamp, .. }) => {
                 let date = timestamp.date_naive();
-                let entry = RuntimeLogEntry {
-                    timestamp: timestamp.to_rfc3339(),
-                    level,
-                    target,
-                    message,
-                    file: file_name(date),
-                };
-                let bytes = match serde_json::to_vec(&entry) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        state.dropped_records.fetch_add(1, Ordering::Relaxed);
-                        set_last_error(&state, error.to_string());
-                        continue;
+                let mut command = command;
+                let deadline = Instant::now()
+                    + if limiter.is_some() {
+                        WORKER_TICK
+                    } else {
+                        Duration::ZERO
+                    };
+                let mut bytes = Vec::new();
+                let mut record_count = 0;
+                for index in 0..LOG_BATCH_RECORDS {
+                    let LogCommand::Record {
+                        timestamp,
+                        level,
+                        target,
+                        message,
+                        run_id,
+                        trace_id,
+                    } = command
+                    else {
+                        pending_command = Some(command);
+                        break;
+                    };
+                    let entry = RuntimeLogEntry {
+                        timestamp: timestamp.to_rfc3339(),
+                        level,
+                        target,
+                        message,
+                        file: file_name(date),
+                        run_id,
+                        trace_id,
+                    };
+                    match serde_json::to_vec(&entry) {
+                        Ok(record) => {
+                            bytes.extend_from_slice(&record);
+                            bytes.push(b'\n');
+                            record_count += 1;
+                        }
+                        Err(error) => {
+                            state.dropped_records.fetch_add(1, Ordering::Relaxed);
+                            set_last_error(&state, error.to_string());
+                        }
                     }
-                };
+                    if index + 1 == LOG_BATCH_RECORDS || bytes.len() >= MAX_LOG_LINE_BYTES {
+                        break;
+                    }
+                    // Bound batching by one tick; control commands and dates stay ordered.
+                    match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(next @ LogCommand::Record { timestamp, .. })
+                            if timestamp.date_naive() == date =>
+                        {
+                            command = next;
+                        }
+                        Ok(next) => {
+                            pending_command = Some(next);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if record_count == 0 {
+                    continue;
+                }
                 let mut reservation = match &limiter {
                     Some(limiter) => {
-                        let bytes = u64::try_from(bytes.len())
-                            .unwrap_or(u64::MAX)
-                            .saturating_add(1);
+                        let bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                         match limiter.reserve_blocking(&[StorageDemand {
                             class: StorageClass::LogsAndAudit,
                             bytes,
                         }]) {
                             Ok(reservation) => Some(reservation),
                             Err(error) => {
-                                state.dropped_records.fetch_add(1, Ordering::Relaxed);
+                                state
+                                    .dropped_records
+                                    .fetch_add(record_count, Ordering::Relaxed);
                                 set_last_error(&state, error.to_string());
                                 continue;
                             }
@@ -397,7 +468,9 @@ fn run_writer(
                         Err(error) => {
                             set_last_error(&state, error.to_string());
                             current_date = None;
-                            state.dropped_records.fetch_add(1, Ordering::Relaxed);
+                            state
+                                .dropped_records
+                                .fetch_add(record_count, Ordering::Relaxed);
                             if let Some(mut reservation) = reservation.take()
                                 && let Err(error) = reservation.release_blocking()
                             {
@@ -409,16 +482,13 @@ fn run_writer(
                     }
                 }
                 if let Some(current) = writer.as_mut() {
-                    let result = current
-                        .write_all(&bytes)
-                        .and_then(|()| current.write_all(b"\n"))
-                        .and_then(|()| {
-                            if reservation.is_some() {
-                                current.flush()
-                            } else {
-                                Ok(())
-                            }
-                        });
+                    let result = current.write_all(&bytes).and_then(|()| {
+                        if reservation.is_some() {
+                            current.flush()
+                        } else {
+                            Ok(())
+                        }
+                    });
                     match result {
                         Ok(()) => {
                             dirty = reservation.is_none();
@@ -431,7 +501,9 @@ fn run_writer(
                         }
                         Err(error) => {
                             set_last_error(&state, error.to_string());
-                            state.dropped_records.fetch_add(1, Ordering::Relaxed);
+                            state
+                                .dropped_records
+                                .fetch_add(record_count, Ordering::Relaxed);
                             // Closing the buffer may attempt a final flush. The
                             // reservation remains held through that attempt;
                             // an unknown partial write is never released.
@@ -574,7 +646,9 @@ fn read_entries(
 ) -> Result<Vec<RuntimeLogEntry>> {
     let mut files = fs::read_dir(directory)
         .map_err(|error| ClawError::Io(format!("list diagnostic logs: {error}")))?
-        .filter_map(std::result::Result::ok)
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|error| ClawError::Io(format!("list diagnostic log entry: {error}")))?
+        .into_iter()
         .map(|entry| entry.path())
         .filter(|path| {
             path.file_name()
@@ -591,31 +665,77 @@ fn read_entries(
 
     let mut entries = Vec::with_capacity(limit.min(128));
     for path in files {
-        let file = File::open(&path)
+        let mut file = File::open(&path)
             .map_err(|error| ClawError::Io(format!("open diagnostic log: {error}")))?;
-        let mut recent = VecDeque::with_capacity(limit.min(128));
-        for line in BufReader::new(file).lines() {
-            let line =
-                line.map_err(|error| ClawError::Io(format!("read diagnostic log: {error}")))?;
-            let Ok(entry) = serde_json::from_str::<RuntimeLogEntry>(&line) else {
-                continue;
-            };
-            if level.is_some_and(|wanted| entry.level.to_ascii_lowercase() != wanted) {
-                continue;
-            }
-            if recent.len() == limit {
-                recent.pop_front();
-            }
-            recent.push_back(entry);
-        }
-        for entry in recent.into_iter().rev() {
-            entries.push(entry);
-            if entries.len() >= limit {
-                return Ok(entries);
-            }
+        entries.extend(read_recent_entries(
+            &mut file,
+            level,
+            limit - entries.len(),
+        )?);
+        if entries.len() >= limit {
+            return Ok(entries);
         }
     }
     Ok(entries)
+}
+
+fn read_recent_entries(
+    reader: &mut (impl Read + Seek),
+    level: Option<&str>,
+    limit: usize,
+) -> Result<Vec<RuntimeLogEntry>> {
+    let mut entries = Vec::with_capacity(limit.min(128));
+    if limit == 0 {
+        return Ok(entries);
+    }
+    let mut offset = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|error| ClawError::Io(format!("seek diagnostic log: {error}")))?;
+    let mut chunk = [0_u8; LOG_READ_CHUNK_BYTES];
+    let mut line = Vec::new();
+    while offset > 0 {
+        let count = usize::try_from(offset.min(LOG_READ_CHUNK_BYTES as u64))
+            .map_err(|error| ClawError::Io(format!("diagnostic log offset: {error}")))?;
+        offset -= count as u64;
+        reader
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| reader.read_exact(&mut chunk[..count]))
+            .map_err(|error| ClawError::Io(format!("read diagnostic log tail: {error}")))?;
+        for byte in chunk[..count].iter().rev() {
+            if *byte == b'\n' {
+                append_recent_entry(&mut line, level, &mut entries)?;
+                if entries.len() >= limit {
+                    return Ok(entries);
+                }
+            } else {
+                if line.len() >= MAX_LOG_LINE_BYTES {
+                    return Err(ClawError::Io(
+                        "diagnostic log record exceeds the byte limit".into(),
+                    ));
+                }
+                line.push(*byte);
+            }
+        }
+    }
+    append_recent_entry(&mut line, level, &mut entries)?;
+    Ok(entries)
+}
+
+fn append_recent_entry(
+    reversed_line: &mut Vec<u8>,
+    level: Option<&str>,
+    entries: &mut Vec<RuntimeLogEntry>,
+) -> Result<()> {
+    reversed_line.reverse();
+    let text = std::str::from_utf8(reversed_line)
+        .map_err(|error| ClawError::Io(format!("diagnostic log is not UTF-8: {error}")))?;
+    if let Ok(entry) = serde_json::from_str::<RuntimeLogEntry>(text)
+        && level.is_none_or(|wanted| entry.level.eq_ignore_ascii_case(wanted))
+    {
+        entries.push(entry);
+    }
+    reversed_line.clear();
+    Ok(())
 }
 
 fn bounded_string(value: &str, max_bytes: usize) -> String {
@@ -651,6 +771,8 @@ mod tests {
     #[derive(Default)]
     struct CommitState {
         fail_next: AtomicBool,
+        fail_reservation: AtomicBool,
+        demands: Mutex<Vec<u64>>,
         unfinished_drops: AtomicUsize,
         successful_commits: AtomicUsize,
     }
@@ -708,11 +830,281 @@ mod tests {
         ) -> Result<Box<dyn StorageReservation>> {
             assert_eq!(demands.len(), 1);
             assert_eq!(demands[0].class, StorageClass::LogsAndAudit);
+            self.0.demands.lock().unwrap().push(demands[0].bytes);
+            if self.0.fail_reservation.swap(false, Ordering::SeqCst) {
+                return Err(ClawError::ResourceLimit(
+                    "diagnostic fixture is full".into(),
+                ));
+            }
             Ok(Box::new(CommitReservation {
                 state: Arc::clone(&self.0),
                 finished: false,
             }))
         }
+    }
+
+    fn test_log_state() -> Arc<LogState> {
+        Arc::new(LogState {
+            dropped_records: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            last_cleanup: Mutex::new(None),
+            last_error: Mutex::new(None),
+        })
+    }
+
+    #[test]
+    fn queued_logs_share_reservation_and_keep_flush_and_date_boundaries() {
+        let directory = tempfile::tempdir().unwrap();
+        let limiter = Arc::new(CommitLimiter::default());
+        let state = test_log_state();
+        let (sender, receiver) = sync_channel(16);
+        let timestamp = Utc::now();
+        let tomorrow = timestamp + ChronoDuration::days(1);
+        let record = |timestamp, message: &str| LogCommand::Record {
+            timestamp,
+            level: "info".into(),
+            target: "fixture".into(),
+            message: message.into(),
+            run_id: Some("original-run".into()),
+            trace_id: Some("original-trace".into()),
+        };
+        for index in 0..4 {
+            sender
+                .send(record(timestamp, &format!("queued-{index}")))
+                .unwrap();
+        }
+        let (flush, flushed) = sync_channel(1);
+        sender.send(LogCommand::Flush(flush)).unwrap();
+        sender.send(record(timestamp, "after-flush")).unwrap();
+        sender.send(record(tomorrow, "next-day")).unwrap();
+        let (shutdown, stopped) = sync_channel(1);
+        sender.send(LogCommand::Shutdown(shutdown)).unwrap();
+        run_writer(
+            directory.path().to_path_buf(),
+            30,
+            24,
+            receiver,
+            state.clone(),
+            Some(limiter.clone()),
+        );
+        assert_eq!(flushed.recv().unwrap(), Ok(()));
+        assert_eq!(stopped.recv().unwrap(), Ok(()));
+        let today_bytes =
+            fs::read(directory.path().join(file_name(timestamp.date_naive()))).unwrap();
+        let tomorrow_bytes =
+            fs::read(directory.path().join(file_name(tomorrow.date_naive()))).unwrap();
+        let lines = today_bytes
+            .split_inclusive(|byte| *byte == b'\n')
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 5);
+        let expected_demands = vec![
+            lines[..4].iter().map(|line| line.len() as u64).sum(),
+            lines[4].len() as u64,
+            tomorrow_bytes.len() as u64,
+        ];
+        assert_eq!(*limiter.0.demands.lock().unwrap(), expected_demands);
+        let entries = lines
+            .iter()
+            .map(|line| serde_json::from_slice::<RuntimeLogEntry>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "queued-0",
+                "queued-1",
+                "queued-2",
+                "queued-3",
+                "after-flush"
+            ]
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.run_id.as_deref() == Some("original-run")
+                    && entry.trace_id.as_deref() == Some("original-trace"))
+        );
+        assert_eq!(limiter.0.successful_commits.load(Ordering::SeqCst), 3);
+        assert_eq!(limiter.0.unfinished_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(state.dropped_records.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn spaced_logs_share_reservation_and_flush_without_a_control_command() {
+        let directory = tempfile::tempdir().unwrap();
+        let limiter = Arc::new(CommitLimiter::default());
+        let state = test_log_state();
+        let (sender, receiver) = sync_channel(0);
+        let worker = {
+            let directory = directory.path().to_path_buf();
+            let limiter = limiter.clone();
+            let state = state.clone();
+            thread::spawn(move || run_writer(directory, 30, 24, receiver, state, Some(limiter)))
+        };
+        let timestamp = Utc::now();
+        let record = |message: &str| LogCommand::Record {
+            timestamp,
+            level: "info".into(),
+            target: "fixture".into(),
+            message: message.into(),
+            run_id: None,
+            trace_id: None,
+        };
+        // The rendezvous channel ensures the writer has received the first record.
+        sender.send(record("first")).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        sender.send(record("second")).unwrap();
+        let (flush, flushed) = sync_channel(1);
+        sender.send(LogCommand::Flush(flush)).unwrap();
+        let flush_result = flushed.recv().unwrap();
+        sender.send(record("automatic")).unwrap();
+        let deadline = Instant::now() + WORKER_TICK * 4;
+        while limiter.0.successful_commits.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let automatic_commits = limiter.0.successful_commits.load(Ordering::SeqCst);
+        let (shutdown, stopped) = sync_channel(1);
+        sender.send(LogCommand::Shutdown(shutdown)).unwrap();
+        let shutdown_result = stopped.recv().unwrap();
+        worker.join().unwrap();
+
+        assert_eq!(flush_result, Ok(()));
+        assert_eq!(shutdown_result, Ok(()));
+        assert_eq!(automatic_commits, 2);
+        let written = fs::read(directory.path().join(file_name(timestamp.date_naive()))).unwrap();
+        let lines = written
+            .split_inclusive(|byte| *byte == b'\n')
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            *limiter.0.demands.lock().unwrap(),
+            [
+                lines[..2].iter().map(|line| line.len() as u64).sum(),
+                lines[2].len() as u64,
+            ]
+        );
+        let records = lines
+            .iter()
+            .map(|line| serde_json::from_slice::<RuntimeLogEntry>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            records
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second", "automatic"]
+        );
+        assert_eq!(limiter.0.unfinished_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(state.dropped_records.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn rejected_log_batch_counts_all_records_and_keeps_next_flush_group() {
+        let directory = tempfile::tempdir().unwrap();
+        let limiter = Arc::new(CommitLimiter::default());
+        limiter.0.fail_reservation.store(true, Ordering::SeqCst);
+        let state = test_log_state();
+        let (sender, receiver) = sync_channel(16);
+        let timestamp = Utc::now();
+        for index in 0..4 {
+            sender
+                .send(LogCommand::Record {
+                    timestamp,
+                    level: "info".into(),
+                    target: "fixture".into(),
+                    message: format!("rejected-{index}"),
+                    run_id: None,
+                    trace_id: None,
+                })
+                .unwrap();
+        }
+        let (flush, flushed) = sync_channel(1);
+        sender.send(LogCommand::Flush(flush)).unwrap();
+        sender
+            .send(LogCommand::Record {
+                timestamp,
+                level: "info".into(),
+                target: "fixture".into(),
+                message: "next-group".into(),
+                run_id: None,
+                trace_id: None,
+            })
+            .unwrap();
+        let (shutdown, stopped) = sync_channel(1);
+        sender.send(LogCommand::Shutdown(shutdown)).unwrap();
+        run_writer(
+            directory.path().to_path_buf(),
+            30,
+            24,
+            receiver,
+            state.clone(),
+            Some(limiter.clone()),
+        );
+        assert_eq!(flushed.recv().unwrap(), Ok(()));
+        assert_eq!(stopped.recv().unwrap(), Ok(()));
+        assert_eq!(state.dropped_records.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            read_entries(directory.path(), None, 10)
+                .unwrap()
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            ["next-group"]
+        );
+        assert_eq!(limiter.0.successful_commits.load(Ordering::SeqCst), 1);
+        assert_eq!(limiter.0.unfinished_drops.load(Ordering::SeqCst), 0);
+        assert!(
+            state
+                .last_error
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|message| message.contains("fixture is full"))
+        );
+    }
+
+    #[test]
+    fn escaped_log_batch_reserves_exact_bytes_with_a_bounded_buffer() {
+        let directory = tempfile::tempdir().unwrap();
+        let limiter = Arc::new(CommitLimiter::default());
+        let state = test_log_state();
+        let (sender, receiver) = sync_channel(16);
+        let timestamp = Utc::now();
+        let message = "\0".repeat(MAX_MESSAGE_BYTES);
+        for _ in 0..8 {
+            sender
+                .send(LogCommand::Record {
+                    timestamp,
+                    level: "info".into(),
+                    target: "fixture".into(),
+                    message: message.clone(),
+                    run_id: None,
+                    trace_id: None,
+                })
+                .unwrap();
+        }
+        let (shutdown, stopped) = sync_channel(1);
+        sender.send(LogCommand::Shutdown(shutdown)).unwrap();
+        run_writer(
+            directory.path().to_path_buf(),
+            30,
+            24,
+            receiver,
+            state.clone(),
+            Some(limiter.clone()),
+        );
+        assert_eq!(stopped.recv().unwrap(), Ok(()));
+        let written = fs::read(directory.path().join(file_name(timestamp.date_naive()))).unwrap();
+        let demands = limiter.0.demands.lock().unwrap();
+        assert!(demands.iter().all(|bytes| *bytes <= 256 * 1024));
+        assert_eq!(demands.iter().sum::<u64>(), written.len() as u64);
+        let records = read_entries(directory.path(), None, 8).unwrap();
+        assert_eq!(records.len(), 8);
+        assert!(records.iter().all(|entry| entry.message == message));
+        assert_eq!(limiter.0.unfinished_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(state.dropped_records.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -812,16 +1204,96 @@ mod tests {
         let manager = RuntimeLogManager::open(directory.path().to_path_buf(), 30, 24, 64)
             .expect("log manager");
         manager.record("info", "test", "hello");
-        manager.record("warn", "test", "world");
+        manager.record_for_run(
+            "warn",
+            "test",
+            "world",
+            Some("run-original"),
+            Some("trace-original"),
+        );
         let entries = manager
             .read(Some("warn".to_string()), 10)
             .await
             .expect("read logs");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].message, "world");
+        assert_eq!(entries[0].run_id.as_deref(), Some("run-original"));
+        assert_eq!(entries[0].trace_id.as_deref(), Some("trace-original"));
         std::fs::write(directory.path().join("audit.jsonl"), "must remain").expect("audit");
         manager.cleanup_now().await.expect("cleanup");
         assert!(directory.path().join("audit.jsonl").exists());
+    }
+
+    #[test]
+    fn latest_log_page_does_not_read_the_whole_file() {
+        struct CountedReader {
+            cursor: std::io::Cursor<Vec<u8>>,
+            bytes_read: usize,
+        }
+        impl Read for CountedReader {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.cursor.read(output)?;
+                self.bytes_read += count;
+                Ok(count)
+            }
+        }
+        impl Seek for CountedReader {
+            fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+                self.cursor.seek(position)
+            }
+        }
+        let mut bytes = Vec::new();
+        for index in 0..20_000 {
+            let entry = serde_json::json!({
+                "timestamp": "2026-11-18T00:00:00Z", "level": "info", "target": "test",
+                "message": format!("record-{index}"), "file": "claw-diagnostic-2026-11-18.jsonl"
+            });
+            bytes.extend(serde_json::to_vec(&entry).unwrap());
+            bytes.push(b'\n');
+        }
+        let mut reader = CountedReader {
+            cursor: std::io::Cursor::new(bytes),
+            bytes_read: 0,
+        };
+        let entries = read_recent_entries(&mut reader, None, 1).unwrap();
+        assert_eq!(entries[0].message, "record-19999");
+        assert!(reader.bytes_read <= LOG_READ_CHUNK_BYTES);
+        assert!(entries[0].run_id.is_none());
+    }
+
+    #[test]
+    fn log_tail_preserves_utf8_and_filters_across_chunks() {
+        let mut bytes = Vec::new();
+        for (level, message) in [
+            ("warn", "first".to_string()),
+            ("info", "中".repeat(LOG_READ_CHUNK_BYTES / 2)),
+            ("WARN", "last".to_string()),
+        ] {
+            bytes.extend(
+                serde_json::to_vec(&serde_json::json!({
+                    "timestamp": "2026-11-18T00:00:00Z", "level": level, "target": "test",
+                    "message": message, "file": "claw-diagnostic-2026-11-18.jsonl"
+                }))
+                .unwrap(),
+            );
+            bytes.extend_from_slice(b"\r\n");
+        }
+        let entries =
+            read_recent_entries(&mut std::io::Cursor::new(bytes), Some("warn"), 2).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            ["last", "first"]
+        );
+    }
+
+    #[test]
+    fn oversized_log_line_returns_an_explicit_error() {
+        let bytes = vec![b'x'; MAX_LOG_LINE_BYTES + 1];
+        let result = read_recent_entries(&mut std::io::Cursor::new(bytes), None, 1);
+        assert!(matches!(result, Err(ClawError::Io(message)) if message.contains("byte limit")));
     }
 
     #[test]

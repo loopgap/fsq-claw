@@ -2,15 +2,17 @@
 //!
 //! 测试 claw 二进制文件的各个子命令是否正常工作。
 
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "cloud-providers")]
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
-    process::{Child, Stdio},
+    io::Read,
     sync::mpsc,
     time::{Duration, Instant},
+};
+#[cfg(feature = "cloud-providers")]
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
 };
 
 static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
@@ -227,6 +229,245 @@ fn test_tool_info_unknown() {
     );
 }
 
+fn configure_skill_runtime(root: &std::path::Path, skill_dir: std::path::PathBuf) {
+    let mut config = claw_config::Config::default();
+    config.workspace.root = root.into();
+    config.workspace.managed_roots = vec![root.into()];
+    config.workspace.memory_dir = root.join("runtime");
+    config.workspace.logs_dir = root.join("logs");
+    config.workspace.temp_dir = root.join("temp");
+    config.memory.path = root.join("memory.db");
+    config.security.allowed_paths = vec![root.into()];
+    config
+        .extensions
+        .skills
+        .push(claw_config::SkillSourceConfig {
+            path: skill_dir,
+            required: true,
+            timeout_ms: None,
+        });
+    config.save(&root.join("config.toml")).unwrap();
+}
+
+#[cfg(all(unix, feature = "headless"))]
+#[test]
+fn skill_preview_cli_uses_the_existing_private_host_without_starting_a_run() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = directory.path().join("runtime.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (stream, _) = loop {
+            match listener.accept() {
+                Ok(stream) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => panic!("preview peer did not connect: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let request: claw_api::host::HostRequest = serde_json::from_str(&line).unwrap();
+        assert_eq!(request.op, claw_api::host::HostOperation::SkillPreview);
+        assert_eq!(request.principal, "operator");
+        assert!(request.run_id.is_empty());
+        let preview: claw_api::host::HostSkillPreview =
+            serde_json::from_value(request.body).unwrap();
+        assert_eq!(preview.invocations[0].skill, "inspect");
+        assert_eq!(
+            preview.invocations[0].arguments,
+            serde_json::json!({"path":"saved.txt"})
+        );
+        reader.get_mut().write_all(b"{\"type\":\"result\",\"data\":{\"plan_fingerprint\":\"saved-plan\",\"invocations\":[]}}\n").unwrap();
+    });
+    let mut child = CliChild(
+        Command::new(env!("CARGO_BIN_EXE_claw"))
+            .args([
+                "skill",
+                "preview",
+                "inspect",
+                "--args",
+                r#"{"path":"saved.txt"}"#,
+                "--socket",
+                socket.to_str().unwrap(),
+                "--principal",
+                "operator",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let output = bounded_cli_output(&mut child);
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("saved-plan"));
+    assert!(!directory.path().join("runtime").exists());
+}
+
+#[test]
+fn explicit_skill_cli_runs_without_a_model_and_replays_the_original_request() {
+    let root = tempfile::tempdir().unwrap();
+    let skill_dir = root.path().join("skills/inspect");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    let observed = root.path().join("observation.txt");
+    std::fs::write(&observed, "recorded observation").unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), "---\nname: inspect\ndescription: Read an observation\nallowed_tools: [file]\ninput_schema:\n  type: object\n  properties:\n    path:\n      type: string\n  required: [path]\n  additionalProperties: false\nexecution:\n  steps:\n    - action: file\n      args:\n        action: {from: literal, value: read}\n        path: {from: input, name: path}\n---\nRead the supplied observation.\n").unwrap();
+    configure_skill_runtime(root.path(), skill_dir);
+    let invoke = |args: &str| {
+        let mut child = CliChild(
+            Command::new(env!("CARGO_BIN_EXE_claw"))
+                .current_dir(root.path())
+                .args([
+                    "skill",
+                    "run",
+                    "inspect",
+                    "--args",
+                    args,
+                    "--request-id",
+                    "explicit-cli-request",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        bounded_cli_output(&mut child)
+    };
+    let args = serde_json::json!({"path":observed}).to_string();
+    let output = invoke(&args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("recorded observation"));
+    std::fs::write(&observed, "changed after commit").unwrap();
+    let replay = invoke(&args);
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let replay = String::from_utf8_lossy(&replay.stdout);
+    assert!(replay.contains("\"state\":\"completed\""));
+    assert!(replay.contains("\"reexecuted\":false"));
+    assert!(replay.contains("\"response\":null"));
+    assert!(
+        !replay.contains("changed after commit"),
+        "replay performed fresh I/O"
+    );
+    let changed =
+        invoke(&serde_json::json!({"path":root.path().join("different.txt")}).to_string());
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("idempotency key collision"));
+}
+
+#[test]
+fn interrupted_explicit_skill_resumes_the_original_plan_after_template_update() {
+    let root = tempfile::tempdir().unwrap();
+    let skill_dir = root.path().join("skills/inspect");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    let skill = "---\nname: inspect\ndescription: Read a recorded observation\nallowed_tools: [file]\nrequire_confirmation: true\ninput_schema:\n  type: object\n  properties:\n    path:\n      type: string\n  required: [path]\n  additionalProperties: false\nexecution:\n  steps:\n    - action: file\n      args:\n        action: {from: literal, value: read}\n        path: {from: input, name: path}\n---\nRun the fixed read.\n";
+    std::fs::write(skill_dir.join("SKILL.md"), skill).unwrap();
+    configure_skill_runtime(root.path(), skill_dir.clone());
+    let destination = root.path().join("result.txt");
+    std::fs::write(&destination, "original-plan").unwrap();
+    let args = serde_json::json!({"path":destination}).to_string();
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_claw"));
+        command.current_dir(root.path()).args([
+            "skill",
+            "run",
+            "inspect",
+            "--args",
+            &args,
+            "--request-id",
+            "interrupted-skill",
+        ]);
+        command
+    };
+    let log_path = root.path().join("waiting.log");
+    let error_path = root.path().join("waiting-error.log");
+    let mut original = CliChild(
+        command()
+            .stdin(Stdio::piped())
+            .stdout(std::fs::File::create(&log_path).unwrap())
+            .stderr(std::fs::File::create(&error_path).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let output = std::fs::read_to_string(&log_path).unwrap();
+        assert!(output.len() <= 64 * 1024);
+        if output.contains("[y/N]") {
+            break;
+        }
+        assert!(
+            original.0.try_wait().unwrap().is_none(),
+            "{}",
+            std::fs::read_to_string(&error_path).unwrap()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "original request never reached durable confirmation"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&destination).unwrap(),
+        "original-plan"
+    );
+    original.0.kill().unwrap();
+    original.0.wait().unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        skill
+            .replace("type: string", "type: integer")
+            .replace("value: read", "value: write"),
+    )
+    .unwrap();
+    let mut resumed = CliChild(
+        command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    std::io::Write::write_all(&mut resumed.0.stdin.take().unwrap(), b"y\ny\n").unwrap();
+    let output = bounded_cli_output(&mut resumed);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&destination).unwrap(),
+        "original-plan"
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("original-plan"));
+}
+
 /// A single-shot local HTTP server that answers the Ollama chat protocol.
 ///
 /// The CLI selects Ollama for any model that is neither `claude*` nor `gpt*`,
@@ -293,20 +534,18 @@ fn spawn_fake_ollama(reply: &'static str) -> String {
     base_url
 }
 
-#[cfg(feature = "cloud-providers")]
-struct ChatChild(Child);
+struct CliChild(Child);
 
-#[cfg(feature = "cloud-providers")]
-impl Drop for ChatChild {
+impl Drop for CliChild {
     fn drop(&mut self) {
         if !matches!(self.0.try_wait(), Ok(Some(_))) {
             let _ = self.0.kill();
+            let _ = self.0.wait();
         }
     }
 }
 
-#[cfg(feature = "cloud-providers")]
-fn capture_chat_output<R: Read + Send + 'static>(
+fn capture_cli_output<R: Read + Send + 'static>(
     reader: R,
 ) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
     const MAX_OUTPUT: usize = 64 * 1024;
@@ -326,10 +565,9 @@ fn capture_chat_output<R: Read + Send + 'static>(
     receive
 }
 
-#[cfg(feature = "cloud-providers")]
-fn bounded_chat_output(child: &mut ChatChild) -> Output {
-    let stdout = capture_chat_output(child.0.stdout.take().expect("chat stdout is piped"));
-    let stderr = capture_chat_output(child.0.stderr.take().expect("chat stderr is piped"));
+fn bounded_cli_output(child: &mut CliChild) -> Output {
+    let stdout = capture_cli_output(child.0.stdout.take().expect("chat stdout is piped"));
+    let stderr = capture_cli_output(child.0.stderr.take().expect("chat stderr is piped"));
     let deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
         if let Some(status) = child.0.try_wait().expect("poll chat child") {
@@ -439,7 +677,7 @@ fn run_chat_with_input(input: &[u8]) -> Output {
         .save(&root.join("config.toml"))
         .expect("write isolated CLI configuration");
 
-    let mut child = ChatChild(
+    let mut child = CliChild(
         Command::new(env!("CARGO_BIN_EXE_claw"))
             .current_dir(&root)
             .args(["chat"])
@@ -457,7 +695,7 @@ fn run_chat_with_input(input: &[u8]) -> Output {
         .write_all(input)
         .expect("write chat input");
     drop(child.0.stdin.take());
-    bounded_chat_output(&mut child)
+    bounded_cli_output(&mut child)
 }
 
 /// Drive one `claw chat` session against a local fake provider.

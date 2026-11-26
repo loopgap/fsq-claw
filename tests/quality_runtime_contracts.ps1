@@ -1,0 +1,415 @@
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$temporaryRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot '.tmp'))
+$fixtureRoot = Join-Path $temporaryRoot ('runtime-contracts-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $fixtureRoot -Force | Out-Null
+try {
+    $wrapper = Join-Path $repoRoot 'scripts/check-test-execution.ps1'
+    Import-Module (Join-Path $repoRoot 'scripts/quality-contracts.psm1') -Force
+    $contracts = @(Get-RuntimeContractDefinitions)
+    $settlement = @($contracts | Where-Object Name -eq 'budget-work-settlement-contract')
+    $settlementCases = @('budget::tests::work_settlement_waits_for_all_owners_and_wakes_every_waiter','budget::tests::work_settlement_survives_an_abandoned_wait_and_a_new_work_generation','budget::tests::work_settlement_handles_release_before_subscription_without_new_admission')
+    if ($settlement.Count -ne 1 -or $settlement[0].Package -ne 'claw-api' -or $settlement[0].Command -notcontains '--lib' -or
+        (($settlement[0].RequiredTests | Sort-Object) -join ',') -cne (($settlementCases | Sort-Object) -join ',')) {
+        throw 'Real work settlement must retain its native multiwaiter, cancellation and readmission regressions'
+    }
+    $scopeCases = @((Get-RuntimeContractDefinitions -Group skills | Where-Object Name -eq 'skill-scope-contract').RequiredTests)
+    $requiredScopeCases = @('invalid_last_invocation_prevents_every_leaf_dispatch','skill_inherits_original_snapshot_and_budget','skill_cannot_refill_the_parent_tool_budget','skill_confirmation_resumes_the_original_child_once','effectful_skill_confirmation_resumes_the_original_child_once','rejected_effectful_skill_confirmation_performs_no_leaf_io','skill_executes_with_one_global_tool_slot','rejected_skill_confirmation_performs_no_leaf_io','cancelling_a_waiting_skill_performs_no_leaf_io')
+    if (($contracts.Name | Sort-Object -Unique).Count -ne $contracts.Count -or
+        @(@('skill-scope-contract','microduck-health-contract','microduck-action-recovery-contract','explicit-skill-cli-contract') | Where-Object { $contracts.Name -notcontains $_ }).Count -or
+        @($requiredScopeCases | Where-Object { $scopeCases -notcontains $_ }).Count) {
+        throw 'Runtime contract registry lost a target or required regression'
+    }
+    $skills = @(Get-RuntimeContractDefinitions -Group skills | Where-Object Package -eq 'claw-runtime')
+    $directTool = @($contracts | Where-Object Name -eq 'direct-tool-request-contract')
+    $requiredToolCases = @('explicit_tool_uses_zero_provider_calls_and_original_owner','explicit_tool_replay_and_ack_do_not_repeat_io','explicit_tool_changed_payload_conflicts_after_ack','explicit_tool_media_digest_rejects_changed_arguments','explicit_tool_confirmation_resumes_original_child_once','explicit_tool_rejection_performs_no_leaf_io','explicit_tool_missing_context_never_falls_back_to_provider','explicit_tool_shutdown_retains_real_work_until_settlement','external_safety_declaration_cannot_enter_stop_admission','stop_admission_exhaustion_does_not_release_live_worker','embedded_single_slot_rejects_burst_before_claim_and_releases_after_ack','pending_ack_does_not_hold_single_execution_slot_or_repeat_tool','explicit_tool_cancel_registers_without_inventing_recovery_or_retiring_live_work','missing_graph_confirmation_is_durable_recovery_without_dispatch','legacy_graph_cancel_cannot_cancel_a_facade_owned_live_task')
+    if ($directTool.Count -ne 1 -or $directTool[0].Group -ne 'execution' -or $directTool[0].Stage -ne 'hardware' -or
+        $directTool[0].SectionKind -ne 'tests/facade_tool_request.rs' -or $directTool[0].SectionBin -ne 'facade_tool_request' -or
+        $directTool[0].Command -notcontains 'robot' -or
+        (($directTool[0].RequiredTests | Sort-Object) -join ',') -cne (($requiredToolCases | Sort-Object) -join ',')) {
+        throw 'Owned direct tools and the live stop slot must retain every frozen executable regression'
+    }
+    $batches = @(Get-RuntimeContractBatches -Contracts $skills)
+    $storage = @($contracts | Where-Object Name -eq 'storage-accumulation-contract')
+    $requiredStorageCases = @('acknowledged_requests_must_not_accumulate_storage_reservations','eight_concurrent_requests_preserve_owners_and_retire_reservations_after_ack','context_refusal_is_durable_and_replay_does_not_retry_the_provider','camera_input_budget_persistence_and_fault_recovery_use_the_original_request')
+    if ($storage.Count -ne 1 -or $storage[0].SectionKind -ne 'tests/storage_reservation_accumulation.rs' -or
+        (($storage[0].RequiredTests | Sort-Object) -join ',') -cne (($requiredStorageCases | Sort-Object) -join ',')) {
+        throw 'Sequential, concurrent, context-refusal and persistent-picture regressions must remain required in one target'
+    }
+    $recoveryWindows = @($contracts | Where-Object Name -eq 'storage-recovery-window-contract')
+    $requiredRecoveryCases = @('migration::tests::failed_candidate_retains_pending_marker_preimage_and_original_database','migration::tests::offline_candidate_preserves_original_files_and_quarantines_unknown_context','backup::tests::cancellation_retains_worker_locks_and_preserves_a_published_pair','backup::tests::restore_activation_failure_puts_all_sidecars_and_database_back','backup::tests::paired_restore_rejects_a_manifest_from_another_generation','backup::tests::existing_pair_can_prevent_next_reservation_and_remains_restorable','facade::configured_model_tests::acknowledgement_retention_pressure_keeps_result_and_allows_explicit_retry','facade::configured_model_tests::acknowledgement_waits_for_original_terminal_worker_before_cleanup','sqlite_backup::tests::source_limit_and_cancellation_preserve_the_previous_pair','sqlite_backup::tests::private_vfs_counts_real_sqlite_io_without_changing_default','sqlite_backup::tests::sqlite_finish_without_done_is_not_success','sqlite_backup::tests::wal_pair_verification_keeps_snapshots_self_contained')
+    if ($recoveryWindows.Count -ne 1 -or $recoveryWindows[0].Group -ne 'storage' -or
+        $recoveryWindows[0].Stage -ne 'recovery' -or $recoveryWindows[0].SectionKind -ne 'unittests src/lib.rs' -or
+        (($recoveryWindows[0].RequiredTests | Sort-Object) -join ',') -cne (($requiredRecoveryCases | Sort-Object) -join ',')) {
+        throw 'Storage recovery windows must retain every executable migration, cancellation and restore regression'
+    }
+    if ($batches.Count -ne 1 -or @($batches[0].Command | Where-Object { $_ -eq '--test' }).Count -ne 3) {
+        throw 'Compatible targets must share one Cargo invocation'
+    }
+    if (@(Get-RuntimeContractBatches -Contracts @(Get-RuntimeContractDefinitions -Group skills)).Count -ne 2) { throw 'Headless CLI and runtime features must not share one Cargo batch' }
+    $media = @(Get-RuntimeContractDefinitions -Group media)
+    foreach ($stagePlan in @(@{Stage='all';Groups=@('all')},@{Stage='hardware';Groups=@('execution','skills')},@{Stage='recovery';Groups=@('media','storage')})) {
+        $plan = @(& pwsh -NoProfile -File (Join-Path $repoRoot 'scripts/quality-check.ps1') -Stage $stagePlan.Stage -PlanOnly 2>&1)
+        if ($LASTEXITCODE -ne 0) { throw 'Quality plan failed' }
+        $batchEntries = @($plan | Where-Object { $_ -match 'scripts/check-test-execution\.ps1 -Group \w+$' })
+        if ($batchEntries.Count -ne $stagePlan.Groups.Count) { throw "Quality '$($stagePlan.Stage)' must not duplicate compatible batches" }
+        foreach ($group in $stagePlan.Groups) {
+            if (@($batchEntries | Where-Object { $_ -match ('-Group ' + $group + '$') }).Count -ne 1) {
+                throw "Local quality gates lost the '$group' batch and its same-run attribution"
+            }
+        }
+        foreach ($contract in @($contracts | Where-Object { $stagePlan.Stage -eq 'all' -or $_.Stage -eq $stagePlan.Stage })) {
+            $sourceGroup = if ($stagePlan.Stage -eq 'all') { 'all' } else { $contract.Group }
+            if (@($plan | Where-Object { $_ -match ('-Name ' + [regex]::Escape($contract.Name) + ' \[same-run attribution to runtime-' + $sourceGroup + '-contracts\]$') }).Count -ne 1) {
+                throw "Quality lost the same-run evidence source for '$($contract.Name)'"
+            }
+        }
+    }
+    $allBatches = @(Get-RuntimeContractBatches -Contracts $contracts)
+    if (@($allBatches | Where-Object { $_.Command -notcontains '--no-fail-fast' }).Count -or
+        (($allBatches.Sections.Name | Sort-Object) -join ',') -cne (($contracts.Name | Sort-Object) -join ',')) {
+        throw 'Combined contracts must execute every target even after another target fails'
+    }
+    $workflow = [IO.File]::ReadAllText((Join-Path $repoRoot '.github/workflows/quality.yml'))
+    if ([regex]::Matches($workflow, '(?m)^\s+run: ./scripts/check-test-execution\.ps1 -Group all\s*$').Count -ne 1) {
+        throw 'CI must include every runtime group and use the shared evidence parser'
+    }
+    $qualityTokens = $null
+    $qualityErrors = $null
+    $qualityAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'scripts/quality-check.ps1'), [ref]$qualityTokens, [ref]$qualityErrors)
+    if ($qualityErrors.Count) { throw 'Quality script does not parse' }
+    $attributionDefinition = $qualityAst.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'New-AttributionGateResult'
+    }, $true)
+    if ($null -eq $attributionDefinition) { throw 'Missing same-run evidence adapter' }
+    . ([scriptblock]::Create($attributionDefinition.Extent.Text))
+    function Format-Command { param([string[]]$Command) $Command -join ' ' }
+    function Get-AttributionPostRepository { [pscustomobject]@{ Root=$repoRoot; Commit='fixture'; Dirty=$true } }
+    $ciChecks = @([regex]::Matches($workflow, '(?m)^\s+run: (./scripts/check-test-execution\.ps1 -Format Cargo .+)$'))
+    $expectedChecks = @('graph-recovery-contract','state-backup-contract','runtime-services-recovery-contract','config-preimage-contract','file-preimage-contract','security-boundary-contract','sandbox-boundary-contract','audit-chain-contract')
+    if ($ciChecks.Count -ne $expectedChecks.Count) { throw 'CI lost a recovery or security test entry' }
+    for ($checkIndex = 0; $checkIndex -lt $expectedChecks.Count; $checkIndex++) {
+        $entry = $expectedChecks[$checkIndex]
+        $localCommand = $qualityAst.Find({ param($node)
+            $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'New-Step' -and
+            $node.CommandElements[1] -is [Management.Automation.Language.StringConstantExpressionAst] -and
+            $node.CommandElements[1].Value -eq $entry
+        }, $true)
+        if ($null -eq $localCommand) { throw "Missing local entry '$entry'" }
+        $ciAst = [Management.Automation.Language.Parser]::ParseInput($ciChecks[$checkIndex].Groups[1].Value, [ref]$qualityTokens, [ref]$qualityErrors)
+        if ($qualityErrors.Count) { throw "CI command does not parse for '$entry'" }
+        $ciCommand = $ciAst.Find({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true)
+        $commandParameter = @($ciCommand.CommandElements | Where-Object { $_ -is [Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'Command' })
+        $commandIndex = [Array]::IndexOf([object[]]$ciCommand.CommandElements, $commandParameter[0])
+        $ciArgs = @($ciCommand.CommandElements[$commandIndex + 1].SafeGetValue())
+        $localArgs = @($localCommand.CommandElements[4].SafeGetValue())
+        $testSelector = [Array]::IndexOf($localArgs, '--test')
+        $packageSelector = [Array]::IndexOf($localArgs, '-p')
+        $expectedKind = if ($testSelector -ge 0) { 'tests/' + $localArgs[$testSelector + 1] + '.rs' } else { 'unittests src/lib.rs' }
+        $expectedBin = if ($testSelector -ge 0) { $localArgs[$testSelector + 1] } else { $localArgs[$packageSelector + 1].Replace('-', '_') }
+        foreach ($sectionParameter in @(@{Name='SectionKind';Value=$expectedKind},@{Name='SectionBin';Value=$expectedBin})) {
+            $parameter = @($ciCommand.CommandElements | Where-Object { $_ -is [Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq $sectionParameter.Name })
+            if ($parameter.Count -ne 1) { throw "CI lost '$($sectionParameter.Name)' for '$entry'" }
+            $parameterIndex = [Array]::IndexOf([object[]]$ciCommand.CommandElements, $parameter[0])
+            if ($ciCommand.CommandElements[$parameterIndex + 1].SafeGetValue() -cne $sectionParameter.Value) {
+                throw "CI selected the wrong Cargo section for '$entry'"
+            }
+        }
+        if (($ciArgs | ConvertTo-Json -Compress) -cne ($localArgs | ConvertTo-Json -Compress)) {
+            throw "CI and local Cargo command or section proof differs for '$entry'"
+        }
+    }
+    $embodied = @($contracts | Where-Object Name -eq 'embodied-concurrency-contract')
+    $requiredDiscardCases = @('stale_selection_version_is_refused_before_provider_and_executor','model_discard_gates_block_dispatch_at_executor_entry','cancel_during_model_inference_leaves_expired_decision_unexecuted','perception_and_motion_parallel_without_overriding_control','successor_takeover_leaves_no_second_controller','full_chain_observation_selects_motion_then_stop_confirms','bounded_recovery_checks_preconditions_and_caps_attempts','takeover_after_failed_skill_keeps_old_task_isolated','untrusted_stop_cannot_preempt_motion_or_revive_the_cancelled_action')
+    if ($embodied.Count -ne 1 -or @($requiredDiscardCases | Where-Object { $embodied[0].RequiredTests -notcontains $_ }).Count) {
+        throw 'Embodied observation, cancellation, takeover and recovery regressions must remain required'
+    }
+    $physical = @($contracts | Where-Object Name -eq 'physical-permit-contract')
+    $workflow = @($contracts | Where-Object Name -eq 'concurrent-workflow-contract')
+    $requiredWorkflowCases = @('serial_workflow_mid_step_failure_stops_later_steps','cancel_one_branch_other_branches_settle_per_contract','contended_executor_permit_never_double_occupied')
+    if ($workflow.Count -ne 1 -or @($requiredWorkflowCases | Where-Object { $workflow[0].RequiredTests -notcontains $_ }).Count) {
+        throw 'Serial failure, branch cancellation and executor contention must remain required'
+    }
+    $requiredPhysicalCases = @('execution::tests::physical_observe_and_stop_preserve_the_unresolved_move','execution::tests::physical_pending_stop_blocks_writes_until_exact_reconciliation','execution::tests::physical_stop_after_write_admission_blocks_write_start')
+    if ($physical.Count -ne 1 -or @($requiredPhysicalCases | Where-Object { $physical[0].RequiredTests -notcontains $_ }).Count -or
+        $physical[0].Command -notcontains '--lib') {
+        throw 'Builtin physical read, write and stop admission must remain a required library regression'
+    }
+    $health = @($contracts | Where-Object Name -eq 'microduck-health-contract')
+    $requiredHealthCases = @('microduck_health_runs_through_facade_and_reports_daemon_verdict','microduck_health_socket_changes_snapshot_and_default_is_disabled','explicit_health_ignores_model_context_budget_and_uses_zero_provider_calls','explicit_unhealthy_health_preserves_facts_and_fails_goal_without_provider_calls','explicit_motion_skill_uses_no_model_and_keeps_physical_target_unknown','explicit_motion_then_stop_preserves_feedback_and_uses_zero_provider_calls')
+    if ($health.Count -ne 1 -or (($health[0].RequiredTests | Sort-Object) -join ',') -cne (($requiredHealthCases | Sort-Object) -join ',')) {
+        throw 'Health facts, explicit goal verdicts, motion and stop must retain all six facade regressions'
+    }
+    $durableMedia = @($media | Where-Object Name -eq 'durable-media-contract')
+    $mediaSource = @($media | Where-Object Name -eq 'media-source-api-contract')
+    if ($mediaSource.Count -ne 1 -or $mediaSource[0].RequiredTests -notcontains 'types::tests::image_reference_estimate_matches_the_encoded_payload') {
+        throw 'Stored image references must retain the encoded-payload budget regression'
+    }
+    $requiredMediaCases = @('media::tests::user_image_is_saved_once_and_checkpoint_and_history_reuse_owned_references','media::tests::collection_reclaims_unreferenced_publication_files_and_keeps_recovery_evidence','agent::tests::durable_user_media_is_not_reserved_twice')
+    if ($durableMedia.Count -ne 1 -or @($requiredMediaCases | Where-Object { $durableMedia[0].RequiredTests -notcontains $_ }).Count) {
+        throw 'Durable user images must remain a required executable regression'
+    }
+    $requiredContextCases = @(
+        'context::closure_contract_tests::provider_budget_refuses_to_remove_the_latest_user_before_tool_output',
+        'context::closure_contract_tests::token_eviction_keeps_the_latest_user_and_reports_insufficient_budget',
+        'context::closure_contract_tests::message_eviction_removes_optional_history_before_the_latest_user',
+        'context::closure_contract_tests::compression_cannot_replace_the_latest_user_with_a_summary',
+        'context::closure_contract_tests::compression_without_token_savings_keeps_original_messages_and_arcs',
+        'context::closure_contract_tests::compression_cannot_insert_a_summary_inside_the_latest_tool_group',
+        'context::closure_contract_tests::history_import_keeps_the_latest_user_before_an_oversized_atomic_group',
+        'facade::configured_model_tests::manual_compression_reports_original_context_without_provider_calls',
+        'facade::configured_model_tests::manual_compression_refuses_oversized_protected_context_without_saving',
+        'facade::configured_model_tests::manual_compression_preserves_the_history_of_an_active_request',
+        'agent::tests::test_maybe_compress_accepts_token_savings_without_fewer_messages',
+        'agent::tests::test_maybe_compress_keeps_a_short_conversation_without_actual_savings',
+        'session::tests::conditional_session_projection_preserves_new_messages_and_metadata',
+        'session::tests::independent_session_writers_cannot_both_replace_the_same_snapshot',
+        'session::tests::conditional_session_projection_protects_pending_requests_and_ack',
+        'session::tests::conditional_session_projection_retains_unfinished_dependency_evidence',
+        'session::tests::conditional_session_projection_uses_managed_wal_and_reports_receipt_failure',
+        'session::tests::conditional_session_projection_accepts_legacy_json_without_optional_fields'
+    )
+    if (@($requiredContextCases | Where-Object { $durableMedia[0].RequiredTests -notcontains $_ }).Count) {
+        throw 'Context protection, real token savings and concurrent persistence must remain required'
+    }
+    $compression = @($media | Where-Object Name -eq 'context-compression-unit-contract')
+    $requiredCompressionCases = @(
+        'compression::closure_contract_tests::compression_statistics_count_metadata_even_without_assistant_text',
+        'compression::closure_contract_tests::compression_statistics_include_persistent_user_image_parts',
+        'compression::closure_contract_tests::metadata_budget_pressure_triggers_pruning_of_an_old_tool_group',
+        'compression::closure_contract_tests::compaction_keeps_the_latest_user_before_a_long_atomic_tool_group',
+        'compression::closure_contract_tests::compaction_without_actual_token_savings_keeps_the_original_conversation'
+    )
+    if ($compression.Count -ne 1 -or $compression[0].Package -ne 'claw-memory' -or
+        (($compression[0].RequiredTests | Sort-Object) -join ',') -cne (($requiredCompressionCases | Sort-Object) -join ',')) {
+        throw 'The shared memory compressor needs its own exact nonzero execution proof'
+    }
+    $requiredProjectionCases = @(
+        'types::context_projection_tests::retrieved_memory_cannot_receive_current_user_attachments',
+        'types::context_projection_tests::provider_projection_refuses_attachments_without_an_original_user'
+    )
+    if (@($requiredProjectionCases | Where-Object { $mediaSource[0].RequiredTests -notcontains $_ }).Count) {
+        throw 'Attachments must retain the original user identity and fail when it is absent'
+    }
+    $mcp = @($media | Where-Object Name -eq 'mcp-media-adapter-contract')
+    if ($mcp.Count -ne 1 -or $mcp[0].Command -notcontains 'network' -or $mcp[0].RequiredTests.Count -lt 2 -or
+        @(Get-RuntimeContractBatches -Contracts $media).Count -ne 5 -or
+        @(@('durable-media-contract','provider-tool-media-contract') | Where-Object { $media.Name -notcontains $_ }).Count) {
+        throw 'MCP media proof must enable its network module and verify its actual adapter cases'
+    }
+    foreach ($batch in @(Get-RuntimeContractBatches -Contracts $media)) {
+        $separator = [Array]::IndexOf($batch.Command, '--')
+        if ($separator -lt 0 -or $batch.Command[$separator + 1] -ne '--exact' -or
+            (($batch.Command[($separator + 2)..($batch.Command.Count - 1)] | Sort-Object) -join ',') -cne
+            (($batch.Sections.RequiredTests | Sort-Object -Unique) -join ',')) {
+            throw 'Focused library commands must execute every declared regression exactly'
+        }
+    }
+    $failureUnit = @($contracts | Where-Object Name -eq 'failure-race-unit-contract')
+    $checkpointUnit = @($contracts | Where-Object Name -eq 'measured-checkpoint-unit-contract')
+    if ($failureUnit.Count -ne 1 -or $checkpointUnit.Count -ne 1) { throw 'Private-hook regressions lost their default gate' }
+    $requiredCheckpointCases = @('services::checkpoint_space_tests::measured_checkpoint_backfills_committed_frames_while_a_writer_is_active','services::checkpoint_space_tests::measured_checkpoint_counts_existing_reservations_before_the_wal_soft_limit','services::checkpoint_space_tests::measured_checkpoint_finishes_after_a_contended_writer_releases','services::checkpoint_space_tests::concurrent_memory_reads_release_snapshots_before_checkpoint')
+    if (@($requiredCheckpointCases | Where-Object { $checkpointUnit[0].RequiredTests -notcontains $_ }).Count) {
+        throw 'Checkpoint writer and reservation pressure regressions must remain required'
+    }
+    $requiredTerminalCases = @('facade::configured_model_tests::terminal_projection_keeps_original_admission_when_diagnostics_are_busy','facade::configured_model_tests::failed_compensation_keeps_quiescing_until_storage_recovers','facade::configured_model_tests::task_version_advances_only_for_a_created_request','agent::tests::provider_empty_results_fail_without_completion_or_replay','storage_budget::tests::reservation_record_capacity_preserves_live_owners_and_recovers_after_release','storage_budget::tests::terminal_tail_waits_for_last_ordinary_writer_and_preserves_ack','storage_budget::tests::fused_wal_independent_handoff_is_durable_and_single_use','storage_budget::tests::fused_wal_initial_and_request_writes_keep_owner_and_future_tail','storage_budget::tests::fused_wal_replenishment_does_not_recreate_retired_requests','storage_budget::tests::fused_wal_rejects_invalid_demands_owner_and_capacity_before_publication','storage_budget::tests::fused_wal_publication_survives_waiter_cancellation','storage_budget::tests::fused_wal_grant_rejects_wrong_database_and_owner_without_releasing_evidence','storage_budget::tests::fused_wal_settles_real_sqlite_transaction_and_keeps_unknown_io_reserved','storage_budget::tests::fused_wal_process_kill_keeps_issued_recovery_boundary','agent::tests::reflection_cannot_erase_a_durable_text_response','agent::tests::provider_tool_calls_allow_empty_text','agent::reflection::tests::test_empty_critique_returns_provider_error','facade::configured_model_tests::shutdown_does_not_hide_recovery_after_its_snapshot','facade::configured_model_tests::shutdown_waits_for_claimed_terminal_event_to_be_persisted','agent::tools::interruption_tests::legacy_graph_input_requires_original_context_recovery','agent::tests::missing_graph_control_context_preserves_identity_and_blocks_dispatch','graph::tests::missing_confirmation_cannot_be_replaced_by_an_approval_boolean','session::tests::managed_control_rejects_a_non_cancelled_budget','graph::tests::owned_graph_control_requires_the_complete_original_owner','graph::tests::graph_resume_rejects_changed_original_resource_limits','graph::tests::frozen_child_control_rejects_payload_identity_mismatch','agent::process::managed_budget_tests::managed_request_budget_persists_usage_without_resetting_original_context','agent::process::managed_budget_tests::managed_budget_write_rejects_wrong_trace_and_cannot_clear_restrictions','agent::process::managed_budget_tests::managed_dependency_cancel_during_budget_write_retains_original_work','agent::process::managed_budget_tests::managed_dependency_cancel_retains_provider_work_and_blocks_replay','facade::configured_model_tests::failure_terminal_removal_revokes_executor_commit_authority','facade::configured_model_tests::idle_event_stream_failure_revokes_before_original_work_settles','facade::configured_model_tests::shutdown_preserves_control_until_original_budget_work_settles','services::tests::startup_marks_only_the_matching_interrupted_request')
+    if (@($requiredTerminalCases | Where-Object { $failureUnit[0].RequiredTests -notcontains $_ }).Count) {
+        throw 'Terminal admission, failed compensation and created-request versions must remain required nonzero regressions'
+    }
+    $walWriteCases = @(
+        'storage_budget::tests::fused_wal_independent_handoff_is_durable_and_single_use',
+        'storage_budget::tests::fused_wal_initial_and_request_writes_keep_owner_and_future_tail',
+        'storage_budget::tests::fused_wal_replenishment_does_not_recreate_retired_requests',
+        'storage_budget::tests::fused_wal_rejects_invalid_demands_owner_and_capacity_before_publication',
+        'storage_budget::tests::fused_wal_publication_survives_waiter_cancellation',
+        'storage_budget::tests::fused_wal_grant_rejects_wrong_database_and_owner_without_releasing_evidence',
+        'storage_budget::tests::fused_wal_settles_real_sqlite_transaction_and_keeps_unknown_io_reserved',
+        'storage_budget::tests::fused_wal_process_kill_keeps_issued_recovery_boundary'
+    )
+    $walExpected = @($failureUnit[0].RequiredTests)
+    $walLog = Join-Path $fixtureRoot 'wal-required-cases.log'
+    foreach ($missingCase in @($null) + $walWriteCases) {
+        $present = @($walExpected | Where-Object { $_ -cne $missingCase })
+        $lines = @('    Running unittests src/lib.rs (target/debug/deps/claw_runtime-fixture)', "running $($present.Count) tests")
+        $lines += @($present | ForEach-Object { "test $_ ... ok" })
+        $lines += "test result: ok. $($present.Count) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+        [IO.File]::WriteAllLines($walLog, $lines)
+        $evidence = Get-TestSectionEvidence -LogPath $walLog -SectionKind 'unittests src/lib.rs' -SectionBin 'claw_runtime' -RequiredTests $walExpected
+        if ($null -eq $missingCase) {
+            if ($evidence.MissingTests.Count -ne 0) { throw 'Complete WAL regression evidence was rejected' }
+        } elseif ($evidence.MissingTests.Count -ne 1 -or $evidence.MissingTests[0] -cne $missingCase) {
+            throw "Missing WAL regression was accepted: $missingCase"
+        }
+    }
+    Write-Output 'WAL parser self-checks passed: one complete case and eight missing-case negatives; product tests=0.'
+    $mixed = @(Get-RuntimeContractBatches -Contracts @($failureUnit[0],$checkpointUnit[0],$skills[0]))
+    if ($mixed.Count -ne 1 -or @($mixed[0].Command | Where-Object { $_ -eq '--lib' }).Count -ne 1 -or
+        @($mixed[0].Command | Where-Object { $_ -eq '--test' }).Count -ne 1 -or $mixed[0].Sections.Count -ne 3 -or $mixed[0].Command -contains '--exact') {
+        throw 'Library sections must run once while preserving every required regression'
+    }
+    $changed = $skills[0].PSObject.Copy()
+    $changed.Command = @('cargo','test','--locked','-p','claw-runtime','--no-default-features','--test',$changed.SectionBin)
+    if (@(Get-RuntimeContractBatches -Contracts @($skills[1],$changed)).Count -ne 2) {
+        throw 'Different feature sets must not share execution evidence'
+    }
+    $cases = @(
+        @{ Name='selected-pass'; Count=1; Result=1; Exit=0; Expected=0; Test='required_case' },
+        @{ Name='selected-nested-child'; Count=3; Result=3; Exit=0; Expected=0; Test='required_case'; Child=$true },
+        @{ Name='selected-same-count-child'; Count=1; Result=1; Exit=0; Expected=0; Test='required_case'; Child=$true },
+        @{ Name='selected-killed-child-parent-complete'; Count=3; Result=3; Exit=0; Expected=0; Test='required_case'; KilledChild=$true },
+        @{ Name='selected-truncated-parent-child'; Count=1; Result=1; Exit=0; Expected=1; Test='required_case'; Child=$true; MissingParentSummary=$true },
+        @{ Name='selected-zero-parent-child'; Count=0; Result=0; Exit=0; Expected=1; Test=$null; Child=$true },
+        @{ Name='selected-zero'; Count=0; Result=0; Exit=0; Expected=1; Test=$null },
+        @{ Name='selected-skipped'; Count=1; Result=0; Exit=0; Expected=1; Test=$null },
+        @{ Name='selected-missing-case'; Count=1; Result=1; Exit=0; Expected=1; Test='different_case' },
+        @{ Name='selected-child-failed'; Count=1; Result=1; Exit=1; Expected=1; Test='required_case' },
+        @{ Name='selected-missing'; Count=1; Result=1; Exit=0; Expected=1; Test='required_case'; Missing=$true },
+        @{ Name='selected-doctest-only'; Count=0; Result=0; Exit=0; Expected=1; Test=$null; Doctest=$true }
+    )
+    foreach ($case in $cases) {
+        $child = Join-Path $fixtureRoot ($case.Name + '.ps1')
+        $lines = @(
+            '    Running tests/wanted.rs (target/debug/deps/wanted-123)',
+            "running $($case.Count) tests"
+        )
+        if ($case.Test) { $lines += "test $($case.Test) ... ok" }
+        if ($case.Child) {
+            $lines += @('running 1 test','test required_case ... ok',
+                'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')
+        }
+        if ($case.KilledChild) { $lines += 'running 1 test' }
+        if (-not $case.MissingParentSummary) {
+            $lines += "test result: ok. $($case.Result) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+        }
+        $lines += @(
+            '    Running tests/unrelated.rs (target/debug/deps/unrelated-123)',
+            'running 1 test',
+            'test unrelated_case ... ok',
+            'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+        )
+        if ($case.Missing) { $lines[0] = '    Running tests/missing.rs (target/debug/deps/missing-123)' }
+        if ($case.Doctest) { $lines[3] = '   Doc-tests other' }
+        $commands = @($lines | ForEach-Object { "Write-Output '$_'" }) + "exit $($case.Exit)"
+        [IO.File]::WriteAllLines($child, $commands)
+        # Keep command arrays in PowerShell; native argv cannot represent them.
+        $invoke = Join-Path $fixtureRoot ($case.Name + '-invoke.ps1')
+        $quotedChild = $child.Replace("'", "''")
+        $quotedWrapper = $wrapper.Replace("'", "''")
+        $quotedLogDir = $fixtureRoot.Replace("'", "''")
+        [IO.File]::WriteAllLines($invoke, @(
+            '$ErrorActionPreference = "Stop"',
+            "& '$quotedWrapper' -LogDir '$quotedLogDir' -Format Cargo -SectionKind tests/wanted.rs -SectionBin wanted -RequiredTests required_case -Command @('pwsh','-NoProfile','-File','$quotedChild')",
+            'exit $LASTEXITCODE'
+        ))
+        $output = @(& pwsh -NoProfile -File $invoke 2>&1)
+        if ($LASTEXITCODE -ne $case.Expected) {
+            throw "$($case.Name) returned $LASTEXITCODE, expected $($case.Expected): $($output -join ' ')"
+        }
+        $combined = Invoke-ContractTest -Command @('pwsh','-NoProfile','-File',$child) -Format Cargo -Sections @(
+            [pscustomobject]@{ SectionKind='tests/wanted.rs'; SectionBin='wanted'; RequiredTests=@('required_case') },
+            [pscustomobject]@{ SectionKind='tests/unrelated.rs'; SectionBin='unrelated'; RequiredTests=@('unrelated_case') }
+        ) -LogPath (Join-Path $fixtureRoot ($case.Name + '.log'))
+        if ($combined.Passed -ne ($case.Expected -eq 0)) { throw "Combined targets masked $($case.Name)" }
+        if ($case.Expected -eq 0 -and ($combined.Sections[0].RunningTests -ne $case.Count -or
+            $combined.Sections[0].ExecutedTests -ne $case.Result -or
+            $combined.RunningTests -ne $case.Count + 1 -or $combined.ExecutedTests -ne $case.Result + 1)) {
+            throw "Child process summaries inflated $($case.Name)"
+        }
+        $step = [pscustomobject]@{Name='required-contract';Stage='recovery';Category='Recovery';Required=$true;Command=@('unused')}
+        $spec = @{SourceGate='combined';SectionKind='tests/wanted.rs';SectionBin='wanted';Filter=$null;RequiredTests=@('required_case')}
+        $source = [pscustomobject]@{
+            Name='combined';Status='Pass';ExitCode=$case.Exit;LogPath=$combined.LogPath;LogSha256=$combined.LogSha256;
+            LogBytes=(Get-Item -LiteralPath $combined.LogPath).Length;LogTruncated=$false;DurationMs=0;StartedUtc='fixture';CompletedUtc='fixture'
+        }
+        $rows = [System.Collections.Generic.List[object]]::new()
+        $rows.Add($source)
+        $attributed = New-AttributionGateResult -Step $step -Spec $spec -Results $rows -RunId fixture
+        if ($case.Exit -eq 0 -and (($null -ne $attributed) -ne ($case.Expected -eq 0))) {
+            throw "Same-run attribution masked incomplete evidence for '$($case.Name)'"
+        }
+        $source.Status = 'Fail'
+        $failed = New-AttributionGateResult -Step $step -Spec $spec -Results $rows -RunId fixture
+        if ($failed.Status -ne 'Fail' -or $failed.LogSha256 -cne $source.LogSha256) { throw 'Shared failures must propagate without executing the contract again' }
+        $source.LogTruncated = $true
+        if ($null -ne (New-AttributionGateResult -Step $step -Spec $spec -Results $rows -RunId fixture)) { throw 'Truncated logs cannot be attributed' }
+    }
+    foreach ($case in @(
+        @{Name='filtered-parent-pass'; Result='ok'; Child=$false; Matches=1; Required=@('safety::required_case'); Missing=0; Attributed=$true},
+        @{Name='filtered-parent-ignored'; Result='ignored'; Child=$false; Matches=0; Required=@(); Missing=0; Attributed=$false},
+        @{Name='filtered-child-only'; Result=$null; Child=$true; Matches=0; Required=@('safety::required_case'); Missing=1; Attributed=$false}
+    )) {
+        $lines = @('    Running tests/wanted.rs (target/debug/deps/wanted-123)', 'running 2 tests', 'test unrelated_case ... ok')
+        if ($case.Child) {
+            $lines += @('running 1 test', 'test safety::required_case ... ok',
+                'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out', 'test parent_helper ... ok')
+        } else { $lines += "test safety::required_case ... $($case.Result)" }
+        $lines += if ($case.Result -eq 'ignored') {
+            'test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out'
+        } else { 'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' }
+        $log = Join-Path $fixtureRoot ($case.Name + '.log')
+        [IO.File]::WriteAllLines($log, $lines)
+        $section = Get-TestSectionEvidence -LogPath $log -SectionKind tests/wanted.rs -SectionBin wanted -Filter 'safety::' -RequiredTests $case.Required
+        if ($section.FilterMatches -ne $case.Matches -or $section.MissingTests.Count -ne $case.Missing) {
+            throw "$($case.Name) borrowed an ignored or child test: $($section | ConvertTo-Json -Compress)"
+        }
+        $source = [pscustomobject]@{Name='combined';Status='Pass';ExitCode=0;LogPath=$log;LogSha256=(Get-FileHash -LiteralPath $log).Hash;
+            LogBytes=(Get-Item -LiteralPath $log).Length;LogTruncated=$false;DurationMs=0;StartedUtc='fixture';CompletedUtc='fixture'}
+        $rows = [System.Collections.Generic.List[object]]::new()
+        $rows.Add($source)
+        $spec = @{SourceGate='combined';SectionKind='tests/wanted.rs';SectionBin='wanted';Filter='safety::';RequiredTests=$case.Required}
+        if (($null -ne (New-AttributionGateResult -Step $step -Spec $spec -Results $rows -RunId fixture)) -ne $case.Attributed) {
+            throw "Same-run attribution accepted incomplete filtered evidence for '$($case.Name)'"
+        }
+    }
+    if ($IsLinux) {
+        $captureCheck = @(& python3 -B (Join-Path $repoRoot 'scripts/capture-test-failure.py') --self-test 2>&1)
+        if ($LASTEXITCODE -ne 0) { throw "Failure fixture self-check failed: $captureCheck" }
+        $captureProof = ($captureCheck -join [Environment]::NewLine) | ConvertFrom-Json
+        if ($captureProof.checks_passed -ne 9 -or $captureProof.product_tests -ne 0) {
+            throw 'Failure capture must exercise all bounds without inflating product test counts'
+        }
+        $nativeFixture = Join-Path ([IO.Path]::GetTempPath()) ('claw-runtime-facade-estop-' + [guid]::NewGuid().ToString())
+        New-Item -ItemType Directory -Path $nativeFixture | Out-Null
+        try {
+            $payload = [byte[]](1,2,3,4)
+            [IO.File]::WriteAllBytes((Join-Path $nativeFixture 'memory.db'), $payload)
+            [IO.File]::WriteAllBytes((Join-Path $nativeFixture 'memory.db-wal'), $payload)
+            $captureRoot = Join-Path $fixtureRoot 'capture'
+            New-Item -ItemType Directory -Path $captureRoot | Out-Null
+            $captureChild = Join-Path $fixtureRoot 'failed-fixture.ps1'
+            @("Write-Output 'preserved failed estop fixture: $($nativeFixture.Replace("'","''"))'",'exit 101') |
+                Set-Content -LiteralPath $captureChild
+            $first = Invoke-ContractTest -Command @('pwsh','-NoProfile','-File',$captureChild) -Format Cargo -LogPath (Join-Path $captureRoot 'first.log')
+            if ($first.Passed -or $first.ExitCode -ne 101 -or $LASTEXITCODE -ne 101 -or $first.FailureFixture.state -ne 'Preserved' -or
+                $first.ExecutedTests -ne 0 -or $first.FailureFixture.files -ne 2) {
+                throw 'Failed fixture capture changed the child result or invented product tests'
+            }
+            foreach ($name in @('memory.db','memory.db-wal')) {
+                $saved = Join-Path $captureRoot "estop-saturation-first/fixture/$name"
+                if ((Get-FileHash -LiteralPath $saved).Hash -cne (Get-FileHash -LiteralPath (Join-Path $nativeFixture $name)).Hash) {
+                    throw 'Failed fixture bytes changed during capture'
+                }
+            }
+            $second = Invoke-ContractTest -Command @('pwsh','-NoProfile','-File',$captureChild) -Format Cargo -LogPath (Join-Path $captureRoot 'second.log')
+            if ($second.Passed -or $second.ExitCode -ne 101 -or $LASTEXITCODE -ne 101 -or $second.FailureFixture.state -ne 'RetainedExisting') {
+                throw 'Repeated failures must preserve the first fixture and the failed exit code'
+            }
+        }
+        finally {
+            $nativeInfo = Get-Item -LiteralPath $nativeFixture
+            if ($nativeInfo.Parent.FullName -cne [IO.Path]::GetTempPath().TrimEnd([IO.Path]::DirectorySeparatorChar) -or
+                $nativeInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe fixture cleanup refused' }
+            Remove-Item -LiteralPath $nativeFixture -Recurse -Force
+        }
+    }
+    Write-Output 'Runtime test section contracts passed.'
+}
+finally {
+    $resolved = [IO.Path]::GetFullPath($fixtureRoot)
+    if (-not $resolved.StartsWith($temporaryRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
+        (Get-Item -LiteralPath $resolved).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Unsafe fixture cleanup refused'
+    }
+    Remove-Item -LiteralPath $resolved -Recurse -Force
+}

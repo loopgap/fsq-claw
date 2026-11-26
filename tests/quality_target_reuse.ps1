@@ -7,12 +7,13 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $repoRoot "scripts/quality-check.ps1"), [ref]$tokens, [ref]$parseErrors
 )
 if ($parseErrors.Count) { throw "Quality script does not parse: $parseErrors" }
-foreach ($name in @("Get-CargoTargetBytes", "Assert-CargoTargetBudget", "Read-CargoTargetMarker", "Assert-CargoTargetMarkerOwner", "Assert-CargoTargetRunMarker", "Remove-OwnedCargoTarget", "Initialize-OwnedCargoTarget")) {
+foreach ($name in @("Read-CargoTargetMarker", "Assert-CargoTargetMarkerOwner", "Assert-CargoTargetRunMarker", "Remove-OwnedCargoTarget", "Initialize-OwnedCargoTarget")) {
     $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     if ($null -eq $definition) { throw "Missing quality function: $name" }
     Invoke-Expression $definition.Extent.Text
 }
 $script:CargoTargetMarkerName = ".fsq-claw-cargo-target-owner.json"
+Import-Module (Join-Path $repoRoot 'scripts/quality-contracts.psm1') -Force
 
 $budgetChecks = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq "Assert-CargoTargetBudget" }, $true))
 $stepCalls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq "Invoke-Step" }, $true))
@@ -53,13 +54,77 @@ function Remove-FixtureLink([string]$Link, [string]$Destination, [string]$Fixtur
 
 $temporaryRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot ".tmp"))
 New-Item -ItemType Directory -Path $temporaryRoot -Force | Out-Null
-if ((Get-Item -LiteralPath $temporaryRoot).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked temporary root refused" }
+if ((Get-Item -LiteralPath $temporaryRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked temporary root refused" }
 $fixtureRoot = Join-Path $temporaryRoot ("quality-target-reuse-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $fixtureRoot | Out-Null
 $target = Join-Path $fixtureRoot "cache"
 $link = Join-Path $target "linked-directory"
 $linkDestination = Join-Path $fixtureRoot "link-destination"
 try {
+    $cacheRepository = Join-Path $fixtureRoot 'repository'
+    [IO.Directory]::CreateDirectory($cacheRepository) | Out-Null
+    $verificationCache = Join-Path $fixtureRoot 'verification-cache'
+    $defaultCache = Resolve-VerificationCacheRoot -RepositoryRoot $cacheRepository -RequestedPath ''
+    if ($defaultCache -cne ($cacheRepository + '-build-cache')) { throw 'Default verification cache is not the repository sibling' }
+    foreach ($invalid in @('relative-cache', $cacheRepository, (Join-Path $cacheRepository 'cache'), ($verificationCache + "`ninvalid"))) {
+        Assert-Rejected { Resolve-VerificationCacheRoot -RepositoryRoot $cacheRepository -RequestedPath $invalid }
+    }
+    $null = Initialize-VerificationCache -RepositoryRoot $cacheRepository -CacheRoot $verificationCache
+    $ownerMarker = Join-Path $verificationCache '.fsq-claw-verification-cache-owner'
+    $ownerBefore = [IO.File]::ReadAllText($ownerMarker)
+    $null = Initialize-VerificationCache -RepositoryRoot $cacheRepository -CacheRoot $verificationCache
+    if ([IO.File]::ReadAllText($ownerMarker) -cne $ownerBefore) { throw 'Reusing verification cache changed its owner' }
+    [IO.File]::WriteAllBytes((Join-Path $verificationCache 'cargo/download'), [byte[]](1))
+    [IO.File]::WriteAllBytes((Join-Path $verificationCache 'target/compiled'), [byte[]](2, 3))
+    if ((Assert-VerificationCacheBudget $verificationCache) -ne ((Get-Item -LiteralPath $ownerMarker -Force).Length + 3)) { throw 'Joint cache accounting lost a class or counted one twice' }
+    Assert-Rejected { Initialize-VerificationCache -RepositoryRoot (Join-Path $fixtureRoot 'other-repository') -CacheRoot $verificationCache }
+    if ([IO.File]::ReadAllText($ownerMarker) -cne $ownerBefore) { throw 'Rejected owner handoff changed the marker' }
+    $unownedCache = Join-Path $fixtureRoot 'unowned-verification-cache'
+    [IO.Directory]::CreateDirectory($unownedCache) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $unownedCache 'sentinel'), 'preserve')
+    Assert-Rejected { Initialize-VerificationCache -RepositoryRoot $cacheRepository -CacheRoot $unownedCache }
+    $legacyCache = Join-Path $cacheRepository '.tmp/container-target'
+    [IO.Directory]::CreateDirectory($legacyCache) | Out-Null
+    Assert-Rejected { Initialize-VerificationCache -RepositoryRoot $cacheRepository -CacheRoot $verificationCache } 'Legacy verification cache'
+    Remove-Item -LiteralPath $legacyCache
+
+    $bashCommand = if ($IsWindows) {
+        Join-Path (Split-Path -Parent (Split-Path -Parent (Get-Command git).Source)) 'bin/bash.exe'
+    } else { (Get-Command bash).Source }
+    if (-not (Test-Path -LiteralPath $bashCommand)) { throw 'bash is required for the L0 cache contract' }
+    $gateDirectory = Join-Path $cacheRepository 'scripts'
+    [IO.Directory]::CreateDirectory($gateDirectory) | Out-Null
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/gate.sh') -Destination $gateDirectory
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/quality-check.ps1') -Destination $gateDirectory
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'Cargo.lock') -Destination $cacheRepository
+    $gateScript = Join-Path $gateDirectory 'gate.sh'
+    $capturedArguments = Join-Path $fixtureRoot 'docker-argv.txt'
+    $savedCacheRoot = $env:CLAW_VERIFY_CACHE_ROOT
+    $savedVerify = $env:CLAW_VERIFY
+    $savedCapture = $env:CLAW_VERIFY_ARGV_LOG
+    try {
+        $env:CLAW_VERIFY_CACHE_ROOT = $verificationCache
+        $env:CLAW_VERIFY = ''
+        $env:CLAW_VERIFY_ARGV_LOG = $capturedArguments
+        $bashFixture = 'docker() { if [ "$1" = version ]; then return 0; fi; printf "%s\n" "$@" > "$CLAW_VERIFY_ARGV_LOG"; }; export -f docker; bash "$1" -Image fixture-alternate -Stage hygiene -PlanOnly'
+        & $bashCommand --noprofile --norc -c $bashFixture -- $gateScript
+        if ($LASTEXITCODE -ne 0) { throw 'L0 gate rejected the cache initialized by PowerShell' }
+        $l0Arguments = @([IO.File]::ReadAllLines($capturedArguments))
+        $l0Cache = ConvertTo-VerificationOwnerPath $verificationCache
+        foreach ($argument in @("${l0Cache}:/verify-cache:ro", "${l0Cache}/cargo:/cargo", "${l0Cache}/target:/target", 'CLAW_VERIFY_CACHE_ROOT=/verify-cache', 'CLAW_VERIFY_IMAGE=fixture-alternate')) {
+            if ($l0Arguments -cnotcontains $argument) { throw "L0 cache/image contract drifted: $argument" }
+        }
+        $invalidL0 = Join-Path $cacheRepository 'refused-cache'
+        $env:CLAW_VERIFY_CACHE_ROOT = $invalidL0
+        Remove-Item -LiteralPath $capturedArguments
+        & $bashCommand --noprofile --norc -c $bashFixture -- $gateScript
+        if ($LASTEXITCODE -ne 2 -or (Test-Path -LiteralPath $capturedArguments) -or (Test-Path -LiteralPath $invalidL0)) { throw 'L0 used or created an in-repository cache' }
+    } finally {
+        $env:CLAW_VERIFY_CACHE_ROOT = $savedCacheRoot
+        $env:CLAW_VERIFY = $savedVerify
+        $env:CLAW_VERIFY_ARGV_LOG = $savedCapture
+    }
+
     $arguments = @{ TargetPath = $target; RepositoryRoot = $fixtureRoot; TaskId = "cache-reuse-test"; InitialHead = ("a" * 40); CargoLockHash = ("b" * 64) }
     $first = Initialize-OwnedCargoTarget @arguments
     $sentinel = Join-Path $target "cached-dependency"

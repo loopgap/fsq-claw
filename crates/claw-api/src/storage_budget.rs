@@ -17,6 +17,8 @@ pub enum StorageClass {
     GraphWalRecovery,
     BackupsAndTemporary,
     LogsAndAudit,
+    /// File media shares the graph quota and has a quarter-sized sublimit.
+    MediaFiles,
 }
 
 /// An upper estimate of one category's growth during a write.
@@ -285,6 +287,21 @@ pub trait StorageReservation: Send {
     }
 }
 
+/// The existing reservation modes used by a trusted SQLite WAL writer.
+/// This is an internal storage request, not a client or plugin capability.
+#[derive(Debug, Clone)]
+pub enum WalWriteScope {
+    /// A database write outside an active request, such as schema maintenance.
+    Independent,
+    /// An ordinary write for an already durable original request.
+    Request { trace_id: String },
+    /// The first write and future WAL tail of a new request.
+    InitialRequest {
+        trace_id: String,
+        tail: RequestWalTail,
+    },
+}
+
 /// Coordinates space reservations across runtime processes using one data root.
 #[async_trait]
 pub trait StorageLimiter: Send + Sync {
@@ -293,6 +310,39 @@ pub trait StorageLimiter: Send + Sync {
         &self,
         demands: &[StorageDemand],
     ) -> crate::Result<Box<dyn StorageReservation>>;
+
+    /// Reserve for a trusted WAL writer. Implementations may issue its allocation
+    /// in the same durable update; `wal_allocation` must still hand it out once.
+    /// The default preserves existing adapters' separate reservation and issuance.
+    async fn reserve_wal_write(
+        &self,
+        scope: WalWriteScope,
+        demands: &[StorageDemand],
+    ) -> crate::Result<Box<dyn StorageReservation>> {
+        match scope {
+            WalWriteScope::Independent => self.reserve(demands).await,
+            WalWriteScope::Request { trace_id } => {
+                self.reserve_request_write(&trace_id, demands).await
+            }
+            WalWriteScope::InitialRequest { trace_id, tail } => {
+                self.reserve_request_tail_and_write(&trace_id, tail, demands)
+                    .await
+            }
+        }
+    }
+
+    /// Allocate a recovery WAL writer using the original request's tail.
+    /// A retired request returns `None`; it must never be silently recreated.
+    /// The default preserves existing adapters' reservation behavior.
+    async fn replenish_request_tail_and_wal(
+        &self,
+        trace_id: &str,
+        tail: RequestWalTail,
+        demands: &[StorageDemand],
+    ) -> crate::Result<Option<Box<dyn StorageReservation>>> {
+        self.replenish_request_tail_and_write(trace_id, tail, demands)
+            .await
+    }
 
     /// Reserve an ordinary write for an already durable original request.
     /// This does not consume the request's future WAL tail.
@@ -374,6 +424,20 @@ pub trait StorageLimiter: Send + Sync {
     ) -> crate::Result<Box<dyn StorageReservation>> {
         Err(crate::ClawError::Execution(
             "request WAL reservation unavailable".to_string(),
+        ))
+    }
+
+    /// Replenish only the current WAL deficit and allocate one write atomically.
+    /// Returns `None` without creating a tail if this request has already retired.
+    /// Existing capacity, owner and durable receipt checks still apply.
+    async fn replenish_request_tail_and_write(
+        &self,
+        _trace_id: &str,
+        _tail: RequestWalTail,
+        _demands: &[StorageDemand],
+    ) -> crate::Result<Option<Box<dyn StorageReservation>>> {
+        Err(crate::ClawError::Execution(
+            "atomic request WAL replenishment unavailable".to_string(),
         ))
     }
 

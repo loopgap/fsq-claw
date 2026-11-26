@@ -14,6 +14,9 @@ members = [
     "crates/claw-tui",
     "crates/claw-gui/src-tauri",
     "crates/claw-device-bridge",
+    "crates/claw-deploy-core",
+    "crates/claw-probe-core",
+    "xtask",
     "services/gateway-rust",
 ]
 
@@ -211,6 +214,8 @@ repository.workspace = true
 
 [dependencies]
 claw-api = { path = "crates/claw-api" }
+claw-deploy-core = { path = "crates/claw-deploy-core" }
+claw-probe-core = { path = "crates/claw-probe-core" }
 claw-platform = { path = "crates/claw-platform", optional = true }
 claw-config = { path = "crates/claw-config", default-features = false }
 claw-runtime = { path = "crates/claw-runtime", default-features = false }

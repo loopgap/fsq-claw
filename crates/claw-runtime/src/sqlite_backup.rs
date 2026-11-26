@@ -803,6 +803,7 @@ pub(crate) fn with_pair<T>(
         let source = Database::open(source, ffi::SQLITE_OPEN_READONLY, &vfs, budget)?;
         let destination = Database::open(destination, ffi::SQLITE_OPEN_READWRITE, &vfs, budget)?;
         Backup::new(&source, &destination)?.run()?;
+        destination.exec("PRAGMA journal_mode=DELETE")?;
         destination.close()?;
         source.close()
     };
@@ -973,6 +974,105 @@ mod tests {
     }
 
     #[test]
+    fn wal_pair_verification_keeps_snapshots_self_contained() {
+        let root = tempfile::tempdir().unwrap();
+        let memory = root.path().join("memory.sqlite3");
+        let graph = root.path().join("graph.sqlite3");
+        let seed_budget = test_budget(StorageLimits::default());
+        let seed_vfs = vfs::LimitedVfs::new(Arc::clone(&seed_budget)).unwrap();
+        let mut sources = Vec::new();
+        for path in [&memory, &graph] {
+            let database = Database::open(
+                path,
+                ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE,
+                &seed_vfs,
+                &seed_budget,
+            )
+            .unwrap();
+            database.exec("PRAGMA journal_mode=WAL").unwrap();
+            database.exec("CREATE TABLE data(value TEXT)").unwrap();
+            database.exec("INSERT INTO data VALUES ('latest')").unwrap();
+            // Keep the source WAL live while the real backup worker copies it.
+            sources.push(database);
+        }
+        let published_memory = root.path().join("published-memory.sqlite3");
+        let published_graph = root.path().join("published-graph.sqlite3");
+        let mut published_hashes = Vec::new();
+        for fail_publish in [false, true] {
+            let memory_temp = root.path().join(".memory.sqlite3.tmp");
+            let graph_temp = root.path().join(".graph.sqlite3.tmp");
+            let budget = test_budget(StorageLimits::default());
+            let result = with_pair(
+                &memory,
+                &graph,
+                &memory_temp,
+                &graph_temp,
+                root.path(),
+                &budget,
+                || Ok(()),
+                |_| {
+                    for snapshot in [&memory_temp, &graph_temp] {
+                        let check = Database::open(
+                            snapshot,
+                            ffi::SQLITE_OPEN_READONLY,
+                            &seed_vfs,
+                            &seed_budget,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            check
+                                .integer("SELECT COUNT(*) FROM data WHERE value='latest'", &[])
+                                .unwrap(),
+                            1
+                        );
+                        check.close().unwrap();
+                        for suffix in ["-wal", "-shm"] {
+                            let mut sidecar = snapshot.as_os_str().to_os_string();
+                            sidecar.push(suffix);
+                            assert!(
+                                !Path::new(&sidecar).exists(),
+                                "snapshot verification left {sidecar:?}"
+                            );
+                        }
+                    }
+                    if fail_publish {
+                        return Err(ClawError::Io(
+                            "injected failure before paired publication".into(),
+                        ));
+                    }
+                    std::fs::rename(&memory_temp, &published_memory).unwrap();
+                    std::fs::rename(&graph_temp, &published_graph).unwrap();
+                    Ok(())
+                },
+            );
+            if fail_publish {
+                assert!(
+                    matches!(result, Err(ClawError::Io(ref message)) if message.contains("injected failure"))
+                );
+                assert_eq!(
+                    published_hashes,
+                    [&published_memory, &published_graph]
+                        .map(|path| budget.hash_file(path).unwrap())
+                        .to_vec()
+                );
+            } else {
+                assert!(matches!(result, Ok(Some(()))));
+                published_hashes = [&published_memory, &published_graph]
+                    .map(|path| budget.hash_file(path).unwrap())
+                    .to_vec();
+            }
+            for source in &sources {
+                // Both success and publication failure release the writer reservations.
+                source.exec("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+                assert_eq!(source.integer("SELECT COUNT(*) FROM data", &[]).unwrap(), 1);
+            }
+        }
+        for source in sources {
+            source.close().unwrap();
+        }
+    }
+
+    #[test]
     fn source_limit_and_cancellation_preserve_the_previous_pair() {
         let root = tempfile::tempdir().unwrap();
         let memory = root.path().join("memory.sqlite3");
@@ -987,6 +1087,7 @@ mod tests {
                 &seed_budget,
             )
             .unwrap();
+            database.exec("PRAGMA journal_mode=WAL").unwrap();
             database.exec("CREATE TABLE data(value TEXT)").unwrap();
             database
                 .exec("INSERT INTO data VALUES ('original')")

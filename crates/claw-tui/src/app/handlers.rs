@@ -1349,9 +1349,10 @@ impl App {
                     let output = if is_error {
                         result
                             .error
+                            .map(|error| error.message)
                             .unwrap_or_else(|| result.output_summary.clone())
                     } else {
-                        result.output
+                        result.output.text_projection()
                     };
                     let _ = tx
                         .send(TuiEvent::ToolCallComplete {
@@ -1376,39 +1377,139 @@ impl App {
             }
         };
         tokio::spawn(async move {
-            let outcome = facade
-                .dispatch_tool(
-                    run_id.clone(),
-                    "tui-tool-thread".to_string(),
-                    "tui tool dispatch".to_string(),
-                    action,
-                )
-                .await;
-            let outcome = match outcome {
-                claw_runtime::GraphOutcome::Interrupted(
-                    claw_runtime::Interrupt::Confirmation { .. },
-                ) if confirmed => facade.resume_tool(run_id.clone(), true).await,
-                other => other,
-            };
-            let (output, is_error) = match outcome {
-                claw_runtime::GraphOutcome::Completed(result) => (result.output, false),
-                claw_runtime::GraphOutcome::Recovered(output) => (output, false),
-                claw_runtime::GraphOutcome::Cancelled => {
-                    ("Tool execution was cancelled".to_string(), true)
+            let session = match facade.create_session("Manual tools").await {
+                Ok(session) => session,
+                Err(error) => {
+                    let _ = tx.send(TuiEvent::Error(error.to_string())).await;
+                    return;
                 }
-                claw_runtime::GraphOutcome::Interrupted(interrupt) => (
-                    format!("Tool execution requires follow-up: {interrupt:?}"),
-                    true,
-                ),
-                claw_runtime::GraphOutcome::Failed(error) => (error, true),
             };
-            let _ = tx
-                .send(TuiEvent::ToolCallComplete {
-                    id: run_id,
-                    result: output,
-                    is_error,
-                })
-                .await;
+            let runtime_snapshot = facade.current_snapshot();
+            let deadline = tokio::time::Instant::now()
+                + std::time::Duration::from_millis(
+                    runtime_snapshot
+                        .config
+                        .runtime
+                        .resources
+                        .run
+                        .max_duration_ms,
+                );
+            let user_message = format!("Execute tool '{}' from the TUI", action.name);
+            let mut events = facade.subscribe();
+            let accepted = match facade
+                .start_tool(
+                    claw_api::CommandRequest {
+                        thread_id: session.id,
+                        request_id: run_id,
+                        user_message: user_message.clone(),
+                        snapshot_fingerprint: runtime_snapshot.fingerprint.clone(),
+                        agent_id: None,
+                        input_parts: Vec::new(),
+                        skill_invocations: None,
+                    },
+                    claw_api::ToolCall {
+                        id: action.id,
+                        function: claw_api::FunctionCall {
+                            name: action.name,
+                            arguments: action.arguments.to_string(),
+                        },
+                    },
+                )
+                .await
+            {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    let _ = tx.send(TuiEvent::Error(error.to_string())).await;
+                    return;
+                }
+            };
+            let mut confirmation_resolved = false;
+            loop {
+                let snapshot = match facade.get_run_snapshot(&accepted.run_id).await {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        let _ = tx.send(TuiEvent::Error(error.to_string())).await;
+                        return;
+                    }
+                };
+                if snapshot.state == claw_api::RunLifecycleState::WaitingConfirmation
+                    && confirmed
+                    && !confirmation_resolved
+                {
+                    if let Err(error) = facade.resume(&accepted.run_id, true).await {
+                        let _ = tx
+                            .send(TuiEvent::Error(format!(
+                                "{error} (run: {})",
+                                accepted.run_id
+                            )))
+                            .await;
+                        return;
+                    }
+                    confirmation_resolved = true;
+                } else if (snapshot.state == claw_api::RunLifecycleState::WaitingConfirmation
+                    && !confirmed)
+                    || snapshot.recovery_required
+                {
+                    emit_operator_snapshot_projection(&tx, &accepted, &user_message, snapshot)
+                        .await;
+                    return;
+                } else if snapshot.state.is_terminal()
+                    || snapshot.state == claw_api::RunLifecycleState::CompletedPendingAck
+                {
+                    if matches!(
+                        snapshot.state,
+                        claw_api::RunLifecycleState::CompletedPendingAck
+                            | claw_api::RunLifecycleState::Completed
+                    ) {
+                        let outcome = facade.tool_outcome(&accepted.run_id).await;
+                        let output = match outcome {
+                            Ok(claw_runtime::GraphOutcome::Completed(result)) => {
+                                result.output.text_projection()
+                            }
+                            Ok(claw_runtime::GraphOutcome::Recovered(output)) => {
+                                output.text_projection()
+                            }
+                            other => {
+                                let _ = tx
+                                    .send(TuiEvent::Error(format!(
+                                        "Tool result unavailable for run {}: {other:?}",
+                                        accepted.run_id
+                                    )))
+                                    .await;
+                                return;
+                            }
+                        };
+                        if tx
+                            .send(TuiEvent::ToolCallComplete {
+                                id: accepted.run_id.clone(),
+                                result: output,
+                                is_error: false,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    emit_snapshot_projection(&facade, &tx, &accepted, &user_message, snapshot)
+                        .await;
+                    return;
+                } else {
+                    match tokio::time::timeout_at(deadline, events.recv()).await {
+                        Ok(Ok(_))
+                        | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                        other => {
+                            let _ = tx
+                                .send(TuiEvent::Error(format!(
+                                    "Tool result remains pending for run {}: {other:?}",
+                                    accepted.run_id
+                                )))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+            }
         });
     }
 
@@ -1995,6 +2096,7 @@ impl App {
             let events = facade.subscribe();
             let accepted = match facade
                 .start(claw_api::CommandRequest {
+                    skill_invocations: None,
                     thread_id: "tui-session".to_string(),
                     request_id: request_id.clone(),
                     user_message: user_message.clone(),
@@ -2722,14 +2824,14 @@ mod tests {
         app.handle_event(chat_complete(vec![
             claw_api::Message {
                 role: claw_api::Role::User,
-                content: "old request".to_string(),
+                content: "old request".into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
             },
             claw_api::Message {
                 role: claw_api::Role::Assistant,
-                content: "old response".to_string(),
+                content: "old response".into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
@@ -2739,8 +2841,8 @@ mod tests {
         let messages: Vec<_> = app.system.context.messages_iter().collect();
         assert!(app.input_queue.is_running);
         assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].content, "old request");
-        assert_eq!(messages[1].content, "new request");
+        assert_eq!(messages[0].content.text_projection(), "old request");
+        assert_eq!(messages[1].content.text_projection(), "new request");
         assert_eq!(messages[1].role, claw_api::Role::User);
         assert!(
             !app.chat
@@ -2772,7 +2874,7 @@ mod tests {
 
         app.handle_event(chat_complete(vec![claw_api::Message {
             role: claw_api::Role::Assistant,
-            content: "late response".to_string(),
+            content: "late response".into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -2887,7 +2989,7 @@ mod tests {
 
         app.handle_event(chat_complete(vec![claw_api::Message {
             role: claw_api::Role::Assistant,
-            content: "late response".to_string(),
+            content: "late response".into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,

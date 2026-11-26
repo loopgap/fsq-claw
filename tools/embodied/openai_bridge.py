@@ -1,5 +1,7 @@
 """Test-only translation between Claw chat messages and OpenAI Responses."""
 
+import base64
+import binascii
 import http.client
 import http.server
 import json
@@ -109,6 +111,78 @@ class OutputCache:
         return json.loads(_encoded(group[2]))
 
 
+def _input_part(part):
+    if not isinstance(part, dict):
+        raise BridgeError("invalid input part")
+    kind = part.get("type")
+    if kind == "text" and isinstance(part.get("text"), str):
+        return {"type": "input_text", "text": part["text"]}
+    if kind == "file_text" and isinstance(part.get("name"), str) and isinstance(part.get("text"), str):
+        return {"type": "input_text", "text": f"[Attached file: {part['name']}]\n{part['text']}"}
+    if kind == "image_base64":
+        mime, encoded = part.get("media_type"), part.get("data")
+        if mime not in ("image/png", "image/jpeg", "image/webp", "image/gif") or not isinstance(encoded, str) or not encoded or len(encoded) > MAX_FRAME_BYTES:
+            raise BridgeError("invalid image MIME or byte limit")
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except (ValueError, binascii.Error):
+            raise BridgeError("invalid image Base64") from None
+        if base64.b64encode(data).decode("ascii") != encoded:
+            raise BridgeError("noncanonical image Base64")
+        image_url = f"data:{mime};base64,{encoded}"
+    elif kind == "image_url" and isinstance(part.get("url"), str):
+        image_url = part["url"]
+        if image_url.startswith("data:"):
+            header, separator, encoded = image_url.partition(",")
+            if not separator or not header.endswith(";base64"):
+                raise BridgeError("invalid image data URL")
+            return _input_part({"type": "image_base64", "media_type": header[5:-7], "data": encoded, "detail": part.get("detail")})
+        if not image_url.startswith(("https://", "http://")):
+            raise BridgeError("invalid image URL")
+    else:
+        raise BridgeError("unsupported input part")
+    result = {"type": "input_image", "image_url": image_url}
+    detail = part.get("detail")
+    if detail is not None:
+        if detail not in ("auto", "low", "high"):
+            raise BridgeError("invalid image detail")
+        result["detail"] = detail
+    return result
+
+
+def _tool_result(content, call_id):
+    if isinstance(content, str):
+        return content, None
+    if (not isinstance(content, dict) or set(content) != {"content", "is_error"}
+            or type(content["is_error"]) is not bool or not isinstance(content["content"], list)):
+        raise BridgeError("invalid structured tool output")
+    projection, parts = [], []
+    has_image = False
+    for block in content["content"]:
+        if not isinstance(block, dict):
+            raise BridgeError("invalid tool content")
+        kind = block.get("type")
+        if kind == "text" and isinstance(block.get("text"), str):
+            projection.append(block)
+            parts.append({"type": "input_text", "text": block["text"]})
+        elif kind == "json" and "value" in block:
+            projection.append(block)
+            parts.append({"type": "input_text", "text": _encoded(block["value"]).decode("utf-8")})
+        elif kind == "binary":
+            image = _input_part({"type": "image_base64", "media_type": block.get("mime_type"), "data": block.get("data"), "detail": "low"})
+            has_image = True
+            parts.append(image)
+            projection.append({"type": "image", "mime_type": block["mime_type"]})
+        else:
+            raise BridgeError("unsupported or unhydrated tool content")
+    output = _encoded({"is_error": content["is_error"], "content": projection}).decode("utf-8")
+    observation = None
+    if has_image:
+        source = {"type": "input_text", "text": f"Tool observation for call '{call_id}'; error={content['is_error']}. Source: tool output."}
+        observation = {"role": "user", "content": [source] + parts}
+    return output, observation
+
+
 def to_responses(request, cache):
     if (not isinstance(request, dict) or not isinstance(request.get("model"), str)
             or request["model"] not in MODELS):
@@ -117,8 +191,10 @@ def to_responses(request, cache):
              "stop_sequences", "request_timeout_secs", "max_retries", "max_tokens", "tools", "stream", "input_parts"}
     if any(value not in (None, [], {}) for key, value in request.items() if key not in known):
         raise BridgeError("unsupported request field")
-    if (request.get("stream") is not None and request["stream"] is not False) or request.get("input_parts"):
-        raise BridgeError("streaming or multimodal input is unavailable")
+    if len(_encoded(request)) > MAX_FRAME_BYTES:
+        raise BridgeError("Claw model request is too large")
+    if request.get("stream") is not None and request["stream"] is not False:
+        raise BridgeError("streaming is unavailable")
     ignored_sampling_fields(request)
     for field in ("frequency_penalty", "presence_penalty", "stop_sequences"):
         if request.get(field) not in (None, []):
@@ -126,29 +202,59 @@ def to_responses(request, cache):
     messages = request.get("messages")
     if not isinstance(messages, list):
         raise BridgeError("invalid messages")
-    inputs = []
-    pending = set()
-    for message in messages:
-        if not isinstance(message, dict) or not isinstance(message.get("content"), str) or message.get("name"):
-            raise BridgeError("invalid or named message")
+    input_parts = request.get("input_parts") or []
+    if not isinstance(input_parts, list) or len(input_parts) > 8:
+        raise BridgeError("invalid input part count")
+    projected_input = [_input_part(part) for part in input_parts]
+    last_user = next((index for index in range(len(messages) - 1, -1, -1) if isinstance(messages[index], dict) and messages[index].get("role") == "User"), None)
+    if projected_input and last_user is None:
+        raise BridgeError("input parts have no original user message")
+    inputs, observations = [], []
+    pending = {}
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise BridgeError("invalid message")
         role = message.get("role")
+        original_content = message.get("content")
+        durable_user_parts = None
+        if role == "User" and isinstance(original_content, dict):
+            if set(original_content) != {"text", "parts"} or not isinstance(original_content["text"], str) or not isinstance(original_content["parts"], list):
+                raise BridgeError("invalid persistent user content")
+            durable_user_parts = [_input_part(part) for part in original_content["parts"]]
+            message = {**message, "content": original_content["text"]}
+        if role != "Tool" and (not isinstance(message.get("content"), str) or (message.get("name") and not (role == "Assistant" and message["name"] == "context_summary"))):
+            raise BridgeError("invalid or named message")
         calls = message.get("tool_calls")
         if role == "Tool":
             call_id = message.get("tool_call_id")
             if calls or not isinstance(call_id, str) or call_id not in pending:
                 raise BridgeError("unmatched function output")
-            inputs.append({"type": "function_call_output", "call_id": call_id, "output": message["content"]})
-            pending.remove(call_id)
+            if message.get("name") not in (None, pending[call_id]):
+                raise BridgeError("tool output name does not match its call")
+            output, observation = _tool_result(message.get("content"), call_id)
+            inputs.append({"type": "function_call_output", "call_id": call_id, "output": output})
+            if observation is not None:
+                observations.append(observation)
+            del pending[call_id]
+            if not pending:
+                inputs.extend(observations)
+                observations.clear()
         elif role == "Assistant" and calls:
             if pending or message.get("tool_call_id") is not None:
                 raise BridgeError("incomplete function output history")
             signatures = _calls(calls)
             inputs.extend(cache.replay(signatures, message["content"]))
-            pending = {call[0] for call in signatures}
+            pending = {call[0]: call[1] for call in signatures}
         elif role in ("System", "User", "Assistant"):
             if pending or calls or message.get("tool_call_id") is not None:
                 raise BridgeError("invalid message history")
-            inputs.append({"role": role.lower(), "content": message["content"]})
+            content = message["content"]
+            user_parts = durable_user_parts if durable_user_parts is not None else projected_input if index == last_user else None
+            if user_parts:
+                content = list(user_parts)
+                if message["content"] and not any(part == {"type": "input_text", "text": message["content"]} for part in content):
+                    content.insert(0, {"type": "input_text", "text": message["content"]})
+            inputs.append({"role": role.lower(), "content": content})
         else:
             raise BridgeError("unsupported message role")
     if pending:
@@ -179,6 +285,8 @@ def to_responses(request, cache):
             result["tools"].append({"type": "function", "name": alias,
                                     "description": function["description"],
                                     "parameters": function["parameters"], "strict": False})
+    if len(_encoded(result)) > MAX_API_BYTES:
+        raise BridgeError("model request is too large")
     cache.declare(aliases)
     return result
 

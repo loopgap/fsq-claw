@@ -795,18 +795,60 @@ async fn confirmed_motion_is_isolated_and_a_separate_estop_latches() {
     );
     assert!(device.state.lock().await.moving);
     assert_eq!(kernel.recovery_status().isolated_physical_resources, 1);
-    assert!(matches!(
-        robot_action(
-            &runner,
-            "trace",
-            "estop",
-            json!({"action": "emergency_stop"}),
-            false
+    let original_motion = serde_json::to_value(
+        device
+            .store
+            .load_action("motion", "motion")
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let estop = robot_action(
+        &runner,
+        "trace",
+        "estop",
+        json!({"action": "emergency_stop"}),
+        false,
+    )
+    .await;
+    let GraphOutcome::Completed(result) = estop else {
+        panic!("trusted stop must use its independent lane: {estop:?}");
+    };
+    assert_eq!(result.state, ExecutionState::Succeeded);
+    let output: serde_json::Value = serde_json::from_str(&result.output.text_projection()).unwrap();
+    assert_eq!(output["safe_state_confirmed"], true);
+    assert_eq!(output["safe_state_confirmation_source"], "device_ack");
+    assert_eq!(
+        device.commands().await,
+        vec![
+            RobotCommand::motion(100, 0, 250),
+            RobotCommand::EmergencyStop
+        ]
+    );
+    assert_eq!(kernel.recovery_status().isolated_physical_resources, 1);
+    assert_eq!(
+        serde_json::to_value(
+            device
+                .store
+                .load_action("motion", "motion")
+                .await
+                .unwrap()
+                .unwrap()
         )
-        .await,
-        GraphOutcome::Failed(_)
+        .unwrap(),
+        original_motion
+    );
+    assert!(matches!(
+        runner
+            .command(GraphCommand::Resume {
+                run_id: "motion".into(),
+                approved: true
+            })
+            .await,
+        GraphOutcome::Interrupted(Interrupt::UncertainSideEffect { .. })
     ));
-    assert_eq!(device.commands().await.len(), 1);
+    assert_eq!(device.commands().await.len(), 2);
 
     let (stopped_device, _, stopped_runner) = simulated_runner(robot_policy()).await;
     stopped_device.set_moving().await;
@@ -965,7 +1007,16 @@ async fn robot_actions_require_identity_and_cannot_bypass_graph() {
             robot_action(&runner, "trace", action, arguments, true).await,
             GraphOutcome::Failed(_)
         ));
-        assert!(store.load_action(action, action).await.unwrap().is_none());
+        let record = store.load_action(action, action).await.unwrap().unwrap();
+        assert_eq!(record.phase, ToolActionPhase::FailedBeforeEffect);
+        assert!(record.output.is_none());
+        assert!(
+            record
+                .error
+                .unwrap()
+                .message
+                .contains("physical resource identity")
+        );
     }
     assert!(device.sent_messages().await.is_empty());
 
@@ -1024,12 +1075,19 @@ async fn unknown_device_work_lifetime_rejects_before_prepared_or_write() {
         robot_action(&runner, "trace", "unknown-lifetime", json!({"action": "stop"}), false).await,
         GraphOutcome::Failed(ref error) if error.contains("local work lifetime is unknown")
     ));
+    let record = store
+        .load_action("unknown-lifetime", "unknown-lifetime")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.phase, ToolActionPhase::FailedBeforeEffect);
+    assert!(record.output.is_none());
     assert!(
-        store
-            .load_action("unknown-lifetime", "unknown-lifetime")
-            .await
+        record
+            .error
             .unwrap()
-            .is_none()
+            .message
+            .contains("local work lifetime is unknown")
     );
     assert!(device.sent_messages().await.is_empty());
 }
@@ -1177,7 +1235,8 @@ async fn timed_out_robot_write_retains_its_work_and_resource() {
         alias_outcome
     };
     assert!(
-        matches!(alias_outcome, GraphOutcome::Failed(ref error) if error.contains("physical resource"))
+        matches!(alias_outcome, GraphOutcome::Failed(ref error) if error.contains("physical resource")),
+        "same-device alias must remain blocked by the pending stop: {alias_outcome:?}",
     );
     assert!(matches!(
         robot_action(

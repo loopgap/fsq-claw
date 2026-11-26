@@ -210,6 +210,15 @@ impl OllamaProvider {
             .iter()
             .enumerate()
             .map(|(index, m)| {
+                if let claw_api::MessageContent::Tool(output) = &m.content
+                    && output.content.iter().any(|content| {
+                        matches!(content, claw_api::ToolContent::Binary { .. } | claw_api::ToolContent::Media { .. })
+                    })
+                {
+                    return Err(ClawError::Provider(
+                        "Ollama tool-result images are unavailable; choose a provider with tool media support".into(),
+                    ));
+                }
                 let tool_calls = m
                     .tool_calls
                     .as_ref()
@@ -235,8 +244,12 @@ impl OllamaProvider {
                     })
                     .transpose()?;
 
-                let images = if Some(index) == last_user {
-                    input_parts
+                let original_parts = match &m.content {
+                    claw_api::MessageContent::User { parts, .. } => Some(parts.as_slice()),
+                    _ if Some(index) == last_user => input_parts.map(|parts| parts.as_slice()),
+                    _ => None,
+                };
+                let images = original_parts
                         .filter(|parts| !parts.is_empty())
                         .map(|parts| -> Result<Vec<String>> {
                             parts
@@ -246,13 +259,9 @@ impl OllamaProvider {
                                 .map(|values| values.into_iter().flatten().collect())
                         })
                         .transpose()?
-                        .filter(|images| !images.is_empty())
-                } else {
-                    None
-                };
+                        .filter(|images| !images.is_empty());
 
-                let attached_text = if Some(index) == last_user {
-                    input_parts
+                let attached_text = original_parts
                         .into_iter()
                         .flat_map(|parts| parts.iter())
                         .filter_map(|part| match part {
@@ -262,13 +271,10 @@ impl OllamaProvider {
                             _ => None,
                         })
                         .collect::<Vec<_>>()
-                        .join("\n\n")
-                } else {
-                    String::new()
-                };
+                        .join("\n\n");
                 let content = if attached_text.is_empty() {
-                    m.content.clone()
-                } else if m.content.is_empty() {
+                    m.content.text_projection().into_owned()
+                } else if m.content.text_projection().is_empty() {
                     attached_text
                 } else {
                     format!("{}\n\n{}", m.content, attached_text)
@@ -625,6 +631,29 @@ mod tests {
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    #[test]
+    fn tool_images_are_rejected_before_provider_io() {
+        let message = Message {
+            role: Role::Tool,
+            content: claw_api::MessageContent::Tool(claw_api::ToolOutput {
+                is_error: false,
+                content: vec![claw_api::ToolContent::Binary {
+                    mime_type: "image/png".into(),
+                    data: vec![1, 2, 3],
+                }],
+            }),
+            name: Some("capture".into()),
+            tool_call_id: Some("capture-1".into()),
+            tool_calls: None,
+        };
+        let error = OllamaProvider::convert_messages(&[message], None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("tool-result images are unavailable")
+        );
+    }
+
     fn make_request() -> ChatRequest {
         ChatRequest {
             model: "llama3.2".into(),
@@ -831,7 +860,7 @@ mod tests {
         let result = OllamaProvider::convert_messages(
             &[Message {
                 role: Role::Assistant,
-                content: String::new(),
+                content: String::new().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![claw_api::ToolCall {

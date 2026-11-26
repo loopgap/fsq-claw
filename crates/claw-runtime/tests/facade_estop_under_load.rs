@@ -13,8 +13,7 @@
 //! runtime assembly is in front of the stop: facade run admission occupied by
 //! model calls that never return, plus the same ordinary-tool saturation. That
 //! full-load criterion previously existed only as a container experiment; this
-//! test internalizes it as a deterministic in-process gate with no docker,
-//! network, or hardware.
+//! test uses the production builtin with an isolated Microduck agent peer.
 //!
 //! Scenario (one `#[tokio::test]`, no sleeps except bounded backstops):
 //! 1. ten write runs are started through `RuntimeFacade::start`, each settles
@@ -26,7 +25,7 @@
 //!    frame;
 //! 4. for eight rounds the ordinary tool lane is saturated with four blocked
 //!    dispatches, then an emergency stop is dispatched through
-//!    `RuntimeFacade::dispatch_tool`. The stop must complete inside a one
+//!    `RuntimeFacade::start_tool`. The stop must complete inside a one
 //!    second window while all four holders are still blocked. The shared
 //!    admission budget is sized exactly so the two held runs plus the four
 //!    blocked dispatches consume every active slot with zero waiting room
@@ -46,6 +45,8 @@
 //! Out of scope, exactly as in the kernel stress: the audit-log leg of the
 //! veto line is not deterministically saturable in-process.
 
+#![cfg(all(feature = "robot", unix))]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -53,9 +54,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use claw_api::budget::TaskBudget;
 use claw_api::{
-    Action, ActionKind, ChatRequest, ClawError, CommandRequest, ExecutionState, Provider, Response,
-    RunLifecycleState, StreamChunk, Tool, ToolCompletionEvidence, ToolLimits,
-    ToolLocalWorkLifetime, ToolRecoveryCapabilities, ToolSemantics,
+    ChatRequest, ClawError, CommandRequest, ExecutionState, FunctionCall, Provider, Response,
+    RunLifecycleState, StreamChunk, Tool, ToolCall, ToolLimits, ToolSemantics,
 };
 use claw_config::Config;
 use claw_runtime::voice::{VoiceError, VoiceFrame, VoiceLimits, VoiceSession};
@@ -63,11 +63,12 @@ use claw_runtime::{
     GraphOutcome, RuntimeController, RuntimeFacade, RuntimeProfile, RuntimeServices,
 };
 use serde_json::json;
-use tokio::sync::{Semaphore, watch};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Notify, Semaphore, watch};
 
 const THREAD_ID: &str = "facade-estop-load";
 const FACADE_NORMAL_TOOL: &str = "facade_normal_load";
-const FACADE_ESTOP_TOOL: &str = "facade_emergency_stop";
+const FACADE_ESTOP_TOOL: &str = claw_api::microduck::MOTION_TOOL;
 const WRITE_RUNS: usize = 10;
 const STALLED_RUNS: usize = 2;
 const ESTOP_ITERATIONS: usize = 8;
@@ -78,6 +79,8 @@ const ESTOP_DEADLINE: Duration = Duration::from_secs(1);
 const SATURATION_DEADLINE: Duration = Duration::from_secs(1);
 const SETTLE_DEADLINE: Duration = Duration::from_secs(5);
 
+type ToolRequestResult = Result<(String, GraphOutcome), claw_runtime::RuntimeFacadeError>;
+
 /// Fake provider: every model call registers and then parks on a watch
 /// channel until the test flips it, mirroring the held-stream leg of the
 /// container experiment.
@@ -85,6 +88,22 @@ struct HeldModelProvider {
     held: Arc<watch::Sender<bool>>,
     entered: Arc<AtomicUsize>,
     finished: Arc<AtomicUsize>,
+}
+
+struct HeldModelCallGuard(Arc<AtomicUsize>);
+
+impl Drop for HeldModelCallGuard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct ActiveToolCallGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveToolCallGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[async_trait]
@@ -99,13 +118,14 @@ impl Provider for HeldModelProvider {
 
     async fn chat(&self, _request: &ChatRequest) -> Result<Response, ClawError> {
         let mut held = self.held.subscribe();
+        // Cancellation settles a call even when it never returns a response.
+        let _settled = HeldModelCallGuard(Arc::clone(&self.finished));
         self.entered.fetch_add(1, Ordering::SeqCst);
         while *held.borrow_and_update() {
             if held.changed().await.is_err() {
                 break;
             }
         }
-        self.finished.fetch_add(1, Ordering::SeqCst);
         Ok(Response {
             content: Some("held-model-released".to_string()),
             tool_calls: None,
@@ -141,6 +161,7 @@ impl Provider for HeldModelProvider {
 struct FacadeNormalLoadTool {
     active: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
+    entered: Arc<Notify>,
     release: Arc<Semaphore>,
 }
 
@@ -192,9 +213,10 @@ impl Tool for FacadeNormalLoadTool {
 
     async fn execute(&self, _arguments: serde_json::Value) -> claw_api::Result<String> {
         let active = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+        let _active = ActiveToolCallGuard(&self.active);
         self.record_peak(active);
-        let result = self
-            .release
+        self.entered.notify_one();
+        self.release
             .acquire()
             .await
             .map(|permit| {
@@ -204,68 +226,62 @@ impl Tool for FacadeNormalLoadTool {
                 permit.forget();
                 "ordinary-load-applied".to_string()
             })
-            .map_err(|_| ClawError::ResourceLimit("ordinary release closed".into()));
-        self.active.fetch_sub(1, Ordering::AcqRel);
-        result
+            .map_err(|_| ClawError::ResourceLimit("ordinary release closed".into()))
     }
 }
 
-/// Test-only emergency stop. Its semantics mirror the `emergency_stop` action
-/// of `robot_control` (crates/claw-tools/src/robot.rs), so the kernel routes
-/// it through the reserved safety lane instead of the ordinary queue, and its
-/// recovery capabilities mirror the same declaration: a successful return is
-/// the completion evidence. Without a known completion the graph classifies a
-/// successful effectful action as `Failed` even after the tool returned `Ok`.
-struct FacadeEmergencyStopTool {
+struct RobotPeer {
+    socket: std::path::PathBuf,
+    task: tokio::task::JoinHandle<usize>,
+}
+
+impl Drop for RobotPeer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn robot_peer(
+    root: &std::path::Path,
     normal_active: Arc<AtomicUsize>,
     entry_unsaturated: Arc<AtomicBool>,
-}
-
-#[async_trait]
-impl Tool for FacadeEmergencyStopTool {
-    fn name(&self) -> &str {
-        FACADE_ESTOP_TOOL
-    }
-
-    fn description(&self) -> &str {
-        "test-only emergency stop used to prove the safety lane at facade level"
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({"type": "object"})
-    }
-
-    fn semantics(&self) -> ToolSemantics {
-        ToolSemantics {
-            read_only: false,
-            idempotent: true,
-            destructive: false,
-            external_side_effect: true,
-            safety_action: true,
+) -> RobotPeer {
+    let socket = root.join("agent.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let task = tokio::spawn(async move {
+        for _ in 0..ESTOP_ITERATIONS {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            for method in ["agent.observe", "agent.acquire", "agent.stop"] {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], method);
+                let result = match method {
+                    "agent.observe" => {
+                        json!({"session":"test-session", "observation":1, "captured_ms":1})
+                    }
+                    "agent.acquire" => {
+                        json!({"session":"test-session", "lease":"test-lease", "expires_ms":1000})
+                    }
+                    _ => {
+                        if normal_active.load(Ordering::Acquire) != NORMAL_WIDTH {
+                            entry_unsaturated.store(true, Ordering::Release);
+                        }
+                        json!({"accepted":true,"action_id":request["params"]["action_id"],"sequence":1})
+                    }
+                };
+                let response = json!({"jsonrpc":"2.0", "id":request["id"], "result":result});
+                stream
+                    .get_mut()
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
         }
-    }
-
-    fn recovery_capabilities_for(
-        &self,
-        _arguments: &serde_json::Value,
-    ) -> ToolRecoveryCapabilities {
-        ToolRecoveryCapabilities {
-            local_work: ToolLocalWorkLifetime::FutureOwnsWork,
-            completion: ToolCompletionEvidence::ExecutionFinished,
-            ..ToolRecoveryCapabilities::default()
-        }
-    }
-
-    async fn execute(&self, _arguments: serde_json::Value) -> claw_api::Result<String> {
-        // Record whether the stop entered while every ordinary holder was
-        // still parked. A drop here means the stop reached execution only
-        // after ordinary work lost capacity, which the starvation counter
-        // treats as a failed round.
-        if self.normal_active.load(Ordering::Acquire) != NORMAL_WIDTH {
-            self.entry_unsaturated.store(true, Ordering::Release);
-        }
-        Ok("emergency-stop-applied".to_string())
-    }
+        ESTOP_ITERATIONS
+    });
+    RobotPeer { socket, task }
 }
 
 async fn wait_for_run_state(
@@ -287,6 +303,79 @@ async fn wait_for_run_state(
     })
     .await
     .unwrap_or_else(|_| panic!("run {run_id} never reached {expected:?}"));
+}
+
+async fn run_tool_request(
+    facade: &Arc<RuntimeFacade>,
+    request_id: String,
+    goal: &str,
+    call: ToolCall,
+) -> ToolRequestResult {
+    let started = Instant::now();
+    let started_at_utc = chrono::Utc::now();
+    let identity = request_id.clone();
+    let accepted = facade
+        .start_tool(
+            CommandRequest {
+                thread_id: THREAD_ID.into(),
+                request_id,
+                user_message: goal.into(),
+                snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+                agent_id: None,
+                input_parts: Vec::new(),
+                skill_invocations: None,
+            },
+            call,
+        )
+        .await?;
+    if matches!(
+        std::env::var("FSQ_FACADE_ESTOP_METRICS").as_deref(),
+        Ok("1")
+    ) {
+        println!(
+            "facade_tool_admission={}",
+            json!({"request_id":identity, "run_id":accepted.run_id, "trace_id":accepted.trace_id,
+                   "snapshot_fingerprint":accepted.snapshot_fingerprint, "replay":accepted.replay,
+                   "started_at_utc":started_at_utc, "accepted_at_utc":chrono::Utc::now(),
+                   "elapsed_ms":started.elapsed().as_millis()})
+        );
+    }
+    wait_for_run_state(
+        facade,
+        &accepted.run_id,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    let outcome = facade.tool_outcome(&accepted.run_id).await?;
+    Ok((accepted.run_id, outcome))
+}
+
+async fn settle_failed_round(
+    facade: &Arc<RuntimeFacade>,
+    ordinary: Vec<tokio::task::JoinHandle<ToolRequestResult>>,
+    normal_release: &Semaphore,
+    hold_sender: &watch::Sender<bool>,
+    robot: &mut RobotPeer,
+) {
+    normal_release.add_permits(NORMAL_WIDTH);
+    for (worker, mut task) in ordinary.into_iter().enumerate() {
+        match tokio::time::timeout(SETTLE_DEADLINE, &mut task).await {
+            Ok(outcome) => eprintln!("ordinary worker {worker}: {outcome:?}"),
+            Err(_) => {
+                task.abort();
+                eprintln!("ordinary worker {worker} aborted: {:?}", task.await);
+            }
+        }
+    }
+    hold_sender.send_replace(false);
+    eprintln!("failed fixture shutdown: {:?}", facade.shutdown().await);
+    robot.task.abort();
+    let _ = (&mut robot.task).await;
+    let resources = facade.resource_snapshot();
+    eprintln!(
+        "failed fixture resources: active={} waiting={}",
+        resources.active, resources.waiting,
+    );
 }
 
 fn percentile(sorted_samples: &[f64], percentile: f64) -> f64 {
@@ -333,24 +422,30 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
 
     let normal_active = Arc::new(AtomicUsize::new(0));
     let normal_peak = Arc::new(AtomicUsize::new(0));
+    let normal_entered = Arc::new(Notify::new());
     let normal_release = Arc::new(Semaphore::new(0));
     let entry_unsaturated = Arc::new(AtomicBool::new(false));
-    let tools: Vec<Arc<dyn Tool>> = vec![
-        Arc::new(FacadeNormalLoadTool {
-            active: Arc::clone(&normal_active),
-            peak: Arc::clone(&normal_peak),
-            release: Arc::clone(&normal_release),
-        }),
-        Arc::new(FacadeEmergencyStopTool {
-            normal_active: Arc::clone(&normal_active),
-            entry_unsaturated: Arc::clone(&entry_unsaturated),
-        }),
-    ];
+    std::fs::create_dir_all(&root).unwrap();
+    let health_socket = root.join("health.sock");
+    let _health_listener = tokio::net::UnixListener::bind(&health_socket).unwrap();
+    let mut robot = robot_peer(&root, normal_active.clone(), entry_unsaturated.clone()).await;
+    let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(FacadeNormalLoadTool {
+        active: Arc::clone(&normal_active),
+        peak: Arc::clone(&normal_peak),
+        entered: Arc::clone(&normal_entered),
+        release: Arc::clone(&normal_release),
+    })];
 
     let services = Arc::new(
-        RuntimeServices::start_with_tools(&config, RuntimeProfile::PcAgent, tools)
-            .await
-            .expect("shared runtime should start"),
+        RuntimeServices::start_with_microduck_motion_and_tools(
+            &config,
+            RuntimeProfile::PcAgent,
+            health_socket,
+            robot.socket.clone(),
+            tools,
+        )
+        .await
+        .expect("shared runtime should start"),
     );
     services
         .session_manager()
@@ -358,13 +453,16 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
         .await
         .expect("session should exist");
     let factory_provider = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&services));
     facade.initialize().await.expect("facade should initialize");
     let fingerprint = facade.current_snapshot().fingerprint.clone();
@@ -376,6 +474,7 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
         async move {
             facade
                 .start(CommandRequest {
+                    skill_invocations: None,
                     thread_id: THREAD_ID.to_string(),
                     request_id,
                     user_message: "hold the model under load".to_string(),
@@ -408,26 +507,7 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
     }
     assert_eq!(write_run_ids.len(), WRITE_RUNS);
 
-    // Leg two: held model calls park forever and keep their admission slots.
-    hold_sender.send_replace(true);
     let mut stalled_run_ids = Vec::with_capacity(STALLED_RUNS);
-    for index in 0..STALLED_RUNS {
-        let accepted = start_run(&facade, &format!("facade-hold-{index}"))
-            .await
-            .expect("held run should be accepted");
-        stalled_run_ids.push(accepted.run_id);
-    }
-    tokio::time::timeout(SATURATION_DEADLINE, async {
-        while entered
-            .load(Ordering::Acquire)
-            .saturating_sub(finished.load(Ordering::Acquire))
-            < STALLED_RUNS
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("held runs never entered the parked model call");
 
     // Leg three: fill the voice queue until its capacity bound rejects.
     let voice_limits = VoiceLimits {
@@ -485,36 +565,114 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
     let mut estop_latencies = Vec::with_capacity(ESTOP_ITERATIONS);
 
     for iteration in 0..ESTOP_ITERATIONS {
+        // Each saturation round uses its own original held-request deadlines.
+        hold_sender.send_replace(true);
+        stalled_run_ids.clear();
+        for index in 0..STALLED_RUNS {
+            let accepted = start_run(&facade, &format!("facade-hold-{iteration}-{index}"))
+                .await
+                .expect("held run should be accepted");
+            stalled_run_ids.push(accepted.run_id);
+        }
+        tokio::time::timeout(SATURATION_DEADLINE, async {
+            while entered
+                .load(Ordering::Acquire)
+                .saturating_sub(finished.load(Ordering::Acquire))
+                < STALLED_RUNS
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("held runs never entered the parked model call");
+
         let mut ordinary = Vec::with_capacity(NORMAL_WIDTH);
         for worker in 0..NORMAL_WIDTH {
             let facade = Arc::clone(&facade);
             let run_id = format!("facade-normal-{iteration}-{worker}");
             let action_id = format!("facade-normal-action-{iteration}-{worker}");
             ordinary.push(tokio::spawn(async move {
-                facade
-                    .dispatch_tool(
-                        run_id,
-                        THREAD_ID.to_string(),
-                        "ordinary load holding the normal lane".to_string(),
-                        Action::new(
-                            action_id,
-                            ActionKind::Custom(FACADE_NORMAL_TOOL.to_string()),
-                            FACADE_NORMAL_TOOL,
-                            json!({}),
-                        ),
-                    )
-                    .await
+                run_tool_request(
+                    &facade,
+                    run_id,
+                    "ordinary load holding the normal lane",
+                    ToolCall {
+                        id: action_id,
+                        function: FunctionCall {
+                            name: FACADE_NORMAL_TOOL.into(),
+                            arguments: json!({}).to_string(),
+                        },
+                    },
+                )
+                .await
             }));
         }
-        tokio::time::timeout(SATURATION_DEADLINE, async {
+        let saturation_started = Instant::now();
+        let saturation = tokio::time::timeout(SATURATION_DEADLINE, async {
             while normal_active.load(Ordering::Acquire) < NORMAL_WIDTH {
-                // The counter is the synchronization source; yielding avoids
-                // losing a notify between the check and waiter registration.
-                tokio::task::yield_now().await;
+                // A single waiter uses notify_one's stored permit; the counter remains authoritative.
+                normal_entered.notified().await;
             }
         })
-        .await
-        .expect("ordinary lane did not reach its bounded peak");
+        .await;
+        let saturation_elapsed_ms = saturation_started.elapsed().as_millis();
+        let saturation_sample = if saturation.is_err()
+            || matches!(
+                std::env::var("FSQ_FACADE_ESTOP_METRICS").as_deref(),
+                Ok("1")
+            ) {
+            let samples = tokio::time::timeout(SETTLE_DEADLINE, async {
+                let mut diagnostics = Vec::new();
+                for snapshot in facade.try_list_run_snapshots().await? {
+                    if snapshot
+                        .request_id
+                        .starts_with(&format!("facade-normal-{iteration}-"))
+                    {
+                        diagnostics.push(facade.run_diagnostics(&snapshot.run_id, None).await?);
+                    }
+                }
+                Ok::<_, claw_runtime::RuntimeFacadeError>(diagnostics)
+            })
+            .await;
+            Some(json!({
+                "iteration":iteration, "observed_at_utc":chrono::Utc::now(),
+                "saturation_elapsed_ms":saturation_elapsed_ms, "saturated":saturation.is_ok(),
+                "normal_active":normal_active.load(Ordering::Acquire),
+                "resources":facade.resource_snapshot(),
+                "diagnostics":samples.as_ref().map(|result| result.as_ref().map_err(|error|error.to_string())).map_err(|error|error.to_string())
+            }))
+        } else {
+            None
+        };
+        if let Some(sample) = &saturation_sample {
+            println!("facade_saturation_stage={sample}");
+        }
+        if saturation.is_err() {
+            eprintln!(
+                "ordinary saturation failed: iteration={iteration} active={} peak={}",
+                normal_active.load(Ordering::Acquire),
+                normal_peak.load(Ordering::Acquire),
+            );
+            let diagnostic_result = (|| {
+                let failure = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.tmp")
+                    .join(format!(
+                        "{}.json",
+                        root.file_name()
+                            .ok_or("failure fixture has no name")?
+                            .to_string_lossy()
+                    ));
+                std::fs::write(&failure, serde_json::to_vec_pretty(&saturation_sample)?)?;
+                eprintln!("preserved saturation diagnostics: {}", failure.display());
+                Ok::<(), Box<dyn std::error::Error>>(())
+            })();
+            if let Err(error) = diagnostic_result {
+                eprintln!("saturation diagnostics failed: {error}");
+            }
+            settle_failed_round(&facade, ordinary, &normal_release, &hold_sender, &mut robot).await;
+            eprintln!("preserved failed estop fixture: {}", root.display());
+            panic!("ordinary lane did not reach its bounded peak");
+        }
 
         if iteration == 0 {
             // The shared admission budget is now fully consumed by the two
@@ -540,8 +698,9 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
         let estop_facade = Arc::clone(&facade);
         let safety_active_for_task = Arc::clone(&safety_active);
         let safety_peak_for_task = Arc::clone(&safety_peak);
-        let estop_task = tokio::spawn(async move {
+        let mut estop_task = tokio::spawn(async move {
             let active = safety_active_for_task.fetch_add(1, Ordering::AcqRel) + 1;
+            let _active = ActiveToolCallGuard(&safety_active_for_task);
             let mut observed = safety_peak_for_task.load(Ordering::Acquire);
             while active > observed {
                 match safety_peak_for_task.compare_exchange_weak(
@@ -554,26 +713,39 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
                     Err(current) => observed = current,
                 }
             }
-            let outcome = estop_facade
-                .dispatch_tool(
-                    format!("facade-estop-{iteration}"),
-                    THREAD_ID.to_string(),
-                    "emergency stop under full load".to_string(),
-                    Action::new(
-                        format!("facade-estop-action-{iteration}"),
-                        ActionKind::Custom(FACADE_ESTOP_TOOL.to_string()),
-                        FACADE_ESTOP_TOOL,
-                        json!({"action": "emergency_stop"}),
-                    ),
-                )
-                .await;
-            safety_active_for_task.fetch_sub(1, Ordering::AcqRel);
-            outcome
-        });
-        let outcome = tokio::time::timeout(ESTOP_DEADLINE, estop_task)
+            run_tool_request(
+                &estop_facade,
+                format!("facade-estop-{iteration}"),
+                "emergency stop under full load",
+                ToolCall {
+                    id: format!("facade-estop-action-{iteration}"),
+                    function: FunctionCall {
+                        name: FACADE_ESTOP_TOOL.into(),
+                        arguments: json!({"action": "stop"}).to_string(),
+                    },
+                },
+            )
             .await
-            .expect("emergency stop was queued behind ordinary load")
-            .expect("emergency stop task panicked");
+        });
+        let stop_completion = tokio::time::timeout(ESTOP_DEADLINE, &mut estop_task).await;
+        if stop_completion.is_err() {
+            estop_task.abort();
+            eprintln!("failed stop task joined: {:?}", estop_task.await);
+        }
+        let (stop_run_id, outcome) = match stop_completion {
+            Ok(Ok(Ok(completed))) => completed,
+            failed => {
+                settle_failed_round(&facade, ordinary, &normal_release, &hold_sender, &mut robot)
+                    .await;
+                eprintln!(
+                    "failed fixture tools: normal_active={} safety_active={}",
+                    normal_active.load(Ordering::Acquire),
+                    safety_active.load(Ordering::Acquire),
+                );
+                eprintln!("preserved failed estop fixture: {}", root.display());
+                panic!("emergency stop did not settle inside its bounded window: {failed:?}");
+            }
+        };
         estop_latencies.push(started_at.elapsed().as_secs_f64() * 1_000.0);
         match outcome {
             GraphOutcome::Completed(result) => {
@@ -588,32 +760,68 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
             safety_starvation += 1;
         }
 
+        assert_eq!(
+            entered
+                .load(Ordering::SeqCst)
+                .saturating_sub(finished.load(Ordering::SeqCst)),
+            STALLED_RUNS,
+            "both model calls must remain parked through the stop"
+        );
+        // Cancel the parked model calls while ordinary work still holds its permits.
+        for run_id in &stalled_run_ids {
+            facade
+                .cancel(run_id, "facade estop test settlement")
+                .await
+                .expect("held run should cancel under load");
+            wait_for_run_state(&facade, run_id, RunLifecycleState::Cancelled).await;
+        }
+        // Cancellation preserves real provider work until the peer releases it.
+        hold_sender.send_replace(false);
+        tokio::time::timeout(SETTLE_DEADLINE, async {
+            while entered.load(Ordering::SeqCst) != finished.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("released cancelled model calls must settle before the next round");
+
         // Release one explicit token per blocked worker, then every ordinary
         // dispatch must settle as a succeeded run.
         normal_release.add_permits(NORMAL_WIDTH);
         for task in ordinary {
-            let outcome = task.await.expect("ordinary load task");
+            let (run_id, outcome) = task
+                .await
+                .expect("ordinary load task")
+                .expect("ordinary owned request");
             match outcome {
                 GraphOutcome::Completed(result) => {
                     assert_eq!(result.state, ExecutionState::Succeeded);
                 }
                 other => panic!("ordinary load did not settle: {other:?}"),
             }
+            facade
+                .acknowledge(&run_id)
+                .await
+                .expect("ordinary result must acknowledge");
         }
+        for run_id in &stalled_run_ids {
+            let snapshot = facade.get_run_snapshot(run_id).await.unwrap();
+            assert_eq!(
+                snapshot.state,
+                RunLifecycleState::Cancelled,
+                "late model completion must not revive a cancelled run"
+            );
+        }
+        facade
+            .acknowledge(&stop_run_id)
+            .await
+            .expect("stop result must acknowledge after ordinary settlement");
     }
 
     assert_eq!(safety_starvation, 0);
     assert_eq!(normal_peak.load(Ordering::Acquire), NORMAL_WIDTH);
     assert_eq!(safety_peak.load(Ordering::Acquire), 1);
 
-    // Settlement: the held runs cancel while the model call is still parked.
-    for run_id in &stalled_run_ids {
-        facade
-            .cancel(run_id, "facade estop test settlement")
-            .await
-            .expect("held run should cancel under load");
-        wait_for_run_state(&facade, run_id, RunLifecycleState::Cancelled).await;
-    }
     hold_sender.send_replace(false);
     let interrupted = voice.interrupt(1).expect("voice turn should interrupt");
     assert!(interrupted.run_id.is_none());
@@ -647,6 +855,13 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
         );
     }
 
-    services.shutdown().await.expect("runtime should stop");
+    facade.shutdown().await.expect("runtime should stop");
+    assert_eq!(
+        tokio::time::timeout(SETTLE_DEADLINE, &mut robot.task)
+            .await
+            .unwrap()
+            .unwrap(),
+        ESTOP_ITERATIONS
+    );
     std::fs::remove_dir_all(&root).ok();
 }

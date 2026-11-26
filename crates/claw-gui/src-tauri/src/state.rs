@@ -261,7 +261,7 @@ impl AppState {
             Arc::clone(&provider),
             runtime.runtime_bindings(),
             Arc::new(Self::build_provider),
-        ));
+        )?);
         let facade = RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&runtime));
         Ok(Self {
             app,
@@ -409,7 +409,7 @@ mod event_bridge_tests {
             sequence,
             messages: vec![Message {
                 role: Role::User,
-                content: "hello".to_string(),
+                content: "hello".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,

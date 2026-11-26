@@ -65,6 +65,10 @@ impl Provider for HostProvider {
         let mut capabilities = ProviderCapabilities::text_only();
         capabilities.tools = true;
         capabilities.limitation_reasons.tools = None;
+        if self.0.is_some() {
+            capabilities.multimodal_input = true;
+            capabilities.limitation_reasons.multimodal_input = None;
+        }
         capabilities
     }
 
@@ -105,7 +109,12 @@ impl Provider for HostProvider {
                 .map_err(|_| ClawError::Provider("巡检请求超过字节上限或无法编码".into()))?;
             drop(encoded_request);
             if request.messages.last().is_some_and(|message| {
-                message.role == Role::Tool && message.content.len() > context.max_response_bytes
+                message.role == Role::Tool
+                    && claw_api::budget::serialized_json_size(
+                        &message.content,
+                        context.max_response_bytes,
+                    )
+                    .is_err()
             }) {
                 return Err(ClawError::Provider("巡检结果超过字节上限".into()));
             }
@@ -185,11 +194,19 @@ impl Provider for HostProvider {
 }
 
 fn is_inspection_turn(request: &ChatRequest) -> bool {
+    if request.messages.iter().any(|message| matches!(&message.content, claw_api::MessageContent::User { parts, .. } if parts.iter().any(|part|matches!(part,claw_api::ContentPart::ImageUrl { .. } | claw_api::ContentPart::ImageBase64 { .. } | claw_api::ContentPart::ImageRef { .. })))) {
+        return false;
+    }
+    if request.input_parts.as_ref().is_some_and(|parts| parts.iter().any(|part| matches!(part, claw_api::ContentPart::ImageUrl { .. } | claw_api::ContentPart::ImageBase64 { .. })))
+        || request.messages.iter().any(|message| matches!(&message.content, claw_api::MessageContent::Tool(output) if output.content.iter().any(|content| matches!(content, claw_api::ToolContent::Binary { .. } | claw_api::ToolContent::Media { .. }))))
+    {
+        return false;
+    }
     let Some((latest, earlier)) = request.messages.split_last() else {
         return false;
     };
     if latest.role == Role::User {
-        return latest.content.trim() == HEALTH_COMMAND;
+        return matches!(&latest.content, claw_api::MessageContent::Text(text) if text.trim() == HEALTH_COMMAND);
     }
     latest.role == Role::Tool
         && latest.tool_call_id.as_ref().is_some_and(|id| {
@@ -269,7 +286,7 @@ fn inspect(request: &ChatRequest) -> claw_api::Result<Response> {
         })
     {
         return Ok(Response {
-            content: Some(latest.content.clone()),
+            content: Some(latest.content.text_projection().into_owned()),
             tool_calls: None,
             finish_reason: Some("stop".into()),
             usage: None,
@@ -387,6 +404,29 @@ fn provider_error(error: impl std::fmt::Display) -> ClawError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multimodal_history_uses_selected_gateway_and_local_inspection_stays_text_only() {
+        let local = HostProvider(None);
+        let gateway = HostProvider(Some(std::env::temp_dir().join("model.sock")));
+        assert!(!local.capabilities().multimodal_input);
+        assert!(gateway.capabilities().multimodal_input);
+        let mut request: ChatRequest = serde_json::from_value(serde_json::json!({
+            "model":"vision", "messages":[{"role":"User","content":"microduck health"}],
+        }))
+        .unwrap();
+        assert!(is_inspection_turn(&request));
+        request.input_parts = Some(Arc::new(vec![claw_api::ContentPart::ImageBase64 {
+            media_type: "image/png".into(),
+            data: "AQI=".into(),
+            detail: Some(claw_api::ImageDetail::Low),
+        }]));
+        assert!(!is_inspection_turn(&request));
+        assert_eq!(
+            gateway.resource_identity_for(&request),
+            gateway.resource_identity()
+        );
+    }
 
     #[test]
     fn model_timeout_never_turns_zero_into_the_default() {

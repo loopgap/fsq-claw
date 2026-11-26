@@ -433,6 +433,7 @@ impl Tool for RobotTool {
 /// failing sockets surface as failures instead of fabricated success.
 #[cfg(unix)]
 pub mod microduck_motion {
+    use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -448,9 +449,10 @@ pub mod microduck_motion {
         ToolSemantics,
     };
     use claw_device_bridge::microduck_agent::{
-        AgentClient, AgentError, MoveAction, RobotState, StopAction,
+        AgentClient, AgentError, Applied, Lease, MoveAction, Observation, RobotState, StopAction,
     };
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use tokio::net::UnixStream;
 
     /// Local grace added on top of the deadline horizon so the hold always
@@ -470,6 +472,57 @@ pub mod microduck_motion {
     /// `robotd/src/agent.rs:637`; the file is not part of reference commit
     /// d13be2c1a2f4b1e0b0e499b08b92f870518b1384).
     const MAX_ACTION_ID_BYTES: usize = 128;
+
+    async fn move_feedback(
+        client: &mut AgentClient<UnixStream>,
+        before: &Observation,
+        lease: &Lease,
+        action: &MoveAction,
+    ) -> std::result::Result<(Applied, Observation), AgentError> {
+        for attempt in 0..3 {
+            if let Some(record) = client.applied().await?
+                && record.session == before.session
+                && record.lease == lease.lease
+                && record.action_id == action.action_id
+                && record.sequence == action.sequence
+                && record.observation == before.observation
+                && record.applied_ms >= before.captured_ms
+                && record.applied_ms <= action.deadline_ms
+            {
+                let after = client.observe().await?;
+                let expected = [action.vx, action.vy, action.vyaw];
+                let matching_intent = after
+                    .state
+                    .as_ref()
+                    .and_then(|state| state.movement.as_ref())
+                    .is_some_and(|movement| {
+                        movement
+                            .requested
+                            .iter()
+                            .zip(expected)
+                            .all(|(actual, expected)| {
+                                (actual - f64::from(expected)).abs() <= f64::from(f32::EPSILON)
+                            })
+                    });
+                if after.session == before.session
+                    && after.observation > before.observation
+                    && after.captured_ms >= record.applied_ms
+                    && after.captured_ms <= action.deadline_ms
+                    && matching_intent
+                {
+                    return Ok((record, after));
+                }
+                break;
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        Err(AgentError::Uncertain {
+            action_id: action.action_id.clone(),
+            reason: "accepted intent has no matching write and fresh observed state".into(),
+        })
+    }
 
     /// Map an agent-channel failure onto the core error vocabulary without
     /// inventing a state the daemon did not report.
@@ -548,6 +601,7 @@ pub mod microduck_motion {
     /// Policy-gated Microduck motion tool assembled by the trusted host.
     pub struct MicroduckMotionTool {
         socket: PathBuf,
+        resource_id: String,
     }
 
     impl MicroduckMotionTool {
@@ -556,7 +610,15 @@ pub mod microduck_motion {
         /// restart surfaces as a normal tool failure instead of a startup one.
         #[must_use]
         pub fn new(socket: PathBuf) -> Self {
-            Self { socket }
+            // RuntimeServices canonicalizes the host-selected endpoint before registration.
+            let resource_id = format!(
+                "microduck-agent:{:x}",
+                Sha256::digest(socket.as_os_str().as_bytes())
+            );
+            Self {
+                socket,
+                resource_id,
+            }
         }
 
         fn action(arguments: &Value) -> Result<&str> {
@@ -612,26 +674,55 @@ pub mod microduck_motion {
                 .await
                 .map_err(|error| agent_error(MOTION_OBSERVE_METHOD, error))?;
             let observed_at = Instant::now();
-            client
+            let lease = client
                 .acquire()
                 .await
-                .map_err(|error| agent_error(MOTION_ACQUIRE_METHOD, error))?;
+                .map_err(|error| agent_error(MOTION_ACQUIRE_METHOD, error))?
+                .clone();
+            if lease.session != observation.session {
+                return Err(ClawError::Tool(
+                    "daemon session changed before move; no move sent".into(),
+                ));
+            }
             let deadline_ms = observation
                 .captured_ms
                 .checked_add(MOTION_DEADLINE_HORIZON_MS)
                 .ok_or_else(|| ClawError::Tool("observation capture time overflow".to_string()))?;
+            let action = MoveAction {
+                action_id: action_id.clone(),
+                sequence: FRESH_LEASE_SEQUENCE,
+                deadline_ms,
+                observation: observation.observation,
+                vx: velocities[0],
+                vy: velocities[1],
+                vyaw: velocities[2],
+            };
             let ack = client
-                .move_action(MoveAction {
-                    action_id: action_id.clone(),
-                    sequence: FRESH_LEASE_SEQUENCE,
-                    deadline_ms,
-                    observation: observation.observation,
-                    vx: velocities[0],
-                    vy: velocities[1],
-                    vyaw: velocities[2],
-                })
+                .move_action(action.clone())
                 .await
                 .map_err(|error| agent_error(MOTION_MOVE_METHOD, error))?;
+            let feedback = move_feedback(&mut client, &observation, &lease, &action).await;
+            let (write_record, after, feedback_error) = match feedback {
+                Ok((record, after)) => (
+                    Some(
+                        json!({"session":record.session,"action_id":record.action_id,"sequence":record.sequence,"observation":record.observation,"applied_ms":record.applied_ms}),
+                    ),
+                    Some(
+                        json!({"session":after.session,"observation":after.observation,"captured_ms":after.captured_ms,"state":state_json(after.state.as_ref())}),
+                    ),
+                    None,
+                ),
+                Err(error) => (
+                    None,
+                    None,
+                    Some(match error {
+                        AgentError::Rejected { code, .. } => {
+                            format!("feedback endpoint refused ({code})")
+                        }
+                        _ => "matching write or fresh state is unavailable".into(),
+                    }),
+                ),
+            };
             // The acknowledgment proves queue acceptance only. Holding the
             // connection until the deadline has passed is what keeps the
             // intent alive: dropping earlier would revoke it immediately.
@@ -641,11 +732,16 @@ pub mod microduck_motion {
             }
             drop(client);
             Ok(json!({
-                "ok": true,
+                "ok": write_record.is_some(),
                 "action": "move",
                 "request_status": "accepted",
                 "request_transport": "agent_socket",
-                "application_status": "intent_held_until_deadline",
+                "application_status": if write_record.is_some() { "write_and_fresh_state_observed" } else { "unconfirmed" },
+                "write_record": write_record,
+                "post_observation": after,
+                "feedback_error": feedback_error,
+                "evidence_source": "fake_control_cycle_write",
+                "physical_target": "unknown",
                 "action_id": ack.action_id,
                 "session": observation.session,
                 "observation": observation.observation,
@@ -669,10 +765,15 @@ pub mod microduck_motion {
                 .observe()
                 .await
                 .map_err(|error| agent_error(MOTION_OBSERVE_METHOD, error))?;
-            client
+            let lease = client
                 .acquire()
                 .await
                 .map_err(|error| agent_error(MOTION_ACQUIRE_METHOD, error))?;
+            if lease.session != observation.session {
+                return Err(ClawError::Tool(
+                    "daemon session changed before stop; no stop sent".into(),
+                ));
+            }
             let deadline_ms = observation
                 .captured_ms
                 .checked_add(MOTION_DEADLINE_HORIZON_MS)
@@ -685,6 +786,37 @@ pub mod microduck_motion {
                 })
                 .await
                 .map_err(|error| agent_error(MOTION_STOP_METHOD, error))?;
+            let mut after = None;
+            for attempt in 0..3 {
+                match client.observe().await {
+                    Ok(frame)
+                        if frame.session == observation.session
+                            && frame.observation > observation.observation
+                            && frame.captured_ms >= observation.captured_ms
+                            && frame
+                                .state
+                                .as_ref()
+                                .and_then(|state| state.movement.as_ref())
+                                .is_some_and(|movement| {
+                                    movement
+                                        .requested
+                                        .iter()
+                                        .chain(&movement.applied)
+                                        .all(|value| value.abs() <= f64::from(f32::EPSILON))
+                                }) =>
+                    {
+                        after = Some(
+                            json!({"session":frame.session,"observation":frame.observation,"captured_ms":frame.captured_ms,"state":state_json(frame.state.as_ref())}),
+                        );
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
             drop(client);
             Ok(json!({
                 "ok": true,
@@ -694,6 +826,8 @@ pub mod microduck_motion {
                 "application_status": "velocity_intent_cleared",
                 "action_id": ack.action_id,
                 "session": observation.session,
+                "feedback_status": if after.is_some() { "intent_clear_and_fresh_state_observed" } else { "unconfirmed" },
+                "post_observation": after,
                 "safe_state": "unconfirmed",
                 "safe_state_confirmation_source": "daemon_ack_clears_velocity_intent_only",
                 "stopping": "robotd is responsible for stopping; this does not prove physical stopping",
@@ -705,20 +839,32 @@ pub mod microduck_motion {
             &self,
             arguments: Value,
             context: Option<&ToolExecutionContext>,
-        ) -> Result<String> {
-            match Self::action(&arguments)? {
+        ) -> Result<ToolOutput> {
+            let text = match Self::action(&arguments)? {
                 "observe" => self.run_observe().await,
                 "move" => self.run_move(&arguments, context).await,
                 "stop" => self.run_stop(context).await,
                 other => Err(ClawError::Tool(format!(
                     "unknown microduck motion action: {other}"
                 ))),
-            }
+            }?;
+            let value: Value = serde_json::from_str(&text)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            let is_error = value["action"] == "move"
+                && value["application_status"] != "write_and_fresh_state_observed";
+            Ok(ToolOutput {
+                content: vec![claw_api::ToolContent::Json { value }],
+                is_error,
+            })
         }
     }
 
     #[async_trait]
     impl Tool for MicroduckMotionTool {
+        fn physical_resource(&self) -> Option<&str> {
+            Some(&self.resource_id)
+        }
+
         fn name(&self) -> &str {
             MOTION_TOOL
         }
@@ -758,6 +904,15 @@ pub mod microduck_motion {
         }
 
         async fn execute(&self, arguments: Value) -> Result<String> {
+            let output = self.execute_for_owner(arguments, None).await?;
+            if output.is_error {
+                Err(ClawError::Tool(output.text_projection()))
+            } else {
+                Ok(output.text_projection())
+            }
+        }
+
+        async fn execute_output(&self, arguments: Value) -> Result<ToolOutput> {
             self.execute_for_owner(arguments, None).await
         }
 
@@ -766,9 +921,7 @@ pub mod microduck_motion {
             arguments: Value,
             context: &ToolExecutionContext,
         ) -> Result<ToolOutput> {
-            self.execute_for_owner(arguments, Some(context))
-                .await
-                .map(ToolOutput::text)
+            self.execute_for_owner(arguments, Some(context)).await
         }
 
         fn classify(&self, arguments: &Value) -> ToolRisk {
@@ -804,7 +957,7 @@ pub mod microduck_motion {
             match arguments.get("action").and_then(Value::as_str) {
                 Some("observe") => ToolSemantics {
                     read_only: true,
-                    idempotent: true,
+                    idempotent: false,
                     destructive: false,
                     external_side_effect: false,
                     safety_action: false,
@@ -829,11 +982,9 @@ pub mod microduck_motion {
 
         fn recovery_capabilities_for(&self, arguments: &Value) -> ToolRecoveryCapabilities {
             let completion = match arguments.get("action").and_then(Value::as_str) {
-                // observe returns after its read finished; stop's synchronous
-                // daemon acknowledgment proves the velocity intent was
-                // cleared. A move acknowledgment only queues an intent, so it
-                // cannot prove completion.
-                Some("observe" | "stop") => ToolCompletionEvidence::ExecutionFinished,
+                // Move returns success only after matching the fake write and a fresh state;
+                // it establishes executor completion, never a physical target.
+                Some("observe" | "stop" | "move") => ToolCompletionEvidence::ExecutionFinished,
                 _ => ToolCompletionEvidence::Unknown,
             };
             ToolRecoveryCapabilities {
@@ -1034,7 +1185,7 @@ pub mod microduck_motion {
                 .dispatch(&request(json!({"action": "observe"})), &read_only)
                 .await;
             assert_eq!(result.state, ExecutionState::Succeeded);
-            let output: Value = serde_json::from_str(&result.output).unwrap();
+            let output = result.output.structured_value().unwrap();
             assert_eq!(output["session"], "fake");
             assert_eq!(output["observation"], 7);
             assert_eq!(output["captured_ms"], 1_000);
@@ -1086,6 +1237,13 @@ pub mod microduck_motion {
                 assert_eq!(params["vyaw"], 0.0_f32);
                 fake_moves.fetch_add(1, Ordering::SeqCst);
                 let move_replied_at = Instant::now();
+                reply(&mut stream, "agent.applied", json!({"applied": {
+                    "session":"fake", "lease":"fake-lease", "action_id":"microduck_move", "sequence":1,
+                    "observation":7, "applied_ms":1_005,
+                }})).await;
+                reply(&mut stream, "agent.observe", json!({"session":"fake", "observation":8, "captured_ms":1_010,
+                    "state":{"move":{"requested":[0.01,0,0],"applied":[0.01,0,0],"limited_by":[]},"velocities":[0.1]}
+                })).await;
                 expect_close(&mut stream).await;
                 assert!(
                     move_replied_at.elapsed() >= Duration::from_millis(MOTION_DEADLINE_HORIZON_MS),
@@ -1098,7 +1256,14 @@ pub mod microduck_motion {
             fake.await.unwrap();
             assert_eq!(moves.load(Ordering::SeqCst), 1);
             assert_eq!(output["request_status"], "accepted");
-            assert_eq!(output["application_status"], "intent_held_until_deadline");
+            assert_eq!(
+                output["application_status"],
+                "write_and_fresh_state_observed"
+            );
+            assert_eq!(output["write_record"]["action_id"], "microduck_move");
+            assert_eq!(output["post_observation"]["observation"], 8);
+            assert_eq!(output["physical_target"], "unknown");
+            assert!(!output.to_string().contains("fake-lease"));
             assert_eq!(
                 output["intent_deadline_ms"],
                 1_000 + MOTION_DEADLINE_HORIZON_MS
@@ -1146,6 +1311,14 @@ pub mod microduck_motion {
                 assert_eq!(params["action_id"], "microduck_stop");
                 assert_eq!(params["deadline_ms"], 2_000 + MOTION_DEADLINE_HORIZON_MS);
                 assert!(params.get("observation").is_none());
+                reply(
+                    &mut stream,
+                    "agent.observe",
+                    json!({"session":"fake","observation":4,"captured_ms":2_005,
+                        "state":{"move":{"requested":[0,0,0],"applied":[0,0,0]}}
+                    }),
+                )
+                .await;
                 expect_close(&mut stream).await;
             });
             let motion = tool(&socket);
@@ -1156,12 +1329,107 @@ pub mod microduck_motion {
             assert_eq!(output["request_status"], "accepted");
             assert_eq!(output["application_status"], "velocity_intent_cleared");
             assert_eq!(output["safe_state"], "unconfirmed");
+            assert_eq!(
+                output["feedback_status"],
+                "intent_clear_and_fresh_state_observed"
+            );
             assert!(
                 output["stopping"]
                     .as_str()
                     .unwrap()
                     .contains("does not prove physical stopping")
             );
+        }
+
+        #[tokio::test]
+        async fn mismatched_write_or_stale_state_never_completes_or_resends_the_move() {
+            for fault in [
+                "action",
+                "session",
+                "lease",
+                "sequence",
+                "observation",
+                "write_time",
+                "old_state",
+                "old_state_session",
+                "missing_state",
+                "different_intent",
+            ] {
+                let directory = tempfile::tempdir().unwrap();
+                let socket = directory.path().join("robotd.sock");
+                let listener = UnixListener::bind(&socket).unwrap();
+                let fake = tokio::spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    reply(
+                        &mut stream,
+                        "agent.observe",
+                        json!({"session":"fake","observation":7,"captured_ms":1_000}),
+                    )
+                    .await;
+                    reply(
+                        &mut stream,
+                        "agent.acquire",
+                        json!({"session":"fake","lease":"private-lease","expires_ms":1_500}),
+                    )
+                    .await;
+                    reply(
+                        &mut stream,
+                        "agent.move",
+                        json!({"action_id":"microduck_move","accepted":true}),
+                    )
+                    .await;
+                    let mut record = json!({"session":"fake","lease":"private-lease","action_id":"microduck_move","sequence":1,"observation":7,"applied_ms":1_005});
+                    match fault {
+                        "action" => record["action_id"] = json!("another-action"),
+                        "session" => record["session"] = json!("another-session"),
+                        "lease" => record["lease"] = json!("another-lease"),
+                        "sequence" => record["sequence"] = json!(2),
+                        "observation" => record["observation"] = json!(6),
+                        "write_time" => record["applied_ms"] = json!(999),
+                        _ => {}
+                    }
+                    let bad_record = matches!(
+                        fault,
+                        "action" | "session" | "lease" | "sequence" | "observation" | "write_time"
+                    );
+                    for _ in 0..if bad_record { 3 } else { 1 } {
+                        reply(&mut stream, "agent.applied", json!({"applied":record})).await;
+                    }
+                    if !bad_record {
+                        let mut after = json!({"session":"fake","observation":8,"captured_ms":1_010,"state":{"move":{"requested":[0.01,0,0],"applied":[0.01,0,0]}}});
+                        match fault {
+                            "old_state" => after["observation"] = json!(7),
+                            "old_state_session" => after["session"] = json!("another-session"),
+                            "missing_state" => after["state"] = Value::Null,
+                            "different_intent" => {
+                                after["state"]["move"]["requested"] = json!([0.25, 0, 0])
+                            }
+                            _ => unreachable!(),
+                        }
+                        reply(&mut stream, "agent.observe", after).await;
+                    }
+                    expect_close(&mut stream).await;
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                            .await
+                            .is_err()
+                    );
+                });
+                let result = tool(&socket)
+                    .execute_output(move_arguments())
+                    .await
+                    .unwrap();
+                assert!(result.is_error, "{fault}");
+                let [claw_api::ToolContent::Json { value }] = result.content.as_slice() else {
+                    panic!("missing structured feedback");
+                };
+                assert_eq!(value["request_status"], "accepted");
+                assert_eq!(value["application_status"], "unconfirmed");
+                assert_eq!(value["physical_target"], "unknown");
+                assert!(!result.text_projection().contains("private-lease"));
+                fake.await.unwrap();
+            }
         }
 
         #[tokio::test]
@@ -1304,15 +1572,21 @@ pub mod microduck_motion {
                     json!({"action_id": "microduck_move", "accepted": true}),
                 )
                 .await;
-                // The tool holds the connection until the intent deadline.
+                for _ in 0..3 {
+                    reply(&mut stream, "agent.applied", json!({"applied":null})).await;
+                }
                 expect_close(&mut stream).await;
             });
             let motion = tool(&socket);
-            let output: Value =
-                serde_json::from_str(&motion.execute(move_arguments()).await.unwrap()).unwrap();
+            let result = motion.execute_output(move_arguments()).await.unwrap();
+            assert!(result.is_error);
+            let [claw_api::ToolContent::Json { value: output }] = result.content.as_slice() else {
+                panic!("expected structured move result");
+            };
             fake.await.unwrap();
             assert_eq!(output["request_status"], "accepted");
-            assert_eq!(output["application_status"], "intent_held_until_deadline");
+            assert_eq!(output["application_status"], "unconfirmed");
+            assert_eq!(output["ok"], false);
             let stopping = output["stopping"].as_str().unwrap_or_else(|| {
                 panic!("move output must carry the stopping statement: {output}")
             });
@@ -1357,6 +1631,14 @@ pub mod microduck_motion {
                     json!({"action_id": "microduck_stop", "accepted": true}),
                 )
                 .await;
+                for sequence in 7..10 {
+                    reply(
+                        &mut stream,
+                        "agent.observe",
+                        json!({"session":"fake","observation":sequence,"captured_ms":3_010}),
+                    )
+                    .await;
+                }
                 expect_close(&mut stream).await;
             });
             let motion = tool(&socket);
@@ -1367,6 +1649,7 @@ pub mod microduck_motion {
             assert_eq!(output["request_status"], "accepted");
             assert_eq!(output["application_status"], "velocity_intent_cleared");
             assert_eq!(output["safe_state"], "unconfirmed");
+            assert_eq!(output["feedback_status"], "unconfirmed");
             assert_eq!(
                 output["safe_state_confirmation_source"],
                 "daemon_ack_clears_velocity_intent_only"
@@ -1406,7 +1689,11 @@ pub mod microduck_motion {
                     json!({"action_id": "microduck_move", "accepted": true}),
                 )
                 .await;
-                moved_tx.send(()).ok();
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let pending: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(pending["method"], "agent.applied");
+                moved_tx.send(()).unwrap();
                 // The intent is queued and this connection holds it. A
                 // cancelled tool future must drop the connection, which is
                 // the daemon-visible revoke path.
@@ -1421,11 +1708,7 @@ pub mod microduck_motion {
             let motion = tool(&socket);
             let handle = tokio::spawn(async move { motion.execute(move_arguments()).await });
             moved_rx.await.unwrap();
-            // Let the tool consume the acknowledgment and enter its hold
-            // phase: aborting with the reply still unread in the socket
-            // buffer would close with a reset instead of a clean EOF, and
-            // the lease semantics under test are the clean drop.
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            // The peer observed the follow-up read, so ACK consumption is proven.
             handle.abort();
             let outcome = handle.await;
             let cancelled = matches!(outcome, Err(ref join_error) if join_error.is_cancelled());

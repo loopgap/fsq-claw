@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import pathlib
@@ -32,6 +33,102 @@ def declared_cache():
 
 
 class ConversionTests(unittest.TestCase):
+    def test_persistent_user_media_keeps_each_request_image_and_never_enters_tool_output(self):
+        original=request([
+            {"role":"User","content":{"text":"first","parts":[{"type":"image_base64","media_type":"image/png","data":"AQI=","detail":"low"}]}},
+            {"role":"Assistant","content":"saved observation"},
+            {"role":"User","content":{"text":"second","parts":[{"type":"image_base64","media_type":"image/png","data":"BA==","detail":"high"}]}},
+        ])
+        before=json.dumps(original,sort_keys=True)
+        result=bridge.to_responses(original,bridge.OutputCache())["input"]
+        self.assertEqual(result[0]["content"][0],{"type":"input_text","text":"first"})
+        self.assertEqual(result[0]["content"][1]["image_url"],"data:image/png;base64,AQI=")
+        self.assertEqual(result[2]["content"][1]["image_url"],"data:image/png;base64,BA==")
+        self.assertEqual(json.dumps(original,sort_keys=True),before)
+        original["messages"][0]["content"]["parts"]=[{"type":"image_ref","reference":{"id":"unhydrated"}}]
+        with self.assertRaises(bridge.BridgeError): bridge.to_responses(original,bridge.OutputCache())
+    def test_media_results_keep_atomic_calls_error_order_and_original_user_attachments(self):
+        cache = declared_cache()
+        outputs = tool_output()
+        outputs.append({**outputs[1], "id": "fc-two", "call_id": "call-two"})
+        reply = bridge.from_responses({"status": "completed", "output": outputs}, cache)
+        history = request()["messages"] + [
+            {"role": "Assistant", "content": "", "tool_calls": reply["tool_calls"]},
+            {"role": "Tool", "name": "microduck_health", "tool_call_id": "call-test", "content": {
+                "is_error": True, "content": [{"type": "text", "text": "before"},
+                    {"type": "binary", "mime_type": "image/png", "data": "AQI="},
+                    {"type": "json", "value": {"observed": False}}]}},
+            {"role": "Tool", "tool_call_id": "call-two", "content": "second result"},
+        ]
+        original = request(history)
+        original["input_parts"] = [{"type": "text", "text": "Check."},
+            {"type": "image_base64", "media_type": "image/png", "data": "BA==", "detail": "high"}]
+        before = json.dumps(original, sort_keys=True)
+        converted = bridge.to_responses(original, cache)["input"]
+        self.assertEqual(converted[1]["content"], [{"type": "input_text", "text": "Check."},
+            {"type": "input_image", "image_url": "data:image/png;base64,BA==", "detail": "high"}])
+        self.assertEqual([item["type"] for item in converted[5:7]], ["function_call_output", "function_call_output"])
+        self.assertTrue(json.loads(converted[5]["output"])["is_error"])
+        observation = converted[7]
+        self.assertEqual(observation["role"], "user")
+        self.assertIn("call-test", observation["content"][0]["text"])
+        self.assertEqual([part["type"] for part in observation["content"][1:]], ["input_text", "input_image", "input_text"])
+        self.assertEqual(observation["content"][2]["detail"], "low")
+        self.assertEqual(json.dumps(original, sort_keys=True), before)
+
+    def test_media_rejects_bad_encoding_mime_unhydrated_refs_and_wrong_call_source(self):
+        for block in [{"type": "binary", "mime_type": "text/html", "data": "AQI="},
+                      {"type": "binary", "mime_type": "image/png", "data": "AR=="},
+                      {"type": "binary", "mime_type": "image/png", "data": "AQI"},
+                      {"type": "media", "reference": {"id": "untrusted"}}]:
+            with self.subTest(block=block), self.assertRaises(bridge.BridgeError):
+                bridge._tool_result({"is_error": False, "content": [block]}, "call-test")
+        cache = declared_cache()
+        reply = bridge.from_responses({"status": "completed", "output": tool_output()}, cache)
+        history = [{"role": "Assistant", "content": "", "tool_calls": reply["tool_calls"]},
+            {"role": "Tool", "name": "another_tool", "tool_call_id": "call-test", "content": "result"}]
+        with self.assertRaisesRegex(bridge.BridgeError, "name does not match"):
+            bridge.to_responses(request(history), cache)
+        with self.assertRaisesRegex(bridge.BridgeError, "original user"):
+            bridge.to_responses({**request([]), "input_parts": [{"type": "text", "text": "orphan"}]}, cache)
+
+    def test_media_checks_actual_neutral_and_api_json_byte_limits(self):
+        original = {**request(), "input_parts": [{"type": "image_base64", "media_type": "image/png", "data": "AQI="}]}
+        original["messages"][-1]["content"] = ""
+        overhead = len(bridge._encoded(original))
+        for delta in (-1, 0, 1):
+            with self.subTest(layer="neutral", delta=delta):
+                original["messages"][-1]["content"] = "x" * (bridge.MAX_FRAME_BYTES + delta - overhead)
+                self.assertEqual(len(bridge._encoded(original)), bridge.MAX_FRAME_BYTES + delta)
+                if delta > 0:
+                    with self.assertRaisesRegex(bridge.BridgeError, "Claw model request is too large"):
+                        bridge.to_responses(original, bridge.OutputCache())
+                else:
+                    converted = bridge.to_responses(original, bridge.OutputCache())
+                    self.assertEqual(converted["input"][-1]["content"][-1]["type"], "input_image")
+
+        output = tool_output()
+        cache = declared_cache()
+        reply = bridge.from_responses({"status": "completed", "output": output}, cache)
+        history = request(request()["messages"] + [
+            {"role": "Assistant", "content": "", "tool_calls": reply["tool_calls"]},
+            {"role": "Tool", "tool_call_id": "call-test", "content": "healthy"}])
+        overhead = len(bridge._encoded(bridge.to_responses(history, cache)))
+        for delta in (-1, 0, 1):
+            with self.subTest(layer="api", delta=delta):
+                candidate = json.loads(json.dumps(output))
+                candidate[0]["encrypted_content"] += "x" * (bridge.MAX_API_BYTES + delta - overhead)
+                cache = declared_cache()
+                bridge.from_responses({"status": "completed", "output": candidate}, cache)
+                self.assertLess(len(bridge._encoded(history)), bridge.MAX_FRAME_BYTES)
+                if delta > 0:
+                    with self.assertRaisesRegex(bridge.BridgeError, "model request is too large"):
+                        bridge.to_responses(history, cache)
+                else:
+                    converted = bridge.to_responses(history, cache)
+                    self.assertEqual(len(bridge._encoded(converted)), bridge.MAX_API_BYTES + delta)
+                    self.assertEqual(converted["input"][-1]["call_id"], "call-test")
+
     def test_request_keeps_model_token_limit_and_tool_schema(self):
         original = request()
         result = bridge.to_responses(original, bridge.OutputCache())
@@ -159,6 +256,8 @@ class ConversionTests(unittest.TestCase):
 
 
 class RelayTests(unittest.TestCase):
+    camera_fixture = pathlib.Path(__file__).resolve().parents[3] / "tests/fixtures/embodied/camera-320-gray.png"
+
     def test_http_headers_only_expose_safe_diagnostics(self):
         exchange = type("Exchange", (), {"last_diagnostics": {"ignored_sampling_fields": ["temperature"]}})()
         self.assertEqual(bridge._sampling_header(exchange), "temperature")
@@ -211,7 +310,9 @@ class RelayTests(unittest.TestCase):
                     "content": [{"type": "output_text", "text": "OK"}]}]}).encode()
 
         class Opener:
+            calls = 0
             def open(self, outbound, timeout):
+                self.calls += 1
                 self.outbound, self.timeout = outbound, timeout
                 return Response()
 
@@ -223,6 +324,49 @@ class RelayTests(unittest.TestCase):
         payload = json.loads(opener.outbound.data)
         self.assertNotIn("temperature", payload)
         self.assertEqual(payload["max_output_tokens"], 4096)
+        self.assertEqual(opener.calls, 1)
+
+        frame = self.camera_fixture.read_bytes()
+        self.assertTrue(frame.startswith(b"\x89PNG\r\n\x1a\n"))
+        encoded = base64.b64encode(frame).decode("ascii")
+        for source in ("user", "tool"):
+            for max_tokens in (512, 4096):
+                with self.subTest(source=source, max_tokens=max_tokens):
+                    original, cache = request(), declared_cache()
+                    original["max_tokens"] = max_tokens
+                    if source == "user":
+                        original["messages"][-1]["content"] = {"text": "检查图像", "parts": [
+                            {"type": "image_base64", "media_type": "image/png", "data": encoded, "detail": "low"}]}
+                    else:
+                        reply = bridge.from_responses({"status": "completed", "output": tool_output()}, cache)
+                        original["messages"] += [
+                            {"role": "Assistant", "content": "", "tool_calls": reply["tool_calls"]},
+                            {"role": "Tool", "tool_call_id": "call-test", "content": {"is_error": False,
+                                "content": [{"type": "binary", "mime_type": "image/png", "data": encoded}]}}]
+                    before = bridge._encoded(original)
+                    self.assertLessEqual(len(before), bridge.MAX_FRAME_BYTES)
+                    opener = Opener()
+                    result = bridge.call_openai(original, "synthetic-key", cache, opener)
+                    self.assertEqual(opener.calls, 1)
+                    self.assertEqual(result["content"], "OK")
+                    self.assertEqual(bridge._encoded(original), before)
+                    self.assertLessEqual(len(opener.outbound.data), bridge.MAX_API_BYTES)
+                    payload = json.loads(opener.outbound.data)
+                    self.assertEqual(payload["max_output_tokens"], max_tokens)
+                    self.assertEqual(payload["model"], original["model"])
+                    observation = payload["input"][-1]
+                    self.assertEqual(observation["role"], "user")
+                    images = [part for part in observation["content"] if part["type"] == "input_image"]
+                    self.assertEqual(len(images), 1)
+                    self.assertEqual(images[0]["detail"], "low")
+                    header, data = images[0]["image_url"].split(",", 1)
+                    self.assertEqual(header, "data:image/png;base64")
+                    self.assertEqual(base64.b64decode(data, validate=True), frame)
+                    if source == "tool":
+                        self.assertEqual(payload["input"][-2]["call_id"], "call-test")
+                        self.assertIn("Tool observation for call 'call-test'", observation["content"][0]["text"])
+                    else:
+                        self.assertEqual(observation["content"][0], {"type": "input_text", "text": "检查图像"})
 
         class Large(Response):
             headers = {"Content-Length": str(bridge.MAX_API_BYTES + 1)}
@@ -280,6 +424,33 @@ class RelayTests(unittest.TestCase):
         reader = io.BytesIO(json.dumps({"id": 2, "request": request()}).encode() + b"\n")
         self.assertEqual(bridge.host_relay(reader, io.BytesIO(), "synthetic-key", fail), 1)
         self.assertEqual(len(calls), 1)
+
+        for layer in ("neutral", "envelope"):
+            for delta in (-1, 0, 1):
+                with self.subTest(layer=layer, delta=delta):
+                    original = request()
+                    original["messages"][-1]["content"] = ""
+                    if layer == "neutral":
+                        overhead = len(bridge._encoded(original))
+                        original["messages"][-1]["content"] = "x" * (bridge.MAX_FRAME_BYTES + delta - overhead)
+                    frame = bridge._encoded({"id": 1, "request": original})
+                    if layer == "envelope":
+                        frame += b" " * (bridge.MAX_FRAME_BYTES + 1024 + delta - len(frame) - 1)
+                    frame += b"\n"
+                    seen, writer = [], io.BytesIO()
+                    def send(value, _key, _cache):
+                        seen.append(value)
+                        return {"content": "OK", "finish_reason": "stop"}
+                    result = bridge.host_relay(io.BytesIO(frame), writer, "synthetic-key", send)
+                    self.assertEqual(result, int(delta > 0))
+                    self.assertEqual(len(seen), int(delta <= 0))
+                    if delta <= 0:
+                        self.assertEqual(json.loads(writer.getvalue())["data"]["content"], "OK")
+                    else:
+                        self.assertEqual(writer.getvalue(), b"")
+                        fresh = bridge._encoded({"id": 1, "request": request()}) + b"\n"
+                        self.assertEqual(bridge.host_relay(io.BytesIO(fresh), writer, "synthetic-key", send), 0)
+                        self.assertEqual(len(seen), 1)
 
     def test_host_timeout_ends_relay_before_late_result(self):
         release = threading.Event()

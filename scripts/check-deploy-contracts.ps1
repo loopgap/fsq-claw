@@ -1,164 +1,75 @@
-# Single shared definition of the deploy-script contracts. Both verification
-# entrances call this one file so there is exactly one rule set to maintain:
-#   - local gate: scripts/quality-check.ps1 `deploy-script-contracts` step
-#     (hardware stage, advisory; a host without bash records an advisory NotRun)
-#   - CI: .github/workflows/quality.yml hardware-contracts job (required; Linux
-#     runners always have bash, so any non-zero exit fails the job)
-#
-# The rule set (one definition, two callers):
-#   1. bash -n on the four scripts/deploy/*.sh scripts (preflight, health-probe,
-#      deploy-bundle, test-health-probe).
-#   2. shellcheck --severity=warning on the same four scripts. shellcheck is
-#      looked up on PATH and then .tmp/tools (shellcheck.exe, shellcheck); it
-#      runs only when present, and an absent binary is registered as an explicit
-#      SKIP line - never as a silent pass, never as a fake failure.
-#   3. bash scripts/deploy/test-health-probe.sh regression self-test. Fail-closed
-#      twice: the exit code must be 0, and the summary line must exist with a
-#      non-zero pass count and zero failures, so an empty or truncated run
-#      cannot read as a pass.
-#
-# Exit codes: 0 = all checks passed; 1 = a check failed; 2 = bash is unavailable
-# (nothing could be executed - the local gate classifies this as advisory NotRun,
-# CI treats it as a failure).
-
+# 部署脚本契约门禁的委托层：检查逻辑的唯一事实源在 xtask 的 shell-static 子命令
+# （xtask/src/shell_static.rs），本文件不再包含任何检查规则，只负责二进制解析与
+# 退出码透传。调用方（本地门禁 / CI hardware-contracts job）契约不变：
+#   退出码 0 = 全部通过（SKIP 如实登记）；1 = 任一 FAIL；2 = bash 不可用（本机
+#   NotRun，本地门禁按建议性处理，CI 视为失败）。旧式「部署脚本契约」判定行由
+#   xtask shell-static 打印，CI 日志保持可读。
 $ErrorActionPreference = "Stop"
-if (Get-Variable PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
-    $PSNativeCommandUseErrorActionPreference = $false
-}
-# Git Bash and CI Linux emit UTF-8. pwsh on Windows decodes native child output
-# with the console codepage by default, which turned the self-test's Chinese
-# summary line into mojibake and made the summary check below fail on a run
-# that had actually passed. Decode child output as UTF-8 explicitly; a host
-# that rejects the change keeps environment-controlled decoding, and the
-# fail-closed summary check then surfaces the mismatch instead of hiding it.
 try {
     [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 } catch {
     Write-Warning ("Unable to force UTF-8 child-output decoding: {0}" -f $_.Exception.Message)
 }
-
+# 二进制新鲜度校验（与容器路径 xtask/src/runner.rs container_binary_fresh 同源）：
+# 二进制 mtime 必须不早于任一参与构建的源码文件（xtask 与两个下沉库的全部 .rs
+# 与三个 Cargo.toml、根 Cargo.toml/Cargo.lock），否则视为过期——静默执行旧规则集编译的二进制会让门禁对
+# 自身规则产生陈旧判定，过期一律跳过该候选、回落 cargo run（cargo run 以源码
+# 现态为准，自重建）。stat 失败按过期处理（fail-closed）。显式 CLAW_XTASK_BIN
+# 与容器路径语义一致：调用方自担其有效性，不做此校验。
+function Test-XtaskBinaryFresh {
+    param([string]$BinaryPath, [string]$RepoRoot)
+    try {
+        $binaryTime = (Get-Item -LiteralPath $BinaryPath -ErrorAction Stop).LastWriteTimeUtc
+        foreach ($relative in @(
+            "Cargo.toml",
+            "Cargo.lock",
+            "xtask/Cargo.toml",
+            "crates/claw-deploy-core/Cargo.toml",
+            "crates/claw-probe-core/Cargo.toml"
+        )) {
+            $path = Join-Path $RepoRoot $relative
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+            if ((Get-Item -LiteralPath $path).LastWriteTimeUtc -gt $binaryTime) { return $false }
+        }
+        foreach ($relative in @(
+            "xtask/src",
+            "crates/claw-deploy-core/src",
+            "crates/claw-probe-core/src"
+        )) {
+            $dir = Join-Path $RepoRoot $relative
+            if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $false }
+            $newest = Get-ChildItem -LiteralPath $dir -Recurse -File -Filter *.rs `
+                -ErrorAction Stop |
+                Sort-Object -Property LastWriteTimeUtc -Descending | Select-Object -First 1
+            if ($null -eq $newest) { return $false }
+            if ($newest.LastWriteTimeUtc -gt $binaryTime) { return $false }
+        }
+    } catch {
+        return $false
+    }
+    return $true
+}
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
-$deployDir = Join-Path $repoRoot "scripts\deploy"
-$deployScripts = @("preflight.sh", "health-probe.sh", "deploy-bundle.sh", "test-health-probe.sh")
-$shellcheckCandidates = @(
-    (Join-Path $repoRoot ".tmp\tools\shellcheck.exe"),
-    (Join-Path $repoRoot ".tmp\tools\shellcheck")
-)
-$selfTestSummaryPattern = '== 汇总：通过 (\d+) / 失败 (\d+) =='
-
-$failed = 0
-
-function Write-Check {
-    param([string]$Status, [string]$Message)
-    Write-Host ("[{0}] {1}" -f $Status, $Message)
-}
-
-function Convert-ToBashPath {
-    param([string]$Path)
-    return $Path.Replace('\', '/')
-}
-
-# ---- bash availability -------------------------------------------------------
-$bashCommand = Get-Command bash -ErrorAction SilentlyContinue
-if ($null -eq $bashCommand) {
-    Write-Check "NotRun" "bash 不可用：部署脚本契约（bash -n、shellcheck、回归自证）未执行"
-    exit 2
-}
-$bashExe = $bashCommand.Source
-
-# ---- 1. bash -n syntax checks -------------------------------------------------
-foreach ($name in $deployScripts) {
-    $path = Join-Path $deployDir $name
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-        Write-Check "FAIL" ("bash -n {0}: 脚本不存在" -f $name)
-        $failed++
-        continue
+# 二进制解析顺序（与所有入口统一）：CLAW_XTASK_BIN → target/release/xtask →
+# target/debug/xtask → cargo run --quiet --locked -p xtask 兜底。显式设置的
+# CLAW_XTASK_BIN 指向不存在的文件时显式报错退出 2，不静默回退兜底；
+# release/debug 候选须通过新鲜度校验，过期视为缺失、继续向后解析。
+if ($env:CLAW_XTASK_BIN) {
+    if (-not (Test-Path -LiteralPath $env:CLAW_XTASK_BIN -PathType Leaf)) {
+        Write-Error ("CLAW_XTASK_BIN 指向的二进制不存在：{0}" -f $env:CLAW_XTASK_BIN)
+        exit 2
     }
-    $bashArg = Convert-ToBashPath $path
-    & $bashExe -n $bashArg
-    if ($LASTEXITCODE -eq 0) {
-        Write-Check "PASS" ("bash -n {0}" -f $name)
-    }
-    else {
-        Write-Check "FAIL" ("bash -n {0}（退出码 {1}）" -f $name, $LASTEXITCODE)
-        $failed++
+    & $env:CLAW_XTASK_BIN shell-static
+    exit $LASTEXITCODE
+}
+$targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
+$exe = if ($PSVersionTable.PSEdition -eq "Core" -and -not $IsWindows) { "xtask" } else { "xtask.exe" }
+foreach ($candidate in @((Join-Path $targetRoot "release/$exe"), (Join-Path $targetRoot "debug/$exe"))) {
+    if ((Test-Path -LiteralPath $candidate -PathType Leaf) -and
+        (Test-XtaskBinaryFresh -BinaryPath $candidate -RepoRoot $repoRoot)) {
+        & $candidate shell-static
+        exit $LASTEXITCODE
     }
 }
-
-# ---- 2. shellcheck (warning severity, run only when present) -------------------
-$shellcheckCommand = Get-Command shellcheck -ErrorAction SilentlyContinue
-$shellcheckPath = if ($null -ne $shellcheckCommand) { $shellcheckCommand.Source } else { $null }
-if ([string]::IsNullOrWhiteSpace($shellcheckPath)) {
-    foreach ($candidate in $shellcheckCandidates) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            $shellcheckPath = $candidate
-            break
-        }
-    }
-}
-if ([string]::IsNullOrWhiteSpace($shellcheckPath)) {
-    # Registered skip, not a pass: static analysis simply did not execute here.
-    Write-Check "SKIP" "shellcheck 不可用（PATH 与 .tmp/tools 均无 shellcheck 可执行文件）：静态检查未执行，如实登记"
-}
-else {
-    foreach ($name in $deployScripts) {
-        $path = Join-Path $deployDir $name
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-            # Already counted by the bash -n loop above.
-            continue
-        }
-        $shellcheckOutput = & $shellcheckPath --severity=warning (Convert-ToBashPath $path) 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            Write-Check "PASS" ("shellcheck --severity=warning {0}" -f $name)
-        }
-        else {
-            Write-Check "FAIL" ("shellcheck --severity=warning {0}（退出码 {1}）" -f $name, $LASTEXITCODE)
-            $failed++
-            foreach ($line in @($shellcheckOutput)) {
-                Write-Host ("    {0}" -f $line)
-            }
-        }
-    }
-}
-
-# ---- 3. regression self-test (fail-closed on exit code and summary) ------------
-$selfTestPath = Join-Path $deployDir "test-health-probe.sh"
-if (-not (Test-Path -LiteralPath $selfTestPath -PathType Leaf)) {
-    Write-Check "FAIL" "test-health-probe.sh 不存在：回归自证未执行"
-    $failed++
-}
-else {
-    $selfTestOutput = (& $bashExe (Convert-ToBashPath $selfTestPath) 2>&1 | Out-String).Trim()
-    $selfTestExit = $LASTEXITCODE
-    foreach ($line in @($selfTestOutput -split "\r?\n")) {
-        Write-Host ("    {0}" -f $line)
-    }
-    $summary = [regex]::Match($selfTestOutput, $selfTestSummaryPattern)
-    if ($selfTestExit -ne 0) {
-        Write-Check "FAIL" ("test-health-probe.sh 回归自证失败（退出码 {0}）" -f $selfTestExit)
-        $failed++
-    }
-    elseif (-not $summary.Success) {
-        Write-Check "FAIL" "test-health-probe.sh 退出 0 但未产出汇总行（空跑不等于通过，fail-closed）"
-        $failed++
-    }
-    else {
-        $passedCount = [int]$summary.Groups[1].Value
-        $failedCount = [int]$summary.Groups[2].Value
-        if ($passedCount -le 0 -or $failedCount -ne 0) {
-            Write-Check "FAIL" ("test-health-probe.sh 汇总异常：通过 {0} / 失败 {1}" -f $passedCount, $failedCount)
-            $failed++
-        }
-        else {
-            Write-Check "PASS" ("test-health-probe.sh 回归自证：通过 {0} / 失败 {1}" -f $passedCount, $failedCount)
-        }
-    }
-}
-
-# ---- verdict -------------------------------------------------------------------
-if ($failed -gt 0) {
-    Write-Check "FAIL" ("部署脚本契约：{0} 项检查未过" -f $failed)
-    exit 1
-}
-Write-Check "PASS" "部署脚本契约：bash -n 四脚本、shellcheck、回归自证全部通过"
-exit 0
+cargo run --quiet --locked -p xtask -- shell-static
+exit $LASTEXITCODE

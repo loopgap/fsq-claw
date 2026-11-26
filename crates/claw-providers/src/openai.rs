@@ -364,62 +364,90 @@ impl OpenAIProvider {
         messages: &[claw_api::Message],
         input_parts: Option<&std::sync::Arc<Vec<claw_api::ContentPart>>>,
     ) -> Result<Vec<OpenAIMessage>> {
-        let last_user = messages
-            .iter()
-            .rposition(|message| message.role == claw_api::Role::User);
-        messages
-            .iter()
-            .enumerate()
-            .map(|(index, m)| {
-                let tool_calls = m.tool_calls.as_ref().map(|tcs| {
-                    tcs.iter()
-                        .map(|tc| OpenAIToolCall {
-                            id: tc.id.clone(),
-                            call_type: "function".to_string(),
-                            function: OpenAIFunctionCall {
-                                name: tc.function.name.clone(),
-                                arguments: tc.function.arguments.clone(),
-                            },
-                        })
-                        .collect()
-                });
-
-                let content = if Some(index) == last_user {
-                    if let Some(parts) = input_parts.filter(|parts| !parts.is_empty()) {
-                        let effective =
-                            claw_api::ContentPart::effective_for_user_message(&m.content, parts)
-                                .map_err(ClawError::Config)?;
-                        Some(serde_json::Value::Array(
-                            effective
-                                .iter()
-                                .map(Self::convert_content_part)
-                                .collect::<Result<Vec<_>>>()?,
-                        ))
-                    } else {
-                        Some(serde_json::Value::String(m.content.clone()))
+        let projected = claw_api::ProviderMessage::project(
+            messages,
+            input_parts.map(|parts| parts.as_slice()),
+        )?;
+        let mut output = Vec::new();
+        let mut observations = Vec::new();
+        for projection in projected {
+            let message = projection.message;
+            if message.role != claw_api::Role::Tool {
+                output.append(&mut observations);
+            }
+            let tool_calls = message.tool_calls.as_ref().map(|calls| {
+                calls
+                    .iter()
+                    .map(|call| OpenAIToolCall {
+                        id: call.id.clone(),
+                        call_type: "function".into(),
+                        function: OpenAIFunctionCall {
+                            name: call.function.name.clone(),
+                            arguments: call.function.arguments.clone(),
+                        },
+                    })
+                    .collect()
+            });
+            let content = match projection.user_parts.as_ref() {
+                Some(parts) => serde_json::Value::Array(
+                    parts
+                        .iter()
+                        .map(Self::convert_content_part)
+                        .collect::<Result<Vec<_>>>()?,
+                ),
+                None => serde_json::Value::String(message.content.text_projection().into_owned()),
+            };
+            output.push(OpenAIMessage {
+                role: match message.role {
+                    claw_api::Role::System => "system",
+                    claw_api::Role::User => "user",
+                    claw_api::Role::Assistant => "assistant",
+                    claw_api::Role::Tool => "tool",
+                }
+                .into(),
+                content: Some(content),
+                tool_calls,
+                tool_call_id: message.tool_call_id.clone(),
+            });
+            if message.role == claw_api::Role::Tool {
+                let images = projection
+                    .tool_parts()?
+                    .into_iter()
+                    .filter(|part| {
+                        matches!(
+                            part,
+                            claw_api::ContentPart::ImageBase64 { .. }
+                                | claw_api::ContentPart::ImageUrl { .. }
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if !images.is_empty() {
+                    let call_id = message.tool_call_id.as_deref().ok_or_else(|| {
+                        ClawError::Serialization("image observation has no tool_call_id".into())
+                    })?;
+                    let mut parts = vec![
+                        serde_json::json!({"type":"text","text":format!("Tool observation for call '{call_id}'; error={}. Source: tool output.", projection.tool_is_error())}),
+                    ];
+                    for image in images {
+                        parts.push(Self::convert_content_part(&image)?);
                     }
-                } else {
-                    Some(serde_json::Value::String(m.content.clone()))
-                };
-
-                Ok(OpenAIMessage {
-                    role: match m.role {
-                        claw_api::Role::System => "system".to_string(),
-                        claw_api::Role::User => "user".to_string(),
-                        claw_api::Role::Assistant => "assistant".to_string(),
-                        claw_api::Role::Tool => "tool".to_string(),
-                    },
-                    // Tool role 的消息 content 不能为 None
-                    content,
-                    tool_calls,
-                    tool_call_id: m.tool_call_id.clone(),
-                })
-            })
-            .collect()
+                    observations.push(OpenAIMessage {
+                        role: "user".into(),
+                        content: Some(serde_json::Value::Array(parts)),
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
+                }
+            }
+        }
+        output.append(&mut observations);
+        Ok(output)
     }
-
     fn convert_content_part(part: &claw_api::ContentPart) -> Result<serde_json::Value> {
         match part {
+            claw_api::ContentPart::ImageRef { .. } => Err(ClawError::Context(
+                "provider image reference has not been hydrated".into(),
+            )),
             claw_api::ContentPart::Text { text } => Ok(serde_json::json!({
                 "type": "text",
                 "text": text,
@@ -697,6 +725,131 @@ impl Provider for OpenAIProvider {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn multiple_tool_images_follow_all_tool_outputs_in_the_atomic_group() {
+        let tool = |id: &str| claw_api::Message {
+            role: claw_api::Role::Tool,
+            name: Some("camera".into()),
+            tool_call_id: Some(id.into()),
+            tool_calls: None,
+            content: claw_api::ToolOutput {
+                is_error: false,
+                content: vec![claw_api::ToolContent::Binary {
+                    mime_type: "image/png".into(),
+                    data: vec![1, 2],
+                }],
+            }
+            .into(),
+        };
+        let messages = vec![
+            claw_api::Message {
+                role: claw_api::Role::Assistant,
+                content: "".into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Some(
+                    ["camera-1", "camera-2"]
+                        .into_iter()
+                        .map(|id| claw_api::ToolCall {
+                            id: id.into(),
+                            function: claw_api::FunctionCall {
+                                name: "camera".into(),
+                                arguments: "{}".into(),
+                            },
+                        })
+                        .collect(),
+                ),
+            },
+            tool("camera-1"),
+            tool("camera-2"),
+            claw_api::Message {
+                role: claw_api::Role::User,
+                content: "latest request".into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+        ];
+        let parts = std::sync::Arc::new(vec![claw_api::ContentPart::Text {
+            text: "user attachment".into(),
+        }]);
+        let before = serde_json::to_string(&messages).unwrap();
+        let projected = super::OpenAIProvider::convert_messages(&messages, Some(&parts)).unwrap();
+        assert_eq!(
+            projected
+                .iter()
+                .map(|message| message.role.as_str())
+                .collect::<Vec<_>>(),
+            ["assistant", "tool", "tool", "user", "user", "user"]
+        );
+        for (index, id) in [(1, "camera-1"), (2, "camera-2")] {
+            assert_eq!(projected[index].tool_call_id.as_deref(), Some(id));
+            assert!(
+                projected[index + 2].content.as_ref().unwrap()[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(id)
+            );
+        }
+        assert_eq!(
+            projected[5].content.as_ref().unwrap()[0]["text"],
+            "latest request"
+        );
+        assert_eq!(
+            projected[5].content.as_ref().unwrap()[1]["text"],
+            "user attachment"
+        );
+        assert_eq!(serde_json::to_string(&messages).unwrap(), before);
+    }
+
+    #[test]
+    fn native_tool_images_keep_call_source_and_do_not_replace_user_attachments() {
+        let messages = vec![
+            claw_api::Message {
+                role: claw_api::Role::User,
+                content: "original request".into(),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            claw_api::Message {
+                role: claw_api::Role::Tool,
+                content: claw_api::ToolOutput {
+                    is_error: true,
+                    content: vec![claw_api::ToolContent::Binary {
+                        mime_type: "image/png".into(),
+                        data: vec![1, 2],
+                    }],
+                }
+                .into(),
+                name: Some("observe".into()),
+                tool_calls: None,
+                tool_call_id: Some("camera-call".into()),
+            },
+        ];
+        let before = serde_json::to_string(&messages).unwrap();
+        let parts = std::sync::Arc::new(vec![claw_api::ContentPart::Text {
+            text: "user attachment".into(),
+        }]);
+        let projected = super::OpenAIProvider::convert_messages(&messages, Some(&parts)).unwrap();
+        assert_eq!(projected.len(), 3);
+        assert_eq!(
+            projected[0].content.as_ref().unwrap()[0]["text"],
+            "original request"
+        );
+        assert_eq!(projected[1].tool_call_id.as_deref(), Some("camera-call"));
+        assert!(
+            projected[2].content.as_ref().unwrap()[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("camera-call")
+        );
+        assert_eq!(
+            projected[2].content.as_ref().unwrap()[1]["image_url"]["url"],
+            "data:image/png;base64,AQI="
+        );
+        assert_eq!(serde_json::to_string(&messages).unwrap(), before);
+    }
     use super::*;
     use claw_api::{Message, Role};
     use wiremock::matchers::{body_partial_json, method, path};
@@ -1746,7 +1899,7 @@ mod tests {
             },
             Message {
                 role: Role::Assistant,
-                content: String::new(),
+                content: String::new().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![claw_api::ToolCall {
@@ -1820,7 +1973,7 @@ mod tests {
             },
             Message {
                 role: Role::Assistant,
-                content: String::new(),
+                content: String::new().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![

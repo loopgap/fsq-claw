@@ -1,15 +1,16 @@
 //! 防劣化测试框架 - 检测空壳/虚假实现
 //!
-//! 本模块实现 AST 扫描，检测以下模式：
+//! 本模块使用正则表达式扫描源码，检测以下模式：
 //! - `let success = true` 或 `let _ = true`（空壳实现）
 //! - `let _ =`（忽略返回值）
 //! - 空 match 分支 `=> {}`
 //! - `#[allow(dead_code)]` 滥用
 //!
-//! 使用正则表达式进行 AST 扫描，检测结果输出到 stderr（不阻塞构建）
+//! 扫描失败会使测试失败；模式匹配不替代编译器或调用路径审查。
 
 use regex::Regex;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -119,11 +120,13 @@ static BLOCK_REGEXES: LazyLock<Vec<RegexRule>> = LazyLock::new(|| {
 });
 
 /// 扫描单个文件
-pub fn scan_file(path: &Path) -> Vec<DetectionResult> {
-    let content = match fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return vec![],
-    };
+pub fn scan_file(path: &Path) -> io::Result<Vec<DetectionResult>> {
+    let content = fs::read_to_string(path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Cannot scan {}: {error}", path.display()),
+        )
+    })?;
 
     let mut results = Vec::new();
 
@@ -169,7 +172,7 @@ pub fn scan_file(path: &Path) -> Vec<DetectionResult> {
         }
     }
 
-    results
+    Ok(results)
 }
 
 /// 移除 Rust 代码中的注释
@@ -215,48 +218,68 @@ fn remove_comments(content: &str) -> String {
 }
 
 /// 扫描目录中的所有 Rust 文件
-pub fn scan_directory(dir: &Path) -> Vec<DetectionResult> {
+pub fn scan_directory(dir: &Path) -> io::Result<Vec<DetectionResult>> {
     let mut results = Vec::new();
 
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-
-            if path.is_dir() {
-                // 递归扫描子目录
-                results.extend(scan_directory(&path));
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                results.extend(scan_file(&path));
-            }
+    let entries = fs::read_dir(dir).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Cannot scan {}: {error}", dir.display()),
+        )
+    })?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            results.extend(scan_directory(&path)?);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            results.extend(scan_file(&path)?);
         }
     }
 
-    results
+    Ok(results)
 }
 
 /// 扫描项目中的所有 crate
-pub fn scan_project_crates(project_root: &Path) -> Vec<DetectionResult> {
+pub fn scan_project_crates(project_root: &Path) -> io::Result<Vec<DetectionResult>> {
     let config = DetectorConfig::default();
-    let crates_dir = project_root.join("crates");
-    let src_dir = project_root.join("src");
-
-    let mut results = Vec::new();
-
-    if crates_dir.exists() {
-        results.extend(scan_directory(&crates_dir));
+    let manifest_path = project_root.join("Cargo.toml");
+    let manifest: toml::Value = fs::read_to_string(&manifest_path)?
+        .parse()
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid {}: {error}", manifest_path.display()),
+            )
+        })?;
+    let members = manifest
+        .get("workspace")
+        .and_then(|value| value.get("members"))
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "workspace.members must be an array",
+            )
+        })?;
+    let mut results = scan_directory(&project_root.join("src"))?;
+    for member in members {
+        let member = member.as_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "workspace member must be a path",
+            )
+        })?;
+        results.extend(scan_directory(&project_root.join(member).join("src"))?);
     }
 
-    if src_dir.exists() {
-        results.extend(scan_directory(&src_dir));
-    }
-
-    results
+    Ok(results
         .into_iter()
         .filter(|result| match result.severity {
             Severity::Warning => config.scan_warnings,
             Severity::Error => config.scan_errors,
         })
-        .collect()
+        .collect())
 }
 
 /// 格式化检测结果为字符串
@@ -325,7 +348,7 @@ mod tests {
     fn scan_temp_file(content: &str) -> Vec<DetectionResult> {
         let mut temp_file = NamedTempFile::new().unwrap();
         temp_file.write_all(content.as_bytes()).unwrap();
-        scan_file(temp_file.path())
+        scan_file(temp_file.path()).expect("Temporary source fixture must be readable")
     }
 
     #[test]
@@ -568,7 +591,8 @@ fn process() {
     fn test_scan_real_project_files() {
         // 扫描项目中的实际文件，确保检测器不会崩溃
         let project_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let results = scan_project_crates(project_root);
+        let results =
+            scan_project_crates(project_root).expect("Workspace source scan must succeed");
 
         // 不检查结果数量，只确保不会 panic
         // 输出到 stderr 供人工审查
@@ -585,6 +609,64 @@ fn process() {
         let results = scan_temp_file(content);
         // 应该检测到多个模式
         assert!(results.len() >= 2, "应该检测到多个模式");
+    }
+
+    #[test]
+    fn test_scan_errors_are_not_empty_results() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.rs");
+        let error = scan_file(&missing).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("missing.rs"));
+        assert!(scan_directory(&missing).is_err());
+        assert!(scan_project_crates(directory.path()).is_err());
+        let invalid = directory.path().join("invalid.rs");
+        fs::write(&invalid, [0xff]).unwrap();
+        assert_eq!(
+            scan_file(&invalid).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn test_project_scan_uses_workspace_source_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let members = [
+            "crates/library",
+            "crates/claw-gui/src-tauri",
+            "services/gateway-rust",
+        ];
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[workspace]\nmembers = {members:?}\n"),
+        )
+        .unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/main.rs"),
+            "fn main() { println!(\"ready\"); }",
+        )
+        .unwrap();
+        for member in members {
+            let source = root.join(member).join("src");
+            fs::create_dir_all(&source).unwrap();
+            fs::write(source.join("lib.rs"), "fn unfinished() { todo!() }").unwrap();
+        }
+        let generated = root.join("crates/library/target");
+        fs::create_dir(&generated).unwrap();
+        fs::write(
+            generated.join("generated.rs"),
+            "fn unfinished() { todo!() }",
+        )
+        .unwrap();
+        assert_eq!(
+            error_count(&scan_project_crates(root).unwrap()),
+            members.len()
+        );
+        fs::remove_file(root.join("services/gateway-rust/src/lib.rs")).unwrap();
+        fs::remove_dir(root.join("services/gateway-rust/src")).unwrap();
+        assert!(scan_project_crates(root).is_err());
     }
 
     #[test]

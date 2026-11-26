@@ -254,19 +254,13 @@ impl McpClient {
         });
 
         let result = self.send_request("tools/call", Some(params)).await?;
+        claw_api::budget::serialized_json_size(&result, MAX_MCP_RESPONSE_BYTES)?;
 
         let tool_result: McpToolResult = serde_json::from_value(result)
             .map_err(|e| ClawError::Execution(format!("Failed to parse tool result: {e}")))?;
 
         if tool_result.is_error {
-            let mut error_text = String::new();
-            for text in tool_result.content.iter().filter_map(|c| c.text.as_deref()) {
-                if !error_text.is_empty() {
-                    error_text.push_str(", ");
-                }
-                error_text.push_str(text);
-            }
-            error!("Tool '{}' returned error: {}", name, error_text);
+            error!("Tool '{}' returned an MCP error result", name);
         } else {
             debug!("Tool '{}' executed successfully", name);
         }
@@ -515,16 +509,7 @@ impl Tool for McpToolAdapter {
 
     async fn execute_output(&self, arguments: Value) -> Result<ToolOutput, ClawError> {
         let result = self.client.call_tool(&self.remote_name, arguments).await?;
-        let content = result
-            .content
-            .into_iter()
-            .filter_map(|item| item.text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok(ToolOutput {
-            content: vec![claw_api::ToolContent::Text { text: content }],
-            is_error: result.is_error,
-        })
+        result.into_tool_output(self.limits().max_output_bytes)
     }
 
     fn category(&self) -> &str {
@@ -993,8 +978,11 @@ mod tests {
             content: vec![McpContent {
                 content_type: "text".to_string(),
                 text: Some("Hello".to_string()),
+                data: None,
+                mime_type: None,
             }],
             is_error: false,
+            structured_content: None,
         };
 
         let serialized = serde_json::to_string(&result).unwrap();
@@ -1262,6 +1250,81 @@ mod tests {
                 .to_string()
                 .contains("Failed to parse tools list")
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_adapter_retains_native_images_structured_content_and_errors() {
+        let client = Arc::new(McpClient::new("camera-server"));
+        let transport = MockTransport::new();
+        transport
+            .push_response(make_jsonrpc_response(1, json!({"protocolVersion":"1.0"})))
+            .await;
+        transport
+            .push_response(make_jsonrpc_response(
+                2,
+                json!({
+                    "content":[{"type":"text","text":"observation"},
+                        {"type":"image","mimeType":"image/png","data":"AQI="}],
+                    "isError":true, "structuredContent":{"fresh":false}
+                }),
+            ))
+            .await;
+        client
+            .connect_with_transport(Box::new(transport))
+            .await
+            .unwrap();
+        let adapter = McpToolAdapter::new(
+            client.clone(),
+            McpTool {
+                name: "observe".into(),
+                description: "bounded observation".into(),
+                input_schema: json!({"type":"object"}),
+            },
+        );
+        let output = adapter.execute_output(json!({})).await.unwrap();
+        assert!(output.is_error);
+        assert_eq!(
+            output.content,
+            vec![
+                claw_api::ToolContent::Text {
+                    text: "observation".into()
+                },
+                claw_api::ToolContent::Binary {
+                    mime_type: "image/png".into(),
+                    data: vec![1, 2]
+                },
+                claw_api::ToolContent::Json {
+                    value: json!({"fresh":false})
+                },
+            ]
+        );
+        client.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_client_rejects_oversized_results_even_from_a_custom_transport() {
+        let client = McpClient::new("bounded-server");
+        let transport = MockTransport::new();
+        transport
+            .push_response(make_jsonrpc_response(1, json!({"protocolVersion":"1.0"})))
+            .await;
+        transport
+            .push_response(make_jsonrpc_response(
+                2,
+                json!({
+                    "content":[{"type":"text","text":"x".repeat(MAX_MCP_RESPONSE_BYTES)}]
+                }),
+            ))
+            .await;
+        client
+            .connect_with_transport(Box::new(transport))
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.call_tool("oversized", json!({})).await,
+            Err(ClawError::ResourceLimit(_))
+        ));
+        client.disconnect().await.unwrap();
     }
 
     #[tokio::test]

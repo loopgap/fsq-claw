@@ -14,6 +14,7 @@ pub(crate) enum LockKind {
     Operations,
     Lifecycle,
     Maintenance,
+    Execution,
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +70,7 @@ impl FileLock {
             LockKind::Operations => ".claw-operations.lock",
             LockKind::Lifecycle => ".claw-lifecycle.lock",
             LockKind::Maintenance => ".claw-maintenance.lock",
+            LockKind::Execution => ".claw-execution.lock",
         });
         Ok(Self {
             path: database.with_file_name(lock_name),
@@ -77,7 +79,7 @@ impl FileLock {
 
     pub(crate) async fn shared(&self) -> Result<File, ClawError> {
         let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let file = open_lock_file(&path)?;
             match file.try_lock_shared() {
                 Ok(()) => {}
@@ -98,7 +100,11 @@ impl FileLock {
             Ok(file)
         })
         .await
-        .map_err(|error| ClawError::Io(format!("shared lock task failed: {error}")))?
+        .map_err(|error| ClawError::Io(format!("shared lock task failed: {error}")))?;
+        if matches!(&result, Err(ClawError::Busy { .. })) {
+            tracing::debug!(lock_file = %self.path.display(), "shared database lock is busy");
+        }
+        result
     }
 
     pub(crate) async fn try_exclusive(&self) -> Result<Option<File>, ClawError> {
@@ -180,8 +186,136 @@ mod tests {
     use super::*;
     use std::process::Command;
 
+    #[cfg(unix)]
+    fn isolate_lock_test(test_name: &str) -> bool {
+        const CHILD_TEST: &str = "CLAW_ISOLATED_FILE_LOCK_TEST";
+        if std::env::var_os(CHILD_TEST).as_deref() == Some(std::ffi::OsStr::new(test_name)) {
+            return false;
+        }
+        // Open test locks after exec, so unrelated test forks cannot inherit them.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env(CHILD_TEST, test_name)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated lock test failed: {output:?}"
+        );
+        let expected_test = format!("test {test_name} ... ok");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.lines().any(|line| line == expected_test),
+            "isolated lock test did not execute: {stdout:?}"
+        );
+        true
+    }
+
+    #[tokio::test]
+    async fn busy_shared_lock_reports_its_path_in_the_original_task_context() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tracing::instrument::{Instrument, WithSubscriber};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        #[derive(Default)]
+        struct LockDiagnostics {
+            entered: AtomicBool,
+            paths: Mutex<Vec<(bool, String)>>,
+        }
+        impl Subscriber for LockDiagnostics {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, attributes: &Attributes<'_>) -> Id {
+                assert_eq!(attributes.metadata().name(), "original_task");
+                attributes.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        if field.name() == "run_id" {
+                            assert_eq!(format!("{value:?}"), "\"lock-owner\"");
+                        }
+                    },
+                );
+                Id::from_u64(1)
+            }
+            fn record(&self, span: &Id, _: &Record<'_>) {
+                assert_eq!(span, &Id::from_u64(1));
+            }
+            fn record_follows_from(&self, span: &Id, follows: &Id) {
+                assert_eq!(span, &Id::from_u64(1));
+                assert_eq!(follows, &Id::from_u64(1));
+            }
+            fn event(&self, event: &Event<'_>) {
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        if field.name() == "lock_file" {
+                            self.paths
+                                .lock()
+                                .unwrap()
+                                .push((self.entered.load(Ordering::SeqCst), format!("{value:?}")));
+                        }
+                    },
+                );
+            }
+            fn enter(&self, _: &Id) {
+                self.entered.store(true, Ordering::SeqCst);
+            }
+            fn exit(&self, _: &Id) {
+                self.entered.store(false, Ordering::SeqCst);
+            }
+        }
+
+        #[cfg(unix)]
+        if isolate_lock_test(
+            "file_lock::tests::busy_shared_lock_reports_its_path_in_the_original_task_context",
+        ) {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let lock = FileLock::for_database(
+            &directory.path().join("state.sqlite3"),
+            LockKind::Operations,
+        )
+        .unwrap();
+        let diagnostics = Arc::new(LockDiagnostics::default());
+        let dispatch = tracing::Dispatch::new(diagnostics.clone());
+        let span = tracing::dispatcher::with_default(&dispatch, || {
+            tracing::info_span!("original_task", run_id = "lock-owner")
+        });
+        let exclusive = lock.try_exclusive().await.unwrap().unwrap();
+        let result = lock
+            .shared()
+            .instrument(span.clone())
+            .with_subscriber(dispatch.clone())
+            .await;
+        assert!(matches!(
+            result,
+            Err(ClawError::Busy { ref scope, limit: 1, active: 1 }) if scope == "database_lock"
+        ));
+        assert!(lock.try_exclusive().await.unwrap().is_none());
+        drop(exclusive);
+        let shared = lock
+            .shared()
+            .instrument(span)
+            .with_subscriber(dispatch)
+            .await
+            .unwrap();
+        drop(shared);
+        assert_eq!(
+            *diagnostics.paths.lock().unwrap(),
+            [(true, lock.path.display().to_string())]
+        );
+    }
+
     #[tokio::test]
     async fn shared_locks_block_exclusive_until_all_handles_close() {
+        #[cfg(unix)]
+        if isolate_lock_test(
+            "file_lock::tests::shared_locks_block_exclusive_until_all_handles_close",
+        ) {
+            return;
+        }
         let directory = tempfile::tempdir().unwrap();
         let lock = FileLock::for_database(
             &directory.path().join("state.sqlite3"),
@@ -232,14 +366,19 @@ mod tests {
         )
         .unwrap();
         let _guard = lock.shared().await.unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
+        let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "file_lock::tests::shared_lock_excludes_another_process",
             ])
             .env(TEST_PATH, &lock.path)
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        assert!(
+            output.status.success(),
+            "child failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

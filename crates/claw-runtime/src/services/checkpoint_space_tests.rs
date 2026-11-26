@@ -14,6 +14,337 @@ use sqlx::Connection;
 
 use crate::storage_budget::{StorageBudget, StorageStatus};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_memory_reads_release_snapshots_before_checkpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = claw_config::Config::default();
+    config.workspace.root = root.path().to_path_buf();
+    config.workspace.logs_dir = root.path().join("logs");
+    config.workspace.memory_dir = root.path().join("runtime");
+    config.workspace.temp_dir = root.path().join("tmp");
+    config.memory.path = root.path().join("memory.sqlite3");
+    let services = super::RuntimeServices::start(&config, crate::RuntimeProfile::PcAgent)
+        .await
+        .unwrap();
+    let (first, second) = tokio::join!(services.memory().count(), services.memory().count());
+    assert_eq!(first.unwrap(), 0);
+    assert_eq!(second.unwrap(), 0);
+    services
+        .memory()
+        .store(
+            "after concurrent reads ".repeat(8_000),
+            MemoryMetadata {
+                source: "concurrent-checkpoint-test".into(),
+                timestamp: chrono::Utc::now(),
+                tags: Vec::new(),
+                importance: 0.5,
+            },
+        )
+        .await
+        .unwrap();
+    let guard = services.maintenance.try_start().await.unwrap().unwrap();
+    let complete = super::checkpoint_managed_database(
+        services.memory_backup_manager.database_path(),
+        services.sqlite_memory.runtime_wal_vfs().unwrap(),
+        config.runtime.resources.storage.memory_db_bytes,
+        services.storage.clone(),
+        guard.clone(),
+    )
+    .await
+    .unwrap();
+    let after = services.storage.status().await.unwrap();
+    drop(guard);
+    services.shutdown().await.unwrap();
+    if !complete {
+        eprintln!("preserved failed reader fixture: {}", root.keep().display());
+    }
+    assert!(
+        complete,
+        "settled reads must not pin a checkpoint: {after:?}"
+    );
+    assert_eq!(after.memory_wal_bytes, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn measured_checkpoint_finishes_after_a_contended_writer_releases() {
+    use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome, ManagedWalReservation};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut config = claw_config::Config::default();
+    config.workspace.root = root.path().to_path_buf();
+    config.workspace.logs_dir = root.path().join("logs");
+    config.workspace.memory_dir = root.path().join("runtime");
+    config.workspace.temp_dir = root.path().join("tmp");
+    config.memory.path = root.path().join("memory.sqlite3");
+    let services = super::RuntimeServices::start(&config, crate::RuntimeProfile::PcAgent)
+        .await
+        .unwrap();
+    services
+        .memory()
+        .store(
+            "committed before contention".into(),
+            MemoryMetadata {
+                source: "checkpoint-contention-test".into(),
+                timestamp: chrono::Utc::now(),
+                tags: Vec::new(),
+                importance: 0.5,
+            },
+        )
+        .await
+        .unwrap();
+    let vfs = services.sqlite_memory.runtime_wal_vfs().unwrap();
+    let reservation = services
+        .storage_limiter()
+        .reserve(&[StorageDemand {
+            class: StorageClass::MemoryWalRecovery,
+            bytes: config
+                .runtime
+                .resources
+                .storage
+                .wal_transaction_growth_bytes,
+        }])
+        .await
+        .unwrap();
+    let reservation = ManagedWalReservation::new(reservation, WalDatabase::Memory, None)
+        .await
+        .unwrap();
+    let mut writer = ManagedWalConnection::bind(
+        services.sqlite_memory.runtime_shared_pool().await.unwrap(),
+        vfs.clone(),
+        reservation,
+    )
+    .await
+    .unwrap();
+    let (connection, _) = writer.parts().unwrap();
+    let transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let path = services.memory_backup_manager.database_path().to_path_buf();
+    let guard = services.maintenance.try_start().await.unwrap().unwrap();
+    let storage = services.storage.clone();
+    let task_guard = guard.clone();
+    let checkpoint_path = path.clone();
+    let checkpoint_vfs = vfs.clone();
+    let max_bytes = config.runtime.resources.storage.memory_db_bytes;
+    let mut checkpoint = tokio::spawn(async move {
+        super::checkpoint_managed_database(
+            &checkpoint_path,
+            checkpoint_vfs,
+            max_bytes,
+            storage,
+            task_guard,
+        )
+        .await
+    });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), &mut checkpoint).await;
+    if result.is_err() {
+        checkpoint.abort();
+        let _ = checkpoint.await;
+    }
+    transaction.rollback().await.unwrap();
+    writer.finish(ManagedWalOutcome::RolledBack).await.unwrap();
+    let released = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        super::checkpoint_managed_database(
+            &path,
+            vfs,
+            max_bytes,
+            services.storage.clone(),
+            guard.clone(),
+        ),
+    )
+    .await;
+    let after = services.storage.status().await.unwrap();
+    let count = services.memory().count().await.unwrap();
+    drop(guard);
+    services.shutdown().await.unwrap();
+    if !matches!(result, Ok(Ok(Ok(false)))) || !matches!(released, Ok(Ok(true))) {
+        eprintln!(
+            "preserved failed contended writer fixture: {}",
+            root.keep().display()
+        );
+    }
+    assert!(
+        matches!(result, Ok(Ok(Ok(false)))),
+        "an occupied writer must defer this checkpoint within two seconds: {result:?}"
+    );
+    assert!(
+        matches!(released, Ok(Ok(true))),
+        "a checkpoint after releasing the writer must finish within two seconds: {released:?}"
+    );
+    assert_eq!(after.memory_wal_bytes, 0);
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn measured_checkpoint_counts_existing_reservations_before_the_wal_soft_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = claw_config::Config::default();
+    config.workspace.root = root.path().to_path_buf();
+    config.workspace.logs_dir = root.path().join("logs");
+    config.workspace.memory_dir = root.path().join("runtime");
+    config.workspace.temp_dir = root.path().join("tmp");
+    config.memory.path = root.path().join("memory.sqlite3");
+    let services = super::RuntimeServices::start(&config, crate::RuntimeProfile::PcAgent)
+        .await
+        .unwrap();
+    services
+        .memory()
+        .store(
+            "checkpoint pressure ".repeat(8_000),
+            MemoryMetadata {
+                source: "checkpoint-reservation-test".into(),
+                timestamp: chrono::Utc::now(),
+                tags: Vec::new(),
+                importance: 0.5,
+            },
+        )
+        .await
+        .unwrap();
+    let trace = "outstanding-checkpoint-pressure";
+    let tail = RequestWalTail {
+        memory_bytes: config.runtime.resources.storage.wal_soft_bytes / 2,
+        graph_bytes: 0,
+    };
+    services
+        .storage
+        .reserve_request_tail(trace, tail)
+        .await
+        .unwrap();
+    let before = services.storage.status().await.unwrap();
+    assert!(before.memory_wal_bytes > 0);
+    assert!(
+        before.memory_wal_bytes < config.runtime.resources.storage.wal_per_database_soft_bytes / 2
+    );
+    assert!(
+        before.memory_wal_bytes + before.graph_wal_bytes
+            < config.runtime.resources.storage.wal_soft_bytes / 2
+    );
+    let guard = services.maintenance.try_start().await.unwrap().unwrap();
+    services
+        .checkpoint_wals_guarded(guard.clone())
+        .await
+        .unwrap();
+    let after = services.storage.status().await.unwrap();
+    assert_eq!(
+        services
+            .storage
+            .request_tail_status(trace)
+            .await
+            .unwrap()
+            .unwrap()
+            .remaining,
+        tail
+    );
+    services.storage.release_request_tail(trace).await.unwrap();
+    drop(guard);
+    services.shutdown().await.unwrap();
+    assert_eq!(
+        after.memory_wal_bytes, 0,
+        "outstanding reservations must trigger bounded checkpointing before accepted requests exhaust WAL headroom: before={before:?} after={after:?}"
+    );
+}
+
+#[tokio::test]
+async fn measured_checkpoint_backfills_committed_frames_while_a_writer_is_active() {
+    use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome, ManagedWalReservation};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut config = claw_config::Config::default();
+    config.workspace.root = root.path().to_path_buf();
+    config.workspace.logs_dir = root.path().join("logs");
+    config.workspace.memory_dir = root.path().join("runtime");
+    config.workspace.temp_dir = root.path().join("tmp");
+    config.memory.path = root.path().join("memory.sqlite3");
+    let services = super::RuntimeServices::start(&config, crate::RuntimeProfile::PcAgent)
+        .await
+        .unwrap();
+    services
+        .memory()
+        .store(
+            "committed before writer ".repeat(8_000),
+            MemoryMetadata {
+                source: "checkpoint-writer-test".into(),
+                timestamp: chrono::Utc::now(),
+                tags: Vec::new(),
+                importance: 0.5,
+            },
+        )
+        .await
+        .unwrap();
+    let before = services.storage.status().await.unwrap();
+    let limiter = services.storage_limiter();
+    let vfs = services.sqlite_memory.runtime_wal_vfs().unwrap();
+    let reservation = limiter
+        .reserve(&[StorageDemand {
+            class: StorageClass::MemoryWalRecovery,
+            bytes: config
+                .runtime
+                .resources
+                .storage
+                .wal_transaction_growth_bytes,
+        }])
+        .await
+        .unwrap();
+    let reservation = ManagedWalReservation::new(reservation, WalDatabase::Memory, None)
+        .await
+        .unwrap();
+    let mut writer = ManagedWalConnection::bind(
+        services.sqlite_memory.runtime_shared_pool().await.unwrap(),
+        vfs.clone(),
+        reservation,
+    )
+    .await
+    .unwrap();
+    let (connection, _) = writer.parts().unwrap();
+    let transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let guard = services.maintenance.try_start().await.unwrap().unwrap();
+    let deferred = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        super::checkpoint_managed_database(
+            services.memory_backup_manager.database_path(),
+            vfs.clone(),
+            config.runtime.resources.storage.memory_db_bytes,
+            services.storage.clone(),
+            guard.clone(),
+        ),
+    )
+    .await;
+    let during = services.storage.status().await.unwrap();
+    transaction.rollback().await.unwrap();
+    writer.finish(ManagedWalOutcome::RolledBack).await.unwrap();
+    let released = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        super::checkpoint_managed_database(
+            services.memory_backup_manager.database_path(),
+            vfs,
+            config.runtime.resources.storage.memory_db_bytes,
+            services.storage.clone(),
+            guard.clone(),
+        ),
+    )
+    .await;
+    let after = services.storage.status().await.unwrap();
+    let count = services.memory().count().await.unwrap();
+    drop(guard);
+    services.shutdown().await.unwrap();
+    if !matches!(deferred, Ok(Ok(false))) || !matches!(released, Ok(Ok(true))) {
+        eprintln!("preserved failed writer fixture: {}", root.keep().display());
+    }
+    assert!(
+        matches!(deferred, Ok(Ok(false))),
+        "an active writer must defer truncation within two seconds: {deferred:?}"
+    );
+    assert!(
+        matches!(released, Ok(Ok(true))),
+        "a released writer must allow a new checkpoint within two seconds: {released:?}"
+    );
+    assert_eq!(after.memory_wal_bytes, 0);
+    assert_eq!(count, 1);
+    assert!(
+        during.memory_database_bytes > before.memory_database_bytes,
+        "committed frames should be backfilled while truncation is deferred: before={before:?} during={during:?} after={after:?}"
+    );
+}
+
 fn accounted_bytes(status: &StorageStatus) -> u64 {
     status.memory_database_bytes
         + status.graph_database_bytes
@@ -22,6 +353,94 @@ fn accounted_bytes(status: &StorageStatus) -> u64 {
         + status.backup_temp_bytes
         + status.logs_bytes
         + status.unknown_bytes
+}
+
+#[tokio::test]
+async fn measured_checkpoint_defers_for_a_reader_then_preserves_committed_memory() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = claw_config::Config::default();
+    config.workspace.root = root.path().to_path_buf();
+    config.workspace.logs_dir = root.path().join("logs");
+    config.workspace.memory_dir = root.path().join("runtime");
+    config.workspace.temp_dir = root.path().join("tmp");
+    config.memory.path = root.path().join("memory.sqlite3");
+    let services = super::RuntimeServices::start(&config, crate::RuntimeProfile::PcAgent)
+        .await
+        .unwrap();
+    let metadata = MemoryMetadata {
+        source: "measured-checkpoint".into(),
+        timestamp: chrono::Utc::now(),
+        tags: Vec::new(),
+        importance: 0.5,
+    };
+    services
+        .memory()
+        .store("before reader".into(), metadata.clone())
+        .await
+        .unwrap();
+    let pool = services.sqlite_memory.runtime_shared_pool().await.unwrap();
+    let mut reader = pool.acquire().await.unwrap();
+    let mut snapshot = reader.begin().await.unwrap();
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM memories")
+        .fetch_one(&mut *snapshot)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    services
+        .memory()
+        .store("after reader ".repeat(8_000), metadata)
+        .await
+        .unwrap();
+    let before = services.storage.status().await.unwrap();
+    assert!(before.memory_wal_bytes > 0);
+    let guard = services.maintenance.try_start().await.unwrap().unwrap();
+    let vfs = services.sqlite_memory.runtime_wal_vfs().unwrap();
+    services
+        .storage
+        .reconcile_checkpoint_capacity()
+        .await
+        .unwrap();
+    let deferred = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        super::checkpoint_managed_database(
+            services.memory_backup_manager.database_path(),
+            vfs.clone(),
+            config.runtime.resources.storage.memory_db_bytes,
+            Arc::clone(&services.storage),
+            Arc::clone(&guard),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!deferred, "an active snapshot must defer truncation");
+    assert!(services.storage.status().await.unwrap().memory_wal_bytes > 0);
+    snapshot.rollback().await.unwrap();
+    drop(reader);
+    assert!(
+        super::checkpoint_managed_database(
+            services.memory_backup_manager.database_path(),
+            vfs,
+            config.runtime.resources.storage.memory_db_bytes,
+            Arc::clone(&services.storage),
+            Arc::clone(&guard),
+        )
+        .await
+        .unwrap()
+    );
+    services
+        .storage
+        .reconcile_checkpoint_capacity()
+        .await
+        .unwrap();
+    let after = services.storage.status().await.unwrap();
+    assert_eq!(after.memory_wal_bytes, 0);
+    assert!(after.memory_database_bytes > before.memory_database_bytes);
+    assert_eq!(services.memory().count().await.unwrap(), 2);
+    drop(guard);
+    assert!(services.maintenance.try_start().await.unwrap().is_some());
+    drop(pool);
+    services.shutdown().await.unwrap();
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-﻿# Evidence-producing Claw quality gate.
+# Evidence-producing Claw quality gate.
 #
 # A release is VERIFIED only when every hard gate runs and passes against a
 # clean commit. Partial stages remain useful locally, but cannot attest a
@@ -9,6 +9,8 @@ param(
     [string]$Stage = "all",
 
     [switch]$ListStages,
+    [switch]$InContainer,
+    [string]$Image,
     [switch]$PlanOnly,
     [switch]$AdvisoryFormat,
     [switch]$StrictGitState,
@@ -31,6 +33,9 @@ if (Get-Variable PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyCo
     $PSNativeCommandUseErrorActionPreference = $false
 }
 
+
+Import-Module (Join-Path $PSScriptRoot 'quality-contracts.psm1') -Force
+
 $CategoryWeights = [ordered]@{
     Software        = 20
     Recovery        = 20
@@ -44,18 +49,9 @@ $script:MaxStepLogBytes = 4MB
 $script:QualityEvidenceSchemaVersion = 2
 $script:ManagedEvidenceRelativeRoot = ".sisyphus\evidence"
 $script:ManagedLogRelativeRoot = ".tmp\quality"
-# The embodied-Python interpreter version is defined once here and consumed by
-# both uv gates below and the toolchain probe, so the local gate and CI
-# (.github/workflows/quality.yml installs and probes the same version) cannot
-# drift apart again the way the local 3.15.0b1 vs CI 3.15.2 split did.
-# Platform reality (2026-11-18): no upstream CPython 3.15.2 Windows
-# distribution exists (uv: "No download found for request:
-# cpython-3.15.2-windows-x86_64-none"), so the single definition resolves per
-# platform - CI keeps the exact stable pin, the Windows host pins the newest
-# 3.15-line interpreter that is actually provisionable there and records it
-# in evidence. The 3.15-line contract is enforced by both pins; the local pin
-# upgrades to the CI version as soon as upstream ships a Windows
-# distribution.
+# Both uv gates and the toolchain probe use the selected exact interpreter pin.
+# CI and local pins are distinct and recorded in evidence; their results are
+# not interchangeable.
 $script:EmbodiedPythonVersionCi = "3.15.2"
 $script:EmbodiedPythonVersionLocal = "3.15.0b1"
 $script:EmbodiedPythonVersion = if ($env:CI -eq "true") { $script:EmbodiedPythonVersionCi } else { $script:EmbodiedPythonVersionLocal }
@@ -130,6 +126,15 @@ $script:AttributionSources = [ordered]@{
     }
 }
 # Only artifacts this script publishes are eligible for evidence retention.
+foreach ($contract in @(Get-RuntimeContractDefinitions)) {
+    $script:AttributionSources[$contract.Name] = @{
+        SourceGate = if ($Stage -eq 'all') { 'runtime-all-contracts' } else { "runtime-$($contract.Group)-contracts" }
+        SectionKind = $contract.SectionKind
+        SectionBin = $contract.SectionBin
+        Filter = $null
+        RequiredTests = $contract.RequiredTests
+    }
+}
 # `aborted-` records are the exception-path receipts (see Write-AbortedRunRecord);
 # they are named so a consumer globbing `quality-check-*.json` cannot mistake an
 # aborted run for a completed report.
@@ -186,7 +191,9 @@ function New-Step {
         [Parameter(Mandatory = $true)][string[]]$Command,
         [bool]$Required = $true,
         [string]$Note = "",
-        [bool]$RequireTestExecution = $false
+        [bool]$RequireTestExecution = $false,
+        [ValidateSet("Cargo", "Unittest", "Vitest")][string]$TestFramework = "Cargo",
+        [ValidateSet("Any", "Linux")][string]$RequiredPlatform = "Any"
     )
 
     $releaseRequired = $Required -and $Stage -ne "quick" -and $Stage -ne "core"
@@ -198,6 +205,8 @@ function New-Step {
         Required = $releaseRequired
         Note     = $Note
         RequireTestExecution = $RequireTestExecution
+        TestFramework = $TestFramework
+        RequiredPlatform = $RequiredPlatform
     }
 }
 
@@ -290,6 +299,11 @@ function Get-StepDefinitions {
 
     $npm = Get-NpmCommand
 
+    $rustAuditCommand = @("cargo", "audit", "--no-fetch")
+    if ($env:CLAW_VERIFY -eq "1") {
+        $rustAuditCommand += @("--db", "/opt/fsq-verification/advisory-db")
+    }
+
     return @(
         New-Step "check-runtime" "quick" "Software" @(
             "cargo", "check", "--locked", "-p", "claw-runtime", "--all-targets"
@@ -322,7 +336,7 @@ function Get-StepDefinitions {
         New-Step "python-embodied-test" "workspace" "Software" @(
             "uv", "run", "--no-project", "--offline", "--no-python-downloads", "--python", $script:EmbodiedPythonVersion,
             "python", "-B", "-m", "unittest", "discover", "-s", "tools/embodied/tests"
-        )
+        ) -RequireTestExecution $true -TestFramework Unittest
 
         New-Step "graph-recovery-contract" "recovery" "Recovery" @(
             "cargo", "test", "--locked", "-p", "claw-runtime", "--lib", "graph::tests"
@@ -379,30 +393,20 @@ function Get-StepDefinitions {
             )
         )
 
-        New-Step "device-controller-contract" "hardware" "HardwareContract" @(
-            "cargo", "test", "--locked", "-p", "claw-device-bridge", "--test", "robot_controller"
-        ) -RequireTestExecution $true
-        New-Step "device-transport-fault-contract" "hardware" "HardwareContract" @(
-            "cargo", "test", "--locked", "-p", "claw-device-bridge", "--test", "tcp_device"
-        ) -RequireTestExecution $true
-        New-Step "robot-brain-contract" "hardware" "HardwareContract" @(
-            "cargo", "test", "--locked", "-p", "claw-runtime", "--features", "robot", "--test", "robot_brain"
-        ) -RequireTestExecution $true
-        New-Step "robot-tool-contract" "hardware" "HardwareContract" @(
-            "cargo", "test", "--locked", "-p", "claw-tools", "--features", "robot", "--test", "robot_tool"
-        ) -RequireTestExecution $true
-        # Both microduck integration tests are `#![cfg(all(unix, feature = "robot"))]`.
-        # RequireTestExecution keeps them fail-closed at any execution point where the
-        # target actually compiles (Linux container / native gate). They are advisory
-        # ($Required = $false) so a host without a Unix execution point registers a
-        # loud red row instead of poisoning the whole software gate; flip to Required
-        # once a standing Linux gate host exists (D-class work package).
-        New-Step "microduck-health-contract" "hardware" "HardwareContract" @(
-            "cargo", "test", "--locked", "-p", "claw-runtime", "--features", "robot", "--test", "microduck_health"
-        ) -Required $false -RequireTestExecution $true
-        New-Step "microduck-action-recovery-contract" "hardware" "HardwareContract" @(
-            "cargo", "test", "--locked", "-p", "claw-runtime", "--features", "robot", "--test", "microduck_action_recovery"
-        ) -Required $false -RequireTestExecution $true
+        # One command/feature/platform definition shared with the required Linux CI job.
+        $runtimeGroups = if ($Stage -eq 'all') { @('all') } else { @('execution','skills','media','storage') }
+        foreach ($group in $runtimeGroups) {
+            $stage = if ($group -in @('media','storage')) { 'recovery' } else { 'hardware' }
+            $category = if ($group -in @('media','storage')) { 'Recovery' } else { 'HardwareContract' }
+            New-Step "runtime-$group-contracts" $stage $category @(
+                "pwsh", "-NoProfile", "-File", "scripts/check-test-execution.ps1", "-Group", $group
+            ) -Required $IsLinux -RequireTestExecution $true -RequiredPlatform Linux
+        }
+        foreach ($contract in @(Get-RuntimeContractDefinitions)) {
+            New-Step $contract.Name $contract.Stage $contract.Category @(
+                "pwsh", "-NoProfile", "-File", "scripts/check-test-execution.ps1", "-Name", $contract.Name
+            ) -Required $IsLinux -RequireTestExecution $true -TestFramework Cargo -RequiredPlatform Linux -Note "required on Linux; other hosts record explicit NotRun"
+        }
         # Deploy-script contracts share one definition (scripts/check-deploy-
         # contracts.ps1) with the CI hardware-contracts job: bash -n on the four
         # scripts/deploy/*.sh scripts, shellcheck at warning severity when a
@@ -423,7 +427,7 @@ function Get-StepDefinitions {
         )
         New-Step "gui-test" "gui" "Software" @(
             $npm, "--prefix", "crates/claw-gui", "test", "--", "--run"
-        )
+        ) -RequireTestExecution $true -TestFramework Vitest
         New-Step "gui-audit" "gui" "Security" @(
             "pwsh", "-NoProfile", "-File", "scripts/gui-audit.ps1"
         ) $true "Full development audit is checked against the tracked, expiring advisory exceptions."
@@ -443,9 +447,27 @@ function Get-StepDefinitions {
         New-Step "cargo-target-reuse-contract" "hygiene" "Maintainability" @(
             "pwsh", "-NoProfile", "-File", "tests/quality_target_reuse.ps1"
         )
+        New-Step "runtime-test-evidence-contract" "hygiene" "Maintainability" @(
+            "pwsh", "-NoProfile", "-File", "tests/quality_runtime_contracts.ps1"
+        )
+        New-Step "test-execution-contract" "hygiene" "Maintainability" @(
+            "pwsh", "-NoProfile", "-File", "tests/quality_test_execution.ps1"
+        )
+        New-Step "deploy-entrypoints-contract" "hygiene" "Maintainability" @(
+            "pwsh", "-NoProfile", "-File", "tests/quality_deploy_entrypoints.ps1"
+        )
         New-Step "root-hygiene" "hygiene" "Maintainability" @(
             "pwsh", "-NoProfile", "-File", "scripts/check-root-hygiene.ps1"
         )
+        # 容器化门禁镜像钉值校验（本地门禁宿主是唯一执行点）：本地基座镜像 ID
+        # 必须等于 docker/verify.Dockerfile 的 IMAGE-ID-PIN，且 verify 镜像层链
+        # 以基座层为严格前缀——基座被重建或 tag 被重指在此 fail-closed 变红。
+        # docker 命令或 daemon 不可用的宿主在 run loop 中显式 NotRun（与
+        # deploy-script-contracts 的 bash 分支同款纪律），NotRun 不是通过。
+        # CI 不接入：hosted runner 没有本地基座镜像，接入必红。
+        New-Step "verify-image-pin" "hygiene" "Maintainability" @(
+            "pwsh", "-NoProfile", "-File", "tests/quality_verify_image.ps1"
+        ) $true "CI runners have no local base image; the local gate host is the enforcement point"
         New-Step "workspace-inventory" "hygiene" "Maintainability" $workspaceInventoryCommand
         New-Step "fmt-check" "hygiene" "Maintainability" (Get-CargoFmtCommand) $fmtRequired $fmtNote
         # `pwsh -Command` does not inherit the exit code of the last native
@@ -456,9 +478,7 @@ function Get-StepDefinitions {
             "pwsh", "-NoProfile", "-Command",
             '& { $env:RUSTDOCFLAGS = ''-D warnings''; cargo doc --locked --workspace --no-deps; exit $LASTEXITCODE }'
         )
-        New-Step "rust-audit-offline" "hygiene" "Security" @(
-            "cargo", "audit", "--no-fetch"
-        ) $true "cargo-audit reads Cargo.lock directly and has no --locked option"
+        New-Step "rust-audit-offline" "hygiene" "Security" $rustAuditCommand $true "cargo-audit reads Cargo.lock directly and has no --locked option"
     )
 }
 
@@ -543,7 +563,11 @@ function Assert-QualityPathChain {
     while ($null -ne $current) {
         $currentPath = Normalize-QualityPath $current.FullName
         if (Test-Path -LiteralPath $currentPath) {
-            $item = Get-Item -LiteralPath $currentPath -ErrorAction Stop
+            # -Force：容器化门禁下（Docker Desktop bind mount）嵌套挂载的父目录
+            # （如 /repo/.sisyphus）带 Hidden 属性；不带 -Force 的 Get-Item 会把
+            # 它误判为不存在。这里校验的是存在性/目录性/非重解析点，隐藏属性
+            # 不改变校验语义。宿主侧无隐藏仓库路径，行为不变。
+            $item = Get-Item -LiteralPath $currentPath -Force -ErrorAction Stop
             if (-not $item.PSIsContainer) {
                 throw "Quality path component is not a directory: $currentPath"
             }
@@ -592,7 +616,9 @@ function Resolve-ManagedQualityPath {
     }
     Assert-QualityPathChain -Path $resolved -RepositoryRoot $canonicalRepositoryRoot
     if (Test-Path -LiteralPath $resolved) {
-        $item = Get-Item -LiteralPath $resolved -ErrorAction Stop
+        # -Force：容器化门禁下点开头目录（.tmp/.sisyphus）在 Linux 视图里带
+        # Hidden 属性，不带 -Force 会被误判为不存在；目录性校验语义不变。
+        $item = Get-Item -LiteralPath $resolved -Force -ErrorAction Stop
         if (-not $item.PSIsContainer) {
             throw "$Label must resolve to a directory: $resolved"
         }
@@ -810,97 +836,6 @@ $script:CargoTargetTaskId = "fsq-claw-action-software"
 $script:CargoTargetMarkerName = ".fsq-claw-cargo-target-owner.json"
 $script:MaxCargoTargetBytes = 8GB
 
-function Resolve-ExternalCargoTarget {
-    param(
-        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
-        [string]$RequestedPath
-    )
-
-    $candidate = if ([string]::IsNullOrWhiteSpace($RequestedPath)) {
-        Join-Path ([System.IO.Path]::GetTempPath()) "fsq-claw-cargo-target-action-software"
-    }
-    else {
-        $RequestedPath
-    }
-    try {
-        $resolved = [System.IO.Path]::GetFullPath($candidate)
-    }
-    catch {
-        throw "Invalid Cargo target directory '$candidate': $($_.Exception.Message)"
-    }
-    $pathRoot = [System.IO.Path]::GetPathRoot($resolved)
-    if ($resolved.Length -gt $pathRoot.Length) {
-        $resolved = $resolved.TrimEnd(
-            [System.IO.Path]::DirectorySeparatorChar,
-            [System.IO.Path]::AltDirectorySeparatorChar
-        )
-    }
-    $root = $RepositoryRoot.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
-    $rootPrefix = $root + [System.IO.Path]::DirectorySeparatorChar
-    if ($resolved.Equals($root, [System.StringComparison]::OrdinalIgnoreCase) -or
-        $resolved.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Cargo target directory must be outside the repository to prevent workspace build-artifact growth: $resolved"
-    }
-    $current = [System.IO.DirectoryInfo]::new($resolved)
-    while ($null -ne $current) {
-        if ($current.Exists -and
-            (($current.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
-            throw "Cargo target path must not traverse a reparse point: $($current.FullName)"
-        }
-        $parent = $current.Parent
-        if ($null -eq $parent -or $parent.FullName -eq $current.FullName) { break }
-        $current = $parent
-    }
-    if (Test-Path -LiteralPath $resolved) {
-        $item = Get-Item -LiteralPath $resolved -ErrorAction Stop
-        if (-not $item.PSIsContainer) {
-            throw "Cargo target path is not a directory: $resolved"
-        }
-        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "Cargo target directory must not be a reparse point: $resolved"
-        }
-    }
-    return $resolved
-}
-
-function Get-CargoTargetBytes {
-    param([Parameter(Mandatory = $true)][string]$TargetPath)
-
-    $root = Get-Item -LiteralPath $TargetPath -Force -ErrorAction Stop
-    if (-not $root.PSIsContainer -or
-        (($root.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
-        throw "Cargo target must be a non-reparse directory: $TargetPath"
-    }
-    $pending = [System.Collections.Generic.Stack[string]]::new()
-    $pending.Push($TargetPath)
-    $total = [int64]0
-    while ($pending.Count -gt 0) {
-        foreach ($item in Get-ChildItem -LiteralPath ($pending.Pop()) -Force -ErrorAction Stop) {
-            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "Cargo target contains a reparse point: $($item.FullName)"
-            }
-            if ($item.PSIsContainer) {
-                $pending.Push($item.FullName)
-                continue
-            }
-            $length = [int64]$item.Length
-            if ($length -gt ([int64]::MaxValue - $total)) {
-                throw "Cargo target size overflow: $TargetPath"
-            }
-            $total += $length
-        }
-    }
-    return $total
-}
-
-function Assert-CargoTargetBudget {
-    param([int64]$Bytes, [int64]$BudgetBytes)
-
-    if ($Bytes -gt $BudgetBytes) {
-        throw "Cargo target uses $Bytes logical bytes, exceeding the $BudgetBytes-byte budget."
-    }
-}
-
 function Read-CargoTargetMarker {
     param([Parameter(Mandatory = $true)][string]$TargetPath)
 
@@ -908,7 +843,9 @@ function Read-CargoTargetMarker {
     if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
         throw "Cargo target directory has no ownership marker; refusing to use an existing directory: $TargetPath"
     }
-    $markerItem = Get-Item -LiteralPath $markerPath -ErrorAction Stop
+    # -Force：所有权标记以点开头，Linux 视图（容器化门禁）带 Hidden 属性，
+    # 不带 -Force 的 Get-Item 会误判为不存在；属性校验语义不变。
+    $markerItem = Get-Item -LiteralPath $markerPath -Force -ErrorAction Stop
     if (($markerItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
         throw "Cargo target ownership marker must not be a reparse point: $markerPath"
     }
@@ -1213,124 +1150,11 @@ function New-NotRunResult {
     }
 }
 
-function Add-BoundedLogRecord {
-    param(
-        [Parameter(Mandatory = $true)][System.IO.FileStream]$Stream,
-        [AllowNull()][string]$Text,
-        [Parameter(Mandatory = $true)][int]$MaxBytes,
-        [Parameter(Mandatory = $true)][ref]$BytesWritten,
-        [Parameter(Mandatory = $true)][ref]$Truncated
-    )
 
-    if ($Truncated.Value) { return }
-    $encoding = [System.Text.UTF8Encoding]::new($false)
-    $markerText = "[truncated] step log exceeded $MaxBytes bytes$([Environment]::NewLine)"
-    $markerBytes = $encoding.GetBytes($markerText)
-    $recordBytes = $encoding.GetBytes(([string]$Text) + [Environment]::NewLine)
-    $available = [int64]$MaxBytes - [int64]$BytesWritten.Value
-    $payloadBudget = $available - $markerBytes.Length
 
-    if ($recordBytes.Length -le $payloadBudget) {
-        $Stream.Write($recordBytes, 0, $recordBytes.Length)
-        $BytesWritten.Value = [int64]$BytesWritten.Value + $recordBytes.Length
-        return
-    }
 
-    if ($payloadBudget -gt 0) {
-        $prefixLength = [Math]::Min([int]$payloadBudget, $recordBytes.Length)
-        $Stream.Write($recordBytes, 0, $prefixLength)
-        $BytesWritten.Value = [int64]$BytesWritten.Value + $prefixLength
-    }
-    $remaining = [int64]$MaxBytes - [int64]$BytesWritten.Value
-    if ($remaining -ge $markerBytes.Length) {
-        $Stream.Write($markerBytes, 0, $markerBytes.Length)
-        $BytesWritten.Value = [int64]$BytesWritten.Value + $markerBytes.Length
-    }
-    $Truncated.Value = $true
-}
 
-function Update-TestExecutionEvidence {
-    param(
-        [AllowEmptyString()][string]$Line,
-        [Parameter(Mandatory = $true)][ref]$RunningTests,
-        [Parameter(Mandatory = $true)][ref]$ExecutedTests
-    )
 
-    # Cargo's libtest output is the contract here.  Requiring both the
-    # canonical running line and a non-zero passed/failed result prevents
-    # arbitrary command output from satisfying a targeted test gate.
-    $normalized = [regex]::Replace($Line, '\x1B\[[0-?]*[ -/]*[@-~]', '').Trim()
-    if ($normalized -match '^running\s+([0-9]+)\s+tests?$') {
-        $RunningTests.Value += [int64]$Matches[1]
-        return
-    }
-    if ($normalized -match '^test result:\s+(?:ok|FAILED)\.\s+([0-9]+)\s+passed;\s+([0-9]+)\s+failed;') {
-        $ExecutedTests.Value += [int64]$Matches[1] + [int64]$Matches[2]
-    }
-}
-
-function Get-TestSectionEvidence {
-    # Re-derives, from a gate's captured log, whether a specific cargo test
-    # section (one "Running <kind> (<bin>)" block) actually executed tests -
-    # and, when a filter stem is given, whether result lines for the filtered
-    # tests exist. Used only by same-run attribution so a reference row can
-    # prove its contract ran inside the source gate's execution instead of
-    # asserting it. Reuses Update-TestExecutionEvidence so the counting rules
-    # are the same ones RequireTestExecution applies to direct runs.
-    param(
-        [Parameter(Mandatory = $true)][string]$LogPath,
-        [Parameter(Mandatory = $true)][string]$SectionKind,
-        [Parameter(Mandatory = $true)][string]$SectionBin,
-        [AllowNull()][string]$Filter
-    )
-
-    if (-not (Test-Path -LiteralPath $LogPath -PathType Leaf)) {
-        return $null
-    }
-    $wantedKind = $SectionKind.Replace('\', '/')
-    $sectionLines = $null
-    $sectionHeader = $null
-    foreach ($line in @(Get-Content -LiteralPath $LogPath -ErrorAction Stop)) {
-        if ($line -match '^\s*Running\s+(?<kind>\S.*?)\s+\((?<bin>[^)]+)\)\s*$') {
-            $currentKind = $Matches["kind"].Replace('\', '/')
-            if ($null -eq $sectionLines -and
-                $currentKind -eq $wantedKind -and
-                $Matches["bin"].Contains($SectionBin)) {
-                $sectionLines = New-Object System.Collections.Generic.List[string]
-                $sectionHeader = $line.Trim()
-            }
-            else {
-                # A new section begins: stop collecting a previously matched one.
-                if ($null -ne $sectionLines) { break }
-            }
-            continue
-        }
-        if ($null -ne $sectionLines) {
-            $sectionLines.Add($line)
-        }
-    }
-    if ($null -eq $sectionLines) {
-        return $null
-    }
-
-    $runningTests = [int64]0
-    $executedTests = [int64]0
-    foreach ($line in $sectionLines) {
-        Update-TestExecutionEvidence -Line $line -RunningTests ([ref]$runningTests) `
-            -ExecutedTests ([ref]$executedTests)
-    }
-    $filterMatches = $null
-    if (-not [string]::IsNullOrWhiteSpace($Filter)) {
-        $filterPattern = '^test\s+\S*' + [regex]::Escape($Filter) + '\S*\s'
-        $filterMatches = @($sectionLines | Where-Object { $_ -match $filterPattern }).Count
-    }
-    return [pscustomobject]@{
-        SectionHeader = $sectionHeader
-        RunningTests = $runningTests
-        ExecutedTests = $executedTests
-        FilterMatches = $filterMatches
-    }
-}
 
 function New-AttributionGateResult {
     # Builds a same-run attribution row for a gate listed in
@@ -1359,6 +1183,8 @@ function New-AttributionGateResult {
     if ($null -eq $source -or ($source.Status -ne "Pass" -and $source.Status -ne "Fail")) {
         return $null
     }
+
+    if ($source.LogTruncated) { return $null }
 
     $attributionPrefix = ("attributed to {0} in the same run (runId {1})" -f $Spec.SourceGate, $RunId)
 
@@ -1389,7 +1215,7 @@ function New-AttributionGateResult {
 
     # Guarantee 3: prove the contract's tests executed inside the source log.
     $evidence = Get-TestSectionEvidence -LogPath $source.LogPath `
-        -SectionKind $Spec.SectionKind -SectionBin $Spec.SectionBin -Filter $Spec.Filter
+        -SectionKind $Spec.SectionKind -SectionBin $Spec.SectionBin -Filter $Spec.Filter -RequiredTests $Spec.RequiredTests
     if ($null -eq $evidence) {
         return $null
     }
@@ -1398,7 +1224,7 @@ function New-AttributionGateResult {
     if ($null -ne $evidence.FilterMatches) {
         $filterExecuted = $evidence.FilterMatches -gt 0
     }
-    if (-not $sectionExecuted -or -not $filterExecuted) {
+    if (-not $sectionExecuted -or -not $filterExecuted -or $evidence.MissingTests.Count) {
         return $null
     }
 
@@ -1453,6 +1279,10 @@ function Get-AttributionPostRepository {
 function Invoke-Step {
     param($Step)
 
+    if ($Step.RequiredPlatform -eq 'Linux' -and -not $IsLinux) {
+        return New-NotRunResult $Step 'This contract requires native Linux or the unified Linux container'
+    }
+
     $display = Format-Command $Step.Command
     Write-Host ""
     Write-Host ("[{0}] {1}" -f $Step.Stage, $Step.Name) -ForegroundColor Cyan
@@ -1494,14 +1324,14 @@ function Invoke-Step {
                 $line = [string]$_
                 Add-BoundedLogRecord -Stream $logStream -Text $line -MaxBytes $script:MaxStepLogBytes `
                     -BytesWritten ([ref]$logBytes) -Truncated ([ref]$logTruncated)
-                Update-TestExecutionEvidence -Line $line -RunningTests ([ref]$runningTestCount) `
+                Update-TestExecutionEvidence -Line $line -Format $Step.TestFramework -RunningTests ([ref]$runningTestCount) `
                     -ExecutedTests ([ref]$executedTestCount)
                 if (-not $quiet) { Write-Host $line }
             }
         $exitCode = if ($null -eq $LASTEXITCODE) { 0 } else { $LASTEXITCODE }
         if ($Step.RequireTestExecution -and $exitCode -eq 0 -and
             ($runningTestCount -le 0 -or $executedTestCount -le 0)) {
-            $errorNote = "required test gate did not report an executed Cargo test (running=$runningTestCount, passed_or_failed=$executedTestCount)"
+            $errorNote = "required test gate did not report an executed $($Step.TestFramework) test (running=$runningTestCount, executed=$executedTestCount)"
             Add-BoundedLogRecord -Stream $logStream -Text $errorNote -MaxBytes $script:MaxStepLogBytes `
                 -BytesWritten ([ref]$logBytes) -Truncated ([ref]$logTruncated)
             $exitCode = 1
@@ -1606,6 +1436,203 @@ function ConvertTo-MarkdownCell {
     return (($Value.ToString() -replace "\r?\n", " ") -replace "\|", "\|")
 }
 
+function Initialize-ContainerCargoTargetMount {
+    # 容器化 cargo target 外置宿主源目录的准备：目录缺失
+    # 时创建；目录为空且无所有权标记时，播种与 quality-check.ps1
+    # Initialize-OwnedCargoTarget 相同 schema（v1）的所有权标记——字段取容器
+    # 内视图（repositoryRoot=/repo、targetPath=/target），HEAD 与 Cargo.lock
+    # 哈希取自宿主同一棵树（容器内脚本随后会按同一棵树自校验）。目录已有
+    # 标记或已有内容时一律不动：标记交由容器内 fail-closed 校验裁决，非空
+    # 无标记目录按脚本现有纪律拒绝，本函数绝不代为认领。
+    param([Parameter(Mandatory = $true)][string]$RepositoryRoot,
+          [Parameter(Mandatory = $true)][string]$CacheRoot)
+
+    $targetDir = Join-Path $CacheRoot "target"
+    if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+    }
+    $markerPath = Join-Path $targetDir $script:CargoTargetMarkerName
+    if (Test-Path -LiteralPath $markerPath) {
+        return
+    }
+    $existingChildren = @(Get-ChildItem -LiteralPath $targetDir -Force -ErrorAction SilentlyContinue)
+    if ($existingChildren.Count -gt 0) {
+        return
+    }
+    $headProbe = Invoke-Probe @("git", "-C", $RepositoryRoot, "rev-parse", "HEAD")
+    $lockEvidence = Get-LockEvidence (Join-Path $RepositoryRoot "Cargo.lock")
+    if ($headProbe.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($headProbe.Output) -or
+        $lockEvidence.Status -ne "Present" -or [string]::IsNullOrWhiteSpace($lockEvidence.Sha256)) {
+        throw "Unable to seed the container cargo-target ownership marker: git HEAD or Cargo.lock evidence is unavailable"
+    }
+    $initialHead = $headProbe.Output.Trim()
+    if ($initialHead -notmatch '^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$') {
+        throw "Seeded container cargo-target marker would carry an invalid HEAD: $initialHead"
+    }
+    $marker = [ordered]@{
+        schemaVersion = 1
+        repositoryRoot = "/repo"
+        taskId = $script:CargoTargetTaskId
+        targetPath = "/target"
+        initialHead = $initialHead
+        cargoLockSha256 = $lockEvidence.Sha256
+        createdUtc = [DateTimeOffset]::UtcNow.ToString("o")
+    }
+    [System.IO.File]::WriteAllText($markerPath, ($marker | ConvertTo-Json -Depth 4), [System.Text.UTF8Encoding]::new($false))
+}
+
+# 容器化门禁镜像引用单源：scripts/quality-check.ps1 -InContainer 的默认镜像、
+# scripts/gate.sh 的默认镜像（运行时读本行）、tests/quality_verify_image.ps1
+# 的钉值校验对象共用这一登记。镜像由 docker/verify.Dockerfile 构建（构建命令
+# 见该文件头注释）；基座镜像 ID 钉值登记在该 Dockerfile 的 IMAGE-ID-PIN 注释
+# 行，由 tests/quality_verify_image.ps1 fail-closed 强制；挂载/环境/网络/身份
+# 契约见 docs/QUALITY_GATES.md「容器化门禁」。
+$script:VerifyImageRef = "fsq-claw-verify:20261119"
+
+function Invoke-ContainerizedQualityRun {
+    # 宿主侧容器化包装：把本次 -Stage 请求整体包成一次 docker run。宿主侧只
+    # 做 docker 可用性探测与参数拼装，不做任何门禁判定；容器内执行的是同一份
+    # 本脚本（pwsh -NoProfile -File /repo/scripts/quality-check.ps1），证据经
+    # 挂载落盘为宿主同一份文件，退出码 0/1/2 原样透传。
+    # docker 命令缺失、daemon 不可达或 docker run 自身失败（退出码 125/126/127
+    # 等，容器内门禁没有产出判定）时输出显式 NotRun 判定行并退出 2，绝不静默
+    # 回退宿主执行。
+    # 契约（docs/QUALITY_GATES.md「容器化门禁」）：挂载 /repo(:ro)、
+    # /repo/.tmp(:rw，门禁日志与 test-health-probe 自证夹具都在仓库 .tmp 下)、
+    # /repo/.sisyphus/evidence(:rw)、/cargo(:rw，CARGO_HOME) 与 /target(:rw，
+    # CARGO_TARGET_DIR——Linux 产物独立目录，绝不复用宿主 target)；GUI 生成目录
+    # GUI 生成目录挂载 .tmp/container-gui，保持源码只读并隔离平台依赖；env
+    # LANG=C.UTF-8 TZ=UTC CLAW_VERIFY=1；--network none；非 Windows 宿主追加
+    # --user 身份映射并把 HOME 指到容器内可写目录。防递归：包装命令注入
+    # CLAW_VERIFY=1，本脚本检测到该值时不再进入本包装。
+    param([Parameter(Mandatory = $true)][string]$ImageRef)
+
+    $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
+    $repoRootUnix = $repoRoot.Replace("\", "/")
+
+    $dockerCommand = Get-Command docker -ErrorAction SilentlyContinue
+    if ($null -eq $dockerCommand) {
+        Write-Host "[NotRun] docker 命令不可用：容器化门禁未执行，不回退宿主执行" -ForegroundColor Yellow
+        return 2
+    }
+    $null = & $dockerCommand.Source version 2>&1
+    if ($null -eq $LASTEXITCODE -or $LASTEXITCODE -ne 0) {
+        Write-Host "[NotRun] docker daemon 不可达：容器化门禁未执行，不回退宿主执行" -ForegroundColor Yellow
+        return 2
+    }
+
+    # 挂载源目录先于容器启动准备就绪：容器内写日志/证据都落在这些目录。
+    # cargo home（/cargo）只需宿主侧目录存在；cargo target（/target）的宿主
+    # 源目录由 Initialize-ContainerCargoTargetMount 准备——容器内
+    # Initialize-OwnedCargoTarget 拒绝使用"存在但无所有权标记"的目录，而
+    # bind mount 的宿主源目录在 docker run 时就已物化，必须先持有合法标记。
+    $cacheRoot = Resolve-VerificationCacheRoot -RepositoryRoot $repoRoot
+    $null = Initialize-VerificationCache -RepositoryRoot $repoRoot -CacheRoot $cacheRoot
+    $cacheRootUnix = $cacheRoot.Replace("\", "/")
+    $null = Assert-VerificationCacheBudget -CacheRoot $cacheRoot
+    foreach ($relative in @(".tmp", ".sisyphus/evidence", ".tmp/container-gui/node_modules",
+            ".tmp/container-gui/dist", ".tmp/container-gui/gen")) {
+        $mountSource = Join-Path $repoRoot $relative
+        if (-not (Test-Path -LiteralPath $mountSource -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $mountSource | Out-Null
+        }
+    }
+    Initialize-ContainerCargoTargetMount -RepositoryRoot $repoRoot -CacheRoot $cacheRoot
+
+    $dockerArgs = [System.Collections.Generic.List[string]]::new()
+    # -w /repo：镜像没有设定 WORKDIR，容器进程默认从 / 启动；脚本主体的
+    # git rev-parse 探针和仓库根解析都要求从仓库内启动（宿主侧等价于从
+    # 仓库目录调用）。docs/QUALITY_GATES.md「容器化门禁」运行契约的一部分。
+    $dockerArgs.AddRange([string[]]@("run", "--rm", "--network", "none", "-w", "/repo"))
+    $dockerArgs.AddRange([string[]]@(
+        "-v", "${repoRootUnix}:/repo:ro",
+        "-v", "${repoRootUnix}/.tmp:/repo/.tmp",
+        "-v", "${repoRootUnix}/.sisyphus/evidence:/repo/.sisyphus/evidence",
+        "-v", "${cacheRootUnix}:/verify-cache:ro",
+        "-v", "${cacheRootUnix}/cargo:/cargo",
+        "-v", "${cacheRootUnix}/target:/target",
+        "-v", "${repoRootUnix}/.tmp/container-gui/node_modules:/repo/crates/claw-gui/node_modules",
+        "-v", "${repoRootUnix}/.tmp/container-gui/dist:/repo/crates/claw-gui/dist",
+        "-v", "${repoRootUnix}/.tmp/container-gui/gen:/repo/crates/claw-gui/src-tauri/gen"
+    ))
+    $dockerArgs.AddRange([string[]]@(
+        "-e", "LANG=C.UTF-8",
+        "-e", "TZ=UTC",
+        "-e", "CLAW_VERIFY=1",
+        "-e", "CLAW_VERIFY_IMAGE=$ImageRef",
+        "-e", "CLAW_VERIFY_CACHE_ROOT=/verify-cache",
+        "-e", "CARGO_HOME=/cargo",
+        "-e", "CARGO_TARGET_DIR=/target"
+    ))
+    $isWindowsHost = ($PSVersionTable.PSEdition -eq "Desktop") -or
+        ($PSVersionTable.Platform -eq "Win32NT") -or $IsWindows
+    if (-not $isWindowsHost) {
+        # 身份契约：Linux 宿主以调用者身份进容器，容器内产物不落成宿主不可读写
+        # 的 root 文件；HOME 指到容器内可写目录，避免只读 /root 让工具降级。
+        $dockerArgs.AddRange([string[]]@("--user", "$(id -u):$(id -g)", "-e", "HOME=/tmp"))
+    }
+    $dockerArgs.Add($ImageRef)
+    $dockerArgs.AddRange([string[]]@(
+        "pwsh", "-NoProfile", "-File", "/repo/scripts/quality-check.ps1",
+        "-Stage", $Stage,
+        "-CargoTargetDir", "/target"
+    ))
+    # 参数透传：只透传影响运行语义的开关与标量；报告/日志/装载目录按容器挂载
+    # 契约强制（容器内托管根解析为 /repo/.sisyphus/evidence 与 /repo/.tmp/quality），
+    # 调用者传入的宿主路径不进容器，防止指向只读 /repo 内部或宿主独有位置。
+    foreach ($switchName in @("AdvisoryFormat", "StrictGitState", "SkipAudit", "QuietAdvisory", "QuietAudit", "PlanOnly", "ListStages", "CleanupCargoTarget", "ReuseCargoTarget")) {
+        if ([bool](Get-Variable -Name $switchName -ValueOnly -ErrorAction SilentlyContinue)) {
+            $dockerArgs.Add("-$switchName")
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($LogTailLines)) {
+        $dockerArgs.AddRange([string[]]@("-LogTailLines", "$LogTailLines"))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($InventoryUntrackedFileLimit)) {
+        $dockerArgs.AddRange([string[]]@("-InventoryUntrackedFileLimit", "$InventoryUntrackedFileLimit"))
+    }
+
+    Write-Host ("[Container] image: {0}; network: none; mounts: /repo(:ro), /repo/.tmp, /repo/.sisyphus/evidence, /cargo, /target" -f $ImageRef) -ForegroundColor DarkGray
+    $dockerArgArray = $dockerArgs.ToArray()
+    # 容器输出是 UTF-8；宿主 pwsh 默认按控制台代码页（Windows 为 GBK）解码
+    # 子进程输出，会把容器内判定行的中文变成 mojibake。与
+    # check-deploy-contracts.ps1 的同款处理一致：显式按 UTF-8 解码子进程输出，
+    # 解码失败（极端宿主）则保留环境控制并告警，不静默。
+    try {
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    } catch {
+        Write-Warning ("Unable to force UTF-8 child-output decoding: {0}" -f $_.Exception.Message)
+    }
+    # 本函数经 `exit (函数调用)` / 赋值调用：native 命令若直接写入函数输出流，
+    # 容器输出会被收集进返回值而不是打到宿主控制台（实跑复现过：PlanOnly 行
+    # 全部消失、退出码仍为 0）。显式 Out-Host 保证容器输出始终上屏。
+    & $dockerCommand.Source @dockerArgArray 2>&1 | Out-Host
+    $containerExit = $LASTEXITCODE
+    $null = Assert-VerificationCacheBudget -CacheRoot $cacheRoot
+    $global:LASTEXITCODE = $containerExit
+    $runExitCode = $LASTEXITCODE
+    if ($null -eq $runExitCode) {
+        $runExitCode = 127
+    }
+    if ($runExitCode -in @(0, 1, 2)) {
+        return $runExitCode
+    }
+    Write-Host ("[NotRun] docker run 自身失败（退出码 {0}）：容器内门禁未产出判定，按执行能力缺失处理" -f $runExitCode) -ForegroundColor Yellow
+    return 2
+}
+
+if ($InContainer) {
+    if ($env:CLAW_VERIFY -eq "1") {
+        # 防递归契约：本进程已在容器内（包装命令注入了 CLAW_VERIFY=1），不再包
+        # 一层 docker run，直接继续执行本脚本主体。
+        Write-Host "[Container] CLAW_VERIFY=1：已在容器内，跳过宿主侧 docker run 包装" -ForegroundColor DarkGray
+    }
+    else {
+        $verifyImageRef = if ([string]::IsNullOrWhiteSpace($Image)) { $script:VerifyImageRef } else { $Image }
+        $containerExitCode = Invoke-ContainerizedQualityRun -ImageRef $verifyImageRef
+        exit $containerExitCode
+    }
+}
 if ($ListStages) {
     Show-Stages
     exit 0
@@ -1713,6 +1740,9 @@ try {
 $null = Resolve-ExternalCargoTarget -RepositoryRoot $repositoryRoot -RequestedPath $cargoTargetDir
 $initialCargoTargetBytes = Get-CargoTargetBytes -TargetPath $cargoTargetDir
 Assert-CargoTargetBudget -Bytes $initialCargoTargetBytes -BudgetBytes $script:MaxCargoTargetBytes
+    if ($env:CLAW_VERIFY -eq '1' -and $env:CLAW_VERIFY_CACHE_ROOT) {
+        $null = Assert-VerificationCacheBudget -CacheRoot $env:CLAW_VERIFY_CACHE_ROOT
+    }
 $cargoTargetBudgetCheckFailed = $false
 
 $npm = Get-NpmCommand
@@ -1821,6 +1851,24 @@ foreach ($step in $allSteps) {
         $results.Add((New-NotRunResult $step "bash is unavailable; deploy script contracts (bash -n, shellcheck, health-probe self-test) were not executed"))
         continue
     }
+    # Same unavailable-tool registration as the bash branch above: a host
+    # without a usable docker (command missing, or daemon unreachable) cannot
+    # execute the container image pin verification, so the step is recorded
+    # NotRun rather than invented as a pass. Inside the containerized run
+    # (CLAW_VERIFY=1) there is no docker CLI either, so nested runs disclose
+    # the same NotRun instead of pretending the pin was re-verified.
+    if ($step.Name -eq "verify-image-pin") {
+        $dockerProbeCommand = Get-Command docker -ErrorAction SilentlyContinue
+        $dockerDaemonReachable = $false
+        if ($null -ne $dockerProbeCommand) {
+            $null = & $dockerProbeCommand.Source version 2>&1
+            $dockerDaemonReachable = ($null -ne $LASTEXITCODE -and $LASTEXITCODE -eq 0)
+        }
+        if (-not $dockerDaemonReachable) {
+            $results.Add((New-NotRunResult $step "docker command or daemon is unavailable; container image pin verification was not executed"))
+            continue
+        }
+    }
     # Same-run attribution: gates whose test binaries test-workspace already
     # executed in this run reference that execution instead of re-running it.
     # New-AttributionGateResult returns a complete reference row (pass/fail,
@@ -1844,6 +1892,9 @@ $cargoTargetBudgetCheckFailed = $true
 $null = Resolve-ExternalCargoTarget -RepositoryRoot $repositoryRoot -RequestedPath $cargoTargetDir
 $finalCargoTargetBytes = Get-CargoTargetBytes -TargetPath $cargoTargetDir
 Assert-CargoTargetBudget -Bytes $finalCargoTargetBytes -BudgetBytes $script:MaxCargoTargetBytes
+    if ($env:CLAW_VERIFY -eq '1' -and $env:CLAW_VERIFY_CACHE_ROOT) {
+        $null = Assert-VerificationCacheBudget -CacheRoot $env:CLAW_VERIFY_CACHE_ROOT
+    }
 $cargoTargetBudgetCheckFailed = $false
 
 # Reserve same-directory temporary evidence paths before the closing repository
@@ -2050,6 +2101,11 @@ $evidence = [ordered]@{
         advisoryFormat = [bool]$AdvisoryFormat
         strictGitState = [bool]$StrictGitState
         skipAudit      = [bool]$SkipAudit
+        # 执行位置登记（最小侵入，不改变 schemaVersion）：容器化门禁运行时，
+        # 宿主侧包装命令注入 CLAW_VERIFY=1 与 CLAW_VERIFY_IMAGE，证据据此区分
+        # 容器/宿主执行并登记镜像引用；宿主直跑时两值为 $false/$null。
+        inContainer    = ($env:CLAW_VERIFY -eq "1")
+        containerImage = if ([string]::IsNullOrWhiteSpace($env:CLAW_VERIFY_IMAGE)) { $null } else { $env:CLAW_VERIFY_IMAGE }
     }
     requiredRustVersion = $requiredRustVersion
     rustVersionMatches = $rustVersionMatches
@@ -2068,6 +2124,11 @@ $jsonText = $evidence | ConvertTo-Json -Depth 10
 [System.IO.File]::WriteAllText($jsonTempPath, $jsonText, [System.Text.UTF8Encoding]::new($false))
 
 $scoreText = if ($null -eq $score) { "UNVERIFIED" } else { "$score/100" }
+$executionLocation = if ($env:CLAW_VERIFY -eq "1") {
+    "container (CLAW_VERIFY=1, image: $env:CLAW_VERIFY_IMAGE)"
+} else {
+    "host"
+}
 $markdown = New-Object System.Collections.Generic.List[string]
 $markdown.Add("# Claw Quality Gate Evidence")
 $markdown.Add("")
@@ -2081,6 +2142,7 @@ $markdown.Add("- Repository root: $(if ($repositoryRoot) { $repositoryRoot } els
 $markdown.Add("- Repository root identity stable: **$rootIdentityStable**")
 $markdown.Add("- Repository state stable: **$repositoryStable** (gate snapshots stable: **$gateStatesStable**)")
 $markdown.Add("- Stage: $Stage")
+$markdown.Add("- Execution location: $executionLocation")
 $markdown.Add("- Status: **$status**")
 $markdown.Add("- Completed: **True**")
 $markdown.Add("- Resolved report directory: $(ConvertTo-MarkdownCell $ReportDir)")

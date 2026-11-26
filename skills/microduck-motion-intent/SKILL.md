@@ -4,18 +4,31 @@ description: Queue one bounded Microduck velocity intent and hold it until the d
 allowed_tools: [microduck_motion]
 required_capabilities: [device-write]
 require_confirmation: true
+execution:
+  predicate: microduck_motion_observed
+  steps:
+    - action: microduck_motion
+      args:
+        action: { from: literal, value: move }
+        vx: { from: input, name: vx }
+        vy: { from: input, name: vy }
+        vyaw: { from: input, name: vyaw }
 input_schema:
   type: object
   properties:
-    action:
-      type: string
     vx:
       type: number
+      minimum: -0.25
+      maximum: 0.25
     vy:
       type: number
+      minimum: -0.25
+      maximum: 0.25
     vyaw:
       type: number
-  required: [action, vx, vy, vyaw]
+      minimum: -0.25
+      maximum: 0.25
+  required: [vx, vy, vyaw]
   additionalProperties: false
 contract:
   preconditions:
@@ -23,7 +36,7 @@ contract:
     required_capabilities: [device-write]
     motion_available: true
   postconditions:
-    establishes: unknown
+    establishes: execution_finished
     does_not_claim:
       - "queue acceptance does not prove physical motion"
   failure_modes: [invalid_precondition, invalid_input, device_unavailable, daemon_refused, uncertain_outcome]
@@ -43,6 +56,8 @@ One call queues one bounded velocity intent that expires at the daemon
 deadline (at most 250 ms after the observation). The intent is not idempotent:
 if the tool reports an uncertain result, do not retry it automatically; an
 operator decides any replay. Report the tool output verbatim, especially
-`application_status: intent_held_until_deadline` and its stopping statement.
+the matched `write_record`, `post_observation`, `application_status` and stopping statement.
+Only a matching fake control-cycle write and fresh state can establish execution;
+missing, stale or mismatched evidence remains unconfirmed.
 The acknowledgment proves queue acceptance only; it never proves that the
 robot physically moved, and this skill must not claim physical motion.

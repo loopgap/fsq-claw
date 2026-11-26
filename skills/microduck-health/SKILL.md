@@ -4,6 +4,11 @@ description: Read and report the Microduck daemon health verdict
 allowed_tools: [microduck_health]
 required_capabilities: [device-read]
 require_confirmation: false
+execution:
+  predicate: microduck_health
+  steps:
+    - action: microduck_health
+      args: {}
 contract:
   preconditions:
     required_tools: [microduck_health]

@@ -129,6 +129,200 @@ pub enum ExecutionState {
     Cancelled,
     TimedOut,
     Denied,
+    /// A trusted composite tool paused on an original durable child run.
+    Interrupted,
+}
+
+/// Original durable control boundary carried through composite execution.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ToolInterruption {
+    Confirmation {
+        trace_id: String,
+        run_id: String,
+        tool_name: String,
+        reason: String,
+    },
+    Recovery {
+        trace_id: String,
+        run_id: String,
+        action_id: String,
+        tool_name: String,
+    },
+    ContextRecovery {
+        trace_id: String,
+        run_id: String,
+        reason: String,
+    },
+}
+
+impl ToolInterruption {
+    /// Reconstruct the original core error without interpreting display text.
+    #[must_use]
+    pub fn as_error(&self) -> crate::ClawError {
+        match self {
+            Self::Confirmation {
+                trace_id,
+                run_id,
+                tool_name,
+                reason,
+            } => crate::ClawError::ConfirmationRequired {
+                trace_id: trace_id.clone(),
+                run_id: run_id.clone(),
+                tool_name: tool_name.clone(),
+                reason: reason.clone(),
+            },
+            Self::Recovery {
+                trace_id,
+                run_id,
+                action_id,
+                tool_name,
+            } => crate::ClawError::RecoveryRequired {
+                trace_id: trace_id.clone(),
+                run_id: run_id.clone(),
+                action_id: action_id.clone(),
+                tool_name: tool_name.clone(),
+            },
+            Self::ContextRecovery {
+                trace_id,
+                run_id,
+                reason,
+            } => crate::ClawError::ContextRecoveryRequired {
+                trace_id: trace_id.clone(),
+                run_id: run_id.clone(),
+                reason: reason.clone(),
+            },
+        }
+    }
+    #[must_use]
+    pub fn run_id(&self) -> &str {
+        match self {
+            Self::Confirmation { run_id, .. }
+            | Self::Recovery { run_id, .. }
+            | Self::ContextRecovery { run_id, .. } => run_id,
+        }
+    }
+    #[must_use]
+    pub fn trace_id(&self) -> &str {
+        match self {
+            Self::Confirmation { trace_id, .. }
+            | Self::Recovery { trace_id, .. }
+            | Self::ContextRecovery { trace_id, .. } => trace_id,
+        }
+    }
+    #[must_use]
+    /// The original context can be missing without proving a tool identity.
+    pub fn tool_name(&self) -> Option<&str> {
+        match self {
+            Self::Confirmation { tool_name, .. } | Self::Recovery { tool_name, .. } => {
+                Some(tool_name)
+            }
+            Self::ContextRecovery { .. } => None,
+        }
+    }
+}
+
+/// One execution failure with its human-readable projection and original control identity.
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct ExecutionFailure {
+    /// Human-readable projection retained for existing diagnostics.
+    pub message: String,
+    /// Original child identity when the failure is a durable control boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interruption: Option<Box<ToolInterruption>>,
+}
+
+impl ExecutionFailure {
+    #[must_use]
+    pub fn from_error(error: &crate::ClawError) -> Self {
+        let interruption = match error {
+            crate::ClawError::ConfirmationRequired {
+                trace_id,
+                run_id,
+                tool_name,
+                reason,
+            } => Some(ToolInterruption::Confirmation {
+                trace_id: trace_id.clone(),
+                run_id: run_id.clone(),
+                tool_name: tool_name.clone(),
+                reason: reason.clone(),
+            }),
+            crate::ClawError::RecoveryRequired {
+                trace_id,
+                run_id,
+                action_id,
+                tool_name,
+            } => Some(ToolInterruption::Recovery {
+                trace_id: trace_id.clone(),
+                run_id: run_id.clone(),
+                action_id: action_id.clone(),
+                tool_name: tool_name.clone(),
+            }),
+            crate::ClawError::ContextRecoveryRequired {
+                trace_id,
+                run_id,
+                reason,
+            } => Some(ToolInterruption::ContextRecovery {
+                trace_id: trace_id.clone(),
+                run_id: run_id.clone(),
+                reason: reason.clone(),
+            }),
+            _ => None,
+        };
+        Self {
+            message: error.to_string(),
+            interruption: interruption.map(Box::new),
+        }
+    }
+}
+
+impl From<String> for ExecutionFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            interruption: None,
+        }
+    }
+}
+impl From<&str> for ExecutionFailure {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+impl std::ops::Deref for ExecutionFailure {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+impl std::fmt::Display for ExecutionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+impl<'de> Deserialize<'de> for ExecutionFailure {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Legacy(String),
+            Structured {
+                message: String,
+                #[serde(default)]
+                interruption: Option<Box<ToolInterruption>>,
+            },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Legacy(message) => message.into(),
+            Wire::Structured {
+                message,
+                interruption,
+            } => Self {
+                message,
+                interruption,
+            },
+        })
+    }
 }
 
 /// Tool risk classification.
@@ -192,11 +386,11 @@ pub struct ExecutionResult {
     pub tool_name: String,
     pub state: ExecutionState,
     pub decision: PolicyDecision,
-    pub output: String,
+    pub output: crate::ToolOutput,
     pub output_summary: String,
     pub raw_output_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub error: Option<ExecutionFailure>,
     pub metrics: ToolMetrics,
     pub next_steps: Vec<String>,
 }
@@ -219,10 +413,10 @@ impl ExecutionResult {
             decision: PolicyDecision::Deny {
                 reason: reason.clone(),
             },
-            output: String::new(),
+            output: crate::ToolOutput::default(),
             output_summary: reason.clone(),
             raw_output_truncated: false,
-            error: Some(reason),
+            error: Some(reason.into()),
             metrics: ToolMetrics::default(),
             next_steps: Vec::new(),
         }
@@ -405,6 +599,46 @@ mod tests {
         assert_eq!(result.state, ExecutionState::Denied);
         assert_eq!(result.error.as_deref(), Some("blocked"));
         assert!(matches!(result.decision, PolicyDecision::Deny { .. }));
+    }
+
+    #[test]
+    fn execution_failure_preserves_original_control_and_reads_legacy_text() {
+        for error in [
+            crate::ClawError::ConfirmationRequired {
+                trace_id: "trace".into(),
+                run_id: "child".into(),
+                tool_name: "move".into(),
+                reason: "operator decision".into(),
+            },
+            crate::ClawError::RecoveryRequired {
+                trace_id: "trace".into(),
+                run_id: "child".into(),
+                action_id: "original-action".into(),
+                tool_name: "move".into(),
+            },
+            crate::ClawError::ContextRecoveryRequired {
+                trace_id: "trace".into(),
+                run_id: "child".into(),
+                reason: "original context unavailable".into(),
+            },
+        ] {
+            let failure = ExecutionFailure::from_error(&error);
+            let encoded = serde_json::to_string(&failure).unwrap();
+            let decoded: ExecutionFailure = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, failure);
+            let interruption = decoded.interruption.unwrap();
+            assert_eq!(interruption.run_id(), "child");
+            assert_eq!(interruption.as_error().to_string(), error.to_string());
+        }
+        let legacy: ExecutionFailure = serde_json::from_str("\"legacy failure\"").unwrap();
+        assert_eq!(legacy.message, "legacy failure");
+        assert!(legacy.interruption.is_none());
+        assert!(
+            serde_json::from_str::<ExecutionFailure>(
+                r#"{"message":"failure","interruption":{"kind":"unknown"}}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

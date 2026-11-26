@@ -15,7 +15,7 @@ impl App {
         if role == MessageRole::User {
             self.system.context.add_message(claw_api::Message {
                 role: claw_api::Role::User,
-                content: content.clone(),
+                content: content.clone().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
@@ -61,7 +61,7 @@ impl App {
                 };
                 ChatMessage {
                     role,
-                    content: msg.content.clone(),
+                    content: msg.content.text_projection().into_owned(),
                     timestamp: std::time::Instant::now(),
                 }
             })

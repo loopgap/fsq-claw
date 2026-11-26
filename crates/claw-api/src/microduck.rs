@@ -112,6 +112,8 @@ pub struct MicroduckMotionManifest {
     pub tool: &'static str,
     /// Official agent-socket methods the tool uses, in call order.
     pub methods: [&'static str; 4],
+    /// Optional fake-daemon evidence endpoint; it does not provide durable recovery query guarantees.
+    pub feedback_method: &'static str,
     /// Socket identity of the agent channel: a dedicated listener started
     /// separately from the operator socket that serves `robot.health`, and
     /// the official daemon refuses identical paths for the two.
@@ -172,6 +174,7 @@ impl MicroduckManifest {
                     MOTION_MOVE_METHOD,
                     MOTION_STOP_METHOD,
                 ],
+                feedback_method: "agent.applied",
                 agent_socket: MOTION_AGENT_SOCKET_DOC,
                 capability: MOTION_CAPABILITY,
                 timeout_ms: MOTION_TIMEOUT_MS,

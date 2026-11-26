@@ -98,13 +98,16 @@ impl Fixture {
         );
         let dyn_provider: Arc<dyn Provider> = provider.clone();
         let factory_provider = Arc::clone(&dyn_provider);
-        let controller = Arc::new(RuntimeController::new(
-            root.path().join("config.toml"),
-            config,
-            dyn_provider,
-            services.runtime_bindings(),
-            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-        ));
+        let controller = Arc::new(
+            RuntimeController::new(
+                root.path().join("config.toml"),
+                config,
+                dyn_provider,
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+            )
+            .unwrap(),
+        );
         let facade = RuntimeFacade::new(controller, Arc::clone(&services));
         facade.initialize().await.expect("facade initializes");
         services
@@ -123,6 +126,7 @@ impl Fixture {
 
     fn request(&self) -> CommandRequest {
         CommandRequest {
+            skill_invocations: None,
             thread_id: "live-confirm-thread".into(),
             request_id: "live-confirm-request".into(),
             user_message: "This is an offline synthetic Microduck API 47 health check. Call mock_microduck_health exactly once with an empty object. Then report its result and say it is mock data, not a real device. Do not call another tool.".into(),

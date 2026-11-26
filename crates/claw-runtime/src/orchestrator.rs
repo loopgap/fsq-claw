@@ -660,6 +660,8 @@ mod tests {
         let completed_trace = AgentPool::checkpoint_trace_id("agent", "session", "request-1");
         let pending_trace = AgentPool::checkpoint_trace_id("agent", "session", "request-2");
         let completed = crate::checkpoint::AgentCheckpoint {
+            tool_call: None,
+            skill_invocations: None,
             version: crate::checkpoint::AGENT_CHECKPOINT_VERSION,
             trace_id: completed_trace.clone(),
             user_message: "hello".to_string(),
@@ -674,6 +676,7 @@ mod tests {
             estimated_tokens: 0,
         };
         let pending = crate::checkpoint::AgentCheckpoint {
+            skill_invocations: None,
             trace_id: pending_trace.clone(),
             user_message: "pending work".to_string(),
             phase: crate::checkpoint::AgentCheckpointPhase::ToolsPending,
@@ -701,6 +704,7 @@ mod tests {
             current_node: crate::NodeId::ExecuteTool,
             sequence: 1,
             state: crate::GraphState {
+                skill_plan: None,
                 goal: "recover pending work".to_string(),
                 action: claw_api::Action::new(
                     "pending-action",
@@ -734,6 +738,7 @@ mod tests {
         graph_store.save(&graph, &step, None).await.unwrap();
         graph_store
             .save_action(&crate::ToolActionRecord {
+                result_metadata: None,
                 run_id: graph_run.clone(),
                 action_id: "pending-action".to_string(),
                 tool_name: "fixture".to_string(),
@@ -741,7 +746,7 @@ mod tests {
                 semantics: claw_api::ToolSemantics::default(),
                 phase: crate::ToolActionPhase::Uncertain,
                 output: None,
-                error: Some("outcome unknown".to_string()),
+                error: Some("outcome unknown".into()),
                 updated_at: now,
                 recovery: None,
             })

@@ -6,7 +6,6 @@
 
 #[cfg(feature = "cloud-providers")]
 use claw_api::Provider;
-#[cfg(feature = "cloud-providers")]
 use std::io::Write;
 #[cfg(feature = "cloud-providers")]
 use std::sync::Arc;
@@ -24,7 +23,6 @@ pub(crate) fn select_provider(
     claw_providers::provider_from_config(model, config).map_err(Into::into)
 }
 
-#[cfg(feature = "cloud-providers")]
 fn prompt_yes_no<R: std::io::BufRead + ?Sized>(
     stdin: &mut R,
     prompt: &str,
@@ -39,7 +37,6 @@ fn prompt_yes_no<R: std::io::BufRead + ?Sized>(
 /// Read one explicit yes/no answer. Only a literal `y` approves; everything
 /// else, including a blank line, is a refusal, so an unattended or unsure
 /// operator never authorises a tool by default.
-#[cfg(feature = "cloud-providers")]
 fn prompt_yes_no_with<R: std::io::BufRead + ?Sized>(
     reader: &mut R,
     _prompt: &str,
@@ -51,24 +48,14 @@ fn prompt_yes_no_with<R: std::io::BufRead + ?Sized>(
     Ok(answer.trim().eq_ignore_ascii_case("y"))
 }
 
-#[cfg(feature = "cloud-providers")]
-async fn run_facade_turn(
+pub(crate) async fn run_facade_request(
     facade: &std::sync::Arc<claw_runtime::RuntimeFacade>,
-    thread_id: &str,
-    request_id: &str,
-    message: &str,
+    request: claw_api::CommandRequest,
     stdin: &mut dyn std::io::BufRead,
 ) -> claw_api::Result<String> {
     let events = facade.subscribe();
     let accepted = facade
-        .start(claw_api::CommandRequest {
-            thread_id: thread_id.to_string(),
-            request_id: request_id.to_string(),
-            user_message: message.to_string(),
-            snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
-            agent_id: None,
-            input_parts: Vec::new(),
-        })
+        .start(request)
         .await
         .map_err(|error| claw_api::ClawError::Agent(error.to_string()))?;
 
@@ -80,7 +67,26 @@ async fn run_facade_turn(
         )
         .await?
         {
+            println!("Assistant: {response}");
             return Ok(response);
+        }
+        let snapshot =
+            read_run_snapshot(facade, &accepted.run_id, &accepted.snapshot_fingerprint).await?;
+        if snapshot.state == claw_api::RunLifecycleState::Completed && !snapshot.ack_required {
+            let receipt = serde_json::json!({"run_id":snapshot.run_id,"state":snapshot.state,"replay":true,"response":null,"reexecuted":false}).to_string();
+            println!("{receipt}");
+            return Ok(receipt);
+        }
+        if let Some(action) = lagged_confirmation_from_snapshot(&snapshot, &accepted.run_id)? {
+            let approved = prompt_yes_no(
+                stdin,
+                &format!("Allow tool '{}'? {}", action.tool_name, action.reason),
+            )?;
+            facade
+                .resume(&accepted.run_id, approved)
+                .await
+                .map_err(|error| claw_api::ClawError::Agent(error.to_string()))?;
+            return consume_facade_turn(facade, &accepted, events, stdin).await;
         }
         return Err(claw_api::ClawError::Agent(format!(
             "request '{}' is already active; inspect its durable run before retrying",
@@ -98,7 +104,6 @@ async fn run_facade_turn(
 /// the durable run is stranded in a non-terminal state. The runtime still
 /// owns the outcome: the signal only asks it to settle the run, and we
 /// keep consuming until it publishes the terminal event.
-#[cfg(feature = "cloud-providers")]
 async fn consume_facade_turn(
     facade: &std::sync::Arc<claw_runtime::RuntimeFacade>,
     accepted: &claw_runtime::RunAccepted,
@@ -132,7 +137,6 @@ async fn consume_facade_turn(
 }
 
 /// What the CLI consumer must do with one durable runtime event.
-#[cfg(feature = "cloud-providers")]
 #[derive(Debug)]
 enum ConsumeDecision {
     /// Keep consuming; this event is progress, not an outcome.
@@ -154,7 +158,6 @@ enum ConsumeDecision {
 /// consumer that stops on the first event declares the run finished while
 /// the provider call is still in flight, and never observes the terminal
 /// event at all.
-#[cfg(feature = "cloud-providers")]
 fn classify_event(event: &claw_api::RuntimeEvent) -> ConsumeDecision {
     match &event.kind {
         claw_api::RuntimeEventKind::Snapshot { .. }
@@ -166,7 +169,7 @@ fn classify_event(event: &claw_api::RuntimeEvent) -> ConsumeDecision {
         | claw_api::RuntimeEventKind::AckRequired
         | claw_api::RuntimeEventKind::EccUpdated { .. } => ConsumeDecision::Continue,
         claw_api::RuntimeEventKind::Completed { message } => {
-            ConsumeDecision::Complete(message.content.clone())
+            ConsumeDecision::Complete(message.content.text_projection().into_owned())
         }
         claw_api::RuntimeEventKind::Failed { error } => ConsumeDecision::Fail(
             claw_api::ClawError::Agent(format!("{}: {}", error.code, error.message)),
@@ -199,7 +202,6 @@ fn classify_event(event: &claw_api::RuntimeEvent) -> ConsumeDecision {
 /// (`crates/claw-tui/src/app/handlers.rs`). The CLI used to filter on
 /// `run_id` alone, so a stale or foreign event could be rendered as part of
 /// the active turn.
-#[cfg(feature = "cloud-providers")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EventAdmission {
     /// Belongs to this run and may be consumed.
@@ -210,7 +212,6 @@ enum EventAdmission {
     Gap,
 }
 
-#[cfg(feature = "cloud-providers")]
 fn event_admission(
     event: &claw_api::RuntimeEvent,
     run_id: &str,
@@ -230,7 +231,6 @@ fn event_admission(
     EventAdmission::Accept
 }
 
-#[cfg(feature = "cloud-providers")]
 async fn consume_facade_run(
     facade: &std::sync::Arc<claw_runtime::RuntimeFacade>,
     accepted: &claw_runtime::RunAccepted,
@@ -365,7 +365,6 @@ async fn consume_facade_run(
     }
 }
 
-#[cfg(feature = "cloud-providers")]
 fn lagged_confirmation_from_snapshot<'a>(
     snapshot: &'a claw_api::RunSnapshot,
     run_id: &str,
@@ -384,12 +383,11 @@ fn lagged_confirmation_from_snapshot<'a>(
     })
 }
 
-#[cfg(feature = "cloud-providers")]
-async fn terminal_response_from_snapshot(
+async fn read_run_snapshot(
     facade: &std::sync::Arc<claw_runtime::RuntimeFacade>,
     run_id: &str,
     expected_fingerprint: &str,
-) -> claw_api::Result<Option<String>> {
+) -> claw_api::Result<claw_api::RunSnapshot> {
     let snapshot = facade
         .get_run_snapshot(run_id)
         .await
@@ -410,12 +408,26 @@ async fn terminal_response_from_snapshot(
             snapshot.snapshot_fingerprint
         )));
     }
+    Ok(snapshot)
+}
+
+async fn terminal_response_from_snapshot(
+    facade: &std::sync::Arc<claw_runtime::RuntimeFacade>,
+    run_id: &str,
+    expected_fingerprint: &str,
+) -> claw_api::Result<Option<String>> {
+    let snapshot = read_run_snapshot(facade, run_id, expected_fingerprint).await?;
     match snapshot_outcome(&snapshot) {
         SnapshotOutcome::Pending => Ok(None),
         SnapshotOutcome::Respond {
             response,
             ack_required,
         } => {
+            if ack_required && response.is_none() {
+                return Err(claw_api::ClawError::Execution(
+                    "completed run has no result available for acknowledgement".into(),
+                ));
+            }
             if ack_required {
                 facade
                     .acknowledge(run_id)
@@ -429,7 +441,6 @@ async fn terminal_response_from_snapshot(
 }
 
 /// What a durable snapshot means for the current turn.
-#[cfg(feature = "cloud-providers")]
 #[derive(Debug)]
 enum SnapshotOutcome {
     /// The run is still live; keep consuming events.
@@ -444,7 +455,6 @@ enum SnapshotOutcome {
 }
 
 /// Classify a durable snapshot that has already passed the identity checks.
-#[cfg(feature = "cloud-providers")]
 fn snapshot_outcome(snapshot: &claw_api::RunSnapshot) -> SnapshotOutcome {
     match snapshot.state {
         claw_api::RunLifecycleState::CompletedPendingAck
@@ -454,7 +464,7 @@ fn snapshot_outcome(snapshot: &claw_api::RunSnapshot) -> SnapshotOutcome {
                 .iter()
                 .rev()
                 .find(|message| message.role == claw_api::Role::Assistant)
-                .map(|message| message.content.clone()),
+                .map(|message| message.content.text_projection().into_owned()),
             ack_required: snapshot.ack_required,
         },
         claw_api::RunLifecycleState::Failed => SnapshotOutcome::Fail(claw_api::ClawError::Agent(
@@ -467,7 +477,7 @@ fn snapshot_outcome(snapshot: &claw_api::RunSnapshot) -> SnapshotOutcome {
             match snapshot.pending_action.clone() {
                 Some(action) => SnapshotOutcome::Fail(claw_api::ClawError::RecoveryRequired {
                     trace_id: snapshot.trace_id.clone(),
-                    run_id: snapshot.run_id.clone(),
+                    run_id: action.run_id,
                     action_id: action.action_id,
                     tool_name: action.tool_name,
                 }),
@@ -543,7 +553,7 @@ pub(crate) async fn run(config: claw_config::Config, model: Option<String>) -> a
             select_provider(&candidate.agent.model, candidate)
                 .map_err(|error| claw_api::ClawError::Provider(error.to_string()))
         }),
-    ));
+    )?);
     let facade = claw_runtime::RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&services));
     facade.initialize().await?;
     services
@@ -640,7 +650,21 @@ pub(crate) async fn run(config: claw_config::Config, model: Option<String>) -> a
             }
 
             let request_id = format!("cli-{}", uuid::Uuid::new_v4());
-            match run_facade_turn(&facade, "cli-session", &request_id, &input, &mut stdin).await {
+            match run_facade_request(
+                &facade,
+                claw_api::CommandRequest {
+                    skill_invocations: None,
+                    thread_id: "cli-session".into(),
+                    request_id,
+                    user_message: input.clone(),
+                    snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+                    agent_id: None,
+                    input_parts: Vec::new(),
+                },
+                &mut stdin,
+            )
+            .await
+            {
                 Ok(response) => {
                     if response.is_empty() {
                         println!("Assistant: [empty response]");
@@ -654,7 +678,7 @@ pub(crate) async fn run(config: claw_config::Config, model: Option<String>) -> a
         Ok(())
     }
     .await;
-    let shutdown_result = services.shutdown().await;
+    let shutdown_result = facade.shutdown().await;
     match (session_result, shutdown_result) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) => Err(error),
@@ -724,7 +748,7 @@ mod tests {
     fn assistant_message(content: &str) -> claw_api::Message {
         claw_api::Message {
             role: claw_api::Role::Assistant,
-            content: content.to_string(),
+            content: content.to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -972,7 +996,7 @@ mod tests {
         completed.messages = vec![
             claw_api::Message {
                 role: claw_api::Role::User,
-                content: "question".to_string(),
+                content: "question".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
@@ -1285,13 +1309,16 @@ mod tests {
             entered: Arc::clone(&entered),
         });
         let factory_provider = Arc::clone(&provider);
-        let controller = Arc::new(claw_runtime::RuntimeController::new(
-            root.join("config.toml"),
-            config,
-            provider,
-            services.runtime_bindings(),
-            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-        ));
+        let controller = Arc::new(
+            claw_runtime::RuntimeController::new(
+                root.join("config.toml"),
+                config,
+                provider,
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+            )
+            .unwrap(),
+        );
         let facade = claw_runtime::RuntimeFacade::new(controller, Arc::clone(&services));
         facade.initialize().await.expect("facade should initialize");
         services
@@ -1311,6 +1338,7 @@ mod tests {
         let mut events = facade.subscribe();
         let accepted = facade
             .start(claw_api::CommandRequest {
+                skill_invocations: None,
                 thread_id: "cli-session".to_string(),
                 request_id: "cli-cancel-regression".to_string(),
                 user_message: "hello".to_string(),

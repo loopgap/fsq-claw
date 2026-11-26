@@ -1,15 +1,14 @@
 //! 端到端集成测试
 //!
 //! 模拟完整的 Claw 系统流程，验证各组件之间的协作。
-//! 所有测试均使用 Mock 实现，不依赖外部 API。
+//! 模型与工具使用 Mock，不依赖外部 API；真实 SQLite 记忆契约见 integration_smoke。
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use claw_api::{
-    ChatRequest, FunctionCall, Memory, MemoryEntry, MemoryMetadata, Provider, Response, Role,
-    SearchResult, Tool, ToolCall,
+    ChatRequest, FunctionCall, Provider, Response, Role, Tool, ToolCall,
     error::{ClawError, Result as ClawResult},
 };
 use claw_config::config::Config;
@@ -166,88 +165,9 @@ impl Tool for MockTool {
     }
 }
 
-/// Mock Memory - 基于 Vec 的内存存储
-struct MockMemory {
-    entries: Mutex<Vec<MemoryEntry>>,
-}
-
-impl MockMemory {
-    fn new() -> Self {
-        Self {
-            entries: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-#[async_trait]
-impl Memory for MockMemory {
-    async fn store(&self, content: String, metadata: MemoryMetadata) -> ClawResult<String> {
-        let id = format!("mem_{}", self.entries.lock().unwrap().len());
-        let entry = MemoryEntry {
-            id: id.clone(),
-            content,
-            metadata,
-            embedding: None,
-        };
-        self.entries.lock().unwrap().push(entry);
-        Ok(id)
-    }
-
-    async fn search(&self, query: String, limit: usize) -> ClawResult<Vec<SearchResult>> {
-        let entries = self.entries.lock().unwrap();
-        let results: Vec<SearchResult> = entries
-            .iter()
-            .filter(|e| e.content.contains(&query))
-            .take(limit)
-            .map(|e| SearchResult {
-                entry: e.clone(),
-                score: 0.9,
-            })
-            .collect();
-        Ok(results)
-    }
-
-    async fn get(&self, id: &str) -> ClawResult<Option<MemoryEntry>> {
-        let entries = self.entries.lock().unwrap();
-        Ok(entries.iter().find(|e| e.id == id).cloned())
-    }
-
-    async fn delete(&self, id: &str) -> ClawResult<()> {
-        self.entries.lock().unwrap().retain(|e| e.id != id);
-        Ok(())
-    }
-
-    async fn update(&self, id: &str, content: String, metadata: MemoryMetadata) -> ClawResult<()> {
-        let mut entries = self.entries.lock().unwrap();
-        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
-            entry.content = content;
-            entry.metadata = metadata;
-        }
-        Ok(())
-    }
-
-    async fn count(&self) -> ClawResult<usize> {
-        Ok(self.entries.lock().unwrap().len())
-    }
-
-    async fn clear(&self) -> ClawResult<()> {
-        self.entries.lock().unwrap().clear();
-        Ok(())
-    }
-}
-
 // ============================================================================
 // 辅助函数
 // ============================================================================
-
-fn make_metadata(source: &str) -> MemoryMetadata {
-    MemoryMetadata {
-        source: source.to_string(),
-        timestamp: chrono::Utc::now(),
-        tags: vec!["test".to_string()],
-        importance: 0.5,
-    }
-}
 
 fn temp_config_path(suffix: &str) -> PathBuf {
     let mut path = std::env::temp_dir();
@@ -278,11 +198,11 @@ async fn test_e2e_chat_flow() {
     // 5. 验证对话历史：user + assistant
     assert_eq!(agent.messages().len(), 2);
     assert_eq!(agent.messages()[0].role, Role::User);
-    assert_eq!(agent.messages()[0].content, "Hello, who are you?");
+    assert_eq!(agent.messages()[0].content, "Hello, who are you?".into());
     assert_eq!(agent.messages()[1].role, Role::Assistant);
     assert_eq!(
         agent.messages()[1].content,
-        "Hello! I'm Claw, your AI assistant."
+        "Hello! I'm Claw, your AI assistant.".into()
     );
 
     // 6. 继续对话
@@ -372,83 +292,11 @@ async fn test_e2e_tool_chain() {
     // 验证存在 Tool 角色的消息
     let tool_messages: Vec<_> = messages.iter().filter(|m| m.role == Role::Tool).collect();
     assert!(!tool_messages.is_empty());
-    assert_eq!(tool_messages[0].content, "42");
+    assert_eq!(
+        tool_messages[0].content,
+        claw_api::MessageContent::Tool(claw_api::ToolOutput::text("42"))
+    );
     assert_eq!(tool_messages[0].tool_call_id, Some("call_1".to_string()));
-}
-
-/// E2E Memory: 存储 → 搜索 → 获取
-#[tokio::test]
-async fn test_e2e_memory_flow() {
-    let memory = MockMemory::new();
-
-    // 1. 存储多条记忆
-    let id1 = memory
-        .store(
-            "Rust is a systems programming language".to_string(),
-            make_metadata("docs"),
-        )
-        .await
-        .unwrap();
-
-    let id2 = memory
-        .store(
-            "Python is great for data science".to_string(),
-            make_metadata("docs"),
-        )
-        .await
-        .unwrap();
-
-    let id3 = memory
-        .store(
-            "Rust memory safety is achieved through ownership".to_string(),
-            make_metadata("tutorial"),
-        )
-        .await
-        .unwrap();
-
-    // 2. 验证计数
-    assert_eq!(memory.count().await.unwrap(), 3);
-
-    // 3. 搜索包含 "Rust" 的记忆
-    let results = memory.search("Rust".to_string(), 10).await.unwrap();
-    assert_eq!(results.len(), 2);
-    assert!(results.iter().all(|r| r.entry.content.contains("Rust")));
-
-    // 4. 搜索包含 "Python" 的记忆
-    let results = memory.search("Python".to_string(), 10).await.unwrap();
-    assert_eq!(results.len(), 1);
-    assert!(results[0].entry.content.contains("Python"));
-
-    // 5. 根据 ID 获取单条记忆
-    let entry = memory.get(&id1).await.unwrap().unwrap();
-    assert_eq!(entry.content, "Rust is a systems programming language");
-    assert_eq!(entry.metadata.source, "docs");
-
-    let entry = memory.get(&id2).await.unwrap().unwrap();
-    assert_eq!(entry.content, "Python is great for data science");
-
-    // 6. 更新记忆
-    memory
-        .update(
-            &id3,
-            "Rust ownership prevents data races".to_string(),
-            make_metadata("updated"),
-        )
-        .await
-        .unwrap();
-
-    let updated = memory.get(&id3).await.unwrap().unwrap();
-    assert_eq!(updated.content, "Rust ownership prevents data races");
-    assert_eq!(updated.metadata.source, "updated");
-
-    // 7. 删除记忆
-    memory.delete(&id2).await.unwrap();
-    assert_eq!(memory.count().await.unwrap(), 2);
-    assert!(memory.get(&id2).await.unwrap().is_none());
-
-    // 8. 清空所有记忆
-    memory.clear().await.unwrap();
-    assert_eq!(memory.count().await.unwrap(), 0);
 }
 
 /// E2E Compression: 大量消息 → 压缩 → 继续对话
@@ -501,5 +349,5 @@ async fn test_e2e_compression_flow() {
     // 6. 验证最后的消息仍然是有意义的
     let last_msg = messages.last().unwrap();
     assert_eq!(last_msg.role, Role::Assistant);
-    assert_eq!(last_msg.content, "compressed response");
+    assert_eq!(last_msg.content, "compressed response".into());
 }

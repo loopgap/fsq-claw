@@ -249,7 +249,6 @@ impl Sandbox {
 
         #[cfg(target_family = "unix")]
         {
-            use std::os::unix::process::CommandExt;
             let memory_limit = u64::from(self.resource_limits.memory_mb) * 1024 * 1024;
             let cpu_limit = u64::from(self.resource_limits.cpu_secs);
             command.process_group(0);

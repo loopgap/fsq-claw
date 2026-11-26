@@ -18,7 +18,7 @@ use claw_config::Config;
 #[cfg(feature = "robot")]
 use claw_config::{RobotConfig, RobotTransportConfig};
 use claw_runtime::{
-    Agent, AgentConfig, AgentToolProfile, CheckpointStore, GraphCommand, GraphOutcome, Interrupt,
+    Agent, AgentConfig, AgentToolProfile, CheckpointStore, GraphCommand, GraphOutcome,
     RequestIdentity, RequestStart, RuntimeController, RuntimeFacade, RuntimeProfile,
     RuntimeServices, SessionManager, SqliteCheckpointStore,
 };
@@ -205,6 +205,7 @@ fn read_marker_lines(path: &Path) -> Vec<String> {
 struct ToolThenTextProvider {
     calls: Arc<AtomicUsize>,
     tool_name: String,
+    arguments: String,
 }
 
 /// Provider that never requests a tool, so the cycle contains no action at all.
@@ -325,7 +326,7 @@ impl Provider for ToolThenTextProvider {
                     id: "ecc-action-1".to_string(),
                     function: FunctionCall {
                         name: self.tool_name.clone(),
-                        arguments: serde_json::json!({}).to_string(),
+                        arguments: self.arguments.clone(),
                     },
                 }]),
                 finish_reason: Some("tool_calls".to_string()),
@@ -652,6 +653,7 @@ async fn a_device_acknowledged_action_yields_an_environment_verdict() {
         Arc::new(ToolThenTextProvider {
             calls: Arc::new(AtomicUsize::new(0)),
             tool_name: "robot_control".to_string(),
+            arguments: serde_json::json!({}).to_string(),
         }),
         Some(DeviceAckTool {
             output: serde_json::json!({
@@ -690,6 +692,7 @@ async fn an_unacknowledged_device_write_is_not_a_confirmed_success() {
         Arc::new(ToolThenTextProvider {
             calls: Arc::new(AtomicUsize::new(0)),
             tool_name: "robot_control".to_string(),
+            arguments: serde_json::json!({}).to_string(),
         }),
         Some(DeviceAckTool {
             output: serde_json::json!({
@@ -732,6 +735,7 @@ async fn an_unresolvable_tool_is_a_failure_not_a_confirmation() {
         Arc::new(ToolThenTextProvider {
             calls: Arc::new(AtomicUsize::new(0)),
             tool_name: "robot_control".to_string(),
+            arguments: serde_json::json!({}).to_string(),
         }),
         None,
     )
@@ -830,72 +834,6 @@ async fn confirmation_rejection_uses_the_shared_hashed_audit_log() {
 }
 
 #[tokio::test]
-async fn durable_graph_cancellation_is_persisted_and_audited() {
-    let root =
-        std::env::temp_dir().join(format!("claw-runtime-graph-audit-{}", uuid::Uuid::new_v4()));
-    let mut config = Config::default();
-    config.workspace.logs_dir = root.join("logs");
-    config.workspace.memory_dir = root.join("memory");
-    config.memory.path = root.join("long-term.sqlite3");
-    config.security.allowed_paths = vec![root.join("explicitly-allowed")];
-    let attempted_path = root.join("graph-audit-secret.txt");
-    let services = RuntimeServices::start(&config, RuntimeProfile::PcAgent)
-        .await
-        .expect("shared runtime should start");
-    let run_id = "graph-cancelled".to_string();
-
-    assert!(matches!(
-        services
-            .graph_runner()
-            .command(GraphCommand::Start {
-                run_id: run_id.clone(),
-                thread_id: "thread".to_string(),
-                goal: "cancel a dangerous tool".to_string(),
-                action: Action::new(
-                    "cancelled-action",
-                    ActionKind::File,
-                    "file",
-                    serde_json::json!({
-                        "action": "write",
-                        "path": attempted_path,
-                        "content": "graph-audit-secret"
-                    }),
-                ),
-            })
-            .await,
-        GraphOutcome::Interrupted(Interrupt::Confirmation { .. })
-    ));
-    assert!(matches!(
-        services
-            .graph_runner()
-            .command(GraphCommand::Cancel {
-                run_id: run_id.clone(),
-                reason: "user rejected durable confirmation".to_string(),
-            })
-            .await,
-        GraphOutcome::Cancelled
-    ));
-    assert!(matches!(
-        services
-            .graph_runner()
-            .command(GraphCommand::Resume {
-                run_id,
-                approved: true,
-            })
-            .await,
-        GraphOutcome::Cancelled
-    ));
-    services.shutdown().await.unwrap();
-    drop(services);
-
-    let audit = std::fs::read_to_string(root.join("logs").join("audit.jsonl")).unwrap();
-    assert!(audit.contains("confirmation_rejected"));
-    assert!(!audit.contains("graph-audit-secret"));
-    assert!(!attempted_path.exists());
-    std::fs::remove_dir_all(root).ok();
-}
-
-#[tokio::test]
 async fn runtime_binding_keeps_tools_policy_and_recovery_coherent() {
     let root = std::env::temp_dir().join(format!("claw-runtime-bind-{}", uuid::Uuid::new_v4()));
     let mut config = Config::default();
@@ -911,13 +849,16 @@ async fn runtime_binding_keeps_tools_policy_and_recovery_coherent() {
     let advertised = Arc::new(Mutex::new(Vec::new()));
     let provider: Arc<dyn Provider> = Arc::new(RecordingProvider(Arc::clone(&advertised)));
     let factory_provider = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(controller, Arc::clone(&services));
     facade.initialize().await.unwrap();
     services
@@ -928,6 +869,7 @@ async fn runtime_binding_keeps_tools_policy_and_recovery_coherent() {
     let mut events = facade.subscribe();
     let accepted = facade
         .start(claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "binding-thread".to_string(),
             request_id: "runtime-binding-request".to_string(),
             user_message: "hello".to_string(),
@@ -986,13 +928,16 @@ async fn facade_retention_bounds_acknowledged_tool_graphs() {
         path: root.path().join("input.txt").to_string_lossy().into_owned(),
     });
     let factory_provider = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.path().join("config.toml"),
-        config.clone(),
-        provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.path().join("config.toml"),
+            config.clone(),
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(controller, Arc::clone(&services));
     facade.initialize().await.unwrap();
     services
@@ -1004,6 +949,7 @@ async fn facade_retention_bounds_acknowledged_tool_graphs() {
     let mut events = facade.subscribe();
     for index in 0..8 {
         let request = claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "retention-thread".to_string(),
             request_id: format!("retention-{index}"),
             user_message: format!("read input {index}"),
@@ -1093,13 +1039,16 @@ async fn facade_acknowledgement_flushes_terminal_events_and_checkpoint() {
     );
     let provider: Arc<dyn Provider> = Arc::new(RecordingProvider(Arc::new(Mutex::new(Vec::new()))));
     let factory_provider = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&services));
     facade.initialize().await.expect("facade should initialize");
     services
@@ -1111,6 +1060,7 @@ async fn facade_acknowledgement_flushes_terminal_events_and_checkpoint() {
     let mut events = facade.subscribe();
     let accepted = facade
         .start(claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "facade-ack-thread".to_string(),
             request_id: "facade-ack-request".to_string(),
             user_message: "hello".to_string(),
@@ -1121,16 +1071,32 @@ async fn facade_acknowledgement_flushes_terminal_events_and_checkpoint() {
         .await
         .expect("request should be accepted");
 
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let completed_message = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let event = events.recv().await.expect("runtime event should arrive");
-            if matches!(event.kind, claw_api::RuntimeEventKind::Completed { .. }) {
-                break;
+            if event.run_id.as_deref() == Some(accepted.run_id.as_str())
+                && let claw_api::RuntimeEventKind::Completed { message } = event.kind
+            {
+                break message;
             }
         }
     })
     .await
     .expect("request should complete");
+    assert_eq!(completed_message.content.text_projection(), "done");
+    let pending = facade.get_run_snapshot(&accepted.run_id).await.unwrap();
+    assert_eq!(
+        pending.state,
+        claw_api::RunLifecycleState::CompletedPendingAck
+    );
+    assert_eq!(pending.messages.last(), Some(&completed_message));
+    let durable = services
+        .session_manager()
+        .get_request("runtime", &accepted.thread_id, &accepted.request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(durable.messages.last(), Some(&completed_message));
 
     assert!(
         services
@@ -1183,6 +1149,22 @@ async fn facade_acknowledgement_flushes_terminal_events_and_checkpoint() {
         tombstone.messages.is_empty(),
         "ACK must not retain a second full transcript in the request tombstone"
     );
+    let session = services
+        .session_manager()
+        .get(&accepted.thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.messages.last(), Some(&completed_message));
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .filter(|message| **message == completed_message)
+            .count(),
+        1,
+        "ACK must preserve exactly one completed response in session history"
+    );
     assert!(
         facade
             .list_run_snapshots()
@@ -1222,13 +1204,16 @@ async fn facade_serializes_concurrent_confirmation_resume() {
         calls: Arc::clone(&calls),
     });
     let factory_provider = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&services));
     facade.initialize().await.expect("facade should initialize");
     services
@@ -1240,6 +1225,7 @@ async fn facade_serializes_concurrent_confirmation_resume() {
     let mut events = facade.subscribe();
     let accepted = facade
         .start(claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "facade-resume-thread".to_string(),
             request_id: "facade-resume-request".to_string(),
             user_message: "run the confirmed action".to_string(),
@@ -1328,23 +1314,34 @@ async fn facade_reject_cancels_the_durable_graph_run() {
     config.memory.path = root.join("memory.sqlite3");
     config.agent.stream = false;
     config.security.allowed_paths = vec![root.join("allowed")];
+    let attempted_path = root.join("graph-audit-secret.txt");
 
     let services = Arc::new(
         RuntimeServices::start(&config, RuntimeProfile::PcAgent)
             .await
             .expect("shared runtime should start"),
     );
-    let provider: Arc<dyn Provider> = Arc::new(ConfirmationProvider {
+    let provider: Arc<dyn Provider> = Arc::new(ToolThenTextProvider {
         calls: Arc::new(AtomicUsize::new(0)),
+        tool_name: "file".into(),
+        arguments: serde_json::json!({
+            "action": "write",
+            "path": attempted_path,
+            "content": "graph-audit-secret"
+        })
+        .to_string(),
     });
     let factory_provider = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config.clone(),
-        provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config.clone(),
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&services));
     facade.initialize().await.expect("facade should initialize");
     services
@@ -1356,6 +1353,7 @@ async fn facade_reject_cancels_the_durable_graph_run() {
     let mut events = facade.subscribe();
     let accepted = facade
         .start(claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "facade-reject-thread".to_string(),
             request_id: "facade-reject-request".to_string(),
             user_message: "run the confirmed action".to_string(),
@@ -1445,6 +1443,16 @@ async fn facade_reject_cancels_the_durable_graph_run() {
         matches!(outcome, GraphOutcome::Cancelled),
         "cancelling an already cancelled run must stay idempotent: {outcome:?}"
     );
+    assert!(matches!(
+        services
+            .graph_runner()
+            .command(GraphCommand::Resume {
+                run_id: durable_run_id,
+                approved: true,
+            })
+            .await,
+        GraphOutcome::Cancelled
+    ));
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1479,6 +1487,10 @@ async fn facade_reject_cancels_the_durable_graph_run() {
     );
 
     facade.shutdown().await.expect("facade should shut down");
+    let audit = std::fs::read_to_string(root.join("logs").join("audit.jsonl")).unwrap();
+    assert!(audit.contains("confirmation_rejected"));
+    assert!(!audit.contains("graph-audit-secret"));
+    assert!(!attempted_path.exists());
     std::fs::remove_dir_all(root).ok();
 }
 
@@ -1509,13 +1521,16 @@ async fn facade_reconstructs_waiting_and_committed_runs_after_restart() {
         calls: Arc::clone(&calls),
     });
     let factory_provider1 = Arc::clone(&provider1);
-    let controller1 = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config.clone(),
-        provider1,
-        services1.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider1))),
-    ));
+    let controller1 = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config.clone(),
+            provider1,
+            services1.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider1))),
+        )
+        .unwrap(),
+    );
     let facade1 = RuntimeFacade::new(Arc::clone(&controller1), Arc::clone(&services1));
     facade1
         .initialize()
@@ -1530,6 +1545,7 @@ async fn facade_reconstructs_waiting_and_committed_runs_after_restart() {
     let mut events1 = facade1.subscribe();
     let accepted = facade1
         .start(claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "facade-restart-thread".to_string(),
             request_id: "facade-restart-request".to_string(),
             user_message: "run the confirmed action".to_string(),
@@ -1592,13 +1608,16 @@ async fn facade_reconstructs_waiting_and_committed_runs_after_restart() {
         calls: Arc::clone(&calls),
     });
     let factory_provider2 = Arc::clone(&provider2);
-    let controller2 = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config.clone(),
-        provider2,
-        services2.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider2))),
-    ));
+    let controller2 = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config.clone(),
+            provider2,
+            services2.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider2))),
+        )
+        .unwrap(),
+    );
     let facade2 = RuntimeFacade::new(Arc::clone(&controller2), Arc::clone(&services2));
     facade2
         .initialize()
@@ -1648,6 +1667,10 @@ async fn facade_reconstructs_waiting_and_committed_runs_after_restart() {
         claw_api::RunLifecycleState::CompletedPendingAck
     );
     assert!(committed.ack_required);
+    assert_eq!(
+        committed.messages.last().unwrap().content.text_projection(),
+        "confirmation completed"
+    );
     facade2
         .shutdown()
         .await
@@ -1665,13 +1688,16 @@ async fn facade_reconstructs_waiting_and_committed_runs_after_restart() {
         calls: Arc::clone(&calls),
     });
     let factory_provider3 = Arc::clone(&provider3);
-    let controller3 = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        provider3,
-        services3.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider3))),
-    ));
+    let controller3 = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider3,
+            services3.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider3))),
+        )
+        .unwrap(),
+    );
     let facade3 = RuntimeFacade::new(Arc::clone(&controller3), Arc::clone(&services3));
     facade3
         .initialize()
@@ -1686,10 +1712,12 @@ async fn facade_reconstructs_waiting_and_committed_runs_after_restart() {
         claw_api::RunLifecycleState::CompletedPendingAck
     );
     assert!(committed_after_restart.ack_required);
+    assert_eq!(committed_after_restart.messages, committed.messages);
     facade3
         .acknowledge(&accepted.run_id)
         .await
         .expect("reconstructed committed run should acknowledge");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     facade3
         .shutdown()
         .await
@@ -1727,13 +1755,16 @@ async fn facade_rejects_at_capacity_without_claim_and_reclaims_slot() {
         calls: Arc::clone(&calls),
     });
     let factory_provider = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&services));
     facade.initialize().await.expect("facade should initialize");
     for (thread_id, name) in [
@@ -1749,6 +1780,7 @@ async fn facade_rejects_at_capacity_without_claim_and_reclaims_slot() {
 
     let fingerprint = facade.current_snapshot().fingerprint.clone();
     let first_request = claw_api::CommandRequest {
+        skill_invocations: None,
         thread_id: "admission-thread-1".to_string(),
         request_id: "admission-request-1".to_string(),
         user_message: "first".to_string(),
@@ -1779,6 +1811,7 @@ async fn facade_rejects_at_capacity_without_claim_and_reclaims_slot() {
 
     let busy = facade
         .start(claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "admission-thread-2".to_string(),
             request_id: "admission-request-2".to_string(),
             user_message: "second".to_string(),
@@ -1854,6 +1887,7 @@ async fn facade_rejects_at_capacity_without_claim_and_reclaims_slot() {
 
     let second = facade
         .start(claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "admission-thread-2".to_string(),
             request_id: "admission-request-2".to_string(),
             user_message: "second".to_string(),
@@ -1908,13 +1942,16 @@ async fn facade_releases_unacknowledged_terminal_controls_and_preserves_durable_
     );
     let provider: Arc<dyn Provider> = Arc::new(RecordingProvider(Arc::new(Mutex::new(Vec::new()))));
     let factory_provider = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&services));
     facade.initialize().await.expect("facade should initialize");
     for index in 0..3 {
@@ -1931,6 +1968,7 @@ async fn facade_releases_unacknowledged_terminal_controls_and_preserves_durable_
     for index in 0..2 {
         let run = facade
             .start(claw_api::CommandRequest {
+                skill_invocations: None,
                 thread_id: format!("terminal-thread-{index}"),
                 request_id: format!("terminal-request-{index}"),
                 user_message: format!("request {index}"),
@@ -1964,6 +2002,7 @@ async fn facade_releases_unacknowledged_terminal_controls_and_preserves_durable_
 
     let replay = facade
         .start(claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "terminal-thread-0".to_string(),
             request_id: "terminal-request-0".to_string(),
             user_message: "request 0".to_string(),
@@ -1978,6 +2017,7 @@ async fn facade_releases_unacknowledged_terminal_controls_and_preserves_durable_
 
     let third = facade
         .start(claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "terminal-thread-2".to_string(),
             request_id: "terminal-request-2".to_string(),
             user_message: "request 2".to_string(),
@@ -2048,13 +2088,16 @@ async fn facade_completes_and_reclaims_many_concurrent_runs() {
     );
     let provider: Arc<dyn Provider> = Arc::new(RecordingProvider(Arc::new(Mutex::new(Vec::new()))));
     let factory_provider = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&services));
     facade.initialize().await.expect("facade should initialize");
 
@@ -2088,6 +2131,7 @@ async fn facade_completes_and_reclaims_many_concurrent_runs() {
                     let started = std::time::Instant::now();
                     let result = facade
                         .start(claw_api::CommandRequest {
+                            skill_invocations: None,
                             thread_id,
                             request_id: format!("facade-concurrent-request-{index}"),
                             user_message: "hello".to_string(),
@@ -2146,6 +2190,7 @@ async fn facade_completes_and_reclaims_many_concurrent_runs() {
             async move {
                 facade
                     .start(claw_api::CommandRequest {
+                        skill_invocations: None,
                         thread_id,
                         request_id: format!("facade-concurrent-request-{index}"),
                         user_message: "hello".to_string(),
@@ -2287,17 +2332,21 @@ async fn long_term_memory_is_shared_backed_up_and_restored() {
     assert_eq!(pending.memory().count().await.unwrap(), 1);
     let provider: Arc<dyn Provider> = Arc::new(RecordingProvider(Arc::new(Mutex::new(Vec::new()))));
     let factory_provider = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config.clone(),
-        provider,
-        pending.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config.clone(),
+            provider,
+            pending.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(controller, Arc::clone(&pending));
     facade.initialize().await.unwrap();
     let rejected = facade
         .start(claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "recovery-thread".to_string(),
             request_id: "recovery-request".to_string(),
             user_message: "do not dispatch before reconciliation".to_string(),
@@ -2375,15 +2424,19 @@ async fn old_backups_and_interrupted_restore_block_duplicate_effects() {
         let provider: Arc<dyn Provider> = Arc::new(ToolThenTextProvider {
             calls,
             tool_name: "confirmed-effect".into(),
+            arguments: serde_json::json!({}).to_string(),
         });
         let factory_provider = Arc::clone(&provider);
-        let controller = Arc::new(RuntimeController::new(
-            config.workspace.root.join("config.toml"),
-            config.clone(),
-            provider,
-            services.runtime_bindings(),
-            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-        ));
+        let controller = Arc::new(
+            RuntimeController::new(
+                config.workspace.root.join("config.toml"),
+                config.clone(),
+                provider,
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+            )
+            .unwrap(),
+        );
         let facade = RuntimeFacade::new(controller, Arc::clone(&services));
         facade.initialize().await.unwrap();
         (services, facade)
@@ -2408,6 +2461,7 @@ async fn old_backups_and_interrupted_restore_block_duplicate_effects() {
         let mut events = facade.subscribe();
         let accepted = facade
             .start(claw_api::CommandRequest {
+                skill_invocations: None,
                 thread_id: "rollback-thread".into(),
                 request_id: "rollback-request".into(),
                 user_message: "perform the confirmed effect".into(),
@@ -2525,6 +2579,7 @@ async fn old_backups_and_interrupted_restore_block_duplicate_effects() {
             assert!(
                 facade
                     .start(claw_api::CommandRequest {
+                        skill_invocations: None,
                         thread_id: "rollback-thread".into(),
                         request_id: "rollback-request".into(),
                         user_message: "perform the confirmed effect".into(),
@@ -2923,13 +2978,16 @@ async fn open_restart_runtime(root: &Path) -> (Arc<RuntimeServices>, Arc<Runtime
     let provider: Arc<dyn Provider> =
         Arc::new(UncertainProvider::new(&root.join(RESTART_PROVIDER_MARKER)));
     let factory_provider = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&services));
     facade
         .initialize()
@@ -2940,6 +2998,7 @@ async fn open_restart_runtime(root: &Path) -> (Arc<RuntimeServices>, Arc<Runtime
 
 fn restart_request(snapshot_fingerprint: String) -> claw_api::CommandRequest {
     claw_api::CommandRequest {
+        skill_invocations: None,
         thread_id: RESTART_THREAD_ID.to_string(),
         request_id: RESTART_REQUEST_ID.to_string(),
         user_message: "reconcile the uncertain effectful action".to_string(),
@@ -3146,16 +3205,17 @@ async fn restart_phase_reconcile(root: &Path) {
         "operator resume must be rejected for RecoveryRequired"
     );
 
-    let replay_outcome = facade.resume_tool(graph_run_id.clone(), true).await;
-    assert!(
-        matches!(
-            &replay_outcome,
-            GraphOutcome::Interrupted(Interrupt::UncertainSideEffect {
-                action_id: actual_action_id,
-                tool_name: actual_tool_name
-            }) if actual_action_id == &action_id && actual_tool_name == RESTART_TOOL_NAME
-        ),
-        "restarting uncertain action returned {replay_outcome:?}"
+    let diagnostics = facade.run_diagnostics(&run_id, None).await.unwrap();
+    let action = diagnostics
+        .actions
+        .iter()
+        .find(|action| action.run_id == graph_run_id)
+        .unwrap();
+    assert_eq!(action.action_id, action_id);
+    assert_eq!(action.tool_name, RESTART_TOOL_NAME);
+    assert_eq!(
+        action.action_phase,
+        Some(claw_runtime::ToolActionPhase::Uncertain)
     );
     assert_eq!(
         provider_attempt_count(&root.join(RESTART_PROVIDER_MARKER)),
@@ -3244,13 +3304,19 @@ async fn restart_phase_verify(root: &Path) {
         "unresolved replay must not call the provider"
     );
     assert_single_tool_invocation(root);
-    assert!(matches!(
-        facade.resume_tool(graph_run_id, true).await,
-        GraphOutcome::Interrupted(Interrupt::UncertainSideEffect {
-            action_id: ref actual_action,
-            tool_name: ref actual_tool,
-        }) if actual_action == &phase1[2] && actual_tool == RESTART_TOOL_NAME
-    ));
+    assert!(facade.resume(&run_id, true).await.is_err());
+    let diagnostics = facade.run_diagnostics(&run_id, None).await.unwrap();
+    let action = diagnostics
+        .actions
+        .iter()
+        .find(|action| action.run_id == graph_run_id)
+        .unwrap();
+    assert_eq!(action.action_id, phase1[2]);
+    assert_eq!(action.tool_name, RESTART_TOOL_NAME);
+    assert_eq!(
+        action.action_phase,
+        Some(claw_runtime::ToolActionPhase::Uncertain)
+    );
 
     facade
         .shutdown()
@@ -3280,6 +3346,8 @@ async fn facade_uncertain_restart_process_helper() {
 }
 
 fn run_restart_helper(root: &Path, phase: &str) {
+    let stdout = root.join(format!("restart-{phase}.stdout.log"));
+    let stderr = root.join(format!("restart-{phase}.stderr.log"));
     let mut child = Command::new(
         std::env::current_exe().expect("runtime-services test executable should be available"),
     )
@@ -3290,6 +3358,8 @@ fn run_restart_helper(root: &Path, phase: &str) {
     ])
     .env(RESTART_HELPER_PHASE, phase)
     .env(RESTART_HELPER_ROOT, root)
+    .stdout(std::fs::File::create(&stdout).expect("restart stdout capture"))
+    .stderr(std::fs::File::create(&stderr).expect("restart stderr capture"))
     .spawn()
     .expect("restart helper process should spawn");
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -3300,14 +3370,20 @@ fn run_restart_helper(root: &Path, phase: &str) {
         {
             assert!(
                 status.success(),
-                "restart helper phase '{phase}' failed with status {status}"
+                "restart helper phase '{phase}' failed with status {status}\nstdout: {}\nstderr: {}",
+                std::fs::read_to_string(&stdout).unwrap_or_default(),
+                std::fs::read_to_string(&stderr).unwrap_or_default(),
             );
             return;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("restart helper phase '{phase}' exceeded its bounded deadline");
+            panic!(
+                "restart helper phase '{phase}' exceeded its bounded deadline\nstdout: {}\nstderr: {}",
+                std::fs::read_to_string(&stdout).unwrap_or_default(),
+                std::fs::read_to_string(&stderr).unwrap_or_default()
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -3488,6 +3564,14 @@ async fn run_admission_round(root: &Path, mode: &str) -> Vec<String> {
                 .env(ADMISSION_HELPER_ROOT, root)
                 .env(ADMISSION_HELPER_MODE, mode)
                 .env(ADMISSION_HELPER_SLOT, slot.to_string())
+                .stdout(
+                    std::fs::File::create(root.join(format!("admission-{mode}-{slot}.stdout.log")))
+                        .expect("admission stdout capture"),
+                )
+                .stderr(
+                    std::fs::File::create(root.join(format!("admission-{mode}-{slot}.stderr.log")))
+                        .expect("admission stderr capture"),
+                )
                 .spawn()
                 .expect("admission helper process should spawn"),
         );
@@ -3535,7 +3619,15 @@ async fn run_admission_round(root: &Path, mode: &str) -> Vec<String> {
                     finished[index] = true;
                     if !status.success() && child_failure.is_none() {
                         child_failure = Some(format!(
-                            "admission helper slot {index} exited with status {status}"
+                            "admission helper slot {index} exited with status {status}\nstdout: {}\nstderr: {}",
+                            std::fs::read_to_string(
+                                root.join(format!("admission-{mode}-{index}.stdout.log"))
+                            )
+                            .unwrap_or_default(),
+                            std::fs::read_to_string(
+                                root.join(format!("admission-{mode}-{index}.stderr.log"))
+                            )
+                            .unwrap_or_default(),
                         ));
                     }
                 }

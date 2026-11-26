@@ -1,5 +1,6 @@
 //! Read-only Microduck health tool assembled by the trusted host.
 
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -7,12 +8,24 @@ use async_trait::async_trait;
 use claw_api::microduck::{HEALTH_CAPABILITY, HEALTH_TIMEOUT_MS, HEALTH_TOOL};
 use claw_api::{ClawError, Tool, ToolPolicyHint, ToolRisk, ToolSemantics};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 pub(crate) struct MicroduckHealthTool {
     pub(crate) socket: PathBuf,
+    pub(crate) resource_id: String,
 }
 
 impl MicroduckHealthTool {
+    pub(crate) fn new(socket: PathBuf) -> Self {
+        let resource_id = format!(
+            "microduck-health:{:x}",
+            Sha256::digest(socket.as_os_str().as_bytes())
+        );
+        Self {
+            socket,
+            resource_id,
+        }
+    }
     async fn read_health(&self) -> Result<claw_device_bridge::microduck::RobotHealth, ClawError> {
         claw_device_bridge::microduck::read_health(
             &self.socket,
@@ -36,6 +49,9 @@ impl MicroduckHealthTool {
 
 #[async_trait]
 impl Tool for MicroduckHealthTool {
+    fn physical_resource(&self) -> Option<&str> {
+        Some(&self.resource_id)
+    }
     fn name(&self) -> &str {
         HEALTH_TOOL
     }
@@ -136,7 +152,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("robotd.sock");
         let listener = UnixListener::bind(&socket).unwrap();
-        let registry = ToolRegistry::with_tools(vec![Arc::new(MicroduckHealthTool { socket })]);
+        let registry = ToolRegistry::with_tools(vec![Arc::new(MicroduckHealthTool::new(socket))]);
         let manifest = claw_api::microduck::MicroduckManifest::health_only();
         let descriptors = registry.descriptors();
         assert_eq!(descriptors.len(), 1);
@@ -191,7 +207,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.state, ExecutionState::Succeeded);
-        let health: Value = serde_json::from_str(&result.output).unwrap();
+        let health = result.output.structured_value().unwrap();
         assert_eq!(health["healthy"], false);
         assert_eq!(health["degraded"], true);
         assert!(health["cpu_temp_c"].is_null());
@@ -203,9 +219,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("robotd.sock");
         let kernel = crate::ExecutionKernel::with_tools(
-            vec![Arc::new(MicroduckHealthTool {
-                socket: socket.clone(),
-            })],
+            vec![Arc::new(MicroduckHealthTool::new(socket.clone()))],
             PolicyGate::default().with_capabilities(["device-read"]),
         );
         let failed = kernel.dispatch(request(json!({}))).await;

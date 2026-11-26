@@ -34,11 +34,9 @@ jobs:
           version: "0.13.7"
       - name: Install Python
         run: uv python install 3.15.2
-      # Same probe command and expected output as the local gate's
-      # pythonEmbodied toolchain probe (scripts/quality-check.ps1). A mismatch
-      # is registered with the actual version and fails the step, so neither
-      # entrance can silently pass while the two sides resolve different
-      # interpreters.
+      # CI checks its exact pin with the same offline probe used by the local
+      # runner. The local pin is recorded separately; results from different
+      # interpreters are not interchangeable.
       - name: Probe embodied Python version
         run: |
           version="$(uv run --no-project --offline --no-python-downloads --python 3.15.2 python --version)"
@@ -54,7 +52,8 @@ jobs:
       - name: Check Python lock
         run: uv lock --locked --offline --no-python-downloads --project tools/embodied --python 3.15.2
       - name: Test Python embodied tools
-        run: uv run --no-project --offline --no-python-downloads --python 3.15.2 python -B -m unittest discover -s tools/embodied/tests
+        shell: pwsh
+        run: ./scripts/check-test-execution.ps1 -Format Unittest -Command @("uv", "run", "--no-project", "--offline", "--no-python-downloads", "--python", "3.15.2", "python", "-B", "-m", "unittest", "discover", "-s", "tools/embodied/tests")
 
   fmt:
     name: Rustfmt
@@ -113,6 +112,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Runtime evidence parser contracts
+        shell: pwsh
+        run: ./tests/quality_runtime_contracts.ps1
       - name: Check repository-root hygiene
         shell: pwsh
         run: ./scripts/check-root-hygiene.ps1
@@ -127,6 +129,15 @@ jobs:
         run: git diff --check
       - name: Check staged whitespace errors
         run: git diff --cached --check
+      - name: Test non-empty execution evidence
+        shell: pwsh
+        run: ./tests/quality_test_execution.ps1
+      - name: Test owned Cargo cache reuse and cleanup
+        shell: pwsh
+        run: ./tests/quality_target_reuse.ps1
+      - name: Test deployment entrypoint contracts
+        shell: pwsh
+        run: ./tests/quality_deploy_entrypoints.ps1
 
   governance:
     name: Governance and Architecture Boundaries
@@ -197,41 +208,21 @@ jobs:
             target/
           key: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-recovery-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-recovery-
-      - name: Recovery contracts (require executed tests)
-        run: |
-          run_targeted_test() {
-            local label="$1"
-            shift
-            local output
-            if ! output="$(CARGO_TERM_COLOR=never cargo test --locked "$@" 2>&1)"; then
-              printf '%s\n' "$output"
-              return 1
-            fi
-            printf '%s\n' "$output"
-            if ! awk '
-              $0 ~ /^[[:space:]]*running[[:space:]]+[0-9]+[[:space:]]+tests?[[:space:]]*$/ {
-                line=$0
-                sub(/^[[:space:]]*running[[:space:]]+/, "", line)
-                sub(/[[:space:]]+tests?[[:space:]]*$/, "", line)
-                if (line+0 > 0) running=1
-              }
-              $0 ~ /^[[:space:]]*test result:[[:space:]]+(ok|FAILED)\.[[:space:]]+[0-9]+[[:space:]]+passed;[[:space:]]+[0-9]+[[:space:]]+failed;/ {
-                line=$0
-                sub(/^[[:space:]]*test result:[[:space:]]+(ok|FAILED)\.[[:space:]]*/, "", line)
-                split(line, fields, /[[:space:]]+/)
-                if ((fields[1]+0) + (fields[3]+0) > 0) executed=1
-              }
-              END { exit !(running && executed) }
-            ' <<<"$output"; then
-              echo "::error::$label did not execute at least one Cargo test"
-              return 1
-            fi
-          }
-          run_targeted_test "graph-recovery-contract" -p claw-runtime --lib graph::tests
-          run_targeted_test "state-backup-contract" -p claw-runtime --lib backup::tests
-          run_targeted_test "runtime-services-recovery-contract" -p claw-runtime --test runtime_services
-          run_targeted_test "config-preimage-contract" -p claw-config --lib preimage
-          run_targeted_test "file-preimage-contract" -p claw-tools --lib overwrite_retains_exact_preimage_backup
+      - name: Graph recovery contracts
+        shell: pwsh
+        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind 'unittests src/lib.rs' -SectionBin claw_runtime -Command @('cargo','test','--locked','-p','claw-runtime','--lib','graph::tests')
+      - name: State backup contracts
+        shell: pwsh
+        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind 'unittests src/lib.rs' -SectionBin claw_runtime -Command @('cargo','test','--locked','-p','claw-runtime','--lib','backup::tests')
+      - name: Runtime services recovery contracts
+        shell: pwsh
+        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind tests/runtime_services.rs -SectionBin runtime_services -Command @('cargo','test','--locked','-p','claw-runtime','--test','runtime_services')
+      - name: Configuration preimage contracts
+        shell: pwsh
+        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind 'unittests src/lib.rs' -SectionBin claw_config -Command @('cargo','test','--locked','-p','claw-config','--lib','preimage')
+      - name: File preimage contracts
+        shell: pwsh
+        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind 'unittests src/lib.rs' -SectionBin claw_tools -Command @('cargo','test','--locked','-p','claw-tools','--lib','overwrite_retains_exact_preimage_backup')
 
   hardware-contracts:
     name: Hardware Safety Contracts
@@ -239,15 +230,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
-      # Required deploy-script contract gate: the exact single definition the
-      # local hardware stage runs (scripts/check-deploy-contracts.ps1) - bash -n
-      # on the four scripts/deploy/*.sh scripts, shellcheck at warning severity
-      # (preinstalled on ubuntu runners), and the test-health-probe.sh
-      # regression self-test. Local hosts without bash record that step as an
-      # advisory NotRun instead; this job is the required enforcement point.
-      - name: Deploy script contracts
-        shell: pwsh
-        run: ./scripts/check-deploy-contracts.ps1
+      # Cargo registry and target cache restored BEFORE the deploy-script
+      # contract gate: the delegated gate (cargo run xtask) and the claw build
+      # step below both need it.
       - uses: actions/cache@v4
         with:
           path: |
@@ -257,41 +242,32 @@ jobs:
             target/
           key: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-hardware-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-hardware-
-      - name: Hardware contracts (require executed tests)
-        run: |
-          run_targeted_test() {
-            local label="$1"
-            shift
-            local output
-            if ! output="$(CARGO_TERM_COLOR=never cargo test --locked "$@" 2>&1)"; then
-              printf '%s\n' "$output"
-              return 1
-            fi
-            printf '%s\n' "$output"
-            if ! awk '
-              $0 ~ /^[[:space:]]*running[[:space:]]+[0-9]+[[:space:]]+tests?[[:space:]]*$/ {
-                line=$0
-                sub(/^[[:space:]]*running[[:space:]]+/, "", line)
-                sub(/[[:space:]]+tests?[[:space:]]*$/, "", line)
-                if (line+0 > 0) running=1
-              }
-              $0 ~ /^[[:space:]]*test result:[[:space:]]+(ok|FAILED)\.[[:space:]]+[0-9]+[[:space:]]+passed;[[:space:]]+[0-9]+[[:space:]]+failed;/ {
-                line=$0
-                sub(/^[[:space:]]*test result:[[:space:]]+(ok|FAILED)\.[[:space:]]*/, "", line)
-                split(line, fields, /[[:space:]]+/)
-                if ((fields[1]+0) + (fields[3]+0) > 0) executed=1
-              }
-              END { exit !(running && executed) }
-            ' <<<"$output"; then
-              echo "::error::$label did not execute at least one Cargo test"
-              return 1
-            fi
-          }
-          run_targeted_test "device-controller-contract" -p claw-device-bridge --test robot_controller
-          run_targeted_test "device-transport-fault-contract" -p claw-device-bridge --test tcp_device
-          run_targeted_test "robot-brain-contract" -p claw-runtime --features robot --test robot_brain
-          run_targeted_test "robot-tool-contract" -p claw-tools --features robot --test robot_tool
-
+      # test-health-probe.sh delegates its storage_ledger / wal_db_sizes probe
+      # points to `claw probe` (scripts/deploy/health-probe.sh resolve_claw_probe:
+      # CLAW_PROBE_BIN, bundle-adjacent bin/claw, ../bin/claw, PATH, then
+      # $REPO_ROOT/target/debug/claw - all absent is an honest exit 2). A clean
+      # checkout has no claw binary, so build it here; without this step the
+      # self-test fails 24 assertions with "claw probe 不可得" and this required
+      # job goes red (reproduced 2026-11-19, simulating a clean checkout with
+      # no target/ and no CARGO_TARGET_DIR).
+      - name: Build claw probe binary
+        run: cargo build --locked -p claw --bin claw
+      # Required deploy-script contract gate: the single rule set lives in
+      # xtask shell-static (scripts/check-deploy-contracts.ps1 is only the
+      # delegation shim; exit codes 0/1/2 semantics unchanged). Rule set: bash
+      # -n on the five generic scripts/deploy/*.sh scripts plus every board
+      # script under deploy/** (recursive), shellcheck --severity=warning on
+      # the same set, and both regression self-tests (test-health-probe.sh,
+      # test-deploy-bundle.sh; the latter registers an explicit SKIP on hosts
+      # without an aarch64 execution runtime). Local hosts without bash record
+      # that step as an advisory NotRun instead; this job is the required
+      # enforcement point.
+      - name: Deploy script contracts
+        shell: pwsh
+        run: ./scripts/check-deploy-contracts.ps1
+      - name: Runtime execution, skill, media and storage contracts
+        shell: pwsh
+        run: ./scripts/check-test-execution.ps1 -Group all
   binary-size:
     name: Binary Size (${{ matrix.variant }})
     runs-on: ubuntu-latest
@@ -393,15 +369,15 @@ jobs:
         run: |
           scratch="$RUNNER_TEMP/microduck-linux-build"
           mkdir -p "$scratch/cargo" "$scratch/build" "$CARGO_TARGET_DIR"
-          docker build --platform linux/amd64 -f integrations/microduck/embedded-builder.Dockerfile \
-            -t fsq-microduck-builder integrations/microduck
+          docker build --platform linux/amd64 -f docker/verify.Dockerfile \
+            -t fsq-claw-verify:20261119 .
           docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/work,readonly" \
             --mount "type=bind,source=$PWD/$CARGO_TARGET_DIR,target=/target" \
             --mount "type=bind,source=$scratch/cargo,target=/cargo" \
             --mount "type=bind,source=$scratch/build,target=/build" \
             -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e MICRODUCK_BUILD_DIR=/build \
-            -w /work fsq-microduck-builder sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu \
+            -w /work fsq-claw-verify:20261119 sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu \
             | tee "$REPORT_DIR/embedded-builder.txt"
       - name: Verify binary architecture and size
         run: |
@@ -784,7 +760,8 @@ jobs:
       - name: Lint
         run: npm run lint
       - name: Test
-        run: npm test -- --run
+        shell: pwsh
+        run: ../../scripts/check-test-execution.ps1 -Format Vitest -Command @("npm", "test", "--", "--run")
       - name: Build
         run: npm run build
       - name: Audit full and production dependencies with shared fail-closed parser
@@ -870,39 +847,15 @@ jobs:
             target/
           key: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-security-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-security-
-      - name: Security contracts (require executed tests)
-        run: |
-          run_targeted_test() {
-            local label="$1"
-            shift
-            local output
-            if ! output="$(CARGO_TERM_COLOR=never cargo test --locked "$@" 2>&1)"; then
-              printf '%s\n' "$output"
-              return 1
-            fi
-            printf '%s\n' "$output"
-            if ! awk '
-              $0 ~ /^[[:space:]]*running[[:space:]]+[0-9]+[[:space:]]+tests?[[:space:]]*$/ {
-                line=$0
-                sub(/^[[:space:]]*running[[:space:]]+/, "", line)
-                sub(/[[:space:]]+tests?[[:space:]]*$/, "", line)
-                if (line+0 > 0) running=1
-              }
-              $0 ~ /^[[:space:]]*test result:[[:space:]]+(ok|FAILED)\.[[:space:]]+[0-9]+[[:space:]]+passed;[[:space:]]+[0-9]+[[:space:]]+failed;/ {
-                line=$0
-                sub(/^[[:space:]]*test result:[[:space:]]+(ok|FAILED)\.[[:space:]]*/, "", line)
-                split(line, fields, /[[:space:]]+/)
-                if ((fields[1]+0) + (fields[3]+0) > 0) executed=1
-              }
-              END { exit !(running && executed) }
-            ' <<<"$output"; then
-              echo "::error::$label did not execute at least one Cargo test"
-              return 1
-            fi
-          }
-          run_targeted_test "security-boundary-contract" -p claw --test anti_regression_test security
-          run_targeted_test "sandbox-boundary-contract" -p claw-sandbox --lib
-          run_targeted_test "audit-chain-contract" -p claw-tools --lib audit
+      - name: Security boundary contracts
+        shell: pwsh
+        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind tests/anti_regression_test.rs -SectionBin anti_regression_test -Command @('cargo','test','--locked','-p','claw','--test','anti_regression_test','security')
+      - name: Sandbox boundary contracts
+        shell: pwsh
+        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind 'unittests src/lib.rs' -SectionBin claw_sandbox -Command @('cargo','test','--locked','-p','claw-sandbox','--lib')
+      - name: Audit chain contracts
+        shell: pwsh
+        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind 'unittests src/lib.rs' -SectionBin claw_tools -Command @('cargo','test','--locked','-p','claw-tools','--lib','audit')
       - name: Record Rust and RustSec provenance
         id: rust_provenance
         if: always()

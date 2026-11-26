@@ -1,41 +1,5 @@
-//! 失败终态摘除路径「无失权联动」的定向反例集。
-//!
-//! 锚点：事件 worker 在失败/确认 marker 落库或终态（`Failed`/`Cancelled`）持久化后
-//! 立即 `stop_event_worker` + `remove_control` 并退出（`crates/claw-runtime/src/facade.rs:5760-5770`）。
-//! 失败路径摘除控制块时没有任何取消路径那套失权联动：agent 的 `Err` 分支直接排队
-//! `Failed` 投影并收尾（`facade.rs:6843-6906`），全程不调 `budget.cancel()`
-//! （只在取消路径 `facade.rs:3101` 调用），不置 `control.cancelled`
-//! （只在取消路径 `facade.rs:3165` 置位），`stop_event_worker` 自身只排空通道并
-//! 丢弃失败 marker（`facade.rs:6303-6318`）。
-//! 本文件用六个反例钉住该路径必须满足的仓库不变量：终态唯一、终态不可逆、
-//! 失权后有效副作用 0 次、Ok 蕴含落库。
-//!
-//! 集成测试只能走公共 API 加本文件内助手，所以先盘点既有可控同步点的可达性：
-//!
-//! - `services.session_manager().test_lifecycle_write_faults()`（`LifecycleWriteFault::BlockBeforeSql/FailBeforeSql`
-//!   的 arm/wait_until_blocked/clear）是 `#[cfg(test)] pub(crate)`（`crates/claw-runtime/src/session.rs:1630`），
-//!   集成测试在 crate 外编译，库本体不带 `cfg(test)`，不可达；
-//! - `control.fail_event_stream(...)`（`facade.rs:828`）、`control.test_drop_event_completion`
-//!   （`facade.rs:437`）、`EventWorkerMarkerHook`（`facade.rs:319`）、`ControlRegistrationHook`
-//!   （`facade.rs:325`）都挂在 `RunControl`（私有类型，`facade.rs:355`）或 `#[cfg(test)]`
-//!   区（`facade.rs:7191` 起整个 `mod configured_model_tests`）上，集成测试拿不到控制块，
-//!   不可达；
-//! - 自定义 `StorageLimiter` 注入走 `SessionManager::from_shared_pool`（`session.rs:1265`）与
-//!   `replace_session_manager_for_test`（`crates/claw-runtime/src/services.rs:948`，`#[cfg(test)] pub(crate)`），
-//!   同为 crate 内私有，不可达；
-//! - 集成测试可达的同步点：自建 Provider/Tool 的停靠与放行信号（`Semaphore`/原子计数器）、
-//!   `facade.cancel` 的 Ok-蕴含-落库裁决（`facade.rs:2908-2914` 加 `await_cancellation_durability`；
-//!   对 provider-only 的活跃 run，Ok 落地时持久化记录处于 `Cancelling`，终态 `Cancelled`
-//!   由停靠返回后的 agent 自行发布，`facade.rs:3291-3294`、`facade.rs:6610-6659`）、
-//!   `facade.acknowledge` 的持久化记录重读拒绝（`facade.rs:3750-3762`）、`facade.resume` 的
-//!   持久化前置拒绝（`facade.rs:2609-2613`）、`session_manager().get_request_by_run` 与
-//!   `runtime_events_since` 的持久化读、`facade.controller().active_lease_count()`、
-//!   `TaskBudget` 克隆句柄、`facade.shutdown` 的 fail-closed 资源核算（`facade.rs:4844-4858`）。
-//!
-//! 结论：反例 1、2 需要的「生命周期写入 SQL 提交前暂停事件 worker」与「让事件流在
-//! agent 停靠期间死亡以合成 Failed」两个同步点在 crate 内私有，按约定写成
-//! `#[ignore = "同步点缺失：…"]` 并在交付登记 `notConstructable`；反例 3-6 用公开
-//! 同步点构造必现序列。本文件只新建，未运行 cargo（统一编译在下一阶段）。
+//! Failed terminal revocation contracts through the public facade.
+//! The two SQL-pause and stale-worker races use private hooks in facade::configured_model_tests.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -197,13 +161,16 @@ async fn assemble(tool_call_first: bool, with_tool: bool) -> Fixture {
     });
     let provider_dyn: Arc<dyn Provider> = provider.clone();
     let factory_provider = Arc::clone(&provider_dyn);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        provider_dyn,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider_dyn,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(controller, Arc::clone(&services));
     facade.initialize().await.expect("facade initialize");
     services
@@ -216,6 +183,7 @@ async fn assemble(tool_call_first: bool, with_tool: bool) -> Fixture {
 
 fn command_request(facade: &Arc<RuntimeFacade>, request_id: &str) -> CommandRequest {
     CommandRequest {
+        skill_invocations: None,
         thread_id: THREAD_ID.to_string(),
         request_id: request_id.to_string(),
         user_message: "exercise the failure terminal removal path".to_string(),
@@ -302,50 +270,6 @@ fn terminal_state_count(events: &[claw_api::RuntimeEvent]) -> usize {
         .iter()
         .filter(|event| event.state.is_terminal())
         .count()
-}
-
-/// 反例 1：Failed 写入前暂停旧事件 worker，让取消路径与其竞争。
-/// 断言不变量：终态唯一——持久化账本恰好一个终态，后到的非终态写入被
-/// 「已结算运行上的迟到事件」拒绝（`facade.rs:5652-5671`），终态 CAS 拒绝改写。
-///
-/// 反例 2 复用同一缺失同步点，见其文档。
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "同步点缺失：需要「Failed 生命周期写入 SQL 提交前暂停事件 worker」的钩子；现有点都在 crate 内私有——test_lifecycle_write_faults 是 #[cfg(test)] pub(crate)（session.rs:1630），自定义 StorageLimiter 注入走 SessionManager::from_shared_pool（session.rs:1265）与 replace_session_manager_for_test（services.rs:948，#[cfg(test)]），同为 crate 内私有；事件 worker 对 Failed 投影的持久化要么拿到诊断/恢复预算要么降级直写（facade.rs:5540-5563），没有公开等待点"]
-async fn failed_write_pause_keeps_single_persisted_terminal() {
-    let (facade, _services, _directory, provider, _tool, budget) = assemble(false, false).await;
-    let accepted = start_run(&facade, &budget, "pause-before-failed-write").await;
-    wait_for_calls(&provider.calls, 1, "provider must be parked inside chat").await;
-
-    // 缺失的同步点：此处需要把事件 worker 暂停在 Failed 生命周期写入的 SQL 提交前
-    // （等价于 crate 内 `LifecycleWriteFault::BlockBeforeSql` 或自定义 StorageLimiter
-    // 的提交前暂停），然后并发触发 `facade.cancel`，再放行写入，断言持久化账本
-    // 只有一个终态且取消回复按持久化结果裁决。公开 API 无法挂接，保留前缀并在
-    // 交付中登记 notConstructable。
-    panic!(
-        "同步点缺失：run {} 已停靠 provider，无法用公开 API 在 Failed 写入前暂停旧事件 worker",
-        accepted.run_id
-    );
-}
-
-/// 反例 2：Failed 提交后恢复旧 Worker → 旧 Worker 不能提交新结果/新事件副作用。
-/// 范式参照 `facade.rs` `#[cfg(test)]` 区的
-/// `stuck_agent_recovery_after_control_removal_has_zero_side_effects`（`facade.rs:8969`）：
-/// Failed 已持久化、控制块已摘除，停靠的 agent 恢复后必须零事件落库、零消息写入、
-/// 零 provider 重入。
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "同步点缺失：需要「Failed 已落库而旧 agent worker 仍停靠在 provider 内」的重叠形态；公开 API 只能构造「Failed 落库时 agent 已结束」的普通失败路径（provider 返回 Err 后 agent 的 Err 分支同步排队 Failed 并收尾，facade.rs:6843-6906）。合成该形态要求事件流在停靠期间死亡以合成 Failed（fail_event_stream 是 RunControl 私有方法 facade.rs:828，控制块类型私有，集成测试拿不到），或依赖反例 1 的提交前暂停点"]
-async fn failed_commit_then_old_worker_resume_commits_nothing() {
-    let (facade, _services, _directory, provider, _tool, budget) = assemble(false, false).await;
-    let accepted = start_run(&facade, &budget, "resume-after-failed-commit").await;
-    wait_for_calls(&provider.calls, 1, "provider must be parked inside chat").await;
-
-    // 缺失的同步点：此处需要让 Failed 在 agent 仍停靠 provider 时落库并触发
-    // facade.rs:5760-5770 的摘除，然后放行 provider，断言恢复的旧 worker
-    // 零副作用。公开 API 无法构造该重叠，保留前缀并登记 notConstructable。
-    panic!(
-        "同步点缺失：run {} 已停靠 provider，无法用公开 API 让 Failed 在停靠期间落库",
-        accepted.run_id
-    );
 }
 
 /// 反例 3：控制块摘除后触发 shutdown → 旧任务可定位且已被隔离，
@@ -456,7 +380,7 @@ async fn failed_removal_then_shutdown_preserves_record_and_drains_resources() {
 
 /// 反例 4：租约失效（失败终态摘除）后执行旧技能/旧动作 → 全部被拒绝，
 /// 失权后有效副作用为 0 次。覆盖三个旧动作入口：`resume`（批准与驳回两种）、
-/// `cancel`、`acknowledge`，外加图恢复通道 `resume_tool`。范式参照
+/// `cancel`、`acknowledge`，外加只读工具结果查询。范式参照
 /// `stuck_agent_recovery_after_control_removal_has_zero_side_effects`（`facade.rs:8969`）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lease_released_after_failure_terminal_rejects_old_actions_zero_side_effects() {
@@ -522,15 +446,15 @@ async fn lease_released_after_failure_terminal_rejects_old_actions_zero_side_eff
         ),
         "acknowledging a failed run must be rejected: {ack_result:?}"
     );
-    // 图恢复通道的旧动作同样 fail-closed：该 run 没有 graph checkpoint，
-    // 只能回答 not found（graph.rs:1062），不会借恢复名义重放副作用。
-    let resume_tool_result = facade.resume_tool(accepted.run_id.clone(), true).await;
+    // 只读工具结果查询也不能把自由对话终态当作新的单工具执行上下文。
+    let tool_result = facade.tool_outcome(&accepted.run_id).await;
     assert!(
         matches!(
-            &resume_tool_result,
-            claw_runtime::GraphOutcome::Failed(message) if message.contains("not found")
+            &tool_result,
+            Err(RuntimeFacadeError::Claw(ClawError::Execution(message)))
+                if message.contains("no retained single-tool identity")
         ),
-        "the graph recovery lane must fail closed for a revoked run: {resume_tool_result:?}"
+        "owned tool query must reject a revoked conversation run: {tool_result:?}"
     );
 
     // 失权后有效副作用为 0 次：provider 不再重入、工具不再执行、

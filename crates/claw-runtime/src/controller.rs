@@ -9,7 +9,7 @@ use claw_config::constants::EMBEDDED_MAX_TOOL_CONCURRENCY;
 use claw_config::{Config, ConfigPatch};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -37,6 +37,7 @@ pub struct RuntimeBindings {
     task_version_clock: Option<Arc<crate::TaskVersionClock>>,
     microduck_socket: Option<PathBuf>,
     microduck_manifest: Option<claw_api::microduck::MicroduckManifest>,
+    media: Option<Arc<crate::media::MediaStore>>,
 }
 
 impl RuntimeBindings {
@@ -61,6 +62,7 @@ impl RuntimeBindings {
             task_version_clock: None,
             microduck_socket: None,
             microduck_manifest: None,
+            media: None,
         }
     }
 
@@ -73,6 +75,11 @@ impl RuntimeBindings {
         self
     }
 
+    pub(crate) fn with_media_store(mut self, media: Arc<crate::media::MediaStore>) -> Self {
+        self.media = Some(media);
+        self
+    }
+
     /// Attach the shared sandbox root assembled by `RuntimeServices`.
     #[must_use]
     pub fn with_workspace_root(mut self, workspace_root: Arc<RwLock<PathBuf>>) -> Self {
@@ -82,9 +89,17 @@ impl RuntimeBindings {
 
     #[cfg(all(feature = "robot", unix))]
     pub(crate) fn with_microduck_socket(mut self, socket: Option<PathBuf>) -> Self {
-        self.microduck_manifest = socket
-            .as_ref()
-            .map(|_| claw_api::microduck::MicroduckManifest::health_only());
+        self.microduck_manifest = socket.as_ref().map(|_| {
+            if self
+                .kernel
+                .get_tool(claw_api::microduck::MOTION_TOOL)
+                .is_some()
+            {
+                claw_api::microduck::MicroduckManifest::health_and_motion()
+            } else {
+                claw_api::microduck::MicroduckManifest::health_only()
+            }
+        });
         self.microduck_socket = socket;
         self
     }
@@ -123,13 +138,16 @@ impl RuntimeBindings {
             RuntimeProfile::PcAgent => agent,
             RuntimeProfile::EmbeddedAgent => agent.constrain_for_embedded(),
         };
-        let agent = agent
+        let mut agent = agent
             .with_kernel((*self.kernel).clone())
             .with_memory(Arc::clone(&self.memory))
             .with_durable_runtime(
                 Arc::clone(&self.graph_runner),
                 Arc::clone(&self.checkpoint_manager),
             )?;
+        if let Some(media) = &self.media {
+            agent.media_store = Some(Arc::clone(media));
+        }
         let agent = match self.task_version_clock.as_ref() {
             Some(clock) => agent.with_task_version_clock(Arc::clone(clock)),
             None => agent,
@@ -149,6 +167,9 @@ pub struct RuntimeSnapshot {
 }
 
 impl RuntimeSnapshot {
+    pub(crate) fn skill_templates(&self) -> &[claw_api::SkillTemplate] {
+        self.runtime_bindings.graph_runner.skill_templates()
+    }
     /// Describe the health integration configured for this immutable snapshot.
     #[must_use]
     pub fn microduck_manifest(&self) -> Option<&claw_api::microduck::MicroduckManifest> {
@@ -160,22 +181,26 @@ impl RuntimeSnapshot {
         config: Config,
         provider: Arc<dyn Provider>,
         runtime_bindings: Arc<RuntimeBindings>,
-    ) -> Self {
+    ) -> Result<Self, ClawError> {
+        if !Arc::ptr_eq(
+            &runtime_bindings.kernel,
+            runtime_bindings.graph_runner.kernel(),
+        ) {
+            return Err(ClawError::Execution(
+                "runtime bindings must share one execution kernel".into(),
+            ));
+        }
         let agent_config = agent_config_for(&config, runtime_bindings.profile);
-        let fingerprint = fingerprint_for(
-            &config,
-            provider.name(),
-            &agent_config,
-            runtime_bindings.microduck_socket.as_deref(),
-        );
-        Self {
+        let fingerprint =
+            fingerprint_for(&config, provider.as_ref(), &agent_config, &runtime_bindings)?;
+        Ok(Self {
             generation,
             fingerprint,
             config: Arc::new(config),
             provider,
             agent_config,
             runtime_bindings,
-        }
+        })
     }
 }
 
@@ -275,17 +300,21 @@ pub struct RuntimeController {
 }
 
 impl RuntimeController {
+    /// Construct the initial immutable execution snapshot over the host's shared bindings.
+    ///
+    /// # Errors
+    /// Rejects inconsistent kernels or configuration and contract data that cannot be encoded.
     pub fn new(
         config_path: impl Into<PathBuf>,
         config: Config,
         provider: Arc<dyn Provider>,
         bindings: Arc<RuntimeBindings>,
         provider_factory: ProviderFactory,
-    ) -> Self {
-        let snapshot = Arc::new(RuntimeSnapshot::new(0, config, provider, bindings));
+    ) -> Result<Self, ClawError> {
+        let snapshot = Arc::new(RuntimeSnapshot::new(0, config, provider, bindings)?);
         let mut history = VecDeque::new();
         history.push_back(Arc::clone(&snapshot));
-        Self {
+        Ok(Self {
             active: RwLock::new(snapshot),
             config_path: config_path.into(),
             provider_factory,
@@ -294,7 +323,7 @@ impl RuntimeController {
             closed: AtomicBool::new(false),
             active_leases: Arc::new(AtomicUsize::new(0)),
             drain_notify: Arc::new(Notify::new()),
-        }
+        })
     }
 
     #[must_use]
@@ -329,7 +358,7 @@ impl RuntimeController {
             candidate,
             provider,
             Arc::clone(&current.runtime_bindings),
-        ));
+        )?);
         Ok(PreparedSnapshot {
             base_generation: current.generation,
             patch,
@@ -567,6 +596,7 @@ fn agent_config_for(config: &Config, profile: RuntimeProfile) -> AgentConfig {
         },
         system_prompt: config.agent.system_prompt.clone(),
         stream: config.agent.stream,
+        skill_guidance: config.agent.skill_guidance,
         model_roles,
         run_budget,
         ..base
@@ -575,21 +605,34 @@ fn agent_config_for(config: &Config, profile: RuntimeProfile) -> AgentConfig {
 
 fn fingerprint_for(
     config: &Config,
-    provider_name: &str,
+    provider: &dyn Provider,
     agent_config: &AgentConfig,
-    microduck_socket: Option<&Path>,
-) -> String {
-    let mut hasher = Sha256::new();
-    let redacted = config.redacted_for_display();
-    let encoded = toml::to_string(&redacted).unwrap_or_default();
-    hasher.update(encoded.as_bytes());
-    hasher.update(provider_name.as_bytes());
-    hasher.update(agent_config.max_context_tokens.to_le_bytes());
-    if let Some(socket) = microduck_socket {
-        hasher.update(b"\0microduck-health-socket\0");
-        hasher.update(socket.as_os_str().as_encoded_bytes());
+    bindings: &RuntimeBindings,
+) -> Result<String, ClawError> {
+    let mut writer = Sha256::new();
+    writer.update(b"runtime-snapshot-v3\0");
+    // Secrets affect identity, but only their digest leaves this serializer.
+    serde_json::to_writer(
+        &mut writer,
+        &(
+            config,
+            agent_config.max_context_tokens,
+            provider.name(),
+            provider.resource_identity(),
+            provider.capabilities(),
+            provider.supports_bounded_io(),
+            provider.supports_request_cancellation(),
+            bindings.profile,
+            &bindings.tool_profile,
+            bindings.kernel.binding_fingerprint()?,
+        ),
+    )
+    .map_err(|error| ClawError::Config(format!("snapshot identity cannot be encoded: {error}")))?;
+    if let Some(socket) = &bindings.microduck_socket {
+        writer.update(b"\0microduck-health-socket\0");
+        writer.update(socket.as_os_str().as_encoded_bytes());
     }
-    format!("sha256:{:x}", hasher.finalize())
+    Ok(format!("sha256:{:x}", writer.finalize()))
 }
 
 fn changed_fields(patch: &ConfigPatch) -> Vec<String> {
@@ -611,6 +654,9 @@ fn changed_fields(patch: &ConfigPatch) -> Vec<String> {
         }
         if agent.stream.is_some() {
             fields.push("agent.stream".to_string());
+        }
+        if agent.skill_guidance.is_some() {
+            fields.push("agent.skill_guidance".to_string());
         }
         if agent.top_p.is_some() {
             fields.push("agent.top_p".to_string());
@@ -677,6 +723,35 @@ mod tests {
 
     struct TestProvider;
 
+    struct ResourceProvider(&'static str);
+    #[async_trait]
+    impl Provider for ResourceProvider {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn resource_identity(&self) -> String {
+            self.0.into()
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn chat(&self, request: &ChatRequest) -> Result<Response> {
+            TestProvider.chat(request).await
+        }
+        async fn stream_chat(
+            &self,
+            request: &ChatRequest,
+        ) -> Result<Box<dyn futures::Stream<Item = Result<StreamChunk>> + Send + Unpin>> {
+            TestProvider.stream_chat(request).await
+        }
+        async fn warmup(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn models(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
     #[async_trait]
     impl Provider for TestProvider {
         fn name(&self) -> &'static str {
@@ -737,7 +812,8 @@ mod tests {
                     Ok(Arc::new(TestProvider) as Arc<dyn Provider>)
                 }
             }),
-        );
+        )
+        .unwrap();
         (temp, services, controller)
     }
 
@@ -748,9 +824,82 @@ mod tests {
         services.shutdown().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn snapshot_identity_binds_provider_resource_and_credentials() {
+        let (_temp, services, controller) = test_controller().await;
+        let base = controller.current();
+        let mut config = (*base.config).clone();
+        let a = RuntimeSnapshot::new(
+            0,
+            config.clone(),
+            Arc::new(ResourceProvider("model-a")),
+            base.runtime_bindings.clone(),
+        )
+        .unwrap();
+        let b = RuntimeSnapshot::new(
+            0,
+            config.clone(),
+            Arc::new(ResourceProvider("model-b")),
+            base.runtime_bindings.clone(),
+        )
+        .unwrap();
+        assert_ne!(
+            a.fingerprint, b.fingerprint,
+            "provider names do not prove resource identity"
+        );
+        config.providers.openai = Some(claw_config::ProviderConfig {
+            api_key: Some("credential-a".into()),
+            base_url: None,
+            model: "test".into(),
+            enabled: true,
+            api_format: "openai".into(),
+            display_name: None,
+        });
+        let a = RuntimeSnapshot::new(
+            0,
+            config.clone(),
+            base.provider.clone(),
+            base.runtime_bindings.clone(),
+        )
+        .unwrap();
+        config.providers.openai.as_mut().unwrap().api_key = Some("credential-b".into());
+        let b = RuntimeSnapshot::new(
+            0,
+            config,
+            base.provider.clone(),
+            base.runtime_bindings.clone(),
+        )
+        .unwrap();
+        assert_ne!(
+            a.fingerprint, b.fingerprint,
+            "redaction must not merge distinct credential snapshots"
+        );
+        services.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_rejects_lossy_configuration_identity_before_execution() {
+        use std::os::unix::ffi::OsStringExt;
+        let (_temp, services, controller) = test_controller().await;
+        let base = controller.current();
+        let mut config = (*base.config).clone();
+        config.workspace.root = std::ffi::OsString::from_vec(vec![0xff]).into();
+        assert!(matches!(
+            RuntimeSnapshot::new(
+                0,
+                config,
+                base.provider.clone(),
+                base.runtime_bindings.clone()
+            ),
+            Err(ClawError::Config(_))
+        ));
+        services.shutdown().await.unwrap();
+    }
+
     #[cfg(all(feature = "robot", unix))]
     #[tokio::test]
-    async fn microduck_manifest_follows_bindings_without_changing_legacy_fingerprint() {
+    async fn microduck_manifest_follows_bindings_and_legacy_identity_is_not_reused() {
         let (_temp, services, controller) = test_controller().await;
         let base = controller.current();
         let socket = PathBuf::from("/tmp/robotd-test.sock");
@@ -764,12 +913,13 @@ mod tests {
             (*base.config).clone(),
             Arc::clone(&base.provider),
             bindings,
-        );
+        )
+        .unwrap();
         assert!(snapshot.microduck_manifest().is_some());
         assert!(base.microduck_manifest().is_none());
         assert_ne!(snapshot.fingerprint, base.fingerprint);
 
-        // Keep the fingerprint encoding used before the manifest was introduced.
+        // Legacy hashes omitted host bindings and cannot attest a resumed execution.
         let mut hasher = Sha256::new();
         hasher.update(
             toml::to_string(&base.config.redacted_for_display())
@@ -780,7 +930,7 @@ mod tests {
         hasher.update(base.agent_config.max_context_tokens.to_le_bytes());
         hasher.update(b"\0microduck-health-socket\0");
         hasher.update(socket.as_os_str().as_encoded_bytes());
-        assert_eq!(
+        assert_ne!(
             snapshot.fingerprint,
             format!("sha256:{:x}", hasher.finalize())
         );
@@ -795,7 +945,8 @@ mod tests {
             (*base.config).clone(),
             Arc::clone(&base.provider),
             other_bindings,
-        );
+        )
+        .unwrap();
         assert_ne!(snapshot.fingerprint, other.fingerprint);
         services.shutdown().await.unwrap();
     }
@@ -823,7 +974,7 @@ mod tests {
                 .await
                 .unwrap();
         let bindings = services.runtime_bindings();
-        let snapshot = RuntimeSnapshot::new(0, config, Arc::new(TestProvider), bindings);
+        let snapshot = RuntimeSnapshot::new(0, config, Arc::new(TestProvider), bindings).unwrap();
         let manifest = snapshot.microduck_manifest().unwrap();
         let registered_names: std::collections::BTreeSet<_> =
             services.kernel().tool_names().into_iter().collect();
@@ -918,6 +1069,45 @@ mod tests {
             controller.lease_for(&old_fingerprint).unwrap().generation(),
             0
         );
+        services.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn skill_guidance_update_keeps_the_active_lease_projection() {
+        use claw_api::skill::SkillGuidance;
+        let (_temp, services, controller) = test_controller().await;
+        let original = controller.lease().await.unwrap();
+        let old = original.bind_agent().unwrap().cached_tool_defs.clone();
+        let prepared = controller
+            .prepare(ConfigPatch {
+                agent: Some(AgentConfigPatch {
+                    skill_guidance: Some(SkillGuidance::Concise),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        controller.activate(prepared).await.unwrap();
+        assert_eq!(
+            original.snapshot().agent_config.skill_guidance,
+            SkillGuidance::Structured
+        );
+        assert_eq!(
+            controller
+                .lease()
+                .await
+                .unwrap()
+                .snapshot()
+                .agent_config
+                .skill_guidance,
+            SkillGuidance::Concise
+        );
+        assert_eq!(
+            serde_json::to_value(original.bind_agent().unwrap().cached_tool_defs.as_ref()).unwrap(),
+            serde_json::to_value(old.as_ref()).unwrap()
+        );
+        assert_ne!(original.fingerprint(), controller.current().fingerprint);
         services.shutdown().await.unwrap();
     }
 

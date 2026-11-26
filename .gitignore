@@ -3,6 +3,12 @@
 /target*/
 *.tmp
 
+# Radxa test-image staging: source lives in deploy/; generated output does not.
+/deploy/radxa-zero3w/image/out/
+/deploy/radxa-zero3w/image/test-image.env
+/deploy/radxa-zero3w/image/.cache/
+/deploy/radxa-zero3w/image/*.deb
+
 # Local caches and generated evidence
 /.cache/
 .fastembed_cache/

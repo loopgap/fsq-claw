@@ -30,6 +30,85 @@ use tokio::sync::{Mutex, Semaphore, broadcast};
 
 mod provider;
 
+pub(crate) async fn preview_skill(
+    socket: PathBuf,
+    principal: String,
+    preview: claw_api::host::HostSkillPreview,
+) -> anyhow::Result<()> {
+    claw_api::skill::validate_invocations(&preview.invocations)?;
+    query_private_host(
+        socket,
+        principal,
+        Operation::SkillPreview,
+        String::new(),
+        serde_json::to_value(preview)?,
+    )
+    .await
+}
+
+pub(crate) async fn debug_run(
+    socket: PathBuf,
+    principal: String,
+    run_id: String,
+) -> anyhow::Result<()> {
+    let socket =
+        control_socket_path(&socket).context("diagnostic control socket path is unavailable")?;
+    query_private_host(
+        socket,
+        principal,
+        Operation::RunDiagnostics,
+        run_id,
+        Value::Null,
+    )
+    .await
+}
+
+async fn query_private_host(
+    socket: PathBuf,
+    principal: String,
+    op: Operation,
+    run_id: String,
+    body: Value,
+) -> anyhow::Result<()> {
+    let parent = socket.parent().context("query socket has no parent")?;
+    let metadata = std::fs::symlink_metadata(parent)?;
+    let socket_metadata = std::fs::symlink_metadata(&socket)?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.mode() & 0o077 != 0
+        || !socket_metadata.file_type().is_socket()
+        || socket_metadata.uid() != metadata.uid()
+    {
+        bail!("query requires an existing private host socket");
+    }
+    let mut frame = BoundedFrame::new(REQUEST_BYTES);
+    serde_json::to_writer(
+        &mut frame,
+        &Request {
+            version: HOST_PROTOCOL_VERSION,
+            principal,
+            op,
+            run_id,
+            body,
+        },
+    )?;
+    frame.write_all(b"\n")?;
+    let result = tokio::time::timeout(IO_TIMEOUT, async {
+        let mut stream = UnixStream::connect(socket).await?;
+        stream.write_all(&frame.0).await?;
+        let reply = read_frame(&mut stream, FRAME_BYTES).await?;
+        let reply: Frame<Value> = serde_json::from_slice(&reply)?;
+        Ok::<_, anyhow::Error>(reply)
+    })
+    .await
+    .context("private host query timed out")??;
+    if result.kind != HostFrameKind::Result {
+        bail!("private host query refused: {}", result.data);
+    }
+    println!("{}", serde_json::to_string_pretty(&result.data)?);
+    Ok(())
+}
+
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECTIONS: usize = 32;
 const CONTROL_CONNECTIONS: usize = 16;
@@ -68,6 +147,8 @@ enum Reply<'a> {
     Runtime(Box<RuntimeReply<'a>>),
     Accepted(RunAccepted),
     Snapshot(Box<RunSnapshot>),
+    SkillPreview(claw_runtime::SkillPlanPreview),
+    RunDiagnostics(Box<claw_runtime::RunDiagnostics>),
     Empty,
 }
 
@@ -109,7 +190,14 @@ pub(super) async fn serve(
     principal: String,
     model_socket: Option<PathBuf>,
     microduck_socket: Option<PathBuf>,
+    microduck_agent_socket: Option<PathBuf>,
+    allow_motion: bool,
 ) -> anyhow::Result<()> {
+    if microduck_agent_socket.is_some() != allow_motion
+        || (allow_motion && microduck_socket.is_none())
+    {
+        bail!("motion requires explicit opt-in and both Microduck sockets");
+    }
     let resource_profile = ResourceProfile::from_environment().map_err(anyhow::Error::msg)?;
     if principal.is_empty()
         || principal.len() > 64
@@ -144,7 +232,11 @@ pub(super) async fn serve(
         .await;
     }
     let config_path = claw_config::Config::standard_paths(&std::env::current_dir()?).local;
-    let profile = RuntimeProfile::EmbeddedAgent;
+    let profile = if microduck_agent_socket.is_some() {
+        RuntimeProfile::PcAgent
+    } else {
+        RuntimeProfile::EmbeddedAgent
+    };
     let data_root = crate::commands::configured_restart_directory(&config)?;
     std::fs::create_dir_all(&data_root).context("无法创建运行数据目录")?;
     let data_root = std::fs::canonicalize(&data_root).context("无法确认运行数据目录")?;
@@ -157,9 +249,21 @@ pub(super) async fn serve(
     let _restart_lease = claw_runtime::restart::RestartBudget::open(&data_root)
         .and_then(|budget| budget.register_current_process())
         .context("重启登记失败；请确认旧宿主已停止，并查看 claw restart-state 获取说明")?;
-    let services_result = match &microduck_socket {
-        Some(path) => RuntimeServices::start_with_microduck(&config, profile, path.clone()).await,
-        None => RuntimeServices::start(&config, profile).await,
+    let services_result = match (&microduck_socket, &microduck_agent_socket) {
+        (Some(health), Some(agent)) => {
+            RuntimeServices::start_with_microduck_motion(
+                &config,
+                profile,
+                health.clone(),
+                agent.clone(),
+            )
+            .await
+        }
+        (Some(path), None) => {
+            RuntimeServices::start_with_microduck(&config, profile, path.clone()).await
+        }
+        (None, None) => RuntimeServices::start(&config, profile).await,
+        (None, Some(_)) => bail!("motion requires a health socket binding"),
     };
     let services = Arc::new(match services_result {
         Ok(services) => services,
@@ -209,7 +313,7 @@ pub(super) async fn serve(
         provider,
         services.runtime_bindings(),
         Arc::new(move |_| Ok(provider::selected(provider_socket.as_deref()))),
-    ));
+    )?);
     let thread_id = format!("headless:{principal}");
     services
         .session_manager()
@@ -502,7 +606,7 @@ impl Host {
             )
             .await;
         }
-        if control_only && request.op == Operation::Start {
+        if control_only && matches!(request.op, Operation::Start | Operation::SkillPreview) {
             return write_frame(
                 &mut stream,
                 HostFrameKind::Error,
@@ -647,15 +751,19 @@ impl Host {
             if command.request_id.len() > 96 {
                 return Err(error("invalid_request", "request_id exceeds 96 bytes"));
             }
-            let inspection = command.user_message.trim() == provider::HEALTH_COMMAND
+            let explicit = command.skill_invocations.is_some();
+            let inspection = !explicit
+                && command.user_message.trim() == provider::HEALTH_COMMAND
                 && command.input_parts.is_empty();
-            if self.offline && !inspection {
+            if self.offline && !inspection && !explicit {
                 return Err(error(
                     "unavailable",
-                    "诊断模式仅接受 microduck health；在线模型须先验证服务组限制",
+                    "离线模式接受 microduck health 或显式技能；在线模型须先验证服务组限制",
                 ));
             }
-            if !inspection {
+            let diagnostic =
+                inspection || (explicit && self.resource_profile == ResourceProfile::Diagnostic);
+            if !diagnostic {
                 let status = self
                     .resource_status(peer_pid, peer_start_ticks, peer_profile, Some(peer_stream))
                     .await;
@@ -664,7 +772,7 @@ impl Host {
                 }
             }
             let budget = budget.ok_or_else(|| error("invalid_request", "缺少受信请求期限"))?;
-            let result = if inspection {
+            let result = if diagnostic {
                 self.facade
                     .start_read_only_with_budget(command, budget)
                     .await
@@ -673,10 +781,28 @@ impl Host {
             };
             return result.map(Reply::Accepted).map_err(facade_error);
         }
+        if request.op == RunDiagnostics {
+            self.snapshot(&request.run_id).await?;
+            return self
+                .facade
+                .run_diagnostics(&request.run_id, None)
+                .await
+                .map(|diagnostics| Reply::RunDiagnostics(Box::new(diagnostics)))
+                .map_err(facade_error);
+        }
         if request.op == Snapshot {
             return Ok(Reply::Snapshot(Box::new(
                 self.snapshot(&request.run_id).await?,
             )));
+        }
+        if request.op == SkillPreview {
+            let preview: claw_api::host::HostSkillPreview = parse_body(request.body)?;
+            return self
+                .facade
+                .preview_skills(&preview.agent_id, &preview.invocations)
+                .await
+                .map(Reply::SkillPreview)
+                .map_err(facade_error);
         }
         let _operator = self.operator.lock().await;
         let snapshot = self.snapshot(&request.run_id).await?;

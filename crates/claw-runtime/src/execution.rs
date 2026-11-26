@@ -92,7 +92,12 @@ pub struct KernelHealth {
 struct PhysicalResource {
     slot: Arc<Semaphore>,
     unresolved: StdMutex<Option<ToolExecutionContext>>,
+    safety_slot: Arc<Semaphore>,
+    unresolved_safety: StdMutex<Option<ToolExecutionContext>>,
 }
+
+/// The registered tool and read/write class select one bounded permit lane.
+type ToolSlots = Arc<DashMap<(String, bool), Arc<Semaphore>>>;
 
 struct ToolHealth {
     isolated: AtomicBool,
@@ -231,19 +236,31 @@ impl PhysicalResource {
         Self {
             slot: Arc::new(Semaphore::new(1)),
             unresolved: StdMutex::new(None),
+            safety_slot: Arc::new(Semaphore::new(1)),
+            unresolved_safety: StdMutex::new(None),
+        }
+    }
+
+    fn unresolved_for(&self, safety: bool) -> &StdMutex<Option<ToolExecutionContext>> {
+        if safety {
+            &self.unresolved_safety
+        } else {
+            &self.unresolved
         }
     }
 }
 
 /// Owned global, per-tool and physical permits for one dispatch.
 pub(crate) struct ToolPermit {
-    _global: OwnedSemaphorePermit,
+    prepared: claw_tools::PreparedTool,
+    _global: Option<OwnedSemaphorePermit>,
     _per_tool: OwnedSemaphorePermit,
     _physical: Option<OwnedSemaphorePermit>,
     _effect: Option<OwnedSemaphorePermit>,
     physical: Option<Arc<PhysicalResource>>,
     health: Option<Arc<ToolHealth>>,
     effectful: bool,
+    safety_action: bool,
     _active: Option<ActiveToolWork>,
     expected_recovery: Option<crate::graph::ToolRecoverySnapshot>,
 }
@@ -255,8 +272,24 @@ impl ToolPermit {
 
     fn mark_started(&self, identity: &ToolExecutionContext) -> claw_api::Result<()> {
         if self.effectful {
+            // Hold the stop state until the ordinary write's identity is published.
+            let _stop_state = if let Some(resource) = &self.physical
+                && !self.safety_action
+            {
+                let state = resource.unresolved_safety.lock().map_err(|_| {
+                    ClawError::ResourceLimit("physical resource state unavailable".to_string())
+                })?;
+                if state.is_some() {
+                    return Err(ClawError::ResourceLimit(
+                        "physical resource is isolated by an unresolved stop".to_string(),
+                    ));
+                }
+                Some(state)
+            } else {
+                None
+            };
             let state = if let Some(resource) = &self.physical {
-                &resource.unresolved
+                resource.unresolved_for(self.safety_action)
             } else if let Some(health) = &self.health {
                 &health.unresolved_effect
             } else {
@@ -298,7 +331,7 @@ pub struct ExecutionKernel {
     /// Read guards span complete dispatches; shutdown takes the write guard.
     dispatch_gate: Arc<RwLock<()>>,
     tool_global_slots: Arc<Semaphore>,
-    tool_slots: Arc<DashMap<String, Arc<Semaphore>>>,
+    tool_slots: ToolSlots,
     tool_wait_slots: Arc<Semaphore>,
     tool_resources: Arc<HashMap<String, String>>,
     physical_resources: Arc<HashMap<String, Arc<PhysicalResource>>>,
@@ -322,6 +355,24 @@ pub struct ExecutionKernel {
 }
 
 impl ExecutionKernel {
+    pub(crate) async fn prepare_tool(
+        &self,
+        request: &ExecutionRequest,
+        run_id: Option<&str>,
+    ) -> claw_api::Result<claw_tools::PreparedTool> {
+        self.registry.prepare_tool(request, run_id).await
+    }
+
+    pub(crate) fn selected_policy_decision(
+        &self,
+        tool: &claw_tools::PreparedTool,
+        arguments: &serde_json::Value,
+    ) -> PolicyDecision {
+        self.policy.evaluate(tool.tool().as_ref(), arguments)
+    }
+    pub(crate) fn binding_fingerprint(&self) -> claw_api::Result<(String, String)> {
+        Ok((self.policy.fingerprint()?, self.registry.fingerprint()?))
+    }
     /// Create a kernel from a registry and policy.
     #[must_use]
     pub fn new(registry: ToolRegistry, policy: PolicyGate) -> Self {
@@ -351,10 +402,12 @@ impl ExecutionKernel {
         for name in registry.names() {
             if let Some(tool) = registry.get(&name) {
                 tool_health.insert(name.clone(), Arc::new(ToolHealth::default()));
-                tool_slots.insert(
-                    name.clone(),
-                    Arc::new(Semaphore::new(tool.limits().max_concurrency.max(1))),
-                );
+                for read_only in [false, true] {
+                    tool_slots.insert(
+                        (name.clone(), read_only),
+                        Arc::new(Semaphore::new(tool.limits().max_concurrency.max(1))),
+                    );
+                }
                 // Keep a fixed one-entry-per-registered-tool safety lane.  A
                 // concrete invocation decides whether it uses this lane from
                 // ToolSemantics, while preallocation prevents request-driven
@@ -778,6 +831,10 @@ impl ExecutionKernel {
         self.registry.get(name)
     }
 
+    pub(crate) fn tool_registration_source(&self, name: &str) -> Option<&str> {
+        self.registry.registration_source(name)
+    }
+
     /// Resolve the concrete recovery semantics for one invocation from the
     /// host-owned registry.  This is intentionally runtime-only metadata; it
     /// never exposes tool arguments or execution output to presentation layers.
@@ -803,6 +860,7 @@ impl ExecutionKernel {
             .get(name)
             .map(|tool| crate::graph::ToolRecoverySnapshot {
                 physical_resource: self.tool_resources.get(name).cloned(),
+                safety_action: tool.semantics_for(arguments).safety_action,
                 capabilities: tool.recovery_capabilities_for(arguments),
                 prepared_at: Utc::now(),
             })
@@ -884,10 +942,13 @@ impl ExecutionKernel {
             ));
         };
         let identity = self.registry.execution_context(request, Some(run_id));
-        let mut unresolved = resource.unresolved.lock().map_err(|_| {
-            self.physical_unavailable.store(true, Ordering::Release);
-            ClawError::ResourceLimit("physical resource state unavailable".to_string())
-        })?;
+        let mut unresolved = resource
+            .unresolved_for(snapshot.safety_action)
+            .lock()
+            .map_err(|_| {
+                self.physical_unavailable.store(true, Ordering::Release);
+                ClawError::ResourceLimit("physical resource state unavailable".to_string())
+            })?;
         if unresolved
             .as_ref()
             .is_some_and(|previous| previous != &identity)
@@ -938,9 +999,12 @@ impl ExecutionKernel {
             ClawError::ResourceLimit("unknown physical resource in recovery record".to_string())
         })?;
         let identity = self.registry.execution_context(request, run_id);
-        let mut unresolved = resource.unresolved.lock().map_err(|_| {
-            ClawError::ResourceLimit("physical resource state unavailable".to_string())
-        })?;
+        let mut unresolved = resource
+            .unresolved_for(snapshot.safety_action)
+            .lock()
+            .map_err(|_| {
+                ClawError::ResourceLimit("physical resource state unavailable".to_string())
+            })?;
         if unresolved.as_ref() != Some(&identity) {
             return Err(ClawError::ResourceLimit(
                 "physical recovery identity mismatch".to_string(),
@@ -1090,6 +1154,10 @@ impl ExecutionKernel {
                 .unresolved
                 .lock()
                 .map_or(true, |value| value.is_some())
+                || resource
+                    .unresolved_safety
+                    .lock()
+                    .map_or(true, |value| value.is_some())
             {
                 status.isolated_physical_resources += 1;
             }
@@ -1313,28 +1381,37 @@ impl ExecutionKernel {
     /// registered tool (such as `robot_control`) can expose both normal and
     /// safety actions. Action execution must use this method so a safety action
     /// cannot be routed through the ordinary lane.
+    #[cfg(test)]
     pub(crate) async fn acquire_tool_permit_for(
         &self,
         tool_name: &str,
         arguments: &serde_json::Value,
         budget: &TaskBudget,
     ) -> claw_api::Result<ToolPermit> {
-        self.acquire_tool_permit_inner(tool_name, arguments, budget)
-            .await
+        self.acquire_selected_tool_permit(
+            self.registry.registered_tool(tool_name)?,
+            arguments,
+            budget,
+        )
+        .await
     }
 
-    async fn acquire_tool_permit_inner(
+    pub(crate) async fn acquire_selected_tool_permit(
         &self,
-        tool_name: &str,
+        prepared: claw_tools::PreparedTool,
         arguments: &serde_json::Value,
         budget: &TaskBudget,
     ) -> claw_api::Result<ToolPermit> {
-        let tool = self
-            .registry
-            .get(tool_name)
-            .ok_or_else(|| ClawError::Tool(format!("tool '{tool_name}' not found")))?;
+        let name = prepared.tool().name().to_string();
+        let tool_name = name.as_str();
+        let tool = prepared.tool();
         let semantics = tool.semantics_for(arguments);
         let safety_action = semantics.safety_action;
+        if safety_action && self.registry.registration_source(tool_name) != Some("builtin") {
+            return Err(ClawError::PermissionDenied(
+                "untrusted tool cannot claim the reserved safety lane".into(),
+            ));
+        }
         if budget.is_read_only() && (!semantics.read_only || semantics.external_side_effect) {
             return Err(ClawError::ResourceLimit(
                 "read-only task budget forbids side effects".to_string(),
@@ -1373,7 +1450,8 @@ impl ExecutionKernel {
             .tool_resources
             .get(tool_name)
             .and_then(|id| self.physical_resources.get(id))
-            .cloned();
+            .cloned()
+            .filter(|_| !semantics.read_only || semantics.external_side_effect);
         if matches!(tool.policy_hint(), ToolPolicyHint::Device)
             && semantics.external_side_effect
             && !semantics.read_only
@@ -1383,7 +1461,8 @@ impl ExecutionKernel {
                 "device action has no trusted physical resource identity".to_string(),
             ));
         }
-        if physical.is_some() && self.physical_unavailable.load(Ordering::Acquire) {
+        if physical.is_some() && !safety_action && self.physical_unavailable.load(Ordering::Acquire)
+        {
             return Err(ClawError::ResourceLimit(
                 "physical resources are isolated".to_string(),
             ));
@@ -1404,7 +1483,10 @@ impl ExecutionKernel {
                 .clone()
         } else {
             self.tool_slots
-                .entry(tool_name.to_string())
+                .entry((
+                    tool_name.to_string(),
+                    semantics.read_only && !semantics.external_side_effect,
+                ))
                 .or_insert_with(|| Arc::new(Semaphore::new(tool.limits().max_concurrency.max(1))))
                 .clone()
         };
@@ -1422,13 +1504,21 @@ impl ExecutionKernel {
         let (global, tool_permit, physical_permit, effect_permit) = if let Some(resource) =
             &physical
         {
-            if resource
-                .unresolved
-                .lock()
-                .map_err(|_| {
-                    ClawError::ResourceLimit("physical resource state unavailable".to_string())
-                })?
-                .is_some()
+            if (!safety_action
+                && resource
+                    .unresolved_safety
+                    .lock()
+                    .map_err(|_| {
+                        ClawError::ResourceLimit("physical resource state unavailable".to_string())
+                    })?
+                    .is_some())
+                || resource
+                    .unresolved_for(safety_action)
+                    .lock()
+                    .map_err(|_| {
+                        ClawError::ResourceLimit("physical resource state unavailable".to_string())
+                    })?
+                    .is_some()
             {
                 return Err(ClawError::ResourceLimit(
                     "physical resource is isolated".to_string(),
@@ -1440,10 +1530,15 @@ impl ExecutionKernel {
             let per_tool = per_tool
                 .try_acquire_owned()
                 .map_err(|_| ClawError::ResourceLimit("tool concurrency busy".to_string()))?;
-            let physical = Arc::clone(&resource.slot)
+            let slot = if safety_action {
+                &resource.safety_slot
+            } else {
+                &resource.slot
+            };
+            let physical = Arc::clone(slot)
                 .try_acquire_owned()
                 .map_err(|_| ClawError::ResourceLimit("physical resource busy".to_string()))?;
-            (global, per_tool, Some(physical), None)
+            (Some(global), per_tool, Some(physical), None)
         } else if safety_action {
             let _waiting = Arc::clone(&self.safety_wait_slots)
                 .try_acquire_owned()
@@ -1471,7 +1566,21 @@ impl ExecutionKernel {
                     "task budget expired while waiting for safety action".to_string(),
                 )
             })??;
-            (global, per_tool, None, None)
+            (Some(global), per_tool, None, None)
+        } else if tool_name == crate::skill_run::SKILL_RUN_TOOL
+            && self.registry.registration_source(tool_name) == Some("builtin")
+        {
+            // The bounded dispatcher must leave the global slot for its child tool.
+            let remaining = budget.remaining(BudgetPhase::Ordinary);
+            let per_tool = tokio::time::timeout(remaining, per_tool.acquire_owned())
+                .await
+                .map_err(|_| {
+                    ClawError::ResourceLimit(
+                        "task budget expired waiting for skill dispatcher".into(),
+                    )
+                })?
+                .map_err(|_| ClawError::ResourceLimit("skill dispatcher gate closed".into()))?;
+            (None, per_tool, None, None)
         } else {
             let _waiting = Arc::clone(&self.tool_wait_slots)
                 .try_acquire_owned()
@@ -1509,7 +1618,7 @@ impl ExecutionKernel {
             .map_err(|_| {
                 ClawError::ResourceLimit("task budget expired while waiting for tool".to_string())
             })??;
-            (global, per_tool, None, effect)
+            (Some(global), per_tool, None, effect)
         };
         if let Some(health) = &effect_health
             && health
@@ -1532,9 +1641,9 @@ impl ExecutionKernel {
             ));
         }
         if let Some(resource) = &physical
-            && (self.physical_unavailable.load(Ordering::Acquire)
+            && ((!safety_action && self.physical_unavailable.load(Ordering::Acquire))
                 || resource
-                    .unresolved
+                    .unresolved_for(safety_action)
                     .lock()
                     .map_err(|_| {
                         ClawError::ResourceLimit("physical resource state unavailable".to_string())
@@ -1562,6 +1671,7 @@ impl ExecutionKernel {
             && !semantics.read_only
             && (physical.is_some() || !safety_action);
         Ok(ToolPermit {
+            prepared,
             _global: global,
             _per_tool: tool_permit,
             _physical: physical_permit,
@@ -1569,6 +1679,7 @@ impl ExecutionKernel {
             physical,
             health: self.tool_health.get(tool_name).cloned(),
             effectful,
+            safety_action,
             _active: active,
             expected_recovery: None,
         })
@@ -1583,6 +1694,7 @@ impl ExecutionKernel {
         self.registry.get(name).is_some_and(|tool| {
             self.tool_resources.get(name) == snapshot.physical_resource.as_ref()
                 && tool.recovery_capabilities_for(arguments) == snapshot.capabilities
+                && tool.semantics_for(arguments).safety_action == snapshot.safety_action
         })
     }
 
@@ -1669,8 +1781,31 @@ impl ExecutionKernel {
         // Ensure session exists and evict LRU sessions in a single lock acquisition.
         self.ensure_session_and_evict(&request).await;
         self.dispatch_count.fetch_add(1, Ordering::Relaxed);
+        let prepared = match permit.as_ref().map(|permit| permit.prepared.clone()) {
+            Some(prepared) => prepared,
+            None => match self.registry.registered_tool(&request.action.name) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    return ExecutionResult::denied(
+                        request.trace_id,
+                        request.action.id,
+                        request.action.name,
+                        error.to_string(),
+                    );
+                }
+            },
+        };
         let decision = if self.accepting.load(Ordering::SeqCst) {
-            self.pre_authorize(&request)
+            if request.action.name == crate::skill_run::SKILL_RUN_TOOL
+                && run_id.is_none()
+                && self.registry.registration_source(&request.action.name) == Some("builtin")
+            {
+                PolicyDecision::Deny {
+                    reason: "skill dispatch requires its original durable facade context".into(),
+                }
+            } else {
+                self.selected_policy_decision(&prepared, &request.action.arguments)
+            }
         } else {
             PolicyDecision::Deny {
                 reason: "execution kernel is shutting down".to_string(),
@@ -1699,8 +1834,7 @@ impl ExecutionKernel {
                 at: Utc::now(),
             });
 
-            let semantics =
-                self.tool_semantics_for(&request.action.name, &request.action.arguments);
+            let semantics = prepared.tool().semantics_for(&request.action.arguments);
             let health = self.tool_health.get(&request.action.name).cloned();
             if permit.is_none()
                 && self.tool_resources.contains_key(&request.action.name)
@@ -1717,8 +1851,8 @@ impl ExecutionKernel {
             let permit = match permit {
                 Some(permit) => permit,
                 None => match self
-                    .acquire_tool_permit_for(
-                        &request.action.name,
+                    .acquire_selected_tool_permit(
+                        prepared.clone(),
                         &request.action.arguments,
                         &budget,
                     )
@@ -1738,20 +1872,17 @@ impl ExecutionKernel {
                             tool_name: request.action.name,
                             state: ExecutionState::Failed,
                             decision,
-                            output: String::new(),
+                            output: claw_api::ToolOutput::default(),
                             output_summary: error.to_string(),
                             raw_output_truncated: false,
-                            error: Some(error.to_string()),
+                            error: Some(error.to_string().into()),
                             metrics: claw_api::ToolMetrics::default(),
                             next_steps: Vec::new(),
                         };
                     }
                 },
             };
-            let phase = if self
-                .tool_semantics_for(&request.action.name, &request.action.arguments)
-                .safety_action
-            {
+            let phase = if semantics.safety_action {
                 BudgetPhase::Recovery
             } else {
                 BudgetPhase::Ordinary
@@ -1923,6 +2054,7 @@ impl ExecutionKernel {
                             &cancelled,
                             &transient_failures,
                             worker_run_id.as_deref(),
+                            &_permit.prepared,
                         )
                         .await;
                     if read_only && let Some(health) = &worker_health {
@@ -1931,23 +2063,31 @@ impl ExecutionKernel {
                             u64::try_from(failures).unwrap_or(u64::MAX),
                             Ordering::AcqRel,
                         );
-                        if failures >= 2 && result.state != ExecutionState::Succeeded {
+                        if failures >= 2
+                            && matches!(
+                                result.state,
+                                ExecutionState::Failed | ExecutionState::TimedOut
+                            )
+                        {
                             health.isolate();
                             if let Err(error) = worker_kernel
                                 .persist_tool_isolation(&worker_request.action.name, &worker_budget)
                                 .await
                             {
-                                result.error = Some(format!(
-                                    "{}; isolation persistence failed: {error}",
-                                    result.error.as_deref().unwrap_or("tool failed")
-                                ));
+                                result.error = Some(
+                                    format!(
+                                        "{}; isolation persistence failed: {error}",
+                                        result.error.as_deref().unwrap_or("tool failed")
+                                    )
+                                    .into(),
+                                );
                             }
                         }
                     }
-                    if let Err(error) = worker_budget.charge_output(result.output.len()) {
+                    if let Err(error) = worker_budget.charge_output(result.metrics.output_bytes) {
                         result.state = ExecutionState::Failed;
-                        result.error = Some(error.to_string());
-                        result.output.clear();
+                        result.error = Some(error.to_string().into());
+                        result.output = claw_api::ToolOutput::default();
                         result.output_summary = error.to_string();
                     }
                     if direct_effect && result.state == ExecutionState::Succeeded {
@@ -1973,7 +2113,7 @@ impl ExecutionKernel {
                             result.state = ExecutionState::Failed;
                             result.error = Some(
                                 "tool completion remains unconfirmed; capability is isolated"
-                                    .to_string(),
+                                    .into(),
                             );
                             result.output_summary =
                                 "tool completion remains unconfirmed; capability is isolated"
@@ -1999,10 +2139,10 @@ impl ExecutionKernel {
                         tool_name: request.action.name.clone(),
                         state: ExecutionState::Failed,
                         decision: decision.clone(),
-                        output: String::new(),
+                        output: claw_api::ToolOutput::default(),
                         output_summary: format!("tool worker failed: {error}"),
                         raw_output_truncated: false,
-                        error: Some(format!("tool worker failed: {error}")),
+                        error: Some(format!("tool worker failed: {error}").into()),
                         metrics: claw_api::ToolMetrics::default(),
                         next_steps: Vec::new(),
                     }
@@ -2029,10 +2169,10 @@ impl ExecutionKernel {
                         tool_name: request.action.name.clone(),
                         state: ExecutionState::TimedOut,
                         decision: decision.clone(),
-                        output: String::new(),
+                        output: claw_api::ToolOutput::default(),
                         output_summary: detail.clone(),
                         raw_output_truncated: false,
-                        error: Some(detail),
+                        error: Some(detail.into()),
                         metrics: claw_api::ToolMetrics::default(),
                         next_steps: Vec::new(),
                     }
@@ -2054,6 +2194,7 @@ impl ExecutionKernel {
                     result
                         .error
                         .clone()
+                        .map(|error| error.to_string())
                         .unwrap_or_else(|| result.output_summary.clone()),
                 )
             } else {
@@ -2313,18 +2454,6 @@ impl ExecutionKernel {
         }
     }
 
-    fn pre_authorize(&self, request: &ExecutionRequest) -> PolicyDecision {
-        self.registry.get(&request.action.name).map_or_else(
-            || PolicyDecision::Deny {
-                reason: format!("tool '{}' not found", request.action.name),
-            },
-            |tool| {
-                self.policy
-                    .evaluate(tool.as_ref(), &request.action.arguments)
-            },
-        )
-    }
-
     async fn record_step(
         &self,
         request: &ExecutionRequest,
@@ -2382,6 +2511,297 @@ mod tests {
     use serde_json::Value;
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Notify;
+
+    struct LaneTool;
+
+    #[async_trait]
+    impl Tool for LaneTool {
+        fn name(&self) -> &str {
+            "lane_tool"
+        }
+        fn description(&self) -> &str {
+            "Test physical read, write and stop admission"
+        }
+        fn parameters(&self) -> Value {
+            serde_json::json!({"type":"object"})
+        }
+        fn policy_hint(&self) -> ToolPolicyHint {
+            ToolPolicyHint::Device
+        }
+        fn physical_resource(&self) -> Option<&str> {
+            Some("test-device")
+        }
+        fn semantics_for(&self, arguments: &Value) -> ToolSemantics {
+            match arguments["action"].as_str() {
+                Some("observe") => ToolSemantics {
+                    read_only: true,
+                    idempotent: true,
+                    destructive: false,
+                    external_side_effect: false,
+                    safety_action: false,
+                },
+                Some("stop") => ToolSemantics {
+                    read_only: false,
+                    idempotent: true,
+                    destructive: false,
+                    external_side_effect: true,
+                    safety_action: true,
+                },
+                _ => ToolSemantics::default(),
+            }
+        }
+        fn recovery_capabilities_for(&self, _: &Value) -> claw_api::ToolRecoveryCapabilities {
+            claw_api::ToolRecoveryCapabilities {
+                local_work: ToolLocalWorkLifetime::FutureOwnsWork,
+                ..claw_api::ToolRecoveryCapabilities::default()
+            }
+        }
+        async fn execute(&self, _: Value) -> Result<String> {
+            Err(ClawError::Execution(
+                "admission test never performs device I/O".into(),
+            ))
+        }
+    }
+
+    fn lane_kernel(source: &str) -> ExecutionKernel {
+        let mut registry = ToolRegistry::new();
+        registry
+            .register_arc_with_source(Arc::new(LaneTool), source)
+            .unwrap();
+        ExecutionKernel::new(registry, PolicyGate::default())
+    }
+
+    #[tokio::test]
+    async fn physical_observe_and_stop_preserve_the_unresolved_move() {
+        let kernel = lane_kernel("builtin");
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let original =
+            ToolExecutionContext::new("trace", "old-move").with_run_id(Some("old-run".into()));
+        let moving = kernel
+            .acquire_tool_permit_for("lane_tool", &serde_json::json!({"action":"move"}), &budget)
+            .await
+            .unwrap();
+        moving.mark_started(&original).unwrap();
+        let observation = kernel
+            .acquire_tool_permit_for(
+                "lane_tool",
+                &serde_json::json!({"action":"observe"}),
+                &budget,
+            )
+            .await
+            .unwrap();
+        assert!(observation._physical.is_none());
+        drop(observation);
+        let stop = kernel
+            .acquire_tool_permit_for("lane_tool", &serde_json::json!({"action":"stop"}), &budget)
+            .await
+            .unwrap();
+        let stop_arguments = serde_json::json!({"action":"stop"});
+        let stop_request = ExecutionRequest::new(
+            "trace",
+            "stop",
+            Action::new(
+                "stop",
+                ActionKind::Custom("lane_tool".into()),
+                "lane_tool",
+                stop_arguments.clone(),
+            ),
+        );
+        let stop_identity = kernel
+            .registry
+            .execution_context(&stop_request, Some("stop-run"));
+        stop.mark_started(&stop_identity).unwrap();
+        assert_eq!(
+            *kernel.physical_resources["test-device"]
+                .unresolved
+                .lock()
+                .unwrap(),
+            Some(original.clone())
+        );
+        assert!(
+            kernel
+                .acquire_tool_permit_for(
+                    "lane_tool",
+                    &serde_json::json!({"action":"move"}),
+                    &budget
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            kernel
+                .acquire_tool_permit_for(
+                    "lane_tool",
+                    &serde_json::json!({"action":"stop"}),
+                    &budget
+                )
+                .await
+                .is_err()
+        );
+        let snapshot = kernel
+            .recovery_snapshot_for("lane_tool", &stop_arguments)
+            .unwrap();
+        kernel
+            .release_reconciled_resource("stop-run", &stop_request, &snapshot)
+            .unwrap();
+        assert_eq!(
+            *kernel.physical_resources["test-device"]
+                .unresolved
+                .lock()
+                .unwrap(),
+            Some(original)
+        );
+        drop(stop);
+        drop(moving);
+    }
+
+    #[tokio::test]
+    async fn physical_pending_stop_blocks_writes_until_exact_reconciliation() {
+        let kernel = lane_kernel("builtin");
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let arguments = serde_json::json!({"action":"stop"});
+        let request = ExecutionRequest::new(
+            "trace",
+            "stop",
+            Action::new(
+                "stop",
+                ActionKind::Custom("lane_tool".into()),
+                "lane_tool",
+                arguments.clone(),
+            ),
+        );
+        let identity = kernel
+            .registry
+            .execution_context(&request, Some("stop-run"));
+        let stop = kernel
+            .acquire_tool_permit_for("lane_tool", &arguments, &budget)
+            .await
+            .unwrap();
+        stop.mark_started(&identity).unwrap();
+        drop(stop);
+        assert!(
+            kernel
+                .acquire_tool_permit_for(
+                    "lane_tool",
+                    &serde_json::json!({"action":"observe"}),
+                    &budget
+                )
+                .await
+                .is_ok()
+        );
+        for action in ["move", "stop"] {
+            assert!(
+                kernel
+                    .acquire_tool_permit_for(
+                        "lane_tool",
+                        &serde_json::json!({"action":action}),
+                        &budget
+                    )
+                    .await
+                    .is_err(),
+                "pending stop must block {action}"
+            );
+        }
+        let snapshot = kernel
+            .recovery_snapshot_for("lane_tool", &arguments)
+            .unwrap();
+        assert!(
+            kernel
+                .release_reconciled_resource("wrong-run", &request, &snapshot)
+                .is_err()
+        );
+        assert_eq!(
+            *kernel.physical_resources["test-device"]
+                .unresolved_safety
+                .lock()
+                .unwrap(),
+            Some(identity)
+        );
+        kernel
+            .release_reconciled_resource("stop-run", &request, &snapshot)
+            .unwrap();
+        let moving = kernel
+            .acquire_tool_permit_for("lane_tool", &serde_json::json!({"action":"move"}), &budget)
+            .await
+            .unwrap();
+        moving
+            .mark_started(
+                &ToolExecutionContext::new("trace", "move").with_run_id(Some("move-run".into())),
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn physical_stop_after_write_admission_blocks_write_start() {
+        let kernel = lane_kernel("builtin");
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let moving = kernel
+            .acquire_tool_permit_for("lane_tool", &serde_json::json!({"action":"move"}), &budget)
+            .await
+            .unwrap();
+        let stop = kernel
+            .acquire_tool_permit_for("lane_tool", &serde_json::json!({"action":"stop"}), &budget)
+            .await
+            .unwrap();
+        let identity =
+            ToolExecutionContext::new("trace", "stop").with_run_id(Some("stop-run".into()));
+        stop.mark_started(&identity).unwrap();
+        assert!(
+            moving
+                .mark_started(
+                    &ToolExecutionContext::new("trace", "move")
+                        .with_run_id(Some("move-run".into()))
+                )
+                .is_err()
+        );
+        assert!(
+            kernel.physical_resources["test-device"]
+                .unresolved
+                .lock()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            *kernel.physical_resources["test-device"]
+                .unresolved_safety
+                .lock()
+                .unwrap(),
+            Some(identity)
+        );
+    }
+
+    #[tokio::test]
+    async fn untrusted_physical_safety_declaration_is_refused() {
+        let kernel = lane_kernel("mcp:test");
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        assert!(
+            kernel
+                .acquire_tool_permit_for(
+                    "lane_tool",
+                    &serde_json::json!({"action":"stop"}),
+                    &budget
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_budget_still_refuses_physical_stop() {
+        let kernel = lane_kernel("builtin");
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        budget.restrict_to_read_only();
+        assert!(
+            kernel
+                .acquire_tool_permit_for(
+                    "lane_tool",
+                    &serde_json::json!({"action":"stop"}),
+                    &budget
+                )
+                .await
+                .is_err()
+        );
+    }
 
     struct EchoTool;
     struct ConfirmTool;
@@ -3211,7 +3631,7 @@ mod tests {
             .dispatch_confirmed(ExecutionRequest::new("trace", "goal", action))
             .await;
         assert_eq!(allowed.state, ExecutionState::Succeeded);
-        assert_eq!(allowed.output, "confirmed");
+        assert_eq!(allowed.output, claw_api::ToolOutput::text("confirmed"));
     }
 
     #[tokio::test]

@@ -485,7 +485,7 @@ fn make_openai_multi_turn_messages() -> Vec<Message> {
         },
         Message {
             role: Role::Assistant,
-            content: String::new(),
+            content: String::new().into(),
             name: None,
             tool_call_id: None,
             tool_calls: Some(vec![ToolCall {
@@ -525,7 +525,7 @@ fn make_openai_parallel_tool_calls_messages() -> Vec<Message> {
         },
         Message {
             role: Role::Assistant,
-            content: String::new(),
+            content: String::new().into(),
             name: None,
             tool_call_id: None,
             tool_calls: Some(vec![
@@ -721,7 +721,7 @@ fn test_message_with_tool_calls_serde_roundtrip() {
     let deserialized: Message = serde_json::from_str(&json).unwrap();
 
     assert_eq!(deserialized.role, Role::Assistant);
-    assert_eq!(deserialized.content, "I'll call a tool");
+    assert_eq!(deserialized.content, "I'll call a tool".into());
 
     let tool_calls = deserialized.tool_calls.as_ref().unwrap();
     assert_eq!(tool_calls.len(), 1);
@@ -746,7 +746,7 @@ fn test_tool_result_message_serde_roundtrip() {
     assert_eq!(deserialized.role, Role::Tool);
     assert_eq!(
         deserialized.content,
-        "{\"temp\":72,\"condition\":\"sunny\"}"
+        "{\"temp\":72,\"condition\":\"sunny\"}".into()
     );
     assert_eq!(
         deserialized.tool_call_id.as_deref(),
@@ -767,7 +767,7 @@ fn test_anthropic_tool_result_format_preserved() {
     let tool_msg = &messages[3];
     assert_eq!(tool_msg.role, Role::Tool);
     assert_eq!(tool_msg.tool_call_id.as_deref(), Some("toolu_weather"));
-    assert_eq!(tool_msg.content, "Sunny, 25°C");
+    assert_eq!(tool_msg.content, "Sunny, 25°C".into());
 }
 
 #[test]
@@ -799,7 +799,7 @@ fn test_multiple_tool_calls_in_single_response() {
 
     let msg = Message {
         role: Role::Assistant,
-        content: String::new(),
+        content: String::new().into(),
         name: None,
         tool_call_id: None,
         tool_calls: Some(tool_calls.clone()),

@@ -1,6 +1,7 @@
 #![cfg(feature = "sqlite")]
 
 use async_trait::async_trait;
+use claw_api::storage_budget::WalWriteScope;
 use claw_api::{Memory, MemoryCapacityStatus, MemoryEntry, MemoryMetadata, Result, SearchResult};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, Sqlite, SqliteConnection, SqlitePool};
@@ -371,10 +372,13 @@ pub async fn set_managed_journal_mode(
         WalDatabase::Graph => StorageClass::GraphWal,
     };
     let guard = limiter
-        .reserve(&[StorageDemand {
-            class: wal_class,
-            bytes: transaction_growth_bytes,
-        }])
+        .reserve_wal_write(
+            WalWriteScope::Independent,
+            &[StorageDemand {
+                class: wal_class,
+                bytes: transaction_growth_bytes,
+            }],
+        )
         .await?;
     let reservation = ManagedWalReservation::new(guard, database, None).await?;
     let mut owner = ManagedWalConnection::bind(pool, wal_vfs, reservation).await?;
@@ -493,16 +497,19 @@ pub async fn execute_managed_schema_transaction(
     };
     tokio::spawn(async move {
         let guard = limiter
-            .reserve(&[
-                StorageDemand {
-                    class: database_class,
-                    bytes: 1024 * 1024,
-                },
-                StorageDemand {
-                    class: wal_class,
-                    bytes: transaction_growth_bytes,
-                },
-            ])
+            .reserve_wal_write(
+                WalWriteScope::Independent,
+                &[
+                    StorageDemand {
+                        class: database_class,
+                        bytes: 1024 * 1024,
+                    },
+                    StorageDemand {
+                        class: wal_class,
+                        bytes: transaction_growth_bytes,
+                    },
+                ],
+            )
             .await?;
         let reservation = ManagedWalReservation::new(guard, database, None).await?;
         let mut owner = ManagedWalConnection::bind(pool, vfs, reservation).await?;
@@ -1383,6 +1390,75 @@ impl SqliteMemory {
         Ok(())
     }
 
+    async fn search_literal(
+        &self,
+        query: &str,
+        limit: usize,
+        reviewed_only: bool,
+    ) -> Result<Vec<SearchResult>> {
+        let pool = self.active_pool().await?;
+        let query = query
+            .split_whitespace()
+            .filter(|word| word.chars().any(char::is_alphanumeric))
+            .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, String, String, f64)> = sqlx::query_as(
+            r"
+            SELECT m.id, m.content, m.metadata, bm25(memories_fts) as rank
+            FROM memories_fts
+            JOIN memories m ON m.rowid = memories_fts.rowid
+            WHERE memories_fts MATCH ?
+              AND (? = 0 OR CASE WHEN json_valid(m.metadata) THEN
+                json_type(m.metadata, '$.tags') = 'array'
+                AND NOT EXISTS (
+                  SELECT 1 FROM json_each(m.metadata, '$.tags') AS tag
+                  WHERE tag.type != 'text'
+                     OR lower(tag.value) IN ('review_required', 'rejected_candidate')
+                )
+              ELSE 0 END)
+            ORDER BY rank
+            LIMIT ?
+            ",
+        )
+        .bind(&query)
+        .bind(reviewed_only)
+        .bind(i64::try_from(limit.min(MAX_SEARCH_RESULTS)).unwrap_or(i64::MAX))
+        .fetch_all(&pool)
+        .await
+        .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+
+        let mut results = Vec::with_capacity(rows.len());
+        for (id, content, metadata_json, rank) in rows {
+            let metadata = match serde_json::from_str::<MemoryMetadata>(&metadata_json) {
+                Ok(metadata) => metadata,
+                Err(_) if reviewed_only => {
+                    return Err(claw_api::ClawError::Memory(format!(
+                        "stored memory metadata is invalid: {id}"
+                    )));
+                }
+                Err(_) => continue,
+            };
+            // SQLite bm25 is negative; retain relevance before routing clamps the score.
+            let relevance = -rank;
+            #[allow(clippy::cast_possible_truncation)]
+            let score = (relevance / (1.0 + relevance)) as f32;
+            results.push(SearchResult {
+                entry: MemoryEntry {
+                    id,
+                    content,
+                    metadata,
+                    embedding: None,
+                },
+                score,
+            });
+        }
+        Ok(results)
+    }
+
     /// Close all pooled connections so the database can be replaced on Windows.
     pub async fn close(&self) {
         let _write_gate = self.write_gate.lock().await;
@@ -1556,7 +1632,9 @@ impl SqliteMemory {
         let max_entries = self.max_entries;
         tokio::spawn(async move {
             let _gate = gate;
-            let guard = limiter.reserve(&memory_write_demands(payload)).await?;
+            let guard = limiter
+                .reserve_wal_write(WalWriteScope::Independent, &memory_write_demands(payload))
+                .await?;
             let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, None).await?;
             let mut owner = ManagedWalConnection::bind(pool, vfs, reservation).await?;
             let outcome = async {
@@ -1661,7 +1739,7 @@ impl SqliteMemory {
         let importance = f64::from(metadata.importance);
         tokio::spawn(async move {
             let _gate = gate;
-            let guard = limiter.reserve(&memory_write_demands(payload)).await?;
+            let guard = limiter.reserve_wal_write(WalWriteScope::Independent, &memory_write_demands(payload)).await?;
             let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, None).await?;
             let mut owner = ManagedWalConnection::bind(pool, vfs, reservation).await?;
             let outcome = async {
@@ -1736,7 +1814,9 @@ impl SqliteMemory {
         tokio::spawn(async move {
             let _gate = gate;
             let base_demands = memory_write_demands(0);
-            let guard = limiter.reserve(&base_demands).await?;
+            let guard = limiter
+                .reserve_wal_write(WalWriteScope::Independent, &base_demands)
+                .await?;
             let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, None).await?;
             let mut owner = ManagedWalConnection::bind(pool, vfs, reservation).await?;
             let outcome = async {
@@ -1759,7 +1839,9 @@ impl SqliteMemory {
                         for (extra, initial) in extra_demands.iter_mut().zip(base_demands) {
                             extra.bytes = extra.bytes.saturating_sub(initial.bytes);
                         }
-                        let extra = limiter.reserve(&extra_demands).await?;
+                        let extra = limiter
+                            .reserve_wal_write(WalWriteScope::Independent, &extra_demands)
+                            .await?;
                         reservation.add(extra).await.map_err(|error| {
                             claw_api::ClawError::Execution(format!(
                                 "memory clear extra allocation remains unsettled: {error}"
@@ -1851,7 +1933,9 @@ impl SqliteMemory {
 
         tokio::spawn(async move {
             let _gate = gate;
-            let guard = limiter.reserve(&memory_write_demands(payload)).await?;
+            let guard = limiter
+                .reserve_wal_write(WalWriteScope::Independent, &memory_write_demands(payload))
+                .await?;
             let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, None).await?;
             let mut owner = ManagedWalConnection::bind(pool, vfs, reservation).await?;
             let outcome = async {
@@ -2142,7 +2226,12 @@ impl Memory for SqliteMemory {
                 let _gate = gate;
                 let _work = work;
                 let guard = limiter
-                    .reserve_request_write(&trace_id, &memory_write_demands(payload))
+                    .reserve_wal_write(
+                        WalWriteScope::Request {
+                            trace_id: trace_id.clone(),
+                        },
+                        &memory_write_demands(payload),
+                    )
                     .await?;
                 let reservation =
                     ManagedWalReservation::new(guard, WalDatabase::Memory, Some(&trace_id)).await?;
@@ -2216,41 +2305,11 @@ impl Memory for SqliteMemory {
     }
 
     async fn search(&self, query: String, limit: usize) -> Result<Vec<SearchResult>> {
-        let pool = self.active_pool().await?;
-        let rows: Vec<(String, String, String, f64)> = sqlx::query_as(
-            r"
-            SELECT m.id, m.content, m.metadata, bm25(memories_fts) as rank
-            FROM memories_fts
-            JOIN memories m ON m.rowid = memories_fts.rowid
-            WHERE memories_fts MATCH ?
-            ORDER BY rank
-            LIMIT ?
-            ",
-        )
-        .bind(&query)
-        .bind(i64::try_from(limit.min(MAX_SEARCH_RESULTS)).unwrap_or(i64::MAX))
-        .fetch_all(&pool)
-        .await
-        .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
+        self.search_literal(&query, limit, false).await
+    }
 
-        Ok(rows
-            .into_iter()
-            .filter_map(|(id, content, metadata_json, rank)| {
-                let metadata: MemoryMetadata = serde_json::from_str(&metadata_json).ok()?;
-
-                #[allow(clippy::cast_possible_truncation)]
-                let score = (1.0 / (1.0 + rank)) as f32;
-                Some(SearchResult {
-                    entry: MemoryEntry {
-                        id,
-                        content,
-                        metadata,
-                        embedding: None,
-                    },
-                    score,
-                })
-            })
-            .collect())
+    async fn recall(&self, query: String, limit: usize) -> Result<Vec<SearchResult>> {
+        self.search_literal(&query, limit, true).await
     }
 
     async fn get(&self, id: &str) -> Result<Option<MemoryEntry>> {
@@ -2965,6 +3024,199 @@ mod tests {
         SqliteMemory::new("sqlite::memory:")
             .await
             .expect("failed to create in-memory db")
+    }
+
+    #[tokio::test]
+    async fn search_treats_natural_language_as_literal_fts_data() {
+        let memory = setup_db().await;
+        let mut ids = Vec::new();
+        for content in [
+            "microduck battery ready",
+            "agent.observe fresh",
+            "alpha\"beta motor",
+            "alpha beta both",
+            "alpha OR gamma operator",
+            "NEAR alpha beta literal",
+            "metadata:title source",
+            "机器人 telemetry",
+            "battery unrelated",
+        ] {
+            ids.push(
+                memory
+                    .store(content.into(), test_metadata("literal-query"))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut failures = Vec::new();
+        for (query, indices) in [
+            ("microduck?", vec![0]),
+            ("agent.observe", vec![1]),
+            ("alpha\"beta", vec![2, 3, 5]),
+            ("alpha(beta)", vec![2, 3, 5]),
+            ("alpha OR gamma", vec![4]),
+            ("NEAR(alpha,beta)", vec![5]),
+            ("metadata:title", vec![6]),
+            ("机器人", vec![7]),
+            ("battery microduck", vec![0]),
+            ("alpha beta", vec![2, 3, 5]),
+            ("OR", vec![4]),
+            ("NEAR", vec![5]),
+            ("micro*", vec![]),
+            ("  \t ", vec![]),
+            ("!!!", vec![]),
+            ("\"()", vec![]),
+            ("*** .", vec![]),
+        ] {
+            let expected: std::collections::BTreeSet<_> = indices
+                .into_iter()
+                .map(|index| ids[index].clone())
+                .collect();
+            match memory.search(query.into(), 16).await {
+                Ok(found) => {
+                    let found: std::collections::BTreeSet<_> =
+                        found.into_iter().map(|row| row.entry.id).collect();
+                    if found != expected {
+                        failures.push(format!("{query:?}: expected {expected:?}, got {found:?}"));
+                    }
+                }
+                Err(error) => failures.push(format!("{query:?}: {error}")),
+            }
+        }
+        memory.close().await;
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn recall_filters_review_tags_before_limit_and_preserves_search() {
+        let memory = setup_db().await;
+        let mut denied = std::collections::BTreeSet::new();
+        for index in 0..8 {
+            let mut metadata = test_metadata("unreviewed");
+            metadata.tags = match index % 4 {
+                0 => vec!["review_required".into()],
+                1 => vec!["REJECTED_CANDIDATE".into()],
+                2 => vec!["approved_candidate".into(), "REVIEW_REQUIRED".into()],
+                _ => vec!["rejected_candidate".into()],
+            };
+            denied.insert(
+                memory
+                    .store("microduck ".repeat(8), metadata)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let fact = memory
+            .store(
+                "microduck battery historical fact".into(),
+                test_metadata("inspection"),
+            )
+            .await
+            .unwrap();
+        let search = memory.search("microduck".into(), 8).await.unwrap();
+        assert_eq!(search.len(), 8);
+        assert!(search.iter().all(|row| denied.contains(&row.entry.id)));
+        let recalled = memory.recall("microduck".into(), 8).await.unwrap();
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0].entry.id, fact);
+        assert!(
+            memory
+                .recall("microduck".into(), 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(memory.count().await.unwrap(), 9);
+        memory.close().await;
+    }
+
+    #[tokio::test]
+    async fn recall_keeps_invalid_metadata_closed_and_recovers_after_explicit_repair() {
+        let memory = setup_db().await;
+        let invalid = memory
+            .store("microduck ".repeat(8), test_metadata("corrupted"))
+            .await
+            .unwrap();
+        let fact = memory
+            .store(
+                "microduck battery historical fact".into(),
+                test_metadata("inspection"),
+            )
+            .await
+            .unwrap();
+        let pool = memory.active_pool().await.unwrap();
+        for metadata in [
+            "{not_json",
+            r#"{"source":"corrupted","timestamp":"2026-11-23T00:00:00Z","tags":[7],"importance":0.5}"#,
+        ] {
+            sqlx::query("UPDATE memories SET metadata = ? WHERE id = ?")
+                .bind(metadata)
+                .bind(&invalid)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let recalled = memory.recall("microduck".into(), 8).await.unwrap();
+            assert_eq!(recalled.len(), 1);
+            assert_eq!(recalled[0].entry.id, fact);
+        }
+        sqlx::query("UPDATE memories SET metadata = ? WHERE id = ?")
+            .bind(r#"{"source":"corrupted","timestamp":"invalid","tags":[],"importance":0.5}"#)
+            .bind(&invalid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(memory.recall("microduck".into(), 8).await,
+            Err(claw_api::ClawError::Memory(ref message)) if message.starts_with("stored memory metadata is invalid:")));
+        assert_eq!(memory.count().await.unwrap(), 2);
+        let mut repaired = test_metadata("explicit-repair");
+        repaired.tags = vec!["review_required".into()];
+        memory
+            .update(&invalid, "microduck ".repeat(8), repaired)
+            .await
+            .unwrap();
+        let recalled = memory.recall("microduck".into(), 8).await.unwrap();
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0].entry.id, fact);
+        assert_eq!(
+            memory.get(&invalid).await.unwrap().unwrap().metadata.source,
+            "explicit-repair"
+        );
+        memory.close().await;
+    }
+
+    #[tokio::test]
+    async fn search_scores_preserve_bm25_relevance_after_bounding() {
+        let memory = setup_db().await;
+        let strong = memory
+            .store("alpha alpha alpha".into(), test_metadata("strong"))
+            .await
+            .unwrap();
+        let weak = memory
+            .store(
+                format!("alpha {}", "unrelated ".repeat(25)),
+                test_metadata("weak"),
+            )
+            .await
+            .unwrap();
+        memory
+            .store("no matching keyword".into(), test_metadata("other"))
+            .await
+            .unwrap();
+        let found = memory.search("alpha".into(), 8).await.unwrap();
+        memory.close().await;
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].entry.id, strong);
+        assert_eq!(found[1].entry.id, weak);
+        assert!(
+            found
+                .iter()
+                .all(|row| row.score.is_finite() && (0.0..=1.0).contains(&row.score)),
+            "{found:?}"
+        );
+        assert!(
+            found[0].score.clamp(0.0, 1.0) > found[1].score.clamp(0.0, 1.0),
+            "bounded routing must retain the stronger FTS5 match: {found:?}"
+        );
     }
 
     #[tokio::test]

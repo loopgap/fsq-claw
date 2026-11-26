@@ -65,7 +65,7 @@ impl Compressor {
             return messages.to_vec();
         }
 
-        match self.config.strategy {
+        let compressed = match self.config.strategy {
             CompressionStrategy::Prune => self.prune(messages),
             CompressionStrategy::Compact => self.compact(messages),
             CompressionStrategy::Hybrid => {
@@ -78,99 +78,44 @@ impl Compressor {
                     self.compact(&pruned)
                 }
             }
+        };
+        if Self::estimate_tokens(&compressed) < total_tokens {
+            compressed
+        } else {
+            messages.to_vec()
         }
     }
 
     /// Prune old tool outputs and their associated `tool_calls` metadata
     fn prune(&self, messages: &[Message]) -> Vec<Message> {
-        let mut result = Vec::new();
-        let mut tool_output_count: usize = 0;
-
-        // Count tool outputs
-        for msg in messages {
-            if msg.role == claw_api::Role::Tool {
-                tool_output_count += 1;
-            }
-        }
-
-        // Collect pruned tool_call_ids (first pass)
-        let mut pruned_tool_call_ids = std::collections::HashSet::new();
-        {
-            let mut idx: usize = 0;
-            for msg in messages {
-                if msg.role == claw_api::Role::Tool {
-                    idx += 1;
-                    if idx <= tool_output_count.saturating_sub(self.config.preserve_recent_turns)
-                        && let Some(ref tcid) = msg.tool_call_id
-                    {
-                        pruned_tool_call_ids.insert(tcid.clone());
-                    }
-                }
-            }
-        }
-
-        // Second pass: build result with pruned tools and cleared tool_calls
-        let mut current_tool_output = 0;
-        for msg in messages {
-            if msg.role == claw_api::Role::Tool {
-                current_tool_output += 1;
-                // Only keep recent tool outputs
-                if current_tool_output
-                    > tool_output_count.saturating_sub(self.config.preserve_recent_turns)
-                {
-                    result.push(msg.clone());
+        let mut retained = vec![true; messages.len()];
+        let protected = claw_api::protected_message_indices(messages, 0);
+        let mut recent = self.config.preserve_recent_turns;
+        let mut index = messages.len();
+        while index > 0 {
+            let Some(group) = claw_api::atomic_message_group(messages, index - 1) else {
+                break;
+            };
+            let tools = messages[group.clone()]
+                .iter()
+                .filter(|message| message.role == claw_api::Role::Tool)
+                .count();
+            if tools != 0 {
+                if recent == 0 && group.clone().all(|index| !protected.contains(&index)) {
+                    retained[group.clone()].fill(false);
                 } else {
-                    // Replace with summary, clear tool_calls metadata
-                    result.push(Message {
-                        role: msg.role,
-                        content: "[Tool output pruned]".to_string(),
-                        name: msg.name.clone(),
-                        tool_call_id: msg.tool_call_id.clone(),
-                        tool_calls: None,
-                    });
+                    recent = recent.saturating_sub(1);
                 }
-            } else if msg.role == claw_api::Role::Assistant {
-                // Filter out pruned tool_calls from assistant messages
-                match &msg.tool_calls {
-                    Some(calls) if !calls.is_empty() => {
-                        let remaining: Vec<_> = calls
-                            .iter()
-                            .filter(|c| !pruned_tool_call_ids.contains(&c.id))
-                            .cloned()
-                            .collect();
-                        if remaining.is_empty() {
-                            // All tool_calls pruned → clear
-                            result.push(Message {
-                                role: msg.role,
-                                content: msg.content.clone(),
-                                name: msg.name.clone(),
-                                tool_call_id: msg.tool_call_id.clone(),
-                                tool_calls: None,
-                            });
-                        } else if remaining.len() < calls.len() {
-                            // Partial pruning → keep only non-pruned entries
-                            result.push(Message {
-                                role: msg.role,
-                                content: msg.content.clone(),
-                                name: msg.name.clone(),
-                                tool_call_id: msg.tool_call_id.clone(),
-                                tool_calls: Some(remaining),
-                            });
-                        } else {
-                            // No pruning needed
-                            result.push(msg.clone());
-                        }
-                    }
-                    _ => result.push(msg.clone()),
-                }
-            } else {
-                result.push(msg.clone());
             }
+            index = group.start;
         }
-
-        result
+        messages
+            .iter()
+            .zip(retained)
+            .filter(|(_, keep)| *keep)
+            .map(|(message, _)| message.clone())
+            .collect()
     }
-
     /// Compact conversation by summarizing
     fn compact(&self, messages: &[Message]) -> Vec<Message> {
         let mut result = Vec::new();
@@ -183,24 +128,36 @@ impl Compressor {
         }
 
         // Keep recent messages
-        let recent_count = self.config.preserve_recent_turns * 3; // user + assistant + tool
-        let start_idx = messages.len().saturating_sub(recent_count);
+        let recent_count = self.config.preserve_recent_turns.saturating_mul(3);
+        let proposed_start = messages.len().saturating_sub(recent_count);
+        let mut start_idx = claw_api::atomic_message_group(messages, proposed_start)
+            .map_or(proposed_start, |group| group.start);
+        if let Some(index) = claw_api::latest_user_message_index(messages) {
+            start_idx = start_idx.min(index);
+        }
+        if let Some(index) = messages.len().checked_sub(1)
+            && let Some(group) = claw_api::atomic_message_group(messages, index)
+        {
+            start_idx = start_idx.min(group.start);
+        }
 
         // Add summary of older messages
         if start_idx > 0 {
             let summary = Self::summarize_messages(&messages[..start_idx]);
             result.push(Message {
-                role: claw_api::Role::System,
-                content: summary,
-                name: None,
+                role: claw_api::Role::Assistant,
+                content: summary.into(),
+                name: Some("context_summary".into()),
                 tool_call_id: None,
                 tool_calls: None,
             });
         }
 
         // Add recent messages
-        for msg in &messages[start_idx..] {
-            result.push(msg.clone());
+        for (index, msg) in messages.iter().enumerate().skip(start_idx) {
+            if index != 0 || msg.role != claw_api::Role::System {
+                result.push(msg.clone());
+            }
         }
 
         result
@@ -331,7 +288,7 @@ impl Compressor {
             if !user_text.is_empty() {
                 user_text.push(' ');
             }
-            user_text.push_str(&message.content);
+            user_text.push_str(&message.content.text_projection());
         }
         let topics = Self::top_keywords(&user_text, 5);
 
@@ -344,7 +301,7 @@ impl Compressor {
             if !assistant_text.is_empty() {
                 assistant_text.push(' ');
             }
-            assistant_text.push_str(&message.content);
+            assistant_text.push_str(&message.content.text_projection());
         }
         let action_items = Self::extract_action_items(&assistant_text);
 
@@ -372,25 +329,11 @@ impl Compressor {
         parts.join(". ")
     }
 
-    /// Estimate token count (weighted approximation for ASCII/CJK)
+    /// Share the complete message estimate with runtime admission and diagnostics.
     fn estimate_tokens(messages: &[Message]) -> usize {
-        messages
-            .iter()
-            .map(|m| {
-                let weight: usize = m
-                    .content
-                    .chars()
-                    .map(|ch| {
-                        if ch.is_ascii() {
-                            1 // ASCII: ~4 chars per token
-                        } else {
-                            3 // CJK/非ASCII: ~1.3 chars per token
-                        }
-                    })
-                    .sum();
-                weight.div_ceil(4)
-            })
-            .sum()
+        messages.iter().fold(0_usize, |total, message| {
+            total.saturating_add(message.estimated_tokens())
+        })
     }
 
     /// Get compression stats
@@ -438,7 +381,7 @@ mod tests {
 
         messages.push(Message {
             role: claw_api::Role::System,
-            content: "You are a helpful assistant.".to_string(),
+            content: "You are a helpful assistant.".to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -447,7 +390,7 @@ mod tests {
         for i in 0..count {
             messages.push(Message {
                 role: claw_api::Role::User,
-                content: format!("User message {}", i),
+                content: format!("User message {}", i).into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
@@ -455,7 +398,7 @@ mod tests {
 
             messages.push(Message {
                 role: claw_api::Role::Assistant,
-                content: format!("Assistant response {}", i),
+                content: format!("Assistant response {}", i).into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
@@ -510,59 +453,39 @@ mod tests {
     fn test_estimate_tokens_chinese() {
         let msgs = vec![Message {
             role: claw_api::Role::User,
-            content: "你好世界".to_string(),
+            content: "你好世界".to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
         }];
         let tokens = Compressor::estimate_tokens(&msgs);
-        // 4 CJK chars → weight=12, (12+3)/4 = 3
-        assert!(
-            tokens >= 2,
-            "中文 '你好世界' token 估算应 >= 2, 实际: {tokens}"
-        );
-        assert!(
-            tokens <= 4,
-            "中文 '你好世界' token 估算应 <= 4, 实际: {tokens}"
-        );
+        assert_eq!(tokens, "你好世界".len() + 16);
     }
 
     #[test]
     fn test_estimate_tokens_english() {
         let msgs = vec![Message {
             role: claw_api::Role::User,
-            content: "hello world".to_string(),
+            content: "hello world".to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
         }];
         let tokens = Compressor::estimate_tokens(&msgs);
-        // 11 ASCII chars → weight=11, (11+3)/4 = 3
-        assert!(
-            tokens >= 2,
-            "英文 'hello world' token 估算应 >= 2, 实际: {tokens}"
-        );
-        assert!(
-            tokens <= 4,
-            "英文 'hello world' token 估算应 <= 4, 实际: {tokens}"
-        );
+        assert_eq!(tokens, "hello world".len() + 16);
     }
 
     #[test]
     fn test_estimate_tokens_mixed() {
         let msgs = vec![Message {
             role: claw_api::Role::User,
-            content: "hello 你好".to_string(),
+            content: "hello 你好".to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
         }];
         let tokens = Compressor::estimate_tokens(&msgs);
-        // 6 ASCII (hello ) + 2 CJK (你好) → weight=6+6=12, (12+3)/4 = 3
-        assert!(
-            tokens >= 2,
-            "混合 'hello 你好' token 估算应 >= 2, 实际: {tokens}"
-        );
+        assert_eq!(tokens, "hello 你好".len() + 16);
     }
 
     #[test]
@@ -570,21 +493,27 @@ mod tests {
         let messages = vec![
             Message {
                 role: claw_api::Role::User,
-                content: "How do I configure the database connection?".to_string(),
+                content: "How do I configure the database connection?"
+                    .to_string()
+                    .into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
             },
             Message {
                 role: claw_api::Role::Assistant,
-                content: "You should configure the database connection in config.toml".to_string(),
+                content: "You should configure the database connection in config.toml"
+                    .to_string()
+                    .into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
             },
             Message {
                 role: claw_api::Role::User,
-                content: "The database connection is failing with timeout errors".to_string(),
+                content: "The database connection is failing with timeout errors"
+                    .to_string()
+                    .into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
@@ -610,7 +539,7 @@ mod tests {
         let messages = vec![
             Message {
                 role: claw_api::Role::User,
-                content: "What should we do next?".to_string(),
+                content: "What should we do next?".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
@@ -618,7 +547,8 @@ mod tests {
             Message {
                 role: claw_api::Role::Assistant,
                 content: "We need to implement the authentication module. Then fix the login bug."
-                    .to_string(),
+                    .to_string()
+                    .into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
@@ -702,14 +632,14 @@ mod tests {
             // 第1轮: assistant 发出 tool_call, tool 返回结果
             Message {
                 role: claw_api::Role::User,
-                content: "Search for something".to_string(),
+                content: "Search for something".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
             },
             Message {
                 role: claw_api::Role::Assistant,
-                content: "I'll search for that".to_string(),
+                content: "I'll search for that".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![claw_api::ToolCall {
@@ -722,7 +652,7 @@ mod tests {
             },
             Message {
                 role: claw_api::Role::Tool,
-                content: "search result from call_1".to_string(),
+                content: "search result from call_1".to_string().into(),
                 name: Some("grep".to_string()),
                 tool_call_id: Some("call_1".to_string()),
                 tool_calls: None,
@@ -730,14 +660,14 @@ mod tests {
             // 第2轮: 同样结构 (recent)
             Message {
                 role: claw_api::Role::User,
-                content: "Search again".to_string(),
+                content: "Search again".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
             },
             Message {
                 role: claw_api::Role::Assistant,
-                content: "I'll search again".to_string(),
+                content: "I'll search again".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![claw_api::ToolCall {
@@ -750,7 +680,7 @@ mod tests {
             },
             Message {
                 role: claw_api::Role::Tool,
-                content: "search result from call_2".to_string(),
+                content: "search result from call_2".to_string().into(),
                 name: Some("grep".to_string()),
                 tool_call_id: Some("call_2".to_string()),
                 tool_calls: None,
@@ -759,34 +689,17 @@ mod tests {
 
         let compressed = compressor.prune(&messages);
 
-        // 第1轮的 tool 消息应被修剪
-        let first_tool = compressed
-            .iter()
-            .find(|m| {
-                m.role == claw_api::Role::Tool && m.tool_call_id == Some("call_1".to_string())
-            })
-            .unwrap();
-        assert_eq!(first_tool.content, "[Tool output pruned]");
         assert!(
-            first_tool.tool_calls.is_none(),
-            "被修剪的 tool 消息应清除 tool_calls"
+            !compressed
+                .iter()
+                .any(|message| message.tool_call_id.as_deref() == Some("call_1"))
         );
-
-        // 第1轮的 assistant 消息应清除 tool_calls（因为对应的 tool 已被修剪）
-        let first_assistant = compressed
-            .iter()
-            .find(|m| m.role == claw_api::Role::Assistant && m.content == "I'll search for that")
-            .unwrap();
-        assert!(
-            first_assistant.tool_calls.is_none(),
-            "被修剪 tool 对应的 assistant 消息应清除 tool_calls: {:?}",
-            first_assistant.tool_calls
-        );
-        assert_eq!(
-            first_assistant.content, "I'll search for that",
-            "应保留 assistant 消息内容"
-        );
-
+        assert!(!compressed.iter().any(|message| {
+            message
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.iter().any(|call| call.id == "call_1"))
+        }));
         // 第2轮的 tool 消息应保留 (recent)
         let second_tool = compressed
             .iter()
@@ -794,12 +707,18 @@ mod tests {
                 m.role == claw_api::Role::Tool && m.tool_call_id == Some("call_2".to_string())
             })
             .unwrap();
-        assert_eq!(second_tool.content, "search result from call_2");
+        assert_eq!(
+            second_tool.content.text_projection(),
+            "search result from call_2"
+        );
 
         // 第2轮的 assistant 消息应保留 tool_calls
         let second_assistant = compressed
             .iter()
-            .find(|m| m.role == claw_api::Role::Assistant && m.content == "I'll search again")
+            .find(|m| {
+                m.role == claw_api::Role::Assistant
+                    && m.content.text_projection() == "I'll search again"
+            })
             .unwrap();
         assert!(
             second_assistant.tool_calls.is_some(),
@@ -821,14 +740,14 @@ mod tests {
         let messages = vec![
             Message {
                 role: claw_api::Role::User,
-                content: "Do two things".to_string(),
+                content: "Do two things".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
             },
             Message {
                 role: claw_api::Role::Assistant,
-                content: "I'll do both".to_string(),
+                content: "I'll do both".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![
@@ -850,14 +769,14 @@ mod tests {
             },
             Message {
                 role: claw_api::Role::Tool,
-                content: "result A".to_string(),
+                content: "result A".to_string().into(),
                 name: Some("tool_a".to_string()),
                 tool_call_id: Some("call_a".to_string()),
                 tool_calls: None,
             },
             Message {
                 role: claw_api::Role::Tool,
-                content: "result B".to_string(),
+                content: "result B".to_string().into(),
                 name: Some("tool_b".to_string()),
                 tool_call_id: Some("call_b".to_string()),
                 tool_calls: None,
@@ -865,14 +784,14 @@ mod tests {
             // recent 轮次
             Message {
                 role: claw_api::Role::User,
-                content: "Continue".to_string(),
+                content: "Continue".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
             },
             Message {
                 role: claw_api::Role::Assistant,
-                content: "Done".to_string(),
+                content: "Done".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
@@ -881,23 +800,28 @@ mod tests {
 
         let compressed = compressor.prune(&messages);
 
-        // call_a 被修剪，call_b 被保留 → assistant 的 tool_calls 应只包含 call_b
         let assistant = compressed
             .iter()
-            .find(|m| m.role == claw_api::Role::Assistant && m.content == "I'll do both")
+            .find(|message| {
+                message.role == claw_api::Role::Assistant
+                    && message.content.text_projection() == "I'll do both"
+            })
             .unwrap();
-        let calls = assistant
-            .tool_calls
-            .as_ref()
-            .expect("部分 tool_calls 未被修剪时应保留 assistant 的 tool_calls");
-        assert_eq!(calls.len(), 1, "应只保留未被修剪的 tool_call");
-        assert_eq!(calls[0].id, "call_b", "保留的应为 call_b");
-        assert!(
-            !calls.iter().any(|c| c.id == "call_a"),
-            "被修剪的 call_a 不应保留"
+        let calls = assistant.tool_calls.as_ref().unwrap();
+        assert_eq!(
+            calls.len(),
+            2,
+            "the newest multi-tool group must remain complete"
         );
+        for id in ["call_a", "call_b"] {
+            assert!(calls.iter().any(|call| call.id == id));
+            assert!(
+                compressed
+                    .iter()
+                    .any(|message| message.tool_call_id.as_deref() == Some(id))
+            );
+        }
     }
-
     #[test]
     fn test_compact_with_semantic_summary() {
         let config = CompressionConfig {
@@ -910,7 +834,7 @@ mod tests {
 
         let mut messages = vec![Message {
             role: claw_api::Role::System,
-            content: "You are helpful".to_string(),
+            content: "You are helpful".to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -920,14 +844,14 @@ mod tests {
         for i in 0..5 {
             messages.push(Message {
                 role: claw_api::Role::User,
-                content: format!("Help me fix the database connection issue number {}", i),
+                content: format!("Help me fix the database connection issue number {}", i).into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
             });
             messages.push(Message {
                 role: claw_api::Role::Assistant,
-                content: format!("We need to implement a fix for connection issue {}", i),
+                content: format!("We need to implement a fix for connection issue {}", i).into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
@@ -938,11 +862,15 @@ mod tests {
 
         // 应有摘要消息
         let summary_msg = compressed.iter().find(|m| {
-            m.role == claw_api::Role::System && m.content.contains("Previous conversation summary")
+            m.role == claw_api::Role::Assistant
+                && m.name.as_deref() == Some("context_summary")
+                && m.content
+                    .text_projection()
+                    .contains("Previous conversation summary")
         });
         assert!(summary_msg.is_some(), "应生成摘要消息");
 
-        let summary = &summary_msg.unwrap().content;
+        let summary = summary_msg.unwrap().content.text_projection();
         // 摘要应包含主题
         assert!(
             summary.contains("database") || summary.contains("connection"),
@@ -955,5 +883,165 @@ mod tests {
                 || summary.contains("fix"),
             "摘要应包含行动项: {summary}"
         );
+    }
+}
+
+#[cfg(test)]
+mod closure_contract_tests {
+    use super::{CompressionConfig, CompressionStrategy, Compressor};
+    use claw_api::{ContentPart, FunctionCall, Message, MessageContent, Role, ToolCall};
+
+    fn text(role: Role, content: &str) -> Message {
+        Message {
+            role,
+            content: content.into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }
+    }
+
+    fn invocation(call_id: &str) -> ToolCall {
+        ToolCall {
+            id: call_id.into(),
+            function: FunctionCall {
+                name: "robot.observe".into(),
+                arguments: serde_json::json!({"description": "x".repeat(2048)}).to_string(),
+            },
+        }
+    }
+
+    fn call() -> Message {
+        Message {
+            role: Role::Assistant,
+            content: "".into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![invocation("inspection")]),
+        }
+    }
+
+    fn output(call_id: &str) -> Message {
+        Message {
+            role: Role::Tool,
+            content: "observation".into(),
+            name: Some("robot.observe".into()),
+            tool_call_id: Some(call_id.into()),
+            tool_calls: None,
+        }
+    }
+
+    #[test]
+    fn compression_statistics_count_metadata_even_without_assistant_text() {
+        let compressor = Compressor::new(CompressionConfig::default());
+        let stats = compressor.stats(&[call()], &[]);
+        assert!(stats.original_tokens >= 2048);
+        assert_eq!(stats.compressed_tokens, 0);
+    }
+
+    #[test]
+    fn compression_statistics_include_persistent_user_image_parts() {
+        let image = Message {
+            role: Role::User,
+            content: MessageContent::User {
+                text: "look".into(),
+                parts: vec![ContentPart::ImageBase64 {
+                    media_type: "image/png".into(),
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==".into(),
+                    detail: None,
+                }],
+            },
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        };
+        let compressor = Compressor::new(CompressionConfig::default());
+        assert!(compressor.stats(&[image], &[]).original_tokens >= 1024);
+    }
+
+    #[test]
+    fn metadata_budget_pressure_triggers_pruning_of_an_old_tool_group() {
+        let latest_user = text(Role::User, "report status");
+        let messages = vec![
+            text(Role::User, "old inspection"),
+            call(),
+            output("inspection"),
+            latest_user.clone(),
+            text(Role::Assistant, "ready"),
+        ];
+        let compressor = Compressor::new(CompressionConfig {
+            max_tokens: 256,
+            target_tokens: 128,
+            strategy: CompressionStrategy::Prune,
+            preserve_recent_turns: 0,
+        });
+        let compressed = compressor.compress(&messages);
+        assert!(compressed.len() < messages.len());
+        assert!(compressed.contains(&latest_user));
+        assert!(
+            !compressed
+                .iter()
+                .any(|message| message.tool_calls.is_some())
+        );
+        assert!(!compressed.iter().any(|message| message.role == Role::Tool));
+    }
+
+    #[test]
+    fn compaction_keeps_the_latest_user_before_a_long_atomic_tool_group() {
+        let latest_user = text(Role::User, "inspect the doorway");
+        let mut action = call();
+        action.tool_calls = Some(
+            (0..4)
+                .map(|index| invocation(&format!("inspection-{index}")))
+                .collect(),
+        );
+        let mut messages = vec![
+            text(Role::System, "trusted instruction"),
+            text(Role::User, "old request"),
+            text(Role::Assistant, "old answer"),
+            latest_user.clone(),
+            action,
+        ];
+        messages.extend((0..4).map(|index| output(&format!("inspection-{index}"))));
+        let compressor = Compressor::new(CompressionConfig {
+            max_tokens: 1,
+            target_tokens: 1,
+            strategy: CompressionStrategy::Compact,
+            preserve_recent_turns: 1,
+        });
+        let compressed = compressor.compress(&messages);
+        let user_index = compressed
+            .iter()
+            .position(|message| message == &latest_user)
+            .unwrap();
+        let call_index = compressed
+            .iter()
+            .position(|message| message.tool_calls.is_some())
+            .unwrap();
+        assert!(user_index < call_index);
+        assert_eq!(
+            compressed
+                .iter()
+                .filter(|message| message.role == Role::Tool)
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn compaction_without_actual_token_savings_keeps_the_original_conversation() {
+        let messages = vec![
+            text(Role::User, "hi"),
+            text(Role::Assistant, "ok"),
+            text(Role::User, "inspect"),
+            text(Role::Assistant, "ready"),
+        ];
+        let compressor = Compressor::new(CompressionConfig {
+            max_tokens: 1,
+            target_tokens: 1,
+            strategy: CompressionStrategy::Compact,
+            preserve_recent_turns: 1,
+        });
+        assert_eq!(compressor.compress(&messages), messages);
     }
 }

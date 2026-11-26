@@ -758,7 +758,6 @@ index 0000000..b25b500
 +    robot: Arc<RobotState>,
 +    intents: Arc<Intents>,
 +) -> std::io::Result<()> {
-+    let mut frames = robot.state_tx.subscribe();
 +    let result = async {
 +        while let Some(bytes) = line(&mut stream).await? {
 +            let request: Value = match serde_json::from_slice(&bytes) {
@@ -775,6 +774,7 @@ index 0000000..b25b500
 +            let response = if method == "agent.control" {
 +                ok(id, intents.agent.control())
 +            } else if method == "agent.observe" {
++                let mut frames = robot.state_tx.subscribe();
 +                match tokio::time::timeout(Duration::from_millis(MAX_AGE_MS), frames.recv()).await {
 +                    Ok(Ok(frame)) if frame.t_ns > 0 && now_ms().checked_sub(frame.t_ns / 1_000_000).is_some_and(|age| age <= MAX_AGE_MS) => {
 +                        match intents.agent.state.try_lock() {

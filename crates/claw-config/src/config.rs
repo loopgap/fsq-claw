@@ -111,6 +111,9 @@ pub struct AgentConfig {
     /// Enable streaming responses
     #[serde(default = "default_true")]
     pub stream: bool,
+    /// Skill catalog projection for later runtime leases.
+    #[serde(default)]
+    pub skill_guidance: claw_api::skill::SkillGuidance,
 }
 
 /// Providers configuration
@@ -388,6 +391,8 @@ pub struct AgentConfigPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_guidance: Option<claw_api::skill::SkillGuidance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frequency_penalty: Option<f32>,
@@ -520,6 +525,9 @@ impl ConfigPatch {
             }
             if let Some(stream) = agent.stream {
                 config.agent.stream = stream;
+            }
+            if let Some(guidance) = agent.skill_guidance {
+                config.agent.skill_guidance = guidance;
             }
             if let Some(top_p) = agent.top_p {
                 config.agent.top_p = top_p;
@@ -1395,6 +1403,7 @@ impl Default for Config {
                 max_retries: 3,
                 max_concurrent_runs: 4,
                 stream: true,
+                skill_guidance: claw_api::skill::SkillGuidance::Structured,
             },
             providers: ProvidersConfig {
                 anthropic: Some(ProviderConfig {
@@ -1470,6 +1479,7 @@ impl Config {
                 max_retries: 1,
                 max_concurrent_runs: 1,
                 stream: true,
+                skill_guidance: claw_api::skill::SkillGuidance::Structured,
             },
             providers: ProvidersConfig {
                 anthropic: None,
@@ -1536,6 +1546,33 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skill_guidance_defaults_roundtrips_and_sparse_patch_preserves_other_settings() {
+        use claw_api::skill::SkillGuidance;
+        let mut config = Config::default();
+        assert_eq!(config.agent.skill_guidance, SkillGuidance::Structured);
+        assert_eq!(
+            Config::embedded_default().agent.skill_guidance,
+            SkillGuidance::Structured
+        );
+        let original_model = config.agent.model.clone();
+        let patch: super::ConfigPatch =
+            toml::from_str("[agent]\nskill_guidance = 'concise'").unwrap();
+        patch.apply_to(&mut config).unwrap();
+        assert_eq!(config.agent.model, original_model);
+        assert_eq!(config.agent.skill_guidance, SkillGuidance::Concise);
+        let encoded = toml::to_string(&config).unwrap();
+        assert_eq!(
+            toml::from_str::<Config>(&encoded)
+                .unwrap()
+                .agent
+                .skill_guidance,
+            SkillGuidance::Concise
+        );
+        assert!(
+            toml::from_str::<super::ConfigPatch>("[agent]\nskill_guidance = 'unknown'").is_err()
+        );
+    }
     use super::*;
     use std::path::PathBuf;
 

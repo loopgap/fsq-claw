@@ -1,0 +1,15 @@
+# 与 docker/verify.Dockerfile 配套的 context 白名单（BuildKit 特性：
+# <Dockerfile 名>.dockerignore 就近生效，context 仍是仓库根）。
+# 仅允许自证脚本、部署工具链与 GUI 锁定安装输入，避免把 target/、
+# node_modules/、.git/ 和用户数据送进构建上下文。
+*
+!integrations/
+!integrations/microduck/
+!integrations/microduck/test_mujoco4.py
+!docker/
+!docker/deploy-toolchain.sh
+!docker/test-deploy-toolchain.sh
+!crates/
+!crates/claw-gui/
+!crates/claw-gui/package.json
+!crates/claw-gui/package-lock.json

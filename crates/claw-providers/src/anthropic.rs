@@ -378,107 +378,102 @@ impl AnthropicProvider {
         messages: &[claw_api::Message],
         input_parts: Option<&std::sync::Arc<Vec<claw_api::ContentPart>>>,
     ) -> Result<(Vec<AnthropicMessage>, Option<String>)> {
-        let mut system_parts: Vec<String> = Vec::new();
-        let mut anthropic_messages: Vec<AnthropicMessage> = Vec::new();
-        let last_user = messages
-            .iter()
-            .rposition(|message| message.role == claw_api::Role::User);
-
-        for (index, m) in messages.iter().enumerate() {
-            match m.role {
-                // System 消息: 提取到 system parameter，不放入 messages 数组
+        let projected = claw_api::ProviderMessage::project(
+            messages,
+            input_parts.map(|parts| parts.as_slice()),
+        )?;
+        let mut system = Vec::new();
+        let mut output = Vec::new();
+        for projection in projected {
+            let message = projection.message;
+            match message.role {
                 claw_api::Role::System => {
-                    system_parts.push(m.content.clone());
+                    system.push(message.content.text_projection().into_owned())
                 }
-                // User 消息: 保持不变
-                claw_api::Role::User => {
-                    let content = if Some(index) == last_user {
-                        if let Some(parts) = input_parts.filter(|parts| !parts.is_empty()) {
-                            let effective = claw_api::ContentPart::effective_for_user_message(
-                                &m.content, parts,
-                            )
-                            .map_err(ClawError::Config)?;
-                            serde_json::Value::Array(
-                                effective.iter().map(Self::convert_content_part).collect(),
-                            )
-                        } else {
-                            serde_json::Value::String(m.content.clone())
-                        }
-                    } else {
-                        serde_json::Value::String(m.content.clone())
-                    };
-                    anthropic_messages.push(AnthropicMessage {
-                        role: "user".to_string(),
-                        content,
-                    });
-                }
-                // Assistant 消息: 保持不变
+                claw_api::Role::User => output.push(AnthropicMessage {
+                    role: "user".into(),
+                    content: match projection.user_parts.as_ref() {
+                        Some(parts) => serde_json::Value::Array(
+                            parts
+                                .iter()
+                                .map(Self::convert_content_part)
+                                .collect::<Result<Vec<_>>>()?,
+                        ),
+                        None => serde_json::Value::String(
+                            message.content.text_projection().into_owned(),
+                        ),
+                    },
+                }),
                 claw_api::Role::Assistant => {
-                    let content = if let Some(tool_calls) = &m.tool_calls {
+                    let content = if let Some(calls) = &message.tool_calls {
+                        let text = message.content.text_projection();
                         let mut blocks = Vec::new();
-                        if !m.content.is_empty() {
-                            blocks.push(serde_json::json!({
-                                "type": "text",
-                                "text": m.content,
-                            }));
+                        if !text.is_empty() {
+                            blocks.push(serde_json::json!({"type":"text","text":text}));
                         }
-                        for tool_call in tool_calls {
-                            let input = serde_json::from_str::<serde_json::Value>(
-                                &tool_call.function.arguments,
+                        for call in calls {
+                            let arguments: serde_json::Value = serde_json::from_str(
+                                &call.function.arguments,
                             )
                             .map_err(|error| {
                                 ClawError::Serialization(format!(
-                                    "invalid Anthropic tool arguments for '{}': {error}",
-                                    tool_call.function.name
+                                    "invalid Anthropic tool arguments: {error}"
                                 ))
                             })?;
-                            blocks.push(serde_json::json!({
-                                "type": "tool_use",
-                                "id": tool_call.id,
-                                "name": tool_call.function.name,
-                                "input": input,
-                            }));
+                            blocks.push(serde_json::json!({"type":"tool_use","id":call.id,"name":call.function.name,"input":arguments}));
                         }
                         serde_json::Value::Array(blocks)
                     } else {
-                        serde_json::Value::String(m.content.clone())
+                        serde_json::Value::String(message.content.text_projection().into_owned())
                     };
-                    anthropic_messages.push(AnthropicMessage {
-                        role: "assistant".to_string(),
+                    output.push(AnthropicMessage {
+                        role: "assistant".into(),
                         content,
                     });
                 }
-                // Tool 消息: 转为 tool_result content block
                 claw_api::Role::Tool => {
-                    let tool_use_id = m.tool_call_id.as_deref().ok_or_else(|| {
+                    let call_id = message.tool_call_id.as_deref().ok_or_else(|| {
                         ClawError::Serialization(
                             "Anthropic tool result is missing its tool_call_id".into(),
                         )
                     })?;
-                    let content_block = serde_json::json!([{
-                        "type": "tool_result",
-                        "tool_use_id": tool_use_id,
-                        "content": m.content
-                    }]);
-                    anthropic_messages.push(AnthropicMessage {
-                        role: "user".to_string(),
-                        content: content_block,
+                    let parts = projection.tool_parts()?;
+                    let content = if parts.iter().any(|part| {
+                        matches!(
+                            part,
+                            claw_api::ContentPart::ImageBase64 { .. }
+                                | claw_api::ContentPart::ImageUrl { .. }
+                        )
+                    }) {
+                        serde_json::Value::Array(
+                            parts
+                                .iter()
+                                .map(Self::convert_content_part)
+                                .collect::<Result<Vec<_>>>()?,
+                        )
+                    } else {
+                        serde_json::Value::String(message.content.text_projection().into_owned())
+                    };
+                    let mut block = serde_json::json!({"type":"tool_result","tool_use_id":call_id,"content":content});
+                    if projection.tool_is_error() {
+                        block["is_error"] = true.into();
+                    }
+                    output.push(AnthropicMessage {
+                        role: "user".into(),
+                        content: serde_json::json!([block]),
                     });
                 }
             }
         }
-
-        let system = if system_parts.is_empty() {
-            None
-        } else {
-            Some(system_parts.join("\n\n"))
-        };
-
-        Ok((anthropic_messages, system))
+        Ok((output, (!system.is_empty()).then(|| system.join("\n\n"))))
     }
-
-    fn convert_content_part(part: &claw_api::ContentPart) -> serde_json::Value {
-        match part {
+    fn convert_content_part(part: &claw_api::ContentPart) -> Result<serde_json::Value> {
+        Ok(match part {
+            claw_api::ContentPart::ImageRef { .. } => {
+                return Err(ClawError::Context(
+                    "provider image reference has not been hydrated".into(),
+                ));
+            }
             claw_api::ContentPart::Text { text } => serde_json::json!({
                 "type": "text",
                 "text": text,
@@ -504,7 +499,7 @@ impl AnthropicProvider {
                     "data": data,
                 }
             }),
-        }
+        })
     }
 
     fn convert_tools(
@@ -798,6 +793,42 @@ impl Provider for AnthropicProvider {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_tool_results_preserve_media_order_and_error_flag() {
+        let messages = vec![claw_api::Message {
+            role: claw_api::Role::Tool,
+            name: Some("observe".into()),
+            tool_calls: None,
+            tool_call_id: Some("camera-call".into()),
+            content: claw_api::ToolOutput {
+                is_error: true,
+                content: vec![
+                    claw_api::ToolContent::Text {
+                        text: "before image".into(),
+                    },
+                    claw_api::ToolContent::Binary {
+                        mime_type: "image/png".into(),
+                        data: vec![1, 2],
+                    },
+                    claw_api::ToolContent::Text {
+                        text: "after image".into(),
+                    },
+                ],
+            }
+            .into(),
+        }];
+        let (projected, _) = super::AnthropicProvider::convert_messages(&messages, None).unwrap();
+        let result = &projected[0].content[0];
+        assert_eq!(result["tool_use_id"], "camera-call");
+        assert_eq!(result["is_error"], true);
+        assert_eq!(result["content"][0]["text"], "before image");
+        assert_eq!(result["content"][1]["source"]["data"], "AQI=");
+        assert_eq!(result["content"][2]["text"], "after image");
+        assert!(matches!(
+            messages[0].content,
+            claw_api::MessageContent::Tool(_)
+        ));
+    }
     use super::*;
     use claw_api::{Message, Role};
     use wiremock::matchers::{body_partial_json, method, path};

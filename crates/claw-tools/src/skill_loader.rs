@@ -5,7 +5,9 @@
 //! the explicitly allowed catalog tools, so no tool surface is fabricated here
 //! for a template that has no compiled implementation.
 
-use claw_api::{SkillContract, SkillError, SkillTemplate, ToolCompletionEvidence};
+use claw_api::{
+    SkillArgument, SkillContract, SkillError, SkillExecution, SkillTemplate, ToolCompletionEvidence,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -41,6 +43,8 @@ struct SkillFrontmatter {
     require_confirmation: bool,
     #[serde(default)]
     contract: Option<SkillContract>,
+    #[serde(default)]
+    execution: Option<SkillExecution>,
 }
 
 fn default_template_schema() -> Value {
@@ -53,6 +57,17 @@ fn default_template_schema() -> Value {
 /// whether that source is required at runtime assembly time.
 pub fn load_skill_templates_from_dir(dir: &Path) -> SkillLoadReport {
     let mut report = SkillLoadReport::default();
+    // A host may select one skill directory instead of exposing its siblings.
+    if dir.join("SKILL.md").is_file() {
+        match load_skill_template_from_dir(dir) {
+            Ok(template) => report.templates.push(template),
+            Err(error) => report.diagnostics.push(SkillDiagnostic {
+                source: dir.to_path_buf(),
+                message: error.to_string(),
+            }),
+        }
+        return report;
+    }
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) => {
@@ -92,34 +107,15 @@ pub fn load_skill_templates_from_dir(dir: &Path) -> SkillLoadReport {
 /// Load one data-only workflow template from `SKILL.md`.
 pub fn load_skill_template_from_dir(dir: &Path) -> Result<SkillTemplate, SkillError> {
     let source = dir.join("SKILL.md");
-    let content = std::fs::read_to_string(&source).map_err(SkillError::Io)?;
+    let content = read_skill_source(&source)?;
     let (frontmatter, prompt) = split_frontmatter(&content)?;
     let parsed: SkillFrontmatter = serde_yaml_ng::from_str(frontmatter)
         .map_err(|error| SkillError::Parse(format!("invalid SKILL.md frontmatter: {error}")))?;
-    validate_skill_id(&parsed.name)?;
-    validate_input_schema(&parsed.input_schema)?;
-    for tool in &parsed.allowed_tools {
-        if tool.trim().is_empty() {
-            return Err(SkillError::Parse(
-                "allowed_tools cannot contain an empty name".to_string(),
-            ));
-        }
-    }
-    for capability in &parsed.required_capabilities {
-        if capability.trim().is_empty() {
-            return Err(SkillError::Parse(
-                "required_capabilities cannot contain an empty capability".to_string(),
-            ));
-        }
-    }
-    if let Some(contract) = &parsed.contract {
-        validate_skill_contract(contract)?;
-    }
 
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
     let fingerprint = format!("{:x}", hasher.finalize());
-    Ok(SkillTemplate {
+    let template = SkillTemplate {
         id: parsed.name,
         description: parsed.description,
         prompt: prompt.trim().to_string(),
@@ -128,9 +124,94 @@ pub fn load_skill_template_from_dir(dir: &Path) -> Result<SkillTemplate, SkillEr
         required_capabilities: parsed.required_capabilities,
         require_confirmation: parsed.require_confirmation,
         contract: parsed.contract,
+        execution: parsed.execution,
         source,
         fingerprint,
-    })
+    };
+    validate_skill_template(&template)?;
+    Ok(template)
+}
+
+/// Read one bounded UTF-8 skill source before parsing or retaining it.
+///
+/// # Errors
+/// Returns an error for I/O, invalid text or a source exceeding 256 KiB.
+pub fn read_skill_source(path: &Path) -> Result<String, SkillError> {
+    use std::io::Read;
+    const LIMIT: usize = 256 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(SkillError::Io)?
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(SkillError::Io)?;
+    if bytes.len() > LIMIT {
+        return Err(SkillError::Parse("skill source exceeds 256 KiB".into()));
+    }
+    String::from_utf8(bytes).map_err(|error| SkillError::Parse(error.to_string()))
+}
+
+/// Validate the same fixed execution contract for SKILL.md and migrated SOP sources.
+///
+/// # Errors
+/// Rejects invalid schemas, unavailable bindings and non-leaf execution steps.
+pub fn validate_skill_template(template: &SkillTemplate) -> Result<(), SkillError> {
+    validate_skill_id(&template.id)?;
+    validate_input_schema(&template.input_schema)?;
+    for tool in &template.allowed_tools {
+        if tool.trim().is_empty() {
+            return Err(SkillError::Parse(
+                "allowed_tools cannot contain an empty name".to_string(),
+            ));
+        }
+    }
+    for capability in &template.required_capabilities {
+        if capability.trim().is_empty() {
+            return Err(SkillError::Parse(
+                "required_capabilities cannot contain an empty capability".to_string(),
+            ));
+        }
+    }
+    if let Some(contract) = &template.contract {
+        validate_skill_contract(contract)?;
+    }
+    if let Some(execution) = &template.execution {
+        if execution.steps.is_empty() {
+            return Err(SkillError::Parse("executable skill must have steps".into()));
+        }
+        for (index, step) in execution.steps.iter().enumerate() {
+            if step.action == "skill_run" || !template.allowed_tools.contains(&step.action) {
+                return Err(SkillError::Parse(format!(
+                    "step {index} must name an allowed leaf tool"
+                )));
+            }
+            for binding in step.args.values() {
+                match binding {
+                    SkillArgument::Input { name }
+                        if template
+                            .input_schema
+                            .get("properties")
+                            .and_then(|properties| properties.get(name))
+                            .is_none() =>
+                    {
+                        return Err(SkillError::Parse(format!(
+                            "step {index} references undeclared input '{name}'"
+                        )));
+                    }
+                    SkillArgument::StepField { step, pointer }
+                        if *step >= index || !pointer.starts_with('/') =>
+                    {
+                        return Err(SkillError::Parse(format!(
+                            "step {index} must reference an earlier structured result"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Validate the optional skill contract.
@@ -234,14 +315,47 @@ fn validate_input_schema(schema: &Value) -> Result<(), SkillError> {
             let property = property
                 .as_object()
                 .ok_or_else(|| SkillError::Parse(format!("property '{name}' must be an object")))?;
-            if property.len() != 1
-                || !matches!(
-                    property.get("type").and_then(Value::as_str),
-                    Some("string" | "number" | "integer" | "boolean" | "object" | "array")
-                )
-            {
+            if !matches!(
+                property.get("type").and_then(Value::as_str),
+                Some("string" | "number" | "integer" | "boolean" | "object" | "array")
+            ) {
                 return Err(SkillError::Parse(format!(
                     "property '{name}' must declare one supported type"
+                )));
+            }
+            for (key, bound) in property {
+                match key.as_str() {
+                    "type" => {}
+                    "minimum" | "maximum"
+                        if matches!(
+                            property.get("type").and_then(Value::as_str),
+                            Some("number")
+                        ) && bound.as_f64().is_some_and(f64::is_finite) => {}
+                    "enum"
+                        if property.get("type").and_then(Value::as_str) == Some("string")
+                            && bound.as_array().is_some_and(|values| {
+                                !values.is_empty()
+                                    && values.len() <= 32
+                                    && values.iter().enumerate().all(|(index, value)| {
+                                        value.as_str().is_some_and(|text| {
+                                            !text.is_empty() && text.len() <= 128
+                                        }) && !values[..index].contains(value)
+                                    })
+                            }) => {}
+                    _ => {
+                        return Err(SkillError::Parse(format!(
+                            "property '{name}' has an unsupported or invalid '{key}' constraint"
+                        )));
+                    }
+                }
+            }
+            if let (Some(minimum), Some(maximum)) = (
+                property.get("minimum").and_then(Value::as_f64),
+                property.get("maximum").and_then(Value::as_f64),
+            ) && minimum > maximum
+            {
+                return Err(SkillError::Parse(format!(
+                    "property '{name}' minimum exceeds maximum"
                 )));
             }
         }
@@ -267,6 +381,73 @@ fn validate_input_schema(schema: &Value) -> Result<(), SkillError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn string_enums_are_finite_unique_and_typed() {
+        let schema = |values| serde_json::json!({"type":"object","properties":{"action":{"type":"string","enum":values}}});
+        assert!(super::validate_input_schema(&schema(serde_json::json!(["stop"]))).is_ok());
+        for values in [
+            serde_json::json!([]),
+            serde_json::json!(["stop", "stop"]),
+            serde_json::json!([1]),
+            serde_json::json!([""]),
+            serde_json::json!(["x".repeat(129)]),
+        ] {
+            assert!(super::validate_input_schema(&schema(values)).is_err());
+        }
+    }
+    #[test]
+    fn skill_source_is_bounded_before_parsing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("SKILL.md");
+        std::fs::write(&path, vec![b'x'; 256 * 1024 + 1]).unwrap();
+        assert!(super::read_skill_source(&path).is_err());
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(super::read_skill_source(&path).is_err());
+    }
+    #[test]
+    fn numeric_input_bounds_are_validated_without_accepting_other_constraints() {
+        let schema = |property| {
+            serde_json::json!({
+                "type":"object", "properties":{"speed":property},
+                "additionalProperties":false
+            })
+        };
+        for property in [
+            serde_json::json!({"type":"number","minimum":-0.25,"maximum":0.25}),
+            serde_json::json!({"type":"number","minimum":-0.25}),
+            serde_json::json!({"type":"number","maximum":0.25}),
+        ] {
+            assert!(super::validate_input_schema(&schema(property)).is_ok());
+        }
+        for property in [
+            serde_json::json!({"type":"number","minimum":1,"maximum":0}),
+            serde_json::json!({"type":"number","maximum":"0.25"}),
+            serde_json::json!({"type":"number","minimum":null}),
+            serde_json::json!({"type":"string","maximum":1}),
+            serde_json::json!({"type":"integer","maximum":1}),
+            serde_json::json!({"type":"number","exclusiveMaximum":1}),
+        ] {
+            assert!(
+                super::validate_input_schema(&schema(property.clone())).is_err(),
+                "{property}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_skill_source_is_loaded_instead_of_silently_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("SKILL.md"),
+            "---\nname: single\ndescription: one selected workflow\n---\nRead the selected state.",
+        )
+        .unwrap();
+        let report = super::load_skill_templates_from_dir(directory.path());
+        assert!(report.diagnostics.is_empty());
+        assert_eq!(report.templates.len(), 1);
+        assert_eq!(report.templates[0].id, "single");
+    }
+
     use super::*;
     use claw_api::{SkillFailureMode, ToolLocalWorkLifetime};
 

@@ -18,11 +18,6 @@ use std::sync::Arc;
 const DEFAULT_MAX_CONTEXT_MESSAGES: usize = 100;
 /// 默认最大 token 预算
 const DEFAULT_MAX_TOKENS: usize = 120_000;
-/// Provider chat framing that is not represented directly in `Message`.
-const MESSAGE_PROTOCOL_OVERHEAD_TOKENS: usize = 16;
-/// Per-call framing for assistant tool requests.
-const TOOL_CALL_PROTOCOL_OVERHEAD_TOKENS: usize = 16;
-
 /// Token 预算估算器（零外部依赖，2026 启发式）
 #[derive(Debug, Clone, Copy)]
 pub struct TokenEstimator {
@@ -37,29 +32,11 @@ impl TokenEstimator {
 
     /// 估算单条消息的 token 数。
     ///
-    /// Without a provider-specific tokenizer, count every UTF-8 byte as a token
-    /// and add protocol framing. Byte-fallback tokenizers cannot exceed this
-    /// content bound, so it is intentionally conservative rather than precise.
+    /// Share the complete message estimate with compression and diagnostics.
+    /// Text is a conservative byte bound; image accounting remains a heuristic.
     #[must_use]
     pub fn estimate_message(msg: &Message) -> usize {
-        let mut upper_bound = msg
-            .content
-            .len()
-            .saturating_add(msg.name.as_ref().map_or(0, String::len))
-            .saturating_add(msg.tool_call_id.as_ref().map_or(0, String::len))
-            .saturating_add(MESSAGE_PROTOCOL_OVERHEAD_TOKENS);
-
-        if let Some(tool_calls) = &msg.tool_calls {
-            for call in tool_calls {
-                upper_bound = upper_bound
-                    .saturating_add(call.id.len())
-                    .saturating_add(call.function.name.len())
-                    .saturating_add(call.function.arguments.len())
-                    .saturating_add(TOOL_CALL_PROTOCOL_OVERHEAD_TOKENS);
-            }
-        }
-
-        upper_bound
+        msg.estimated_tokens()
     }
 
     /// 估算消息列表的总 token 数
@@ -170,7 +147,7 @@ impl Context {
         Arc::make_mut(&mut self.messages).insert(self.pinned_count, msg_arc);
         self.token_cache.insert(self.pinned_count, tokens);
         self.pinned_count += 1;
-        self.estimated_tokens += tokens;
+        self.estimated_tokens = self.estimated_tokens.saturating_add(tokens);
     }
 
     /// 追加消息（O(1) amortized）。
@@ -179,10 +156,10 @@ impl Context {
         let msg_arc = Arc::new(message);
         Arc::make_mut(&mut self.messages).push(msg_arc);
         self.token_cache.push(tokens);
-        self.estimated_tokens += tokens;
+        self.estimated_tokens = self.estimated_tokens.saturating_add(tokens);
 
         if self.messages.len() > self.max_messages {
-            self.evict_unpinned_from_front();
+            self.evict_unpinned(false);
         }
     }
 
@@ -190,12 +167,12 @@ impl Context {
     pub fn prepend_message(&mut self, message: Message) {
         let tokens = TokenEstimator::estimate_message(&message);
         let msg_arc = Arc::new(message);
-        Arc::make_mut(&mut self.messages).insert(0, msg_arc);
-        self.token_cache.insert(0, tokens);
-        self.estimated_tokens += tokens;
+        Arc::make_mut(&mut self.messages).insert(self.pinned_count, msg_arc);
+        self.token_cache.insert(self.pinned_count, tokens);
+        self.estimated_tokens = self.estimated_tokens.saturating_add(tokens);
 
         if self.messages.len() > self.max_messages {
-            self.evict_unpinned_from_back();
+            self.evict_unpinned(true);
         }
     }
 
@@ -292,84 +269,77 @@ impl Context {
 
     /// 替换所有消息（压缩用）。
     pub fn replace_messages(&mut self, messages: Vec<Message>) {
-        self.estimated_tokens = TokenEstimator::estimate_messages(&messages);
         self.token_cache = messages
             .iter()
             .map(TokenEstimator::estimate_message)
             .collect();
         let messages_arc: Vec<Arc<Message>> = messages.into_iter().map(Arc::new).collect();
-        if messages_arc.len() > self.max_messages {
-            let skip = messages_arc.len() - self.max_messages;
-            self.messages = Arc::new(messages_arc.into_iter().skip(skip).collect());
-            self.token_cache =
-                self.token_cache[self.token_cache.len() - self.messages.len()..].to_vec();
-        } else {
-            self.messages = Arc::new(messages_arc);
-        }
+        self.messages = Arc::new(messages_arc);
         self.estimated_tokens = self
             .token_cache
             .iter()
             .fold(0usize, |total, tokens| total.saturating_add(*tokens));
         self.pinned_count = 0;
+        while self.messages.len() > self.max_messages && self.evict_unpinned(false) != 0 {}
+    }
+
+    /// Apply a compression projection without replacing or unpinning trusted context.
+    pub(crate) fn replace_compressed_messages(&mut self, messages: Vec<Message>) -> bool {
+        let pinned = self.messages[..self.pinned_count].to_vec();
+        let mut selected = pinned.clone();
+        selected.extend(
+            messages
+                .into_iter()
+                .filter(|message| !pinned.iter().any(|original| original.as_ref() == message))
+                .map(Arc::new),
+        );
+        let protected =
+            claw_api::protected_message_indices(self.messages.as_ref(), self.pinned_count);
+        let mut cursor = 0;
+        let mut previous = None;
+        for original in protected {
+            let Some(offset) = selected[cursor..]
+                .iter()
+                .position(|message| message.as_ref() == self.messages[original].as_ref())
+            else {
+                return false;
+            };
+            let position = cursor + offset;
+            if let Some((previous_original, previous_position)) = previous
+                && self.get_atomic_group(original).contains(&previous_original)
+                && position != previous_position + 1
+            {
+                return false;
+            }
+            selected[position] = Arc::clone(&self.messages[original]);
+            previous = Some((original, position));
+            cursor = position + 1;
+        }
+        let tokens: Vec<_> = selected
+            .iter()
+            .map(|message| TokenEstimator::estimate_message(message))
+            .collect();
+        let estimated_tokens = tokens
+            .iter()
+            .fold(0_usize, |total, tokens| total.saturating_add(*tokens));
+        if estimated_tokens >= self.estimated_tokens {
+            return false;
+        }
+        self.messages = Arc::new(selected);
+        self.token_cache = tokens;
+        self.estimated_tokens = estimated_tokens;
+        while self.messages.len() > self.max_messages && self.evict_unpinned(false) != 0 {}
+        true
     }
 
     /// 寻找与给定索引消息关联的整个原子消息组（Assistant 及其紧随其后的 Tool 消息）。
     /// 如果该组中任何一个消息已被 pinned（索引小于 pinned_count），则整组都会被保护起来。
     fn get_atomic_group(&self, idx: usize) -> std::collections::BTreeSet<usize> {
-        let mut group = std::collections::BTreeSet::new();
-        if idx >= self.messages.len() {
-            return group;
-        }
-
-        group.insert(idx);
-        let msg = &self.messages[idx];
-
-        if msg.role == claw_api::Role::Assistant {
-            if let Some(ref calls) = msg.tool_calls {
-                let tool_call_ids: std::collections::HashSet<_> =
-                    calls.iter().map(|c| &c.id).collect();
-                if !tool_call_ids.is_empty() {
-                    // 向后寻找属于该 Assistant 的 Tool 消息
-                    for j in (idx + 1)..self.messages.len() {
-                        if self.messages[j].role == claw_api::Role::Tool
-                            && let Some(ref tcid) = self.messages[j].tool_call_id
-                            && tool_call_ids.contains(tcid)
-                        {
-                            group.insert(j);
-                        }
-                    }
-                }
-            }
-        } else if msg.role == claw_api::Role::Tool
-            && let Some(ref tcid) = msg.tool_call_id
-        {
-            // 向前寻找对应的 Assistant 消息
-            for j in 0..idx {
-                let prev_msg = &self.messages[j];
-                if prev_msg.role == claw_api::Role::Assistant
-                    && let Some(ref calls) = prev_msg.tool_calls
-                    && calls.iter().any(|c| &c.id == tcid)
-                {
-                    group.insert(j);
-                    // 同时也把该 Assistant 的其他 Tool 消息收集起来
-                    let tool_call_ids: std::collections::HashSet<_> =
-                        calls.iter().map(|c| &c.id).collect();
-                    for k in (j + 1)..self.messages.len() {
-                        if self.messages[k].role == claw_api::Role::Tool
-                            && let Some(ref ktcid) = self.messages[k].tool_call_id
-                            && tool_call_ids.contains(ktcid)
-                        {
-                            group.insert(k);
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-
-        group
+        claw_api::atomic_message_group(self.messages.as_ref(), idx)
+            .into_iter()
+            .flatten()
+            .collect()
     }
-
     /// 原子地驱逐 idx 处消息所属的整个原子组，并更新 token 缓存和估计。
     /// 返回实际被驱逐的消息数量。
     fn evict_atomic_group_at(&mut self, idx: usize) -> usize {
@@ -396,11 +366,8 @@ impl Context {
             return Some(Vec::new());
         }
 
-        let mut selected = std::collections::BTreeSet::new();
-        for idx in 0..self.pinned_count {
-            selected.extend(self.get_atomic_group(idx));
-        }
-        selected.extend(self.get_atomic_group(self.messages.len() - 1));
+        let mut selected =
+            claw_api::protected_message_indices(self.messages.as_ref(), self.pinned_count);
 
         let mut used = selected.iter().fold(0usize, |total, &idx| {
             total.saturating_add(self.token_cache[idx])
@@ -442,24 +409,11 @@ impl Context {
     pub fn compress_to_fit(&mut self) -> usize {
         let mut evicted = 0;
         while self.exceeds_token_budget() && self.messages.len() > self.pinned_count {
-            let newest_group = self.get_atomic_group(self.messages.len() - 1);
-            let mut found_idx = None;
-            for idx in self.pinned_count..self.messages.len() {
-                let group = self.get_atomic_group(idx);
-                let has_pinned = group.iter().any(|&i| i < self.pinned_count);
-                let is_newest = group.iter().any(|i| newest_group.contains(i));
-                if !has_pinned && !is_newest {
-                    found_idx = Some(idx);
-                    break;
-                }
-            }
-
-            if let Some(idx) = found_idx {
-                let count = self.evict_atomic_group_at(idx);
-                evicted += count;
-            } else {
+            let count = self.evict_unpinned(false);
+            if count == 0 {
                 break;
             }
+            evicted += count;
         }
         evicted
     }
@@ -474,40 +428,18 @@ impl Context {
         self.messages.is_empty()
     }
 
-    /// 淘汰 pinned 区域之后最老的消息（前部）。
-    fn evict_unpinned_from_front(&mut self) {
-        if self.messages.len() > self.pinned_count {
-            let mut found_idx = None;
-            for idx in self.pinned_count..self.messages.len() {
-                let group = self.get_atomic_group(idx);
-                let has_pinned = group.iter().any(|&i| i < self.pinned_count);
-                if !has_pinned {
-                    found_idx = Some(idx);
-                    break;
-                }
-            }
-            if let Some(idx) = found_idx {
-                self.evict_atomic_group_at(idx);
-            }
-        }
-    }
-
-    /// 淘汰最新的非钉扎消息（尾部）。
-    fn evict_unpinned_from_back(&mut self) {
-        if self.messages.len() > self.pinned_count {
-            let mut found_idx = None;
-            for idx in (self.pinned_count..self.messages.len()).rev() {
-                let group = self.get_atomic_group(idx);
-                let has_pinned = group.iter().any(|&i| i < self.pinned_count);
-                if !has_pinned {
-                    found_idx = Some(idx);
-                    break;
-                }
-            }
-            if let Some(idx) = found_idx {
-                self.evict_atomic_group_at(idx);
-            }
-        }
+    /// Evict one optional atomic group while preserving the original request and pins.
+    fn evict_unpinned(&mut self, from_back: bool) -> usize {
+        let protected =
+            claw_api::protected_message_indices(self.messages.as_ref(), self.pinned_count);
+        let mut removable = (self.pinned_count..self.messages.len())
+            .filter(|&index| self.get_atomic_group(index).is_disjoint(&protected));
+        let index = if from_back {
+            removable.next_back()
+        } else {
+            removable.next()
+        };
+        index.map_or(0, |index| self.evict_atomic_group_at(index))
     }
 }
 
@@ -525,7 +457,7 @@ mod tests {
     fn sample_msg(content: &str) -> Message {
         Message {
             role: Role::User,
-            content: content.to_string(),
+            content: content.to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -557,8 +489,8 @@ mod tests {
         }
         assert_eq!(ctx.len(), 100);
         let msgs = ctx.messages();
-        assert_eq!(msgs[0].content, "1");
-        assert_eq!(msgs[99].content, "100");
+        assert_eq!(msgs[0].content, "1".into());
+        assert_eq!(msgs[99].content, "100".into());
     }
 
     #[test]
@@ -567,7 +499,7 @@ mod tests {
         ctx.add_message(sample_msg("msg1"));
         ctx.add_message(Message {
             role: Role::Assistant,
-            content: "msg2".to_string(),
+            content: "msg2".to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -575,8 +507,8 @@ mod tests {
 
         let msgs = ctx.messages();
         assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].content, "msg1");
-        assert_eq!(msgs[1].content, "msg2");
+        assert_eq!(msgs[0].content, "msg1".into());
+        assert_eq!(msgs[1].content, "msg2".into());
     }
 
     #[test]
@@ -586,7 +518,7 @@ mod tests {
         let msgs = ctx.messages();
         // Should be independent copies
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].content, "a");
+        assert_eq!(msgs[0].content, "a".into());
     }
 
     #[test]
@@ -612,7 +544,7 @@ mod tests {
         let mut ctx = Context::new();
         ctx.add_message(Message {
             role: Role::Tool,
-            content: "tool result".to_string(),
+            content: "tool result".to_string().into(),
             name: Some("bash".to_string()),
             tool_call_id: Some("call_123".to_string()),
             tool_calls: None,
@@ -632,14 +564,14 @@ mod tests {
         }
         assert_eq!(ctx.len(), 100);
         let msgs = ctx.messages();
-        assert_eq!(msgs[0].content, "0");
-        assert_eq!(msgs[99].content, "99");
+        assert_eq!(msgs[0].content, "0".into());
+        assert_eq!(msgs[99].content, "99".into());
 
         ctx.add_message(sample_msg("100"));
         assert_eq!(ctx.len(), 100);
         let msgs = ctx.messages();
-        assert_eq!(msgs[0].content, "1");
-        assert_eq!(msgs[99].content, "100");
+        assert_eq!(msgs[0].content, "1".into());
+        assert_eq!(msgs[99].content, "100".into());
     }
 
     #[test]
@@ -652,13 +584,13 @@ mod tests {
 
         ctx.replace_messages(vec![Message {
             role: Role::Assistant,
-            content: "compressed".to_string(),
+            content: "compressed".to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
         }]);
         assert_eq!(ctx.len(), 1);
-        assert_eq!(ctx.messages()[0].content, "compressed");
+        assert_eq!(ctx.messages()[0].content, "compressed".into());
     }
 
     #[test]
@@ -680,8 +612,8 @@ mod tests {
         }
         assert_eq!(ctx.len(), 100);
         let msgs = ctx.messages();
-        assert_eq!(msgs[0].content, "msg_150");
-        assert_eq!(msgs[99].content, "msg_249");
+        assert_eq!(msgs[0].content, "msg_150".into());
+        assert_eq!(msgs[99].content, "msg_249".into());
     }
 
     #[test]
@@ -690,14 +622,14 @@ mod tests {
         ctx.add_message(sample_msg("user msg"));
         ctx.add_message(Message {
             role: Role::Assistant,
-            content: "assistant msg".to_string(),
+            content: "assistant msg".to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
         });
         ctx.add_message(Message {
             role: Role::Tool,
-            content: "tool result".to_string(),
+            content: "tool result".to_string().into(),
             name: Some("bash".to_string()),
             tool_call_id: Some("call_1".to_string()),
             tool_calls: None,
@@ -719,8 +651,8 @@ mod tests {
 
         assert_eq!(ctx.len(), 100);
         let msgs = ctx.messages();
-        assert_eq!(msgs[0].content, "msg_50");
-        assert_eq!(msgs[99].content, "msg_149");
+        assert_eq!(msgs[0].content, "msg_50".into());
+        assert_eq!(msgs[99].content, "msg_149".into());
         assert_eq!(
             ctx.estimated_tokens(),
             TokenEstimator::estimate_messages(&msgs)
@@ -733,17 +665,14 @@ mod tests {
     fn test_token_estimator_ascii() {
         let msg = sample_msg("hello world"); // 11 chars
         let tokens = TokenEstimator::estimate_message(&msg);
-        assert_eq!(
-            tokens,
-            "hello world".len() + MESSAGE_PROTOCOL_OVERHEAD_TOKENS
-        );
+        assert_eq!(tokens, "hello world".len() + 16);
     }
 
     #[test]
     fn test_token_estimator_empty() {
         let msg = sample_msg("");
         let tokens = TokenEstimator::estimate_message(&msg);
-        assert_eq!(tokens, MESSAGE_PROTOCOL_OVERHEAD_TOKENS);
+        assert_eq!(tokens, 16);
     }
 
     #[test]
@@ -777,9 +706,9 @@ mod tests {
         // pinned message should survive, oldest unpinned evicted
         assert_eq!(ctx.len(), 3);
         let msgs = ctx.messages();
-        assert_eq!(msgs[0].content, "system: you are helpful");
-        assert_eq!(msgs[1].content, "user2");
-        assert_eq!(msgs[2].content, "user3");
+        assert_eq!(msgs[0].content, "system: you are helpful".into());
+        assert_eq!(msgs[1].content, "user2".into());
+        assert_eq!(msgs[2].content, "user3".into());
     }
 
     #[test]
@@ -788,13 +717,14 @@ mod tests {
         ctx.pin_message(sample_msg("pinned"));
         ctx.add_message(sample_msg("msg1"));
         ctx.add_message(sample_msg("msg2"));
-        // Now prepend — should evict newest unpinned (msg2), not the pin
+        // Prepend into ordinary history; retain both the pin and latest user.
         ctx.prepend_message(sample_msg("prepended"));
         assert_eq!(ctx.len(), 3);
         let msgs = ctx.messages();
-        assert_eq!(msgs[0].content, "prepended");
-        assert_eq!(msgs[1].content, "pinned");
-        // msg1 or msg2 evicted (msg2 was at back, prepend evicts back)
+        assert_eq!(ctx.pinned_count(), 1);
+        assert_eq!(msgs[0].content, "pinned".into());
+        assert_eq!(msgs[1].content, "prepended".into());
+        assert_eq!(msgs[2].content, "msg2".into());
     }
 
     #[test]
@@ -812,7 +742,7 @@ mod tests {
         // Pinned message must survive
         assert_eq!(ctx.pinned_count(), 1);
         let msgs = ctx.messages();
-        assert_eq!(msgs[0].content, "pinned system");
+        assert_eq!(msgs[0].content, "pinned system".into());
     }
 
     // ── New: Snapshot tests ──
@@ -828,7 +758,7 @@ mod tests {
 
         ctx.restore(snap);
         assert_eq!(ctx.len(), 1);
-        assert_eq!(ctx.messages()[0].content, "before snap");
+        assert_eq!(ctx.messages()[0].content, "before snap".into());
     }
 
     #[test]
@@ -853,7 +783,7 @@ mod tests {
         ctx.clear();
         ctx.restore(snap);
         assert_eq!(ctx.pinned_count(), 1);
-        assert_eq!(ctx.messages()[0].content, "pinned");
+        assert_eq!(ctx.messages()[0].content, "pinned".into());
     }
 
     // ── New: Custom limits tests ──
@@ -870,7 +800,10 @@ mod tests {
         let mut ctx = Context::new();
         ctx.add_message(sample_msg("a"));
         ctx.add_message(sample_msg("b"));
-        let collected: Vec<&str> = ctx.messages_iter().map(|m| m.content.as_str()).collect();
+        let collected: Vec<_> = ctx
+            .messages_iter()
+            .map(|m| m.content.text_projection())
+            .collect();
         assert_eq!(collected, vec!["a", "b"]);
     }
 
@@ -884,6 +817,31 @@ mod tests {
         // replace_messages resets pinned_count
         assert_eq!(ctx.pinned_count(), 0);
         assert_eq!(ctx.len(), 1);
+    }
+
+    #[test]
+    fn compression_retains_original_pinned_messages_and_their_arc_identity() {
+        let mut context = Context::new();
+        context.pin_message(sample_msg("trusted pinned source"));
+        context.add_message(sample_msg(&"older data ".repeat(64)));
+        context.add_message(sample_msg("latest request"));
+        let original = Arc::clone(&context.messages[0]);
+        let latest = Arc::clone(&context.messages[2]);
+        assert!(context.replace_compressed_messages(vec![
+            sample_msg("ordinary summary"),
+            sample_msg("latest request"),
+        ]));
+        assert_eq!(context.pinned_count(), 1);
+        assert!(Arc::ptr_eq(&original, &context.messages[0]));
+        assert!(Arc::ptr_eq(&latest, context.messages.last().unwrap()));
+        assert_eq!(
+            context.messages[0].content.text_projection(),
+            "trusted pinned source"
+        );
+        assert_eq!(
+            context.estimated_tokens(),
+            TokenEstimator::estimate_messages(&context.messages())
+        );
     }
 
     #[test]
@@ -914,8 +872,8 @@ mod tests {
         // 3. 比较快照中消息内容与 Context 中消息内容的堆指针
         // 优化后，由于使用 Arc<Vec<Arc<Message>>>，不再触发底层深拷贝，
         // 两个指针地址应当完全一致！
-        let original_ptr = ctx.messages[0].content.as_ptr();
-        let snap_ptr = snap.messages[0].content.as_ptr();
+        let original_ptr = std::ptr::from_ref(&ctx.messages[0].content);
+        let snap_ptr = std::ptr::from_ref(&snap.messages[0].content);
 
         assert_eq!(
             original_ptr, snap_ptr,
@@ -930,7 +888,7 @@ mod tests {
 
         let assistant_msg = Message {
             role: Role::Assistant,
-            content: "using grep".to_string(),
+            content: "using grep".to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: Some(vec![claw_api::ToolCall {
@@ -945,7 +903,7 @@ mod tests {
 
         let tool_msg = Message {
             role: Role::Tool,
-            content: "grep results...".to_string(),
+            content: "grep results...".to_string().into(),
             name: Some("grep".to_string()),
             tool_call_id: Some("call_atomic_1".to_string()),
             tool_calls: None,
@@ -962,12 +920,12 @@ mod tests {
         assert!(group_from_assistant.contains(&1));
         assert!(group_from_assistant.contains(&2));
 
-        ctx.evict_unpinned_from_front();
+        assert_eq!(ctx.evict_unpinned(false), 2);
 
         assert_eq!(ctx.len(), 2);
         let msgs = ctx.messages();
-        assert_eq!(msgs[0].content, "pinned system");
-        assert_eq!(msgs[1].content, "next user prompt");
+        assert_eq!(msgs[0].content, "pinned system".into());
+        assert_eq!(msgs[1].content, "next user prompt".into());
     }
 
     #[test]
@@ -976,7 +934,7 @@ mod tests {
         ctx.add_message(sample_msg(&"old context ".repeat(20)));
         let assistant = Message {
             role: Role::Assistant,
-            content: "calling tool".to_string(),
+            content: "calling tool".to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: Some(vec![claw_api::ToolCall {
@@ -989,7 +947,7 @@ mod tests {
         };
         let tool = Message {
             role: Role::Tool,
-            content: "tool output ".repeat(20),
+            content: "tool output ".repeat(20).into(),
             name: Some("grep".to_string()),
             tool_call_id: Some("budget_call".to_string()),
             tool_calls: None,
@@ -1008,7 +966,7 @@ mod tests {
         assert!(
             without_group
                 .iter()
-                .any(|message| message.content == "latest request")
+                .any(|message| message.content == "latest request".into())
         );
         assert!(!without_group.iter().any(|message| {
             message.tool_call_id.as_deref() == Some("budget_call")
@@ -1038,7 +996,7 @@ mod tests {
     fn compression_preserves_oversized_latest_atomic_group_for_fail_closed_request() {
         let assistant = Message {
             role: Role::Assistant,
-            content: "calling tool".to_string(),
+            content: "calling tool".to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: Some(vec![claw_api::ToolCall {
@@ -1051,7 +1009,7 @@ mod tests {
         };
         let tool = Message {
             role: Role::Tool,
-            content: "large result ".repeat(20),
+            content: "large result ".repeat(20).into(),
             name: Some("grep".to_string()),
             tool_call_id: Some("latest_call".to_string()),
             tool_calls: None,
@@ -1060,11 +1018,14 @@ mod tests {
             TokenEstimator::estimate_message(&assistant) + TokenEstimator::estimate_message(&tool);
         let mut ctx = Context::with_limits(100, atomic_tokens - 1);
         ctx.add_message(sample_msg("older expendable message"));
+        let latest_user = sample_msg("inspect the needle");
+        ctx.add_message(latest_user.clone());
         ctx.add_message(assistant);
         ctx.add_message(tool);
 
         assert_eq!(ctx.compress_to_fit(), 1);
-        assert_eq!(ctx.len(), 2);
+        assert_eq!(ctx.len(), 3);
+        assert_eq!(ctx.messages().first(), Some(&latest_user));
         assert!(ctx.exceeds_token_budget());
         assert!(ctx.messages_within_budget(atomic_tokens - 1).is_none());
     }
@@ -1076,5 +1037,236 @@ mod tests {
         ctx.add_message(sample_msg("latest request"));
 
         assert!(ctx.messages_within_budget(64).is_none());
+    }
+}
+
+#[cfg(test)]
+mod closure_contract_tests {
+    use super::{Context, TokenEstimator};
+    use claw_api::{FunctionCall, Message, Role, ToolCall};
+
+    fn text(role: Role, content: &str) -> Message {
+        Message {
+            role,
+            content: content.into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }
+    }
+
+    fn tool_exchange() -> [Message; 2] {
+        [
+            Message {
+                role: Role::Assistant,
+                content: "".into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "inspection".into(),
+                    function: FunctionCall {
+                        name: "robot.observe".into(),
+                        arguments: "{}".into(),
+                    },
+                }]),
+            },
+            Message {
+                role: Role::Tool,
+                content: "fresh observation".into(),
+                name: Some("robot.observe".into()),
+                tool_call_id: Some("inspection".into()),
+                tool_calls: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn provider_budget_refuses_to_remove_the_latest_user_before_tool_output() {
+        let pinned = text(Role::System, "trusted instruction");
+        let latest_user = text(Role::User, "inspect the doorway and report the observation");
+        let exchange = tool_exchange();
+        let budget = TokenEstimator::estimate_message(&pinned)
+            + TokenEstimator::estimate_messages(&exchange);
+        let mut context = Context::with_limits(16, usize::MAX);
+        context.pin_message(pinned.clone());
+        context.add_message(latest_user.clone());
+        for message in exchange.clone() {
+            context.add_message(message);
+        }
+        assert!(context.messages_within_budget(budget).is_none());
+        let complete_budget = budget + TokenEstimator::estimate_message(&latest_user);
+        assert_eq!(
+            context.messages_within_budget(complete_budget),
+            Some(vec![
+                pinned,
+                latest_user,
+                exchange[0].clone(),
+                exchange[1].clone()
+            ])
+        );
+    }
+
+    #[test]
+    fn token_eviction_keeps_the_latest_user_and_reports_insufficient_budget() {
+        let pinned = text(Role::System, "trusted instruction");
+        let latest_user = text(Role::User, "inspect the doorway and report the observation");
+        let exchange = tool_exchange();
+        let budget = TokenEstimator::estimate_message(&pinned)
+            + TokenEstimator::estimate_messages(&exchange);
+        let mut context = Context::with_limits(16, budget);
+        context.pin_message(pinned.clone());
+        context.add_message(latest_user.clone());
+        for message in exchange.clone() {
+            context.add_message(message);
+        }
+        assert_eq!(context.compress_to_fit(), 0);
+        assert!(context.exceeds_token_budget());
+        assert_eq!(
+            context.messages(),
+            vec![
+                pinned,
+                latest_user,
+                exchange[0].clone(),
+                exchange[1].clone()
+            ]
+        );
+    }
+
+    #[test]
+    fn message_eviction_removes_optional_history_before_the_latest_user() {
+        let pinned = text(Role::System, "trusted instruction");
+        let latest_user = text(Role::User, "inspect the doorway");
+        let exchange = tool_exchange();
+        let mut context = Context::with_limits(4, usize::MAX);
+        context.pin_message(pinned.clone());
+        context.add_message(latest_user.clone());
+        context.add_message(text(Role::Assistant, "I will inspect the doorway"));
+        for message in exchange.clone() {
+            context.add_message(message);
+        }
+        assert_eq!(
+            context.messages(),
+            vec![
+                pinned,
+                latest_user,
+                exchange[0].clone(),
+                exchange[1].clone()
+            ]
+        );
+        assert_eq!(context.len(), 4);
+    }
+
+    #[test]
+    fn compression_cannot_replace_the_latest_user_with_a_summary() {
+        let pinned = text(Role::System, "trusted instruction");
+        let latest_user = text(Role::User, "inspect the doorway");
+        let exchange = tool_exchange();
+        let mut context = Context::with_limits(16, usize::MAX);
+        context.pin_message(pinned.clone());
+        context.add_message(latest_user.clone());
+        for message in exchange.clone() {
+            context.add_message(message);
+        }
+        context.replace_compressed_messages(vec![
+            text(Role::Assistant, "summary of earlier conversation"),
+            exchange[0].clone(),
+            exchange[1].clone(),
+        ]);
+        let projected = context.messages();
+        let user_index = projected
+            .iter()
+            .position(|message| message == &latest_user)
+            .unwrap();
+        let call_index = projected
+            .iter()
+            .position(|message| message == &exchange[0])
+            .unwrap();
+        let output_index = projected
+            .iter()
+            .position(|message| message == &exchange[1])
+            .unwrap();
+        assert!(user_index < call_index);
+        assert_eq!(output_index, call_index + 1);
+        assert_eq!(projected[0], pinned);
+        assert_eq!(
+            context.estimated_tokens(),
+            TokenEstimator::estimate_messages(&projected)
+        );
+    }
+
+    #[test]
+    fn compression_without_token_savings_keeps_original_messages_and_arcs() {
+        let mut context = Context::with_limits(16, usize::MAX);
+        context.add_message(text(Role::User, "older request"));
+        context.add_message(text(Role::Assistant, "older reply"));
+        let latest_user = text(Role::User, "inspect");
+        let reply = text(Role::Assistant, "ready");
+        context.add_message(latest_user.clone());
+        context.add_message(reply.clone());
+        let original = context.messages_arc();
+        context.replace_compressed_messages(vec![
+            text(Role::System, &"summary ".repeat(1024)),
+            latest_user,
+            reply,
+        ]);
+        let after = context.messages_arc();
+        assert_eq!(after.as_ref(), original.as_ref());
+        assert!(std::sync::Arc::ptr_eq(&after, &original));
+    }
+
+    #[test]
+    fn compression_cannot_insert_a_summary_inside_the_latest_tool_group() {
+        let mut context = Context::with_limits(16, usize::MAX);
+        context.add_message(text(Role::User, &"older ".repeat(1024)));
+        let latest_user = text(Role::User, "inspect");
+        let exchange = tool_exchange();
+        context.add_message(latest_user.clone());
+        for message in exchange.clone() {
+            context.add_message(message);
+        }
+        let original = context.messages();
+        context.replace_compressed_messages(vec![
+            latest_user,
+            exchange[0].clone(),
+            text(Role::System, "summary"),
+            exchange[1].clone(),
+        ]);
+        assert_eq!(context.messages(), original);
+    }
+
+    #[test]
+    fn history_import_keeps_the_latest_user_before_an_oversized_atomic_group() {
+        let latest_user = text(Role::User, "inspect");
+        let exchange = tool_exchange();
+        let mut action = exchange[0].clone();
+        let mut calls = Vec::new();
+        let mut outputs = Vec::new();
+        for index in 0..3 {
+            let call_id = format!("inspection-{index}");
+            let mut call = action.tool_calls.as_ref().unwrap()[0].clone();
+            call.id = call_id.clone();
+            calls.push(call);
+            let mut output = exchange[1].clone();
+            output.tool_call_id = Some(call_id);
+            outputs.push(output);
+        }
+        action.tool_calls = Some(calls);
+        let mut messages = vec![
+            text(Role::User, "older request"),
+            latest_user.clone(),
+            action.clone(),
+        ];
+        messages.extend(outputs.clone());
+        let mut context = Context::with_limits(4, usize::MAX);
+        context.replace_messages(messages);
+        let tail_budget =
+            TokenEstimator::estimate_message(&action) + TokenEstimator::estimate_messages(&outputs);
+        assert_eq!(context.messages().first(), Some(&latest_user));
+        assert_eq!(context.len(), 5);
+        assert!(context.messages_within_budget(tail_budget).is_none());
+        assert_eq!(
+            context.estimated_tokens(),
+            TokenEstimator::estimate_messages(&context.messages())
+        );
     }
 }

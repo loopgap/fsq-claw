@@ -95,33 +95,8 @@ impl Drop for ProviderWait {
     }
 }
 
-struct LimitedSize {
-    size: usize,
-    limit: usize,
-}
-
-impl std::io::Write for LimitedSize {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.size = self
-            .size
-            .checked_add(buf.len())
-            .ok_or_else(|| std::io::Error::other("serialized item exceeds byte limit"))?;
-        if self.size > self.limit {
-            return Err(std::io::Error::other("serialized item exceeds byte limit"));
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn serialized_size<T: serde::Serialize>(value: &T, limit: usize) -> Result<usize, ClawError> {
-    let mut writer = LimitedSize { size: 0, limit };
-    serde_json::to_writer(&mut writer, value)
-        .map_err(|error| ClawError::ResourceLimit(error.to_string()))?;
-    Ok(writer.size)
+    claw_api::budget::serialized_json_size(value, limit)
 }
 
 struct PreparedProvider {
@@ -130,6 +105,7 @@ struct PreparedProvider {
     work: WorkReservation,
     _request_bytes: claw_api::ByteReservation,
     _response_bytes: claw_api::ByteReservation,
+    _media_bytes: Vec<claw_api::ByteReservation>,
 }
 
 async fn finish_dependency(
@@ -211,6 +187,63 @@ impl Agent {
         request: &mut ChatRequest,
         budget: &TaskBudget,
     ) -> Result<PreparedProvider, ClawError> {
+        if request
+            .messages
+            .iter()
+            .any(|message| matches!(message.content, claw_api::MessageContent::User { .. }))
+        {
+            request.input_parts = None;
+        }
+        let has_media = request
+            .messages
+            .iter()
+            .any(|message| match &message.content {
+                claw_api::MessageContent::Tool(output) => output.content.iter().any(|content| {
+                    matches!(
+                        content,
+                        claw_api::ToolContent::Media { .. } | claw_api::ToolContent::Binary { .. }
+                    )
+                }),
+                claw_api::MessageContent::User { parts, .. } => parts.iter().any(|part| {
+                    matches!(
+                        part,
+                        ContentPart::ImageRef { .. }
+                            | ContentPart::ImageBase64 { .. }
+                            | ContentPart::ImageUrl { .. }
+                    )
+                }),
+                _ => false,
+            });
+        if has_media && !self.provider.capabilities().multimodal_input {
+            return Err(ClawError::Provider(
+                "required images are unavailable for this provider".into(),
+            ));
+        }
+        let media_bytes = if has_media {
+            let limit = budget
+                .checkpoint()
+                .map_err(budget_error)?
+                .limits
+                .max_item_bytes;
+            let reference_bytes = serialized_size(request, limit)?;
+            let media = self
+                .media_store
+                .as_ref()
+                .ok_or_else(|| ClawError::Context("durable media store is unavailable".into()))?;
+            let owner = self.graph_owner.as_ref().ok_or_else(|| {
+                ClawError::PermissionDenied("media history has no original owner".into())
+            })?;
+            media
+                .hydrate_messages(
+                    &mut request.messages,
+                    owner,
+                    budget,
+                    limit - reference_bytes,
+                )
+                .await?
+        } else {
+            Vec::new()
+        };
         if self.config.embedded && !self.provider.supports_bounded_io() {
             return Err(ClawError::Provider(
                 "unavailable: provider does not enforce request and response content limits"
@@ -300,6 +333,7 @@ impl Agent {
             work,
             _request_bytes: request_bytes,
             _response_bytes: response_bytes,
+            _media_bytes: media_bytes,
         })
     }
 
@@ -351,7 +385,18 @@ impl Agent {
         .map_err(|_| ClawError::ResourceLimit("provider deadline expired".to_string()))?
         .map_err(|error| ClawError::Execution(format!("provider task failed: {error}")))?;
         wait.finished = true;
-        result
+        let response = result?;
+        if response
+            .content
+            .as_ref()
+            .is_none_or(|text| text.trim().is_empty())
+            && response.tool_calls.as_ref().is_none_or(Vec::is_empty)
+        {
+            return Err(ClawError::Provider(
+                "provider returned neither text nor tool calls".into(),
+            ));
+        }
+        Ok(response)
     }
 
     async fn managed_provider_stream<F>(
@@ -479,7 +524,13 @@ impl Agent {
         if result.is_ok() {
             wait.finished = true;
         }
-        result
+        let response = result?;
+        if response.trim().is_empty() {
+            return Err(ClawError::Provider(
+                "provider stream returned no text".into(),
+            ));
+        }
+        Ok(response)
     }
 
     /// Process a user message.
@@ -599,8 +650,33 @@ impl Agent {
         let run_started = Instant::now();
         info!("Processing task");
 
+        if self.tool_call.is_some()
+            && (!self.durable_runtime_bound
+                || self.checkpoint_manager.is_none()
+                || self.snapshot_fingerprint.is_none()
+                || self.task_budget.is_none()
+                || self
+                    .graph_owner
+                    .as_ref()
+                    .is_none_or(|owner| owner.trace_id != trace_id))
+        {
+            return Err(ClawError::ContextRecoveryRequired {
+                trace_id: trace_id.into(),
+                run_id: format!("agent:{trace_id}"),
+                reason: "single-tool request has no original durable context".into(),
+            });
+        }
+
         for part in input_parts {
-            part.validate().map_err(ClawError::Config)?;
+            if matches!(part, ContentPart::ImageRef { .. }) {
+                if !self.durable_runtime_bound || self.graph_owner.is_none() {
+                    return Err(ClawError::PermissionDenied(
+                        "untrusted input media reference".into(),
+                    ));
+                }
+            } else {
+                part.validate().map_err(ClawError::Config)?;
+            }
         }
         if input_parts.len() > claw_api::MAX_MULTIMODAL_PARTS {
             return Err(ClawError::Config(format!(
@@ -608,11 +684,33 @@ impl Agent {
                 claw_api::MAX_MULTIMODAL_PARTS
             )));
         }
-        self.pending_input_parts = if input_parts.is_empty() {
-            None
+        if self.pending_input_parts.as_ref().is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| matches!(part, ContentPart::ImageRef { .. }))
+        }) {
+            if !crate::session::input_parts_match(
+                self.pending_input_parts
+                    .as_deref()
+                    .map_or(&[], Vec::as_slice),
+                input_parts,
+            ) && self
+                .pending_input_parts
+                .as_deref()
+                .map_or(&[] as &[ContentPart], Vec::as_slice)
+                != input_parts
+            {
+                return Err(ClawError::PermissionDenied(
+                    "saved media input does not match the original request".into(),
+                ));
+            }
         } else {
-            Some(Arc::new(input_parts.to_vec()))
-        };
+            self.pending_input_parts = if input_parts.is_empty() {
+                None
+            } else {
+                Some(Arc::new(input_parts.to_vec()))
+            };
+        }
 
         let run_budget = self.config.run_budget;
         run_budget.validate().map_err(ClawError::Config)?;
@@ -634,7 +732,34 @@ impl Agent {
                             cp.user_message, message
                         )));
                     }
-                    if !cp.input_parts.is_empty() && cp.input_parts != input_parts {
+                    if cp.skill_invocations != self.skill_invocations {
+                        return Err(ClawError::Execution(
+                            "checkpoint explicit skills do not match the original request".into(),
+                        ));
+                    }
+                    if cp.tool_call != self.tool_call {
+                        return Err(ClawError::ContextRecoveryRequired {
+                            trace_id: trace_id.clone(),
+                            run_id: format!("agent:{trace_id}"),
+                            reason: "checkpoint tool mode does not match the original request"
+                                .into(),
+                        });
+                    }
+                    if cp.phase == AgentCheckpointPhase::ToolsPending
+                        && cp.tool_call.as_ref().is_some_and(|call| {
+                            cp.pending_tool_calls.as_slice() != std::slice::from_ref(call)
+                        })
+                    {
+                        return Err(ClawError::ContextRecoveryRequired {
+                            trace_id: trace_id.clone(),
+                            run_id: format!("agent:{trace_id}"),
+                            reason: "single-tool checkpoint lost its original pending action"
+                                .into(),
+                        });
+                    }
+                    if !cp.input_parts.is_empty()
+                        && !crate::session::input_parts_match(&cp.input_parts, input_parts)
+                    {
                         return Err(ClawError::Agent(format!(
                             "Checkpoint input mismatch for trace {trace_id}"
                         )));
@@ -691,7 +816,12 @@ impl Agent {
         let _admission = self.admit_task_budget(&task_budget).await?;
 
         let mut budget_usage = run_budget.usage();
-        budget_usage.provider_calls = start_iteration;
+        budget_usage.provider_calls =
+            if self.skill_invocations.is_some() || self.tool_call.is_some() {
+                0
+            } else {
+                start_iteration
+            };
         budget_usage.tool_calls = tool_calls_received;
         if budget_usage.provider_calls > run_budget.max_provider_calls
             || budget_usage.tool_calls > run_budget.max_tool_calls
@@ -719,15 +849,52 @@ impl Agent {
             // Recalled content is untrusted evidence and stays evictable. Add it
             // before the current user message so an oversized recall can never
             // displace the request that triggered it.
-            self.recall_memories(message).await;
-            self.attach_kgr_evidence(message).await;
+            if self.skill_invocations.is_none() && self.tool_call.is_none() {
+                self.recall_memories(message).await;
+                self.attach_kgr_evidence(message).await;
+            }
             self.context.add_message(Message {
                 role: Role::User,
-                content: message.to_string(),
+                content: match &self.pending_input_parts {
+                    Some(parts) => claw_api::MessageContent::User {
+                        text: message.to_string(),
+                        parts: parts.as_ref().clone(),
+                    },
+                    None => message.to_string().into(),
+                },
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
             });
+            let explicit_call = self.tool_call.clone().or_else(|| {
+                self.skill_invocations.as_ref().map(|invocations| ToolCall {
+                    id: "explicit-skill".into(),
+                    function: claw_api::FunctionCall {
+                        name: crate::skill_run::SKILL_RUN_TOOL.into(),
+                        arguments: serde_json::json!({"invocations":invocations}).to_string(),
+                    },
+                })
+            });
+            if let Some(call) = explicit_call {
+                budget_usage.consume_tool_calls(1, &run_budget)?;
+                tool_calls_received = self.validate_tool_call_budget(tool_calls_received, 1)?;
+                pending_tool_calls.push(call);
+                self.context.add_message(Message {
+                    role: Role::Assistant,
+                    content: String::new().into(),
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: Some(pending_tool_calls.clone()),
+                });
+                self.save_agent_checkpoint(
+                    &trace_id,
+                    message,
+                    start_iteration,
+                    tool_calls_received,
+                    &pending_tool_calls,
+                )
+                .await?;
+            }
         }
 
         // Maybe compress context before processing
@@ -747,7 +914,12 @@ impl Agent {
         // streaming: there is no model-selected action to interrupt or replay,
         // so every emitted token remains presentation-only until the completed
         // response is checkpointed below.
-        if self.config.stream && self.cached_tool_defs.is_empty() && pending_tool_calls.is_empty() {
+        if self.skill_invocations.is_none()
+            && self.tool_call.is_none()
+            && self.config.stream
+            && self.cached_tool_defs.is_empty()
+            && pending_tool_calls.is_empty()
+        {
             budget_usage.consume_provider_call(&run_budget)?;
             let response = self
                 .stream_provider_text(&trace_id, message, start_iteration, on_event)
@@ -791,6 +963,11 @@ impl Agent {
             drop(_iter_guard); // Drop before await to keep future Send
 
             let tool_calls = if pending_tool_calls.is_empty() {
+                if self.skill_invocations.is_some() || self.tool_call.is_some() {
+                    return Err(ClawError::Execution(
+                        "explicit request checkpoint has no original pending action".into(),
+                    ));
+                }
                 budget_usage.consume_provider_call(&run_budget)?;
                 // This snapshot is advisory: repeating a provider request is safe,
                 // while the tool-boundary snapshot below is mandatory.
@@ -815,7 +992,7 @@ impl Agent {
                             self.validate_tool_call_budget(tool_calls_received, tool_calls.len())?;
                         self.context.add_message(Message {
                             role: Role::Assistant,
-                            content: response.content.unwrap_or_default(),
+                            content: response.content.unwrap_or_default().into(),
                             name: None,
                             tool_call_id: None,
                             tool_calls: Some(tool_calls.clone()),
@@ -922,16 +1099,37 @@ impl Agent {
                 .buffered(concurrency);
             futures::pin_mut!(tool_results);
 
+            let mut explicit_report = None;
             while let Some((tool_call_id, tool_name, duration_ms, result)) =
                 tool_results.next().await
             {
                 let result = match result {
                     Ok(result) => result,
                     Err(error) => {
+                        if self.graph_owner.is_some() {
+                            let original_run = match &error {
+                                ClawError::ConfirmationRequired { run_id, .. }
+                                | ClawError::RecoveryRequired { run_id, .. }
+                                | ClawError::ContextRecoveryRequired { run_id, .. } => {
+                                    run_id.clone()
+                                }
+                                _ => format!("agent:{trace_id}:tool:{tool_call_id}"),
+                            };
+                            self.persist_request_budget(&trace_id, &task_budget)
+                                .await
+                                .map_err(|failure| ClawError::ContextRecoveryRequired {
+                                    trace_id: trace_id.clone(),
+                                    run_id: original_run,
+                                    reason: format!(
+                                        "consumed task budget could not be persisted: {failure}"
+                                    ),
+                                })?;
+                        }
                         if !matches!(
                             &error,
                             ClawError::ConfirmationRequired { .. }
                                 | ClawError::RecoveryRequired { .. }
+                                | ClawError::ContextRecoveryRequired { .. }
                         ) {
                             on_event(StepEvent::ToolCallFailed {
                                 trace_id: trace_id.clone(),
@@ -944,33 +1142,51 @@ impl Agent {
                         return Err(error);
                     }
                 };
-                budget_usage.record_tool_output(result.len(), &run_budget)?;
+                let projection = result.text_projection();
+                if self.skill_invocations.is_some() {
+                    if result.is_error {
+                        return Err(ClawError::Tool(projection));
+                    }
+                    explicit_report = Some(result.structured_value()?.to_string());
+                }
+                if self.tool_call.is_some() {
+                    if result.is_error {
+                        return Err(ClawError::Tool(projection));
+                    }
+                    explicit_report = Some(projection.clone());
+                }
+                budget_usage.record_tool_output(
+                    serialized_size(&result, run_budget.max_tool_output_bytes)?,
+                    &run_budget,
+                )?;
                 // Environment evidence, read from what the tool actually
                 // returned. Every non-error result reaching this point is a
                 // durably `Committed` action: an uncertain side effect
                 // interrupts the graph instead and is returned above as
                 // `RecoveryRequired`, so it can never be counted here.
-                let outcome = classify_committed_output(&result);
+                let outcome = if result.is_error {
+                    EccActionOutcome::Failure
+                } else {
+                    classify_committed_output(&projection)
+                };
                 env_outcomes.push(outcome);
                 env_evidence.push(EccActionEvidence {
                     run_id: format!("agent:{trace_id}:tool:{tool_call_id}"),
                     action_id: tool_call_id.clone(),
                     tool_name: tool_name.clone(),
-                    ack_stage: serde_json::from_str::<serde_json::Value>(result.trim())
-                        .ok()
-                        .and_then(|value| {
-                            value
-                                .get("ack_stage")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_string)
-                        }),
+                    ack_stage: result.structured_value().ok().and_then(|value| {
+                        value
+                            .get("ack_stage")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    }),
                 });
-                if result.starts_with("Error:") || result.starts_with("Tool not found:") {
+                if result.is_error {
                     on_event(StepEvent::ToolCallFailed {
                         trace_id: trace_id.clone(),
                         tool_name,
                         call_id: tool_call_id.clone(),
-                        error: result.clone(),
+                        error: projection.clone(),
                         at: chrono::Utc::now(),
                     });
                 } else {
@@ -978,14 +1194,14 @@ impl Agent {
                         trace_id: trace_id.clone(),
                         tool_name,
                         call_id: tool_call_id.clone(),
-                        output_summary: summarize_for_event(&result),
+                        output_summary: summarize_for_event(&projection),
                         duration_ms,
                         at: chrono::Utc::now(),
                     });
                 }
                 self.context.add_message(Message {
                     role: Role::Tool,
-                    content: truncate_tool_result(&result),
+                    content: result.into(),
                     name: None,
                     tool_call_id: Some(tool_call_id),
                     tool_calls: None,
@@ -993,6 +1209,22 @@ impl Agent {
             }
 
             pending_tool_calls.clear();
+            if let Some(content) = explicit_report {
+                return self
+                    .complete_text_response(
+                        CompletionInput {
+                            trace_id: &trace_id,
+                            message,
+                            iteration,
+                            tool_calls_received,
+                            content,
+                            env_evidence: &env_evidence,
+                            env_success: fold_env_verdict(&env_outcomes),
+                        },
+                        on_ecc,
+                    )
+                    .await;
+            }
             if self.maybe_compress() {
                 task_budget.charge_compaction().map_err(budget_error)?;
                 budget_usage.record_compaction(&run_budget)?;
@@ -1077,7 +1309,10 @@ impl Agent {
         let mut reflection_issue = false;
         let mut revision_applied = false;
         let mut critique_for_ecc = None;
-        let final_content = if self.config.enable_reflection {
+        let final_content = if self.config.enable_reflection
+            && self.skill_invocations.is_none()
+            && self.tool_call.is_none()
+        {
             match self
                 .reflect_with_outcome(input.message, &input.content)
                 .await
@@ -1140,7 +1375,7 @@ impl Agent {
         };
         self.context.add_message(Message {
             role: Role::Assistant,
-            content: final_content.clone(),
+            content: final_content.clone().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -1158,15 +1393,18 @@ impl Agent {
         // Reviewable candidates are stored first, then promoted or rejected by
         // an explicit human decision. Pending candidates stay excluded from
         // memory recall.
-        let candidate_reference = self
-            .store_memory(
+        let candidate_reference = if self.tool_call.is_none() {
+            self.store_memory(
                 input.trace_id,
                 input.message,
                 &final_content,
                 learning_candidate.as_ref(),
             )
             .await
-            .map(|memory_id| format!("memory:{memory_id}"));
+            .map(|memory_id| format!("memory:{memory_id}"))
+        } else {
+            None
+        };
         on_ecc(ecc, candidate_reference);
         Ok((final_content, input.iteration))
     }
@@ -1187,21 +1425,33 @@ impl Agent {
             self.config.max_tokens as usize,
             self.config.embedded,
         );
-        let latest_user_text = self
-            .context
-            .messages_iter()
-            .rev()
-            .find(|message| message.role == Role::User)
-            .map_or("", |message| message.content.as_str());
-        let input_parts = self
-            .pending_input_parts
-            .as_deref()
-            .map(|parts| {
-                ContentPart::effective_for_user_message(latest_user_text, parts)
-                    .map(Arc::new)
-                    .map_err(ClawError::Config)
-            })
-            .transpose()?;
+        let history = self.context.messages_arc();
+        let latest_user_text = claw_api::latest_user_message_index(history.as_ref())
+            .and_then(|index| history.get(index))
+            .map_or_else(
+                || std::borrow::Cow::Borrowed(""),
+                |message| message.content.text_projection(),
+            );
+        let input_parts =
+            self.pending_input_parts
+                .as_deref()
+                .filter(|_| {
+                    !self.context.messages_iter().any(|message| {
+                        matches!(message.content, claw_api::MessageContent::User { .. })
+                    })
+                })
+                .map(|parts| {
+                    if parts
+                        .iter()
+                        .any(|part| matches!(part, ContentPart::ImageRef { .. }))
+                    {
+                        return Ok(Arc::new(parts.clone()));
+                    }
+                    ContentPart::effective_for_user_message(&latest_user_text, parts)
+                        .map(Arc::new)
+                        .map_err(ClawError::Config)
+                })
+                .transpose()?;
         let media_tokens = input_parts
             .as_deref()
             .map_or(0, |parts| TokenEstimator::estimate_content_parts(parts));
@@ -1215,7 +1465,7 @@ impl Agent {
         ) {
             messages.push(Message {
                 role: Role::System,
-                content: prompt,
+                content: prompt.into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
@@ -1236,11 +1486,13 @@ impl Agent {
             .saturating_add(media_tokens);
         let message_budget = context_window.checked_sub(reserved).ok_or_else(|| {
             ClawError::Agent(format!(
-                "Provider context budget exhausted before conversation messages: window={context_window}, output_reserve={}, headroom={headroom}, fixed_input={}",
+                "Provider context budget exhausted before conversation messages: window={context_window}, output_reserve={}, headroom={headroom}, fixed_input={}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}, conversation_tokens={}, pinned_messages={}",
                 self.config.max_tokens,
                 system_tokens
                     .saturating_add(tool_tokens)
                     .saturating_add(media_tokens),
+                self.context.estimated_tokens(),
+                self.context.pinned_count(),
             ))
         })?;
         let context_messages = self
@@ -1248,7 +1500,10 @@ impl Agent {
             .messages_within_budget(message_budget)
             .ok_or_else(|| {
                 ClawError::Agent(format!(
-                    "Pinned context and latest message group exceed provider input budget of {message_budget} tokens"
+                    "Pinned context and latest message group exceed provider input budget of {message_budget} tokens: window={context_window}, output_reserve={}, headroom={headroom}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}, conversation_tokens={}, pinned_messages={}",
+                    self.config.max_tokens,
+                    self.context.estimated_tokens(),
+                    self.context.pinned_count(),
                 ))
             })?;
         messages.extend(context_messages);
@@ -1259,7 +1514,8 @@ impl Agent {
             .saturating_add(headroom);
         if request_upper_bound > context_window {
             return Err(ClawError::Agent(format!(
-                "Provider request exceeds configured context window: upper_bound={request_upper_bound}, window={context_window}"
+                "Provider request exceeds configured context window: upper_bound={request_upper_bound}, window={context_window}, output_reserve={}, headroom={headroom}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}",
+                self.config.max_tokens,
             )));
         }
 
@@ -1306,14 +1562,14 @@ impl Agent {
         let messages = vec![
             Message {
                 role: Role::System,
-                content: system_prompt,
+                content: system_prompt.into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
             },
             Message {
                 role: Role::User,
-                content: user_prompt,
+                content: user_prompt.into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
@@ -1367,10 +1623,10 @@ impl Agent {
             self.config.max_tokens as usize,
             self.config.embedded,
         );
-        let results = match memory.search(query.to_string(), 8).await {
+        let results = match memory.recall(query.to_string(), 8).await {
             Ok(r) => r,
             Err(e) => {
-                warn!("Memory search failed: {}", e);
+                warn!("Memory recall unavailable: {}", e);
                 return;
             }
         };
@@ -1391,7 +1647,7 @@ impl Agent {
             // authority of a system instruction. The explicit wrapper from
             // MemoryRouter remains the data trust boundary.
             role: Role::User,
-            content: memory_context,
+            content: memory_context.into(),
             name: Some("retrieved_memory".to_string()),
             tool_call_id: None,
             tool_calls: None,
@@ -1433,7 +1689,7 @@ impl Agent {
                         result.steps.len(),
                         result.avg_confidence,
                         result.had_reconsideration,
-                    ),
+                    ).into(),
                     name: Some("kgr_evidence".to_string()),
                     tool_call_id: None,
                     tool_calls: None,
@@ -1463,6 +1719,8 @@ impl Agent {
             AgentCheckpointPhase::ToolsPending
         };
         let checkpoint = AgentCheckpoint {
+            skill_invocations: self.skill_invocations.clone(),
+            tool_call: self.tool_call.clone(),
             version: AGENT_CHECKPOINT_VERSION,
             trace_id: trace_id.to_string(),
             user_message: user_message.to_string(),
@@ -1490,6 +1748,30 @@ impl Agent {
         }
     }
 
+    async fn persist_request_budget(
+        &self,
+        trace_id: &str,
+        budget: &TaskBudget,
+    ) -> Result<(), ClawError> {
+        let ledger = self.request_ledger.as_ref().ok_or_else(|| {
+            ClawError::Execution("budget checkpoint has no original request ledger".into())
+        })?;
+        let owner = self
+            .graph_owner
+            .as_ref()
+            .filter(|owner| owner.trace_id == trace_id)
+            .ok_or_else(|| {
+                ClawError::Execution("budget checkpoint has no original owner".into())
+            })?;
+        let checkpoint = budget.checkpoint().map_err(budget_error)?;
+        let work = budget
+            .try_begin_work(BudgetPhase::Recovery)
+            .map_err(budget_error)?;
+        ledger
+            .update_request_budget_for_owner(owner, &checkpoint, work)
+            .await
+    }
+
     async fn save_completed_checkpoint(
         &self,
         trace_id: &str,
@@ -1502,6 +1784,8 @@ impl Agent {
             return Ok(());
         };
         let checkpoint = AgentCheckpoint {
+            skill_invocations: self.skill_invocations.clone(),
+            tool_call: self.tool_call.clone(),
             version: AGENT_CHECKPOINT_VERSION,
             trace_id: trace_id.to_string(),
             user_message: user_message.to_string(),
@@ -1521,6 +1805,9 @@ impl Agent {
         };
         match &self.task_budget {
             Some(budget) => {
+                if self.tool_call.is_some() || self.skill_invocations.is_some() {
+                    self.persist_request_budget(trace_id, budget).await?;
+                }
                 manager
                     .save_for_request(&checkpoint, budget, self.provider_cancellation.clone())
                     .await
@@ -1674,31 +1961,6 @@ impl Agent {
         }
     }
 
-    /// Store an explicit scheduler memory task.
-    pub(super) async fn store_scheduled_memory(&self, content: &str) -> Result<String, ClawError> {
-        let content = content.trim();
-        if content.is_empty() {
-            return Err(ClawError::Memory(
-                "scheduled memory task content cannot be empty".to_string(),
-            ));
-        }
-
-        let memory = self.memory.as_ref().ok_or_else(|| {
-            ClawError::Memory("scheduled memory task requires configured memory".to_string())
-        })?;
-
-        let metadata = MemoryMetadata {
-            source: "scheduled_memory_task".to_string(),
-            timestamp: chrono::Utc::now(),
-            tags: vec!["scheduled".to_string(), "memory".to_string()],
-            importance: 0.7,
-        };
-
-        let id = memory.store(content.to_string(), metadata).await?;
-        debug!("Scheduled memory task stored as {}", id);
-        Ok(format!("Memory task stored: {id}"))
-    }
-
     /// Process a user message through the durable agent path while reporting events.
     ///
     /// Tool callbacks are emitted in provider-declared order, even when tool
@@ -1749,7 +2011,7 @@ impl Agent {
         self.recall_memories(message).await;
         self.context.add_message(Message {
             role: Role::User,
-            content: message.to_string(),
+            content: message.to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -1769,7 +2031,7 @@ impl Agent {
             .await?;
         self.context.add_message(Message {
             role: Role::Assistant,
-            content: response.clone(),
+            content: response.clone().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -1881,6 +2143,7 @@ impl Agent {
                             &error,
                             ClawError::ConfirmationRequired { .. }
                                 | ClawError::RecoveryRequired { .. }
+                                | ClawError::ContextRecoveryRequired { .. }
                         ),
                         context_tokens: self.context.estimated_tokens(),
                         context_budget: self.context.token_budget(),
@@ -1965,27 +2228,6 @@ fn summarize_for_event(output: &str) -> String {
         "(empty output)".to_string()
     } else {
         summary
-    }
-}
-
-fn truncate_tool_result(content: &str) -> String {
-    let char_count = content.chars().count();
-    if char_count > 4000 {
-        let head_end = content
-            .char_indices()
-            .nth(2000)
-            .map(|(idx, _)| idx)
-            .unwrap_or(content.len());
-        let tail_start = content
-            .char_indices()
-            .nth(char_count - 2000)
-            .map(|(idx, _)| idx)
-            .unwrap_or(0);
-        let head = &content[..head_end];
-        let tail = &content[tail_start..];
-        format!("{}...[TRUNCATED]...{}", head, tail)
-    } else {
-        content.to_string()
     }
 }
 
@@ -2390,6 +2632,14 @@ mod managed_budget_tests {
         ) -> Result<Vec<claw_api::SearchResult>, ClawError> {
             Ok(vec![])
         }
+        async fn recall(
+            &self,
+            query: String,
+            limit: usize,
+        ) -> Result<Vec<claw_api::SearchResult>, ClawError> {
+            self.search(query, limit).await
+        }
+
         async fn get(&self, _: &str) -> Result<Option<claw_api::MemoryEntry>, ClawError> {
             Ok(None)
         }
@@ -2467,6 +2717,14 @@ mod managed_budget_tests {
             _: usize,
         ) -> Result<Vec<claw_api::SearchResult>, ClawError> {
             Ok(vec![])
+        }
+
+        async fn recall(
+            &self,
+            query: String,
+            limit: usize,
+        ) -> Result<Vec<claw_api::SearchResult>, ClawError> {
+            self.search(query, limit).await
         }
 
         async fn get(&self, _: &str) -> Result<Option<claw_api::MemoryEntry>, ClawError> {
@@ -2627,15 +2885,15 @@ mod managed_budget_tests {
             self.inner.request_tail_status(trace_id).await
         }
 
-        async fn consume_request_tail_with_top_up(
+        async fn replenish_request_tail_and_write(
             &self,
             trace_id: &str,
             tail: claw_api::storage_budget::RequestWalTail,
-            top_up: claw_api::storage_budget::RequestWalTail,
             demands: &[claw_api::storage_budget::StorageDemand],
-        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>, ClawError> {
+        ) -> Result<Option<Box<dyn claw_api::storage_budget::StorageReservation>>, ClawError>
+        {
             self.inner
-                .consume_request_tail_with_top_up(trace_id, tail, top_up, demands)
+                .replenish_request_tail_and_write(trace_id, tail, demands)
                 .await
         }
 
@@ -2768,6 +3026,8 @@ mod managed_budget_tests {
                 &crate::AgentToolProfile::all(),
                 &[],
                 None,
+                None,
+                None,
                 &checkpoint,
                 budget.clone(),
                 claim_work,
@@ -2800,6 +3060,79 @@ mod managed_budget_tests {
             finish: Notify::new(),
             calls: AtomicUsize::new(0),
         })
+    }
+
+    #[tokio::test]
+    async fn managed_request_budget_persists_usage_without_resetting_original_context() {
+        let fixture = dependency_fixture().await;
+        let provider = blocking_provider();
+        let mut agent = dependency_agent(provider.clone(), &fixture);
+        let stored_budget = || async {
+            fixture
+                .manager
+                .get_request(
+                    &fixture.owner.namespace,
+                    &fixture.owner.thread_id,
+                    &fixture.owner.request_id,
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .budget
+                .unwrap()
+        };
+        let original = stored_budget().await;
+
+        for missing in ["owner", "trace", "ledger"] {
+            agent.graph_owner = Some(fixture.owner.clone());
+            agent.request_ledger = Some(fixture.manager.clone());
+            let trace = match missing {
+                "owner" => {
+                    agent.graph_owner = None;
+                    fixture.owner.trace_id.as_str()
+                }
+                "ledger" => {
+                    agent.request_ledger = None;
+                    fixture.owner.trace_id.as_str()
+                }
+                _ => "another-trace",
+            };
+            assert!(matches!(
+                agent.persist_request_budget(trace, &fixture.budget).await,
+                Err(ClawError::Execution(_))
+            ));
+        }
+        agent.graph_owner = Some(fixture.owner.clone());
+        agent.request_ledger = Some(fixture.manager.clone());
+        assert_eq!(stored_budget().await, original);
+
+        fixture.budget.charge_tool(BudgetPhase::Ordinary).unwrap();
+        fixture.budget.charge_output(162).unwrap();
+        fixture.budget.restrict_to_read_only();
+        fixture.budget.cancel();
+        agent
+            .persist_request_budget(&fixture.owner.trace_id, &fixture.budget)
+            .await
+            .unwrap();
+        let stored = stored_budget().await;
+        assert_eq!(stored.received_at_utc, original.received_at_utc);
+        assert_eq!(stored.deadline_utc, original.deadline_utc);
+        assert_eq!(stored.limits, original.limits);
+        assert_eq!(stored.usage.tool_calls, 1);
+        assert_eq!(stored.usage.tool_output_bytes, 162);
+        assert!(stored.usage.elapsed_ms >= original.usage.elapsed_ms);
+        assert!(stored.cancelled && stored.read_only);
+
+        let reset = TaskBudget::new(original.limits, Instant::now()).unwrap();
+        assert!(matches!(
+            agent.persist_request_budget(&fixture.owner.trace_id, &reset).await,
+            Err(ClawError::Execution(message)) if message.contains("reset")
+        ));
+        assert_eq!(stored_budget().await, stored);
+        assert_eq!(fixture.budget.active_work(), 0);
+        assert_eq!(reset.active_work(), 0);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        fixture.manager.close().await;
     }
 
     #[tokio::test]

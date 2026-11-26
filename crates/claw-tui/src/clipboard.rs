@@ -196,6 +196,12 @@ impl std::fmt::Display for ClipboardError {
 
 impl std::error::Error for ClipboardError {}
 
+impl From<std::io::Error> for ClipboardError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
 /// Quick copy helper
 pub fn copy_to_clipboard(text: &str) -> Result<(), ClipboardError> {
     Clipboard::new().copy(text)
@@ -209,11 +215,6 @@ pub fn paste_from_clipboard() -> Result<String, ClipboardError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_clipboard_new() {
-        let _cb = Clipboard::new();
-    }
 
     #[test]
     fn test_clipboard_empty() {

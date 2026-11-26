@@ -22,6 +22,14 @@ arm_qemu=${MICRODUCK_AARCH64_QEMU:-qemu-aarch64}
 arm_qemu_prefix=/usr/aarch64-linux-gnu
 arm_compiler=aarch64-linux-gnu-gcc
 arm_ar=aarch64-linux-gnu-ar
+host_compiler=${MICRODUCK_X86_64_CC:-gcc}
+host_ar=${MICRODUCK_X86_64_AR:-ar}
+host_loader=${MICRODUCK_X86_64_LOADER:-}
+if [ -n "$host_loader" ]; then
+    [ -n "${MICRODUCK_DEPLOY_SDK:-}" ] && [ -x "$host_compiler" ] && [ -x "$host_ar" ] && [ -x "$host_loader" ] || {
+        echo 'Private x86_64 deployment SDK is unavailable' >&2; exit 2;
+    }
+fi
 private_tool_dir=
 case " $targets " in
     *' aarch64-unknown-linux-gnu '*)
@@ -101,7 +109,12 @@ run_clean() {
     if [ "$target" = aarch64-unknown-linux-gnu ]; then
         env -i PATH=/usr/bin:/bin LC_ALL=C "$arm_qemu" -L "$arm_qemu_prefix" "$@"
     else
-        env -i PATH=/usr/bin:/bin LC_ALL=C "$@"
+        if [ -n "$host_loader" ]; then
+            env -i PATH=/usr/bin:/bin LC_ALL=C "$host_loader" \
+                --library-path "$MICRODUCK_DEPLOY_SDK/lib/x86_64-linux-gnu:$MICRODUCK_DEPLOY_SDK/usr/lib/x86_64-linux-gnu" "$@"
+        else
+            env -i PATH=/usr/bin:/bin LC_ALL=C "$@"
+        fi
     fi
 }
 
@@ -133,7 +146,7 @@ grep -Eq '^#define SQLITE_VERSION +"3\.51\.3"' "$sqlite_src/sqlite3.h"
 
 for target in $targets; do
     case "$target" in
-        x86_64-unknown-linux-gnu) compiler=gcc; machine='Advanced Micro Devices X86-64' ;;
+        x86_64-unknown-linux-gnu) compiler=$host_compiler; machine='Advanced Micro Devices X86-64' ;;
         aarch64-unknown-linux-gnu) compiler=$arm_compiler; machine=AArch64 ;;
     esac
     package="$output/$target"
@@ -168,12 +181,18 @@ for target in $targets; do
     if [ "$target" = aarch64-unknown-linux-gnu ]; then
         "$arm_qemu" -L "$arm_qemu_prefix" "$output/sqlite-probe-$target" "$package/lib/claw/libsqlite3.so.0"
     else
-        "$output/sqlite-probe-$target" "$package/lib/claw/libsqlite3.so.0"
+        run_clean "$output/sqlite-probe-$target" "$package/lib/claw/libsqlite3.so.0"
     fi
 
     (
-        export LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_STATIC=0
+        # Keep pkg-config from replacing the private SQLite with the native GUI library.
+        export LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_STATIC=0 SQLITE3_NO_PKG_CONFIG=1
         export SQLITE3_LIB_DIR="$package/lib/claw" SQLITE3_INCLUDE_DIR="$sqlite_src"
+        if [ "$target" = x86_64-unknown-linux-gnu ]; then
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$host_compiler"
+            export CC_x86_64_unknown_linux_gnu="$host_compiler"
+            export AR_x86_64_unknown_linux_gnu="$host_ar"
+        fi
         if [ "$target" = aarch64-unknown-linux-gnu ]; then
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$arm_compiler"
             export CC_aarch64_unknown_linux_gnu="$arm_compiler"
@@ -210,6 +229,9 @@ for target in $targets; do
         unset LD_LIBRARY_PATH LD_PRELOAD
         if [ "$target" = aarch64-unknown-linux-gnu ]; then
             "$arm_qemu" -L "$arm_qemu_prefix" -E LD_DEBUG=libs "$package/bin/claw" --version
+        elif [ -n "$host_loader" ]; then
+            LD_DEBUG=libs "$host_loader" \
+                --library-path "$MICRODUCK_DEPLOY_SDK/lib/x86_64-linux-gnu:$MICRODUCK_DEPLOY_SDK/usr/lib/x86_64-linux-gnu" "$package/bin/claw" --version
         else
             LD_DEBUG=libs "$package/bin/claw" --version
         fi

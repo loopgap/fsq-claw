@@ -1,21 +1,7 @@
-//! Facade-level deterministic tests for skill sequence orchestration: the
-//! `SopEngine` wiring through `RuntimeServices` and `RuntimeFacade`.
-//!
-//! Covered, in one file, without docker, network, or hardware:
-//! 1. sequence definition loads from host-provisioned TOML and every step
-//!    executes in definition order through the runtime kernel;
-//! 2. a mid-sequence failure that provably applied nothing settles the
-//!    sequence on the `Failed` terminal and the later steps never run;
-//! 3. a mid-sequence failure on an effectful step settles `Uncertain` — the
-//!    side-effect state is unknown, so no automatic retry;
-//! 4. an out-of-band emergency stop dispatched while a sequence step holds
-//!    the ordinary lane still completes inside the bounded window through the
-//!    reserved safety lane (`SAFETY_ACTION_LANE_CAPACITY == 1`,
-//!    `execution.rs:312-318`), and the sequence then continues to settle.
-//!
-//! The stop tool mirrors the `emergency_stop` semantics of `robot_control`
-//! (safety_action, effectful, completion evidence), which is exactly how the
-//! `microduck_motion` stop is routed.
+//! Fixed SOP sources compile to the canonical skill request and durable graph.
+//! Tests cover ordered leaf execution, failure propagation, uncertain effects,
+//! and rejection of an extension claiming the builtin safety lane.
+//! Actual builtin stop preemption is exercised by facade_estop_under_load.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -140,6 +126,7 @@ impl Tool for SequenceProbeTool {
         ToolSemantics {
             read_only: true,
             idempotent: true,
+            external_side_effect: false,
             ..ToolSemantics::default()
         }
     }
@@ -182,6 +169,7 @@ impl Tool for SequenceReadOnlyFailTool {
         ToolSemantics {
             read_only: true,
             idempotent: true,
+            external_side_effect: false,
             ..ToolSemantics::default()
         }
     }
@@ -377,17 +365,29 @@ impl Tool for SequenceEmergencyStopTool {
 /// own runtime so kernel health state cannot leak between scenarios.
 async fn assemble(
     tools: Vec<Arc<dyn Tool>>,
+    source: &str,
 ) -> (Arc<RuntimeServices>, Arc<RuntimeFacade>, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!(
         "claw-runtime-skill-sequence-{}",
         uuid::Uuid::new_v4()
     ));
+    std::fs::create_dir_all(&root).unwrap();
+    let source_path = root.join("workflow.toml");
+    std::fs::write(&source_path, source).unwrap();
     let mut config = Config::default();
     config.workspace.root = root.clone();
     config.workspace.logs_dir = root.join("logs");
     config.workspace.memory_dir = root.join("runtime");
     config.workspace.temp_dir = root.join("tmp");
     config.memory.path = root.join("memory.sqlite3");
+    config
+        .extensions
+        .skills
+        .push(claw_config::SkillSourceConfig {
+            path: source_path,
+            required: true,
+            timeout_ms: None,
+        });
     let services = Arc::new(
         RuntimeServices::start_with_tools(&config, RuntimeProfile::PcAgent, tools)
             .await
@@ -395,13 +395,16 @@ async fn assemble(
     );
     let provider: Arc<dyn Provider> = Arc::new(StubProvider);
     let factory_provider = Arc::clone(&provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.join("config.toml"),
-        config,
-        provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&services));
     (services, facade, root)
 }
@@ -411,30 +414,114 @@ async fn teardown(services: &Arc<RuntimeServices>, root: &std::path::Path) {
     std::fs::remove_dir_all(root).ok();
 }
 
+async fn observe_sequence(
+    facade: &Arc<RuntimeFacade>,
+    root: &std::path::Path,
+    name: &str,
+) -> claw_api::Result<claw_runtime::sop::SopSequenceOutcome> {
+    use sqlx::Connection;
+    let accepted = facade
+        .dispatch_skill_sequence(name)
+        .await
+        .map_err(|error| ClawError::Execution(error.to_string()))?;
+    let snapshot = tokio::time::timeout(SETTLE_DEADLINE, async {
+        loop {
+            let snapshot = facade.get_run_snapshot(&accepted.run_id).await.unwrap();
+            if snapshot.state.is_terminal() || snapshot.recovery_required {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|error| ClawError::Execution(error.to_string()))?;
+    let state = if snapshot.recovery_required {
+        SopSequenceState::Uncertain
+    } else if snapshot.state == claw_api::RunLifecycleState::Failed {
+        SopSequenceState::Failed
+    } else {
+        let message = snapshot
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == claw_api::Role::Assistant)
+            .ok_or_else(|| {
+                ClawError::Execution("sequence completed without its recorded report".into())
+            })?;
+        let report: serde_json::Value = serde_json::from_str(&message.content.text_projection())
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        match report["outcome"].as_str() {
+            Some("succeeded") => SopSequenceState::Succeeded,
+            Some("failed") => SopSequenceState::Failed,
+            Some("unknown") => SopSequenceState::Uncertain,
+            _ => {
+                return Err(ClawError::Serialization(
+                    "sequence report has no outcome".into(),
+                ));
+            }
+        }
+    };
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(root.join("runtime/graph-checkpoints.db"))
+        .read_only(true);
+    let mut connection = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    let rows: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT tool_actions.data FROM tool_actions JOIN graph_runs USING(run_id) WHERE graph_runs.owner_namespace = 'runtime' AND graph_runs.owner_trace_id = ?")
+        .bind(&accepted.trace_id).fetch_all(&mut connection).await.unwrap();
+    connection.close().await.unwrap();
+    let mut records = rows
+        .into_iter()
+        .map(|(data,)| serde_json::from_slice::<claw_runtime::ToolActionRecord>(&data))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    records.retain(|record| record.tool_name != "skill_run");
+    records.sort_by_key(|record| record.updated_at);
+    let steps = records
+        .into_iter()
+        .enumerate()
+        .map(|(index, record)| {
+            let success =
+                record.phase == claw_runtime::ToolActionPhase::Committed && record.error.is_none();
+            let message = match record.error {
+                Some(error) => error.message,
+                None => record
+                    .output
+                    .ok_or_else(|| ClawError::Execution("step has no durable output".into()))?
+                    .text_projection(),
+            };
+            Ok(claw_runtime::sop::StepRecord {
+                index,
+                action: record.tool_name,
+                success,
+                message,
+            })
+        })
+        .collect::<claw_api::Result<Vec<_>>>()?;
+    Ok(claw_runtime::sop::SopSequenceOutcome {
+        name: name.into(),
+        state,
+        steps,
+    })
+}
+
 #[tokio::test]
 async fn skill_sequence_runs_steps_in_order_and_settles_succeeded() {
     let log = Arc::new(CallLog::default());
     let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(SequenceProbeTool {
         log: Arc::clone(&log),
     })];
-    let (_services, facade, root) = assemble(tools).await;
-
-    facade
-        .load_skill_sequences(
-            r#"
+    let source = r#"
 [sop.patrol_ok]
 trigger = { type = "event", event_type = "test" }
 steps = [
     { action = "seq_probe", args = { label = "first" } },
     { action = "seq_probe", args = { label = "second" } },
 ]
-"#,
-        )
-        .await
-        .expect("sequence definitions should load");
+"#;
+    let (_services, facade, root) = assemble(tools, source).await;
 
-    let outcome = facade
-        .dispatch_skill_sequence("patrol_ok")
+    let outcome = observe_sequence(&facade, &root, "patrol_ok")
         .await
         .expect("sequence should execute");
     assert_eq!(outcome.state, SopSequenceState::Succeeded);
@@ -468,11 +555,7 @@ async fn skill_sequence_mid_failure_without_effect_settles_failed() {
             log: Arc::clone(&log),
         }),
     ];
-    let (_services, facade, root) = assemble(tools).await;
-
-    facade
-        .load_skill_sequences(
-            r#"
+    let source = r#"
 [sop.patrol_fails]
 trigger = { type = "event", event_type = "test" }
 steps = [
@@ -480,13 +563,10 @@ steps = [
     { action = "seq_read_only_fail", args = {} },
     { action = "seq_probe", args = { label = "never" } },
 ]
-"#,
-        )
-        .await
-        .expect("sequence definitions should load");
+"#;
+    let (_services, facade, root) = assemble(tools, source).await;
 
-    let outcome = facade
-        .dispatch_skill_sequence("patrol_fails")
+    let outcome = observe_sequence(&facade, &root, "patrol_fails")
         .await
         .expect("sequence should execute");
     assert_eq!(
@@ -518,11 +598,7 @@ async fn skill_sequence_mid_failure_with_effect_settles_uncertain() {
             log: Arc::clone(&log),
         }),
     ];
-    let (_services, facade, root) = assemble(tools).await;
-
-    facade
-        .load_skill_sequences(
-            r#"
+    let source = r#"
 [sop.patrol_uncertain]
 trigger = { type = "event", event_type = "test" }
 steps = [
@@ -530,13 +606,10 @@ steps = [
     { action = "seq_effect_fail", args = {} },
     { action = "seq_probe", args = { label = "never" } },
 ]
-"#,
-        )
-        .await
-        .expect("sequence definitions should load");
+"#;
+    let (_services, facade, root) = assemble(tools, source).await;
 
-    let outcome = facade
-        .dispatch_skill_sequence("patrol_uncertain")
+    let outcome = observe_sequence(&facade, &root, "patrol_uncertain")
         .await
         .expect("sequence should execute");
     assert_eq!(
@@ -557,7 +630,7 @@ steps = [
 }
 
 #[tokio::test]
-async fn emergency_stop_preempts_parked_sequence_step_through_reserved_lane() {
+async fn untrusted_stop_cannot_claim_safety_lane_during_sequence() {
     let log = Arc::new(CallLog::default());
     let normal_active = Arc::new(AtomicUsize::new(0));
     let entry_unsaturated = Arc::new(AtomicBool::new(false));
@@ -577,29 +650,23 @@ async fn emergency_stop_preempts_parked_sequence_step_through_reserved_lane() {
             log: Arc::clone(&log),
         }),
     ];
-    let (services, facade, root) = assemble(tools).await;
-
-    facade
-        .load_skill_sequences(
-            r#"
+    let source = r#"
 [sop.move_then_probe]
 trigger = { type = "event", event_type = "test" }
 steps = [
     { action = "seq_skill_move", args = {} },
     { action = "seq_probe", args = { label = "after-move" } },
 ]
-"#,
-        )
-        .await
-        .expect("sequence definitions should load");
+"#;
+    let (services, facade, root) = assemble(tools, source).await;
 
     // Start the sequence in the background: step one occupies the ordinary
     // lane and parks there.
     let sequence_task = {
         let facade = Arc::clone(&facade);
+        let root = root.clone();
         tokio::spawn(async move {
-            facade
-                .dispatch_skill_sequence("move_then_probe")
+            observe_sequence(&facade, &root, "move_then_probe")
                 .await
                 .expect("sequence should execute")
         })
@@ -612,9 +679,8 @@ steps = [
     .await
     .expect("parked sequence step should enter the ordinary lane");
 
-    // Out-of-band emergency stop through the kernel: it must not queue behind
-    // the parked ordinary step. The reserved safety lane (one permit, see
-    // SAFETY_ACTION_LANE_CAPACITY) is what makes this bounded.
+    // An extension claiming safety_action is rejected before its effect window.
+    // It cannot acquire the reserved lane while the sequence remains parked.
     let stop_request = ExecutionRequest::new(
         "sop-estop",
         "emergency stop during a skill sequence",
@@ -628,7 +694,8 @@ steps = [
     let stop = tokio::time::timeout(ESTOP_DEADLINE, services.kernel().dispatch(stop_request))
         .await
         .expect("emergency stop was queued behind the parked sequence step");
-    assert_eq!(stop.state, ExecutionState::Succeeded);
+    assert_ne!(stop.state, ExecutionState::Succeeded);
+    assert!(!log.snapshot().iter().any(|entry| entry == "stop"));
     assert!(
         !entry_unsaturated.load(Ordering::Acquire),
         "急停必须在普通车道仍被占满时进入执行，否则属于排队而非插队"
@@ -651,8 +718,8 @@ steps = [
     assert!(outcome.steps.iter().all(|record| record.success));
     assert_eq!(
         log.snapshot(),
-        vec!["move", "stop", "after-move"],
-        "急停插在泊住的步骤与后续步骤之间完成"
+        vec!["move", "after-move"],
+        "未受信停止被拒绝，不能插入任何副作用"
     );
 
     teardown(&services, &root).await;

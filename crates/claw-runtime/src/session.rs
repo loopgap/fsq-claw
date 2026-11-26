@@ -6,6 +6,7 @@ mod retention;
 mod review;
 
 use crate::AgentToolProfile;
+use claw_api::storage_budget::WalWriteScope;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -301,6 +302,10 @@ pub struct RequestRecord {
     pub request_id: String,
     pub user_message: String,
     pub input_parts: Vec<ContentPart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_invocations: Option<Vec<claw_api::SkillInvocation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<claw_api::ToolCall>,
     pub trace_id: String,
     pub snapshot_fingerprint: String,
     pub agent_id: String,
@@ -362,11 +367,57 @@ pub(crate) fn request_payload_matches(
     user_message: &str,
     input_parts: &[ContentPart],
 ) -> bool {
-    if let Some(digest) = acknowledged_payload_digest(&record.user_message) {
-        digest == request_input_digest(user_message, input_parts) && record.input_parts.is_empty()
+    request_payload_matches_with_skills(record, user_message, input_parts, None)
+}
+
+pub(crate) fn request_payload_matches_with_skills(
+    record: &RequestRecord,
+    user_message: &str,
+    input_parts: &[ContentPart],
+    invocations: Option<&[claw_api::SkillInvocation]>,
+) -> bool {
+    request_payload_matches_with_tool(record, user_message, input_parts, invocations, None)
+}
+
+pub(crate) fn request_payload_matches_with_tool(
+    record: &RequestRecord,
+    user_message: &str,
+    input_parts: &[ContentPart],
+    invocations: Option<&[claw_api::SkillInvocation]>,
+    tool_call: Option<&claw_api::ToolCall>,
+) -> bool {
+    if let Some(digest) = acknowledged_payload_digest(&record.user_message)
+        && record.lifecycle_state == RunLifecycleState::Completed
+        && record.messages.is_empty()
+    {
+        request_input_digest_with_tool(user_message, input_parts, invocations, tool_call)
+            .is_ok_and(|input| input == digest)
+            && record.input_parts.is_empty()
+            && record.skill_invocations.is_none()
+            && record.tool_call.is_none()
     } else {
-        record.user_message == user_message && record.input_parts == input_parts
+        record.user_message == user_message
+            && input_parts_match(&record.input_parts, input_parts)
+            && record.skill_invocations.as_deref() == invocations
+            && record.tool_call.as_ref() == tool_call
     }
+}
+
+pub(crate) fn input_parts_match(stored: &[ContentPart], incoming: &[ContentPart]) -> bool {
+    stored.len() == incoming.len()
+        && stored
+            .iter()
+            .zip(incoming)
+            .all(|(stored, incoming)| match stored {
+                ContentPart::ImageRef {
+                    original_sha256, ..
+                } if !matches!(incoming, ContentPart::ImageRef { .. }) => {
+                    serde_json::to_vec(incoming).is_ok_and(|bytes| {
+                        format!("{:x}", Sha256::digest(bytes)) == *original_sha256
+                    })
+                }
+                _ => stored == incoming,
+            })
 }
 
 /// Fields that are advanced together after a runtime event is durably emitted.
@@ -607,8 +658,11 @@ struct ManagedRequestClaim {
     run_id: String,
     tool_profile: AgentToolProfile,
     input_parts: Vec<ContentPart>,
+    skill_invocations: Option<Vec<claw_api::SkillInvocation>>,
+    tool_call: Option<claw_api::ToolCall>,
     outstanding_limit: Option<usize>,
     checkpoint: claw_api::budget::BudgetCheckpoint,
+    normalized_parts: Option<Vec<ContentPart>>,
 }
 
 impl ManagedRequestClaim {
@@ -681,12 +735,49 @@ pub struct SessionManager {
     storage_limiter: OnceLock<Arc<dyn claw_api::storage_budget::StorageLimiter>>,
     wal_vfs: OnceLock<claw_memory::sqlite_vfs::WalVfsDatabase>,
     retention_cursor: Arc<AtomicUsize>,
+    media: OnceLock<std::sync::Weak<crate::media::MediaStore>>,
     #[cfg(test)]
     lifecycle_write_faults: Arc<LifecycleWriteFaultHandle>,
     #[cfg(test)]
     managed_claim_write_hook: StdMutex<Option<Arc<ManagedClaimWriteHook>>>,
     #[cfg(test)]
     managed_message_write_hook: StdMutex<Option<Arc<ManagedMessageWriteHook>>>,
+}
+
+impl SessionManager {
+    pub(crate) fn bind_media_store(
+        &self,
+        media: &Arc<crate::media::MediaStore>,
+    ) -> Result<(), ClawError> {
+        self.media
+            .set(Arc::downgrade(media))
+            .map_err(|_| ClawError::Execution("session media store is already bound".into()))
+    }
+    pub(crate) fn try_lock_media_reference_writes(
+        &self,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::clone(&self.runtime_write_gate).try_lock_owned().ok()
+    }
+
+    pub(crate) async fn references_media(&self, id: &str) -> Result<bool, ClawError> {
+        // Searching the stored JSON conservatively also protects references in text summaries.
+        sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE instr(messages, ?) > 0) OR EXISTS(SELECT 1 FROM runtime_requests WHERE instr(messages, ?) > 0 OR instr(input_parts, ?) > 0) OR EXISTS(SELECT 1 FROM runtime_events WHERE instr(event, ?) > 0)",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(id)
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map(|found| found != 0)
+        .map_err(|error| ClawError::Database(error.to_string()))
+    }
+
+    pub(crate) async fn request_owns_active_media(&self, trace: &str) -> Result<bool, ClawError> {
+        sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE trace_id = ? AND (lifecycle_state NOT IN ('completed','cancelled','failed') OR ack_required != 0 OR recovery_action IS NOT NULL))")
+            .bind(trace).fetch_one(&self.pool).await.map(|found|found!=0).map_err(|error|ClawError::Database(error.to_string()))
+    }
 }
 
 #[derive(Clone)]
@@ -808,7 +899,9 @@ async fn write_managed_storage_metadata(
     use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome, ManagedWalReservation};
 
     let demands = memory_storage_demands(payload_bytes, false, true);
-    let guard = limiter.reserve(&demands).await?;
+    let guard = limiter
+        .reserve_wal_write(WalWriteScope::Independent, &demands)
+        .await?;
     let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, None).await?;
     let mut connection = ManagedWalConnection::bind(pool, vfs, reservation).await?;
     let outcome = match connection.parts() {
@@ -1613,6 +1706,7 @@ impl SessionManager {
             runtime_write_gate: Arc::new(Mutex::new(())),
             retention: OnceLock::new(),
             retention_cursor: Arc::new(AtomicUsize::new(0)),
+            media: OnceLock::new(),
             storage: Arc::new(OnceLock::new()),
             storage_limiter: OnceLock::new(),
             wal_vfs: OnceLock::new(),
@@ -1772,6 +1866,89 @@ impl SessionManager {
                     management::ManagementSuccess::Unwritten(result)
                     | management::ManagementSuccess::Committed(result) => result,
                 }
+            },
+        )
+        .await
+    }
+
+    /// Replace an inactive session only while the original snapshot still matches.
+    ///
+    /// Returns `false` when another writer changed the session or durable work
+    /// still needs its history. The conditional update also protects other processes.
+    pub(crate) async fn save_messages_if_unchanged(
+        &self,
+        expected: &Session,
+        messages: &[Message],
+    ) -> Result<bool, ClawError> {
+        let previous = serde_json::to_string(&expected.messages)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        let replacement = serde_json::to_string(messages)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        if previous.len() > 256 * 1024 || replacement.len() > 256 * 1024 {
+            return Err(ClawError::ResourceLimit(
+                "session messages exceed 256 KiB".to_string(),
+            ));
+        }
+        self.management_write(
+            replacement.len(),
+            true,
+            false,
+            (
+                expected.id.clone(),
+                expected.updated_at.clone(),
+                expected.agent_id.clone(),
+                previous,
+                replacement,
+            ),
+            |connection, (id, updated_at, agent_id, previous, replacement), managed| {
+                Box::pin(async move {
+                    let current: Option<(String, String, Option<String>)> = sqlx::query_as(
+                        "SELECT messages, updated_at, agent_id FROM sessions WHERE id = ?",
+                    )
+                    .bind(&id)
+                    .fetch_optional(&mut *connection)
+                    .await
+                    .map_err(|error| {
+                        MemoryWriteFailure::NotCommitted(ClawError::Database(error.to_string()))
+                    })?;
+                    let Some((current, current_updated_at, current_agent)) = current else {
+                        return Ok(management::ManagementSuccess::Unwritten(Ok(false)));
+                    };
+                    if current_updated_at != updated_at || current_agent != agent_id {
+                        return Ok(management::ManagementSuccess::Unwritten(Ok(false)));
+                    }
+                    // Legacy JSON can omit optional fields. Compare its content,
+                    // then use the exact stored bytes in the atomic update.
+                    if current != previous {
+                        let decode = |json: &str| {
+                            serde_json::from_str::<Vec<Message>>(json).map_err(|error| {
+                                MemoryWriteFailure::NotCommitted(ClawError::Serialization(
+                                    error.to_string(),
+                                ))
+                            })
+                        };
+                        if decode(&current)? != decode(&previous)? {
+                            return Ok(management::ManagementSuccess::Unwritten(Ok(false)));
+                        }
+                    }
+                    let result = management::management_statement!(
+                        connection,
+                        managed,
+                        sqlx::query(
+                            "UPDATE sessions SET messages = ?, updated_at = ? WHERE id = ? AND updated_at = ? AND agent_id IS ? AND messages = ? AND NOT EXISTS(SELECT 1 FROM runtime_requests WHERE thread_id = sessions.id AND (COALESCE(lifecycle_state, '') NOT IN ('completed', 'cancelled', 'failed') OR COALESCE(ack_required, 1) != 0 OR recovery_action IS NOT NULL)) AND NOT EXISTS(SELECT 1 FROM runtime_dependency_work WHERE thread_id = sessions.id AND (status IS NULL OR status != 'completed'))",
+                        )
+                        .bind(replacement)
+                        .bind(chrono::Utc::now().to_rfc3339())
+                        .bind(id)
+                        .bind(updated_at)
+                        .bind(agent_id)
+                        .bind(current),
+                        |error: sqlx::Error| ClawError::Database(error.to_string())
+                    );
+                    Ok(management::ManagementSuccess::Committed(Ok(
+                        result.rows_affected() == 1,
+                    )))
+                })
             },
         )
         .await
@@ -2000,6 +2177,8 @@ impl SessionManager {
         run_id: &str,
         tool_profile: &AgentToolProfile,
         input_parts: &[ContentPart],
+        skill_invocations: Option<&[claw_api::SkillInvocation]>,
+        tool_call: Option<&claw_api::ToolCall>,
         outstanding_limit: Option<usize>,
         checkpoint: &claw_api::budget::BudgetCheckpoint,
         budget: claw_api::budget::TaskBudget,
@@ -2015,6 +2194,8 @@ impl SessionManager {
                     run_id,
                     tool_profile,
                     input_parts,
+                    skill_invocations,
+                    tool_call,
                     outstanding_limit,
                     checkpoint,
                     budget,
@@ -2035,13 +2216,17 @@ impl SessionManager {
             run_id: run_id.to_string(),
             tool_profile: tool_profile.clone(),
             input_parts: input_parts.to_vec(),
+            skill_invocations: skill_invocations.map(<[_]>::to_vec),
+            tool_call: tool_call.cloned(),
             outstanding_limit,
             checkpoint: checkpoint.clone(),
+            normalized_parts: None,
         };
         let pool = self.pool.clone();
         let gate = Arc::clone(&self.runtime_write_gate);
         let storage = Arc::clone(&self.storage);
         let retention_store_id = self.retention.get().map(|context| context.store_id.clone());
+        let media = self.media.get().and_then(std::sync::Weak::upgrade);
         #[cfg(test)]
         let claim_hook = self.managed_claim_write_hook.lock().unwrap().clone();
         tokio::spawn(async move {
@@ -2055,6 +2240,8 @@ impl SessionManager {
                 retention_store_id,
                 claim,
                 budget,
+                media,
+                &_work,
                 #[cfg(test)]
                 claim_hook,
             )
@@ -2081,6 +2268,8 @@ impl SessionManager {
         run_id: &str,
         tool_profile: &AgentToolProfile,
         input_parts: &[ContentPart],
+        skill_invocations: Option<&[claw_api::SkillInvocation]>,
+        tool_call: Option<&claw_api::ToolCall>,
         outstanding_limit: Option<usize>,
         checkpoint: &claw_api::budget::BudgetCheckpoint,
         budget: claw_api::budget::TaskBudget,
@@ -2092,7 +2281,13 @@ impl SessionManager {
             .get_request(replay_identity.0, replay_identity.1, replay_identity.2)
             .await?
         {
-            return if request_payload_matches(&record, user_message, input_parts) {
+            return if request_payload_matches_with_tool(
+                &record,
+                user_message,
+                input_parts,
+                skill_invocations,
+                tool_call,
+            ) {
                 Ok(RequestStart::Existing(record))
             } else {
                 Err(RequestClaimError::Rejected(
@@ -2103,9 +2298,8 @@ impl SessionManager {
                 ))
             };
         }
-        let input_size = serde_json::to_vec(input_parts)
-            .map_err(|error| ClawError::Serialization(error.to_string()))?
-            .len();
+        let input_size =
+            encode_request_input_with_tool(input_parts, skill_invocations, tool_call)?.len();
         let payload = user_message
             .len()
             .saturating_add(input_size)
@@ -2123,7 +2317,13 @@ impl SessionManager {
                             .get_request(replay_identity.0, replay_identity.1, replay_identity.2)
                             .await?
                     {
-                        return if request_payload_matches(&record, user_message, input_parts) {
+                        return if request_payload_matches_with_tool(
+                            &record,
+                            user_message,
+                            input_parts,
+                            skill_invocations,
+                            tool_call,
+                        ) {
                             Ok(RequestStart::Existing(record))
                         } else {
                             Err(RequestClaimError::Rejected(
@@ -2164,6 +2364,8 @@ impl SessionManager {
                 run_id,
                 tool_profile,
                 input_parts,
+                skill_invocations,
+                tool_call,
                 outstanding_limit,
                 Some(checkpoint),
                 Some(&budget),
@@ -2243,6 +2445,8 @@ impl SessionManager {
                 run_id,
                 tool_profile,
                 input_parts,
+                None,
+                None,
                 outstanding_limit,
                 budget,
                 None,
@@ -2274,8 +2478,10 @@ impl SessionManager {
         vfs: claw_memory::sqlite_vfs::WalVfsDatabase,
         storage: Arc<OnceLock<StorageBinding>>,
         retention_store_id: Option<String>,
-        claim: ManagedRequestClaim,
+        mut claim: ManagedRequestClaim,
         budget: claw_api::budget::TaskBudget,
+        media: Option<Arc<crate::media::MediaStore>>,
+        work: &claw_api::WorkReservation,
         #[cfg(test)] claim_hook: Option<Arc<ManagedClaimWriteHook>>,
     ) -> Result<RequestStart, RequestClaimError> {
         use claw_api::budget::BudgetPhase;
@@ -2317,9 +2523,12 @@ impl SessionManager {
                 "request and durable storage limits do not match".to_string(),
             )));
         }
-        let input_size = serde_json::to_vec(&claim.input_parts)
-            .map_err(|error| ClawError::Serialization(error.to_string()))?
-            .len();
+        let input_size = encode_request_input_with_tool(
+            &claim.input_parts,
+            claim.skill_invocations.as_deref(),
+            claim.tool_call.as_ref(),
+        )?
+        .len();
         let payload = claim
             .user_message
             .len()
@@ -2342,7 +2551,13 @@ impl SessionManager {
             graph_bytes: initial_tail,
         };
         let guard = match limiter
-            .reserve_request_tail_and_write(&claim.trace_id, tail, &demands)
+            .reserve_wal_write(
+                WalWriteScope::InitialRequest {
+                    trace_id: claim.trace_id.clone(),
+                    tail,
+                },
+                &demands,
+            )
             .await
         {
             Ok(guard) => guard,
@@ -2392,6 +2607,48 @@ impl SessionManager {
                 "request expired or cancelled before its durable claim".to_string(),
             )));
         }
+        if claim.input_parts.iter().any(|part| {
+            matches!(part, ContentPart::ImageBase64 { .. })
+                || matches!(part,ContentPart::ImageUrl { url, .. } if url.starts_with("data:"))
+        }) {
+            let owner = crate::GraphOwner {
+                namespace: claim.namespace.clone(),
+                thread_id: claim.thread_id.clone(),
+                request_id: claim.request_id.clone(),
+                trace_id: claim.trace_id.clone(),
+            };
+            let normalized = async {
+                let media = media.ok_or_else(|| {
+                    ClawError::Execution("durable user media store is unavailable".into())
+                })?;
+                let digest = request_input_digest_with_tool(
+                    &claim.user_message,
+                    &claim.input_parts,
+                    claim.skill_invocations.as_deref(),
+                    claim.tool_call.as_ref(),
+                )?;
+                media
+                    .normalize_user_input(&owner, claim.input_parts.clone(), work, &digest)
+                    .await
+            }
+            .await;
+            match normalized {
+                Ok(parts) => claim.normalized_parts = Some(parts),
+                Err(error) => {
+                    reservation
+                        .finish_unbound()
+                        .map_err(RequestClaimError::incomplete)?;
+                    reservation
+                        .settle(ManagedWalOutcome::RolledBack)
+                        .await
+                        .map_err(RequestClaimError::incomplete)?;
+                    release_unclaimed_tail(limiter.as_ref(), &claim.trace_id)
+                        .await
+                        .map_err(RequestClaimError::incomplete)?;
+                    return Err(RequestClaimError::Rejected(error));
+                }
+            }
+        }
         let mut connection = match ManagedWalConnection::bind(pool, vfs, reservation).await {
             Ok(connection) => connection,
             Err(error) => {
@@ -2422,6 +2679,9 @@ impl SessionManager {
                     &claim.run_id,
                     &claim.tool_profile,
                     &claim.input_parts,
+                    claim.normalized_parts.as_deref(),
+                    claim.skill_invocations.as_deref(),
+                    claim.tool_call.as_ref(),
                     claim.outstanding_limit,
                     Some(&claim.checkpoint),
                     Some(&budget),
@@ -2476,6 +2736,8 @@ impl SessionManager {
         run_id: &str,
         tool_profile: &AgentToolProfile,
         input_parts: &[ContentPart],
+        skill_invocations: Option<&[claw_api::SkillInvocation]>,
+        tool_call: Option<&claw_api::ToolCall>,
         outstanding_limit: Option<usize>,
         budget: Option<&claw_api::budget::BudgetCheckpoint>,
         task_budget: Option<&claw_api::budget::TaskBudget>,
@@ -2498,6 +2760,9 @@ impl SessionManager {
             run_id,
             tool_profile,
             input_parts,
+            None,
+            skill_invocations,
+            tool_call,
             outstanding_limit,
             budget,
             task_budget,
@@ -2519,6 +2784,9 @@ impl SessionManager {
         run_id: &str,
         tool_profile: &AgentToolProfile,
         input_parts: &[ContentPart],
+        normalized_parts: Option<&[ContentPart]>,
+        skill_invocations: Option<&[claw_api::SkillInvocation]>,
+        tool_call: Option<&claw_api::ToolCall>,
         outstanding_limit: Option<usize>,
         budget: Option<&claw_api::budget::BudgetCheckpoint>,
         task_budget: Option<&claw_api::budget::TaskBudget>,
@@ -2542,7 +2810,7 @@ impl SessionManager {
             ("agent_id", agent_id),
             ("run_id", run_id),
         ] {
-            if value.trim().is_empty() {
+            if value.trim().is_empty() && (name != "user_message" || skill_invocations.is_none()) {
                 return Err(MemoryWriteFailure::NotCommitted(ClawError::Config(
                     format!("{name} must not be empty"),
                 )));
@@ -2561,6 +2829,10 @@ impl SessionManager {
                 ),
             )));
         }
+        if let Some(invocations) = skill_invocations {
+            claw_api::skill::validate_invocations(invocations)?;
+        }
+        encode_request_input_with_tool(input_parts, skill_invocations, tool_call)?;
         for part in input_parts {
             part.validate().map_err(ClawError::Config)?;
         }
@@ -2610,7 +2882,7 @@ impl SessionManager {
         .map_err(|e| ClawError::Database(e.to_string()))?;
         if let Some(existing) = existing {
             let record = request_from_row(existing)?;
-            if !request_payload_matches(&record, user_message, input_parts) {
+            if !request_payload_matches_with_tool(&record, user_message, input_parts, skill_invocations, tool_call) {
                 return Err(ClawError::IdempotencyConflict {
                     thread_id: thread_id.to_string(),
                     request_id: request_id.to_string(),
@@ -2628,7 +2900,7 @@ impl SessionManager {
             .map_err(|error| ClawError::Database(error.to_string()))?;
         if let Some(receipt) = receipt {
             let record = request_from_receipt(&receipt)?;
-            if !request_payload_matches(&record, user_message, input_parts) {
+            if !request_payload_matches_with_tool(&record, user_message, input_parts, skill_invocations, tool_call) {
                 return Err(ClawError::IdempotencyConflict {
                     thread_id: thread_id.to_string(),
                     request_id: request_id.to_string(),
@@ -2688,8 +2960,8 @@ impl SessionManager {
             .transpose()?;
         let tool_profile_json = serde_json::to_string(tool_profile)
             .map_err(|error| ClawError::Serialization(error.to_string()))?;
-        let input_parts_json = serde_json::to_string(input_parts)
-            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        let saved_parts = normalized_parts.unwrap_or(input_parts);
+        let input_parts_json = encode_request_input_with_tool(saved_parts, skill_invocations, tool_call)?;
         if tool_profile_json.len() > 256 * 1024 || input_parts_json.len() > 256 * 1024 {
             return Err(ClawError::ResourceLimit(
                 "request storage field exceeds 256 KiB".to_string(),
@@ -2739,7 +3011,9 @@ impl SessionManager {
                 thread_id: thread_id.to_string(),
                 request_id: request_id.to_string(),
                 user_message: user_message.to_string(),
-                input_parts: input_parts.to_vec(),
+                input_parts: saved_parts.to_vec(),
+                skill_invocations: skill_invocations.map(<[_]>::to_vec),
+                tool_call: tool_call.cloned(),
                 trace_id: trace_id.to_string(),
                 snapshot_fingerprint: snapshot_fingerprint.to_string(),
                 agent_id: agent_id.to_string(),
@@ -2774,7 +3048,7 @@ impl SessionManager {
         .await
         .map_err(|e| ClawError::Database(e.to_string()))?;
         let record = request_from_row(existing)?;
-        if !request_payload_matches(&record, user_message, input_parts) {
+        if !request_payload_matches_with_tool(&record, user_message, input_parts, skill_invocations, tool_call) {
             return Err(ClawError::IdempotencyConflict {
                 thread_id: thread_id.to_string(),
                 request_id: request_id.to_string(),
@@ -3004,6 +3278,8 @@ impl SessionManager {
             run_id,
             tool_profile,
             &[],
+            None,
+            None,
             outstanding_limit,
             &checkpoint,
             budget.clone(),
@@ -3431,18 +3707,25 @@ impl SessionManager {
         _permit: &crate::budget::ActivePermit,
         enter_sql: Option<&mut LifecycleGateEnter>,
     ) -> Result<(), ManagedEventError> {
-        if !matches!(
-            (persistence.event.state, &persistence.event.kind),
-            (
-                RunLifecycleState::Cancelling | RunLifecycleState::Cancelled,
-                RuntimeEventKind::Cancelled { .. }
-            ) | (RunLifecycleState::Failed, RuntimeEventKind::Failed { .. })
-                | (
-                    RunLifecycleState::RecoveryRequired,
-                    RuntimeEventKind::RecoveryRequired { .. }
-                )
-                | (_, RuntimeEventKind::EccUpdated { .. })
-        ) {
+        let context_recovery = persistence.event.state == RunLifecycleState::RecoveryRequired
+            && matches!(
+                &persistence.event.kind,
+                RuntimeEventKind::Failed { error } if error.code == "context_recovery_required"
+            );
+        if !context_recovery
+            && !matches!(
+                (persistence.event.state, &persistence.event.kind),
+                (
+                    RunLifecycleState::Cancelling | RunLifecycleState::Cancelled,
+                    RuntimeEventKind::Cancelled { .. }
+                ) | (RunLifecycleState::Failed, RuntimeEventKind::Failed { .. })
+                    | (
+                        RunLifecycleState::RecoveryRequired,
+                        RuntimeEventKind::RecoveryRequired { .. }
+                    )
+                    | (_, RuntimeEventKind::EccUpdated { .. })
+            )
+        {
             return Err(ManagedEventError::NotCommitted(ClawError::Config(
                 "control work can only persist cancellation or recovery events".to_string(),
             )));
@@ -3600,10 +3883,13 @@ impl SessionManager {
         let mut request_bound = true;
         let guard = if recovery {
             demands.retain(|demand| demand.class != StorageClass::MemoryWalRecovery);
+            let tail = RequestWalTail {
+                memory_bytes: limits.wal_transaction_growth_bytes,
+                graph_bytes: 0,
+            };
             match limiter
-                .request_tail_status(trace_id)
+                .replenish_request_tail_and_wal(trace_id, tail, &demands)
                 .await
-                .map_err(ManagedEventError::Incomplete)?
             {
                 // The request's tail record already retired (a failed or
                 // cancelled terminal released it). Write on the shared budget
@@ -3613,7 +3899,7 @@ impl SessionManager {
                 // per-request promise nobody will ever release. The plain
                 // reservation carries no request owner, so the WAL
                 // allocation binds to no request below.
-                None => {
+                Ok(None) => {
                     request_bound = false;
                     let mut fallback = memory_storage_demands(payload, false, database_growth);
                     for demand in &mut fallback {
@@ -3621,23 +3907,12 @@ impl SessionManager {
                             demand.bytes = limits.wal_transaction_growth_bytes;
                         }
                     }
-                    limiter.reserve(&fallback).await
-                }
-                Some(available) => {
-                    let tail = RequestWalTail {
-                        memory_bytes: limits.wal_transaction_growth_bytes,
-                        graph_bytes: 0,
-                    };
-                    let top_up = RequestWalTail {
-                        memory_bytes: tail
-                            .memory_bytes
-                            .saturating_sub(available.remaining.memory_bytes),
-                        graph_bytes: 0,
-                    };
                     limiter
-                        .consume_request_tail_with_top_up(trace_id, tail, top_up, &demands)
+                        .reserve_wal_write(WalWriteScope::Independent, &fallback)
                         .await
                 }
+                Ok(Some(guard)) => Ok(guard),
+                Err(error) => Err(error),
             }
         } else {
             for demand in &mut demands {
@@ -3645,7 +3920,14 @@ impl SessionManager {
                     demand.bytes = limits.wal_transaction_growth_bytes;
                 }
             }
-            limiter.reserve_request_write(trace_id, &demands).await
+            limiter
+                .reserve_wal_write(
+                    WalWriteScope::Request {
+                        trace_id: trace_id.to_string(),
+                    },
+                    &demands,
+                )
+                .await
         }
         .map_err(|error| match error {
             ClawError::Busy { .. } | ClawError::ResourceLimit(_) | ClawError::NotFound(_) => {
@@ -4030,11 +4312,20 @@ impl SessionManager {
         &self,
         owner: &crate::GraphOwner,
         snapshot_fingerprint: &str,
-        action: &ActionSummary,
+        action: Option<&ActionSummary>,
+        error: Option<&RuntimeErrorInfo>,
     ) -> Result<bool, ClawError> {
-        let action = serde_json::to_string(action)
+        let action = action
+            .map(serde_json::to_string)
+            .transpose()
             .map_err(|error| ClawError::Serialization(error.to_string()))?;
-        if action.len() > 256 * 1024 {
+        let error = error
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        let payload =
+            action.as_ref().map_or(0, String::len) + error.as_ref().map_or(0, String::len);
+        if payload > 256 * 1024 {
             return Err(ClawError::ResourceLimit(
                 "recovery action exceeds 256 KiB".to_string(),
             ));
@@ -4045,7 +4336,7 @@ impl SessionManager {
             // connection with its own request-accounted reservation.
             use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome};
             let (vfs, reservation) = self
-                .reserve_managed_request_memory(&owner.trace_id, action.len(), true, true)
+                .reserve_managed_request_memory(&owner.trace_id, payload, true, true)
                 .await
                 .map_err(|error| match error {
                     ManagedEventError::NotCommitted(error)
@@ -4061,9 +4352,10 @@ impl SessionManager {
             let outcome = match connection.parts() {
                 Ok((connection, _)) => {
                     let result = sqlx::query(
-                        "UPDATE runtime_requests SET state = 'recovery_required', lifecycle_state = 'recovery_required', recovery_action = COALESCE(recovery_action, ?), updated_at = ? WHERE namespace = ? AND thread_id = ? AND request_id = ? AND trace_id = ? AND snapshot_fingerprint = ? AND state NOT IN ('cancelled', 'completed', 'failed') AND lifecycle_state NOT IN ('cancelled', 'completed_pending_ack', 'completed', 'failed')",
+                        "UPDATE runtime_requests SET state = 'recovery_required', lifecycle_state = 'recovery_required', recovery_action = COALESCE(recovery_action, ?), runtime_error_json = COALESCE(?, runtime_error_json), updated_at = ? WHERE namespace = ? AND thread_id = ? AND request_id = ? AND trace_id = ? AND snapshot_fingerprint = ? AND state NOT IN ('cancelled', 'completed', 'failed') AND lifecycle_state NOT IN ('cancelled', 'completed_pending_ack', 'completed', 'failed')",
                     )
                     .bind(&action)
+                    .bind(&error)
                     .bind(chrono::Utc::now().to_rfc3339())
                     .bind(&owner.namespace)
                     .bind(&owner.thread_id)
@@ -4106,15 +4398,16 @@ impl SessionManager {
         }
         with_memory_reservation(
             self.storage_limiter.get().map(AsRef::as_ref),
-            action.len(),
+            payload,
             true,
             true,
             async {
                 let _write_gate = self.runtime_write_gate.lock().await;
                 let result = sqlx::query(
-                    "UPDATE runtime_requests SET state = 'recovery_required', lifecycle_state = 'recovery_required', recovery_action = COALESCE(recovery_action, ?), updated_at = ? WHERE namespace = ? AND thread_id = ? AND request_id = ? AND trace_id = ? AND snapshot_fingerprint = ? AND state NOT IN ('cancelled', 'completed', 'failed') AND lifecycle_state NOT IN ('cancelled', 'completed_pending_ack', 'completed', 'failed')",
+                    "UPDATE runtime_requests SET state = 'recovery_required', lifecycle_state = 'recovery_required', recovery_action = COALESCE(recovery_action, ?), runtime_error_json = COALESCE(?, runtime_error_json), updated_at = ? WHERE namespace = ? AND thread_id = ? AND request_id = ? AND trace_id = ? AND snapshot_fingerprint = ? AND state NOT IN ('cancelled', 'completed', 'failed') AND lifecycle_state NOT IN ('cancelled', 'completed_pending_ack', 'completed', 'failed')",
                 )
                 .bind(action)
+                .bind(error)
                 .bind(chrono::Utc::now().to_rfc3339())
                 .bind(&owner.namespace)
                 .bind(&owner.thread_id)
@@ -4478,11 +4771,12 @@ impl SessionManager {
         .map_err(|e| ClawError::Database(e.to_string()))?;
         let (user_message, input_parts_json, tool_profile_json, messages_json, recovery_action) =
             original.ok_or_else(|| ClawError::NotFound("request to compact".to_string()))?;
-        let input_parts: Vec<ContentPart> = serde_json::from_str(&input_parts_json)
-            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        let (input_parts, skill_invocations, tool_call) = decode_request_input(&input_parts_json)?;
         // Recognize a tombstone by its complete compact row shape so user text
         // cannot impersonate an acknowledged digest.
         let already_compacted = input_parts.is_empty()
+            && skill_invocations.is_none()
+            && tool_call.is_none()
             && tool_profile_json == "{}"
             && messages_json == "[]"
             && recovery_action.is_none()
@@ -4492,7 +4786,7 @@ impl SessionManager {
         } else {
             format!(
                 "{ACK_TOMBSTONE_PREFIX}{}",
-                request_input_digest(&user_message, &input_parts)
+                request_input_digest_with_tool(&user_message, &input_parts, skill_invocations.as_deref(), tool_call.as_ref())?
             )
         };
         if !budget.consume_bytes(bytes) {
@@ -4815,7 +5109,13 @@ fn match_request_replay(
     record: RequestRecord,
     claim: &ManagedRequestClaim,
 ) -> Result<RequestStart, ClawError> {
-    if request_payload_matches(&record, &claim.user_message, &claim.input_parts) {
+    if request_payload_matches_with_tool(
+        &record,
+        &claim.user_message,
+        &claim.input_parts,
+        claim.skill_invocations.as_deref(),
+        claim.tool_call.as_ref(),
+    ) {
         Ok(RequestStart::Existing(record))
     } else {
         Err(ClawError::IdempotencyConflict {
@@ -4890,17 +5190,221 @@ async fn with_memory_write_reservation<T>(
     .await
 }
 
-fn request_input_digest(user_message: &str, input_parts: &[ContentPart]) -> String {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExplicitRequestInput {
+    version: u32,
+    parts: Vec<ContentPart>,
+    #[serde(default)]
+    skill_invocations: Option<Vec<claw_api::SkillInvocation>>,
+    #[serde(default)]
+    tool_call: Option<claw_api::ToolCall>,
+}
+
+pub(crate) fn normalize_tool_call(
+    call: &claw_api::ToolCall,
+) -> Result<claw_api::ToolCall, ClawError> {
+    for (field, value) in [
+        ("tool call id", &call.id),
+        ("tool name", &call.function.name),
+    ] {
+        if value.is_empty()
+            || value.len() > 256
+            || value.trim() != value
+            || value.chars().any(char::is_control)
+        {
+            return Err(ClawError::Config(format!(
+                "{field} must contain 1-256 non-control bytes"
+            )));
+        }
+    }
+    claw_api::budget::serialized_json_size(call, 256 * 1024)?;
+    let arguments: serde_json::Value = serde_json::from_str(&call.function.arguments)
+        .map_err(|error| ClawError::Serialization(format!("invalid tool arguments: {error}")))?;
+    if !arguments.is_object() {
+        return Err(ClawError::Config(
+            "tool arguments must be a JSON object".into(),
+        ));
+    }
+    let mut normalized = call.clone();
+    normalized.function.arguments = serde_json::to_string(&arguments)
+        .map_err(|error| ClawError::Serialization(error.to_string()))?;
+    Ok(normalized)
+}
+
+fn encode_request_input_with_tool(
+    parts: &[ContentPart],
+    skills: Option<&[claw_api::SkillInvocation]>,
+    tool_call: Option<&claw_api::ToolCall>,
+) -> Result<String, ClawError> {
+    let Some(call) = tool_call else {
+        return encode_request_input(parts, skills);
+    };
+    if skills.is_some() {
+        return Err(ClawError::Config(
+            "explicit request modes are mutually exclusive".into(),
+        ));
+    }
+    #[derive(Serialize)]
+    struct Input<'a> {
+        version: u32,
+        parts: &'a [ContentPart],
+        tool_call: claw_api::ToolCall,
+    }
+    let input = Input {
+        version: 3,
+        parts,
+        tool_call: normalize_tool_call(call)?,
+    };
+    claw_api::budget::serialized_json_size(&input, 256 * 1024)?;
+    serde_json::to_string(&input).map_err(|error| ClawError::Serialization(error.to_string()))
+}
+
+fn encode_request_input(
+    parts: &[ContentPart],
+    skills: Option<&[claw_api::SkillInvocation]>,
+) -> Result<String, ClawError> {
+    #[derive(Serialize)]
+    struct Input<'a> {
+        version: u32,
+        parts: &'a [ContentPart],
+        skill_invocations: &'a [claw_api::SkillInvocation],
+    }
+    match skills {
+        Some(skills) => {
+            claw_api::skill::validate_invocations(skills)?;
+            let input = Input {
+                version: 3,
+                parts,
+                skill_invocations: skills,
+            };
+            claw_api::budget::serialized_json_size(&input, 256 * 1024)?;
+            serde_json::to_string(&input)
+                .map_err(|error| ClawError::Serialization(error.to_string()))
+        }
+        None => {
+            claw_api::budget::serialized_json_size(parts, 256 * 1024)?;
+            serde_json::to_string(parts)
+                .map_err(|error| ClawError::Serialization(error.to_string()))
+        }
+    }
+}
+
+type StoredRequestInput = (
+    Vec<ContentPart>,
+    Option<Vec<claw_api::SkillInvocation>>,
+    Option<claw_api::ToolCall>,
+);
+
+fn decode_request_input(input: &str) -> Result<StoredRequestInput, ClawError> {
+    if input.len() > 256 * 1024 {
+        return Err(ClawError::ResourceLimit(
+            "request input exceeds 256 KiB".into(),
+        ));
+    }
+    if input.trim_start().starts_with('[') {
+        return serde_json::from_str(input)
+            .map(|parts| (parts, None, None))
+            .map_err(|error| ClawError::Serialization(error.to_string()));
+    }
+    let input: ExplicitRequestInput =
+        serde_json::from_str(input).map_err(|error| ClawError::Serialization(error.to_string()))?;
+    if input.version != 3 {
+        return Err(ClawError::Serialization(
+            "unsupported request input version".into(),
+        ));
+    }
+    match (&input.skill_invocations, &input.tool_call) {
+        (Some(skills), None) => claw_api::skill::validate_invocations(skills)?,
+        (None, Some(call)) => {
+            if normalize_tool_call(call)? != *call {
+                return Err(ClawError::Serialization(
+                    "stored tool arguments are not canonical".into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(ClawError::Serialization(
+                "missing or mixed explicit request mode".into(),
+            ));
+        }
+    }
+    Ok((input.parts, input.skill_invocations, input.tool_call))
+}
+
+pub(crate) fn request_input_digest_with_tool(
+    user_message: &str,
+    parts: &[ContentPart],
+    skills: Option<&[claw_api::SkillInvocation]>,
+    tool_call: Option<&claw_api::ToolCall>,
+) -> Result<String, ClawError> {
+    let Some(call) = tool_call else {
+        return request_input_digest(user_message, parts, skills);
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"single-tool-request\0");
+    hasher.update(user_message.as_bytes());
+    hasher.update([0_u8]);
+    hasher.update(encode_request_input_with_tool(&[], skills, Some(call))?.as_bytes());
+    // Hash original part identities so saving an image never changes the request digest.
+    for part in parts {
+        let identity = match part {
+            ContentPart::ImageRef {
+                original_sha256, ..
+            } => {
+                if original_sha256.len() != 64
+                    || !original_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+                {
+                    return Err(ClawError::Serialization(
+                        "invalid original image digest".into(),
+                    ));
+                }
+                original_sha256.to_ascii_lowercase()
+            }
+            _ => {
+                claw_api::budget::serialized_json_size(part, 256 * 1024)?;
+                let encoded = serde_json::to_vec(part)
+                    .map_err(|error| ClawError::Serialization(error.to_string()))?;
+                format!("{:x}", Sha256::digest(encoded))
+            }
+        };
+        hasher.update([0_u8]);
+        hasher.update(identity.as_bytes());
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    if parts.iter().any(|part| matches!(part, ContentPart::ImageRef { request_sha256, .. } if request_sha256 != &digest)) {
+        return Err(ClawError::Serialization("stored media does not match the complete tool request".into()));
+    }
+    Ok(digest)
+}
+
+pub(crate) fn request_input_digest(
+    user_message: &str,
+    input_parts: &[ContentPart],
+    invocations: Option<&[claw_api::SkillInvocation]>,
+) -> Result<String, ClawError> {
+    let mut stored_digest = None;
+    for part in input_parts {
+        if let ContentPart::ImageRef { request_sha256, .. } = part {
+            if request_sha256.len() != 64
+                || !request_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || stored_digest.is_some_and(|digest| digest != request_sha256)
+            {
+                return Err(ClawError::Serialization(
+                    "invalid or conflicting stored request media digest".into(),
+                ));
+            }
+            stored_digest = Some(request_sha256);
+        }
+    }
+    if let Some(digest) = stored_digest {
+        return Ok(digest.clone());
+    }
     let mut hasher = Sha256::new();
     hasher.update(user_message.as_bytes());
     hasher.update([0_u8]);
-    // ContentPart validation happens before a request is claimed.  Serialization
-    // is therefore infallible in practice; the empty JSON fallback keeps this
-    // helper total without introducing a panic into the persistence path.
-    let encoded = serde_json::to_vec(input_parts).unwrap_or_else(|_| b"[]".to_vec());
-    hasher.update(encoded);
-    let digest = hasher.finalize();
-    format!("{digest:x}")
+    hasher.update(encode_request_input(input_parts, invocations)?.as_bytes());
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn serialize_budget_checkpoint(
@@ -4930,7 +5434,7 @@ fn serialize_budget_checkpoint(
     Ok(encoded)
 }
 
-fn validate_budget_advance(
+pub(crate) fn validate_budget_advance(
     old: &claw_api::budget::BudgetCheckpoint,
     checkpoint: &claw_api::budget::BudgetCheckpoint,
 ) -> Result<(), ClawError> {
@@ -4982,14 +5486,15 @@ fn request_from_row(row: RequestRow) -> Result<RequestRecord, ClawError> {
     } = row;
     let tool_profile = serde_json::from_str(&tool_profile)
         .map_err(|error| ClawError::Serialization(error.to_string()))?;
-    let input_parts = serde_json::from_str(&input_parts)
-        .map_err(|error| ClawError::Serialization(error.to_string()))?;
+    let (input_parts, skill_invocations, tool_call) = decode_request_input(&input_parts)?;
     Ok(RequestRecord {
         namespace,
         thread_id,
         request_id,
         user_message,
         input_parts,
+        skill_invocations,
+        tool_call,
         trace_id,
         snapshot_fingerprint,
         agent_id,
@@ -5455,6 +5960,57 @@ mod tests {
             .expect("failed to create in-memory session manager")
     }
 
+    #[tokio::test]
+    async fn request_receipt_marker_text_is_not_a_compacted_receipt() {
+        let manager = test_manager().await;
+        let text = format!("{ACK_TOMBSTONE_PREFIX}{}", "a".repeat(64));
+        let record = manager
+            .begin_request(
+                RequestIdentity {
+                    namespace: "runtime",
+                    thread_id: "marker-thread",
+                    request_id: "marker-request",
+                    trace_id: "marker-trace",
+                    snapshot_fingerprint: "marker-snapshot",
+                },
+                &text,
+            )
+            .await
+            .unwrap();
+        let RequestStart::Created(record) = record else {
+            panic!("new request was not created");
+        };
+        assert!(request_payload_matches(&record, &text, &[]));
+        assert!(!request_payload_matches(&record, "different input", &[]));
+    }
+
+    #[test]
+    fn explicit_request_input_preserves_legacy_and_rejects_unknown_versions() {
+        let parts = vec![ContentPart::Text {
+            text: "observation".into(),
+        }];
+        let legacy = serde_json::to_string(&parts).unwrap();
+        assert_eq!(encode_request_input(&parts, None).unwrap(), legacy);
+        assert_eq!(
+            decode_request_input(&legacy).unwrap(),
+            (parts.clone(), None, None)
+        );
+        let skills = vec![claw_api::SkillInvocation {
+            skill: "inspect".into(),
+            arguments: serde_json::json!({}),
+        }];
+        let encoded = encode_request_input(&parts, Some(&skills)).unwrap();
+        assert_eq!(
+            decode_request_input(&encoded).unwrap(),
+            (parts.clone(), Some(skills.clone()), None)
+        );
+        assert_ne!(
+            request_input_digest("inspect", &parts, Some(&skills)).unwrap(),
+            request_input_digest("inspect", &parts, None).unwrap()
+        );
+        assert!(decode_request_input(&encoded.replace("\"version\":3", "\"version\":4")).is_err());
+    }
+
     struct ClaimTestLimiter {
         inner: Arc<crate::storage_budget::StorageBudget>,
         pause_after_reserve: std::sync::atomic::AtomicBool,
@@ -5518,7 +6074,17 @@ mod tests {
             &self,
             demands: &[claw_api::storage_budget::StorageDemand],
         ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>, ClawError> {
-            self.inner.reserve(demands).await
+            let guard = self.inner.reserve(demands).await?;
+            if self.fail_receipt.swap(false, Ordering::AcqRel) {
+                Ok(Box::new(ClaimTestReservation {
+                    inner: guard,
+                    settlement_entered: Arc::clone(&self.settlement_entered),
+                    settlement_release: Arc::clone(&self.settlement_release),
+                    settlement_attempts: Arc::clone(&self.settlement_attempts),
+                }))
+            } else {
+                Ok(guard)
+            }
         }
 
         async fn reserve_request_tail_and_write(
@@ -5555,15 +6121,15 @@ mod tests {
             self.inner.reserve_request_write(trace_id, demands).await
         }
 
-        async fn consume_request_tail_with_top_up(
+        async fn replenish_request_tail_and_write(
             &self,
             trace_id: &str,
             tail: claw_api::storage_budget::RequestWalTail,
-            top_up: claw_api::storage_budget::RequestWalTail,
             demands: &[claw_api::storage_budget::StorageDemand],
-        ) -> Result<Box<dyn claw_api::storage_budget::StorageReservation>, ClawError> {
+        ) -> Result<Option<Box<dyn claw_api::storage_budget::StorageReservation>>, ClawError>
+        {
             self.inner
-                .consume_request_tail_with_top_up(trace_id, tail, top_up, demands)
+                .replenish_request_tail_and_write(trace_id, tail, demands)
                 .await
         }
 
@@ -5698,6 +6264,8 @@ mod tests {
                 &AgentToolProfile::all(),
                 &[],
                 None,
+                None,
+                None,
                 &checkpoint,
                 budget,
                 work,
@@ -5759,7 +6327,7 @@ mod tests {
             .unwrap();
         let saved = manager.get("claim-thread").await.unwrap().unwrap();
         assert_eq!(saved.messages.len(), 1);
-        assert_eq!(saved.messages[0].content, "durable original request");
+        assert_eq!(saved.messages[0].content, "durable original request".into());
         let tail = limiter
             .request_tail_status("messages-trace")
             .await
@@ -5775,7 +6343,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             manager.get("claim-thread").await.unwrap().unwrap().messages[0].content,
-            "independent edit"
+            "independent edit".into()
         );
     }
 
@@ -5853,6 +6421,83 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!record.budget.unwrap().cancelled);
+        let context_error = ClawError::ContextRecoveryRequired {
+            trace_id: ordinary.trace_id.clone(),
+            run_id: ordinary.run_id.clone().unwrap(),
+            reason: "original confirmation is missing".into(),
+        };
+        for (state, error) in [
+            (RunLifecycleState::Running, &context_error),
+            (
+                RunLifecycleState::RecoveryRequired,
+                &ClawError::Tool("ordinary tool failure".into()),
+            ),
+        ] {
+            let mut rejected = ordinary.clone();
+            rejected.state = state;
+            rejected.kind = RuntimeEventKind::Failed {
+                error: claw_api::RuntimeErrorInfo::from_error(error),
+            };
+            assert!(matches!(
+                manager
+                    .persist_runtime_event_with_control(
+                        "runtime",
+                        RuntimeEventPersistence {
+                            event: &rejected,
+                            messages: &[],
+                            recovery_action: None,
+                            ack_required: false,
+                            ecc: None,
+                        },
+                        &permit,
+                        None,
+                    )
+                    .await,
+                Err(ManagedEventError::NotCommitted(ClawError::Config(_)))
+            ));
+        }
+        let before = manager
+            .get_request("runtime", "claim-thread", "control-reject")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.last_sequence, 0);
+        let mut recovery = ordinary;
+        recovery.state = RunLifecycleState::RecoveryRequired;
+        recovery.kind = RuntimeEventKind::Failed {
+            error: claw_api::RuntimeErrorInfo::from_error(&context_error),
+        };
+        manager
+            .persist_runtime_event_with_control(
+                "runtime",
+                RuntimeEventPersistence {
+                    event: &recovery,
+                    messages: &[],
+                    recovery_action: None,
+                    ack_required: false,
+                    ecc: None,
+                },
+                &permit,
+                None,
+            )
+            .await
+            .unwrap();
+        let recovered = manager
+            .get_request("runtime", "claim-thread", "control-reject")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recovered.lifecycle_state,
+            RunLifecycleState::RecoveryRequired
+        );
+        assert_eq!(recovered.last_sequence, 1);
+        assert_eq!(recovered.error.unwrap().code, "context_recovery_required");
+        assert!(recovered.recovery_action.is_none());
+        assert_eq!(
+            recovered.budget.unwrap().deadline_utc,
+            checkpoint.deadline_utc
+        );
     }
 
     #[tokio::test]
@@ -7379,6 +8024,7 @@ mod tests {
             current_node: crate::NodeId::Complete,
             sequence: 1,
             state: crate::GraphState {
+                skill_plan: None,
                 goal: "agent tool dispatch".to_string(),
                 action,
                 parent_namespace: Vec::new(),
@@ -7404,13 +8050,14 @@ mod tests {
         store.save(&checkpoint, &step, None).await.unwrap();
         store
             .save_action(&crate::ToolActionRecord {
+                result_metadata: None,
                 run_id: run_id.clone(),
                 action_id: "call".to_string(),
                 tool_name: "test".to_string(),
                 idempotency_key: format!("{run_id}:call"),
                 semantics: claw_api::ToolSemantics::default(),
                 phase,
-                output: Some("ok".to_string()),
+                output: Some(claw_api::ToolOutput::text("ok")),
                 error: None,
                 updated_at: now,
                 recovery: None,
@@ -7509,7 +8156,7 @@ mod tests {
     fn sample_message(content: &str) -> Message {
         Message {
             role: Role::User,
-            content: content.to_string(),
+            content: content.to_string().into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -7621,7 +8268,7 @@ mod tests {
             sample_message("hello"),
             Message {
                 role: Role::Assistant,
-                content: "hi there".to_string(),
+                content: "hi there".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
@@ -7632,8 +8279,8 @@ mod tests {
 
         let fetched = mgr.get(&session.id).await.unwrap().unwrap();
         assert_eq!(fetched.messages.len(), 2);
-        assert_eq!(fetched.messages[0].content, "hello");
-        assert_eq!(fetched.messages[1].content, "hi there");
+        assert_eq!(fetched.messages[0].content, "hello".into());
+        assert_eq!(fetched.messages[1].content, "hi there".into());
         assert_eq!(fetched.messages[1].role, Role::Assistant);
     }
 
@@ -7661,7 +8308,7 @@ mod tests {
             .unwrap();
         let s = mgr.get(&session.id).await.unwrap().unwrap();
         assert_eq!(s.messages.len(), 1);
-        assert_eq!(s.messages[0].content, "first");
+        assert_eq!(s.messages[0].content, "first".into());
 
         // Replace with new messages
         mgr.save_messages(
@@ -7672,8 +8319,8 @@ mod tests {
         .unwrap();
         let s = mgr.get(&session.id).await.unwrap().unwrap();
         assert_eq!(s.messages.len(), 2);
-        assert_eq!(s.messages[0].content, "second");
-        assert_eq!(s.messages[1].content, "third");
+        assert_eq!(s.messages[0].content, "second".into());
+        assert_eq!(s.messages[1].content, "third".into());
     }
 
     #[tokio::test]
@@ -7798,7 +8445,7 @@ mod tests {
             sample_message("user message"),
             Message {
                 role: Role::Assistant,
-                content: "assistant reply".to_string(),
+                content: "assistant reply".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: None,
@@ -7867,7 +8514,7 @@ mod tests {
         assert!(mgr.list().await.unwrap().is_empty());
         let archived = mgr.get(&session.id).await.unwrap().unwrap();
         assert!(archived.archived);
-        assert_eq!(archived.messages[0].content, "retain me");
+        assert_eq!(archived.messages[0].content, "retain me".into());
     }
 
     #[tokio::test]
@@ -10642,6 +11289,267 @@ mod tests {
         assert_eq!(
             exists, 0,
             "failed layout binding must roll back its schema change"
+        );
+        manager.close().await;
+    }
+    #[tokio::test]
+    async fn conditional_session_projection_preserves_new_messages_and_metadata() {
+        let manager = test_manager().await;
+        manager.ensure_session("context", "Context").await.unwrap();
+        let original = [sample_message("original request")];
+        manager.save_messages("context", &original).await.unwrap();
+        let snapshot = manager.get("context").await.unwrap().unwrap();
+        let appended = [
+            sample_message("original request"),
+            sample_message("new request"),
+        ];
+        manager.save_messages("context", &appended).await.unwrap();
+        assert!(
+            !manager
+                .save_messages_if_unchanged(&snapshot, &[])
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            manager.get("context").await.unwrap().unwrap().messages,
+            appended
+        );
+
+        let snapshot = manager.get("context").await.unwrap().unwrap();
+        sqlx::query("UPDATE sessions SET name = ?, updated_at = ? WHERE id = ?")
+            .bind("Renamed by another writer")
+            .bind("2026-11-25T00:00:00Z")
+            .bind("context")
+            .execute(&manager.pool)
+            .await
+            .unwrap();
+        assert!(
+            !manager
+                .save_messages_if_unchanged(&snapshot, &[])
+                .await
+                .unwrap()
+        );
+        let saved = manager.get("context").await.unwrap().unwrap();
+        assert_eq!(saved.name, "Renamed by another writer");
+        assert_eq!(saved.messages, appended);
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn independent_session_writers_cannot_both_replace_the_same_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("context.sqlite3");
+        let first = SessionManager::open(&database).await.unwrap();
+        first.ensure_session("context", "Context").await.unwrap();
+        first
+            .save_messages("context", &[sample_message("original")])
+            .await
+            .unwrap();
+        let second = SessionManager::open(&database).await.unwrap();
+        let snapshot = first.get("context").await.unwrap().unwrap();
+        let left = [sample_message("first projection")];
+        let right = [sample_message("second projection")];
+        let (left_result, right_result) = tokio::join!(
+            first.save_messages_if_unchanged(&snapshot, &left),
+            second.save_messages_if_unchanged(&snapshot, &right),
+        );
+        let (left_won, right_won) = (left_result.unwrap(), right_result.unwrap());
+        assert_ne!(left_won, right_won);
+        let saved = first.get("context").await.unwrap().unwrap();
+        assert_eq!(
+            saved.messages,
+            if left_won {
+                left.to_vec()
+            } else {
+                right.to_vec()
+            }
+        );
+        first.close().await;
+        second.close().await;
+    }
+
+    #[tokio::test]
+    async fn conditional_session_projection_protects_pending_requests_and_ack() {
+        let manager = test_manager().await;
+        for (state, ack, recovery, allowed) in [
+            (RunLifecycleState::Accepted, false, None, false),
+            (RunLifecycleState::Running, false, None, false),
+            (RunLifecycleState::WaitingConfirmation, false, None, false),
+            (RunLifecycleState::Cancelling, false, None, false),
+            (
+                RunLifecycleState::RecoveryRequired,
+                false,
+                Some("query"),
+                false,
+            ),
+            (RunLifecycleState::CompletedPendingAck, true, None, false),
+            (RunLifecycleState::Failed, false, Some("reconcile"), false),
+            (RunLifecycleState::Completed, false, None, true),
+            (RunLifecycleState::Cancelled, false, None, true),
+            (RunLifecycleState::Failed, false, None, true),
+        ] {
+            let thread = format!("context-{state:?}-{ack}-{allowed}");
+            manager.ensure_session(&thread, "Context").await.unwrap();
+            manager
+                .begin_request_with_agent(
+                    RequestIdentity {
+                        namespace: "runtime",
+                        thread_id: &thread,
+                        request_id: "request",
+                        trace_id: &thread,
+                        snapshot_fingerprint: "context-snapshot",
+                    },
+                    "original request",
+                    "default-agent",
+                    &format!("run-{thread}"),
+                )
+                .await
+                .unwrap();
+            let original = [sample_message("original request")];
+            manager.save_messages(&thread, &original).await.unwrap();
+            let recovery_summary = recovery.map(|reason| claw_api::ActionSummary {
+                run_id: format!("run-{thread}:tool:action"),
+                action_id: "action".into(),
+                tool_name: "microduck_motion".into(),
+                reason: reason.into(),
+            });
+            manager
+                .update_request_lifecycle(RequestLifecycleUpdate {
+                    namespace: "runtime",
+                    thread_id: &thread,
+                    request_id: "request",
+                    lifecycle_state: state,
+                    sequence: 1,
+                    messages: &original,
+                    ack_required: ack,
+                    recovery_action: recovery_summary.as_ref(),
+                })
+                .await
+                .unwrap();
+            let snapshot = manager.get(&thread).await.unwrap().unwrap();
+            let replacement = [sample_message("compressed history")];
+            let applied = manager
+                .save_messages_if_unchanged(&snapshot, &replacement)
+                .await
+                .unwrap();
+            assert_eq!(
+                applied, allowed,
+                "state={state:?}, ack={ack}, recovery={recovery:?}"
+            );
+            assert_eq!(
+                manager.get(&thread).await.unwrap().unwrap().messages,
+                if allowed {
+                    replacement.to_vec()
+                } else {
+                    original.to_vec()
+                }
+            );
+        }
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn conditional_session_projection_retains_unfinished_dependency_evidence() {
+        let manager = test_manager().await;
+        manager.ensure_session("context", "Context").await.unwrap();
+        let original = [sample_message("original request")];
+        manager.save_messages("context", &original).await.unwrap();
+        let snapshot = manager.get("context").await.unwrap().unwrap();
+        for state in ["prepared", "uncertain", "completed"] {
+            sqlx::query("INSERT OR REPLACE INTO runtime_dependency_work (namespace, thread_id, request_id, trace_id, call_id, resource, deadline_utc, status, updated_at) VALUES ('runtime', 'context', 'request', 'trace', 'call', 'provider', '2026-11-25T00:00:00Z', ?, '2026-11-25T00:00:00Z')")
+                .bind(state).execute(&manager.pool).await.unwrap();
+            assert_eq!(
+                manager
+                    .save_messages_if_unchanged(&snapshot, &[])
+                    .await
+                    .unwrap(),
+                state == "completed"
+            );
+        }
+        assert!(
+            manager
+                .get("context")
+                .await
+                .unwrap()
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn conditional_session_projection_uses_managed_wal_and_reports_receipt_failure() {
+        let (_directory, manager, limiter, _vfs, _database) =
+            managed_claim_fixture(claw_api::budget::StorageLimits::default()).await;
+        manager.ensure_session("context", "Context").await.unwrap();
+        manager
+            .save_messages("context", &[sample_message("original")])
+            .await
+            .unwrap();
+        let snapshot = manager.get("context").await.unwrap().unwrap();
+        let replacement = [sample_message("compressed history")];
+        assert!(
+            manager
+                .save_messages_if_unchanged(&snapshot, &replacement)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !manager
+                .save_messages_if_unchanged(&snapshot, &[])
+                .await
+                .unwrap()
+        );
+        let saved = manager.get("context").await.unwrap().unwrap();
+        let before = limiter.inner.status().await.unwrap();
+        limiter.fail_receipt.store(true, Ordering::Release);
+        limiter.settlement_release.notify_one();
+        assert!(
+            manager
+                .save_messages_if_unchanged(&saved, &[])
+                .await
+                .is_err()
+        );
+        assert!(!limiter.fail_receipt.load(Ordering::Acquire));
+        assert!(limiter.settlement_attempts.load(Ordering::Acquire) > 0);
+        assert!(
+            manager
+                .get("context")
+                .await
+                .unwrap()
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        let after = limiter.inner.status().await.unwrap();
+        assert_eq!(after.reservations, before.reservations + 1);
+        assert!(after.reserved_bytes > before.reserved_bytes);
+        assert_eq!(after.reservation_records.unwrap().ordinary_wal_writes, 1);
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn conditional_session_projection_accepts_legacy_json_without_optional_fields() {
+        let manager = test_manager().await;
+        manager.ensure_session("context", "Context").await.unwrap();
+        sqlx::query("UPDATE sessions SET messages = ? WHERE id = ?")
+            .bind(r#"[ { "role": "User", "content": "original request" } ]"#)
+            .bind("context")
+            .execute(&manager.pool)
+            .await
+            .unwrap();
+        let snapshot = manager.get("context").await.unwrap().unwrap();
+        let replacement = [sample_message("replacement")];
+        assert!(
+            manager
+                .save_messages_if_unchanged(&snapshot, &replacement)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            manager.get("context").await.unwrap().unwrap().messages,
+            replacement
         );
         manager.close().await;
     }

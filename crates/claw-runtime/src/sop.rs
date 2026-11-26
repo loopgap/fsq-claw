@@ -21,7 +21,7 @@ use tracing::{debug, info};
 
 /// SOP 触发器类型
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum SopTrigger {
     /// 定时触发，基于 cron 表达式
     #[serde(rename = "cron")]
@@ -36,6 +36,7 @@ pub enum SopTrigger {
 
 /// SOP 执行步骤
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SopStep {
     /// 步骤执行的动作名称
     pub action: String,
@@ -46,11 +47,87 @@ pub struct SopStep {
 
 /// SOP 定义
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SopDefinition {
     /// 触发器配置
     pub trigger: SopTrigger,
     /// 执行步骤列表
     pub steps: Vec<SopStep>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SopFile {
+    sop: std::collections::BTreeMap<String, SopDefinition>,
+}
+
+/// Compile legacy fixed-step TOML into the existing skill contract at assembly.
+pub(crate) fn load_sop_templates(path: &Path) -> claw_tools::SkillLoadReport {
+    let result = (|| -> Result<Vec<claw_api::SkillTemplate>> {
+        use sha2::{Digest, Sha256};
+        let content = claw_tools::read_skill_source(path)
+            .map_err(|error| ClawError::Config(error.to_string()))?;
+        let file: SopFile = toml::from_str(&content)
+            .map_err(|error| ClawError::Config(format!("invalid SOP source: {error}")))?;
+        if file.sop.is_empty() {
+            return Err(ClawError::Config("SOP source has no fixed skills".into()));
+        }
+        let source_fingerprint = format!("{:x}", Sha256::digest(content.as_bytes()));
+        let mut templates = Vec::new();
+        for (name, definition) in file.sop {
+            let steps: Vec<_> = definition
+                .steps
+                .into_iter()
+                .map(|step| claw_api::SkillExecutableStep {
+                    action: step.action,
+                    args: step
+                        .args
+                        .into_iter()
+                        .map(|(name, value)| (name, claw_api::SkillArgument::Literal { value }))
+                        .collect(),
+                })
+                .collect();
+            let allowed_tools = steps
+                .iter()
+                .map(|step| step.action.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let template = claw_api::SkillTemplate {
+                id: name.clone(),
+                description: format!("Fixed steps for {name}"),
+                prompt: format!("Run the registered fixed steps for {name}."),
+                input_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+                allowed_tools,
+                required_capabilities: Vec::new(),
+                require_confirmation: false,
+                contract: None,
+                execution: Some(claw_api::SkillExecution {
+                    steps,
+                    predicate: claw_api::SkillPredicate::StepsFinished,
+                }),
+                source: path.into(),
+                fingerprint: source_fingerprint.clone(),
+            };
+            claw_tools::validate_skill_template(&template)
+                .map_err(|error| ClawError::Config(error.to_string()))?;
+            templates.push(template);
+        }
+        Ok(templates)
+    })();
+    match result {
+        Ok(templates) => claw_tools::SkillLoadReport {
+            templates,
+            diagnostics: Vec::new(),
+        },
+        Err(error) => claw_tools::SkillLoadReport {
+            templates: Vec::new(),
+            diagnostics: vec![claw_tools::SkillDiagnostic {
+                source: path.into(),
+                message: error.to_string(),
+            }],
+        },
+    }
 }
 
 /// SOP 步骤执行记录
@@ -246,27 +323,15 @@ impl SopEngine {
     ///
     /// Returns an error if the TOML parsing or SOP definition extraction fails.
     pub fn load(&mut self, toml_str: &str) -> Result<()> {
-        let parsed: toml::Value = toml::from_str(toml_str)
-            .map_err(|e| ClawError::Config(format!("解析 TOML 失败: {e}")))?;
+        let parsed: SopFile = toml::from_str(toml_str).map_err(|e| {
+            ClawError::Config(format!("解析 SOP TOML 失败（需要 [sop] 定义）: {e}"))
+        })?;
 
-        let sop_table = parsed
-            .get("sop")
-            .and_then(|v| v.as_table())
-            .ok_or_else(|| ClawError::Config("TOML 缺少 [sop] 段".to_string()))?;
-
-        for (name, value) in sop_table {
-            // Convert toml::Value → serde_json::Value, then deserialize SopDefinition
-            let json_val: serde_json::Value = value
-                .clone()
-                .try_into()
-                .map_err(|e| ClawError::Config(format!("TOML→JSON 转换失败: {e}")))?;
-            let def: SopDefinition = serde_json::from_value(json_val)
-                .map_err(|e| ClawError::Config(format!("解析 SOP '{name}' 失败: {e}")))?;
-
+        for (name, def) in parsed.sop {
             info!(sop = %name, trigger = ?def.trigger, steps = def.steps.len(), "加载 SOP");
             self.active_triggers
                 .insert(name.clone(), def.trigger.clone());
-            self.definitions.insert(name.clone(), def);
+            self.definitions.insert(name, def);
         }
 
         Ok(())
@@ -278,8 +343,8 @@ impl SopEngine {
     ///
     /// Returns an error if the file cannot be read or parsing fails.
     pub fn load_from_file(&mut self, path: &Path) -> Result<()> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| ClawError::Io(format!("读取 SOP 文件失败: {}: {e}", path.display())))?;
+        let content = claw_tools::read_skill_source(path)
+            .map_err(|error| ClawError::Config(error.to_string()))?;
         self.load(&content)
     }
 
@@ -304,6 +369,11 @@ impl SopEngine {
             .definitions
             .get(name)
             .ok_or_else(|| ClawError::Execution(format!("SOP '{name}' 未找到")))?;
+        let executor = self.executor.as_ref().ok_or_else(|| {
+            ClawError::Execution(
+                "SOP executor unavailable; use the runtime skill execution path".into(),
+            )
+        })?;
 
         info!(sop = %name, steps = def.steps.len(), "执行 SOP");
 
@@ -313,11 +383,7 @@ impl SopEngine {
         for (i, step) in def.steps.iter().enumerate() {
             debug!(sop = %name, step = i, action = %step.action, "执行步骤");
 
-            let result = if let Some(ref executor) = self.executor {
-                executor(&step.action, &step.args)
-            } else {
-                Ok(format!("action={}, args={:?}", step.action, step.args))
-            };
+            let result = executor(&step.action, &step.args);
 
             let (success, message) = match result {
                 Ok(msg) => (true, msg),
@@ -589,6 +655,41 @@ impl Default for SopEngine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sop_source_compiles_fixed_leaves_and_rejects_partial_or_recursive_plans() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workflow.toml");
+        std::fs::write(&path, "[sop.inspect]\ntrigger={type=\"event\",event_type=\"inspect\"}\nsteps=[{action=\"probe\",args={label=\"first\"}}]\n").unwrap();
+        let report = super::load_sop_templates(&path);
+        assert!(report.diagnostics.is_empty());
+        assert_eq!(report.templates.len(), 1);
+        assert_eq!(report.templates[0].allowed_tools, ["probe"]);
+        assert!(matches!(
+            report.templates[0].execution.as_ref().unwrap().steps[0].args["label"],
+            claw_api::SkillArgument::Literal { .. }
+        ));
+        std::fs::write(&path, "[sop.inspect]\ntrigger={type=\"event\",event_type=\"inspect\"}\nsteps=[{action=\"skill_run\",args={}}]\n").unwrap();
+        let report = super::load_sop_templates(&path);
+        assert!(report.templates.is_empty());
+        assert_eq!(report.diagnostics.len(), 1);
+        std::fs::write(
+            &path,
+            "[sop.inspect]\ntrigger={type=\"event\",event_type=\"inspect\"}\nsteps=[]\n",
+        )
+        .unwrap();
+        assert!(super::load_sop_templates(&path).templates.is_empty());
+    }
+
+    #[test]
+    fn sop_parse_failure_keeps_all_preexisting_definitions() {
+        let mut engine = super::SopEngine::new();
+        engine
+            .load("[sop.original]\ntrigger={type=\"event\",event_type=\"original\"}\nsteps=[]\n")
+            .unwrap();
+        assert!(engine.load("[sop.first]\ntrigger={type=\"event\",event_type=\"first\"}\nsteps=[]\n[sop.invalid]\ntrigger={type=\"event\",event_type=\"invalid\"}\nsteps=[]\ncode=\"not allowed\"\n").is_err());
+        assert!(engine.get("original").is_some());
+        assert!(engine.get("first").is_none());
+    }
     use super::*;
 
     const SIMPLE_TOML: &str = r#"
@@ -698,13 +799,8 @@ steps = [
         let mut engine = SopEngine::new();
         engine.load(SIMPLE_TOML).unwrap();
 
-        let result = engine.execute("daily_report").unwrap();
-        assert!(result.success);
-        assert_eq!(result.steps.len(), 2);
-        assert_eq!(result.steps[0].action, "memory_search");
-        assert_eq!(result.steps[1].action, "generate_report");
-        assert!(result.steps[0].success);
-        assert!(result.steps[1].success);
+        let error = engine.execute("daily_report").unwrap_err();
+        assert!(error.to_string().contains("executor unavailable"));
     }
 
     #[test]
@@ -736,7 +832,7 @@ steps = [
 
     #[test]
     fn test_webhook_trigger() {
-        let mut engine = SopEngine::new();
+        let mut engine = SopEngine::new().with_executor(Box::new(|action, _| Ok(action.into())));
         engine.load(MULTI_SOP_TOML).unwrap();
 
         let result = engine.handle_webhook("/hooks/deploy").unwrap();
@@ -752,7 +848,7 @@ steps = [
 
     #[test]
     fn test_event_trigger() {
-        let mut engine = SopEngine::new();
+        let mut engine = SopEngine::new().with_executor(Box::new(|action, _| Ok(action.into())));
         engine.load(MULTI_SOP_TOML).unwrap();
 
         let results = engine.handle_event("error").unwrap();
@@ -777,7 +873,7 @@ steps = [
 
     #[test]
     fn test_history_recorded() {
-        let mut engine = SopEngine::new();
+        let mut engine = SopEngine::new().with_executor(Box::new(|action, _| Ok(action.into())));
         engine.load(MULTI_SOP_TOML).unwrap();
 
         engine.handle_webhook("/hooks/deploy").unwrap();
@@ -852,10 +948,11 @@ steps = [
 
     #[test]
     fn test_sop_result_clone() {
-        let mut engine = SopEngine::new();
-        engine.load(SIMPLE_TOML).unwrap();
-
-        let result = engine.execute("daily_report").unwrap();
+        let result = SopResult {
+            name: "unexecuted".into(),
+            success: false,
+            steps: Vec::new(),
+        };
         let cloned = result.clone();
         assert_eq!(result.name, cloned.name);
         assert_eq!(result.success, cloned.success);
@@ -913,9 +1010,13 @@ steps = []
         let sop = engine.get("noop").unwrap();
         assert!(sop.steps.is_empty());
 
-        let result = engine.execute("noop").unwrap();
-        assert!(result.success);
-        assert!(result.steps.is_empty());
+        assert!(
+            engine
+                .execute("noop")
+                .unwrap_err()
+                .to_string()
+                .contains("executor unavailable")
+        );
     }
 
     #[test]

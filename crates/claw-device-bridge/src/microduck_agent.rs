@@ -65,7 +65,7 @@ pub struct LoopState {
 }
 
 /// An exclusive lease bound to this connection.
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Lease {
     /// Daemon session identifier.
     pub session: String,
@@ -76,7 +76,7 @@ pub struct Lease {
 }
 
 /// A motion request. Deadlines use the daemon's monotonic clock.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MoveAction {
     /// Unique action identifier.
     pub action_id: String,

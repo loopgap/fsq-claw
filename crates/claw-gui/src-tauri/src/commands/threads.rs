@@ -194,7 +194,7 @@ mod tests {
         let messages = [
             Message {
                 role: Role::Assistant,
-                content: "Searching now".to_string(),
+                content: "Searching now".to_string().into(),
                 name: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![ToolCall {
@@ -207,7 +207,7 @@ mod tests {
             },
             Message {
                 role: Role::Tool,
-                content: "Found three results".to_string(),
+                content: "Found three results".to_string().into(),
                 name: Some("search".to_string()),
                 tool_call_id: Some("call-search-1".to_string()),
                 tool_calls: None,

@@ -8,8 +8,8 @@
 //!    的模型调用真实退出之前就落定为 Cancelled；随后测试放行该 detached 调用
 //!    （`agent/process.rs:312-358`：future 在自己的 worker 里跑到真实退出），
 //!    任务许可、租约、存储在它退出并完成依赖写之后全部归还。
-//! 3. 注入不可终止任务：效果先落登记表再永久停在释放闸门上；取消必须被
-//!    拒绝并压到 RecoveryRequired（隔离中），隔离后副作用计数不得增长，
+//! 3. 注入不可终止任务：效果先落登记表再永久停在释放闸门上；取消先持久
+//!    登记，无法终止的工作进入 RecoveryRequired（隔离中），副作用计数不得增长，
 //!    新任务也无法让该资源再产生效果；隔离条目保留在登记表，统计不归零。
 //!
 //! 判定规则见 `support/resource_audit.rs` 的 `assert_quiescent` 与
@@ -234,7 +234,7 @@ const UNENDING_TOOL: &str = "unending_effect";
 const UNENDING_RESOURCE: &str = "audit-unending-device";
 const UNENDING_CALL_ID: &str = "unending-call";
 /// 与 `execution_recovery_contract.rs` 的 facade 取消实验一致：取消先于
-/// 工具超时发生，隔离由取消路径触发，避免超时竞争。
+/// 工具超时发生；取消登记不能冒充工具退出，超时后验证真实隔离。
 const UNENDING_TOOL_TIMEOUT_MS: u64 = 5_000;
 
 /// 场景三注入的不可终止工具：先把效果写入登记表，再永久停在释放闸门上。
@@ -548,16 +548,6 @@ async fn cancelled_run_returns_resources_and_exits_cancelled() {
 
 /// 场景三：注入不可终止任务 —— 隔离判定 + 无副作用增长 + 登记不删。
 ///
-/// 「隔离期间确认其他新任务」的能力缺口（2026-11-17 复测轮实证）：被隔离
-/// 运行的图命令在工具停靠期间持有图共享操作锁（graph.rs:781-796，共享锁
-/// 由 GraphWriteGuard 跨 `command_inner` 持有），而确认路径的
-/// `verify_owner_has_no_recovery` 必须拿排他锁（checkpoint.rs:669-677，
-/// `try_exclusive` 立即以 Busy 拒绝，facade.rs:3826-3830），确认的有界
-/// 重试（ACK_LOCK_RETRIES=5×100ms，facade.rs acknowledge_managed）不可能
-/// 等到一个永不退出的停靠工具。要支持该场景需要把图锁的持有范围收窄到
-/// 图写入窗口，属于锁架构变更，超出本批次；其余隔离判定与副作用稳定
-/// 断言已由本场景前半段与 execution_recovery_contract 覆盖。
-#[ignore = "登记的能力缺口：存在隔离运行时无法确认其他任务——被隔离运行的图命令在工具停靠期间持有图共享操作锁（graph.rs:781-796 GraphWriteGuard 跨 command_inner 持锁），而确认路径 verify_owner_has_no_recovery 需要排他锁（checkpoint.rs:669-677 try_exclusive，facade.rs:3826-3830），有界重试（ACK_LOCK_RETRIES=5×100ms）等不到永不退出的停靠工具，确认返回 Busy{scope:\"graph_operation_lock\"}；支持该场景需收窄图锁持有范围，属锁架构变更"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn injected_unterminable_task_is_isolated_without_side_effect_growth() {
     let _serial = resource_audit::hold_scenario_lock().await;
@@ -592,26 +582,49 @@ async fn injected_unterminable_task_is_isolated_without_side_effect_growth() {
         "效果必须在隔离判定前恰好发生一次"
     );
 
-    // 取消必须被拒绝：不可终止任务不能由取消终结，只能进入隔离。
-    let refusal = tokio::time::timeout(
+    // 取消先登记；工具仍在运行，不能据此宣称已终结或归还许可。
+    let registration = tokio::time::timeout(
         resource_audit::SETTLE_TIMEOUT,
         harness.facade.cancel(&injected.run_id, "隔离判定取消"),
     )
     .await
     .expect("取消应答必须在期限内返回");
-    assert!(
-        matches!(
-            refusal,
-            Err(RuntimeFacadeError::Claw(ClawError::RecoveryRequired { .. }))
-        ),
-        "取消不可终止任务必须被拒绝并要求恢复：{refusal:?}"
+    registration.expect("在途取消必须持久登记");
+    let cancelling = harness
+        .services
+        .session_manager()
+        .get_request_by_run("runtime", &injected.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cancelling.lifecycle_state,
+        claw_api::RunLifecycleState::Cancelling
     );
+    assert_eq!(cancelling.trace_id, injected.trace_id);
+    assert!(cancelling.budget.unwrap().cancelled);
+    assert!(cancelling.recovery_action.is_none());
+    let parked = harness.observe("scenario3-cancelling").await;
+    assert_eq!(parked.used_run_slots(), 1, "未退出工具必须继续持有许可");
     harness
         .wait_for_run_state(
             &injected.run_id,
             claw_api::RunLifecycleState::RecoveryRequired,
         )
         .await;
+    let refusal = harness
+        .facade
+        .cancel(&injected.run_id, "重复隔离取消")
+        .await;
+    let original_run = format!("agent:{}:tool:{UNENDING_CALL_ID}", injected.trace_id);
+    assert!(
+        matches!(
+            refusal,
+            Err(RuntimeFacadeError::Claw(ClawError::RecoveryRequired { ref run_id, ref action_id, .. }))
+                if run_id == &original_run && action_id == UNENDING_CALL_ID
+        ),
+        "已隔离的取消必须返回原动作恢复身份：{refusal:?}"
+    );
 
     // 隔离判定：run 仍在册、带恢复标记、物理资源被标记隔离。
     let isolated = harness.observe("scenario3-isolated").await;

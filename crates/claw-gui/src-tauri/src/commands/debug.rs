@@ -1,7 +1,7 @@
 //! Debug and diagnostics commands
 
 use crate::state::{AppState, Metrics};
-use claw_runtime::{RuntimeLogStatus, RuntimeRecoveryStatus};
+use claw_runtime::{RuntimeDiagnostics, RuntimeProjectionService};
 use serde::Serialize;
 use tauri::State;
 
@@ -11,19 +11,8 @@ pub struct LogEntry {
     pub level: String,
     pub message: String,
     pub module: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct DiagnosticsReport {
-    pub status: String,
-    pub provider_connected: bool,
-    pub memory_connected: bool,
-    pub config_loaded: bool,
-    pub uptime_seconds: u64,
-    pub metrics: Option<Metrics>,
-    pub log_status: RuntimeLogStatus,
-    pub recovery: Option<RuntimeRecoveryStatus>,
-    pub issues: Vec<String>,
+    pub run_id: Option<String>,
+    pub trace_id: Option<String>,
 }
 
 #[tauri::command]
@@ -32,6 +21,7 @@ pub async fn get_logs(
     level: Option<String>,
     limit: Option<u32>,
 ) -> Result<Vec<LogEntry>, String> {
+    state.ensure_open()?;
     let level = level
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
@@ -52,6 +42,8 @@ pub async fn get_logs(
                     level: entry.level,
                     message: entry.message,
                     module: Some(entry.target),
+                    run_id: entry.run_id,
+                    trace_id: entry.trace_id,
                 })
                 .collect()
         })
@@ -72,6 +64,7 @@ pub async fn get_state_snapshot(
     state: State<'_, AppState>,
     thread_id: String,
 ) -> Result<serde_json::Value, String> {
+    state.ensure_open()?;
     let snapshot = state.facade.current_snapshot();
     let session_count = state
         .facade
@@ -89,61 +82,20 @@ pub async fn get_state_snapshot(
         "active_context_message_count": message_count,
         "metrics": serde_json::Value::Null,
         "timestamp": chrono::Utc::now().to_rfc3339(),
+        "snapshot_generation": snapshot.generation,
+        "snapshot_fingerprint": snapshot.fingerprint,
     }))
 }
 
 #[tauri::command]
-pub async fn run_diagnostics(state: State<'_, AppState>) -> Result<DiagnosticsReport, String> {
-    let provider_connected = state.facade.provider_available().await;
-    let memory_connected = state.facade.memory_count().await.is_ok();
-
-    let mut issues = Vec::new();
-    if !provider_connected {
-        issues.push("No LLM provider configured".to_string());
-    }
-    if !memory_connected {
-        issues.push("Memory system not initialized".to_string());
-    }
-    let recovery = match state.facade.recovery_status() {
-        Ok(status) => {
-            if !status.checkpoint.latest_verified {
-                issues.push("No verified graph checkpoint backup is available".to_string());
-            }
-            if !status.memory.latest_verified {
-                issues.push("No verified long-term memory backup is available".to_string());
-            }
-            Some(status)
-        }
-        Err(error) => {
-            issues.push(format!("Recovery projection unavailable: {error}"));
-            None
-        }
-    };
-    let log_status = state.facade.log_status();
-    if log_status.dropped_records > 0 {
-        issues.push(format!(
-            "{} diagnostic log records were dropped because the bounded queue was full",
-            log_status.dropped_records
-        ));
-    }
-    if log_status.last_error.is_some() {
-        issues.push("Diagnostic log writer reported an error".to_string());
-    }
-    issues.push("Runtime metrics projection is unavailable".to_string());
-
-    Ok(DiagnosticsReport {
-        status: if issues.is_empty() {
-            "healthy".to_string()
-        } else {
-            "warning".to_string()
-        },
-        provider_connected,
-        memory_connected,
-        config_loaded: true,
-        uptime_seconds: state.facade.uptime_seconds(),
-        metrics: None,
-        log_status,
-        recovery,
-        issues,
-    })
+pub async fn run_diagnostics(
+    state: State<'_, AppState>,
+    probe_provider: Option<bool>,
+) -> Result<RuntimeDiagnostics, String> {
+    state.ensure_open()?;
+    Ok(
+        RuntimeProjectionService::new(std::sync::Arc::clone(&state.facade))
+            .diagnostics_with_probe(probe_provider.unwrap_or(false))
+            .await,
+    )
 }

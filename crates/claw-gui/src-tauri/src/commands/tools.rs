@@ -2,10 +2,14 @@
 
 use crate::state::AppState;
 #[cfg(test)]
+use claw_api::execution::Action;
+#[cfg(test)]
 use claw_api::execution::ExecutionRequest;
-use claw_api::execution::{Action, ExecutionResult, PolicyDecision};
-use claw_runtime::{AgentToolProfile, GraphOutcome, Interrupt, RuntimeFacade};
+use claw_api::execution::{ExecutionResult, PolicyDecision};
+use claw_api::{CommandRequest, FunctionCall, RunLifecycleState, ToolCall};
+use claw_runtime::{AgentToolProfile, GraphOutcome, RuntimeFacade};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tauri::State;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tokio::sync::oneshot;
@@ -92,9 +96,24 @@ pub async fn execute_tool(
     state: State<'_, AppState>,
     name: String,
     arguments: serde_json::Value,
-) -> Result<ExecutionResult, String> {
+) -> Result<serde_json::Value, String> {
     state.ensure_open()?;
-    dispatch_tool(&state.app, state.facade.as_ref(), &name, arguments).await
+    let (result, run_id) = run_tool_request(&state.app, &state.facade, &name, arguments).await?;
+    let mut projection = tool_result_projection(result)?;
+    projection["runtime_run_id"] = run_id.into();
+    Ok(projection)
+}
+
+// The existing display contract exposes failure text; durable control stays in the facade.
+fn tool_result_projection(result: ExecutionResult) -> Result<serde_json::Value, String> {
+    let error = result.error.as_ref().map(|error| error.message.clone());
+    let output = result.output.text_projection();
+    let mut projection = serde_json::to_value(result).map_err(|error| error.to_string())?;
+    projection["output"] = output.into();
+    if let Some(error) = error {
+        projection["error"] = error.into();
+    }
+    Ok(projection)
 }
 
 #[tauri::command]
@@ -108,60 +127,104 @@ pub async fn get_tool_schema(
         .ok_or_else(|| format!("tool '{name}' not found"))
 }
 
-async fn dispatch_tool(
+async fn run_tool_request(
     app: &tauri::AppHandle,
-    facade: &RuntimeFacade,
+    facade: &Arc<RuntimeFacade>,
     name: &str,
     arguments: serde_json::Value,
-) -> Result<ExecutionResult, String> {
+) -> Result<(ExecutionResult, String), String> {
     let action_id = Uuid::new_v4().to_string();
-    let run_id = format!("gui-tool:{action_id}");
-    let action = Action::new(
-        action_id.clone(),
-        claw_api::ActionKind::Custom(name.to_string()),
-        name,
-        arguments,
-    );
-    let outcome = facade
-        .dispatch_tool_for_agent(
-            "default-agent",
-            run_id.clone(),
-            format!("gui-tool-thread:{action_id}"),
-            format!("Execute tool '{name}' from the GUI"),
-            action,
+    let session = facade
+        .create_session(&format!("Tool: {name}"))
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut events = facade.subscribe();
+    let snapshot = facade.current_snapshot();
+    let deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(snapshot.config.runtime.resources.run.max_duration_ms);
+    let accepted = facade
+        .start_tool(
+            CommandRequest {
+                thread_id: session.id,
+                request_id: format!("gui-tool:{action_id}"),
+                user_message: format!("Execute tool '{name}' from the GUI"),
+                snapshot_fingerprint: snapshot.fingerprint.clone(),
+                agent_id: Some("default-agent".into()),
+                input_parts: Vec::new(),
+                skill_invocations: None,
+            },
+            ToolCall {
+                id: action_id,
+                function: FunctionCall {
+                    name: name.into(),
+                    arguments: arguments.to_string(),
+                },
+            },
         )
-        .await;
-    let outcome = match outcome {
-        GraphOutcome::Interrupted(Interrupt::Confirmation { reason, .. }) => {
-            let approved = confirm_with_system_dialog(app, reason).await?;
-            if approved {
-                facade.resume_tool(run_id, true).await
-            } else {
-                facade
-                    .cancel_tool(
-                        run_id,
-                        "cancelled in system confirmation dialog".to_string(),
-                    )
-                    .await
+        .await
+        .map_err(|error| error.to_string())?;
+    let run_id = accepted.run_id;
+    let with_run = |error: String| format!("{error} (run: {run_id})");
+    let mut confirmation_resolved = false;
+    loop {
+        let snapshot = facade
+            .get_run_snapshot(&run_id)
+            .await
+            .map_err(|error| with_run(error.to_string()))?;
+        if snapshot.state.is_terminal()
+            || snapshot.recovery_required
+            || snapshot.state == RunLifecycleState::CompletedPendingAck
+        {
+            break;
+        }
+        if snapshot.state == RunLifecycleState::WaitingConfirmation && !confirmation_resolved {
+            let action = snapshot
+                .pending_action
+                .ok_or_else(|| with_run("Pending action is unavailable".into()))?;
+            let approved = confirm_with_system_dialog(app, action.reason)
+                .await
+                .map_err(with_run)?;
+            facade
+                .resume(&run_id, approved)
+                .await
+                .map_err(|error| with_run(error.to_string()))?;
+            confirmation_resolved = true;
+        } else {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    return Err(with_run("Runtime event stream closed".into()));
+                }
+                Err(_) => return Err(with_run("Tool result is still pending".into())),
             }
         }
-        other => other,
-    };
+    }
+    let outcome = facade
+        .tool_outcome(&run_id)
+        .await
+        .map_err(|error| with_run(error.to_string()))?;
+    tool_outcome_projection(outcome, &accepted.trace_id, run_id, name)
+}
+
+fn tool_outcome_projection(
+    outcome: GraphOutcome,
+    trace_id: &str,
+    run_id: String,
+    name: &str,
+) -> Result<(ExecutionResult, String), String> {
+    let with_run = |error: String| format!("{error} (run: {run_id})");
     match outcome {
-        GraphOutcome::Completed(result) => Ok(result),
-        GraphOutcome::Recovered(output) => Err(recovered_notice(name, &output)),
-        GraphOutcome::Cancelled => Err("Tool execution was cancelled".to_string()),
-        GraphOutcome::Interrupted(Interrupt::UncertainSideEffect {
-            action_id,
-            tool_name,
-        }) => Err(format!(
-            "Tool '{tool_name}' action '{action_id}' requires manual recovery"
-        )),
-        GraphOutcome::Interrupted(Interrupt::ExternalInput { prompt }) => Err(prompt),
-        GraphOutcome::Interrupted(Interrupt::Confirmation { .. }) => {
-            Err("Tool confirmation remained unresolved".to_string())
+        GraphOutcome::Completed(result) => Ok((result, run_id)),
+        GraphOutcome::Recovered(output) => {
+            Err(with_run(recovered_notice(name, &output.text_projection())))
         }
-        GraphOutcome::Failed(error) => Err(error),
+        GraphOutcome::Cancelled => Err(with_run("Tool execution was cancelled".to_string())),
+        GraphOutcome::Interrupted(interruption) => Err(with_run(
+            interruption
+                .into_error(trace_id.into(), run_id.clone())
+                .to_string(),
+        )),
+        GraphOutcome::Failed(error) => Err(with_run(error)),
     }
 }
 
@@ -204,6 +267,7 @@ async fn confirm_with_system_dialog(
 mod tests {
     use super::*;
     use claw_api::execution::{ExecutionState, PolicyDecision};
+    use claw_runtime::Interrupt;
     use claw_runtime::execution::{ExecutionKernel, RuntimeProfile};
     use claw_tools::PolicyGate;
 
@@ -223,6 +287,15 @@ mod tests {
             infos.first().map(|tool| &tool.name),
             catalog.first().map(|tool| &tool.name)
         );
+    }
+
+    #[test]
+    fn tool_display_keeps_failure_text_and_core_result_state() {
+        let result = ExecutionResult::denied("trace", "action", "file", "permission denied");
+        let projection = tool_result_projection(result).unwrap();
+        assert_eq!(projection["error"], "permission denied");
+        assert_eq!(projection["state"], "Denied");
+        assert_eq!(projection["trace_id"], "trace");
     }
 
     #[tokio::test]
@@ -253,7 +326,7 @@ mod tests {
 
         assert_eq!(result.state, ExecutionState::Denied);
         assert!(matches!(result.decision, PolicyDecision::Confirm { .. }));
-        assert!(result.output.is_empty());
+        assert!(result.output.content.is_empty());
         assert!(!target.exists());
     }
 
@@ -274,20 +347,107 @@ mod tests {
 
     #[test]
     fn recovered_branch_does_not_fabricate_a_successful_execution() {
-        // Shape pin: re-introducing an `ExecutionResult` for `Recovered` would
-        // need a fabricated `Succeeded` state plus a fabricated trace id. The
-        // needles are assembled at runtime so this test cannot match itself.
-        let source = include_str!("tools.rs");
-        let fabricated_state = ["ExecutionState", "::Succeeded"].concat();
-        let fabricated_trace = ["gui", "-recovered:"].concat();
+        let error = tool_outcome_projection(
+            GraphOutcome::Recovered(claw_api::ToolOutput::text("committed-output")),
+            "original-trace",
+            "original-run".into(),
+            "file",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "{} (run: original-run)",
+                recovered_notice("file", "committed-output")
+            )
+        );
+    }
 
-        assert!(
-            !source.contains(&fabricated_state),
-            "Recovered must not be reported as Succeeded"
-        );
-        assert!(
-            !source.contains(&fabricated_trace),
-            "Recovered must not invent trace/action ids"
-        );
+    #[test]
+    fn tool_interruption_projection_preserves_core_error_and_original_identity() {
+        use claw_api::{ClawError, ToolInterruption};
+
+        let cases = [
+            (
+                Interrupt::Confirmation {
+                    tool_name: "file".into(),
+                    reason: "operator approval is still required".into(),
+                },
+                ClawError::ConfirmationRequired {
+                    trace_id: "original-trace".into(),
+                    run_id: "original-run".into(),
+                    tool_name: "file".into(),
+                    reason: "operator approval is still required".into(),
+                },
+            ),
+            (
+                Interrupt::UncertainSideEffect {
+                    action_id: "original-action".into(),
+                    tool_name: "file".into(),
+                },
+                ClawError::RecoveryRequired {
+                    trace_id: "original-trace".into(),
+                    run_id: "original-run".into(),
+                    action_id: "original-action".into(),
+                    tool_name: "file".into(),
+                },
+            ),
+            (
+                Interrupt::ExternalInput {
+                    prompt: "old display text".into(),
+                },
+                ClawError::ContextRecoveryRequired {
+                    trace_id: "original-trace".into(),
+                    run_id: "original-run".into(),
+                    reason:
+                        "legacy input marker has no trusted continuation contract: old display text"
+                            .into(),
+                },
+            ),
+            (
+                Interrupt::Busy {
+                    scope: "graph_run:original-child".into(),
+                    limit: 1,
+                    active: 1,
+                },
+                ClawError::Busy {
+                    scope: "graph_run:original-child".into(),
+                    limit: 1,
+                    active: 1,
+                },
+            ),
+            (
+                Interrupt::ContextRecovery {
+                    reason: "original confirmation is missing".into(),
+                },
+                ClawError::ContextRecoveryRequired {
+                    trace_id: "original-trace".into(),
+                    run_id: "original-run".into(),
+                    reason: "original confirmation is missing".into(),
+                },
+            ),
+            (
+                Interrupt::Child(ToolInterruption::ContextRecovery {
+                    trace_id: "original-trace".into(),
+                    run_id: "original-child".into(),
+                    reason: "frozen child context is missing".into(),
+                }),
+                ClawError::ContextRecoveryRequired {
+                    trace_id: "original-trace".into(),
+                    run_id: "original-child".into(),
+                    reason: "frozen child context is missing".into(),
+                },
+            ),
+        ];
+        for (interruption, expected) in cases {
+            let actual = tool_outcome_projection(
+                GraphOutcome::Interrupted(interruption),
+                "original-trace",
+                "original-run".into(),
+                "file",
+            )
+            .unwrap_err();
+            assert_eq!(actual, format!("{expected} (run: original-run)"));
+        }
     }
 }

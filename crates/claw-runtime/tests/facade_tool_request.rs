@@ -1,0 +1,1878 @@
+//! Manual tools use the original durable request lifecycle, without a provider loop.
+
+use async_trait::async_trait;
+use claw_api::{
+    ChatRequest, ClawError, CommandRequest, ContentPart, ExecutionState, FunctionCall,
+    GovernanceDecision, Provider, Response, RunLifecycleState, RunSnapshot, StreamChunk, Tool,
+    ToolCompletionEvidence, ToolContent, ToolExecutionContext, ToolLimits, ToolLocalWorkLifetime,
+    ToolOutput, ToolRecoveryCapabilities, ToolSemantics,
+};
+use claw_config::Config;
+use claw_runtime::{
+    AgentToolProfile, GraphCheckpoint, GraphOutcome, RuntimeController, RuntimeFacade,
+    RuntimeFacadeError, RuntimeProfile, RuntimeServices, ToolActionRecord,
+};
+use serde_json::{Value, json};
+use sqlx::Connection;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Barrier, Notify, Semaphore};
+
+const TOOL: &str = "explicit_probe";
+const SETTLE: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct NoProvider(AtomicUsize);
+
+#[async_trait]
+impl Provider for NoProvider {
+    fn name(&self) -> &'static str {
+        "must-not-run"
+    }
+    async fn is_available(&self) -> bool {
+        true
+    }
+    async fn chat(&self, _: &ChatRequest) -> claw_api::Result<Response> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(ClawError::Provider(
+            "manual tools must not call a model".into(),
+        ))
+    }
+    async fn stream_chat(
+        &self,
+        _: &ChatRequest,
+    ) -> claw_api::Result<
+        Box<dyn futures::Stream<Item = claw_api::Result<StreamChunk>> + Send + Unpin>,
+    > {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(ClawError::Provider(
+            "manual tools must not stream a model".into(),
+        ))
+    }
+    async fn warmup(&self) -> claw_api::Result<()> {
+        Ok(())
+    }
+    async fn models(&self) -> claw_api::Result<Vec<String>> {
+        Ok(vec!["must-not-run".into()])
+    }
+}
+
+struct ProbeTool {
+    name: &'static str,
+    confirmation: bool,
+    device: bool,
+    effectful: bool,
+    hold: Option<Arc<Semaphore>>,
+    timeout_ms: u64,
+    entered: Notify,
+    calls: AtomicUsize,
+    finished: AtomicUsize,
+    contexts: Mutex<Vec<ToolExecutionContext>>,
+    arguments: Mutex<Vec<Value>>,
+}
+
+impl ProbeTool {
+    fn new() -> Self {
+        Self {
+            name: TOOL,
+            confirmation: false,
+            device: false,
+            effectful: false,
+            hold: None,
+            timeout_ms: 30_000,
+            entered: Notify::new(),
+            calls: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+            contexts: Mutex::new(Vec::new()),
+            arguments: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for ProbeTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn description(&self) -> &str {
+        "A real counted leaf for the manual request contract"
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]})
+    }
+    fn validate_arguments(&self, arguments: &Value) -> claw_api::Result<()> {
+        if arguments.get("value").is_some_and(Value::is_string) {
+            Ok(())
+        } else {
+            Err(ClawError::Tool("value must be a string".into()))
+        }
+    }
+    fn requires_confirmation(&self) -> bool {
+        self.confirmation
+    }
+    fn required_capabilities(&self) -> Vec<&'static str> {
+        if self.device {
+            vec!["device-read"]
+        } else {
+            Vec::new()
+        }
+    }
+    fn physical_resource(&self) -> Option<&str> {
+        (self.effectful || self.name == "microduck_motion").then_some("external-test-device")
+    }
+    fn semantics(&self) -> ToolSemantics {
+        ToolSemantics {
+            read_only: !self.effectful && self.name != "microduck_motion",
+            idempotent: !self.effectful && self.name != "microduck_motion",
+            external_side_effect: self.effectful || self.name == "microduck_motion",
+            safety_action: self.name == "microduck_motion",
+            ..ToolSemantics::default()
+        }
+    }
+    fn limits(&self) -> ToolLimits {
+        ToolLimits {
+            timeout_ms: self.timeout_ms,
+            ..ToolLimits::default()
+        }
+    }
+    fn recovery_capabilities_for(&self, _: &Value) -> ToolRecoveryCapabilities {
+        ToolRecoveryCapabilities {
+            local_work: ToolLocalWorkLifetime::FutureOwnsWork,
+            completion: ToolCompletionEvidence::ExecutionFinished,
+            ..ToolRecoveryCapabilities::default()
+        }
+    }
+    async fn execute(&self, _: Value) -> claw_api::Result<String> {
+        Err(ClawError::Execution(
+            "host execution context is required".into(),
+        ))
+    }
+    async fn execute_output_with_context(
+        &self,
+        arguments: Value,
+        context: &ToolExecutionContext,
+    ) -> claw_api::Result<ToolOutput> {
+        self.validate_arguments(&arguments)?;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.contexts.lock().unwrap().push(context.clone());
+        self.arguments.lock().unwrap().push(arguments.clone());
+        self.entered.notify_one();
+        if let Some(hold) = &self.hold {
+            hold.acquire()
+                .await
+                .map_err(|error| ClawError::Execution(error.to_string()))?
+                .forget();
+        }
+        self.finished.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutput {
+            content: vec![ToolContent::Json {
+                value: json!({"value":arguments["value"],"action_id":context.action_id}),
+            }],
+            is_error: false,
+        })
+    }
+}
+
+fn config(root: &std::path::Path) -> Config {
+    let mut config = Config::default();
+    config.workspace.root = root.into();
+    config.workspace.logs_dir = root.join("logs");
+    config.workspace.memory_dir = root.join("runtime");
+    config.workspace.temp_dir = root.join("tmp");
+    config.memory.path = root.join("memory.sqlite3");
+    config.agent.stream = false;
+    config
+}
+
+async fn open(
+    config: &Config,
+    tools: Vec<Arc<dyn Tool>>,
+    provider: Arc<NoProvider>,
+) -> (Arc<RuntimeServices>, Arc<RuntimeFacade>) {
+    open_profile(config, tools, provider, RuntimeProfile::PcAgent).await
+}
+
+async fn open_profile(
+    config: &Config,
+    tools: Vec<Arc<dyn Tool>>,
+    provider: Arc<NoProvider>,
+    profile: RuntimeProfile,
+) -> (Arc<RuntimeServices>, Arc<RuntimeFacade>) {
+    let services = Arc::new(
+        RuntimeServices::start_with_tools(config, profile, tools)
+            .await
+            .unwrap(),
+    );
+    let factory_provider = provider.clone();
+    let controller = Arc::new(
+        RuntimeController::new(
+            config.workspace.root.join("config.toml"),
+            config.clone(),
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(factory_provider.clone())),
+        )
+        .unwrap(),
+    );
+    let facade = RuntimeFacade::new(controller, services.clone());
+    facade.initialize().await.unwrap();
+    (services, facade)
+}
+
+async fn request(
+    facade: &Arc<RuntimeFacade>,
+    services: &RuntimeServices,
+    id: &str,
+) -> CommandRequest {
+    let thread_id = format!("tools-{id}");
+    services
+        .session_manager()
+        .ensure_session(&thread_id, "Manual tools")
+        .await
+        .unwrap();
+    CommandRequest {
+        thread_id,
+        request_id: id.into(),
+        user_message: "Run the specified tool".into(),
+        snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+        agent_id: None,
+        input_parts: Vec::new(),
+        skill_invocations: None,
+    }
+}
+
+fn call(name: &str, value: &str) -> claw_api::ToolCall {
+    claw_api::ToolCall {
+        id: "original-action".into(),
+        function: FunctionCall {
+            name: name.into(),
+            arguments: json!({"value":value}).to_string(),
+        },
+    }
+}
+
+async fn wait_state(facade: &RuntimeFacade, run_id: &str, state: RunLifecycleState) -> RunSnapshot {
+    tokio::time::timeout(SETTLE, async {
+        loop {
+            let snapshot = facade.get_run_snapshot(run_id).await.unwrap();
+            if snapshot.state == state {
+                return snapshot;
+            }
+            assert!(
+                !snapshot.state.is_terminal() && !snapshot.recovery_required,
+                "expected {state:?}, got {snapshot:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("manual request must reach its bounded lifecycle state")
+}
+
+async fn read_graph(config: &Config, run_id: &str) -> (GraphCheckpoint, ToolActionRecord) {
+    let url = format!(
+        "sqlite://{}",
+        config
+            .workspace
+            .memory_dir
+            .join("graph-checkpoints.db")
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
+    let mut db = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    let graph: Vec<u8> = sqlx::query_scalar("SELECT data FROM graph_runs WHERE run_id = ?")
+        .bind(run_id)
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    let action: Vec<u8> = sqlx::query_scalar("SELECT data FROM tool_actions WHERE run_id = ?")
+        .bind(run_id)
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    (
+        serde_json::from_slice(&graph).unwrap(),
+        serde_json::from_slice(&action).unwrap(),
+    )
+}
+
+async fn disable_tool(facade: &RuntimeFacade, agent_id: &str, name: &str) {
+    let mut profile = AgentToolProfile::all();
+    profile.disabled_tools.insert(name.into());
+    let proposal = facade
+        .propose_agent_tool_profile(agent_id, profile.clone(), "test-operator")
+        .await
+        .unwrap();
+    facade
+        .review_governance_change(
+            &proposal.proposal_id,
+            GovernanceDecision::Approve,
+            "test-reviewer",
+        )
+        .await
+        .unwrap();
+    facade
+        .apply_approved_agent_tool_profile(&proposal.proposal_id, agent_id, profile)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pending_ack_does_not_hold_single_execution_slot_or_repeat_tool() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.agent.max_concurrent_runs = 1;
+    config.runtime.resources.active_tasks = 1;
+    config.runtime.resources.waiting_tasks = 0;
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool::new());
+    let (services, facade) = open_profile(
+        &config,
+        vec![tool.clone()],
+        provider.clone(),
+        RuntimeProfile::EmbeddedAgent,
+    )
+    .await;
+    let first_request = request(&facade, &services, "pending-ack-first").await;
+    let first_call = call(TOOL, "first");
+    let first = facade
+        .start_tool(first_request.clone(), first_call.clone())
+        .await
+        .unwrap();
+    wait_state(
+        &facade,
+        &first.run_id,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    let second_request = request(&facade, &services, "pending-ack-second").await;
+    let second_call = call(TOOL, "second");
+    let second = tokio::time::timeout(SETTLE, async {
+        loop {
+            match facade
+                .start_tool(second_request.clone(), second_call.clone())
+                .await
+            {
+                Err(
+                    RuntimeFacadeError::Busy { .. }
+                    | RuntimeFacadeError::Claw(ClawError::Busy { .. }),
+                ) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await;
+    let second_settled = if let Ok(Ok(accepted)) = &second {
+        Some(
+            tokio::time::timeout(SETTLE, async {
+                loop {
+                    let snapshot = facade.get_run_snapshot(&accepted.run_id).await?;
+                    if snapshot.state.is_terminal() || snapshot.recovery_required {
+                        return Ok::<_, RuntimeFacadeError>(snapshot);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await,
+        )
+    } else {
+        None
+    };
+    let pending = facade.get_run_snapshot(&first.run_id).await;
+    // ACK only after the second run settles; ACK/write contention is a separate contract.
+    let first_ack = facade.acknowledge(&first.run_id).await;
+    let second_ack = if let (Ok(Ok(accepted)), Some(Ok(Ok(snapshot)))) = (&second, &second_settled)
+        && snapshot.state == RunLifecycleState::CompletedPendingAck
+    {
+        Some(facade.acknowledge(&accepted.run_id).await)
+    } else {
+        None
+    };
+    let replay = facade.start_tool(first_request, first_call).await;
+    let shutdown = facade.shutdown().await;
+    let pending = pending.unwrap();
+    assert_eq!(pending.state, RunLifecycleState::CompletedPendingAck);
+    assert!(pending.ack_required);
+    assert!(first_ack.is_ok(), "{first_ack:?}");
+    assert!(matches!(second, Ok(Ok(_))), "{second:?}");
+    assert!(
+        matches!(&second_settled, Some(Ok(Ok(snapshot))) if snapshot.state == RunLifecycleState::CompletedPendingAck),
+        "{second_settled:?}"
+    );
+    assert!(matches!(second_ack, Some(Ok(()))), "{second_ack:?}");
+    assert!(shutdown.is_ok(), "{shutdown:?}");
+    assert!(matches!(replay, Ok(accepted) if accepted.replay));
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(tool.finished.load(Ordering::SeqCst), 2);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    assert_eq!(facade.resource_snapshot().active, 0);
+}
+
+#[tokio::test]
+async fn explicit_tool_uses_zero_provider_calls_and_original_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool::new());
+    let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let request = request(&facade, &services, "owner").await;
+    let original = call(TOOL, "actual");
+    let accepted = facade
+        .start_tool(request.clone(), original.clone())
+        .await
+        .unwrap();
+    let snapshot = wait_state(
+        &facade,
+        &accepted.run_id,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    let checkpoint = services
+        .checkpoint_manager()
+        .load(&accepted.trace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let record = services
+        .session_manager()
+        .get_request_by_run("runtime", &accepted.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.tool_call.as_ref(), Some(&original));
+    assert_eq!(checkpoint.tool_call.as_ref(), Some(&original));
+    let context = tool.contexts.lock().unwrap()[0].clone();
+    let child = format!("agent:{}:tool:{}", accepted.trace_id, original.id);
+    assert_eq!(accepted.run_id, format!("agent:{}", accepted.trace_id));
+    assert_eq!(context.trace_id, accepted.trace_id);
+    assert_eq!(context.run_id.as_deref(), Some(child.as_str()));
+    assert_eq!(
+        context.snapshot_fingerprint.as_ref(),
+        Some(&request.snapshot_fingerprint)
+    );
+    assert!(context.action_fingerprint.is_some());
+    let (graph, action) = read_graph(&config, &child).await;
+    let owner = graph.owner.unwrap();
+    assert_eq!(
+        (
+            owner.namespace.as_str(),
+            owner.thread_id.as_str(),
+            owner.request_id.as_str(),
+            owner.trace_id.as_str()
+        ),
+        (
+            "runtime",
+            request.thread_id.as_str(),
+            request.request_id.as_str(),
+            accepted.trace_id.as_str()
+        )
+    );
+    let GraphOutcome::Completed(result) = facade.tool_outcome(&accepted.run_id).await.unwrap()
+    else {
+        panic!("actual result required");
+    };
+    assert_eq!(result.state, ExecutionState::Succeeded);
+    assert_eq!(Some(&result.output), action.output.as_ref());
+    assert_eq!(result.metrics, action.result_metadata.unwrap().metrics);
+    assert!(result.metrics.output_bytes > 0);
+    assert!(
+        checkpoint
+            .messages
+            .iter()
+            .any(|message| message.role == claw_api::Role::Tool
+                && message.tool_call_id.as_deref() == Some(original.id.as_str()))
+    );
+    assert!(
+        snapshot
+            .messages
+            .iter()
+            .any(|message| message.role == claw_api::Role::Assistant
+                && message.content.text_projection() == result.output.text_projection())
+    );
+    let budget = record.budget.unwrap();
+    assert_eq!(budget.usage.provider_calls, 0);
+    assert_eq!(budget.usage.tool_calls, 1);
+    assert_eq!(budget.limits, config.runtime.resources);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+    facade.acknowledge(&accepted.run_id).await.unwrap();
+    facade.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_tool_replay_and_ack_do_not_repeat_io() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool::new());
+    let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let request = request(&facade, &services, "replay").await;
+    let original = call(TOOL, "actual");
+    let (first, replay) = tokio::join!(
+        facade.start_tool(request.clone(), original.clone()),
+        facade.start_tool(request.clone(), original.clone())
+    );
+    let first = first.unwrap();
+    let replay = replay.unwrap();
+    assert_eq!(first.run_id, replay.run_id);
+    assert_ne!(first.replay, replay.replay);
+    wait_state(
+        &facade,
+        &first.run_id,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    let result = facade.tool_outcome(&first.run_id).await.unwrap();
+    let replay = facade
+        .start_tool(request.clone(), original.clone())
+        .await
+        .unwrap();
+    assert!(replay.replay);
+    assert_eq!(replay.run_id, first.run_id);
+    facade.shutdown().await.unwrap();
+    drop(facade);
+    drop(services);
+    let (_, reopened) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let replay = reopened
+        .start_tool(request.clone(), original.clone())
+        .await
+        .unwrap();
+    assert!(replay.replay);
+    assert_eq!(replay.run_id, first.run_id);
+    let recovered = reopened.tool_outcome(&first.run_id).await.unwrap();
+    let (GraphOutcome::Completed(before), GraphOutcome::Completed(after)) = (result, recovered)
+    else {
+        panic!("actual measurements must survive restart");
+    };
+    assert_eq!(before.output, after.output);
+    assert_eq!(before.metrics, after.metrics);
+    reopened.acknowledge(&first.run_id).await.unwrap();
+    let replay = reopened.start_tool(request, original).await.unwrap();
+    assert!(replay.replay);
+    assert_eq!(replay.run_id, first.run_id);
+    assert!(
+        reopened.tool_outcome(&first.run_id).await.is_err(),
+        "ACK permits result compaction"
+    );
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_tool_changed_payload_conflicts_after_ack() {
+    let root = tempfile::tempdir().unwrap();
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool::new());
+    let (services, facade) = open(&config(root.path()), vec![tool.clone()], provider.clone()).await;
+    let request = request(&facade, &services, "conflict").await;
+    let original = call(TOOL, "actual");
+    let accepted = facade
+        .start_tool(request.clone(), original.clone())
+        .await
+        .unwrap();
+    wait_state(
+        &facade,
+        &accepted.run_id,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    for acknowledged in [false, true] {
+        if acknowledged {
+            facade.acknowledge(&accepted.run_id).await.unwrap();
+        }
+        let mut changed_id = original.clone();
+        changed_id.id = "changed-action".into();
+        let mut changed_name = original.clone();
+        changed_name.function.name = "file".into();
+        changed_name.function.arguments = json!({"action":"read","path":"Cargo.toml"}).to_string();
+        for changed in [call(TOOL, "changed"), changed_id, changed_name] {
+            assert!(matches!(
+                facade.start_tool(request.clone(), changed).await,
+                Err(RuntimeFacadeError::Claw(
+                    ClawError::IdempotencyConflict { .. }
+                ))
+            ));
+        }
+        let mut changed_text = request.clone();
+        changed_text.user_message = "different task".into();
+        assert!(matches!(
+            facade.start_tool(changed_text, original.clone()).await,
+            Err(RuntimeFacadeError::Claw(
+                ClawError::IdempotencyConflict { .. }
+            ))
+        ));
+    }
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    facade.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_tool_media_digest_rejects_changed_arguments() {
+    let root = tempfile::tempdir().unwrap();
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool::new());
+    let (services, facade) = open(&config(root.path()), vec![tool.clone()], provider.clone()).await;
+    let mut request = request(&facade, &services, "media").await;
+    request.input_parts = vec![ContentPart::ImageBase64 {
+        media_type: "image/png".into(), data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2uoAAAAASUVORK5CYII=".into(), detail: None,
+    }];
+    let accepted = facade
+        .start_tool(request.clone(), call(TOOL, "original"))
+        .await
+        .unwrap();
+    wait_state(
+        &facade,
+        &accepted.run_id,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    let record = services
+        .session_manager()
+        .get_request_by_run("runtime", &accepted.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        record.input_parts.as_slice(),
+        [ContentPart::ImageRef { .. }]
+    ));
+    for acknowledged in [false, true] {
+        if acknowledged {
+            facade.acknowledge(&accepted.run_id).await.unwrap();
+        }
+        assert!(matches!(
+            facade
+                .start_tool(request.clone(), call(TOOL, "changed"))
+                .await,
+            Err(RuntimeFacadeError::Claw(
+                ClawError::IdempotencyConflict { .. }
+            ))
+        ));
+        assert!(
+            facade
+                .start_tool(request.clone(), call(TOOL, "original"))
+                .await
+                .unwrap()
+                .replay
+        );
+    }
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    facade.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_tool_confirmation_resumes_original_child_once() {
+    let root = tempfile::tempdir().unwrap();
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool {
+        confirmation: true,
+        ..ProbeTool::new()
+    });
+    let (services, facade) = open(&config(root.path()), vec![tool.clone()], provider.clone()).await;
+    let request = request(&facade, &services, "confirm").await;
+    let original = call(TOOL, "original");
+    let accepted = facade.start_tool(request, original.clone()).await.unwrap();
+    let pending = wait_state(
+        &facade,
+        &accepted.run_id,
+        RunLifecycleState::WaitingConfirmation,
+    )
+    .await
+    .pending_action
+    .unwrap();
+    let child = format!("agent:{}:tool:{}", accepted.trace_id, original.id);
+    assert_eq!(pending.run_id, child);
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    disable_tool(&facade, &accepted.agent_id, TOOL).await;
+    let (first, duplicate) = tokio::join!(
+        facade.resume(&accepted.run_id, true),
+        facade.resume(&accepted.run_id, true)
+    );
+    assert_ne!(first.is_ok(), duplicate.is_ok());
+    wait_state(
+        &facade,
+        &accepted.run_id,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    assert_eq!(
+        tool.contexts.lock().unwrap()[0].run_id.as_ref(),
+        Some(&child)
+    );
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    facade.acknowledge(&accepted.run_id).await.unwrap();
+    assert!(facade.resume(&accepted.run_id, true).await.is_err());
+    facade.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn confirmation_rejects_changed_bound_arguments_before_leaf_dispatch() {
+    let mut violations = Vec::new();
+    for mode in ["explicit", "skill_input", "skill_prior_result"] {
+        for altered in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut config = config(root.path());
+            let provider = Arc::new(NoProvider::default());
+            let tool = Arc::new(ProbeTool {
+                confirmation: true,
+                ..ProbeTool::new()
+            });
+            let prior = Arc::new(ProbeTool {
+                name: "prior_probe",
+                ..ProbeTool::new()
+            });
+            if mode != "explicit" {
+                let directory = root.path().join("skills/boundary");
+                std::fs::create_dir_all(&directory).unwrap();
+                let first = if mode == "skill_prior_result" {
+                    "    - action: prior_probe\n      args:\n        value: { from: input, name: value }\n"
+                } else {
+                    ""
+                };
+                let binding = if mode == "skill_prior_result" {
+                    "{ from: step_field, step: 0, pointer: /value }"
+                } else {
+                    "{ from: input, name: value }"
+                };
+                std::fs::write(directory.join("SKILL.md"), format!(
+                "---\nname: boundary\ndescription: bind the original arguments\nallowed_tools: [explicit_probe, prior_probe]\ninput_schema:\n  type: object\n  properties:\n    value: {{ type: string }}\n  required: [value]\n  additionalProperties: false\nexecution:\n  steps:\n{first}    - action: explicit_probe\n      args:\n        value: {binding}\n---\nRun the fixed steps.\n"
+            )).unwrap();
+                config
+                    .extensions
+                    .skills
+                    .push(claw_config::SkillSourceConfig {
+                        path: directory,
+                        required: true,
+                        timeout_ms: None,
+                    });
+            }
+            let tools: Vec<Arc<dyn Tool>> = vec![tool.clone(), prior.clone()];
+            let (services, facade) = open(&config, tools.clone(), provider.clone()).await;
+            let mut request = request(&facade, &services, mode).await;
+            let accepted = if mode == "explicit" {
+                facade
+                    .start_tool(request, call(TOOL, "original"))
+                    .await
+                    .unwrap()
+            } else {
+                request.skill_invocations = Some(vec![claw_api::SkillInvocation {
+                    skill: "boundary".into(),
+                    arguments: json!({"value":"original"}),
+                }]);
+                facade.start(request).await.unwrap()
+            };
+            let pending = wait_state(
+                &facade,
+                &accepted.run_id,
+                RunLifecycleState::WaitingConfirmation,
+            )
+            .await
+            .pending_action
+            .unwrap();
+            let saved_budget = services
+                .session_manager()
+                .get_request_by_run("runtime", &accepted.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .budget
+                .unwrap();
+            facade.shutdown().await.unwrap();
+            drop(facade);
+            drop(services);
+
+            let database = config.workspace.memory_dir.join("graph-checkpoints.db");
+            let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
+            let mut db = sqlx::SqliteConnection::connect(&url).await.unwrap();
+            let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM graph_runs WHERE run_id = ?")
+                .bind(&pending.run_id)
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+            let mut child: Value = serde_json::from_slice(&data).unwrap();
+            if altered {
+                child["state"]["action"]["arguments"]["value"] = json!("changed");
+                sqlx::query("UPDATE graph_runs SET data = ? WHERE run_id = ?")
+                    .bind(serde_json::to_vec(&child).unwrap())
+                    .bind(&pending.run_id)
+                    .execute(&mut db)
+                    .await
+                    .unwrap();
+            }
+            let actions: Vec<Vec<u8>> =
+                sqlx::query_scalar("SELECT data FROM tool_actions ORDER BY run_id")
+                    .fetch_all(&mut db)
+                    .await
+                    .unwrap();
+            for action in actions {
+                let action: ToolActionRecord = serde_json::from_slice(&action).unwrap();
+                let graph_data: Vec<u8> =
+                    sqlx::query_scalar("SELECT data FROM graph_runs WHERE run_id = ?")
+                        .bind(&action.run_id)
+                        .fetch_one(&mut db)
+                        .await
+                        .unwrap();
+                let graph: GraphCheckpoint = serde_json::from_slice(&graph_data).unwrap();
+                eprintln!(
+                    "restart_action {mode} altered={altered}: {} {} {:?}, node={:?}, ledger_budget={:?}, graph_budget={:?}, error={:?}, interrupt={:?}",
+                    action.run_id,
+                    action.tool_name,
+                    action.phase,
+                    graph.current_node,
+                    saved_budget.usage,
+                    graph.state.budget.as_ref().map(|budget| budget.usage),
+                    action.error,
+                    graph.interrupt
+                );
+                if action.tool_name == "skill_run"
+                    && saved_budget.usage.tool_calls
+                        < graph.state.budget.as_ref().unwrap().usage.tool_calls
+                {
+                    violations.push(format!(
+                        "{mode}: waiting confirmation lost consumed tool budget"
+                    ));
+                }
+            }
+            db.close().await.unwrap();
+
+            let (_, reopened) = open(&config, tools, provider.clone()).await;
+            let before_resume = reopened.get_run_snapshot(&accepted.run_id).await.unwrap();
+            let resumed = reopened.resume(&accepted.run_id, true).await;
+            if resumed.is_ok() {
+                tokio::time::timeout(SETTLE, async {
+                    loop {
+                        let state = reopened
+                            .get_run_snapshot(&accepted.run_id)
+                            .await
+                            .unwrap()
+                            .state;
+                        if state.is_terminal()
+                            || state == RunLifecycleState::CompletedPendingAck
+                            || state == RunLifecycleState::RecoveryRequired
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("confirmation must settle within the original bounded window");
+            }
+            let after_resume = reopened.get_run_snapshot(&accepted.run_id).await.unwrap();
+            if after_resume.state == RunLifecycleState::CompletedPendingAck {
+                reopened.acknowledge(&accepted.run_id).await.unwrap();
+            }
+            reopened.shutdown().await.unwrap();
+            let arguments = tool.arguments.lock().unwrap().clone();
+            let calls = tool.calls.load(Ordering::SeqCst);
+            eprintln!(
+                "confirmation_bound_arguments {mode} altered={altered}: calls={calls}, arguments={arguments:?}, resume={resumed:?}, before={:?}, after={:?}, pending={:?}",
+                before_resume.state, after_resume.state, after_resume.pending_action
+            );
+            assert_eq!(provider.0.load(Ordering::SeqCst), 0, "{mode}");
+            assert_eq!(
+                prior.calls.load(Ordering::SeqCst),
+                usize::from(mode == "skill_prior_result"),
+                "prior results must replay without another observation"
+            );
+            if altered {
+                if calls != 0
+                    || after_resume.state != RunLifecycleState::RecoveryRequired
+                    || after_resume
+                        .pending_action
+                        .as_ref()
+                        .is_none_or(|action| action.run_id != pending.run_id)
+                {
+                    violations.push(format!("{mode}: changed arguments dispatched or did not require recovery: calls={calls}, state={:?}", after_resume.state));
+                }
+            } else if before_resume.state != RunLifecycleState::WaitingConfirmation
+                || resumed.is_err()
+                || after_resume.state != RunLifecycleState::CompletedPendingAck
+                || calls != 1
+                || arguments.as_slice() != [json!({"value":"original"})]
+                || tool.contexts.lock().unwrap()[0].run_id.as_deref()
+                    != Some(pending.run_id.as_str())
+            {
+                violations.push(format!("{mode}: original confirmation failed: calls={calls}, state={:?}, arguments={arguments:?}", after_resume.state));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "confirmation did not preserve original arguments and continuation: {violations:?}"
+    );
+}
+
+#[tokio::test]
+async fn explicit_tool_rejection_performs_no_leaf_io() {
+    let root = tempfile::tempdir().unwrap();
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool {
+        confirmation: true,
+        ..ProbeTool::new()
+    });
+    let (services, facade) = open(&config(root.path()), vec![tool.clone()], provider.clone()).await;
+    let accepted = facade
+        .start_tool(
+            request(&facade, &services, "reject").await,
+            call(TOOL, "original"),
+        )
+        .await
+        .unwrap();
+    wait_state(
+        &facade,
+        &accepted.run_id,
+        RunLifecycleState::WaitingConfirmation,
+    )
+    .await;
+    facade.resume(&accepted.run_id, false).await.unwrap();
+    wait_state(&facade, &accepted.run_id, RunLifecycleState::Cancelled).await;
+    assert!(matches!(
+        facade.tool_outcome(&accepted.run_id).await.unwrap(),
+        GraphOutcome::Cancelled
+    ));
+    assert!(facade.resume(&accepted.run_id, true).await.is_err());
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    facade.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_tool_invalid_requests_never_claim_or_execute() {
+    let root = tempfile::tempdir().unwrap();
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool::new());
+    let (services, facade) = open(&config(root.path()), vec![tool.clone()], provider.clone()).await;
+    let request = request(&facade, &services, "invalid").await;
+    let mut non_object = call(TOOL, "valid");
+    non_object.function.arguments = "[]".into();
+    let mut invalid = call(TOOL, "valid");
+    invalid.function.arguments = "{\"value\":7}".into();
+    let mut malformed = call(TOOL, "valid");
+    malformed.function.arguments = "{".into();
+    let mut unbounded = call(TOOL, "valid");
+    unbounded.id = "x".repeat(257);
+    let mut oversized = call(TOOL, "valid");
+    oversized.function.arguments = json!({"value":"x".repeat(256 * 1024)}).to_string();
+    for rejected in [
+        call("missing-tool", "valid"),
+        non_object,
+        invalid,
+        malformed,
+        unbounded,
+        oversized,
+    ] {
+        assert!(facade.start_tool(request.clone(), rejected).await.is_err());
+    }
+    let mut mixed = request.clone();
+    mixed.skill_invocations = Some(vec![claw_api::SkillInvocation {
+        skill: "microduck-health".into(),
+        arguments: json!({}),
+    }]);
+    assert!(facade.start_tool(mixed, call(TOOL, "valid")).await.is_err());
+    let mut unknown_snapshot = request.clone();
+    unknown_snapshot.snapshot_fingerprint = "0".repeat(64);
+    assert!(
+        facade
+            .start_tool(unknown_snapshot, call(TOOL, "valid"))
+            .await
+            .is_err()
+    );
+    disable_tool(&facade, "default-agent", TOOL).await;
+    assert!(
+        facade
+            .start_tool(request.clone(), call(TOOL, "valid"))
+            .await
+            .is_err()
+    );
+    assert!(
+        services
+            .session_manager()
+            .get_request("runtime", &request.thread_id, &request.request_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    facade.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_tool_missing_physical_identity_performs_no_io() {
+    let root = tempfile::tempdir().unwrap();
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool {
+        device: true,
+        ..ProbeTool::new()
+    });
+    let (services, facade) = open(&config(root.path()), vec![tool.clone()], provider.clone()).await;
+    let request = request(&facade, &services, "unbound").await;
+    assert!(matches!(
+        facade
+            .start_tool(request.clone(), call(TOOL, "valid"))
+            .await,
+        Err(RuntimeFacadeError::Claw(ClawError::PermissionDenied(_)))
+    ));
+    assert!(
+        services
+            .session_manager()
+            .get_request("runtime", &request.thread_id, &request.request_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    facade.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_tool_missing_context_never_falls_back_to_provider() {
+    for missing in ["budget", "checkpoint tool", "pending action", "graph owner"] {
+        let root = tempfile::tempdir().unwrap();
+        let config = config(root.path());
+        let provider = Arc::new(NoProvider::default());
+        let tool = Arc::new(ProbeTool {
+            confirmation: true,
+            ..ProbeTool::new()
+        });
+        let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+        let accepted = facade
+            .start_tool(
+                request(&facade, &services, "lost-context").await,
+                call(TOOL, "original"),
+            )
+            .await
+            .unwrap();
+        wait_state(
+            &facade,
+            &accepted.run_id,
+            RunLifecycleState::WaitingConfirmation,
+        )
+        .await;
+        facade.shutdown().await.unwrap();
+        drop(facade);
+        drop(services);
+        let database = if matches!(missing, "budget" | "graph owner") {
+            config.memory.path.clone()
+        } else {
+            config.workspace.memory_dir.join("graph-checkpoints.db")
+        };
+        let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
+        let mut db = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        if missing == "budget" {
+            sqlx::query("UPDATE runtime_requests SET budget_json = NULL WHERE run_id = ?")
+                .bind(&accepted.run_id)
+                .execute(&mut db)
+                .await
+                .unwrap();
+        } else if missing == "graph owner" {
+            sqlx::query("UPDATE runtime_requests SET graph_gc = 0 WHERE run_id = ?")
+                .bind(&accepted.run_id)
+                .execute(&mut db)
+                .await
+                .unwrap();
+        } else {
+            let data: Vec<u8> =
+                sqlx::query_scalar("SELECT data FROM checkpoints WHERE trace_id = ?")
+                    .bind(&accepted.trace_id)
+                    .fetch_one(&mut db)
+                    .await
+                    .unwrap();
+            let mut checkpoint: Value = serde_json::from_slice(&data).unwrap();
+            if missing == "checkpoint tool" {
+                checkpoint.as_object_mut().unwrap().remove("tool_call");
+            } else {
+                checkpoint["pending_tool_calls"] = json!([]);
+            }
+            sqlx::query("UPDATE checkpoints SET data = ? WHERE trace_id = ?")
+                .bind(serde_json::to_vec(&checkpoint).unwrap())
+                .bind(&accepted.trace_id)
+                .execute(&mut db)
+                .await
+                .unwrap();
+        }
+        db.close().await.unwrap();
+        if missing == "graph owner" {
+            let error = RuntimeServices::start_with_tools(
+                &config,
+                RuntimeProfile::PcAgent,
+                vec![tool.clone()],
+            )
+            .await
+            .err()
+            .expect("startup must refuse an unowned existing request");
+            assert!(
+                error
+                    .to_string()
+                    .contains("requests owned by another graph database"),
+                "{error}"
+            );
+            assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+            continue;
+        }
+        let (_, reopened) = open(&config, vec![tool.clone()], provider.clone()).await;
+        let error = reopened
+            .resume(&accepted.run_id, true)
+            .await
+            .expect_err(missing);
+        assert!(
+            matches!(
+                error,
+                RuntimeFacadeError::Claw(ClawError::ContextRecoveryRequired { .. })
+            ),
+            "{missing}: {error:?}"
+        );
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 0, "{missing}");
+        assert_eq!(provider.0.load(Ordering::SeqCst), 0, "{missing}");
+        reopened.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn explicit_tool_shutdown_retains_real_work_until_settlement() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.agent.max_concurrent_runs = 1;
+    config.runtime.resources.waiting_tasks = 0;
+    let provider = Arc::new(NoProvider::default());
+    let release = Arc::new(Semaphore::new(0));
+    let tool = Arc::new(ProbeTool {
+        hold: Some(release.clone()),
+        ..ProbeTool::new()
+    });
+    let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let accepted = facade
+        .start_tool(
+            request(&facade, &services, "shutdown").await,
+            call(TOOL, "actual"),
+        )
+        .await
+        .unwrap();
+    let entered = tokio::time::timeout(SETTLE, tool.entered.notified()).await;
+    let before = facade.resource_snapshot();
+    let closing = {
+        let facade = facade.clone();
+        tokio::spawn(async move { facade.shutdown().await })
+    };
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let returned_early = closing.is_finished();
+    let active_during_close = facade.resource_snapshot().active;
+    let finished_early = tool.finished.load(Ordering::SeqCst);
+    release.add_permits(1);
+    let closed = tokio::time::timeout(SETTLE, closing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(entered.is_ok());
+    assert_eq!(before.active, 1);
+    assert!(
+        !returned_early,
+        "shutdown must keep the live leaf's admission"
+    );
+    assert_eq!(active_during_close, 1);
+    assert_eq!(finished_early, 0);
+    closed.unwrap();
+    assert_eq!(tool.finished.load(Ordering::SeqCst), 1);
+    assert_eq!(facade.resource_snapshot().active, 0);
+    assert_eq!(facade.stop_resource_snapshot().active, 0);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    assert!(accepted.run_id.starts_with("agent:"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn embedded_single_slot_rejects_burst_before_claim_and_releases_after_ack() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.agent.max_concurrent_runs = 1;
+    config.runtime.resources.active_tasks = 1;
+    config.runtime.resources.waiting_tasks = 0;
+    let provider = Arc::new(NoProvider::default());
+    let release = Arc::new(Semaphore::new(0));
+    let tool = Arc::new(ProbeTool {
+        hold: Some(release.clone()),
+        ..ProbeTool::new()
+    });
+    let (services, facade) = open_profile(
+        &config,
+        vec![tool.clone()],
+        provider.clone(),
+        RuntimeProfile::EmbeddedAgent,
+    )
+    .await;
+    let barrier = Arc::new(Barrier::new(4));
+    let mut callers = tokio::task::JoinSet::new();
+    for index in 0..4 {
+        let request = request(&facade, &services, &format!("burst-{index}")).await;
+        let facade = facade.clone();
+        let barrier = barrier.clone();
+        callers.spawn(async move {
+            barrier.wait().await;
+            let result = facade
+                .start_tool(request.clone(), call(TOOL, "actual"))
+                .await;
+            (request, result)
+        });
+    }
+    let mut replies = Vec::new();
+    let joined = tokio::time::timeout(SETTLE, async {
+        while let Some(reply) = callers.join_next().await {
+            replies.push(reply);
+        }
+    })
+    .await;
+    callers.shutdown().await;
+    let entered = tokio::time::timeout(SETTLE, tool.entered.notified()).await;
+    let active = facade.resource_snapshot();
+    let calls_while_held = tool.calls.load(Ordering::SeqCst);
+    let mut claims = Vec::new();
+    for (request, result) in replies.iter().flatten() {
+        let claimed = services
+            .session_manager()
+            .get_request("runtime", &request.thread_id, &request.request_id)
+            .await
+            .unwrap()
+            .is_some();
+        claims.push((result.is_ok(), claimed));
+    }
+    release.add_permits(4);
+    for reply in &replies {
+        if let Ok((_, Ok(accepted))) = reply {
+            wait_state(
+                &facade,
+                &accepted.run_id,
+                RunLifecycleState::CompletedPendingAck,
+            )
+            .await;
+            facade.acknowledge(&accepted.run_id).await.unwrap();
+        }
+    }
+    facade.shutdown().await.unwrap();
+    assert!(joined.is_ok());
+    assert!(entered.is_ok());
+    assert_eq!(replies.len(), 4);
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|reply| matches!(reply, Ok((_, Ok(_)))))
+            .count(),
+        1
+    );
+    assert_eq!(
+        claims
+            .iter()
+            .filter(|(accepted, claimed)| *accepted && *claimed)
+            .count(),
+        1
+    );
+    assert_eq!(
+        claims
+            .iter()
+            .filter(|(accepted, claimed)| !*accepted && !*claimed)
+            .count(),
+        3
+    );
+    for reply in replies {
+        let (_, result) = reply.unwrap();
+        if let Err(error) = result {
+            assert!(
+                matches!(
+                    error,
+                    RuntimeFacadeError::Busy {
+                        limit: 1,
+                        active: 1,
+                        ..
+                    } | RuntimeFacadeError::Claw(ClawError::Busy {
+                        limit: 1,
+                        active: 1,
+                        ..
+                    })
+                ),
+                "{error:?}"
+            );
+        }
+    }
+    assert_eq!(active.active, 1);
+    assert_eq!(calls_while_held, 1);
+    assert_eq!(tool.finished.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    assert_eq!(facade.resource_snapshot().active, 0);
+    assert_eq!(facade.stop_resource_snapshot().active, 0);
+}
+
+#[tokio::test]
+async fn external_safety_declaration_cannot_enter_stop_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.agent.max_concurrent_runs = 1;
+    config.runtime.resources.waiting_tasks = 0;
+    let provider = Arc::new(NoProvider::default());
+    let release = Arc::new(Semaphore::new(0));
+    let ordinary = Arc::new(ProbeTool {
+        hold: Some(release.clone()),
+        ..ProbeTool::new()
+    });
+    let external = Arc::new(ProbeTool {
+        name: "microduck_motion",
+        ..ProbeTool::new()
+    });
+    let (services, facade) = open(
+        &config,
+        vec![ordinary.clone(), external.clone()],
+        provider.clone(),
+    )
+    .await;
+    let first = facade
+        .start_tool(
+            request(&facade, &services, "ordinary").await,
+            call(TOOL, "actual"),
+        )
+        .await
+        .unwrap();
+    let entered = tokio::time::timeout(SETTLE, ordinary.entered.notified()).await;
+    let mut stop = call("microduck_motion", "actual");
+    stop.function.arguments = json!({"value":"actual","action":"stop"}).to_string();
+    let rejected = facade
+        .start_tool(request(&facade, &services, "external-stop").await, stop)
+        .await;
+    let stop_admission = facade.stop_resource_snapshot();
+    release.add_permits(1);
+    wait_state(
+        &facade,
+        &first.run_id,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    facade.acknowledge(&first.run_id).await.unwrap();
+    facade.shutdown().await.unwrap();
+    assert!(entered.is_ok());
+    assert!(
+        matches!(
+            rejected,
+            Err(RuntimeFacadeError::Busy {
+                limit: 1,
+                active: 1,
+                ..
+            }) | Err(RuntimeFacadeError::Claw(ClawError::Busy {
+                limit: 1,
+                active: 1,
+                ..
+            }))
+        ),
+        "{rejected:?}"
+    );
+    assert_eq!(stop_admission.active, 0);
+    assert_eq!(external.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(all(feature = "robot", unix))]
+#[tokio::test]
+async fn stop_admission_exhaustion_does_not_release_live_worker() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let health_socket = root.path().join("robot.sock");
+    let agent_socket = root.path().join("agent.sock");
+    let _health = UnixListener::bind(&health_socket).unwrap();
+    let agent = UnixListener::bind(&agent_socket).unwrap();
+    let release = Arc::new(Semaphore::new(0));
+    let stopped = Arc::new(Notify::new());
+    let writes = Arc::new(AtomicUsize::new(0));
+    let mut peer = {
+        let release = release.clone();
+        let stopped = stopped.clone();
+        let writes = writes.clone();
+        tokio::spawn(async move {
+            let (stream, _) = agent.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut observation = 0;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if stream.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let result = match request["method"].as_str().unwrap() {
+                    "agent.observe" => {
+                        observation += 1;
+                        json!({"session":"test-session","observation":observation,"captured_ms":1000 + observation,
+                            "state":{"move":{"requested":[0,0,0],"applied":[0,0,0]}}})
+                    }
+                    "agent.acquire" => {
+                        json!({"session":"test-session","lease":"test-lease","expires_ms":10_000})
+                    }
+                    "agent.stop" => {
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        stopped.notify_one();
+                        release.acquire().await.unwrap().forget();
+                        json!({"accepted":true,"action_id":request["params"]["action_id"],"sequence":1})
+                    }
+                    method => panic!("unexpected real builtin RPC: {method}"),
+                };
+                let response = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+                stream
+                    .get_mut()
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        })
+    };
+    let services = Arc::new(
+        RuntimeServices::start_with_microduck_motion(
+            &config,
+            RuntimeProfile::PcAgent,
+            health_socket,
+            agent_socket,
+        )
+        .await
+        .unwrap(),
+    );
+    let provider = Arc::new(NoProvider::default());
+    let factory_provider = provider.clone();
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.path().join("config.toml"),
+            config.clone(),
+            provider.clone(),
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(factory_provider.clone())),
+        )
+        .unwrap(),
+    );
+    let facade = RuntimeFacade::new(controller, services.clone());
+    facade.initialize().await.unwrap();
+    let mut stop = call("microduck_motion", "unused");
+    stop.function.arguments = json!({"action":"stop"}).to_string();
+    let request = request(&facade, &services, "trusted-stop").await;
+    let accepted = facade
+        .start_tool(request.clone(), stop.clone())
+        .await
+        .unwrap();
+    let entered = tokio::time::timeout(SETTLE, stopped.notified()).await;
+    let caller_timed_out = tokio::time::timeout(
+        Duration::from_millis(20),
+        wait_state(
+            &facade,
+            &accepted.run_id,
+            RunLifecycleState::CompletedPendingAck,
+        ),
+    )
+    .await
+    .is_err();
+    let active_after_timeout = facade.stop_resource_snapshot();
+    let mut second_request = request.clone();
+    second_request.request_id = "second-stop".into();
+    let mut second_call = stop.clone();
+    second_call.id = "second-action".into();
+    let rejected = facade.start_tool(second_request, second_call).await;
+    let writes_while_held = writes.load(Ordering::SeqCst);
+    release.add_permits(1);
+    wait_state(
+        &facade,
+        &accepted.run_id,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    let outcome = facade.tool_outcome(&accepted.run_id).await.unwrap();
+    facade.acknowledge(&accepted.run_id).await.unwrap();
+    assert!(facade.start_tool(request, stop).await.unwrap().replay);
+    facade.shutdown().await.unwrap();
+    let joined = tokio::time::timeout(SETTLE, &mut peer).await;
+    if joined.is_err() {
+        peer.abort();
+        let _ = peer.await;
+    }
+    assert!(joined.is_ok(), "fake peer must be drained and joined");
+    assert!(entered.is_ok());
+    assert!(caller_timed_out);
+    assert_eq!(active_after_timeout.active, 1);
+    assert_eq!(active_after_timeout.waiting, 0);
+    assert_eq!(active_after_timeout.available_active, 0);
+    assert!(
+        matches!(
+            rejected,
+            Err(RuntimeFacadeError::Claw(ClawError::Busy {
+                limit: 1,
+                active: 1,
+                ..
+            }))
+        ),
+        "{rejected:?}"
+    );
+    assert_eq!(writes_while_held, 1);
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(outcome, GraphOutcome::Completed(result) if result.state == ExecutionState::Succeeded)
+    );
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    assert_eq!(facade.stop_resource_snapshot().active, 0);
+}
+
+#[tokio::test]
+async fn explicit_tool_cancel_registers_without_inventing_recovery_or_retiring_live_work() {
+    for confirmation in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = config(root.path());
+        config.agent.max_concurrent_runs = 1;
+        config.runtime.resources.waiting_tasks = 0;
+        let provider = Arc::new(NoProvider::default());
+        let release = Arc::new(Semaphore::new(0));
+        let tool = Arc::new(ProbeTool {
+            effectful: true,
+            confirmation,
+            hold: Some(release.clone()),
+            ..ProbeTool::new()
+        });
+        let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+        let original_request = request(&facade, &services, "cancel-live-tool").await;
+        let accepted = facade
+            .start_tool(original_request.clone(), call(TOOL, "actual"))
+            .await
+            .unwrap();
+        let original_child = format!("agent:{}:tool:original-action", accepted.trace_id);
+        let mut resume = if confirmation {
+            let waiting = wait_state(
+                &facade,
+                &accepted.run_id,
+                RunLifecycleState::WaitingConfirmation,
+            )
+            .await;
+            assert_eq!(waiting.pending_action.unwrap().run_id, original_child);
+            Some(tokio::spawn({
+                let facade = facade.clone();
+                let run_id = accepted.run_id.clone();
+                async move { facade.resume(&run_id, true).await }
+            }))
+        } else {
+            None
+        };
+        let entered = tokio::time::timeout(SETTLE, tool.entered.notified()).await;
+        let resume_accepted_before_release = resume.as_ref().is_none_or(|task| task.is_finished());
+        let cancelled = tokio::time::timeout(
+            SETTLE,
+            facade.cancel(&accepted.run_id, "operator cancellation"),
+        )
+        .await;
+        let during = tokio::time::timeout(SETTLE, async {
+            loop {
+                let snapshot = facade.get_run_snapshot(&accepted.run_id).await?;
+                if !matches!(
+                    snapshot.state,
+                    RunLifecycleState::Accepted | RunLifecycleState::Running
+                ) {
+                    return Ok::<_, RuntimeFacadeError>(snapshot);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let admission = facade.resource_snapshot();
+        let finished_before_release = tool.finished.load(Ordering::SeqCst);
+        let blocked = facade
+            .start_tool(
+                request(&facade, &services, "blocked-after-cancel").await,
+                call(TOOL, "blocked"),
+            )
+            .await;
+        release.add_permits(1);
+        let resume_settled = if let Some(mut task) = resume.take() {
+            let result = tokio::time::timeout(SETTLE, &mut task).await;
+            if result.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+            matches!(result, Ok(Ok(Ok(_))))
+        } else {
+            true
+        };
+        let settled = tokio::time::timeout(SETTLE, async {
+            while tool.finished.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let terminal = tokio::time::timeout(SETTLE, async {
+            loop {
+                let snapshot = facade.get_run_snapshot(&accepted.run_id).await?;
+                if snapshot.recovery_required || snapshot.state.is_terminal() {
+                    return Ok::<_, RuntimeFacadeError>(snapshot);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let durable = services
+            .session_manager()
+            .get_request(
+                "runtime",
+                &original_request.thread_id,
+                &original_request.request_id,
+            )
+            .await;
+        let (_, action) = read_graph(&config, &original_child).await;
+        let closed = facade.shutdown().await;
+        assert!(entered.is_ok());
+        assert!(
+            resume_accepted_before_release,
+            "approval admission waited for the live tool"
+        );
+        assert!(resume_settled, "the resume caller did not settle");
+        assert!(matches!(cancelled, Ok(Ok(()))), "{cancelled:?}");
+        let during = during.unwrap().unwrap();
+        assert_eq!(during.run_id, accepted.run_id);
+        assert_eq!(during.state, RunLifecycleState::Cancelling);
+        assert!(
+            !during.recovery_required && during.pending_action.is_none(),
+            "{during:?}"
+        );
+        assert_eq!(admission.active, 1);
+        assert_eq!(finished_before_release, 0);
+        assert!(
+            matches!(
+                blocked,
+                Err(RuntimeFacadeError::Claw(ClawError::Busy { .. }))
+                    | Err(RuntimeFacadeError::Busy { .. })
+            ),
+            "{blocked:?}"
+        );
+        assert!(settled.is_ok());
+        closed.unwrap();
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tool.finished.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+        assert_eq!(facade.resource_snapshot().active, 0);
+        let terminal = terminal.unwrap().unwrap();
+        assert_eq!(terminal.state, RunLifecycleState::RecoveryRequired);
+        let durable = durable.unwrap().unwrap();
+        assert_eq!(durable.lifecycle_state, RunLifecycleState::RecoveryRequired);
+        let recovery = durable.recovery_action.unwrap();
+        assert_eq!(recovery.run_id, original_child);
+        assert_eq!(recovery.action_id, "original-action");
+        assert_eq!(recovery.tool_name, TOOL);
+        assert_eq!(action.phase, claw_runtime::ToolActionPhase::Uncertain);
+        assert_eq!(
+            tool.contexts.lock().unwrap()[0].run_id.as_ref(),
+            Some(&original_child)
+        );
+        drop(facade);
+        drop(services);
+        let (_, reopened) = open(&config, vec![tool.clone()], provider.clone()).await;
+        let restored = reopened.get_run_snapshot(&accepted.run_id).await.unwrap();
+        assert_eq!(restored.state, RunLifecycleState::RecoveryRequired);
+        assert_eq!(restored.pending_action.as_ref(), Some(&recovery));
+        assert!(!restored.ack_required);
+        assert!(reopened.resume(&accepted.run_id, true).await.is_err());
+        let (_, restored_action) = read_graph(&config, &original_child).await;
+        assert_eq!(
+            restored_action.phase,
+            claw_runtime::ToolActionPhase::Uncertain
+        );
+        assert_eq!(restored_action.action_id, action.action_id);
+        assert_eq!(restored_action.idempotency_key, action.idempotency_key);
+        reopened.shutdown().await.unwrap();
+        assert_eq!(reopened.resource_snapshot().active, 0);
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn missing_graph_confirmation_is_durable_recovery_without_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool {
+        confirmation: true,
+        ..ProbeTool::new()
+    });
+    let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let original_request = request(&facade, &services, "missing-graph-confirmation").await;
+    let accepted = facade
+        .start_tool(original_request.clone(), call(TOOL, "original"))
+        .await
+        .unwrap();
+    let waiting = wait_state(
+        &facade,
+        &accepted.run_id,
+        RunLifecycleState::WaitingConfirmation,
+    )
+    .await;
+    let original_action = waiting.pending_action.unwrap();
+    let original_budget = services
+        .session_manager()
+        .get_request_by_run("runtime", &accepted.run_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .budget
+        .unwrap();
+    let url = format!(
+        "sqlite://{}",
+        config
+            .workspace
+            .memory_dir
+            .join("graph-checkpoints.db")
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
+    let mut db = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    let saved: Vec<u8> = sqlx::query_scalar("SELECT data FROM graph_runs WHERE run_id = ?")
+        .bind(&original_action.run_id)
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    let mut graph: GraphCheckpoint = serde_json::from_slice(&saved).unwrap();
+    let sequence = graph.sequence;
+    graph.interrupt = None;
+    sqlx::query("UPDATE graph_runs SET data = ? WHERE run_id = ?")
+        .bind(serde_json::to_vec(&graph).unwrap())
+        .bind(&original_action.run_id)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    let resumed = facade.resume(&accepted.run_id, true).await;
+    let outcome = tokio::time::timeout(SETTLE, async {
+        loop {
+            let snapshot = facade.get_run_snapshot(&accepted.run_id).await?;
+            if snapshot.recovery_required || snapshot.state.is_terminal() {
+                break Ok::<_, RuntimeFacadeError>(snapshot);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let durable = services
+        .session_manager()
+        .get_request_by_run("runtime", &accepted.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut db = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    let action_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM tool_actions WHERE run_id = ?")
+            .bind(&original_action.run_id)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    let retained: Vec<u8> = sqlx::query_scalar("SELECT data FROM graph_runs WHERE run_id = ?")
+        .bind(&original_action.run_id)
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    let retained: GraphCheckpoint = serde_json::from_slice(&retained).unwrap();
+    let closed = facade.shutdown().await;
+    assert!(
+        resumed.is_ok(),
+        "valid request admission must remain asynchronous: {resumed:?}"
+    );
+    let snapshot = outcome.unwrap().unwrap();
+    assert_eq!(snapshot.state, RunLifecycleState::RecoveryRequired);
+    assert!(snapshot.recovery_required);
+    assert_eq!(
+        snapshot.error.as_ref().unwrap().code,
+        "context_recovery_required",
+        "{snapshot:?}"
+    );
+    assert_eq!(snapshot.pending_action.as_ref(), Some(&original_action));
+    assert_eq!(durable.lifecycle_state, RunLifecycleState::RecoveryRequired);
+    assert_eq!(durable.error.unwrap().code, "context_recovery_required");
+    assert_eq!(
+        durable.budget.unwrap().deadline_utc,
+        original_budget.deadline_utc
+    );
+    assert_eq!(retained.sequence, sequence);
+    assert!(retained.interrupt.is_none());
+    assert_eq!(action_count, 0);
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    closed.unwrap();
+    drop(facade);
+    drop(services);
+    let (_, reopened) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let restored = reopened.get_run_snapshot(&accepted.run_id).await.unwrap();
+    assert_eq!(restored.state, RunLifecycleState::RecoveryRequired);
+    assert_eq!(restored.error.unwrap().code, "context_recovery_required");
+    assert!(reopened.resume(&accepted.run_id, true).await.is_err());
+    reopened.shutdown().await.unwrap();
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn legacy_graph_cancel_cannot_cancel_a_facade_owned_live_task() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let provider = Arc::new(NoProvider::default());
+    let release = Arc::new(Semaphore::new(0));
+    let tool = Arc::new(ProbeTool {
+        hold: Some(release.clone()),
+        ..ProbeTool::new()
+    });
+    let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let accepted = facade
+        .start_tool(
+            request(&facade, &services, "legacy-cancel-redteam").await,
+            call(TOOL, "original"),
+        )
+        .await
+        .unwrap();
+    let entered = tokio::time::timeout(SETTLE, tool.entered.notified()).await;
+    let original_child = format!("agent:{}:tool:original-action", accepted.trace_id);
+    let forbidden = services
+        .graph_runner()
+        .command(claw_runtime::GraphCommand::Cancel {
+            run_id: original_child.clone(),
+            reason: "unowned legacy caller".into(),
+        })
+        .await;
+    release.add_permits(1);
+    let terminal = tokio::time::timeout(SETTLE, async {
+        loop {
+            let snapshot = facade.get_run_snapshot(&accepted.run_id).await?;
+            if snapshot.state == RunLifecycleState::CompletedPendingAck
+                || snapshot.state.is_terminal()
+                || snapshot.recovery_required
+            {
+                return Ok::<_, RuntimeFacadeError>(snapshot);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let (_, action) = read_graph(&config, &original_child).await;
+    let closed = facade.shutdown().await;
+    assert!(entered.is_ok());
+    assert!(
+        matches!(forbidden, claw_runtime::GraphOutcome::Failed(_)),
+        "{forbidden:?}"
+    );
+    let terminal = terminal.unwrap().unwrap();
+    assert_eq!(
+        terminal.state,
+        RunLifecycleState::CompletedPendingAck,
+        "{terminal:?}"
+    );
+    assert_eq!(action.phase, claw_runtime::ToolActionPhase::Committed);
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(tool.finished.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    closed.unwrap();
+    assert_eq!(facade.resource_snapshot().active, 0);
+}

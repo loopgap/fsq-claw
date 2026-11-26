@@ -9,7 +9,7 @@ use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_ma
 fn sample_msg(content: &str) -> Message {
     Message {
         role: Role::User,
-        content: content.to_string(),
+        content: content.to_string().into(),
         name: None,
         tool_call_id: None,
         tool_calls: None,

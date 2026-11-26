@@ -4,8 +4,9 @@ use crate::audit::{AuditEntry, AuditLogger, hash_input};
 use crate::file::PathSandbox;
 use claw_api::budget::{BudgetPhase, ResourceLimits, TaskBudget, WorkReservation};
 use claw_api::{
-    ExecutionRequest, ExecutionResult, ExecutionState, PolicyDecision, Tool, ToolExecutionContext,
-    ToolLimits, ToolLocalWorkLifetime, ToolMetrics, ToolPolicyHint, ToolRisk, ToolSemantics,
+    ClawError, ExecutionRequest, ExecutionResult, ExecutionState, PolicyDecision, Tool,
+    ToolExecutionContext, ToolLimits, ToolLocalWorkLifetime, ToolMetrics, ToolOutput,
+    ToolPolicyHint, ToolRisk, ToolSemantics,
 };
 use claw_config::{Config, SecurityConfig};
 use serde_json::Value;
@@ -106,6 +107,22 @@ struct RegisteredTool {
     descriptor: ToolDescriptor,
 }
 
+/// An invocation view issued by this registry's original registered executor.
+#[derive(Clone)]
+pub struct PreparedTool {
+    issuer: Arc<()>,
+    original: Arc<dyn Tool>,
+    selected: Arc<dyn Tool>,
+}
+
+impl PreparedTool {
+    /// Read the immutable invocation contract without replacing its registration.
+    #[must_use]
+    pub fn tool(&self) -> &Arc<dyn Tool> {
+        &self.selected
+    }
+}
+
 /// Policy mode for tool authorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyMode {
@@ -127,6 +144,27 @@ pub struct PolicyGate {
 }
 
 impl PolicyGate {
+    /// Hash the effective policy, including host-granted capabilities and overrides.
+    ///
+    /// # Errors
+    /// Returns an error when a policy path cannot be encoded without loss.
+    pub fn fingerprint(&self) -> claw_api::Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                &self.security,
+                format!("{:?}", self.mode),
+                self.default_limits,
+                &self.granted_capabilities,
+            ),
+        )
+        .map_err(|error| {
+            ClawError::Config(format!("policy identity cannot be encoded: {error}"))
+        })?;
+        Ok(format!("{:x}", hash.finalize()))
+    }
     /// Create a policy gate from full configuration.
     #[must_use]
     pub fn from_config(config: &Config) -> Self {
@@ -224,6 +262,11 @@ impl PolicyGate {
     }
 
     fn evaluate_inner(&self, tool: &dyn Tool, arguments: &Value) -> PolicyDecision {
+        if let Err(error) = tool.validate_arguments(arguments) {
+            return PolicyDecision::Deny {
+                reason: error.to_string(),
+            };
+        }
         if let Some(capability) = tool
             .required_capability_names_for(arguments)
             .into_iter()
@@ -556,6 +599,7 @@ impl Default for PolicyGate {
 /// (API keys, passwords) into audit logs.
 #[derive(Clone)]
 pub struct ToolRegistry {
+    execution_issuer: Arc<()>,
     tools: HashMap<String, RegisteredTool>,
     audit_logger: Option<Arc<AuditLogger>>,
     standalone_slots: Arc<tokio::sync::Semaphore>,
@@ -568,10 +612,89 @@ impl Default for ToolRegistry {
 }
 
 impl ToolRegistry {
+    /// Issue a handle to this registry's original immutable registration.
+    pub fn registered_tool(&self, name: &str) -> claw_api::Result<PreparedTool> {
+        let original = self
+            .get(name)
+            .ok_or_else(|| ClawError::Tool(format!("tool '{name}' not found")))?;
+        Ok(PreparedTool {
+            issuer: self.execution_issuer.clone(),
+            selected: original.clone(),
+            original,
+        })
+    }
+    /// Select the original registered tool, or its trusted skill execution snapshot.
+    pub async fn prepare_tool(
+        &self,
+        request: &ExecutionRequest,
+        run_id: Option<&str>,
+    ) -> claw_api::Result<PreparedTool> {
+        let original = self
+            .get(&request.action.name)
+            .ok_or_else(|| ClawError::Tool(format!("tool '{}' not found", request.action.name)))?;
+        let selected = if request.action.name == "skill_run"
+            && self.registration_source("skill_run") == Some("builtin")
+        {
+            original
+                .execution_snapshot(
+                    &request.action.arguments,
+                    &self.execution_context(request, run_id),
+                )
+                .await?
+                .unwrap_or_else(|| original.clone())
+        } else {
+            original.clone()
+        };
+        if selected.name() != original.name() {
+            return Err(ClawError::PermissionDenied(
+                "execution snapshot changed its registered identity".into(),
+            ));
+        }
+        Ok(PreparedTool {
+            issuer: self.execution_issuer.clone(),
+            original,
+            selected,
+        })
+    }
+    /// Hash the registered contracts and host resource bindings without copying the catalog.
+    ///
+    /// # Errors
+    /// Returns an error when registered metadata cannot be encoded without loss.
+    pub fn fingerprint(&self) -> claw_api::Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for name in self.names() {
+            let registered = self
+                .tools
+                .get(&name)
+                .ok_or_else(|| ClawError::Tool("registered tool disappeared".into()))?;
+            let descriptor = &registered.descriptor;
+            let tool = &registered.tool;
+            let contract = (
+                &descriptor.name,
+                &descriptor.description,
+                &descriptor.parameters,
+                &descriptor.category,
+                descriptor.requires_confirmation,
+                &descriptor.source,
+                &descriptor.required_capabilities,
+                descriptor.semantics,
+                format!("{:?}", tool.policy_hint()),
+                tool.physical_resource(),
+                tool.recovery_capabilities_for(&serde_json::json!({})),
+                tool.limits(),
+            );
+            serde_json::to_writer(&mut hash, &contract).map_err(|error| {
+                ClawError::Config(format!("tool contract cannot be encoded: {error}"))
+            })?;
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
     /// Create an empty registry.
     #[must_use]
     pub fn new() -> Self {
         Self {
+            execution_issuer: Arc::new(()),
             tools: HashMap::new(),
             audit_logger: None,
             standalone_slots: Arc::new(tokio::sync::Semaphore::new(8)),
@@ -666,6 +789,14 @@ impl ToolRegistry {
         let mut names: Vec<String> = self.tools.keys().cloned().collect();
         names.sort();
         names
+    }
+
+    /// Read the registration origin chosen by the host, without copying the catalog.
+    #[must_use]
+    pub fn registration_source(&self, name: &str) -> Option<&str> {
+        self.tools
+            .get(name)
+            .map(|registered| registered.descriptor.source.as_str())
     }
 
     /// Return user-facing metadata for all tools.
@@ -805,7 +936,7 @@ impl ToolRegistry {
         }
         let semantics = tool.semantics_for(&request.action.arguments);
         if !semantics.read_only
-            || tool.physical_resource().is_some()
+            || semantics.external_side_effect
             || !matches!(
                 tool.recovery_capabilities_for(&request.action.arguments)
                     .local_work,
@@ -862,10 +993,10 @@ impl ToolRegistry {
                     None,
                 )
                 .await;
-            if let Err(error) = budget.charge_output(result.output.len()) {
+            if let Err(error) = budget.charge_output(result.metrics.output_bytes) {
                 result.state = ExecutionState::Failed;
-                result.error = Some(error.to_string());
-                result.output.clear();
+                result.error = Some(error.to_string().into());
+                result.output = ToolOutput::default();
                 result.output_summary = error.to_string();
             }
             result
@@ -931,8 +1062,9 @@ impl ToolRegistry {
         cancelled: &AtomicBool,
         transient_failures: &AtomicUsize,
         run_id: Option<&str>,
+        prepared: &PreparedTool,
     ) -> ExecutionResult {
-        let Some(tool) = self.get(&request.action.name) else {
+        let Some(original) = self.get(&request.action.name) else {
             return non_running_result(
                 request,
                 ExecutionState::Denied,
@@ -942,12 +1074,24 @@ impl ToolRegistry {
                 format!("tool '{}' not found", request.action.name),
             );
         };
+        if !Arc::ptr_eq(&self.execution_issuer, &prepared.issuer)
+            || !Arc::ptr_eq(&original, &prepared.original)
+        {
+            return non_running_result(
+                request,
+                ExecutionState::Denied,
+                PolicyDecision::Deny {
+                    reason: "execution snapshot belongs to another registry".into(),
+                },
+                "execution snapshot belongs to another registry".into(),
+            );
+        }
         self.dispatch_inner(
             request,
             decision,
             confirmation_granted,
             policy,
-            &tool,
+            &prepared.selected,
             false,
             Some((budget, cancelled)),
             Some(transient_failures),
@@ -1053,6 +1197,7 @@ impl ToolRegistry {
         let execution_context = self.execution_context(request, run_id);
         let semantics = tool.semantics_for(&request.action.arguments);
         let retryable = semantics.read_only
+            && semantics.idempotent
             && matches!(
                 tool.recovery_capabilities_for(&request.action.arguments)
                     .local_work,
@@ -1104,30 +1249,28 @@ impl ToolRegistry {
         let trace_id = request.trace_id.clone();
         let action_id = request.action.id.clone();
 
+        let execution = execution.map(|result| {
+            result.and_then(|output| bound_tool_output(output, limits.max_output_bytes))
+        });
         let mut result = match execution {
-            Ok(Ok(output)) if !output.is_error => {
-                let output = output.text_projection();
-                let (output, truncated) = truncate_utf8(&output, limits.max_output_bytes);
-                let output_bytes = output.len();
-                ExecutionResult {
-                    trace_id,
-                    action_id,
-                    tool_name: tool_name.clone(),
-                    state: ExecutionState::Succeeded,
-                    decision,
-                    output_summary: summarize_output(&output),
-                    output,
-                    raw_output_truncated: truncated,
-                    error: None,
-                    metrics: ToolMetrics {
-                        duration_ms,
-                        output_bytes,
-                        exit_code: None,
-                    },
-                    next_steps: Vec::new(),
-                }
-            }
-            Ok(Ok(output)) => {
+            Ok(Ok((output, truncated, output_bytes))) if !output.is_error => ExecutionResult {
+                trace_id,
+                action_id,
+                tool_name: tool_name.clone(),
+                state: ExecutionState::Succeeded,
+                decision,
+                output_summary: summarize_output(&output.text_projection()),
+                output,
+                raw_output_truncated: truncated,
+                error: None,
+                metrics: ToolMetrics {
+                    duration_ms,
+                    output_bytes,
+                    exit_code: None,
+                },
+                next_steps: Vec::new(),
+            },
+            Ok(Ok((output, truncated, output_bytes))) => {
                 let message = output.text_projection();
                 ExecutionResult {
                     trace_id,
@@ -1136,12 +1279,12 @@ impl ToolRegistry {
                     state: ExecutionState::Failed,
                     decision,
                     output_summary: message.clone(),
-                    output: String::new(),
-                    raw_output_truncated: false,
-                    error: Some(message),
+                    output,
+                    raw_output_truncated: truncated,
+                    error: Some(message.into()),
                     metrics: ToolMetrics {
                         duration_ms,
-                        output_bytes: 0,
+                        output_bytes,
                         exit_code: None,
                     },
                     next_steps: vec![
@@ -1150,17 +1293,25 @@ impl ToolRegistry {
                 }
             }
             Ok(Err(error)) => {
-                let message = error.to_string();
+                let failure = claw_api::ExecutionFailure::from_error(&error);
+                let message = failure.to_string();
+                let interrupted = failure.interruption.is_some()
+                    && tool_name == "skill_run"
+                    && self.registration_source(&tool_name) == Some("builtin");
                 ExecutionResult {
                     trace_id,
                     action_id,
                     tool_name: tool_name.clone(),
-                    state: ExecutionState::Failed,
+                    state: if interrupted {
+                        ExecutionState::Interrupted
+                    } else {
+                        ExecutionState::Failed
+                    },
                     decision,
                     output_summary: message.clone(),
-                    output: String::new(),
+                    output: ToolOutput::default(),
                     raw_output_truncated: false,
-                    error: Some(message),
+                    error: Some(failure),
                     metrics: ToolMetrics {
                         duration_ms,
                         output_bytes: 0,
@@ -1178,12 +1329,9 @@ impl ToolRegistry {
                 state: ExecutionState::TimedOut,
                 decision,
                 output_summary: format!("execution timed out after {} ms", limits.timeout_ms),
-                output: String::new(),
+                output: ToolOutput::default(),
                 raw_output_truncated: false,
-                error: Some(format!(
-                    "execution timed out after {} ms",
-                    limits.timeout_ms
-                )),
+                error: Some(format!("execution timed out after {} ms", limits.timeout_ms).into()),
                 metrics: ToolMetrics {
                     duration_ms,
                     output_bytes: 0,
@@ -1249,8 +1397,11 @@ fn attach_audit_failure(result: &mut ExecutionResult, error: claw_api::ClawError
         result.state = ExecutionState::Failed;
     }
     result.error = Some(match result.error.take() {
-        Some(existing) => format!("{existing}; {detail}"),
-        None => detail.clone(),
+        Some(mut existing) => {
+            existing.message = format!("{existing}; {detail}");
+            existing
+        }
+        None => detail.clone().into(),
     });
     result.output_summary = detail;
     result.next_steps.push(
@@ -1335,10 +1486,10 @@ fn non_running_result(
         tool_name: request.action.name.clone(),
         state,
         decision,
-        output: String::new(),
+        output: claw_api::ToolOutput::default(),
         output_summary: message.clone(),
         raw_output_truncated: false,
-        error: Some(message),
+        error: Some(message.into()),
         metrics: ToolMetrics::default(),
         next_steps: Vec::new(),
     }
@@ -1354,6 +1505,27 @@ fn merge_limits(policy_limits: ToolLimits, tool_limits: ToolLimits) -> ToolLimit
             .max_concurrency
             .min(tool_limits.max_concurrency),
     }
+}
+
+fn bound_tool_output(
+    mut output: claw_api::ToolOutput,
+    max_bytes: usize,
+) -> claw_api::Result<(claw_api::ToolOutput, bool, usize)> {
+    let mut truncated = false;
+    let text_only = if let [claw_api::ToolContent::Text { text }] = output.content.as_mut_slice() {
+        if text.len() > max_bytes {
+            let (bounded, was_truncated) = truncate_utf8(text, max_bytes);
+            *text = bounded;
+            truncated = was_truncated;
+        }
+        true
+    } else {
+        false
+    };
+    // Scalar text retains its existing raw-byte limit; structured blocks cannot be split.
+    let frame_limit = if text_only { usize::MAX } else { max_bytes };
+    let bytes = claw_api::budget::serialized_json_size(&output, frame_limit)?;
+    Ok((output, truncated, bytes))
 }
 
 fn truncate_utf8(output: &str, max_bytes: usize) -> (String, bool) {
@@ -1509,6 +1681,88 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::Mutex;
+
+    struct BoundIdentityTool(&'static str);
+    #[async_trait]
+    impl Tool for BoundIdentityTool {
+        fn name(&self) -> &str {
+            "bound-identity"
+        }
+        fn description(&self) -> &str {
+            "Test a host resource binding"
+        }
+        fn parameters(&self) -> Value {
+            serde_json::json!({"type":"object"})
+        }
+        fn physical_resource(&self) -> Option<&str> {
+            Some(self.0)
+        }
+        async fn execute(&self, _: Value) -> claw_api::Result<String> {
+            Err(ClawError::Tool("identity test performs no I/O".into()))
+        }
+    }
+
+    #[test]
+    fn binding_fingerprint_distinguishes_host_resources_and_policy_overrides() {
+        let mut a = ToolRegistry::new();
+        let mut b = ToolRegistry::new();
+        a.register(BoundIdentityTool("host-a")).unwrap();
+        b.register(BoundIdentityTool("host-b")).unwrap();
+        assert_ne!(a.fingerprint().unwrap(), b.fingerprint().unwrap());
+        let policy = PolicyGate::default();
+        assert_ne!(
+            policy.fingerprint().unwrap(),
+            policy
+                .clone()
+                .with_capabilities(["device-read"])
+                .fingerprint()
+                .unwrap()
+        );
+        assert_ne!(
+            policy.fingerprint().unwrap(),
+            policy
+                .with_mode(PolicyMode::ReadOnly)
+                .fingerprint()
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_tool_cannot_cross_registries_even_when_the_tool_arc_is_shared() {
+        let tool: Arc<dyn Tool> = Arc::new(EchoTool);
+        let mut a = ToolRegistry::new();
+        let mut b = ToolRegistry::new();
+        a.register_arc(tool.clone()).unwrap();
+        b.register_arc(tool).unwrap();
+        let request = ExecutionRequest::new(
+            "trace",
+            "identity test",
+            claw_api::Action::new(
+                "action",
+                claw_api::ActionKind::Custom("echo".into()),
+                "echo",
+                serde_json::json!({"text":"must not execute"}),
+            ),
+        );
+        let prepared = a.registered_tool("echo").unwrap();
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let result = b
+            .dispatch_with_decision_unbounded(
+                &request,
+                PolicyDecision::Allow,
+                false,
+                &PolicyGate::default(),
+                &budget,
+                &AtomicBool::new(false),
+                &AtomicUsize::new(0),
+                Some("run"),
+                &prepared,
+            )
+            .await;
+        assert_eq!(result.state, ExecutionState::Denied);
+        assert!(result.output.content.is_empty());
+        assert!(result.error.unwrap().message.contains("another registry"));
+    }
 
     struct EchoTool;
 
@@ -1736,7 +1990,7 @@ mod tests {
         let request = ExecutionRequest::new("trace", "goal", action);
         let result = registry.dispatch(&request, &PolicyGate::default()).await;
         assert_eq!(result.state, ExecutionState::Succeeded);
-        assert_eq!(result.output, "hello");
+        assert_eq!(result.output, ToolOutput::text("hello"));
     }
 
     #[tokio::test]
@@ -1809,7 +2063,7 @@ mod tests {
         let result = registry.dispatch(&request, &PolicyGate::default()).await;
 
         assert_eq!(result.state, ExecutionState::Failed);
-        assert_eq!(result.output, "hello");
+        assert_eq!(result.output, ToolOutput::text("hello"));
         assert!(
             result
                 .error

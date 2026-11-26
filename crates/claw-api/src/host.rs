@@ -136,6 +136,17 @@ pub enum HostOperation {
     Cancel,
     Ack,
     Events,
+    /// Read-only validation and projection of a fixed explicit skill plan.
+    SkillPreview,
+    /// Read original run accounting and metadata without executing new work.
+    RunDiagnostics,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostSkillPreview {
+    pub agent_id: String,
+    pub invocations: Vec<crate::SkillInvocation>,
 }
 
 /// Operator decision bound to the state displayed by the client.
@@ -175,6 +186,20 @@ pub enum HostFrameKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_preview_preserves_the_explicit_body_and_rejects_unknown_fields() {
+        let request: HostRequest = serde_json::from_value(serde_json::json!({"version":1,"principal":"operator","op":"skill_preview","body":{"agent_id":"default-agent","invocations":[{"skill":"inspect","arguments":{}}]}})).unwrap();
+        assert_eq!(request.op, HostOperation::SkillPreview);
+        let preview: HostSkillPreview = serde_json::from_value(request.body).unwrap();
+        crate::skill::validate_invocations(&preview.invocations).unwrap();
+        assert!(
+            serde_json::from_value::<HostSkillPreview>(
+                serde_json::json!({"agent_id":"default-agent","invocations":[],"force":true})
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn host_v1_keeps_existing_request_and_frame_names() -> serde_json::Result<()> {

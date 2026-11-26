@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use claw_api::{Action, ActionKind, ClawError, Tool, ToolPolicyHint, ToolRisk};
+use claw_api::{
+    Action, ActionKind, ClawError, Tool, ToolCompletionEvidence, ToolLocalWorkLifetime,
+    ToolPolicyHint, ToolRecoveryCapabilities, ToolRisk,
+};
 use claw_device_bridge::microduck_agent::{AgentClient, AgentError, MoveAction};
 use claw_runtime::{
     CheckpointStore, ExecutionKernel, GraphCommand, GraphOutcome, GraphRunner, Interrupt,
@@ -48,6 +51,22 @@ impl Tool for FakeMoveTool {
     }
     fn required_capabilities(&self) -> Vec<&'static str> {
         vec!["device-write"]
+    }
+
+    fn physical_resource(&self) -> Option<&str> {
+        Some("test-only-microduck")
+    }
+
+    fn recovery_capabilities_for(&self, _: &Value) -> ToolRecoveryCapabilities {
+        ToolRecoveryCapabilities {
+            local_work: ToolLocalWorkLifetime::FutureOwnsWork,
+            completion: if self.verify_observation {
+                ToolCompletionEvidence::ExecutionFinished
+            } else {
+                ToolCompletionEvidence::Unknown
+            },
+            ..ToolRecoveryCapabilities::default()
+        }
     }
 
     async fn execute(&self, _: Value) -> claw_api::Result<String> {
@@ -505,17 +524,26 @@ async fn killed_after_prepared_reopens_uncertain_without_resending() {
         "sqlite://{}?mode=rwc",
         temp.path().join("graph.db").display()
     );
+    let child_output_path = temp.path().join("prepared-child.log");
+    let child_output = std::fs::File::create(&child_output_path).unwrap();
     let mut child = ChildGuard(
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "prepared_action_child", "--nocapture"])
             .env("FSQ_MICRODUCK_CRASH_TEST_ROOT", temp.path())
+            .stdout(child_output.try_clone().unwrap())
+            .stderr(child_output)
             .spawn()
             .unwrap(),
     );
 
     let (stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
         .await
-        .unwrap()
+        .unwrap_or_else(|error| {
+            panic!(
+                "prepared child startup timed out: {error}; captured output: {:?}",
+                std::fs::read_to_string(&child_output_path).unwrap()
+            )
+        })
         .unwrap();
     let mut stream = BufReader::new(stream);
     for (method, result) in [

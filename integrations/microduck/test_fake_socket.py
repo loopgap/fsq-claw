@@ -29,6 +29,17 @@ def result(response):
     return response['result']
 
 
+def result_busy(connection, stream, request_id, method, params=None, attempts=40):
+    """Wait out the documented transient control-lock busy response."""
+    for attempt in range(attempts):
+        response = request(connection, stream, request_id + attempt, method, params)
+        if response.get('error', {}).get('message') == 'busy':
+            time.sleep(0.005)
+            continue
+        return result(response)
+    raise AssertionError(f'persistent busy for {method}')
+
+
 def wait_manual(connection, stream, request_id):
     for attempt in range(100):
         control = result(request(connection, stream, request_id + attempt, 'agent.control'))
@@ -43,7 +54,7 @@ def main(binary):
     with tempfile.TemporaryDirectory(prefix='robotd-agent-fake-') as directory:
         robot = Path(directory) / 'robot.sock'
         agent = Path(directory) / 'agent.sock'
-        proc = subprocess.Popen([binary, '--fake', '--no-policy', '--socket', str(robot), '--agent-socket', str(agent)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen([binary, '--fake', '--no-policy', '--socket', str(robot), '--agent-socket', str(agent)], stdout=subprocess.DEVNULL)
         try:
             for _ in range(100):
                 if robot.exists() and agent.exists():
@@ -53,16 +64,22 @@ def main(binary):
             manual, manual_in = connect(robot)
             client, client_in = connect(agent)
             observer, observer_in = connect(agent)
-            assert result(request(client, client_in, 19, 'agent.applied')) == {'applied': None}
-            observation = result(request(client, client_in, 1, 'agent.observe'))
+            assert result_busy(client, client_in, 19, 'agent.applied') == {'applied': None}
+            observation = result_busy(client, client_in, 1, 'agent.observe')
             lease = result(request(client, client_in, 2, 'agent.acquire'))
             assert observation['session'] == lease['session']
             params = {'session':lease['session'], 'lease':lease['lease'], 'sequence':1, 'deadline_ms':observation['captured_ms'] + 200, 'observation':observation['observation'], 'action_id':'move-one', 'vx':0.1, 'vy':0.0, 'vyaw':0.0}
-            passive = result(request(observer, observer_in, 20, 'agent.observe'))
+            passive = result_busy(observer, observer_in, 20, 'agent.observe')
             assert passive['observation'] != observation['observation']
             assert result(request(client, client_in, 3, 'agent.move', params)) == {'action_id':'move-one', 'accepted':True}
+            contender = request(observer, observer_in, 22, 'agent.acquire')
+            assert 'error' in contender, contender
+            foreign_stop = {key: params[key] for key in ('session', 'lease', 'deadline_ms')}
+            foreign_stop.update(sequence=2, action_id='stop-from-observer')
+            refused = request(observer, observer_in, 23, 'agent.stop', foreign_stop)
+            assert refused['error']['message'] == 'expired or invalid control', refused
             for attempt in range(40):
-                applied = result(request(client, client_in, 200 + attempt, 'agent.applied'))['applied']
+                applied = result_busy(client, client_in, 200 + attempt * 8, 'agent.applied')['applied']
                 if applied is not None:
                     break
                 time.sleep(0.005)
@@ -70,13 +87,14 @@ def main(binary):
             for key in ('session', 'lease', 'sequence', 'observation', 'action_id'):
                 assert applied[key] == params[key], (key, applied, params)
             assert isinstance(applied['applied_ms'], int)
+            print('active controller keeps its lease; another connection cannot acquire or send stop')
             latest = result(request(client, client_in, 21, 'agent.observe'))
             params['sequence'] = 2
             assert 'error' in request(client, client_in, 22, 'agent.move', params)
             params.update(observation=latest['observation'], deadline_ms=latest['captured_ms'] + 200, action_id='move-two')
             assert result(request(client, client_in, 23, 'agent.move', params))['accepted']
             for attempt in range(40):
-                applied = result(request(client, client_in, 300 + attempt, 'agent.applied'))['applied']
+                applied = result_busy(client, client_in, 300 + attempt * 8, 'agent.applied')['applied']
                 if applied is not None and applied['sequence'] == 2:
                     break
                 time.sleep(0.005)
@@ -96,13 +114,9 @@ def main(binary):
             assert request(client, client_in, 5, 'agent.move', params)['error']['message'] == 'expired or invalid control'
             assert 'error' in request(client, client_in, 6, 'agent.acquire')
             assert result(request(manual, manual_in, 7, 'agent.release_manual'))['released']
-            # Drain stale buffered frames after the deliberate expiration delay.
-            for attempt in range(32):
-                observation_response = request(client, client_in, 100 + attempt, 'agent.observe')
-                if 'result' in observation_response:
-                    break
-                assert observation_response['error']['message'] == 'observation unavailable'
-            observation = result(observation_response)
+            observe_started_ms = time.monotonic_ns() // 1_000_000
+            observation = result_busy(client, client_in, 100, 'agent.observe')
+            assert observation['captured_ms'] >= observe_started_ms, observation
             new_lease = result(request(client, client_in, 9, 'agent.acquire'))
             assert new_lease['lease'] != idle_lease['lease']
             params.update(sequence=1, deadline_ms=time.monotonic_ns() // 1_000_000 + 200,
@@ -129,6 +143,34 @@ def main(binary):
             assert 'error' in request(client, client_in, 26, 'agent.move', params)
             assert 'error' in request(client, client_in, 15, 'agent.acquire')
             result(request(manual, manual_in, 16, 'robot.stop'))
+            wait_manual(client, client_in, 1000)
+            assert result_busy(manual, manual_in, 800, 'agent.release_manual')['released']
+            expiring_lease = result(request(client, client_in, 801, 'agent.acquire'))
+            remaining_ms = expiring_lease['expires_ms'] - time.monotonic_ns() // 1_000_000
+            time.sleep(max(0, remaining_ms) / 1000 + 0.02)
+            observe_started_ms = time.monotonic_ns() // 1_000_000
+            fresh = result_busy(client, client_in, 802, 'agent.observe')
+            assert fresh['captured_ms'] >= observe_started_ms, fresh
+            assert fresh['session'] == expiring_lease['session'], fresh
+            expired_move = dict(params, session=expiring_lease['session'],
+                                lease=expiring_lease['lease'], sequence=1,
+                                deadline_ms=fresh['captured_ms'] + 200,
+                                observation=fresh['observation'], action_id='move-expired-lease')
+            rejected = request(client, client_in, 850, 'agent.move', expired_move)
+            assert rejected['error']['message'] == 'expired or invalid control', rejected
+            expired_stop = {key: expired_move[key] for key in ('session', 'lease', 'sequence', 'deadline_ms')}
+            expired_stop['action_id'] = 'stop-expired-lease'
+            rejected = request(client, client_in, 851, 'agent.stop', expired_stop)
+            assert rejected['error']['message'] == 'expired or invalid control', rejected
+            recovered_lease = result(request(client, client_in, 852, 'agent.acquire'))
+            assert recovered_lease['lease'] != expiring_lease['lease'], recovered_lease
+            fresh = result_busy(client, client_in, 853, 'agent.observe')
+            recovered_stop = dict(expired_stop, session=recovered_lease['session'],
+                                  lease=recovered_lease['lease'], deadline_ms=fresh['captured_ms'] + 200,
+                                  action_id='stop-fresh-lease')
+            assert result(request(client, client_in, 900, 'agent.stop', recovered_stop)) == {
+                'action_id': 'stop-fresh-lease', 'accepted': True}
+            print('natural lease expiry rejects move/stop; explicit fresh-lease stop accepted')
             observer.close(); client.close(); manual.close()
             print('fake socket integration passed')
         finally:

@@ -2,14 +2,15 @@ use super::{
     ACK_TOMBSTONE_PREFIX, GraphGc, RetentionCandidateMetadata, RetentionContext, RetentionOutcome,
     RuntimeCompactionRow, SessionManager, acknowledged_payload_digest,
     delete_finished_dependency_work_bounded, delete_finished_ecc_bounded,
-    delete_runtime_events_bounded, memory_storage_demands, request_input_digest,
+    delete_runtime_events_bounded, memory_storage_demands, request_input_digest_with_tool,
     retention_row_matches, with_memory_reservation,
 };
 use crate::GraphOwner;
 use crate::checkpoint::{CollectionBudget, GraphCollectionGuards};
 use crate::file_lock::MaintenanceGuard;
+use claw_api::ClawError;
+use claw_api::storage_budget::WalWriteScope;
 use claw_api::storage_budget::{StorageClass, StorageLimiter, WalDatabase};
-use claw_api::{ClawError, ContentPart};
 use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome, ManagedWalReservation};
 use claw_memory::sqlite_vfs::WalVfsDatabase;
 use sqlx::{Connection, Sqlite, SqliteConnection, SqlitePool, Transaction};
@@ -142,7 +143,9 @@ impl RetentionDatabase {
                 demand.bytes = limits.wal_transaction_growth_bytes;
             }
         }
-        let guard = limiter.reserve(&demands).await?;
+        let guard = limiter
+            .reserve_wal_write(WalWriteScope::Independent, &demands)
+            .await?;
         let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, None)
             .await
             .map_err(|error| {
@@ -736,14 +739,13 @@ impl RetentionCycle<'_> {
                 tracing::warn!(thread_id = %owner.thread_id, request_id = %owner.request_id, "retaining request whose fields exceed the collection limit");
                 return Ok(TransactionDirective::Commit(OwnerStep::Deferred));
             };
-            let input_parts: Vec<ContentPart> = serde_json::from_str(&input_parts_json)
-                .map_err(|error| ClawError::Serialization(error.to_string()))?;
-            let digest = if input_parts.is_empty() && tool_profile_json == "{}" && messages_json == "[]"
+        let (input_parts, skill_invocations, tool_call) = super::decode_request_input(&input_parts_json)?;
+        let digest = if input_parts.is_empty() && skill_invocations.is_none() && tool_call.is_none() && tool_profile_json == "{}" && messages_json == "[]"
                 && recovery_action.is_none() && acknowledged_payload_digest(&user_message).is_some()
             {
                 user_message
             } else {
-                format!("{ACK_TOMBSTONE_PREFIX}{}", request_input_digest(&user_message, &input_parts))
+            format!("{ACK_TOMBSTONE_PREFIX}{}", request_input_digest_with_tool(&user_message, &input_parts, skill_invocations.as_deref(), tool_call.as_ref())?)
             };
             sqlx::query("INSERT INTO runtime_request_receipts (namespace, thread_id, request_id, payload_digest, trace_id, snapshot_fingerprint, agent_id, run_id, lifecycle_state, last_sequence, accepted_at, completed_at, expires_at, budget_json, runtime_error_json) SELECT namespace, thread_id, request_id, ?, trace_id, snapshot_fingerprint, agent_id, run_id, lifecycle_state, last_sequence, created_at, updated_at, dedupe_expires_at, budget_json, runtime_error_json FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ? AND dedupe_expires_at IS NOT NULL")
                 .bind(digest).bind(self.namespace).bind(&owner.thread_id).bind(&owner.request_id)

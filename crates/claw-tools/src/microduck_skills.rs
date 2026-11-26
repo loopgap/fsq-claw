@@ -95,7 +95,7 @@ pub fn motion_intent_contract() -> SkillContract {
             motion_available: true,
         },
         postconditions: SkillPostcondition {
-            establishes: ToolCompletionEvidence::Unknown,
+            establishes: ToolCompletionEvidence::ExecutionFinished,
             does_not_claim: vec!["queue acceptance does not prove physical motion".into()],
         },
         failure_modes: motion_failure_modes(),
@@ -104,8 +104,8 @@ pub fn motion_intent_contract() -> SkillContract {
 }
 
 /// Contract of the shipped controlled stop: one stop call whose synchronous
-/// acknowledgment clears the velocity intent only, plus the prompt-side
-/// confirmation half-step that reports the captured guard frame.
+/// acknowledgment clears the velocity intent only, with bounded fresh guard
+/// reads performed by the same tool invocation.
 #[must_use]
 pub fn stop_contract() -> SkillContract {
     SkillContract {
@@ -163,20 +163,19 @@ mod tests {
         assert!(template.require_confirmation);
         assert_eq!(
             template.input_schema["required"],
-            json!(["action", "vx", "vy", "vyaw"])
+            json!(["vx", "vy", "vyaw"])
         );
         assert_eq!(template.input_schema["additionalProperties"], json!(false));
-        for (name, kind) in [
-            ("action", "string"),
-            ("vx", "number"),
-            ("vy", "number"),
-            ("vyaw", "number"),
-        ] {
+        for (name, kind) in [("vx", "number"), ("vy", "number"), ("vyaw", "number")] {
             assert_eq!(
                 template.input_schema["properties"][name]["type"], kind,
                 "property '{name}' must be a {kind}"
             );
         }
+        let execution = template.execution.as_ref().unwrap();
+        assert_eq!(execution.steps.len(), 1);
+        assert!(matches!(&execution.steps[0].args["action"],
+            claw_api::SkillArgument::Literal { value } if value == "move"));
         assert!(template.prompt.contains("move"));
         assert_eq!(template.contract.as_ref(), Some(&motion_intent_contract()));
     }
@@ -189,7 +188,11 @@ mod tests {
         assert_eq!(template.allowed_tools, [MOTION_TOOL]);
         assert_eq!(template.required_capabilities, [MOTION_CAPABILITY]);
         assert!(!template.require_confirmation);
-        assert_eq!(template.input_schema["required"], json!(["action"]));
+        assert!(template.input_schema["required"].is_null());
+        assert_eq!(
+            template.input_schema["properties"]["action"]["enum"],
+            json!(["stop"])
+        );
         assert_eq!(template.input_schema["additionalProperties"], json!(false));
         assert_eq!(
             template.input_schema["properties"]
@@ -199,9 +202,7 @@ mod tests {
             1,
             "the stop call takes the action and nothing else"
         );
-        // The confirmation half-step lives in the prompt: a second observe
-        // reports the captured guard frame.
-        assert!(template.prompt.contains("observe"));
+        assert!(template.prompt.contains("post_observation"));
         assert_eq!(template.contract.as_ref(), Some(&stop_contract()));
     }
 }

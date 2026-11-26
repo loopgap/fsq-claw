@@ -11,7 +11,7 @@ use serde_json::Value;
 /// Existing tools can continue implementing [`Tool::execute`] while callers use
 /// [`Tool::execute_output`] to preserve JSON and media metadata from remote
 /// adapters such as MCP.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct ToolOutput {
     #[serde(default)]
     pub content: Vec<ToolContent>,
@@ -22,9 +22,20 @@ pub struct ToolOutput {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolContent {
-    Text { text: String },
-    Json { value: Value },
-    Binary { mime_type: String, data: Vec<u8> },
+    Text {
+        text: String,
+    },
+    Json {
+        value: Value,
+    },
+    Binary {
+        mime_type: String,
+        #[serde(with = "crate::media::binary_base64")]
+        data: Vec<u8>,
+    },
+    Media {
+        reference: crate::media::MediaRef,
+    },
 }
 
 impl ToolOutput {
@@ -34,6 +45,46 @@ impl ToolOutput {
             content: vec![ToolContent::Text { text: text.into() }],
             is_error: false,
         }
+    }
+
+    /// Keep an error result's content instead of converting it into successful text.
+    #[must_use]
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            is_error: true,
+            ..Self::text(text)
+        }
+    }
+
+    /// Read one explicit JSON block, or the legacy single JSON-text result; ambiguous or error results are unavailable.
+    pub fn structured_value(&self) -> crate::Result<std::borrow::Cow<'_, Value>> {
+        if self.is_error {
+            return Err(crate::ClawError::Tool(
+                "error tool output has no successful structured value".into(),
+            ));
+        }
+        let mut values = self.content.iter().filter_map(|content| match content {
+            ToolContent::Json { value } => Some(value),
+            _ => None,
+        });
+        if let Some(value) = values.next() {
+            if values.next().is_some() {
+                return Err(crate::ClawError::Tool(
+                    "tool output has ambiguous JSON blocks".into(),
+                ));
+            }
+            return Ok(std::borrow::Cow::Borrowed(value));
+        }
+        if let [ToolContent::Text { text }] = self.content.as_slice() {
+            return serde_json::from_str(text)
+                .map(std::borrow::Cow::Owned)
+                .map_err(|error| {
+                    crate::ClawError::Tool(format!("tool result is not structured: {error}"))
+                });
+        }
+        Err(crate::ClawError::Tool(
+            "tool output has no structured value".into(),
+        ))
     }
 
     /// Deterministic, text-only representation used for LLM context.
@@ -47,9 +98,54 @@ impl ToolOutput {
                 ToolContent::Binary { mime_type, data } => {
                     format!("[binary {mime_type}; {} bytes]", data.len())
                 }
+                ToolContent::Media { reference } => format!(
+                    "[media {}; {} bytes; {}]",
+                    reference.mime_type, reference.length, reference.id
+                ),
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+impl From<String> for ToolOutput {
+    fn from(text: String) -> Self {
+        Self::text(text)
+    }
+}
+
+impl From<&str> for ToolOutput {
+    fn from(text: &str) -> Self {
+        Self::text(text)
+    }
+}
+
+impl std::fmt::Display for ToolOutput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.text_projection())
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolOutput {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        #[serde(deny_unknown_fields)]
+        enum Wire {
+            Legacy(String),
+            Structured {
+                #[serde(default)]
+                content: Vec<ToolContent>,
+                #[serde(default)]
+                is_error: bool,
+            },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Legacy(text) => Self::text(text),
+            Wire::Structured { content, is_error } => Self { content, is_error },
+        })
     }
 }
 
@@ -227,6 +323,15 @@ impl ToolExecutionContext {
 /// Trait for agent tools
 #[async_trait]
 pub trait Tool: Send + Sync {
+    /// Return an immutable invocation view of a host-owned composite executor.
+    /// The registry only uses this hook for its trusted builtin skill dispatcher.
+    async fn execution_snapshot(
+        &self,
+        _arguments: &Value,
+        _context: &ToolExecutionContext,
+    ) -> Result<Option<std::sync::Arc<dyn Tool>>> {
+        Ok(None)
+    }
     /// Get the tool name
     fn name(&self) -> &str;
 
@@ -235,6 +340,14 @@ pub trait Tool: Send + Sync {
 
     /// Get the tool parameters schema
     fn parameters(&self) -> Value;
+
+    /// Reject invalid arguments before confirmation or the side-effect window.
+    ///
+    /// This synchronous check must perform no I/O or state mutation. Execution
+    /// must still validate its arguments; this check does not grant permission.
+    fn validate_arguments(&self, _arguments: &Value) -> Result<()> {
+        Ok(())
+    }
 
     /// Execute the tool with given arguments
     async fn execute(&self, arguments: Value) -> Result<String>;
@@ -379,6 +492,43 @@ pub trait Tool: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_output_reads_legacy_text_and_retains_media_errors_without_a_parallel_string() {
+        let legacy: ToolOutput = serde_json::from_str("\"legacy result\"").unwrap();
+        assert_eq!(legacy, ToolOutput::text("legacy result"));
+        let output = ToolOutput {
+            content: vec![
+                ToolContent::Json {
+                    value: serde_json::json!({"fresh":false}),
+                },
+                ToolContent::Binary {
+                    mime_type: "image/png".into(),
+                    data: vec![1, 2],
+                },
+            ],
+            is_error: true,
+        };
+        let encoded = serde_json::to_string(&output).unwrap();
+        assert!(encoded.contains("\"data\":\"AQI=\""));
+        assert_eq!(
+            serde_json::from_str::<ToolOutput>(&encoded).unwrap(),
+            output
+        );
+        assert!(output.structured_value().is_err());
+        let ambiguous = ToolOutput {
+            is_error: false,
+            content: vec![
+                ToolContent::Json {
+                    value: serde_json::json!({"first":true}),
+                },
+                ToolContent::Json {
+                    value: serde_json::json!({"second":true}),
+                },
+            ],
+        };
+        assert!(ambiguous.structured_value().is_err());
+    }
     use crate::error::Result;
     use async_trait::async_trait;
 
@@ -398,7 +548,10 @@ mod tests {
         fn parameters(&self) -> Value {
             serde_json::json!({"type": "object"})
         }
-        async fn execute(&self, _arguments: Value) -> Result<String> {
+        async fn execute(&self, arguments: Value) -> Result<String> {
+            if arguments.is_null() {
+                return Err(crate::ClawError::Tool("adapter failure".into()));
+            }
             Ok("executed".into())
         }
     }
@@ -421,34 +574,81 @@ mod tests {
         assert_eq!(tool.category(), "general");
     }
 
-    #[test]
-    fn test_tool_name_and_description() {
+    #[tokio::test]
+    async fn default_tool_adapters_preserve_text_and_errors() {
         let tool = MockTool {
-            tool_name: "bash",
-            tool_desc: "run shell commands",
+            tool_name: "test",
+            tool_desc: "desc",
         };
-        assert_eq!(tool.name(), "bash");
-        assert_eq!(tool.description(), "run shell commands");
+        let context = ToolExecutionContext::new("trace", "action");
+        for output in [
+            tool.execute_output(serde_json::json!({})).await.unwrap(),
+            tool.execute_output_with_context(serde_json::json!({}), &context)
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(
+                output.content,
+                vec![ToolContent::Text {
+                    text: "executed".into()
+                }]
+            );
+            assert!(!output.is_error);
+        }
+        for result in [
+            tool.execute_output(Value::Null).await,
+            tool.execute_output_with_context(Value::Null, &context)
+                .await,
+        ] {
+            assert!(
+                matches!(result, Err(crate::ClawError::Tool(message)) if message == "adapter failure")
+            );
+        }
     }
 
     #[tokio::test]
-    async fn test_tool_execute() {
-        let tool = MockTool {
-            tool_name: "test",
-            tool_desc: "desc",
-        };
-        let result = tool.execute(serde_json::json!({})).await.unwrap();
-        assert_eq!(result, "executed");
-    }
+    async fn default_context_adapter_preserves_structured_output() {
+        struct StructuredOnlyTool(ToolOutput);
 
-    #[test]
-    fn test_tool_parameters_returns_json() {
-        let tool = MockTool {
-            tool_name: "test",
-            tool_desc: "desc",
+        #[async_trait]
+        impl Tool for StructuredOnlyTool {
+            fn name(&self) -> &str {
+                "structured"
+            }
+            fn description(&self) -> &str {
+                "structured output fixture"
+            }
+            fn parameters(&self) -> Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn execute(&self, _arguments: Value) -> Result<String> {
+                panic!("the context adapter must preserve execute_output")
+            }
+            async fn execute_output(&self, _arguments: Value) -> Result<ToolOutput> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let output = ToolOutput {
+            content: vec![
+                ToolContent::Json {
+                    value: serde_json::json!({"fresh": false}),
+                },
+                ToolContent::Binary {
+                    mime_type: "image/png".into(),
+                    data: vec![1, 2],
+                },
+            ],
+            is_error: true,
         };
-        let params = tool.parameters();
-        assert!(params.is_object());
+        let tool = StructuredOnlyTool(output.clone());
+        let context = ToolExecutionContext::new("trace", "action");
+        assert_eq!(
+            tool.execute_output_with_context(serde_json::json!({}), &context)
+                .await
+                .unwrap(),
+            output
+        );
     }
 
     #[test]

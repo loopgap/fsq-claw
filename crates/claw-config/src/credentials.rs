@@ -208,33 +208,6 @@ impl CredentialStore {
     pub fn has(&self, provider: &str) -> bool {
         self.get(provider).is_ok()
     }
-
-    /// 列出所有已存储的 provider 名称
-    ///
-    /// 注意：由于 keyring API 限制，此方法通过尝试已知的 provider 名称来检测。
-    /// 使用 `with_known_providers` 可传入自定义列表。
-    ///
-    /// # Returns
-    ///
-    /// 返回已存储密钥的 provider 名称列表
-    #[cfg(test)] // 生产代码未调用，仅本文件测试使用
-    #[must_use]
-    pub fn list_providers(&self) -> Vec<String> {
-        self.list_providers_from(&["anthropic", "openai", "ollama"])
-    }
-
-    /// 从指定的 provider 名称列表中筛选出已存储密钥的条目。
-    ///
-    /// 新增 provider 时只需将名称加入调用方的列表，无需修改此模块。
-    #[cfg(test)] // 生产代码未调用，仅 list_providers（同为测试）与本文件测试使用
-    #[must_use]
-    pub fn list_providers_from(&self, candidates: &[&str]) -> Vec<String> {
-        candidates
-            .iter()
-            .filter(|p| self.has(p))
-            .map(ToString::to_string)
-            .collect()
-    }
 }
 
 impl Default for CredentialStore {
@@ -461,21 +434,6 @@ mod tests {
 
         // 清理
         store.delete(provider).expect("Failed to delete");
-    }
-
-    /// 测试 list_providers 方法
-    #[test]
-    #[ignore = "requires a dedicated system keyring test environment"]
-    fn test_list_providers() {
-        let store = CredentialStore::with_service_name("claw-test");
-        // 这个测试不会检查具体内容，因为依赖于系统状态
-        let _providers = store.list_providers();
-    }
-
-    #[test]
-    fn test_list_providers_from_empty() {
-        let store = CredentialStore::new();
-        assert!(store.list_providers_from(&[]).is_empty());
     }
 
     /// 测试迁移函数（模拟场景）

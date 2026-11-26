@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from soak_microduck import db_rows, health_run, percentile, positive_seconds, prestarted_pids, process_sample, run
-from smoke_gateway import run as smoke_run, verify_health
+from smoke_gateway import final_assistant_text, run as smoke_run, verify_health, verify_user_input
 
 TEMP_ROOT = Path(__file__).resolve().parents[3] / '.tmp'
 
@@ -46,7 +46,7 @@ class PercentileTest(unittest.TestCase):
         replies = [
             {'thread_id': 't', 'snapshot_fingerprint': 'f'},
             {'run_id': 'r'},
-            {'state': 'completed_pending_ack', 'messages': [{'content': '{"healthy":true,"degraded":false,"reason":null}'}]},
+            {'state': 'completed_pending_ack', 'messages': [{'role': 'Assistant', 'content': '{"healthy":true,"degraded":false,"reason":null}'}]},
             {},
             {'run_id': 'different', 'replay': True},
         ]
@@ -58,7 +58,7 @@ class PercentileTest(unittest.TestCase):
         replies = [
             {'thread_id': 't', 'snapshot_fingerprint': 'f'},
             {'run_id': 'r'},
-            {'state': 'completed_pending_ack', 'messages': [{'content': '{"healthy":true,"degraded":false,"reason":null}'}]},
+            {'state': 'completed_pending_ack', 'messages': [{'role': 'Assistant', 'content': '{"healthy":true,"degraded":false,"reason":null}'}]},
             {},
             {'run_id': 'r', 'replay': True},
         ]
@@ -71,7 +71,7 @@ class PercentileTest(unittest.TestCase):
         replies = [
             {'thread_id': 't', 'snapshot_fingerprint': 'f'},
             {'run_id': 'r'},
-            {'state': 'completed_pending_ack', 'messages': [{'content': '{"healthy":true,"degraded":false,"reason":null}'}]},
+            {'state': 'completed_pending_ack', 'messages': [{'role': 'Assistant', 'content': '{"healthy":true,"degraded":false,"reason":null}'}]},
             {},
             {'run_id': 'r', 'replay': True},
         ]
@@ -89,6 +89,17 @@ class PercentileTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             verify_health(content, False)
 
+    def test_completion_requires_nonempty_assistant_and_no_terminal_error(self):
+        snapshot = {'state': 'completed_pending_ack', 'messages': [{'role': 'Assistant', 'content': 'answer'}]}
+        self.assertEqual(final_assistant_text(snapshot), 'answer')
+        for invalid in [dict(snapshot, state='failed'), dict(snapshot, error={'code': 'provider'}),
+                        dict(snapshot, messages=[]),
+                        dict(snapshot, messages=[{'role': 'Tool', 'content': 'answer'}]),
+                        dict(snapshot, messages=[{'role': 'Assistant', 'content': ''}]),
+                        dict(snapshot, messages=[{'role': 'Assistant', 'content': ' \n'}])]:
+            with self.subTest(snapshot=invalid), self.assertRaises(AssertionError):
+                final_assistant_text(invalid)
+
     def test_smoke_compares_sse_with_snapshot(self):
         def response(value, headers=None):
             stream = io.BytesIO(value)
@@ -96,26 +107,58 @@ class PercentileTest(unittest.TestCase):
             stream.status = 200
             return stream
 
-        events = [
-            {'run_id': 'r', 'state': 'running', 'sequence': 1},
-            {'run_id': 'r', 'state': 'completed_pending_ack', 'sequence': 2},
-        ]
-        payload = b''.join(b'data: ' + json.dumps(event).encode() + b'\n' for event in events)
-        snapshot = {'run_id': 'r', 'state': 'completed_pending_ack', 'sequence': 2,
-                    'messages': [{'content': 'ok'}]}
-        replies = [response(b'{"run_id":"r"}'), response(payload, {'Content-Type': 'text/event-stream'}),
-                   response(json.dumps(snapshot).encode()), response(b'{}'), response(b'{"run_id":"r","replay":true}')]
-        with patch('smoke_gateway.runtime', return_value={'thread_id': 't', 'snapshot_fingerprint': 'f'}), \
-             patch('smoke_gateway.http', side_effect=replies), contextlib.redirect_stdout(io.StringIO()):
-            command, run_id = smoke_run('test', lambda content: self.assertEqual(content, 'ok'), 18586)
+        identity = {'run_id': 'r', 'request_id': 'test-fixture', 'thread_id': 't',
+                    'trace_id': 'trace', 'snapshot_fingerprint': 'f'}
+        events = [dict(identity, state='running', sequence=1),
+                  dict(identity, state='completed_pending_ack', sequence=2)]
+        snapshot = dict(identity, state='completed_pending_ack', sequence=2, messages=[{'role': 'Assistant', 'content': 'ok'}])
+
+        def invoke(event_rows, final_snapshot, replay=None, acknowledged=None):
+            payload = b''.join(b'data: ' + json.dumps(event).encode() + b'\n' for event in event_rows)
+            replies = [response(b'{"run_id":"r"}'), response(json.dumps(identity).encode()),
+                       response(payload, {'Content-Type': 'text/event-stream'}),
+                       response(json.dumps(final_snapshot).encode()), response(b'{}'),
+                       response(json.dumps(acknowledged or dict(snapshot, state='completed')).encode()),
+                       response(json.dumps(replay or {'run_id': 'r', 'replay': True}).encode())]
+            with patch('smoke_gateway.runtime', return_value={'thread_id': 't', 'snapshot_fingerprint': 'f'}), \
+                 patch('smoke_gateway.uuid.uuid4', return_value=SimpleNamespace(hex='fixture')), \
+                 patch('smoke_gateway.http', side_effect=replies), contextlib.redirect_stdout(io.StringIO()):
+                return smoke_run('test', lambda content: self.assertEqual(content, 'ok'), 18586)
+
+        command, run_id = invoke(events, snapshot)
         self.assertEqual(command['user_message'], 'test')
         self.assertEqual(run_id, 'r')
-        snapshot['run_id'] = 'different'
-        replies = [response(b'{"run_id":"r"}'), response(payload, {'Content-Type': 'text/event-stream'}),
-                   response(json.dumps(snapshot).encode())]
-        with patch('smoke_gateway.runtime', return_value={'thread_id': 't', 'snapshot_fingerprint': 'f'}), \
-             patch('smoke_gateway.http', side_effect=replies), self.assertRaises(AssertionError):
-            smoke_run('test', lambda content: None, 18586)
+        for key in identity:
+            with self.subTest(snapshot_identity=key), self.assertRaises(AssertionError):
+                invoke(events, dict(snapshot, **{key: 'different'}))
+            with self.subTest(event_identity=key), self.assertRaises(AssertionError):
+                invoke([dict(events[0], **{key: 'different'}), events[1]], snapshot)
+        with self.subTest(sequence='decreasing'), self.assertRaises(AssertionError):
+            invoke([dict(events[0], sequence=3), events[1]], snapshot)
+        with self.subTest(events='empty'), self.assertRaises(AssertionError):
+            invoke([], snapshot)
+        with self.subTest(replay='different run'), self.assertRaises(AssertionError):
+            invoke(events, snapshot, {'run_id': 'different', 'replay': True})
+        for invalid in [snapshot, dict(snapshot, state='completed', run_id='different'),
+                        dict(snapshot, state='completed', sequence=1),
+                        dict(snapshot, state='completed', error={'code': 'provider'})]:
+            with self.subTest(acknowledged=invalid), self.assertRaises(AssertionError):
+                invoke(events, snapshot, acknowledged=invalid)
+
+    def test_user_input_reaches_the_bridge_once(self):
+        image = {'type': 'image_base64', 'media_type': 'image/png', 'data': 'AQ==', 'detail': 'low'}
+        request = {'messages': [{'role': 'User', 'content': {'type': 'user', 'text': 'inspect', 'parts': [image]}}]}
+        verify_user_input(request, 'inspect', [image])
+        verify_user_input({'messages': [{'role': 'User', 'content': 'hello'}]}, 'hello', None)
+        verify_user_input({'messages': [{'role': 'User', 'content': {'type': 'user', 'text': '',
+                           'parts': [{'type': 'text', 'text': 'inspect'}, image]}}]}, 'inspect', [image])
+        for invalid in [dict(request, input_parts=[image]),
+                        {'messages': [{'role': 'Tool', 'content': request['messages'][0]['content']}]},
+                        {'messages': [{'role': 'User', 'content': {'type': 'user', 'text': 'inspect', 'parts': [image, image]}}]},
+                        {'messages': [{'role': 'User', 'content': {'type': 'user', 'text': 'inspect',
+                          'parts': [{'type': 'text', 'text': 'inspect'}, image]}}]}]:
+            with self.subTest(request=invalid), self.assertRaises(AssertionError):
+                verify_user_input(invalid, 'inspect', [image])
 
     def test_database_row_counts_and_errors_are_explicit(self):
         with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:

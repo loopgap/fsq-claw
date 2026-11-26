@@ -44,7 +44,7 @@ async fn test_provider_message_roundtrip_preserves_tool_calls() {
         },
         Message {
             role: Role::Assistant,
-            content: String::new(),
+            content: String::new().into(),
             name: None,
             tool_call_id: None,
             tool_calls: Some(vec![
@@ -89,12 +89,15 @@ async fn test_provider_message_roundtrip_preserves_tool_calls() {
 
     // Verify System role preserved
     assert_eq!(restored[0].role, Role::System);
-    assert_eq!(restored[0].content, "You are a helpful assistant.");
+    assert_eq!(
+        restored[0].content.text_projection(),
+        "You are a helpful assistant."
+    );
     assert!(restored[0].tool_calls.is_none());
 
     // Verify User role preserved
     assert_eq!(restored[1].role, Role::User);
-    assert_eq!(restored[1].content, "List files in /tmp");
+    assert_eq!(restored[1].content.text_projection(), "List files in /tmp");
 
     // Verify Assistant role with multiple tool_calls preserved
     assert_eq!(restored[2].role, Role::Assistant);
@@ -117,7 +120,10 @@ async fn test_provider_message_roundtrip_preserves_tool_calls() {
     assert_eq!(restored[3].role, Role::Tool);
     assert_eq!(restored[3].tool_call_id.as_deref(), Some("call_001"));
     assert_eq!(restored[3].name.as_deref(), Some("bash"));
-    assert_eq!(restored[3].content, "file1.txt\nfile2.txt");
+    assert_eq!(
+        restored[3].content.text_projection(),
+        "file1.txt\nfile2.txt"
+    );
 
     assert_eq!(restored[4].role, Role::Tool);
     assert_eq!(restored[4].tool_call_id.as_deref(), Some("call_002"));
@@ -213,14 +219,10 @@ async fn test_chat_request_with_tools_roundtrip() {
 /// Verify SqliteMemory can store and retrieve memories via FTS search.
 #[tokio::test]
 async fn test_memory_store_search_cycle() {
-    let db_file = std::env::temp_dir().join(format!(
-        "claw_smoke_memory_{}_{}.db",
-        std::process::id(),
-        line!()
-    ));
-    let _ = std::fs::remove_file(&db_file);
-    let db_url = format!("sqlite:{}?mode=rwc", db_file.display());
-    let memory = SqliteMemory::new(&db_url)
+    let temporary_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+    std::fs::create_dir_all(&temporary_root).expect("Create temporary test root");
+    let root = tempfile::tempdir_in(temporary_root).expect("Create isolated memory fixture");
+    let memory = SqliteMemory::open(&root.path().join("memory.sqlite3"), 1)
         .await
         .expect("Failed to create SqliteMemory");
 
@@ -253,7 +255,7 @@ async fn test_memory_store_search_cycle() {
         tags: vec!["programming".into(), "python".into()],
         importance: 0.7,
     };
-    let _id3 = memory
+    let id3 = memory
         .store("Python is a high-level programming language".into(), meta3)
         .await
         .expect("Failed to store memory 3");
@@ -267,20 +269,17 @@ async fn test_memory_store_search_cycle() {
         .search("programming language".into(), 10)
         .await
         .expect("Failed to search memories");
-    assert!(
-        !results.is_empty(),
-        "Search should return results for 'programming language'"
-    );
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().any(|result| result.entry.id == id1));
+    assert!(results.iter().any(|result| result.entry.id == id3));
 
     // Verify search finds specific content
     let results = memory
         .search("Rust systems".into(), 5)
         .await
         .expect("Failed to search for Rust");
-    assert!(
-        results.iter().any(|r| r.entry.content.contains("Rust")),
-        "Search should find Rust-related memory"
-    );
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].entry.id, id1);
 
     // Verify get by ID
     let entry = memory.get(&id1).await.expect("Failed to get memory by id");
@@ -290,6 +289,33 @@ async fn test_memory_store_search_cycle() {
     assert_eq!(entry.metadata.source, "test");
     assert_eq!(entry.metadata.importance, 0.9);
     assert_eq!(entry.metadata.tags.len(), 2);
+
+    memory
+        .update(
+            &id3,
+            "Python ownership prevents data races".into(),
+            claw_api::MemoryMetadata {
+                source: "updated".into(),
+                timestamp: chrono::Utc::now(),
+                tags: vec!["concurrency".into()],
+                importance: 0.8,
+            },
+        )
+        .await
+        .expect("Update stored memory");
+    let updated = memory.get(&id3).await.unwrap().unwrap();
+    assert_eq!(updated.content, "Python ownership prevents data races");
+    assert_eq!(updated.metadata.source, "updated");
+    let results = memory.search("ownership".into(), 10).await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].entry.id, id3);
+    assert!(
+        memory
+            .search("\"high-level\"".into(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Verify delete
     memory.delete(&id2).await.expect("Failed to delete memory");
@@ -306,10 +332,17 @@ async fn test_memory_store_search_cycle() {
     memory.clear().await.expect("Failed to clear memories");
     let count = memory.count().await.expect("Failed to count after clear");
     assert_eq!(count, 0, "Should have 0 memories after clear");
+    assert!(
+        memory
+            .search("ownership".into(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
-    // Cleanup: drop pool to release file lock, then remove temp db
+    memory.close().await;
     drop(memory);
-    let _ = std::fs::remove_file(&db_file);
+    root.close().expect("Remove closed memory fixture");
 }
 
 // ============================================================================

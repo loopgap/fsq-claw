@@ -21,7 +21,7 @@ fn create_messages(count: usize) -> Vec<Message> {
     // 添加系统消息
     messages.push(Message {
         role: Role::System,
-        content: "You are a helpful assistant.".to_string(),
+        content: "You are a helpful assistant.".to_string().into(),
         name: None,
         tool_call_id: None,
         tool_calls: None,
@@ -34,7 +34,8 @@ fn create_messages(count: usize) -> Vec<Message> {
                 "User message number {} with some content to make it realistic. \
                  This message contains enough text to simulate a real conversation turn.",
                 i
-            ),
+            )
+            .into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -45,7 +46,8 @@ fn create_messages(count: usize) -> Vec<Message> {
                 "Assistant response number {} with detailed explanation. \
                  This response simulates a typical LLM output with reasonable length.",
                 i
-            ),
+            )
+            .into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -61,7 +63,9 @@ fn create_messages_with_tools(count: usize) -> Vec<Message> {
 
     messages.push(Message {
         role: Role::System,
-        content: "You are a helpful assistant with tool access.".to_string(),
+        content: "You are a helpful assistant with tool access."
+            .to_string()
+            .into(),
         name: None,
         tool_call_id: None,
         tool_calls: None,
@@ -71,7 +75,7 @@ fn create_messages_with_tools(count: usize) -> Vec<Message> {
         // 用户消息
         messages.push(Message {
             role: Role::User,
-            content: format!("Please help me with task {}", i),
+            content: format!("Please help me with task {}", i).into(),
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -80,7 +84,7 @@ fn create_messages_with_tools(count: usize) -> Vec<Message> {
         // 助手请求工具调用
         messages.push(Message {
             role: Role::Assistant,
-            content: String::new(),
+            content: String::new().into(),
             name: None,
             tool_call_id: None,
             tool_calls: Some(vec![claw_api::ToolCall {
@@ -98,7 +102,8 @@ fn create_messages_with_tools(count: usize) -> Vec<Message> {
             content: format!(
                 "Tool output for task {} - this is the result of executing the command",
                 i
-            ),
+            )
+            .into(),
             name: Some("bash".to_string()),
             tool_call_id: Some(format!("call_{}", i)),
             tool_calls: None,

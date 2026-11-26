@@ -601,8 +601,10 @@ dependencies = [
  "claw-api",
  "claw-channels",
  "claw-config",
+ "claw-deploy-core",
  "claw-memory",
  "claw-platform",
+ "claw-probe-core",
  "claw-providers",
  "claw-runtime",
  "claw-sandbox",
@@ -631,6 +633,7 @@ name = "claw-api"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "futures",
  "serde",
@@ -659,6 +662,14 @@ dependencies = [
  "serde",
  "toml 0.8.2",
  "tracing",
+]
+
+[[package]]
+name = "claw-deploy-core"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -745,6 +756,14 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "claw-probe-core"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -6960,6 +6979,14 @@ dependencies = [
  "libc",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "xtask"
+version = "0.1.0"
+dependencies = [
+ "claw-deploy-core",
+ "claw-probe-core",
 ]
 
 [[package]]

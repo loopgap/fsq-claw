@@ -62,6 +62,8 @@ struct PairedBackupManifest {
     graph_manifest: PathBuf,
     memory_sha256: String,
     graph_sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    media: Vec<claw_api::media::MediaRef>,
 }
 
 /// Published snapshots from one consistent pair of database views.
@@ -152,6 +154,7 @@ struct CancelBackupOnDrop {
 struct BackupLifetime {
     _maintenance: Arc<crate::file_lock::MaintenanceGuard>,
     _operation: File,
+    _execution: File,
     _limiter: Arc<dyn StorageLimiter>,
 }
 
@@ -961,6 +964,16 @@ impl StateBackupManager {
         let Some(maintenance) = maintenance else {
             return Ok(None);
         };
+        let execution = crate::file_lock::FileLock::for_database(
+            &graph.database_path,
+            crate::file_lock::LockKind::Execution,
+        )?
+        .try_exclusive()
+        .await?;
+        budget.check()?;
+        let Some(execution) = execution else {
+            return Ok(None);
+        };
         let operation = crate::file_lock::FileLock::for_database(
             &graph.database_path,
             crate::file_lock::LockKind::Operations,
@@ -973,6 +986,7 @@ impl StateBackupManager {
         let lifetime = Arc::new(BackupLifetime {
             _maintenance: maintenance,
             _operation: operation,
+            _execution: execution,
             _limiter: limiter,
         });
         budget.retain_lifetime(Arc::clone(&lifetime) as Arc<dyn Send + Sync>)?;
@@ -982,8 +996,9 @@ impl StateBackupManager {
             .lock()
             .map_err(|_| ClawError::Execution("backup test pause poisoned".to_string()))?
             .clone();
-        #[cfg(test)]
         let runtime = tokio::runtime::Handle::current();
+        #[cfg(test)]
+        let pause_runtime = runtime.clone();
         let worker_memory = Arc::clone(&memory);
         let worker_graph = Arc::clone(&graph);
         let publication_state = Arc::clone(&published);
@@ -1032,7 +1047,7 @@ impl StateBackupManager {
                     #[cfg(test)]
                     if let Some(pause) = pause {
                         pause.reached.notify_one();
-                        runtime.block_on(async {
+                        pause_runtime.block_on(async {
                             loop {
                                 pause_budget.check()?;
                                 if tokio::time::timeout(Duration::from_millis(20), pause.release.notified()).await.is_ok() {
@@ -1045,7 +1060,7 @@ impl StateBackupManager {
                 },
                 |budget| publish_pair(
                     &id, &memory_database, &graph_database, &memory_dir, &graph_dir,
-                    &memory_temp, &graph_temp, limits, budget, &published,
+                    &memory_temp, &graph_temp, limits, budget, &published, &runtime,
                     #[cfg(test)]
                     worker_memory.pair_cancel_after_publish.load(Ordering::Acquire),
                 ),
@@ -1189,6 +1204,19 @@ impl StateBackupManager {
                 ));
             }
         }
+        let mut media_connection =
+            open_snapshot_connection_guarded(&selected.graph_database, true, Arc::clone(&lifetime))
+                .await?;
+        let media_inventory = crate::media::file_inventory(&mut media_connection).await;
+        media_connection
+            .close()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        if media_inventory? != selected.media {
+            return Err(ClawError::Serialization(
+                "graph snapshot and media manifest differ".into(),
+            ));
+        }
         let graph_identity = canonical_database_path(&graph.database_path)?;
         let graph_identity = graph_identity
             .to_str()
@@ -1206,12 +1234,22 @@ impl StateBackupManager {
             .checked_add(selected.graph_manifest.size_bytes)
             .and_then(|size| size.checked_add(2 * 256 * 1024))
             .ok_or_else(|| ClawError::ResourceLimit("restore reservation overflow".to_string()))?;
-        let mut reservation = limiter
-            .reserve(&[StorageDemand {
-                class: StorageClass::BackupsAndTemporary,
-                bytes: restore_bytes,
-            }])
-            .await?;
+        let media_bytes = selected
+            .media
+            .iter()
+            .try_fold(0_u64, |sum, reference| sum.checked_add(reference.length))
+            .ok_or_else(|| ClawError::ResourceLimit("restore media length overflow".into()))?;
+        let mut demands = vec![StorageDemand {
+            class: StorageClass::BackupsAndTemporary,
+            bytes: restore_bytes,
+        }];
+        if media_bytes != 0 {
+            demands.push(StorageDemand {
+                class: StorageClass::MediaFiles,
+                bytes: media_bytes,
+            });
+        }
+        let mut reservation = limiter.reserve(&demands).await?;
         let report =
             tokio::task::spawn_blocking(move || -> Result<PairedRestoreReport, ClawError> {
                 let _guards = (memory_guard, graph_guard, maintenance, operation);
@@ -1223,6 +1261,7 @@ impl StateBackupManager {
                     &selected.graph_manifest_path,
                     &selected.graph_manifest,
                 )?;
+                restore_media_files(&graph.database_path, &selected)?;
                 let memory_report = memory
                     .restore_selected(&selected.memory_manifest, &selected.memory_database)?;
                 let graph_report =
@@ -1236,11 +1275,9 @@ impl StateBackupManager {
             .await
             .map_err(|error| ClawError::Io(format!("paired restore worker failed: {error}")))
             .and_then(|result| result);
-        let finished = if report.is_ok() {
-            claw_api::storage_budget::commit_storage_reservation(reservation.as_mut()).await
-        } else {
-            reservation.release().await
-        };
+        // A failed restore may already have published media or quarantined database files.
+        let finished =
+            claw_api::storage_budget::commit_storage_reservation(reservation.as_mut()).await;
         match (report, finished) {
             (Ok(report), Ok(())) => Ok(Some(report)),
             (Err(error), Ok(())) => Err(error),
@@ -1355,7 +1392,27 @@ impl StateBackupManager {
                     && pair.memory_sha256 == manifest.sha256)
                     || (pair.graph_manifest == manifest_path
                         && pair.graph_sha256 == manifest.sha256);
-                if pair.schema_version != 1 || !member_matches {
+                if !matches!(pair.schema_version, 1 | 2) || !member_matches {
+                    continue;
+                }
+                if pair.id.len() > 128
+                    || pair.id.is_empty()
+                    || !pair
+                        .id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                {
+                    continue;
+                }
+                let Some(directory) = pair_path.parent() else {
+                    continue;
+                };
+                if verify_snapshot_media(
+                    &directory.join(format!("state-{}.media", pair.id)),
+                    &pair.media,
+                )
+                .is_err()
+                {
                     continue;
                 }
             }
@@ -1482,6 +1539,8 @@ struct SelectedPair {
     graph_manifest: BackupManifest,
     memory_database: PathBuf,
     graph_database: PathBuf,
+    media: Vec<claw_api::media::MediaRef>,
+    media_directory: PathBuf,
 }
 
 fn backup_busy() -> ClawError {
@@ -1532,7 +1591,6 @@ fn next_pair_id(
     Ok(format!("{generation:020}-{}", uuid::Uuid::new_v4()))
 }
 
-#[cfg(test)]
 async fn open_snapshot_connection(
     path: &Path,
     read_only: bool,
@@ -1648,6 +1706,7 @@ fn publish_pair(
     limits: claw_api::budget::StorageLimits,
     budget: &crate::sqlite_backup::IoBudget,
     published: &AtomicBool,
+    runtime: &tokio::runtime::Handle,
     #[cfg(test)] cancel_after_publish: bool,
 ) -> Result<PairedBackupReport, ClawError> {
     let pair_path = graph_dir.join(format!("state-pair-{id}.pair.json"));
@@ -1705,8 +1764,58 @@ fn publish_pair(
     }
     let (memory_manifest, memory_snapshot, memory_manifest_path) = &manifests[0];
     let (graph_manifest, graph_snapshot, graph_manifest_path) = &manifests[1];
+    let media = runtime.block_on(async {
+        let mut connection = open_snapshot_connection(graph_snapshot, true).await?;
+        let inventory = crate::media::file_inventory(&mut connection).await;
+        connection
+            .close()
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+        inventory
+    })?;
+    let media_root = graph_database
+        .parent()
+        .ok_or_else(|| ClawError::Io("graph data root is unavailable".into()))?
+        .join("media");
+    let media_temp = graph_dir.join(format!(".state-{id}.media.tmp"));
+    let media_final = graph_dir.join(format!("state-{id}.media"));
+    if !media.is_empty() {
+        let total = media
+            .iter()
+            .try_fold(0_u64, |sum, reference| sum.checked_add(reference.length))
+            .ok_or_else(|| ClawError::ResourceLimit("media backup length overflow".into()))?;
+        if total > limits.graph_db_bytes / 4
+            || graph_manifest.size_bytes.saturating_add(total) > limits.graph_db_bytes
+        {
+            return Err(ClawError::ResourceLimit(
+                "graph snapshot and media exceed their joint quota".into(),
+            ));
+        }
+        budget.require_feasible(total)?;
+        fs::create_dir(&media_temp)
+            .map_err(|error| ClawError::Io(format!("create media snapshot: {error}")))?;
+        for reference in &media {
+            let source = media_root.join(format!("{}.bin", reference.id));
+            verify_media_file(&source, reference, Some(budget))?;
+            copy_media_file(
+                &source,
+                &media_temp.join(format!("{}.bin", reference.id)),
+                reference.length,
+                Some(budget),
+            )?;
+            verify_media_file(
+                &media_temp.join(format!("{}.bin", reference.id)),
+                reference,
+                Some(budget),
+            )?;
+        }
+        sync_directory(&media_temp)?;
+        fs::rename(&media_temp, &media_final)
+            .map_err(|error| ClawError::Io(format!("publish media snapshot: {error}")))?;
+        sync_directory(graph_dir)?;
+    }
     let pair = PairedBackupManifest {
-        schema_version: 1,
+        schema_version: 2,
         id: id.to_string(),
         created_at,
         memory_database: memory_database.to_path_buf(),
@@ -1715,6 +1824,7 @@ fn publish_pair(
         graph_manifest: graph_manifest_path.clone(),
         memory_sha256: memory_manifest.sha256.clone(),
         graph_sha256: graph_manifest.sha256.clone(),
+        media,
     };
     let temporary_pair = graph_dir.join(format!(".state-pair-{id}.pair.tmp"));
     let encoded =
@@ -1813,7 +1923,7 @@ fn select_latest_pair(
         return Ok(None);
     };
     let pair: PairedBackupManifest = read_backup_json(&pair_manifest_path)?;
-    if pair.schema_version != 1
+    if !matches!(pair.schema_version, 1 | 2)
         || pair.id.is_empty()
         || pair.id.len() > 128
         || !pair
@@ -1863,6 +1973,13 @@ fn select_latest_pair(
             ));
         }
     }
+    let media_directory = graph_dir.join(format!("state-{}.media", pair.id));
+    if pair.media.len() > 512 || (pair.schema_version == 1 && !pair.media.is_empty()) {
+        return Err(ClawError::Serialization(
+            "invalid media backup inventory".into(),
+        ));
+    }
+    verify_snapshot_media(&media_directory, &pair.media)?;
     Ok(Some(SelectedPair {
         pair_manifest_path,
         memory_manifest_path: pair.memory_manifest,
@@ -1871,6 +1988,8 @@ fn select_latest_pair(
         graph_manifest,
         memory_database,
         graph_database,
+        media: pair.media,
+        media_directory,
     }))
 }
 
@@ -1878,6 +1997,156 @@ fn restore_sidecars(paths: &[(PathBuf, PathBuf)]) {
     for (original, quarantine) in paths.iter().rev() {
         let _ = rename_with_retry(quarantine, original);
     }
+}
+
+fn verify_snapshot_media(
+    directory: &Path,
+    media: &[claw_api::media::MediaRef],
+) -> Result<(), ClawError> {
+    if media.is_empty() {
+        return Ok(());
+    }
+    if media.len() > 512
+        || fs::symlink_metadata(directory)
+            .map_err(|error| ClawError::Io(error.to_string()))?
+            .file_type()
+            .is_symlink()
+    {
+        return Err(ClawError::Serialization(
+            "invalid media backup directory or inventory".into(),
+        ));
+    }
+    let mut previous = None;
+    for reference in media {
+        if reference.id.len() != 32
+            || !reference.id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || previous.is_some_and(|id: &str| id >= reference.id.as_str())
+        {
+            return Err(ClawError::Serialization(
+                "invalid media backup identity or order".into(),
+            ));
+        }
+        verify_media_file(
+            &directory.join(format!("{}.bin", reference.id)),
+            reference,
+            None,
+        )?;
+        previous = Some(reference.id.as_str());
+    }
+    Ok(())
+}
+
+fn verify_media_file(
+    path: &Path,
+    reference: &claw_api::media::MediaRef,
+    budget: Option<&crate::sqlite_backup::IoBudget>,
+) -> Result<(), ClawError> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| ClawError::Io(format!("inspect snapshot media: {error}")))?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || reference.length <= 64 * 1024
+        || reference.length > 256 * 1024
+        || metadata.len() != reference.length
+    {
+        return Err(ClawError::Serialization(
+            "invalid snapshot media file".into(),
+        ));
+    }
+    let hash = match budget {
+        Some(budget) => budget.hash_file(path)?,
+        None => hash_file(path)?,
+    };
+    if hash != reference.sha256 {
+        return Err(ClawError::Serialization(
+            "snapshot media checksum differs".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn copy_media_file(
+    source: &Path,
+    destination: &Path,
+    length: u64,
+    budget: Option<&crate::sqlite_backup::IoBudget>,
+) -> Result<(), ClawError> {
+    let mut source = File::open(source)
+        .map_err(|error| ClawError::Io(format!("open snapshot media: {error}")))?;
+    let mut destination = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|error| ClawError::Io(format!("create snapshot media copy: {error}")))?;
+    let mut remaining = length;
+    let mut buffer = [0_u8; 4096];
+    while remaining != 0 {
+        let amount = remaining.min(buffer.len() as u64) as usize;
+        if let Some(budget) = budget {
+            budget.read(amount as u64)?;
+        }
+        source
+            .read_exact(&mut buffer[..amount])
+            .map_err(|error| ClawError::Io(format!("read snapshot media: {error}")))?;
+        if let Some(budget) = budget {
+            budget.write(amount as u64)?;
+        }
+        destination
+            .write_all(&buffer[..amount])
+            .map_err(|error| ClawError::Io(format!("copy snapshot media: {error}")))?;
+        remaining -= amount as u64;
+    }
+    destination
+        .sync_all()
+        .map_err(|error| ClawError::Io(format!("sync snapshot media copy: {error}")))
+}
+
+fn restore_media_files(graph: &Path, selected: &SelectedPair) -> Result<(), ClawError> {
+    if selected.media.is_empty() {
+        return Ok(());
+    }
+    let root = graph
+        .parent()
+        .ok_or_else(|| ClawError::Io("graph data root is unavailable".into()))?
+        .join("media");
+    fs::create_dir_all(&root)
+        .map_err(|error| ClawError::Io(format!("create restored media directory: {error}")))?;
+    if fs::symlink_metadata(&root)
+        .map_err(|error| ClawError::Io(error.to_string()))?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(ClawError::Config(
+            "restored media root must not be a symlink".into(),
+        ));
+    }
+    for reference in &selected.media {
+        let name = format!("{}.bin", reference.id);
+        let destination = root.join(&name);
+        if verify_media_file(&destination, reference, None).is_ok() {
+            continue;
+        }
+        let temporary = root.join(format!(".{}.restore.tmp", reference.id));
+        copy_media_file(
+            &selected.media_directory.join(&name),
+            &temporary,
+            reference.length,
+            None,
+        )?;
+        verify_media_file(&temporary, reference, None)?;
+        if destination
+            .try_exists()
+            .map_err(|error| ClawError::Io(error.to_string()))?
+        {
+            let preimage = root.join(format!(".{}.{}.preimage", reference.id, backup_id()));
+            fs::rename(&destination, preimage)
+                .map_err(|error| ClawError::Io(format!("preserve prior media: {error}")))?;
+        }
+        fs::rename(temporary, destination)
+            .map_err(|error| ClawError::Io(format!("activate restored media: {error}")))?;
+        sync_directory(&root)?;
+    }
+    Ok(())
 }
 
 fn backup_id() -> String {
@@ -2158,13 +2427,16 @@ mod tests {
             calls: provider_calls,
         });
         let factory_provider = Arc::clone(&provider);
-        let controller = Arc::new(crate::RuntimeController::new(
-            config.workspace.root.join("config.toml"),
-            config.clone(),
-            provider,
-            services.runtime_bindings(),
-            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-        ));
+        let controller = Arc::new(
+            crate::RuntimeController::new(
+                config.workspace.root.join("config.toml"),
+                config.clone(),
+                provider,
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+            )
+            .unwrap(),
+        );
         let facade = crate::RuntimeFacade::new(controller, Arc::clone(&services));
         facade.initialize().await.unwrap();
         (services, facade)
@@ -2175,6 +2447,7 @@ mod tests {
         request_id: &str,
     ) -> claw_api::CommandRequest {
         claw_api::CommandRequest {
+            skill_invocations: None,
             thread_id: "acceptance-thread".into(),
             request_id: request_id.into(),
             user_message: format!("execute {request_id}"),
@@ -2194,6 +2467,46 @@ mod tests {
         connection.close().await.unwrap();
     }
 
+    async fn kill_test_child_at_boundary(
+        mut child: tokio::process::Child,
+        prefix: &str,
+        expected: &serde_json::Value,
+    ) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let ready = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mut line = String::new();
+                if output
+                    .read_line(&mut line)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    == 0
+                {
+                    return Err("child exited before the backup boundary".to_string());
+                }
+                if let Some((_, frame)) = line.trim().split_once(prefix) {
+                    let frame: serde_json::Value =
+                        serde_json::from_str(frame).map_err(|error| error.to_string())?;
+                    return if &frame == expected {
+                        Ok(())
+                    } else {
+                        Err(format!("unexpected child boundary: {frame}"))
+                    };
+                }
+            }
+        })
+        .await;
+        // Reap our child before any assertion, including a failed handshake.
+        let killed = child.start_kill();
+        let exited = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+        killed.unwrap();
+        let exited = exited.expect("killed child must be reaped").unwrap();
+        ready.expect("child backup boundary timed out").unwrap();
+        assert!(!exited.success(), "the parent must kill the open work");
+    }
+
     fn restore_test_manifest(snapshot: &Path) -> BackupManifest {
         BackupManifest {
             version: BACKUP_MANIFEST_VERSION,
@@ -2208,6 +2521,8 @@ mod tests {
     #[tokio::test]
     async fn restore_quarantines_hot_journal_before_activation() {
         const CHILD_DATABASE: &str = "CLAW_TEST_HOT_JOURNAL_DATABASE";
+        const CHILD_NONCE: &str = "CLAW_TEST_HOT_JOURNAL_NONCE";
+        const READY: &str = "claw-hot-journal-ready:";
         if let Some(path) = std::env::var_os(CHILD_DATABASE) {
             let path = PathBuf::from(path).canonicalize().unwrap();
             let temp_root = std::env::temp_dir().canonicalize().unwrap();
@@ -2238,9 +2553,20 @@ mod tests {
                     .await
                     .unwrap();
             }
-            // End the isolated child without closing its SQLite connection.
-            // The operating system releases its locks as on an abrupt exit.
-            std::process::exit(0);
+            use std::io::Write;
+            println!(
+                "{READY}{}",
+                serde_json::json!({
+                    "nonce":std::env::var(CHILD_NONCE).unwrap(),
+                    "database":path,
+                    "boundary":"uncommitted-journal",
+                })
+            );
+            std::io::stdout().flush().unwrap();
+            // Keep the actual transaction open until the owning parent kills us.
+            let mut release = String::new();
+            std::io::stdin().read_line(&mut release).unwrap();
+            return;
         }
 
         let root = tempfile::Builder::new()
@@ -2278,14 +2604,26 @@ mod tests {
             .unwrap();
         connection.close().await.unwrap();
         let committed = fs::read(&live).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        use std::process::Stdio;
+
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let expected = serde_json::json!({
+            "nonce":nonce,
+            "database":live.canonicalize().unwrap(),
+            "boundary":"uncommitted-journal",
+        });
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
             .arg("backup::tests::restore_quarantines_hot_journal_before_activation")
             .arg("--nocapture")
             .env(CHILD_DATABASE, &live)
-            .status()
+            .env(CHILD_NONCE, &nonce)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
             .unwrap();
-        assert!(status.success());
+        kill_test_child_at_boundary(child, READY, &expected).await;
         let journal = PathBuf::from(format!("{}-journal", live.display()));
         let journal_bytes = fs::read(&journal).unwrap();
         assert!(journal_bytes.starts_with(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]));
@@ -2328,17 +2666,25 @@ mod tests {
             .unwrap();
         let quarantined_journal = PathBuf::from(format!("{}.corrupt-{id}", journal.display()));
         assert_eq!(fs::read(quarantined_journal).unwrap(), journal_bytes);
-        let mut restored =
-            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&live))
-                .await
-                .unwrap();
-        let (snapshot_rows,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM records WHERE value='snapshot'")
+        for _ in 0..2 {
+            let mut restored =
+                SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&live))
+                    .await
+                    .unwrap();
+            let (integrity,): (String,) = sqlx::query_as("PRAGMA quick_check")
                 .fetch_one(&mut restored)
                 .await
                 .unwrap();
-        assert_eq!(snapshot_rows, 128);
-        restored.close().await.unwrap();
+            assert_eq!(integrity, "ok");
+            let (snapshot_rows,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM records WHERE value='snapshot'")
+                    .fetch_one(&mut restored)
+                    .await
+                    .unwrap();
+            assert_eq!(snapshot_rows, 128);
+            restored.close().await.unwrap();
+        }
+        println!("hot_journal_process_death={expected}");
     }
 
     #[test]
@@ -2483,6 +2829,83 @@ mod tests {
 
     #[tokio::test]
     async fn paired_backup_blocks_interleaved_request_and_preserves_business_state() {
+        const CHILD_ROOT: &str = "CLAW_TEST_PAIRED_BACKUP_ROOT";
+        const CHILD_NONCE: &str = "CLAW_TEST_PAIRED_BACKUP_NONCE";
+        const READY: &str = "claw-paired-backup-ready:";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = PathBuf::from(root).canonicalize().unwrap();
+            assert!(root.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+            assert!(
+                root.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".tmp")
+            );
+            let data_root = root.join("runtime").canonicalize().unwrap();
+            assert!(!root.join(".claw-storage-ledger.json").exists());
+            let memory_path = root.join("memory.sqlite3");
+            let graph_path = data_root.join("graph-checkpoints.db");
+            let memory_dir = data_root.join("memory-backups");
+            let graph_dir = data_root.join("backups");
+            let memory = Arc::new(StateBackupManager::new(
+                memory_path.clone(),
+                memory_dir.clone(),
+                3,
+            ));
+            let graph = Arc::new(StateBackupManager::new(
+                graph_path.clone(),
+                graph_dir.clone(),
+                3,
+            ));
+            let selected = select_latest_pair(&memory, &graph).unwrap().unwrap();
+            let confirmed = snapshot_business_state(&memory_path, &graph_path, "confirmed").await;
+            let uncertain = snapshot_business_state(&memory_path, &graph_path, "uncertain").await;
+            let limits = claw_api::budget::StorageLimits::default();
+            let storage = crate::storage_budget::StorageBudget::new(
+                &data_root,
+                &memory_path,
+                &graph_path,
+                &memory_dir,
+                &graph_dir,
+                &root.join("logs"),
+                limits,
+            )
+            .unwrap();
+            let before = storage.status().await.unwrap().reservation_records.unwrap();
+            assert_eq!(before.ordinary_reservations, 0);
+            let pause = crate::sqlite_backup::TestIoPause::new();
+            *memory.pair_io_pause.lock().unwrap() = Some(Arc::clone(&pause));
+            let _worker = tokio::spawn(StateBackupManager::create_pair(
+                memory,
+                graph,
+                limits,
+                storage.clone(),
+            ));
+            tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
+                .await
+                .expect("child must reach the actual SQLite backup read");
+            let counts = storage.status().await.unwrap().reservation_records.unwrap();
+            use std::io::Write;
+            println!(
+                "{READY}{}",
+                serde_json::json!({
+                    "nonce":std::env::var(CHILD_NONCE).unwrap(),
+                    "root":root,
+                    "data_root":data_root,
+                    "ordinary_reservations":counts.ordinary_reservations,
+                    "boundary":"paired-backup-read",
+                    "manifest":selected.pair_manifest_path,
+                    "manifest_sha256":hash_file(&selected.pair_manifest_path).unwrap(),
+                    "run_id":confirmed.run_id,
+                    "uncertain_run_id":uncertain.run_id,
+                    "action_id":uncertain.action.action_id,
+                })
+            );
+            std::io::stdout().flush().unwrap();
+            let mut release = String::new();
+            std::io::stdin().read_line(&mut release).unwrap();
+            return;
+        }
         let root = AcceptanceRoot(Some(tempfile::tempdir().unwrap()));
         let root_path = root.0.as_ref().unwrap().path();
         let mut config = claw_config::Config::default();
@@ -2537,6 +2960,12 @@ mod tests {
             fs::canonicalize(&graph_dir).unwrap(),
             3,
         ));
+        let data_root = services.data_root().to_path_buf();
+        assert_eq!(
+            data_root,
+            config.workspace.memory_dir.canonicalize().unwrap()
+        );
+        assert!(!root_path.join(".claw-storage-ledger.json").exists());
         let limiter = services.storage_limiter();
 
         let accepted = facade
@@ -2793,6 +3222,51 @@ mod tests {
                 preserve_fixture_file(root_path, &path, &destination);
             }
         }
+        use std::process::Stdio;
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let expected = serde_json::json!({
+            "nonce":nonce,
+            "root":root_path.canonicalize().unwrap(),
+            "data_root":data_root,
+            "ordinary_reservations":1,
+            "boundary":"paired-backup-read",
+            "manifest":pair.manifest.canonicalize().unwrap(),
+            "manifest_sha256":hash_file(&pair.manifest).unwrap(),
+            "run_id":accepted.run_id,
+            "uncertain_run_id":uncertain_accepted.run_id,
+            "action_id":pending.action_id,
+        });
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backup::tests::paired_backup_blocks_interleaved_request_and_preserves_business_state",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, root_path)
+            .env(CHILD_NONCE, &nonce)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        kill_test_child_at_boundary(child, READY, &expected).await;
+        assert!(!root_path.join(".claw-storage-ledger.json").exists());
+        let ledger: serde_json::Value =
+            serde_json::from_slice(&fs::read(data_root.join(".claw-storage-ledger.json")).unwrap())
+                .unwrap();
+        assert_eq!(ledger["reservations"].as_object().unwrap().len(), 1);
+        assert_eq!(
+            select_latest_pair(&memory, &graph)
+                .unwrap()
+                .unwrap()
+                .pair_manifest_path,
+            pair.manifest
+        );
+        assert_eq!(
+            hash_file(&pair.manifest).unwrap(),
+            expected["manifest_sha256"].as_str().unwrap()
+        );
+        println!("paired_backup_process_death={expected}");
         let preserved = root_path.join("preserved-live");
         fs::create_dir(&preserved).unwrap();
         for path in [&config.memory.path, &graph_path] {
@@ -2845,6 +3319,8 @@ mod tests {
             assert_eq!(before.action.phase, after.action.phase);
         }
         let calls_before_recovery = provider_calls.load(Ordering::SeqCst);
+        // A replacement process cannot inherit the old writer's limiter lock.
+        drop(limiter);
         let (recovered, recovered_facade) = acceptance_runtime(
             &config,
             Arc::clone(&provider_calls),
@@ -2879,6 +3355,8 @@ mod tests {
                 &crate::AgentToolProfile::all(),
                 &[],
                 None,
+                None,
+                None,
                 &replay_budget.checkpoint().unwrap(),
                 replay_budget.clone(),
                 replay_budget
@@ -2890,18 +3368,55 @@ mod tests {
         assert!(
             matches!(replay, crate::RequestStart::Existing(ref record) if record.run_id == accepted.run_id)
         );
-        let outcome = recovered_facade.resume_tool(pending.run_id, true).await;
+        let outcome = recovered_facade
+            .resume(&uncertain_accepted.run_id, true)
+            .await;
         assert!(
-            matches!(
-                &outcome,
-                crate::GraphOutcome::Interrupted(crate::Interrupt::UncertainSideEffect { .. })
-            ),
-            "unexpected uncertain recovery outcome: {outcome:?}"
+            outcome.is_err(),
+            "uncertain recovery must be refused: {outcome:?}"
         );
+        let diagnostics = recovered_facade
+            .run_diagnostics(&uncertain_accepted.run_id, None)
+            .await
+            .unwrap();
+        let action = diagnostics
+            .actions
+            .iter()
+            .find(|action| action.run_id == pending.run_id)
+            .unwrap();
+        assert_eq!(action.action_id, pending.action_id);
+        assert_eq!(action.action_phase, Some(crate::ToolActionPhase::Uncertain));
         assert_eq!(uncertain_calls.load(Ordering::SeqCst), 1);
         assert_eq!(confirmed_calls.load(Ordering::SeqCst), 1);
         assert_eq!(provider_calls.load(Ordering::SeqCst), calls_before_recovery);
         recovered_facade.shutdown().await.unwrap();
+        let first_storage = recovered.storage_status().await.unwrap();
+        drop(recovered_facade);
+        drop(recovered);
+        let (second, second_facade) = acceptance_runtime(
+            &config,
+            Arc::clone(&provider_calls),
+            Arc::clone(&confirmed),
+            Arc::clone(&uncertain),
+        )
+        .await;
+        assert!(second.reconciliation_required());
+        second_facade.shutdown().await.unwrap();
+        let second_storage = second.storage_status().await.unwrap();
+        println!(
+            "paired_backup_storage_recovery={}",
+            serde_json::json!({"first":first_storage,"second":second_storage})
+        );
+        assert_eq!(provider_calls.load(Ordering::SeqCst), calls_before_recovery);
+        assert_eq!(confirmed_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(uncertain_calls.load(Ordering::SeqCst), 1);
+        for storage in [first_storage, second_storage] {
+            assert_eq!(
+                storage.reservation_records.unwrap().ordinary_reservations,
+                0,
+                "abandoned local backup work must settle after exclusive recovery"
+            );
+        }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancellation_retains_worker_locks_and_preserves_a_published_pair() {
@@ -3317,6 +3832,12 @@ mod tests {
         fs::create_dir_all(&graph_dir).unwrap();
         let memory_dir = fs::canonicalize(memory_dir).unwrap();
         let graph_dir = fs::canonicalize(graph_dir).unwrap();
+        let media_id = "0123456789abcdef0123456789abcdef";
+        let media_bytes = vec![42_u8; 80 * 1024];
+        let media_sha256 = format!("{:x}", Sha256::digest(&media_bytes));
+        fs::create_dir(root.path().join("media")).unwrap();
+        let media_path = root.path().join("media").join(format!("{media_id}.bin"));
+        fs::write(&media_path, &media_bytes).unwrap();
         for path in [&memory_path, &graph_path] {
             let mut connection = SqliteConnection::connect_with(
                 &SqliteConnectOptions::new()
@@ -3337,6 +3858,17 @@ mod tests {
                 .execute(&mut connection)
                 .await
                 .unwrap();
+            if path == &graph_path {
+                sqlx::query("CREATE TABLE media_objects (id TEXT PRIMARY KEY, mime_type TEXT, length INTEGER, sha256 TEXT, inline_data BLOB)")
+                    .execute(&mut connection).await.unwrap();
+                sqlx::query("INSERT INTO media_objects VALUES (?, 'image/png', ?, ?, NULL)")
+                    .bind(media_id)
+                    .bind(media_bytes.len() as i64)
+                    .bind(&media_sha256)
+                    .execute(&mut connection)
+                    .await
+                    .unwrap();
+            }
             connection.close().await.unwrap();
         }
         let memory = Arc::new(StateBackupManager::new(memory_path.clone(), memory_dir, 3));
@@ -3383,6 +3915,21 @@ mod tests {
         assert!(pair.manifest.exists());
         assert!(pair.memory.database.exists());
         assert!(pair.graph.database.exists());
+        let pair_manifest: PairedBackupManifest = read_backup_json(&pair.manifest).unwrap();
+        assert_eq!(pair_manifest.schema_version, 2);
+        assert_eq!(pair_manifest.media.len(), 1);
+        let media_copy = pair
+            .manifest
+            .parent()
+            .unwrap()
+            .join(format!("state-{}.media/{media_id}.bin", pair_manifest.id));
+        assert_eq!(fs::read(&media_copy).unwrap(), media_bytes);
+        fs::write(&media_path, b"damaged live media").unwrap();
+        assert_eq!(
+            fs::read(&media_copy).unwrap(),
+            media_bytes,
+            "backup must be an independent copy"
+        );
         for path in [&memory_path, &graph_path] {
             let mut connection = open_snapshot_connection(path, false).await.unwrap();
             sqlx::query("UPDATE records SET value = 'after'")
@@ -3391,6 +3938,99 @@ mod tests {
                 .unwrap();
             connection.close().await.unwrap();
         }
+        let live_hashes = [
+            hash_file(&memory_path).unwrap(),
+            hash_file(&graph_path).unwrap(),
+        ];
+        let live_media = fs::read(&media_path).unwrap();
+        let assert_unchanged = || {
+            assert_eq!(
+                [
+                    hash_file(&memory_path).unwrap(),
+                    hash_file(&graph_path).unwrap()
+                ],
+                live_hashes,
+                "failed restore changed a live database"
+            );
+            assert_eq!(
+                fs::read(&media_path).unwrap(),
+                live_media,
+                "failed restore changed live media"
+            );
+            memory.check_recovery_reviews().unwrap();
+            graph.check_recovery_reviews().unwrap();
+        };
+        let mut changed_media = media_bytes.clone();
+        changed_media[0] ^= 1;
+        for (damaged, expected) in [
+            (
+                b"damaged backup media".as_slice(),
+                "invalid snapshot media file",
+            ),
+            (changed_media.as_slice(), "snapshot media checksum differs"),
+        ] {
+            fs::write(&media_copy, damaged).unwrap();
+            let error = StateBackupManager::restore_latest_pair(
+                memory.clone(),
+                graph.clone(),
+                limiter.clone(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, ClawError::Serialization(ref reason) if reason == expected),
+                "{error}"
+            );
+            assert_unchanged();
+        }
+        fs::remove_file(&media_copy).unwrap();
+        let error =
+            StateBackupManager::restore_latest_pair(memory.clone(), graph.clone(), limiter.clone())
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(error, ClawError::Io(ref reason) if reason.starts_with("inspect snapshot media:")),
+            "{error}"
+        );
+        assert_unchanged();
+        fs::write(&media_copy, &media_bytes).unwrap();
+        let manifest_bytes = fs::read(&pair.manifest).unwrap();
+        for scenario in [
+            "omitted media",
+            "changed MIME",
+            "changed checksum",
+            "legacy omitted media",
+        ] {
+            let mut invalid = pair_manifest.clone();
+            match scenario {
+                "omitted media" => invalid.media.clear(),
+                "changed MIME" => invalid.media[0].mime_type = "image/jpeg".into(),
+                "changed checksum" => {
+                    invalid.media[0].sha256 = format!("{:x}", Sha256::digest(&changed_media));
+                    fs::write(&media_copy, &changed_media).unwrap();
+                }
+                "legacy omitted media" => {
+                    invalid.schema_version = 1;
+                    invalid.media.clear();
+                }
+                _ => unreachable!(),
+            }
+            fs::write(&pair.manifest, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            let error = StateBackupManager::restore_latest_pair(
+                memory.clone(),
+                graph.clone(),
+                limiter.clone(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, ClawError::Serialization(ref reason) if reason == "graph snapshot and media manifest differ"),
+                "{scenario}: {error}"
+            );
+            assert_unchanged();
+            fs::write(&media_copy, &media_bytes).unwrap();
+        }
+        fs::write(&pair.manifest, manifest_bytes).unwrap();
         let restored = StateBackupManager::restore_latest_pair(
             Arc::clone(&memory),
             Arc::clone(&graph),
@@ -3402,6 +4042,16 @@ mod tests {
         assert_eq!(restored.manifest, pair.manifest);
         assert_eq!(restored.memory.restored_from, pair.memory.database);
         assert_eq!(restored.graph.restored_from, pair.graph.database);
+        assert_eq!(fs::read(&media_path).unwrap(), media_bytes);
+        assert!(
+            fs::read_dir(media_path.parent().unwrap())
+                .unwrap()
+                .any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".preimage"))
+        );
         assert!(memory.check_recovery_reviews().is_err());
         assert!(graph.check_recovery_reviews().is_err());
         for path in [&memory_path, &graph_path] {
@@ -3515,13 +4165,15 @@ mod tests {
         let checkpoint = CheckpointManager::new(&url).await.unwrap();
         checkpoint
             .save(&AgentCheckpoint {
+                tool_call: None,
+                skill_invocations: None,
                 version: AGENT_CHECKPOINT_VERSION,
                 trace_id: "recover-me".to_string(),
                 user_message: "hello".to_string(),
                 input_parts: Vec::new(),
                 messages: vec![Message {
                     role: Role::User,
-                    content: "hello".to_string(),
+                    content: "hello".to_string().into(),
                     name: None,
                     tool_call_id: None,
                     tool_calls: None,

@@ -8,23 +8,18 @@ use crate::intelligence::{AdaptiveCompressionPolicy, ModelCapabilities};
 impl Agent {
     /// Maybe compress the conversation context if compressor is configured.
     ///
-    /// Respects pinned messages: the compressor operates on the full message
-    /// list, but `replace_messages` preserves any messages that were pinned
-    /// before compression. After replacement, pinned status is reset, so the
-    /// caller should re-pin if needed (this is handled by `recall_memories`
-    /// being called before each iteration).
+    /// Preserves the original pinned messages and their identity while replacing ordinary context.
     pub fn maybe_compress(&mut self) -> bool {
         let mut changed = false;
         if let Some(compressor) = &self.compressor {
             let messages = self.context.messages();
             let compressed = compressor.compress(&messages);
-            if compressed.len() < messages.len() {
+            if self.context.replace_compressed_messages(compressed) {
                 info!(
                     "Compressing context: {} -> {} messages",
                     messages.len(),
-                    compressed.len()
+                    self.context.len()
                 );
-                self.context.replace_messages(compressed);
                 changed = true;
             }
         } else {
@@ -41,13 +36,12 @@ impl Agent {
                 let messages = self.context.messages();
                 let compressed =
                     claw_memory::compression::Compressor::new(policy.config).compress(&messages);
-                if compressed.len() < messages.len() {
+                if self.context.replace_compressed_messages(compressed) {
                     info!(
                         "Adaptive compression: {} -> {} messages",
                         messages.len(),
-                        compressed.len()
+                        self.context.len()
                     );
-                    self.context.replace_messages(compressed);
                     changed = true;
                 }
             }

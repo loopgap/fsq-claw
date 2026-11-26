@@ -1,6 +1,5 @@
 //! Shared runtime assembly for all presentation layers.
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,10 +7,9 @@ use std::sync::RwLock;
 #[cfg(feature = "robot")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use claw_api::{
-    Action, ActionKind, ExecutionRequest, ExecutionResult, ExecutionState, Memory, SkillTemplate,
-    Tool,
-};
+#[cfg(feature = "robot")]
+use claw_api::{Action, ActionKind};
+use claw_api::{Memory, SkillTemplate, Tool};
 use claw_config::Config;
 #[cfg(feature = "robot")]
 use claw_device_bridge::RobotError;
@@ -29,10 +27,10 @@ use crate::file_lock::{FileLock, LockKind, MaintenanceGate};
 use crate::logging::{RuntimeLogEntry, RuntimeLogManager, RuntimeLogStatus};
 use crate::session::SessionManager;
 use crate::storage_budget::StorageBudget;
-pub use crate::storage_budget::StorageStatus;
+pub use crate::storage_budget::{StorageRecordCounts, StorageStatus};
 use crate::{
-    Agent, CheckpointManager, ExecutionKernel, GraphRunner, RuntimeProfile, SopEngine,
-    SopSequenceOutcome, SopStepOutcome, SqliteCheckpointStore, StateBackupManager,
+    Agent, CheckpointManager, ExecutionKernel, GraphRunner, RuntimeProfile, SqliteCheckpointStore,
+    StateBackupManager,
 };
 #[cfg(feature = "robot")]
 use crate::{GraphCommand, GraphOutcome, RobotBrain, RobotRuntime};
@@ -85,6 +83,7 @@ pub struct MaintenanceReport {
     pub probes_attempted: u64,
     pub busy: bool,
     pub deferred: bool,
+    pub media: crate::media::MediaGcReport,
 }
 
 /// File-only diagnostics available even when the runtime cannot open its stores.
@@ -114,6 +113,7 @@ struct SafetyStopIdentity {
 pub struct RuntimeServices {
     pub kernel: Arc<ExecutionKernel>,
     pub graph_runner: Arc<GraphRunner>,
+    pub(crate) skill_run_wiring: Arc<crate::skill_run::Wiring>,
     checkpoint_manager: Arc<CheckpointManager>,
     checkpoint_store: Arc<SqliteCheckpointStore>,
     backup_manager: Arc<StateBackupManager>,
@@ -125,6 +125,7 @@ pub struct RuntimeServices {
     logs: Arc<RuntimeLogManager>,
     data_root: PathBuf,
     storage: Arc<StorageBudget>,
+    media: Arc<crate::media::MediaStore>,
     maintenance: MaintenanceGate,
     retention_settings: RwLock<(u32, usize)>,
     reconciliation_required: bool,
@@ -141,10 +142,6 @@ pub struct RuntimeServices {
     /// every fresh request claim; skill model calls read it to detect that a
     /// newer request claimed the thread before their result is consumed.
     task_version_clock: Arc<crate::TaskVersionClock>,
-    /// Runtime-owned skill sequence engine. Sequences are host-provisioned
-    /// TOML definitions; the lock also serializes sequence runs so two
-    /// sequences never interleave their device steps.
-    sop: Mutex<SopEngine>,
     shutdown_result: Mutex<Option<Result<(), String>>>,
     shutdown_gate: Mutex<()>,
     #[cfg(feature = "robot")]
@@ -297,6 +294,29 @@ impl RuntimeServices {
         socket: PathBuf,
         agent_socket: PathBuf,
     ) -> Result<Self, RuntimeServiceError> {
+        Self::start_with_microduck_motion_and_tools(
+            config,
+            profile,
+            socket,
+            agent_socket,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// Assemble Microduck with additional host-selected tools through the same registry.
+    /// Additional tools retain extension provenance and cannot claim the builtin safety lane.
+    ///
+    /// # Errors
+    /// Returns the same validation and registration errors as `start_with_microduck_motion`.
+    #[cfg(all(feature = "robot", unix))]
+    pub async fn start_with_microduck_motion_and_tools(
+        config: &Config,
+        profile: RuntimeProfile,
+        socket: PathBuf,
+        agent_socket: PathBuf,
+        tools: Vec<Arc<dyn claw_api::Tool>>,
+    ) -> Result<Self, RuntimeServiceError> {
         let socket = Self::prepare_microduck_socket(config, &socket)?;
         let agent_socket = Self::prepare_microduck_socket(config, &agent_socket)?;
         if agent_socket == socket {
@@ -304,14 +324,7 @@ impl RuntimeServices {
                 "Microduck agent socket must be distinct from the robot.health socket".to_string(),
             ));
         }
-        Self::start_inner(
-            config,
-            profile,
-            Some(socket),
-            Some(agent_socket),
-            Vec::new(),
-        )
-        .await
+        Self::start_inner(config, profile, Some(socket), Some(agent_socket), tools).await
     }
 
     /// Validate and resolve a host-selected Microduck socket before assembly.
@@ -343,6 +356,17 @@ impl RuntimeServices {
         microduck_agent_socket: Option<PathBuf>,
         host_tools: Vec<Arc<dyn claw_api::Tool>>,
     ) -> Result<Self, RuntimeServiceError> {
+        if config
+            .workspace
+            .memory_dir
+            .join(".claw-migration-pending")
+            .try_exists()?
+        {
+            return Err(RuntimeServiceError::RecoveryRequired(
+                "offline migration candidate is incomplete; inspect its preimage and manifest"
+                    .into(),
+            ));
+        }
         config
             .runtime
             .resources
@@ -425,17 +449,18 @@ impl RuntimeServices {
             // The health tool talks to the operator socket; the motion tool
             // talks to the dedicated agent socket. One path cannot serve
             // both protocol families on the official daemon.
+            let motion = microduck_agent_socket.as_ref().map(|socket| {
+                claw_tools::robot::microduck_motion::MicroduckMotionTool::new(socket.clone())
+            });
             if let Some(socket) = &microduck_socket {
-                registry.register(crate::microduck_health::MicroduckHealthTool {
-                    socket: socket.clone(),
-                })?;
+                let mut health = crate::microduck_health::MicroduckHealthTool::new(socket.clone());
+                if let Some(resource) = motion.as_ref().and_then(Tool::physical_resource) {
+                    health.resource_id = resource.to_string();
+                }
+                registry.register(health)?;
             }
-            if let Some(agent_socket) = &microduck_agent_socket {
-                registry.register(
-                    claw_tools::robot::microduck_motion::MicroduckMotionTool::new(
-                        agent_socket.clone(),
-                    ),
-                )?;
+            if let Some(motion) = motion {
+                registry.register(motion)?;
             }
             registry
         };
@@ -465,7 +490,15 @@ impl RuntimeServices {
         let mut skills = Vec::new();
         let mut extension_diagnostics = Vec::new();
         for source in &config.extensions.skills {
-            let mut report = load_skill_templates_from_dir(&source.path);
+            let mut report = if source
+                .path
+                .extension()
+                .is_some_and(|extension| extension == "toml")
+            {
+                crate::sop::load_sop_templates(&source.path)
+            } else {
+                load_skill_templates_from_dir(&source.path)
+            };
             for template in &report.templates {
                 for tool in &template.allowed_tools {
                     if !registered_tools.iter().any(|registered| registered == tool) {
@@ -578,9 +611,10 @@ impl RuntimeServices {
         // becomes one registered tool. The kernel and graph runner are wired
         // right after they are built below.
         let mut registry = registry;
-        let _skill_run_wiring = crate::skill_run::register_skill_run_tool(
+        let skill_templates = Arc::new(skills.clone());
+        let skill_run_wiring = crate::skill_run::register_skill_run_tool(
             &mut registry,
-            Arc::new(skills.clone()),
+            Arc::clone(&skill_templates),
             Arc::new(extension_diagnostics.clone()),
         )?;
         let runtime_memory_dir = resolve_runtime_path(&config.workspace.memory_dir)?;
@@ -715,10 +749,17 @@ impl RuntimeServices {
             sqlite_memory.close().await;
             return Err(RuntimeServiceError::Session(error));
         }
-        let checkpoint_manager = match CheckpointManager::open_path_with_limits_and_limiter(
+        let graph_wal_vfs = claw_memory::sqlite_vfs::WalVfsDatabase::register(
+            &checkpoint_path,
+            claw_api::storage_budget::WalDatabase::Graph,
+            config.runtime.resources.storage.wal_per_database_hard_bytes,
+        )
+        .map_err(RuntimeServiceError::Checkpoint)?;
+        let checkpoint_manager = match CheckpointManager::open_with_managed_storage(
             &checkpoint_path,
             &config.runtime.resources.storage,
             Arc::clone(&limiter),
+            graph_wal_vfs,
         )
         .await
         {
@@ -847,16 +888,32 @@ impl RuntimeServices {
         kernel
             .set_tool_recovery_store(Arc::downgrade(&recovery_store))
             .map_err(RuntimeServiceError::Session)?;
+        let graph_runner = GraphRunner::new(Arc::clone(&kernel), checkpoint_store.clone())
+            .with_skill_templates(skill_templates);
         if let Err(error) =
-            restore_startup_quarantine(&kernel, &session_manager, &checkpoint_store).await
+            restore_startup_quarantine(&kernel, &session_manager, &checkpoint_store, &graph_runner)
+                .await
         {
             kernel.restore_global_effect_quarantine();
             tracing::error!(%error, "startup recovery scan failed; effects are isolated");
         }
-        let graph_runner = Arc::new(GraphRunner::new(
-            Arc::clone(&kernel),
-            checkpoint_store.clone(),
-        ));
+        let media = crate::media::MediaStore::open(
+            checkpoint_manager.shared_pool(),
+            checkpoint_manager.runtime_wal_vfs().ok_or_else(|| {
+                RuntimeServiceError::State("managed media VFS is unavailable".into())
+            })?,
+            storage.clone(),
+            &runtime_memory_dir,
+            backup_manager.database_path(),
+            config.runtime.resources.storage,
+        )
+        .await
+        .map_err(RuntimeServiceError::Checkpoint)?;
+        session_manager
+            .bind_media_store(&media)
+            .map_err(RuntimeServiceError::Session)?;
+        let graph_runner = Arc::new(graph_runner.with_media_store(Arc::clone(&media)));
+        skill_run_wiring.wire(&kernel, &graph_runner)?;
         session_manager
             .bind_retention(
                 Arc::clone(&graph_runner),
@@ -868,6 +925,7 @@ impl RuntimeServices {
         let services = Self {
             kernel,
             graph_runner,
+            skill_run_wiring,
             checkpoint_manager,
             checkpoint_store,
             backup_manager,
@@ -879,6 +937,7 @@ impl RuntimeServices {
             logs,
             data_root: runtime_memory_dir,
             storage,
+            media,
             maintenance,
             retention_settings: RwLock::new((
                 config.runtime.terminal_retention_days,
@@ -895,7 +954,6 @@ impl RuntimeServices {
             skills,
             extension_diagnostics,
             task_version_clock: Arc::new(crate::TaskVersionClock::default()),
-            sop: Mutex::new(SopEngine::new()),
             shutdown_result: Mutex::new(None),
             shutdown_gate: Mutex::new(()),
             #[cfg(feature = "robot")]
@@ -931,6 +989,25 @@ impl RuntimeServices {
     #[must_use]
     pub fn checkpoint_manager(&self) -> &Arc<CheckpointManager> {
         &self.checkpoint_manager
+    }
+
+    pub(crate) fn checkpoint_store(&self) -> &Arc<SqliteCheckpointStore> {
+        &self.checkpoint_store
+    }
+
+    #[cfg(test)]
+    pub(crate) fn media_store(&self) -> &Arc<crate::media::MediaStore> {
+        &self.media
+    }
+
+    pub(crate) async fn diagnostic_graph_page(
+        &self,
+        owner: &crate::GraphOwner,
+        cursor: Option<&str>,
+    ) -> Result<crate::checkpoint::OwnedGraphPage, claw_api::ClawError> {
+        self.checkpoint_store
+            .owned_graph_page(owner, cursor, self.config.runtime.resources.max_item_bytes)
+            .await
     }
 
     #[must_use]
@@ -988,6 +1065,7 @@ impl RuntimeServices {
             self.profile,
         )
         .with_workspace_root(Arc::clone(&self.workspace_root))
+        .with_media_store(Arc::clone(&self.media))
         .with_task_version_clock(Arc::clone(&self.task_version_clock));
         #[cfg(all(feature = "robot", unix))]
         let bindings = bindings.with_microduck_socket(self.microduck_socket.clone());
@@ -1038,46 +1116,6 @@ impl RuntimeServices {
     #[must_use]
     pub fn skills(&self) -> &[SkillTemplate] {
         &self.skills
-    }
-
-    /// Load skill sequence (SOP) definitions into the runtime-owned engine.
-    ///
-    /// Sequences are host-provisioned TOML documents; model output never
-    /// writes them. Loading a name that already exists overwrites it, the
-    /// same way `SopEngine::load` behaves.
-    ///
-    /// # Errors
-    ///
-    /// Returns the engine parse error untouched.
-    pub async fn load_skill_sequences(&self, toml: &str) -> claw_api::Result<()> {
-        self.sop.lock().await.load(toml)
-    }
-
-    /// Execute one registered skill sequence step by step through the kernel.
-    ///
-    /// Every step dispatches through [`ExecutionKernel::dispatch`], so policy
-    /// is re-evaluated per step, ordinary steps occupy the ordinary lane, and
-    /// an emergency-stop step rides the reserved safety lane with its single
-    /// permit (`SAFETY_ACTION_LANE_CAPACITY`). Concurrent calls serialize on
-    /// the engine lock: two sequences never interleave their device steps.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the sequence name is not loaded.
-    pub async fn dispatch_skill_sequence(
-        &self,
-        name: &str,
-    ) -> claw_api::Result<SopSequenceOutcome> {
-        let kernel = Arc::clone(&self.kernel);
-        let mut engine = self.sop.lock().await;
-        engine
-            .execute_sequence(name, move |index, step| {
-                let kernel = Arc::clone(&kernel);
-                let action = step.action.clone();
-                let arguments = step.args.clone();
-                async move { run_sequence_step(&kernel, index, &action, &arguments).await }
-            })
-            .await
     }
 
     #[must_use]
@@ -1176,6 +1214,7 @@ impl RuntimeServices {
                 probes_attempted: 0,
                 busy: true,
                 deferred: false,
+                media: crate::media::MediaGcReport::default(),
             });
         };
         let (days, maximum) = *self.retention_settings.read().map_err(|_| {
@@ -1187,6 +1226,16 @@ impl RuntimeServices {
             self.session_manager
                 .maintain_runtime_retention_guarded("runtime", days, maximum, Arc::clone(&guard))
                 .await?
+        };
+        let checkpointed = if self.reconciliation_required {
+            false
+        } else {
+            self.checkpoint_wals_guarded(Arc::clone(&guard)).await?
+        };
+        let media = if self.reconciliation_required {
+            crate::media::MediaGcReport::default()
+        } else {
+            self.media.collect(&self.session_manager).await?
         };
         let before = self.kernel.recovery_status().probes;
         let budget = claw_api::budget::TaskBudget::new(
@@ -1203,9 +1252,57 @@ impl RuntimeServices {
         Ok(MaintenanceReport {
             removed_requests: outcome.deleted,
             probes_attempted: after.probes.saturating_sub(before),
-            busy: outcome.busy,
-            deferred: outcome.deferred,
+            busy: outcome.busy || media.busy,
+            deferred: outcome.deferred || !checkpointed || media.orphan_scan_deferred,
+            media,
         })
+    }
+
+    pub(crate) async fn checkpoint_wals_guarded(
+        &self,
+        guard: Arc<crate::file_lock::MaintenanceGuard>,
+    ) -> Result<bool, claw_api::ClawError> {
+        let status = self.storage.status().await?;
+        let limits = &self.config.runtime.resources.storage;
+        let combined = status
+            .memory_wal_bytes
+            .saturating_add(status.graph_wal_bytes);
+        // Existing reservations can consume WAL headroom before file sizes reach the trigger.
+        let pressure = combined.saturating_add(status.reserved_bytes);
+        if pressure < limits.wal_soft_bytes / 2
+            && status.memory_wal_bytes < limits.wal_per_database_soft_bytes / 2
+            && status.graph_wal_bytes < limits.wal_per_database_soft_bytes / 2
+        {
+            return Ok(true);
+        }
+        self.storage.reconcile_checkpoint_capacity().await?;
+        let mut complete = true;
+        for (path, vfs, max_bytes) in [
+            (
+                self.memory_backup_manager.database_path().to_path_buf(),
+                self.sqlite_memory.runtime_wal_vfs(),
+                limits.memory_db_bytes,
+            ),
+            (
+                self.backup_manager.database_path().to_path_buf(),
+                self.checkpoint_manager.runtime_wal_vfs(),
+                limits.graph_db_bytes,
+            ),
+        ] {
+            let vfs = vfs.ok_or_else(|| {
+                claw_api::ClawError::Execution("managed checkpoint VFS is unavailable".into())
+            })?;
+            complete &= checkpoint_managed_database(
+                &path,
+                vfs,
+                max_bytes,
+                self.storage.clone(),
+                Arc::clone(&guard),
+            )
+            .await?;
+        }
+        self.storage.reconcile_checkpoint_capacity().await?;
+        Ok(complete)
     }
 
     #[cfg(feature = "robot")]
@@ -1311,7 +1408,7 @@ impl RuntimeServices {
                 )));
             }
         };
-        let output = serde_json::from_str::<serde_json::Value>(&output).map_err(|error| {
+        let output = output.structured_value().map_err(|error| {
             RobotError::Shutdown(format!(
                 "protective stop returned an invalid acknowledgement: {error}"
             ))
@@ -1523,6 +1620,55 @@ fn normalize_database_path(path: &Path) -> Result<PathBuf, RuntimeServiceError> 
     } else {
         Ok(normalized)
     }
+}
+
+async fn checkpoint_managed_database(
+    path: &Path,
+    vfs: claw_memory::sqlite_vfs::WalVfsDatabase,
+    max_bytes: u64,
+    storage: Arc<StorageBudget>,
+    guard: Arc<crate::file_lock::MaintenanceGuard>,
+) -> Result<bool, claw_api::ClawError> {
+    use sqlx::Connection;
+    let options = vfs.options(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .busy_timeout(std::time::Duration::ZERO),
+    );
+    let options = claw_memory::sqlite::with_sqlite_lifetime_guard(
+        options,
+        "__claw_checkpoint_storage",
+        storage,
+    );
+    let options = claw_memory::sqlite::with_sqlite_lifetime_guard(
+        options,
+        "__claw_checkpoint_maintenance",
+        guard,
+    );
+    let mut connection = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .map_err(|error| {
+            claw_api::ClawError::Database(format!("open maintenance checkpoint: {error}"))
+        })?;
+    let result = async {
+        claw_memory::sqlite::enforce_database_page_limit(&mut connection, max_bytes)
+            .await
+            .map_err(|error| {
+                claw_api::ClawError::Database(format!("checkpoint page limit: {error}"))
+            })?;
+        let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&mut connection)
+            .await
+            .map_err(|error| {
+                claw_api::ClawError::Database(format!("maintenance checkpoint: {error}"))
+            })?;
+        Ok(busy == 0)
+    }
+    .await;
+    connection.close().await.map_err(|error| {
+        claw_api::ClawError::Database(format!("close maintenance checkpoint: {error}"))
+    })?;
+    result
 }
 
 async fn prepare_database_pair(
@@ -1800,6 +1946,7 @@ async fn restore_startup_quarantine(
     kernel: &ExecutionKernel,
     sessions: &SessionManager,
     store: &SqliteCheckpointStore,
+    graph_runner: &GraphRunner,
 ) -> Result<(), claw_api::ClawError> {
     let _operation =
         store
@@ -1822,6 +1969,47 @@ async fn restore_startup_quarantine(
             )
             .await?;
         for (graph, action) in page.records {
+            if action.phase == crate::ToolActionPhase::AwaitingChild
+                && graph.state.action.name == crate::skill_run::SKILL_RUN_TOOL
+                && kernel.tool_registration_source(&graph.state.action.name) == Some("builtin")
+                && graph.status == crate::RunStatus::Waiting
+                && graph.current_node == crate::NodeId::AwaitConfirmation
+                && !graph.collected
+                && let (Some(owner), Some(snapshot), Some(crate::Interrupt::Child(interruption))) = (
+                    &graph.owner,
+                    graph.state.snapshot_fingerprint.as_deref(),
+                    &graph.interrupt,
+                )
+                && graph.thread_id == owner.trace_id
+                && action
+                    .error
+                    .as_ref()
+                    .and_then(|error| error.interruption.as_deref())
+                    == Some(interruption)
+                && let Some(record) = sessions
+                    .get_request(&owner.namespace, &owner.thread_id, &owner.request_id)
+                    .await?
+                && record.trace_id == owner.trace_id
+                && record.snapshot_fingerprint == snapshot
+                && matches!(
+                    record.lifecycle_state,
+                    claw_api::RunLifecycleState::WaitingConfirmation
+                        | claw_api::RunLifecycleState::RecoveryRequired
+                )
+                && let Some(saved_budget) = record.budget
+                && let Ok(budget) = claw_api::TaskBudget::from_checkpoint(
+                    saved_budget,
+                    std::time::Instant::now(),
+                    chrono::Utc::now(),
+                )
+                && graph_runner
+                    .child_checkpoint(&graph, interruption, &budget)
+                    .await
+                    .is_ok()
+            {
+                // The dispatcher settled; the original child remains independently recoverable.
+                continue;
+            }
             let request = crate::graph::request_for_checkpoint(&graph);
             let quarantine = kernel.restore_resource_quarantine(
                 &graph.run_id,
@@ -1852,7 +2040,7 @@ async fn restore_startup_quarantine(
                                     ),
                                 };
                                 sessions
-                                    .restore_request_recovery(owner, snapshot, &summary)
+                                    .restore_request_recovery(owner, snapshot, Some(&summary), None)
                                     .await?;
                             }
                         }
@@ -2073,74 +2261,60 @@ async fn recover_database(
     }
 }
 
-/// Dispatch one sequence step through the kernel and map the execution result
-/// onto the sequence step vocabulary.
-///
-/// The mapping is conservative on purpose: a policy denial provably ran
-/// nothing, and any other failure of an effectful step leaves the side-effect
-/// state unknown, so it maps to [`SopStepOutcome::FailedAfterEffect`] and the
-/// sequence stops without automatic retry. Safety-action steps dispatch
-/// through the kernel's reserved safety lane; read-only and non-effectful
-/// failures map to [`SopStepOutcome::FailedBeforeEffect`].
-async fn run_sequence_step(
-    kernel: &ExecutionKernel,
-    index: usize,
-    action: &str,
-    args: &HashMap<String, serde_json::Value>,
-) -> claw_api::Result<SopStepOutcome> {
-    let arguments = serde_json::Value::Object(
-        args.iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect(),
-    );
-    let Some(tool) = kernel.get_tool(action) else {
-        return Ok(SopStepOutcome::FailedBeforeEffect {
-            message: format!("tool '{action}' is not registered"),
-        });
-    };
-    let semantics = tool.semantics_for(&arguments);
-    let step_id = format!("sop-{action}-{index}-{}", uuid::Uuid::new_v4());
-    let request = ExecutionRequest::new(
-        step_id.clone(),
-        format!("skill sequence step {index}: {action}"),
-        Action::new(
-            step_id,
-            ActionKind::Custom(action.to_string()),
-            action.to_string(),
-            arguments,
-        ),
-    );
-    let result = kernel.dispatch(request).await;
-    let ExecutionResult {
-        state,
-        error,
-        output_summary,
-        ..
-    } = result;
-    Ok(match state {
-        ExecutionState::Succeeded => SopStepOutcome::Done {
-            message: output_summary,
-        },
-        ExecutionState::Denied => SopStepOutcome::FailedBeforeEffect {
-            message: error.unwrap_or(output_summary),
-        },
-        _ if semantics.external_side_effect && !semantics.read_only => {
-            SopStepOutcome::FailedAfterEffect {
-                message: error.unwrap_or(output_summary),
-            }
-        }
-        _ => SopStepOutcome::FailedBeforeEffect {
-            message: error.unwrap_or(output_summary),
-        },
-    })
-}
-
 #[cfg(test)]
 mod checkpoint_space_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "robot", unix))]
+    async fn microduck_test_scope(
+        services: &RuntimeServices,
+        request_id: &str,
+    ) -> (
+        crate::GraphOwner,
+        claw_api::TaskBudget,
+        Arc<crate::budget::ActivePermit>,
+    ) {
+        let owner = crate::GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "motion-thread".into(),
+            request_id: request_id.into(),
+            trace_id: "trace".into(),
+        };
+        services
+            .session_manager()
+            .ensure_session(&owner.thread_id, "Motion contract")
+            .await
+            .unwrap();
+        let budget = services
+            .session_manager()
+            .test_permitted_claim(
+                crate::RequestIdentity {
+                    namespace: &owner.namespace,
+                    thread_id: &owner.thread_id,
+                    request_id: &owner.request_id,
+                    trace_id: &owner.trace_id,
+                    snapshot_fingerprint: "motion-test-snapshot",
+                },
+                "stop the microduck",
+                "default-agent",
+                "agent:trace",
+                &crate::AgentToolProfile::all(),
+                None,
+                services.config.runtime.resources.clone(),
+            )
+            .await
+            .unwrap();
+        let admission = services
+            .kernel()
+            .ensure_admission(&budget, claw_api::BudgetPhase::Ordinary)
+            .await
+            .unwrap()
+            .unwrap();
+        (owner, budget, admission)
+    }
 
     #[cfg(all(feature = "robot", unix))]
     #[tokio::test]
@@ -2201,8 +2375,8 @@ mod tests {
     #[cfg(all(feature = "robot", unix))]
     #[tokio::test]
     async fn microduck_motion_registers_tool_and_grants_motion_capability() {
+        use claw_api::ExecutionState;
         use claw_api::microduck::{MOTION_DEADLINE_HORIZON_MS, MOTION_TOOL};
-        use claw_api::{ExecutionRequest, ExecutionState};
         use serde_json::{Value, json};
         use std::time::Duration;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -2242,6 +2416,15 @@ mod tests {
         assert!(newly_registered.contains(&"microduck_health".to_string()));
         assert!(newly_registered.contains(&MOTION_TOOL.to_string()));
         let motion_tool = services.kernel().get_tool(MOTION_TOOL).unwrap();
+        assert!(motion_tool.physical_resource().is_some());
+        assert_eq!(
+            motion_tool.physical_resource(),
+            services
+                .kernel()
+                .get_tool("microduck_health")
+                .unwrap()
+                .physical_resource()
+        );
         assert_eq!(
             motion_tool.required_capabilities(),
             ["device-read", "device-write"]
@@ -2261,7 +2444,7 @@ mod tests {
         // stop action: it requires device-write, so a health-only runtime
         // would deny it before any socket contact. The stop traffic must
         // reach the agent socket only.
-        let fake = tokio::spawn(async move {
+        let mut fake = tokio::spawn(async move {
             let (stream, _) = agent_listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
             for (method, result) in [
@@ -2301,24 +2484,61 @@ mod tests {
                 .await
                 .unwrap();
             let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "agent.observe");
+            let response = json!({"jsonrpc":"2.0","id":request["id"],"result":{"session":"fake","observation":8,"captured_ms":1_010,"state":{"move":{"requested":[0,0,0],"applied":[0,0,0]}}}});
+            stream
+                .get_mut()
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
             assert_eq!(stream.read_line(&mut line).await.unwrap(), 0);
         });
-        let request = ExecutionRequest::new(
-            "trace",
-            "stop the microduck",
-            Action::new(
+        let (owner, budget, admission) =
+            microduck_test_scope(&services, "motion-assembly-stop").await;
+        let request = GraphCommand::StartWithSnapshot {
+            run_id: "agent:trace:tool:kernel-stop".into(),
+            thread_id: "trace".into(),
+            goal: "stop the microduck".into(),
+            snapshot_fingerprint: "motion-test-snapshot".into(),
+            action: Action::new(
                 "kernel-stop",
                 ActionKind::Custom(MOTION_TOOL.into()),
                 MOTION_TOOL,
                 json!({"action": "stop"}),
             ),
-        );
-        let result = services.kernel().dispatch(request).await;
-        fake.await.unwrap();
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            services
+                .graph_runner()
+                .command_with_owner_and_budget(request, Some(owner), budget),
+        )
+        .await;
+        if !matches!(&result, Ok(GraphOutcome::Completed(result)) if result.state == ExecutionState::Succeeded)
+        {
+            fake.abort();
+            let _ = fake.await;
+            panic!("motion dispatch failed before fake protocol completed: {result:?}");
+        }
+        let GraphOutcome::Completed(result) = result.unwrap() else {
+            unreachable!("completed graph checked above");
+        };
+        match tokio::time::timeout(Duration::from_secs(10), &mut fake).await {
+            Ok(joined) => joined.unwrap(),
+            Err(error) => {
+                fake.abort();
+                let _ = fake.await;
+                panic!("fake protocol did not finish: {error}");
+            }
+        }
         assert_eq!(result.state, ExecutionState::Succeeded);
-        let output: Value = serde_json::from_str(&result.output).unwrap();
+        let output = result.output.structured_value().unwrap();
         assert_eq!(output["request_status"], "accepted");
         assert_eq!(output["application_status"], "velocity_intent_cleared");
+        drop(admission);
         // The agent-only exchange must leave the health socket untouched.
         assert!(
             tokio::time::timeout(Duration::from_millis(25), health_listener.accept())
@@ -2393,7 +2613,7 @@ mod tests {
         let health_result = services.kernel().dispatch(health_request).await;
         health_fake.await.unwrap();
         assert_eq!(health_result.state, ExecutionState::Succeeded);
-        let health: Value = serde_json::from_str(&health_result.output).unwrap();
+        let health = health_result.output.structured_value().unwrap();
         assert_eq!(health["healthy"], true);
         assert!(
             tokio::time::timeout(Duration::from_millis(25), agent_listener.accept())
@@ -2403,7 +2623,7 @@ mod tests {
 
         // Motion traffic must reach the agent socket and never the operator
         // socket.
-        let motion_fake = tokio::spawn(async move {
+        let mut motion_fake = tokio::spawn(async move {
             let (stream, _) = agent_listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
             for (method, result) in [
@@ -2438,21 +2658,55 @@ mod tests {
                 .await
                 .unwrap();
             let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "agent.observe");
+            let response = json!({"jsonrpc":"2.0","id":request["id"],"result":{"session":"fake","observation":8,"captured_ms":1_010,"state":{"move":{"requested":[0,0,0],"applied":[0,0,0]}}}});
+            stream
+                .get_mut()
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
             assert_eq!(stream.read_line(&mut line).await.unwrap(), 0);
         });
-        let stop_request = ExecutionRequest::new(
-            "trace",
-            "stop the microduck",
-            Action::new(
+        let (owner, budget, _admission) =
+            microduck_test_scope(&services, "distinct-sockets-stop").await;
+        let stop_request = GraphCommand::StartWithSnapshot {
+            run_id: "agent:trace:tool:kernel-stop".into(),
+            thread_id: "trace".into(),
+            goal: "stop the microduck".into(),
+            snapshot_fingerprint: "motion-test-snapshot".into(),
+            action: Action::new(
                 "kernel-stop",
                 ActionKind::Custom(MOTION_TOOL.into()),
                 MOTION_TOOL,
                 json!({"action": "stop"}),
             ),
-        );
-        let stop_result = services.kernel().dispatch(stop_request).await;
-        motion_fake.await.unwrap();
-        assert_eq!(stop_result.state, ExecutionState::Succeeded);
+        };
+        let stop_result = tokio::time::timeout(
+            Duration::from_secs(10),
+            services.graph_runner().command_with_owner_and_budget(
+                stop_request,
+                Some(owner),
+                budget,
+            ),
+        )
+        .await;
+        if !matches!(&stop_result, Ok(GraphOutcome::Completed(result)) if result.state == ExecutionState::Succeeded)
+        {
+            motion_fake.abort();
+            let _ = motion_fake.await;
+            panic!("distinct-socket motion dispatch failed: {stop_result:?}");
+        }
+        match tokio::time::timeout(Duration::from_secs(10), &mut motion_fake).await {
+            Ok(joined) => joined.unwrap(),
+            Err(error) => {
+                motion_fake.abort();
+                let _ = motion_fake.await;
+                panic!("distinct-socket fake did not finish: {error}");
+            }
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(25), async {
                 health_listener.lock().await.accept().await
@@ -2975,6 +3229,10 @@ mod tests {
         let cases = [
             ("prepared", crate::ToolActionPhase::Prepared),
             ("uncertain", crate::ToolActionPhase::Uncertain),
+            (
+                "untrusted_waiting_child",
+                crate::ToolActionPhase::AwaitingChild,
+            ),
             ("wrong_trace", crate::ToolActionPhase::Prepared),
             ("wrong_snapshot", crate::ToolActionPhase::Prepared),
             ("legacy", crate::ToolActionPhase::Prepared),
@@ -3031,6 +3289,7 @@ mod tests {
                 current_node: crate::NodeId::ExecuteTool,
                 sequence: 1,
                 state: GraphState {
+                    skill_plan: None,
                     goal: "agent tool dispatch".to_string(),
                     action: claw_api::Action::new(
                         "call",
@@ -3074,25 +3333,83 @@ mod tests {
                 committed: false,
                 created_at: now,
             };
-            store.save(&graph, &step, None).await.unwrap();
-            store
-                .save_action(&crate::ToolActionRecord {
-                    run_id: run_id.clone(),
-                    action_id: "call".to_string(),
-                    tool_name: "test".to_string(),
-                    idempotency_key: format!("{run_id}:call"),
-                    semantics: claw_api::ToolSemantics::default(),
-                    phase,
-                    output: None,
-                    error: None,
-                    updated_at: now,
-                    recovery: None,
-                })
+            let action = crate::ToolActionRecord {
+                result_metadata: None,
+                run_id: run_id.clone(),
+                action_id: "call".to_string(),
+                tool_name: "test".to_string(),
+                idempotency_key: format!("{run_id}:call"),
+                semantics: claw_api::ToolSemantics::default(),
+                phase,
+                output: None,
+                error: None,
+                updated_at: now,
+                recovery: None,
+            };
+            // Seed historical/mismatched records through a private fixture transaction;
+            // the production graph API must continue rejecting writes without original work.
+            use claw_api::storage_budget::{
+                StorageClass, StorageDemand, StorageLimiter as _, WalDatabase,
+            };
+            use claw_memory::sqlite::{
+                ManagedWalConnection, ManagedWalOutcome, ManagedWalReservation,
+            };
+            use sqlx::Connection as _;
+            let allocation = services
+                .storage
+                .reserve(&[
+                    StorageDemand {
+                        class: StorageClass::GraphDatabase,
+                        bytes: 256 * 1024,
+                    },
+                    StorageDemand {
+                        class: StorageClass::GraphWalRecovery,
+                        bytes: config
+                            .runtime
+                            .resources
+                            .storage
+                            .wal_transaction_growth_bytes,
+                    },
+                ])
                 .await
                 .unwrap();
+            let reservation = ManagedWalReservation::new(allocation, WalDatabase::Graph, None)
+                .await
+                .unwrap();
+            let mut managed = ManagedWalConnection::bind(
+                services.checkpoint_manager.shared_pool(),
+                services.checkpoint_manager.runtime_wal_vfs().unwrap(),
+                reservation,
+            )
+            .await
+            .unwrap();
+            {
+                let (connection, _) = managed.parts().unwrap();
+                let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+                sqlx::query("INSERT INTO graph_runs (run_id, owner_namespace, owner_trace_id, data) VALUES (?, ?, ?, ?)")
+                    .bind(&graph.run_id).bind(graph.owner.as_ref().map(|owner| &owner.namespace))
+                    .bind(graph.owner.as_ref().map(|owner| &owner.trace_id)).bind(serde_json::to_vec(&graph).unwrap())
+                    .execute(&mut *transaction).await.unwrap();
+                sqlx::query("INSERT INTO graph_steps (run_id, sequence, data) VALUES (?, ?, ?)")
+                    .bind(&step.run_id)
+                    .bind(step.sequence as i64)
+                    .bind(serde_json::to_vec(&step).unwrap())
+                    .execute(&mut *transaction)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO tool_actions (run_id, action_id, data) VALUES (?, ?, ?)")
+                    .bind(&action.run_id)
+                    .bind(&action.action_id)
+                    .bind(serde_json::to_vec(&action).unwrap())
+                    .execute(&mut *transaction)
+                    .await
+                    .unwrap();
+                transaction.commit().await.unwrap();
+            }
+            managed.finish(ManagedWalOutcome::Committed).await.unwrap();
         }
 
-        restore_startup_quarantine(services.kernel(), sessions, store)
+        restore_startup_quarantine(services.kernel(), sessions, store, services.graph_runner())
             .await
             .unwrap();
         for (name, phase) in cases {
@@ -3101,7 +3418,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            if matches!(name, "prepared" | "uncertain") {
+            if matches!(name, "prepared" | "uncertain" | "untrusted_waiting_child") {
                 assert_eq!(
                     record.lifecycle_state,
                     claw_api::RunLifecycleState::RecoveryRequired

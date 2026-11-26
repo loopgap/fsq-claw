@@ -92,6 +92,9 @@ pub struct CommandRequest {
     /// and checkpoint, while the historical conversation schema remains text.
     #[serde(default)]
     pub input_parts: Vec<ContentPart>,
+    /// Explicit fixed skills bypass model interpretation while retaining the original request lifecycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_invocations: Option<Vec<crate::SkillInvocation>>,
 }
 
 impl CommandRequest {
@@ -105,7 +108,8 @@ impl CommandRequest {
                 "request_id must not be empty".to_string(),
             ));
         }
-        if self.user_message.trim().is_empty()
+        if self.skill_invocations.is_none()
+            && self.user_message.trim().is_empty()
             && !self.input_parts.iter().any(|part| {
                 matches!(part, ContentPart::Text { text } if !text.trim().is_empty())
                     || matches!(part, ContentPart::FileText { text, .. } if !text.trim().is_empty())
@@ -139,6 +143,13 @@ impl CommandRequest {
             )));
         }
         let mut input_bytes = self.user_message.len();
+        if let Some(invocations) = &self.skill_invocations {
+            crate::skill::validate_invocations(invocations)?;
+            input_bytes = input_bytes.saturating_add(crate::budget::serialized_json_size(
+                invocations,
+                256 * 1024,
+            )?);
+        }
         for part in &self.input_parts {
             part.validate().map_err(ClawError::Config)?;
             input_bytes = input_bytes.saturating_add(match part {
@@ -155,6 +166,11 @@ impl CommandRequest {
                 ContentPart::ImageBase64 {
                     media_type, data, ..
                 } => media_type.len().saturating_add(data.len()),
+                ContentPart::ImageRef { .. } => {
+                    return Err(ClawError::PermissionDenied(
+                        "client-supplied media references are not accepted".into(),
+                    ));
+                }
             });
         }
         if input_bytes > MAX_MULTIMODAL_INPUT_BYTES {
@@ -596,6 +612,7 @@ impl RuntimeErrorInfo {
             ClawError::PermissionDenied(_) => ("permission_denied", false, false),
             ClawError::ConfirmationRequired { .. } => ("confirmation_required", false, false),
             ClawError::RecoveryRequired { .. } => ("recovery_required", false, true),
+            ClawError::ContextRecoveryRequired { .. } => ("context_recovery_required", false, true),
             ClawError::NotFound(_) => ("not_found", false, false),
             ClawError::Serialization(_) => ("serialization", false, false),
             ClawError::Io(_) => ("io", true, false),
@@ -742,8 +759,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_skill_request_requires_a_bounded_nonempty_plan() {
+        let mut request: CommandRequest = serde_json::from_value(serde_json::json!({
+            "thread_id":"thread", "request_id":"request", "snapshot_fingerprint":"snapshot",
+            "user_message":"", "skill_invocations":[{"skill":"inspect","arguments":{}}]
+        }))
+        .unwrap();
+        assert!(request.validate().is_ok());
+        request.skill_invocations = Some(Vec::new());
+        assert!(request.validate().is_err());
+        request.skill_invocations = Some(vec![crate::SkillInvocation {
+            skill: "inspect".into(),
+            arguments: serde_json::json!({"value":"\"".repeat(128 * 1024)}),
+        }]);
+        assert!(matches!(
+            request.validate(),
+            Err(ClawError::ResourceLimit(_))
+        ));
+        request.skill_invocations = None;
+        assert!(request.validate().is_err());
+    }
+
+    #[test]
     fn command_request_requires_stable_identity() {
         let request = CommandRequest {
+            skill_invocations: None,
             thread_id: "thread".into(),
             request_id: "request".into(),
             user_message: "hello".into(),
@@ -760,6 +800,7 @@ mod tests {
     #[test]
     fn image_only_command_request_is_valid_but_unsafe_input_is_not() {
         let request = CommandRequest {
+            skill_invocations: None,
             thread_id: "thread".into(),
             request_id: "request".into(),
             user_message: String::new(),
@@ -793,6 +834,19 @@ mod tests {
         assert!(!info.retryable);
         assert!(info.recovery_required);
         assert_eq!(info.audit_reference.as_deref(), Some("action"));
+    }
+
+    #[test]
+    fn missing_context_requires_recovery_without_inventing_an_action() {
+        let info = RuntimeErrorInfo::from_error(&ClawError::ContextRecoveryRequired {
+            trace_id: "trace".into(),
+            run_id: "run".into(),
+            reason: "original budget is missing".into(),
+        });
+        assert_eq!(info.code, "context_recovery_required");
+        assert!(!info.retryable);
+        assert!(info.recovery_required);
+        assert_eq!(info.audit_reference, None);
     }
 
     #[test]

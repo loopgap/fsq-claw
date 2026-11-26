@@ -145,7 +145,7 @@ impl Agent {
             return Ok(ReflectionResult {
                 needs_revision: true,
                 critique: issue,
-                revised_response: Some(revised),
+                revised_response: (!revised.trim().is_empty()).then_some(revised),
             });
         }
 
@@ -384,10 +384,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_empty_response_no_revision() {
+    async fn test_empty_critique_returns_provider_error() {
         let agent = make_agent(vec!["".into()], true, 1);
-        let r = agent.reflect("q", "response").await.unwrap();
-        assert_eq!(r, "response");
+        let error = agent.reflect("q", "response").await.unwrap_err();
+        assert!(matches!(error, claw_api::ClawError::Agent(ref message)
+            if message == "Reflection critique failed: Provider error: provider returned neither text nor tool calls"));
     }
 
     #[tokio::test]

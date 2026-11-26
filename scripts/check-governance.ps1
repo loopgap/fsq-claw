@@ -29,12 +29,36 @@ function Invoke-RgSearch {
 
     $rgExitCode = $null
     try {
-        $out = @(rg @RgArgs 2>&1)
-        $rgExitCode = if ($null -eq $LASTEXITCODE) { 2 } else { $LASTEXITCODE }
+        if ([Environment]::OSVersion.Platform -eq [PlatformID]::Unix) {
+            # PowerShell expands Unix wildcard arguments before native invocation.
+            $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+            $startInfo.FileName = (Get-Command rg -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $startInfo.UseShellExecute = $false
+            $startInfo.RedirectStandardOutput = $true
+            $startInfo.RedirectStandardError = $true
+            foreach ($argument in $RgArgs) { $startInfo.ArgumentList.Add($argument) }
+            $process = New-Object System.Diagnostics.Process
+            $process.StartInfo = $startInfo
+            try {
+                $process.Start() | Out-Null
+                $stdoutRead = $process.StandardOutput.ReadToEndAsync()
+                $stderrRead = $process.StandardError.ReadToEndAsync()
+                $process.WaitForExit()
+                $out = @($stdoutRead.GetAwaiter().GetResult() -split '\r?\n') +
+                    @($stderrRead.GetAwaiter().GetResult() -split '\r?\n')
+                $out = @($out | Where-Object { $_.Length -gt 0 })
+                $rgExitCode = $process.ExitCode
+            } finally {
+                $process.Dispose()
+            }
+        } else {
+            $out = @(rg @RgArgs 2>&1)
+            $rgExitCode = if ($null -eq $LASTEXITCODE) { 2 } else { $LASTEXITCODE }
+        }
     } catch {
         throw "governance: ripgrep could not start: $($_.Exception.Message)"
     }
-    if ($rgExitCode -ge 2) {
+    if ($rgExitCode -notin @(0, 1)) {
         Add-Violation "ripgrep scan failed with exit code ${rgExitCode}: $($out -join ' ')"
         return @()
     }

@@ -190,7 +190,7 @@ impl Provider for LiveProvider {
                 let sent = request.messages.iter().any(|message| {
                     message.role == Role::Tool
                         && message.tool_call_id.as_deref() == Some(id)
-                        && message.content == MOCK_HEALTH
+                        && message.content.text_projection() == MOCK_HEALTH
                 });
                 self.sent_tool_result.store(sent, Ordering::SeqCst);
             }
@@ -349,13 +349,16 @@ async fn real_model_calls_mock_health_and_acknowledged_replay_does_not_repeat_wo
     });
     let dyn_provider: Arc<dyn Provider> = provider.clone();
     let factory_provider = Arc::clone(&dyn_provider);
-    let controller = Arc::new(RuntimeController::new(
-        root.path().join("config.toml"),
-        config.clone(),
-        dyn_provider,
-        services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.path().join("config.toml"),
+            config.clone(),
+            dyn_provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let facade = RuntimeFacade::new(controller, Arc::clone(&services));
     facade.initialize().await.expect("facade initializes");
     services
@@ -365,6 +368,7 @@ async fn real_model_calls_mock_health_and_acknowledged_replay_does_not_repeat_wo
         .expect("session starts");
     let mut events = facade.subscribe();
     let request = CommandRequest {
+        skill_invocations: None,
         thread_id: "live-model-thread".into(),
         request_id: "live-model-request".into(),
         user_message: "This is an offline synthetic Microduck API 47 health check. Call mock_microduck_health exactly once with an empty object. Then report its result and say it is mock data, not a real device. Do not call another tool.".into(),
@@ -450,13 +454,16 @@ async fn real_model_calls_mock_health_and_acknowledged_replay_does_not_repeat_wo
     );
     let reopened_provider: Arc<dyn Provider> = provider.clone();
     let factory_provider = Arc::clone(&reopened_provider);
-    let reopened_controller = Arc::new(RuntimeController::new(
-        root.path().join("config.toml"),
-        config,
-        reopened_provider,
-        reopened_services.runtime_bindings(),
-        Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
-    ));
+    let reopened_controller = Arc::new(
+        RuntimeController::new(
+            root.path().join("config.toml"),
+            config,
+            reopened_provider,
+            reopened_services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
     let reopened_facade = RuntimeFacade::new(reopened_controller, reopened_services);
     reopened_facade
         .initialize()

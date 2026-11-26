@@ -1,0 +1,10 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+claw-deploy-core = { path = "../crates/claw-deploy-core" }
+claw-probe-core = { path = "../crates/claw-probe-core" }

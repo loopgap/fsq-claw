@@ -1282,23 +1282,6 @@ mod tests {
     }
 
     #[test]
-    fn test_shutdown_now() {
-        let pool = TaskPool::new(2);
-
-        for _ in 0..5 {
-            pool.submit(
-                || {
-                    thread::sleep(Duration::from_millis(100));
-                    Ok(())
-                },
-                Priority::Normal,
-            );
-        }
-
-        pool.shutdown_now();
-    }
-
-    #[test]
     fn test_background_task() {
         let pool = TaskPool::new(2);
         let handle = pool.submit_background(|| Ok(()));
@@ -1438,36 +1421,46 @@ mod tests {
     async fn shutdown_now_wakes_async_waiters_for_queued_tasks() {
         let pool = TaskPool::new(1);
         let shared = Arc::clone(&pool.shared);
-        let gate = Arc::new(AtomicBool::new(false));
-        let started = Arc::new(AtomicBool::new(false));
-        let gate_clone = Arc::clone(&gate);
-        let started_clone = Arc::clone(&started);
-        pool.submit(
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let running = pool.submit(
             move || {
-                started_clone.store(true, AtomicOrdering::Release);
-                while !gate_clone.load(AtomicOrdering::Relaxed) {
-                    thread::yield_now();
-                }
-                Ok(())
+                started_tx.send(()).map_err(|error| error.to_string())?;
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|error| error.to_string())
             },
             Priority::Critical,
         );
-        let start_deadline = Instant::now() + Duration::from_secs(1);
-        while !started.load(AtomicOrdering::Acquire) && Instant::now() < start_deadline {
-            thread::yield_now();
-        }
-        assert!(started.load(AtomicOrdering::Acquire));
-        let queued = pool.submit(|| Ok(()), Priority::Normal);
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker must start before its queue is filled");
+        let queued_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&queued_calls);
+        let queued = pool.submit(
+            move || {
+                calls.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok(())
+            },
+            Priority::Normal,
+        );
 
         let shutdown = thread::spawn(move || pool.shutdown_now());
-        let result = tokio::time::timeout(Duration::from_secs(1), queued.result_async())
-            .await
-            .expect("shutdown_now must wake async waiters")
-            .expect("cancelled task must publish a result");
-        assert!(result.is_err());
-
-        gate.store(true, AtomicOrdering::Relaxed);
+        let result = tokio::time::timeout(Duration::from_secs(1), queued.result_async()).await;
+        let active_status = running.status();
+        release_tx
+            .send(())
+            .expect("running worker must remain owned");
         shutdown.join().expect("shutdown thread should finish");
+        assert!(
+            result
+                .expect("shutdown_now must wake async waiters")
+                .expect("cancelled task must publish a result")
+                .is_err()
+        );
+        assert_eq!(active_status, TaskStatus::Running);
+        assert_eq!(running.status(), TaskStatus::Completed);
+        assert_eq!(queued_calls.load(AtomicOrdering::Relaxed), 0);
         assert_eq!(
             shared
                 .state

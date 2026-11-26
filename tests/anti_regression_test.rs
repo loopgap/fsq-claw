@@ -11,7 +11,7 @@ use std::path::Path;
 #[test]
 fn test_no_stub_implementations_in_project() {
     let project_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let results = scan_project_crates(project_root);
+    let results = scan_project_crates(project_root).expect("Workspace source scan must succeed");
 
     // 输出到 stderr 供人工审查
     report_to_stderr(&results);
@@ -71,5 +71,5 @@ fn scan_temp_file_for_test(content: &str) -> Vec<DetectionResult> {
 
     let mut temp_file = NamedTempFile::new().unwrap();
     temp_file.write_all(content.as_bytes()).unwrap();
-    scan_file(temp_file.path())
+    scan_file(temp_file.path()).expect("Temporary source fixture must be readable")
 }

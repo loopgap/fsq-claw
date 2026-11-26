@@ -20,7 +20,7 @@ pub(crate) enum Commands {
     /// 启动无界面宿主，通过私有 Unix socket 接收请求。
     #[cfg(all(unix, feature = "headless"))]
     #[command(
-        after_help = "示例：claw serve --socket /tmp/claw-private/runtime.sock --principal operator --microduck-socket /tmp/claw-private/robotd.sock\n启动前请创建归当前用户所有、权限为 0700 的 /tmp/claw-private 目录。"
+        after_help = "示例：claw serve --socket /tmp/claw-private/runtime.sock --principal operator --microduck-socket /tmp/claw-private/robotd.sock\n启动前请创建归当前用户所有、权限为 0700 的 /tmp/claw-private 目录。\n未配置 --model-socket 时，只接受 microduck health 或显式技能请求；客户端须使用同一 --principal。"
     )]
     Serve {
         /// 宿主 socket 的绝对路径；父目录须由当前用户持有且权限为 0700。
@@ -29,12 +29,18 @@ pub(crate) enum Commands {
         /// 操作者身份（1 至 64 个 ASCII 字母、数字、点、下划线或连字符），须与 FSQ_GATEWAY_PRINCIPAL 一致。
         #[arg(long)]
         principal: String,
-        /// 可选模型转发 socket；省略后仅接受 microduck health。
+        /// 可选模型转发 socket；省略后接受健康查询及显式技能请求。
         #[arg(long)]
         model_socket: Option<std::path::PathBuf>,
         /// 可选 robotd socket；仅接入健康查询，不启用运动控制。
         #[arg(long)]
         microduck_socket: Option<std::path::PathBuf>,
+        /// 独立 agent socket；仅在明确启用运动时装配。
+        #[arg(long, requires_all = ["microduck_socket", "allow_motion"])]
+        microduck_agent_socket: Option<std::path::PathBuf>,
+        /// 显式启用受限运动意图；诊断 profile 仍只允许读取。
+        #[arg(long, requires = "microduck_agent_socket")]
+        allow_motion: bool,
     },
     /// Start interactive chat
     #[cfg(feature = "cloud-providers")]
@@ -45,6 +51,25 @@ pub(crate) enum Commands {
     },
     /// Show status
     Status,
+    /// Prepare an isolated storage migration candidate; leave the original state unchanged.
+    StorageMigrate {
+        /// Existing source configuration; its runtime must be stopped and drained.
+        #[arg(long)]
+        source_config: std::path::PathBuf,
+        /// New candidate directory in an existing parent directory.
+        #[arg(long)]
+        destination: std::path::PathBuf,
+    },
+    /// Read original run diagnostics from the existing private headless host.
+    #[cfg(all(unix, feature = "headless"))]
+    Debug {
+        #[arg(long)]
+        socket: std::path::PathBuf,
+        #[arg(long)]
+        principal: String,
+        #[arg(long)]
+        run_id: String,
+    },
     /// 查看已登记宿主的重启次数和待使用许可（JSON）。
     #[command(
         after_help = "默认读取当前配置的 workspace.memory_dir；--data-dir 可指定数据根目录。读取时会在已有数据目录下创建 control 目录和锁文件，不授予许可，也不删除或重置记录。"
@@ -73,14 +98,54 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: ToolAction,
     },
+    /// Run a fixed skill through the shared runtime without calling a model.
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
     /// Manage memory
     Memory {
         #[command(subcommand)]
         action: MemoryAction,
     },
+    /// 部署包操作（组装校验事实源与 scripts/deploy/deploy-bundle.sh 的 Rust 下沉库一致）。
+    Deploy {
+        #[command(subcommand)]
+        action: DeployAction,
+    },
+    /// 板上文件类健康探测（storage_ledger / wal_db_sizes），输出与
+    /// docs/deploy/monitor-contract.md 第 1 节一致。
+    #[command(
+        after_help = "探测点: storage_ledger wal_db_sizes\n退出语义: 0=通过 1=未过阈值 2=不可用（整体取最坏级别）\n阈值用 CLAW_PROBE_* 环境变量（口径见 scripts/deploy/health-probe.sh 文件头）；\nbinary_alive/gateway_tcp/agent_socket_observe/log_tail/disk_free 仍归 health-probe.sh。"
+    )]
+    Probe {
+        /// NDJSON 输出（每探测点一行 {"probe","status","value","expected"}）。
+        #[arg(long)]
+        json: bool,
+        /// 只跑一个探测点。
+        #[arg(long)]
+        only: Option<String>,
+        /// 数据根目录（缺省 memory；相对当前目录）。
+        #[arg(long)]
+        data_root: Option<std::path::PathBuf>,
+    },
     /// Start TUI interface
     #[cfg(feature = "tui")]
     Tui,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DeployAction {
+    /// 静态校验既有部署包（MANIFEST 自校验、FILE-COUNT、包内 claw ELF 身份、
+    /// NEEDED 包内自足、fail-closed 排除复查）。
+    #[command(
+        after_help = "校验对象是部署包目录（deploy-bundle.sh 或 cargo xtask bundle 的输出）；\n包内文件与清单不一致、缺运行库或命中排除模式时退出 1。"
+    )]
+    Verify {
+        /// 部署包目录。
+        #[arg(long)]
+        bundle_dir: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -107,6 +172,45 @@ pub(crate) enum ToolAction {
         /// Test arguments (JSON)
         #[arg(short, long)]
         args: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum SkillAction {
+    /// Validate a fixed plan and show its unresolved bindings without running it.
+    #[cfg(all(unix, feature = "headless"))]
+    Preview {
+        name: String,
+        #[arg(long, default_value = "{}")]
+        args: String,
+        #[arg(long, default_value = "default-agent")]
+        agent_id: String,
+        /// Existing host socket; preview uses its original registry and snapshot.
+        #[arg(long)]
+        socket: std::path::PathBuf,
+        #[arg(long)]
+        principal: String,
+    },
+    /// Execute a registered skill; confirmation, cancellation and ACK use the original run.
+    Run {
+        name: String,
+        #[arg(long, default_value = "{}")]
+        args: String,
+        #[arg(long, default_value = "cli-skills")]
+        thread_id: String,
+        /// Reuse this ID after a lost reply; changed arguments are rejected.
+        #[arg(long)]
+        request_id: Option<String>,
+        #[cfg(all(unix, feature = "device-bridge"))]
+        #[arg(long)]
+        microduck_socket: Option<std::path::PathBuf>,
+        #[cfg(all(unix, feature = "device-bridge"))]
+        #[arg(long, requires_all = ["microduck_socket", "allow_motion"])]
+        microduck_agent_socket: Option<std::path::PathBuf>,
+        /// Explicitly enable bounded motion intents on the host-selected agent socket.
+        #[cfg(all(unix, feature = "device-bridge"))]
+        #[arg(long, requires = "microduck_agent_socket")]
+        allow_motion: bool,
     },
 }
 
@@ -140,6 +244,70 @@ pub(crate) enum MemoryAction {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn skill_run_preserves_explicit_arguments_and_stable_request_id() {
+        let command = Cli::try_parse_from([
+            "claw",
+            "skill",
+            "run",
+            "inspect",
+            "--args",
+            "{\"mode\":\"bounded\"}",
+            "--request-id",
+            "request-1",
+        ])
+        .unwrap();
+        let Commands::Skill {
+            action:
+                SkillAction::Run {
+                    name,
+                    args,
+                    request_id,
+                    ..
+                },
+        } = command.command
+        else {
+            panic!("wrong skill command");
+        };
+        assert_eq!(name, "inspect");
+        assert_eq!(args, "{\"mode\":\"bounded\"}");
+        assert_eq!(request_id.as_deref(), Some("request-1"));
+    }
+
+    #[cfg(all(unix, feature = "headless"))]
+    #[test]
+    fn serve_motion_requires_opt_in_and_both_sockets() {
+        assert!(
+            Cli::try_parse_from([
+                "claw",
+                "serve",
+                "--socket",
+                "/tmp/host.sock",
+                "--principal",
+                "operator",
+                "--microduck-agent-socket",
+                "/tmp/agent.sock"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "claw",
+                "serve",
+                "--socket",
+                "/tmp/host.sock",
+                "--principal",
+                "operator",
+                "--microduck-socket",
+                "/tmp/health.sock",
+                "--microduck-agent-socket",
+                "/tmp/agent.sock",
+                "--allow-motion"
+            ])
+            .is_ok()
+        );
+    }
 
     #[cfg(all(unix, feature = "headless"))]
     #[test]

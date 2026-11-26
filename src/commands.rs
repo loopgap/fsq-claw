@@ -10,7 +10,7 @@ use claw_runtime::{RuntimeProfile, RuntimeServices};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::cli::{Commands, ConfigAction, MemoryAction, ToolAction};
+use crate::cli::{Commands, ConfigAction, DeployAction, MemoryAction, ToolAction};
 
 pub(crate) fn runtime_profile() -> RuntimeProfile {
     // Cargo's `--all-features` necessarily enables both desktop and embedded
@@ -119,6 +119,21 @@ pub(crate) fn load_credentials_to_config(config: &mut claw_config::Config) -> an
 /// Dispatch a CLI subcommand to the appropriate handler.
 pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()> {
     match action {
+        #[cfg(all(unix, feature = "headless"))]
+        Commands::Debug {
+            socket,
+            principal,
+            run_id,
+        } => crate::host::debug_run(socket, principal, run_id).await?,
+        Commands::StorageMigrate {
+            source_config,
+            destination,
+        } => {
+            let config = claw_config::Config::load(&source_config)?;
+            let report = claw_runtime::prepare_storage_migration(&config, &destination).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Skill { action } => crate::skill::run(action).await?,
         #[cfg(all(unix, feature = "headless"))]
         Commands::Serve { .. } => anyhow::bail!("serve requires the headless host"),
         Commands::RestartState { data_dir } => {
@@ -323,7 +338,13 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
                         if success {
                             println!("Result:\n{}", result.output);
                         } else {
-                            eprintln!("Error: {}", result.error.unwrap_or(result.output_summary));
+                            eprintln!(
+                                "Error: {}",
+                                result
+                                    .error
+                                    .map(|error| error.message)
+                                    .unwrap_or(result.output_summary)
+                            );
                         }
                     } else {
                         eprintln!("Tool '{name}' not found");
@@ -406,6 +427,34 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
                 }
             }
         }
+        Commands::Deploy { action } => match action {
+            DeployAction::Verify { bundle_dir } => {
+                // 板上/宿主共用下沉库的静态校验；交叉 gcc 只作错误文案归因
+                //（包内 NEEDED 自足校验不依赖外部工具）。
+                let outcome =
+                    claw_deploy_core::bundle::verify_bundle(&bundle_dir, "aarch64-linux-gnu-gcc")
+                        .map_err(|error| anyhow::anyhow!("{error}"))?;
+                let sonames: String = outcome
+                    .sonames
+                    .iter()
+                    .map(|soname| format!(" {soname}"))
+                    .collect();
+                println!(
+                    "deploy-verify: PASS {}（MANIFEST 自校验 OK；file-count={}；shared-libs ({}):{}；包内 claw ELF 身份与 NEEDED 自足、fail-closed 复查过）",
+                    bundle_dir.display(),
+                    outcome.packed_count,
+                    outcome.lib_subdir,
+                    sonames
+                );
+            }
+        },
+        Commands::Probe {
+            json,
+            only,
+            data_root,
+        } => {
+            run_file_probes(json, only, data_root)?;
+        }
         // Chat and Tui are intercepted by dedicated modules before dispatch.
         // Reaching them here means that interception was bypassed; fail with
         // a diagnostic rather than aborting the process (AGENTS.md §5
@@ -421,6 +470,69 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
     }
 
     Ok(())
+}
+
+/// `claw probe`：文件类健康探测（storage_ledger / wal_db_sizes），走
+/// claw-probe-core 下沉库；输出与退出语义对齐 health-probe.sh（0/1/2，
+/// 整体取最坏级别；用法错误=64，与 xtask probe 同口径）。
+/// 网络/进程类探测点不在此实现，仍归 health-probe.sh。
+fn run_file_probes(
+    json: bool,
+    only: Option<String>,
+    data_root: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    const PROBE_LIST: [&str; 2] = ["storage_ledger", "wal_db_sizes"];
+    if let Some(name) = &only
+        && !PROBE_LIST.contains(&name.as_str())
+    {
+        eprintln!(
+            "未知探测点: {name}\n可选: {}\n（其余探测点仍归 scripts/deploy/health-probe.sh）",
+            PROBE_LIST.join(" ")
+        );
+        std::process::exit(64);
+    }
+    let mut defaults = match claw_probe_core::ProbeDefaults::from_env() {
+        Ok(defaults) => defaults,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(64);
+        }
+    };
+    if let Some(root) = data_root {
+        defaults.data_root = root;
+    }
+    let ledger_path = defaults.derived_ledger_path();
+    let memory_db = defaults.derived_memory_db();
+    let graph_db = defaults.derived_graph_db();
+    let names: Vec<String> = match &only {
+        Some(name) => vec![name.clone()],
+        None => PROBE_LIST.iter().map(|name| (*name).to_string()).collect(),
+    };
+    if !json && only.is_none() {
+        println!("== 文件类健康探测（claw 板端子命令；缺省口径见 health-probe.sh 文件头）==");
+    }
+    let mut worst = 0;
+    for name in &names {
+        // 名单已在入口校验：非 storage_ledger 即 wal_db_sizes。
+        let result = if name == "storage_ledger" {
+            claw_probe_core::ledger::probe_storage_ledger(
+                &ledger_path,
+                defaults.ledger_max_reserved_bytes,
+            )
+        } else {
+            claw_probe_core::threshold::probe_wal_db_sizes(&memory_db, &graph_db, &defaults.limits)
+        };
+        worst = claw_probe_core::report::worst_exit(worst, result.status.exit_code());
+        if json {
+            println!("{}", result.ndjson_line());
+        } else {
+            println!("{}", result.human_line());
+        }
+    }
+    if !json && only.is_none() {
+        println!("== 汇总 ==");
+    }
+    std::process::exit(worst);
 }
 
 #[cfg(test)]

@@ -491,13 +491,6 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn test_file_tree_new() {
-        let tree = FileTree::new(PathBuf::from("."));
-        // Should create without panicking
-        let _ = tree.flat_entries.len();
-    }
-
-    #[test]
     fn test_file_node_icon() {
         let node = FileNode {
             name: "test.rs".to_string(),
@@ -543,15 +536,6 @@ mod tests {
 
         let node = FileNode { size: 1500, ..node };
         assert_eq!(node.format_size(), "1.5K");
-    }
-
-    #[test]
-    fn test_activate_selected_returns_directory_toggled() {
-        // Root is a directory, so activating it should toggle
-        // (though we can't call activate_selected without &mut self easily here,
-        // we can verify the enum variants exist)
-        assert_eq!(FileTreeAction::None, FileTreeAction::None);
-        assert_ne!(FileTreeAction::None, FileTreeAction::DirectoryToggled);
     }
 
     #[test]
@@ -636,8 +620,10 @@ mod tests {
         let file_path = root_path.join("a.txt");
         std::fs::write(&file_path, "x").unwrap();
 
-        let mut tree = FileTree::new(root_path);
+        let mut tree = FileTree::new(root_path.clone());
         assert_eq!(tree.len(), 2);
+        assert_eq!(tree.flat_entries[0].path, root_path);
+        assert_eq!(tree.flat_entries[1].path, file_path);
         tree.selected = 1;
         tree.scroll_offset = 1;
 

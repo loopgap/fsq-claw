@@ -61,6 +61,7 @@ mod cli;
 mod commands;
 #[cfg(all(unix, feature = "headless"))]
 mod host;
+mod skill;
 mod tui_launcher;
 
 use cli::Cli;
@@ -110,7 +111,48 @@ fn main() -> anyhow::Result<()> {
 async fn async_main() -> anyhow::Result<()> {
     init_tracing();
 
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            // 对齐旧脚本基准的退出语义（docs/deploy/monitor-contract.md:19
+            // "用法错误 → 64"；health-probe.sh -h 退 0；deploy-bundle.sh 用法
+            // 错误退 64）：
+            // 1) --version / --help 是正常输出（health-probe.sh binary_alive 依赖
+            //    `claw --version` 退 0），打印后退出 0；
+            // 2) 用法错误（未知旗标、缺值、未知子命令等）一律退 64；
+            // 3) Io/Format 等内部错误保持 anyhow 路径退出 1。
+            // 判定按 ErrorKind 分类：clap 4.6 的 Usage 上下文对部分用法错误
+            // （InvalidValue 缺值）根本不插入，且文本以 bin 文件名开头
+            // （claw.exe/claw 随调用方式变化）并带 ANSI 样式——文本匹配两处都
+            // 不可靠（对拍轮 mismatch 2/3 实证），因此不做文本匹配。
+            // 注意：这使全部子命令的用法错误统一退 64（此前 anyhow 路径退 1），
+            // 行为变化已登记。
+            match error.kind() {
+                clap::error::ErrorKind::DisplayHelp
+                | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                | clap::error::ErrorKind::DisplayVersion => {
+                    println!("{}", error.render());
+                    std::process::exit(0);
+                }
+                clap::error::ErrorKind::InvalidValue
+                | clap::error::ErrorKind::UnknownArgument
+                | clap::error::ErrorKind::InvalidSubcommand
+                | clap::error::ErrorKind::NoEquals
+                | clap::error::ErrorKind::ValueValidation
+                | clap::error::ErrorKind::TooManyValues
+                | clap::error::ErrorKind::TooFewValues
+                | clap::error::ErrorKind::WrongNumberOfValues
+                | clap::error::ErrorKind::ArgumentConflict
+                | clap::error::ErrorKind::MissingRequiredArgument
+                | clap::error::ErrorKind::MissingSubcommand
+                | clap::error::ErrorKind::InvalidUtf8 => {
+                    eprintln!("{error}");
+                    std::process::exit(64);
+                }
+                _ => return Err(error.into()),
+            }
+        }
+    };
 
     match cli.command {
         #[cfg(all(unix, feature = "headless"))]
@@ -119,7 +161,19 @@ async fn async_main() -> anyhow::Result<()> {
             principal,
             model_socket,
             microduck_socket,
-        } => host::serve(socket, principal, model_socket, microduck_socket).await,
+            microduck_agent_socket,
+            allow_motion,
+        } => {
+            host::serve(
+                socket,
+                principal,
+                model_socket,
+                microduck_socket,
+                microduck_agent_socket,
+                allow_motion,
+            )
+            .await
+        }
         #[cfg(feature = "cloud-providers")]
         Commands::Chat { model } => {
             let mut config = commands::load_config()?;
@@ -153,7 +207,7 @@ async fn async_main() -> anyhow::Result<()> {
                     crate::chat::select_provider(&candidate.agent.model, candidate)
                         .map_err(|error| claw_api::ClawError::Provider(error.to_string()))
                 }),
-            ));
+            )?);
             let facade =
                 claw_runtime::RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&services));
             facade.initialize().await?;

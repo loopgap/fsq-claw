@@ -387,6 +387,7 @@ impl VoiceSession {
             return Err(VoiceError::Time);
         }
         let request = CommandRequest {
+            skill_invocations: None,
             thread_id: identity.thread_id,
             request_id: identity.request_id,
             user_message: text,

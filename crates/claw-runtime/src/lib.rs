@@ -11,8 +11,10 @@ pub mod facade;
 mod file_lock;
 pub mod intelligence;
 pub mod logging;
+mod media;
 #[cfg(all(feature = "robot", unix))]
 mod microduck_health;
+pub mod migration;
 pub mod orchestrator;
 pub mod projection;
 pub mod restart;
@@ -49,6 +51,8 @@ pub use controller::*;
 pub use facade::*;
 pub use intelligence::*;
 pub use logging::{RuntimeLogEntry, RuntimeLogManager, RuntimeLogStatus};
+pub use media::MediaGcReport;
+pub use migration::{StorageMigrationReport, prepare_storage_migration};
 pub use orchestrator::*;
 pub use projection::*;
 pub use scheduler::*;
@@ -62,6 +66,10 @@ pub use heartbeat::*;
 pub use robot::*;
 pub use services::*;
 pub use session::*;
+pub use skill_run::{
+    FrozenSkillInvocation, FrozenSkillPlan, SkillInvocationPreview, SkillPlanPreview,
+    SkillStepPreview,
+};
 pub use sop::*;
 pub use task_pool::*;
 pub use watchdog::*;

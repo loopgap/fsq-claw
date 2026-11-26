@@ -1,9 +1,1 @@
-[
-  {
-    "id": "GHSA-fc5q-39xc-vjpf",
-    "package": "picomatch",
-    "severity": "high",
-    "expires": "2026-12-18",
-    "reason": "picomatch ReDoS (<=4.0.7 全线受影响) 上游 patched_versions=null 无修复版（npm audit 2026-11-18 实测）；12 条 HIGH 全经 eslint/vite/vitest 开发工具链传播——构建/测试期依赖，GUI 生产依赖门 gui-audit-production 同轮 PASS 实证零运行时暴露；豁免到期 2026-12-18 强制复审（届时上游修复则刷新锁文件移除本条）"
-  }
-]
+[]

@@ -74,8 +74,15 @@ pub trait Memory: Send + Sync {
         self.store(content, metadata).await
     }
 
-    /// Search for similar memories
+    /// Search using natural-language text, without implicit query operators.
     async fn search(&self, query: String, limit: usize) -> Result<Vec<SearchResult>>;
+
+    /// Recall reviewed historical evidence. Unsupported backends fail closed.
+    async fn recall(&self, _query: String, _limit: usize) -> Result<Vec<SearchResult>> {
+        Err(crate::ClawError::Memory(
+            "reviewed memory recall is unavailable for this backend".into(),
+        ))
+    }
 
     /// Get a memory by ID
     async fn get(&self, id: &str) -> Result<Option<MemoryEntry>>;
@@ -212,6 +219,51 @@ mod tests {
         let json = serde_json::to_string(&entry).unwrap();
         let deserialized: MemoryEntry = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.embedding.unwrap(), vec![1.0, 2.0]);
+    }
+
+    struct SearchOnlyMemory(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl Memory for SearchOnlyMemory {
+        async fn search(&self, _: String, _: usize) -> Result<Vec<SearchResult>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+        async fn store(&self, _: String, _: MemoryMetadata) -> Result<String> {
+            unreachable!()
+        }
+        async fn get(&self, _: &str) -> Result<Option<MemoryEntry>> {
+            unreachable!()
+        }
+        async fn delete(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        async fn update(&self, _: &str, _: String, _: MemoryMetadata) -> Result<()> {
+            unreachable!()
+        }
+        async fn count(&self) -> Result<usize> {
+            unreachable!()
+        }
+        async fn clear(&self) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn reviewed_recall_is_unavailable_without_backend_support() {
+        let memory = SearchOnlyMemory(std::sync::atomic::AtomicUsize::new(0));
+        let error = memory.recall("microduck".into(), 8).await.unwrap_err();
+        assert!(matches!(error, crate::ClawError::Memory(ref message)
+            if message == "reviewed memory recall is unavailable for this backend"));
+        assert_eq!(memory.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            memory
+                .search("microduck".into(), 8)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(memory.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
