@@ -2199,13 +2199,21 @@ impl RuntimeFacade {
                 agent_id.to_string(),
             )));
         }
-        Ok(self
-            .tool_profiles
-            .read()
+        if let Some(profile) = self.tool_profiles.read().await.get(agent_id).cloned() {
+            return Ok(profile);
+        }
+        let profile = self
+            .services
+            .session_manager()
+            .get_agent(agent_id)
+            .await?
+            .ok_or_else(|| ClawError::NotFound(agent_id.to_string()))?
+            .tool_profile;
+        self.tool_profiles
+            .write()
             .await
-            .get(agent_id)
-            .cloned()
-            .unwrap_or_else(AgentToolProfile::all))
+            .insert(agent_id.to_string(), profile.clone());
+        Ok(profile)
     }
 
     /// Validate and install a profile for future requests of one agent.
@@ -2264,6 +2272,27 @@ impl RuntimeFacade {
     }
 
     pub async fn apply_approved_agent_tool_profile(
+        self: &Arc<Self>,
+        proposal_id: &str,
+        agent_id: &str,
+        profile: AgentToolProfile,
+    ) -> Result<AgentToolProfile, RuntimeFacadeError> {
+        let facade = Arc::clone(self);
+        let proposal_id = proposal_id.to_string();
+        let agent_id = agent_id.to_string();
+        // The reviewed write and its projection keep their gates if the caller leaves.
+        tokio::spawn(async move {
+            facade
+                .apply_approved_agent_tool_profile_inner(&proposal_id, &agent_id, profile)
+                .await
+        })
+        .await
+        .map_err(|error| {
+            ClawError::Execution(format!("tool profile application worker failed: {error}"))
+        })?
+    }
+
+    async fn apply_approved_agent_tool_profile_inner(
         &self,
         proposal_id: &str,
         agent_id: &str,
@@ -2284,8 +2313,10 @@ impl RuntimeFacade {
         if !matches!(
             proposal.domain,
             GovernanceDomain::Permission | GovernanceDomain::Plugin
-        ) || !proposal.is_approved()
-            || proposal.target != format!("agent:{agent_id}/tool-profile")
+        ) || !matches!(
+            proposal.status,
+            claw_api::GovernanceStatus::Approved | claw_api::GovernanceStatus::Applied
+        ) || proposal.target != format!("agent:{agent_id}/tool-profile")
         {
             return Err(ClawError::GovernanceStale {
                 proposal_id: proposal_id.to_string(),
@@ -2293,10 +2324,7 @@ impl RuntimeFacade {
             }
             .into());
         }
-        let current = self.agent_tool_profile_unlocked(agent_id).await?;
-        if fingerprint_serializable(&current)? != proposal.before_fingerprint
-            || fingerprint_serializable(&profile)? != proposal.after_fingerprint
-        {
+        if fingerprint_serializable(&profile)? != proposal.after_fingerprint {
             return Err(ClawError::GovernanceStale {
                 proposal_id: proposal_id.to_string(),
                 reason: "tool profile changed after review".to_string(),
@@ -2308,18 +2336,26 @@ impl RuntimeFacade {
             .map_err(|error| {
                 RuntimeFacadeError::Claw(ClawError::PermissionDenied(error.to_string()))
             })?;
-        self.services
+        if let Err(error) = self
+            .services
             .session_manager()
-            .update_agent_tool_profile(agent_id, &profile)
-            .await?;
+            .apply_approved_agent_tool_profile(RUNTIME_NAMESPACE, proposal_id, agent_id, &profile)
+            .await
+        {
+            // Commit/receipt failure may be uncertain; never retain a stale projection.
+            let persisted = self.services.session_manager().get_agent(agent_id).await;
+            let mut profiles = self.tool_profiles.write().await;
+            if let Ok(Some(agent)) = persisted {
+                profiles.insert(agent_id.to_string(), agent.tool_profile);
+            } else {
+                profiles.remove(agent_id);
+            }
+            return Err(error.into());
+        }
         self.tool_profiles
             .write()
             .await
             .insert(agent_id.to_string(), profile.clone());
-        self.services
-            .session_manager()
-            .mark_governance_applied(RUNTIME_NAMESPACE, proposal_id, &proposal.after_fingerprint)
-            .await?;
         Ok(profile)
     }
 

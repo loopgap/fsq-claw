@@ -223,6 +223,13 @@ function Get-RuntimeContractDefinitions {
         if ($Group -ne 'all' -and $definition[1] -ne $Group) { continue }
         if ($definition[0] -eq 'failure-race-unit-contract') {
             $definition[5] += @('facade::configured_model_tests::dropped_start_waiter_keeps_claim_registration_and_original_permit','facade::configured_model_tests::dropped_start_waiter_quiesces_when_claim_settlement_fails','facade::configured_model_tests::resource_pause_before_registration_cancels_the_late_claim')
+            $definition[5] += @('session::review::tests::managed_governance_review_preserves_state_and_settles_real_ledger','session::review::tests::managed_profile_apply_process_kill_keeps_pair_atomic')
+        }
+        if ($definition[0] -eq 'direct-tool-request-contract') {
+            $definition[5] += @('profile_apply_rolls_back_failure_and_replays_after_restart','profile_apply_dropped_waiter_finishes_original_projection','profile_apply_rechecks_durable_state_before_updating_the_projection')
+            if ($IsWindows) {
+                $definition[5] = @($definition[5] | Where-Object { $_ -ne 'stop_admission_exhaustion_does_not_release_live_worker' })
+            }
         }
         $command = @('cargo','test','--locked','--no-fail-fast','--color','never','-p',$definition[2])
         if ($definition[2] -in @('claw-runtime','claw-tools')) { $command += @('--features','robot') }

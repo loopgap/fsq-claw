@@ -1,13 +1,15 @@
 use super::management::{ManagementSuccess, management_statement};
 use super::{
-    ECC_CYCLE_SELECT, EccCycleRow, GovernanceProposalRow, MemoryWriteFailure, SessionManager,
-    ecc_cycle_from_row, ecc_review_status_name, governance_domain_name,
+    AgentToolProfile, ECC_CYCLE_SELECT, EccCycleRow, GovernanceProposalRow, MemoryWriteFailure,
+    SessionManager, ecc_cycle_from_row, ecc_review_status_name, governance_domain_name,
     governance_proposal_from_row, governance_status_name, upsert_ecc_cycle_tx,
     with_memory_reservation,
 };
+use crate::governance::fingerprint_serializable;
 use claw_api::{
     ActionSummary, ClawError, EccCycleProjection, EccReviewDecision, EccReviewStatus,
-    GovernanceDecision, GovernanceProposal, GovernanceStatus, ecc_verdict, ecc_verdict_source,
+    GovernanceDecision, GovernanceDomain, GovernanceProposal, GovernanceStatus, ecc_verdict,
+    ecc_verdict_source,
 };
 use serde::Serialize;
 use sqlx::{AssertSqlSafe, Connection, SqliteConnection};
@@ -426,6 +428,121 @@ impl SessionManager {
             })
         }).await
     }
+
+    /// Apply the reviewed profile and its audit state in one owned WAL transaction.
+    pub(crate) async fn apply_approved_agent_tool_profile(
+        &self,
+        namespace: &str,
+        proposal_id: &str,
+        agent_id: &str,
+        profile: &AgentToolProfile,
+    ) -> Result<GovernanceProposal, ClawError> {
+        let payload = serialized_size(profile)?;
+        let payload = self.validate_management_input(&[
+            namespace.len(),
+            proposal_id.len(),
+            agent_id.len(),
+            payload,
+        ])?;
+        let candidate_fingerprint = fingerprint_serializable(profile)?;
+        let serialized = serde_json::to_string(profile)
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        let input = (
+            namespace.to_string(),
+            proposal_id.to_string(),
+            agent_id.to_string(),
+            serialized,
+            candidate_fingerprint,
+        );
+        self.management_write(payload, true, false, input, |connection, (namespace, proposal_id, agent_id, serialized, candidate_fingerprint), _managed| {
+            Box::pin(async move {
+                let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await
+                    .map_err(|error| MemoryWriteFailure::Unknown(ClawError::Database(error.to_string())))?;
+                let outcome: Result<(GovernanceProposal, bool), ClawError> = async {
+                    let current = read_governance_proposal(&mut transaction, &namespace, &proposal_id)
+                        .await?.ok_or_else(|| ClawError::NotFound(proposal_id.clone()))?;
+                    if !matches!(current.domain, GovernanceDomain::Permission | GovernanceDomain::Plugin)
+                        || current.target != format!("agent:{agent_id}/tool-profile")
+                        || !matches!(current.status, GovernanceStatus::Approved | GovernanceStatus::Applied)
+                        || current.after_fingerprint != candidate_fingerprint
+                    {
+                        return Err(ClawError::GovernanceStale {
+                            proposal_id: proposal_id.clone(),
+                            reason: "tool profile proposal does not match the approved application".into(),
+                        });
+                    }
+                    let previous: String = sqlx::query_scalar(
+                        "SELECT tool_profile FROM agents WHERE id = ? AND archived = 0",
+                    ).bind(&agent_id).fetch_optional(&mut *transaction).await
+                        .map_err(|error| ClawError::Database(error.to_string()))?
+                        .ok_or_else(|| ClawError::NotFound(agent_id.clone()))?;
+                    let previous_profile: AgentToolProfile = serde_json::from_str(&previous)
+                        .map_err(|error| ClawError::Serialization(error.to_string()))?;
+                    let actual = fingerprint_serializable(&previous_profile)?;
+                    if current.status == GovernanceStatus::Applied {
+                        if actual == candidate_fingerprint {
+                            return Ok((current, false));
+                        }
+                        return Err(ClawError::GovernanceStale {
+                            proposal_id: proposal_id.clone(),
+                            reason: "applied profile no longer matches its durable receipt".into(),
+                        });
+                    }
+                    if actual != current.before_fingerprint {
+                        return Err(ClawError::GovernanceStale {
+                            proposal_id: proposal_id.clone(),
+                            reason: "stored tool profile changed after review".into(),
+                        });
+                    }
+                    let now = chrono::Utc::now().to_rfc3339();
+                    let updated = sqlx::query(
+                        "UPDATE agents SET tool_profile = ?, updated_at = ? WHERE id = ? AND archived = 0 AND tool_profile = ?",
+                    ).bind(&serialized).bind(&now).bind(&agent_id).bind(&previous)
+                        .execute(&mut *transaction).await
+                        .map_err(|error| ClawError::Database(error.to_string()))?;
+                    if updated.rows_affected() != 1 {
+                        return Err(ClawError::GovernanceStale {
+                            proposal_id: proposal_id.clone(),
+                            reason: "stored tool profile changed during application".into(),
+                        });
+                    }
+                    #[cfg(test)]
+                    tests::pause_profile_apply("after-profile-update", &namespace, &proposal_id).await;
+                    let updated = sqlx::query(
+                        "UPDATE governance_changes SET status = 'applied', audit_reference = ?, applied_at = ? WHERE namespace = ? AND proposal_id = ? AND status = 'approved'",
+                    ).bind(format!("governance-apply:{proposal_id}")).bind(now).bind(&namespace).bind(&proposal_id)
+                        .execute(&mut *transaction).await
+                        .map_err(|error| ClawError::Database(error.to_string()))?;
+                    if updated.rows_affected() != 1 {
+                        return Err(ClawError::GovernanceStale {
+                            proposal_id: proposal_id.clone(),
+                            reason: "proposal changed during application".into(),
+                        });
+                    }
+                    let applied = read_governance_proposal(&mut transaction, &namespace, &proposal_id)
+                        .await?.ok_or_else(|| ClawError::NotFound(proposal_id.clone()))?;
+                    Ok((applied, true))
+                }.await;
+                match outcome {
+                    Ok((record, true)) => {
+                        transaction.commit().await.map_err(|error| {
+                            MemoryWriteFailure::Unknown(ClawError::Database(error.to_string()))
+                        })?;
+                        #[cfg(test)]
+                        tests::pause_profile_apply("after-commit", &namespace, &proposal_id).await;
+                        Ok(ManagementSuccess::Committed(Ok(record)))
+                    }
+                    result => {
+                        transaction.rollback().await.map_err(|error| {
+                            MemoryWriteFailure::Unknown(ClawError::Database(format!("tool profile rollback failed: {error}")))
+                        })?;
+                        result.map(|(record, _)| ManagementSuccess::Unwritten(Ok(record)))
+                            .map_err(MemoryWriteFailure::NotCommitted)
+                    }
+                }
+            })
+        }).await
+    }
 }
 
 #[cfg(test)]
@@ -436,7 +553,7 @@ mod tests {
     use claw_api::{EccCorrection, EccSignal, EccStage, GovernanceDomain};
     use claw_memory::sqlite_vfs::WalVfsDatabase;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     fn cycle(run_id: &str) -> EccCycleProjection {
@@ -524,6 +641,20 @@ mod tests {
         legacy.close().await;
         drop(legacy);
 
+        let (manager, ledger, vfs, memory_path) = managed_open(root).await;
+        (directory, manager, ledger, vfs, memory_path)
+    }
+
+    async fn managed_open(
+        root: &Path,
+    ) -> (
+        SessionManager,
+        Arc<crate::storage_budget::StorageBudget>,
+        WalVfsDatabase,
+        PathBuf,
+    ) {
+        let memory_path = root.join("memory.sqlite3");
+        let graph_path = root.join("graph.sqlite3");
         let limits = StorageLimits::default();
         let ledger = crate::storage_budget::StorageBudget::new(
             root,
@@ -556,7 +687,152 @@ mod tests {
             .await
             .unwrap();
         manager.bind_storage_limits(limits, 30).await.unwrap();
-        (directory, manager, ledger, vfs, memory_path)
+        (manager, ledger, vfs, memory_path)
+    }
+
+    const PROFILE_KILL_ROOT: &str = "CLAW_PROFILE_APPLY_KILL_ROOT";
+    const PROFILE_KILL_STAGE: &str = "CLAW_PROFILE_APPLY_KILL_STAGE";
+
+    pub(super) async fn pause_profile_apply(stage: &str, namespace: &str, proposal_id: &str) {
+        if namespace != "runtime"
+            || proposal_id != "profile-crash-test"
+            || std::env::var(PROFILE_KILL_STAGE).as_deref() != Ok(stage)
+        {
+            return;
+        }
+        let root = PathBuf::from(
+            std::env::var_os(PROFILE_KILL_ROOT).expect("kill helper requires an isolated root"),
+        );
+        let mut marker = std::fs::File::create(root.join("profile-apply.marker")).unwrap();
+        marker.write_all(stage.as_bytes()).unwrap();
+        marker.sync_all().unwrap();
+        std::future::pending::<()>().await;
+    }
+
+    #[tokio::test]
+    async fn managed_profile_apply_process_kill_keeps_pair_atomic() {
+        fn candidate() -> AgentToolProfile {
+            let mut profile = AgentToolProfile::all();
+            profile.disabled_tools.insert("file".into());
+            profile
+        }
+        if let Some(root) = std::env::var_os(PROFILE_KILL_ROOT) {
+            let (manager, _ledger, _vfs, _path) = managed_open(Path::new(&root)).await;
+            manager
+                .apply_approved_agent_tool_profile(
+                    "runtime",
+                    "profile-crash-test",
+                    "profile-agent",
+                    &candidate(),
+                )
+                .await
+                .unwrap();
+            panic!("kill helper did not reach its requested boundary");
+        }
+        for stage in ["after-profile-update", "after-commit"] {
+            let (directory, manager, ledger, vfs, _path) = managed_fixture().await;
+            manager
+                .ensure_agent("profile-agent", "Profile test", "none")
+                .await
+                .unwrap();
+            let before = manager
+                .get_agent("profile-agent")
+                .await
+                .unwrap()
+                .unwrap()
+                .tool_profile;
+            let mut proposal = proposal();
+            proposal.proposal_id = "profile-crash-test".into();
+            proposal.domain = GovernanceDomain::Permission;
+            proposal.target = "agent:profile-agent/tool-profile".into();
+            proposal.before_fingerprint = fingerprint_serializable(&before).unwrap();
+            proposal.after_fingerprint = fingerprint_serializable(&candidate()).unwrap();
+            manager
+                .create_governance_proposal("runtime", &proposal)
+                .await
+                .unwrap();
+            let approved = manager
+                .review_governance_proposal(
+                    "runtime",
+                    &proposal.proposal_id,
+                    GovernanceDecision::Approve,
+                    "test-reviewer",
+                )
+                .await
+                .unwrap();
+            assert_ledger_settled(&ledger).await;
+            manager.close().await;
+            drop(manager);
+            drop(vfs);
+            drop(ledger);
+            let child_log =
+                std::fs::File::create(directory.path().join("profile-child.log")).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::review::tests::managed_profile_apply_process_kill_keeps_pair_atomic",
+                    "--nocapture",
+                ])
+                .env(PROFILE_KILL_ROOT, directory.path())
+                .env(PROFILE_KILL_STAGE, stage)
+                .stdout(child_log.try_clone().unwrap())
+                .stderr(child_log)
+                .spawn()
+                .unwrap();
+            let marker = directory.path().join("profile-apply.marker");
+            let started = std::time::Instant::now();
+            let mut reached = false;
+            while started.elapsed() < std::time::Duration::from_secs(5) {
+                if std::fs::read(&marker).is_ok_and(|data| data == stage.as_bytes()) {
+                    reached = true;
+                    break;
+                }
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let killed = child.kill();
+            let exited = child.wait();
+            assert!(
+                reached,
+                "child missed {stage}: {}",
+                std::fs::read_to_string(directory.path().join("profile-child.log")).unwrap()
+            );
+            killed.unwrap();
+            assert!(!exited.unwrap().success());
+            for reopen in 0..2 {
+                let (manager, ledger, vfs, _path) = managed_open(directory.path()).await;
+                let actual = manager
+                    .get_agent("profile-agent")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .tool_profile;
+                let record = manager
+                    .get_governance_proposal("runtime", &proposal.proposal_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if stage == "after-commit" {
+                    assert_eq!(actual, candidate(), "reopen {reopen}");
+                    assert_eq!(record.status, GovernanceStatus::Applied);
+                    assert!(record.applied_at.is_some());
+                } else {
+                    assert_eq!(actual, before, "reopen {reopen}");
+                    assert_eq!(record, approved);
+                }
+                let status = ledger.status().await.unwrap();
+                assert!(
+                    status.reservations > 0 && status.reserved_bytes > 0,
+                    "kill before receipt settlement must preserve unknown WAL work: {status:?}"
+                );
+                manager.close().await;
+                drop(manager);
+                drop(vfs);
+                drop(ledger);
+            }
+        }
     }
 
     async fn assert_ledger_settled(ledger: &crate::storage_budget::StorageBudget) {

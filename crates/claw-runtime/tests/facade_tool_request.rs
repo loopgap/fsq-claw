@@ -298,7 +298,7 @@ async fn read_graph(config: &Config, run_id: &str) -> (GraphCheckpoint, ToolActi
     )
 }
 
-async fn disable_tool(facade: &RuntimeFacade, agent_id: &str, name: &str) {
+async fn disable_tool(facade: &Arc<RuntimeFacade>, agent_id: &str, name: &str) {
     let mut profile = AgentToolProfile::all();
     profile.disabled_tools.insert(name.into());
     let proposal = facade
@@ -317,6 +317,294 @@ async fn disable_tool(facade: &RuntimeFacade, agent_id: &str, name: &str) {
         .apply_approved_agent_tool_profile(&proposal.proposal_id, agent_id, profile)
         .await
         .unwrap();
+}
+
+async fn profile_trigger(config: &Config, statement: &'static str) {
+    let legacy = claw_runtime::SessionManager::open(&config.memory.path)
+        .await
+        .unwrap();
+    legacy.close().await;
+    drop(legacy);
+    let mut connection = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&config.memory.path),
+    )
+    .await
+    .unwrap();
+    sqlx::query(statement)
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn profile_apply_rolls_back_failure_and_replays_after_restart() {
+    use claw_api::GovernanceStatus;
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    profile_trigger(
+        &config,
+        "CREATE TRIGGER reject_profile_apply BEFORE UPDATE ON governance_changes \
+         WHEN NEW.status = 'applied' BEGIN SELECT RAISE(ABORT, 'profile apply refused'); END",
+    )
+    .await;
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool::new());
+    let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let agent_id = "default-agent";
+    let before = facade.agent_tool_profile(agent_id).await.unwrap();
+    let mut candidate = before.clone();
+    candidate.disabled_tools.insert(TOOL.into());
+    let proposal = facade
+        .propose_agent_tool_profile(agent_id, candidate.clone(), "test-operator")
+        .await
+        .unwrap();
+    let approved = facade
+        .review_governance_change(
+            &proposal.proposal_id,
+            GovernanceDecision::Approve,
+            "test-reviewer",
+        )
+        .await
+        .unwrap();
+    let error = facade
+        .apply_approved_agent_tool_profile(&proposal.proposal_id, agent_id, candidate.clone())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("profile apply refused"));
+    assert_eq!(facade.agent_tool_profile(agent_id).await.unwrap(), before);
+    assert_eq!(
+        services
+            .session_manager()
+            .get_agent(agent_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .tool_profile,
+        before
+    );
+    assert_eq!(
+        services
+            .session_manager()
+            .get_governance_proposal("runtime", &proposal.proposal_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        approved
+    );
+    facade.shutdown().await.unwrap();
+    drop(facade);
+    drop(services);
+    profile_trigger(&config, "DROP TRIGGER reject_profile_apply").await;
+    let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    assert_eq!(facade.agent_tool_profile(agent_id).await.unwrap(), before);
+    assert_eq!(
+        facade
+            .apply_approved_agent_tool_profile(&proposal.proposal_id, agent_id, candidate.clone())
+            .await
+            .unwrap(),
+        candidate
+    );
+    let applied = services
+        .session_manager()
+        .get_governance_proposal("runtime", &proposal.proposal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(applied.status, GovernanceStatus::Applied);
+    assert_eq!(applied.reviewer_id, approved.reviewer_id);
+    assert!(applied.applied_at.is_some());
+    let (first, second) = tokio::join!(
+        facade.apply_approved_agent_tool_profile(
+            &proposal.proposal_id,
+            agent_id,
+            candidate.clone()
+        ),
+        facade.apply_approved_agent_tool_profile(
+            &proposal.proposal_id,
+            agent_id,
+            candidate.clone()
+        ),
+    );
+    assert_eq!(first.unwrap(), candidate);
+    assert_eq!(second.unwrap(), candidate);
+    assert_eq!(
+        services
+            .session_manager()
+            .get_governance_proposal("runtime", &proposal.proposal_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        applied
+    );
+    assert!(matches!(
+        facade
+            .apply_approved_agent_tool_profile(&proposal.proposal_id, agent_id, before)
+            .await,
+        Err(RuntimeFacadeError::Claw(ClawError::GovernanceStale { .. }))
+    ));
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    facade.shutdown().await.unwrap();
+    drop(facade);
+    drop(services);
+    let (services, facade) = open(&config, vec![tool], provider).await;
+    assert_eq!(
+        facade.agent_tool_profile(agent_id).await.unwrap(),
+        candidate
+    );
+    assert_eq!(
+        services
+            .session_manager()
+            .get_governance_proposal("runtime", &proposal.proposal_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        applied
+    );
+    facade.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn profile_apply_dropped_waiter_finishes_original_projection() {
+    use claw_api::GovernanceStatus;
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool::new());
+    let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let agent_id = "default-agent";
+    let mut candidate = facade.agent_tool_profile(agent_id).await.unwrap();
+    candidate.disabled_tools.insert(TOOL.into());
+    let proposal = facade
+        .propose_agent_tool_profile(agent_id, candidate.clone(), "test-operator")
+        .await
+        .unwrap();
+    facade
+        .review_governance_change(
+            &proposal.proposal_id,
+            GovernanceDecision::Approve,
+            "test-reviewer",
+        )
+        .await
+        .unwrap();
+    let mut writer = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&config.memory.path),
+    )
+    .await
+    .unwrap();
+    let transaction = writer.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let mut applying = Box::pin(facade.apply_approved_agent_tool_profile(
+        &proposal.proposal_id,
+        agent_id,
+        candidate.clone(),
+    ));
+    assert!(futures::poll!(&mut applying).is_pending());
+    drop(applying);
+    transaction.rollback().await.unwrap();
+    writer.close().await.unwrap();
+    let applied = tokio::time::timeout(SETTLE, async {
+        loop {
+            let record = services
+                .session_manager()
+                .get_governance_proposal("runtime", &proposal.proposal_id)
+                .await
+                .unwrap()
+                .unwrap();
+            if record.status == GovernanceStatus::Applied {
+                break record;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the accepted application must finish after its caller leaves");
+    assert_eq!(
+        facade.agent_tool_profile(agent_id).await.unwrap(),
+        candidate
+    );
+    assert_eq!(
+        services
+            .session_manager()
+            .get_agent(agent_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .tool_profile,
+        candidate
+    );
+    assert_eq!(
+        facade
+            .apply_approved_agent_tool_profile(&proposal.proposal_id, agent_id, candidate)
+            .await
+            .unwrap()
+            .disabled_tools,
+        [TOOL.to_string()].into()
+    );
+    assert_eq!(
+        services
+            .session_manager()
+            .get_governance_proposal("runtime", &proposal.proposal_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        applied
+    );
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    facade.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn profile_apply_rechecks_durable_state_before_updating_the_projection() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool::new());
+    let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let agent_id = "default-agent";
+    let before = facade.agent_tool_profile(agent_id).await.unwrap();
+    let mut candidate = before.clone();
+    candidate.disabled_tools.insert(TOOL.into());
+    let proposal = facade
+        .propose_agent_tool_profile(agent_id, candidate.clone(), "test-operator")
+        .await
+        .unwrap();
+    let approved = facade
+        .review_governance_change(
+            &proposal.proposal_id,
+            GovernanceDecision::Approve,
+            "test-reviewer",
+        )
+        .await
+        .unwrap();
+    // Another writer changes the durable row while this facade still has its old projection.
+    let mut changed = before;
+    changed.id = "other-owner".into();
+    services
+        .session_manager()
+        .update_agent_tool_profile(agent_id, &changed)
+        .await
+        .unwrap();
+    assert!(matches!(
+        facade
+            .apply_approved_agent_tool_profile(&proposal.proposal_id, agent_id, candidate)
+            .await,
+        Err(RuntimeFacadeError::Claw(ClawError::GovernanceStale { .. }))
+    ));
+    assert_eq!(facade.agent_tool_profile(agent_id).await.unwrap(), changed);
+    assert_eq!(
+        services
+            .session_manager()
+            .get_governance_proposal("runtime", &proposal.proposal_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        approved
+    );
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    facade.shutdown().await.unwrap();
 }
 
 #[tokio::test]
