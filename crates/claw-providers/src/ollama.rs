@@ -30,6 +30,8 @@ struct OllamaOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    num_predict: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop: Option<Vec<String>>,
@@ -62,6 +64,8 @@ struct OllamaRequestFunctionCall {
 struct OllamaChatResponse {
     message: OllamaResponseMessage,
     done: bool,
+    #[serde(default)]
+    done_reason: Option<String>,
 }
 
 /// Ollama response message
@@ -174,12 +178,13 @@ impl OllamaProvider {
                 .is_some_and(|value| value.abs() > f32::EPSILON)
         {
             return Err(ClawError::Config(
-                "native Ollama chat supports temperature, top_p, and stop_sequences; penalties are unsupported"
+                "native Ollama chat supports max_tokens, temperature, top_p, and stop_sequences; penalties are unsupported"
                     .to_string(),
             ));
         }
 
         let temperature = request.temperature;
+        let num_predict = request.max_tokens;
         let top_p = request
             .top_p
             .filter(|value| (*value - 1.0).abs() > f32::EPSILON);
@@ -187,11 +192,12 @@ impl OllamaProvider {
             .stop_sequences
             .clone()
             .filter(|stops| !stops.is_empty());
-        if temperature.is_none() && top_p.is_none() && stop.is_none() {
+        if temperature.is_none() && num_predict.is_none() && top_p.is_none() && stop.is_none() {
             Ok(None)
         } else {
             Ok(Some(OllamaOptions {
                 temperature,
+                num_predict,
                 top_p,
                 stop,
             }))
@@ -344,11 +350,13 @@ fn response_to_stream_chunk(response: OllamaChatResponse) -> Result<Option<Strea
             tool_calls,
         },
         finish_reason: if is_done {
-            Some(if has_tool_calls {
-                "tool_calls".to_string()
-            } else {
-                "stop".to_string()
-            })
+            Some(response.done_reason.unwrap_or_else(|| {
+                if has_tool_calls {
+                    "tool_calls".to_string()
+                } else {
+                    "stop".to_string()
+                }
+            }))
         } else {
             None
         },
@@ -410,6 +418,12 @@ impl Provider for OllamaProvider {
             .await
             .map_err(|e| ClawError::Provider(format!("Parse error: {e}")))?;
 
+        if !ollama_response.done {
+            return Err(ClawError::Provider(
+                "native Ollama returned a non-terminal chat response: done=false".into(),
+            ));
+        }
+
         let tool_calls = ollama_response
             .message
             .tool_calls
@@ -446,11 +460,11 @@ impl Provider for OllamaProvider {
         Ok(Response {
             content,
             tool_calls,
-            finish_reason: if ollama_response.done {
-                Some("stop".to_string())
-            } else {
-                None
-            },
+            finish_reason: ollama_response.done.then(|| {
+                ollama_response
+                    .done_reason
+                    .unwrap_or_else(|| "stop".to_string())
+            }),
             usage: None,
         })
     }
@@ -824,9 +838,14 @@ mod tests {
         request.temperature = Some(0.7);
         request.top_p = Some(0.5);
         request.stop_sequences = Some(vec!["END".to_string()]);
+        request.max_tokens = Some(512);
 
         let response = provider.chat(&request).await.expect("request succeeds");
         assert_eq!(response.content.as_deref(), Some("ok"));
+        let sent = mock_server.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(body["options"]["num_predict"], 512);
     }
 
     #[tokio::test]
@@ -1267,6 +1286,82 @@ mod tests {
             results[1].as_ref().unwrap().delta.content.as_deref(),
             Some(" world")
         );
+    }
+
+    #[tokio::test]
+    async fn truncated_chat_preserves_done_reason() {
+        for with_tool in [false, true] {
+            let mock_server = MockServer::start().await;
+            let mut message = serde_json::json!({"role": "assistant", "content": "partial"});
+            if with_tool {
+                message["tool_calls"] = serde_json::json!([{
+                    "function": {"name": "lookup", "arguments": {"city": "Paris"}}
+                }]);
+            }
+            Mock::given(method("POST"))
+                .and(path("/api/chat"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "message": message, "done": true, "done_reason": "length"
+                })))
+                .mount(&mock_server)
+                .await;
+            let provider = OllamaProvider::new("llama3.2".into(), mock_server.uri());
+            let response = provider.chat(&make_request()).await.unwrap();
+            assert_eq!(response.finish_reason.as_deref(), Some("length"));
+            assert_eq!(response.tool_calls.is_some(), with_tool);
+        }
+    }
+
+    #[tokio::test]
+    async fn nonterminal_chat_does_not_return_success() {
+        for with_tool in [false, true] {
+            let mock_server = MockServer::start().await;
+            let mut message = serde_json::json!({"role": "assistant", "content": "partial"});
+            if with_tool {
+                message["tool_calls"] = serde_json::json!([{
+                    "function": {"name": "lookup", "arguments": {"city": "Paris"}}
+                }]);
+            }
+            Mock::given(method("POST"))
+                .and(path("/api/chat"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "message": message, "done": false
+                })))
+                .mount(&mock_server)
+                .await;
+            let provider = crate::retry::RetryingProvider::new(
+                std::sync::Arc::new(OllamaProvider::new("llama3.2".into(), mock_server.uri())),
+                3,
+            );
+            let response = provider.chat(&make_request()).await;
+            assert_eq!(mock_server.received_requests().await.unwrap().len(), 1);
+            assert_eq!(provider.diagnostics().physical_attempts, 1);
+            assert_eq!(provider.diagnostics().retries, 0);
+            assert!(
+                matches!(response, Err(ClawError::Provider(ref message))
+                    if message.contains("non-terminal") && message.contains("done=false")),
+                "with_tool={with_tool}: {response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_stream_preserves_done_reason() {
+        for with_tool in [false, true] {
+            let mut message = serde_json::json!({"role": "assistant", "content": "partial"});
+            if with_tool {
+                message["tool_calls"] = serde_json::json!([{
+                    "function": {"name": "lookup", "arguments": {"city": "Paris"}}
+                }]);
+            }
+            let response = serde_json::from_value(serde_json::json!({
+                "message": message, "done": true, "done_reason": "length"
+            }))
+            .unwrap();
+            let chunk = response_to_stream_chunk(response).unwrap().unwrap();
+            assert_eq!(chunk.finish_reason.as_deref(), Some("length"));
+            assert_eq!(chunk.delta.tool_calls.is_some(), with_tool);
+        }
     }
 
     #[tokio::test]

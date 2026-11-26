@@ -218,12 +218,23 @@ class ConversionTests(unittest.TestCase):
             bridge.to_responses(request([history[0], {**history[1], "tool_call_id": "call-other"}]), cache)
 
     def test_incomplete_refusal_and_invalid_parameters_fail(self):
-        for reply in ({"status": "incomplete", "output": []}, {"status": "failed", "output": []},
+        partial = {"type": "message", "role": "assistant", "status": "incomplete",
+                   "content": [{"type": "output_text", "text": "unfinished plan"}]}
+        for reply in ({"status": "incomplete", "output": []},
+                      {"status": "incomplete", "output": [partial],
+                       "incomplete_details": {"reason": "max_output_tokens"}},
+                      {"status": "incomplete", "output": tool_output(),
+                       "incomplete_details": {"reason": "max_output_tokens"}},
+                      {"status": "failed", "output": []},
                       {"status": "completed", "output": [{"type": "message", "role": "assistant",
                           "content": [{"type": "refusal", "refusal": "no"}]}]},
                       {"status": "completed", "output": []}):
+            cache = declared_cache()
             with self.subTest(reply=reply), self.assertRaises(bridge.BridgeError):
-                bridge.from_responses(reply, bridge.OutputCache())
+                bridge.from_responses(reply, cache)
+            self.assertEqual(cache._by_id, {})
+            self.assertEqual(cache._item_count, 0)
+            self.assertEqual(cache._bytes, 0)
         for change in ({"model": "other"}, {"max_tokens": 0}, {"stream": True},
                        {"input_parts": [{"type": "image"}]}, {"temperature": "bad"},
                        {"presence_penalty": 0.1}, {"new_unhandled_option": "value"}):

@@ -4331,3 +4331,214 @@ fn test_maybe_compress_keeps_a_short_conversation_without_actual_savings() {
     agent.maybe_compress();
     assert_eq!(agent.messages(), before);
 }
+
+#[test]
+fn model_budget_preflight_shares_real_request_costs_and_rejects_empty_capacity() {
+    let provider = Arc::new(MockProviderCumulativeToolCalls::default());
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let config = AgentConfig {
+        max_context_tokens: 4096,
+        max_tokens: 512,
+        enable_reflection: false,
+        enable_kgr: false,
+        ..AgentConfig::default()
+    };
+    for tools in [
+        Vec::<Arc<dyn Tool>>::new(),
+        vec![Arc::new(CountingRecoveryTool(Arc::clone(&tool_calls)))],
+    ] {
+        let tool_count = tools.len();
+        let mut agent = Agent::new(provider.clone(), tools, config.clone());
+        agent.context.add_message(Message {
+            role: claw_api::Role::User,
+            content: "budget input".into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+        let budget = agent.model_context_budget().unwrap();
+        budget.ensure_model_input_capacity().unwrap();
+        let request = agent.build_request().unwrap();
+        assert_eq!(request.tools.as_ref().unwrap().len(), tool_count);
+        assert_eq!(request.max_tokens, Some(budget.output_reserve as u32));
+        assert_eq!(
+            serde_json::to_vec(request.tools.as_ref().unwrap().as_ref())
+                .unwrap()
+                .len()
+                + super::process::TOOL_DEFINITION_PROTOCOL_OVERHEAD_TOKENS,
+            budget.tool_schema_tokens,
+        );
+        let system: Vec<_> = request
+            .messages
+            .iter()
+            .filter(|m| m.role == claw_api::Role::System)
+            .cloned()
+            .collect();
+        assert_eq!(
+            crate::TokenEstimator::estimate_messages(&system),
+            budget.system_tokens
+        );
+        agent.config.max_tokens = (budget.context_window
+            - budget.headroom
+            - budget.system_tokens
+            - budget.tool_schema_tokens) as u32;
+        let boundary = agent.model_context_budget().unwrap();
+        assert_eq!(boundary.input_budget_tokens, Some(0));
+        assert!(boundary.ensure_model_input_capacity().is_err());
+        assert!(agent.build_request().is_err());
+        agent.config.max_tokens += 1;
+        let invalid = agent.model_context_budget().unwrap();
+        assert_eq!(invalid.input_budget_tokens, None);
+        let error = invalid
+            .ensure_model_input_capacity()
+            .unwrap_err()
+            .to_string();
+        for field in [
+            "window=",
+            "output_reserve=",
+            "headroom=",
+            "system_tokens=",
+            "tool_schema_tokens=",
+        ] {
+            assert!(error.contains(field), "{error}");
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+async fn assert_truncated_provider_response(streaming: bool, with_tool: bool) {
+    for reason in ["length", "max_tokens"] {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("truncated-provider.db");
+        std::fs::File::create(&database).unwrap();
+        let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
+        let trace_id = "truncated-provider-trace";
+        let (budget, ledger, owner, _permit) =
+            durable_request_fixture(&url, trace_id, "plan carefully").await;
+        let checkpoint = Arc::new(crate::CheckpointManager::new(&url).await.unwrap());
+        let graph_store = Arc::new(crate::SqliteCheckpointStore::new(&url).await.unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tools: Vec<Arc<dyn Tool>> = if with_tool {
+            vec![Arc::new(CountingRecoveryTool(Arc::clone(&calls)))]
+        } else {
+            vec![]
+        };
+        let kernel = Arc::new(crate::ExecutionKernel::with_tools(
+            tools.clone(),
+            claw_tools::PolicyGate::default(),
+        ));
+        let graph = Arc::new(crate::GraphRunner::new(kernel, graph_store.clone()));
+        let provider = Arc::new(ResponseContractProvider {
+            response: Response {
+                content: Some("unfinished plan".into()),
+                tool_calls: with_tool.then(|| {
+                    vec![claw_api::ToolCall {
+                        id: "truncated-action".into(),
+                        function: claw_api::FunctionCall {
+                            name: "counting_recovery".into(),
+                            arguments: "{}".into(),
+                        },
+                    }]
+                }),
+                finish_reason: Some(reason.into()),
+                usage: None,
+            },
+            calls: AtomicUsize::new(0),
+        });
+        let mut agent = Agent::new(
+            provider.clone(),
+            tools,
+            AgentConfig {
+                max_tokens: 512,
+                stream: streaming,
+                enable_reflection: false,
+                enable_kgr: false,
+                ..AgentConfig::default()
+            },
+        )
+        .with_durable_runtime(graph, checkpoint.clone())
+        .unwrap()
+        .with_task_budget(budget.clone())
+        .with_request_ledger(ledger.clone());
+        agent.set_graph_owner(owner);
+        let mut events = Vec::new();
+        let result = agent
+            .process_with_trace_and_events_with_ecc_and_input(
+                trace_id,
+                "plan carefully",
+                &[],
+                |event| events.push(event),
+                |_, _| {},
+            )
+            .await;
+        let saved = checkpoint.load(trace_id).await.unwrap();
+        let dependency = ledger
+            .dependency_work_for_resource("provider:response-contract")
+            .await
+            .unwrap();
+        let assistant_count = agent
+            .messages()
+            .iter()
+            .filter(|message| message.role == claw_api::Role::Assistant)
+            .count();
+        let diagnostic = format!(
+            "streaming={streaming}, with_tool={with_tool}, reason={reason}: result={result:?}, assistant_count={assistant_count}, checkpoint={:?}, tool_calls={}, provider_calls={}, active_work={}",
+            saved.as_ref().map(|saved| saved.phase),
+            calls.load(Ordering::SeqCst),
+            provider.calls.load(Ordering::SeqCst),
+            budget.active_work(),
+        );
+        graph_store.close().await;
+        checkpoint.close().await;
+        ledger.close().await;
+        drop(agent);
+        drop(checkpoint);
+        drop(graph_store);
+        drop(ledger);
+        root.close().unwrap();
+        assert!(
+            matches!(result, Err(ClawError::Provider(ref message))
+                if message.contains("truncat") && message.contains(reason)),
+            "{diagnostic}"
+        );
+        assert_eq!(assistant_count, 0, "{diagnostic}");
+        assert!(
+            saved.is_none_or(|saved| {
+                saved.phase != crate::AgentCheckpointPhase::Completed
+                    && saved.pending_tool_calls.is_empty()
+                    && saved.final_response.is_none()
+            }),
+            "{diagnostic}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                claw_api::StepEvent::Completed { .. } | claw_api::StepEvent::ToolCallPending { .. }
+            )),
+            "{diagnostic}"
+        );
+        assert!(dependency.is_none(), "{diagnostic}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{diagnostic}");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1, "{diagnostic}");
+        assert_eq!(budget.snapshot().usage.provider_calls, 1, "{diagnostic}");
+        assert_eq!(budget.snapshot().usage.tool_calls, 0, "{diagnostic}");
+        assert_eq!(budget.active_work(), 0, "{diagnostic}");
+        assert_eq!(budget.snapshot().retained_work, 0, "{diagnostic}");
+    }
+}
+
+#[tokio::test]
+async fn truncated_chat_has_no_completed_checkpoint() {
+    assert_truncated_provider_response(false, false).await;
+}
+
+#[tokio::test]
+async fn truncated_stream_has_no_completed_checkpoint() {
+    assert_truncated_provider_response(true, false).await;
+}
+
+#[tokio::test]
+async fn truncated_tool_response_cannot_dispatch() {
+    assert_truncated_provider_response(false, true).await;
+}

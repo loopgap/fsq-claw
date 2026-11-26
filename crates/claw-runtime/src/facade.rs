@@ -1091,6 +1091,14 @@ struct MotionOperatorBinding {
     identity: Arc<()>,
 }
 
+/// Independently sampled counters from the runtime's actual admission gates.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct RuntimeAdmissionSnapshot {
+    pub ordinary: AdmissionSnapshot,
+    pub diagnostic: AdmissionSnapshot,
+    pub stop: AdmissionSnapshot,
+}
+
 /// The single request and lifecycle boundary shared by every host surface.
 pub struct RuntimeFacade {
     started_at: Instant,
@@ -1546,6 +1554,16 @@ impl RuntimeFacade {
     #[must_use]
     pub fn peak_token_batch_bytes(&self) -> usize {
         self.token_batch_peak.load(Ordering::Acquire)
+    }
+
+    /// Read each real admission gate without acquiring or changing its permits.
+    #[must_use]
+    pub fn admission_snapshot(&self) -> RuntimeAdmissionSnapshot {
+        RuntimeAdmissionSnapshot {
+            ordinary: self.run_slots.snapshot(),
+            diagnostic: self.diagnostic_slots.snapshot(),
+            stop: self.stop_slots.snapshot(),
+        }
     }
 
     /// Report the same admission counters used by execution.
@@ -8128,6 +8146,293 @@ mod configured_model_tests {
     use claw_config::Config;
     use tokio::time::timeout;
 
+    struct CompletionProvider {
+        response: Response,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Provider for CompletionProvider {
+        fn name(&self) -> &'static str {
+            "facade-completion"
+        }
+
+        async fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn chat(&self, _: &ChatRequest) -> Result<Response, ClawError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(self.response.clone())
+        }
+
+        async fn stream_chat(
+            &self,
+            _: &ChatRequest,
+        ) -> Result<
+            Box<dyn futures::Stream<Item = Result<StreamChunk, ClawError>> + Send + Unpin>,
+            ClawError,
+        > {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(Box::new(futures::stream::iter([Ok(StreamChunk {
+                delta: claw_api::Delta {
+                    content: self.response.content.clone(),
+                    tool_calls: None,
+                },
+                finish_reason: self.response.finish_reason.clone(),
+            })])))
+        }
+
+        async fn warmup(&self) -> Result<(), ClawError> {
+            Ok(())
+        }
+
+        async fn models(&self) -> Result<Vec<String>, ClawError> {
+            Ok(vec![])
+        }
+    }
+
+    struct CompletionObservation(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl claw_api::Tool for CompletionObservation {
+        fn name(&self) -> &str {
+            "completion_observe"
+        }
+
+        fn description(&self) -> &str {
+            "observe a counted fixture value"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+
+        fn semantics(&self) -> claw_api::ToolSemantics {
+            claw_api::ToolSemantics {
+                read_only: true,
+                idempotent: true,
+                destructive: false,
+                external_side_effect: false,
+                safety_action: false,
+            }
+        }
+
+        fn recovery_capabilities_for(
+            &self,
+            _: &serde_json::Value,
+        ) -> claw_api::ToolRecoveryCapabilities {
+            claw_api::ToolRecoveryCapabilities {
+                local_work: claw_api::ToolLocalWorkLifetime::FutureOwnsWork,
+                completion: claw_api::ToolCompletionEvidence::ExecutionFinished,
+                ..claw_api::ToolRecoveryCapabilities::default()
+            }
+        }
+
+        async fn execute(&self, _: serde_json::Value) -> Result<String, ClawError> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Ok("observed".into())
+        }
+    }
+
+    async fn completion_facade(
+        config: &Config,
+        provider: Arc<dyn Provider>,
+        tool: Arc<CompletionObservation>,
+    ) -> (Arc<RuntimeFacade>, Arc<RuntimeServices>) {
+        let services = Arc::new(
+            RuntimeServices::start_with_tools(config, crate::RuntimeProfile::PcAgent, vec![tool])
+                .await
+                .expect("completion runtime should start"),
+        );
+        let factory_provider = provider.clone();
+        let controller = Arc::new(
+            RuntimeController::new(
+                config.workspace.root.join("config.toml"),
+                config.clone(),
+                provider,
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(factory_provider.clone())),
+            )
+            .unwrap(),
+        );
+        let facade = RuntimeFacade::new(controller, services.clone());
+        facade.initialize().await.unwrap();
+        services
+            .session_manager()
+            .ensure_session("completion-thread", "Completion contract")
+            .await
+            .unwrap();
+        (facade, services)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn truncated_response_failure_survives_restart_without_replay() {
+        for (stream, with_tool, reason) in [
+            (false, false, "length"),
+            (true, false, "max_tokens"),
+            (false, true, "length"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let mut config = Config::default();
+            config.workspace.root = root.to_path_buf();
+            config.workspace.logs_dir = root.join("logs");
+            config.workspace.memory_dir = root.join("runtime");
+            config.workspace.temp_dir = root.join("tmp");
+            config.memory.path = root.join("memory.sqlite3");
+            config.agent.stream = stream;
+            config.agent.max_tokens = 512;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let tool_calls = Arc::new(AtomicUsize::new(0));
+            let tool = Arc::new(CompletionObservation(tool_calls.clone()));
+            let provider: Arc<dyn Provider> = Arc::new(CompletionProvider {
+                response: Response {
+                    content: Some("unfinished plan".into()),
+                    tool_calls: with_tool.then(|| {
+                        vec![claw_api::ToolCall {
+                            id: "truncated-call".into(),
+                            function: claw_api::FunctionCall {
+                                name: "completion_observe".into(),
+                                arguments: "{}".into(),
+                            },
+                        }]
+                    }),
+                    finish_reason: Some(reason.into()),
+                    usage: None,
+                },
+                calls: calls.clone(),
+            });
+            let (facade, services) =
+                completion_facade(&config, provider.clone(), tool.clone()).await;
+            let request = CommandRequest {
+                thread_id: "completion-thread".into(),
+                request_id: "completion-request".into(),
+                user_message: "plan carefully".into(),
+                snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+                agent_id: None,
+                input_parts: vec![],
+                skill_invocations: None,
+            };
+            let budget = TaskBudget::new(config.runtime.resources.clone(), Instant::now()).unwrap();
+            let accepted = facade
+                .start_with_budget(request.clone(), budget.clone())
+                .await
+                .unwrap();
+            let record = timeout(Duration::from_secs(15), async {
+                loop {
+                    if let Some(record) = services
+                        .session_manager()
+                        .get_request_by_run(RUNTIME_NAMESPACE, &accepted.run_id)
+                        .await
+                        .unwrap()
+                        && matches!(
+                            record.lifecycle_state,
+                            RunLifecycleState::Failed
+                                | RunLifecycleState::CompletedPendingAck
+                                | RunLifecycleState::Completed
+                        )
+                    {
+                        break record;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            let Ok(record) = record else {
+                let cleanup = facade.shutdown().await;
+                panic!(
+                    "completion did not settle; stream={stream}, with_tool={with_tool}, cleanup={cleanup:?}"
+                );
+            };
+            let events = services
+                .session_manager()
+                .runtime_events_since(
+                    RUNTIME_NAMESPACE,
+                    &request.thread_id,
+                    &request.request_id,
+                    0,
+                )
+                .await
+                .unwrap();
+            let replay = facade.start(request.clone()).await.unwrap();
+            let ack = facade.acknowledge(&accepted.run_id).await;
+            facade.shutdown().await.unwrap();
+            drop(facade);
+            drop(services);
+
+            let (restarted, services) = completion_facade(&config, provider, tool).await;
+            let restarted_replay = restarted.start(request.clone()).await.unwrap();
+            let saved = services
+                .session_manager()
+                .get_request_by_run(RUNTIME_NAMESPACE, &accepted.run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let saved_events = services
+                .session_manager()
+                .runtime_events_since(
+                    RUNTIME_NAMESPACE,
+                    &request.thread_id,
+                    &request.request_id,
+                    0,
+                )
+                .await
+                .unwrap();
+            let leases = restarted.controller.active_lease_count();
+            restarted.shutdown().await.unwrap();
+            drop(restarted);
+            drop(services);
+            directory.close().unwrap();
+
+            assert_eq!(
+                record.lifecycle_state,
+                RunLifecycleState::Failed,
+                "{record:?}"
+            );
+            assert!(!record.ack_required);
+            assert!(ack.is_err(), "a failed response cannot be ACKed: {ack:?}");
+            assert_eq!(replay.run_id, accepted.run_id);
+            assert!(replay.replay);
+            assert_eq!(restarted_replay.run_id, accepted.run_id);
+            assert!(restarted_replay.replay);
+            assert_eq!(saved.lifecycle_state, RunLifecycleState::Failed);
+            assert_eq!(saved.last_sequence, record.last_sequence);
+            assert_eq!(saved.messages, record.messages);
+            assert_eq!(saved_events, events);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.state.is_terminal())
+                    .count(),
+                1
+            );
+            assert!(events.iter().any(|event| matches!(&event.kind,
+                RuntimeEventKind::Failed { error } if error.code == "provider"
+                    && error.message.contains("truncated") && error.message.contains(reason)
+                    && error.message.contains("512"))));
+            assert!(events.iter().all(|event| !matches!(
+                event.kind,
+                RuntimeEventKind::Completed { .. }
+                    | RuntimeEventKind::AckRequired
+                    | RuntimeEventKind::ToolStarted { .. }
+            )));
+            assert!(
+                saved
+                    .messages
+                    .iter()
+                    .all(|message| message.role != claw_api::Role::Assistant)
+            );
+            assert_eq!(calls.load(Ordering::Acquire), 1);
+            assert_eq!(tool_calls.load(Ordering::Acquire), 0);
+            assert_eq!(budget.snapshot().usage.provider_calls, 1);
+            assert_eq!(budget.snapshot().usage.tool_calls, 0);
+            assert_eq!(budget.active_work(), 0);
+            assert_eq!(budget.snapshot().retained_work, 0);
+            assert_eq!(leases, 0);
+        }
+    }
+
     struct RetentionTestState {
         reserve_entered: Arc<Notify>,
         settle_entered: Arc<Notify>,
@@ -8556,6 +8861,50 @@ mod configured_model_tests {
         ));
         assert_eq!(before.messages, after.messages);
         assert_eq!(before.updated_at, after.updated_at);
+    }
+
+    #[tokio::test]
+    async fn admission_projection_keeps_the_three_real_gates_separate() {
+        let (facade, _services, _temp) = test_facade().await;
+        let before = facade.admission_snapshot();
+        assert_eq!(before.ordinary, facade.resource_snapshot());
+        assert_eq!(before.diagnostic.available_active, 1);
+        assert_eq!(before.diagnostic.available_waiting, 0);
+        let ordinary = facade.run_slots.try_enter().unwrap().start().await.unwrap();
+        let diagnostic = facade
+            .diagnostic_slots
+            .try_enter()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let during = facade.admission_snapshot();
+        assert_eq!(during.ordinary.active, 1);
+        assert_eq!(during.diagnostic.active, 1);
+        assert_eq!(during.diagnostic.available_active, 0);
+        assert_eq!(during.stop, before.stop);
+        assert!(facade.diagnostic_slots.try_enter().is_err());
+        let stop = facade
+            .stop_slots
+            .try_enter()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        assert_eq!(facade.admission_snapshot().stop.active, 1);
+        let projection = crate::RuntimeProjectionService::new(facade.clone())
+            .diagnostics()
+            .await;
+        assert_eq!(projection.admission, Some(facade.admission_snapshot()));
+        assert_eq!(
+            projection.model_context,
+            Some(facade.current_snapshot().default_model_context())
+        );
+        drop(stop);
+        drop(diagnostic);
+        drop(ordinary);
+        assert_eq!(facade.admission_snapshot(), before);
+        facade.shutdown().await.unwrap();
     }
 
     async fn test_facade() -> (Arc<RuntimeFacade>, Arc<RuntimeServices>, tempfile::TempDir) {

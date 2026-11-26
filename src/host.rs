@@ -126,6 +126,9 @@ struct RuntimeReply<'a> {
     resource_limits: Option<ResourceLimits>,
     resource_status: HostResourceStatus,
     resource_usage: AdmissionSnapshot,
+    resource_usage_mode: &'static str,
+    admission: claw_runtime::RuntimeAdmissionSnapshot,
+    model_context: claw_runtime::ModelContextBudget,
     maintenance: MaintenanceStatus,
     configuration: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -314,6 +317,12 @@ pub(super) async fn serve(
         services.runtime_bindings(),
         Arc::new(move |_| Ok(provider::selected(provider_socket.as_deref()))),
     )?);
+    if !offline {
+        controller
+            .current()
+            .default_model_context()
+            .ensure_model_input_capacity()?;
+    }
     let thread_id = format!("headless:{principal}");
     services
         .session_manager()
@@ -727,6 +736,7 @@ impl Host {
                 None
             };
             let runtime = self.facade.current_snapshot();
+            let admission = self.facade.admission_snapshot();
             return Ok(Reply::Runtime(Box::new(RuntimeReply {
                 snapshot_fingerprint: runtime.fingerprint.clone(),
                 thread_id: &self.thread_id,
@@ -735,7 +745,18 @@ impl Host {
                 resource_status: self
                     .resource_status(peer_pid, peer_start_ticks, peer_profile, Some(peer_stream))
                     .await,
-                resource_usage: self.facade.resource_snapshot(),
+                resource_usage: if self.offline {
+                    admission.diagnostic
+                } else {
+                    admission.ordinary
+                },
+                resource_usage_mode: if self.offline {
+                    "diagnostic"
+                } else {
+                    "ordinary"
+                },
+                admission,
+                model_context: runtime.default_model_context(),
                 maintenance: self.facade.maintenance_status(),
                 configuration: serde_json::json!({
                     "runtime": {
@@ -743,7 +764,11 @@ impl Host {
                         "terminal_retention_days": runtime.config.runtime.terminal_retention_days,
                     },
                     "memory": {"max_entries": runtime.config.memory.max_entries},
-                    "agent": {"max_concurrent_runs": runtime.config.agent.max_concurrent_runs},
+                    "agent": {
+                        "max_concurrent_runs": runtime.config.agent.max_concurrent_runs,
+                        "context_window": runtime.config.agent.context_window,
+                        "max_tokens": runtime.config.agent.max_tokens,
+                    },
                 }),
                 storage_status,
             })));

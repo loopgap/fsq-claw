@@ -2,7 +2,7 @@
 
 use crate::{
     Agent, AgentConfig, AgentToolProfile, CheckpointManager, ExecutionKernel, GraphRunner,
-    RuntimeProfile,
+    ModelContextBudget, RuntimeProfile,
 };
 use claw_api::{ClawError, ConfigUpdateResult, ModelRole, Provider, Tool};
 use claw_config::constants::EMBEDDED_MAX_TOOL_CONCURRENCY;
@@ -164,9 +164,16 @@ pub struct RuntimeSnapshot {
     pub provider: Arc<dyn Provider>,
     pub agent_config: AgentConfig,
     pub runtime_bindings: Arc<RuntimeBindings>,
+    default_model_context: ModelContextBudget,
 }
 
 impl RuntimeSnapshot {
+    /// Fixed costs derived once from this snapshot's actual default Agent binding.
+    #[must_use]
+    pub fn default_model_context(&self) -> ModelContextBudget {
+        self.default_model_context
+    }
+
     pub(crate) fn skill_templates(&self) -> &[claw_api::SkillTemplate] {
         self.runtime_bindings.graph_runner.skill_templates()
     }
@@ -191,6 +198,9 @@ impl RuntimeSnapshot {
             ));
         }
         let agent_config = agent_config_for(&config, runtime_bindings.profile);
+        let default_model_context = runtime_bindings
+            .bind_agent(Arc::clone(&provider), agent_config.clone())?
+            .model_context_budget()?;
         let fingerprint =
             fingerprint_for(&config, provider.as_ref(), &agent_config, &runtime_bindings)?;
         Ok(Self {
@@ -200,6 +210,7 @@ impl RuntimeSnapshot {
             provider,
             agent_config,
             runtime_bindings,
+            default_model_context,
         })
     }
 }
@@ -785,6 +796,74 @@ mod tests {
         async fn models(&self) -> Result<Vec<String>> {
             Ok(vec!["test".to_string()])
         }
+    }
+
+    #[tokio::test]
+    async fn model_budget_snapshot_keeps_effective_values_and_original_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.workspace.root = temp.path().into();
+        config.workspace.memory_dir = temp.path().join("runtime");
+        config.workspace.logs_dir = temp.path().join("logs");
+        config.workspace.temp_dir = temp.path().join("temp");
+        config.memory.path = temp.path().join("memory.db");
+        config.agent.context_window = 8192;
+        config.agent.max_tokens = 4096;
+        let services = RuntimeServices::start(&config, RuntimeProfile::EmbeddedAgent)
+            .await
+            .unwrap();
+        let mut profile = AgentToolProfile::all();
+        profile.enabled_tools = Some(std::collections::BTreeSet::new());
+        let controller = RuntimeController::new(
+            temp.path().join("config.toml"),
+            config.clone(),
+            Arc::new(TestProvider),
+            Arc::new(
+                (*services.runtime_bindings())
+                    .clone()
+                    .with_tool_profile(profile),
+            ),
+            Arc::new(|_| Ok(Arc::new(TestProvider))),
+        )
+        .unwrap();
+        let original = controller.lease().await.unwrap();
+        let budget = original.snapshot().default_model_context();
+        assert_eq!(budget.context_window, 4096);
+        assert_eq!(budget.output_reserve, 2048);
+        assert_eq!(original.snapshot().config.agent.context_window, 8192);
+        assert_eq!(original.snapshot().config.agent.max_tokens, 4096);
+        assert_eq!(
+            original
+                .bind_agent()
+                .unwrap()
+                .model_context_budget()
+                .unwrap(),
+            budget
+        );
+        config.agent.context_window = 2048;
+        config.agent.max_tokens = 512;
+        let later = RuntimeSnapshot::new(
+            1,
+            config,
+            Arc::new(TestProvider),
+            original.snapshot().runtime_bindings.clone(),
+        )
+        .unwrap();
+        assert_eq!(later.default_model_context().context_window, 2048);
+        assert_eq!(later.default_model_context().output_reserve, 512);
+        assert!(
+            later
+                .default_model_context()
+                .ensure_model_input_capacity()
+                .is_ok()
+        );
+        assert_eq!(original.snapshot().default_model_context(), budget);
+        assert_eq!(
+            controller.current().fingerprint,
+            original.snapshot().fingerprint
+        );
+        drop(original);
+        services.shutdown().await.unwrap();
     }
 
     async fn test_controller() -> (TempDir, RuntimeServices, RuntimeController) {

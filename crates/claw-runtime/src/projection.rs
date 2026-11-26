@@ -28,6 +28,12 @@ pub struct RuntimeDiagnostics {
     pub captured_at: String,
     /// Request/token statistics have no complete runtime source yet.
     pub metrics: Option<serde_json::Value>,
+    /// Separate real gates; older saved diagnostic projections may omit them.
+    #[serde(default)]
+    pub admission: Option<crate::RuntimeAdmissionSnapshot>,
+    /// Cached default binding's fixed model costs, not provider availability.
+    #[serde(default)]
+    pub model_context: Option<crate::ModelContextBudget>,
     /// Actual shared file/reservation accounting, unavailable when its read fails.
     #[serde(default)]
     pub storage: Option<crate::StorageStatus>,
@@ -140,6 +146,8 @@ impl RuntimeProjectionService {
             snapshot_fingerprint: snapshot.fingerprint.clone(),
             captured_at: chrono::Utc::now().to_rfc3339(),
             metrics: None,
+            admission: Some(self.facade.admission_snapshot()),
+            model_context: Some(snapshot.default_model_context()),
             storage: storage.ok(),
             maintenance: Some(self.facade.maintenance_status()),
             log_status,

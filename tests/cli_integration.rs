@@ -747,3 +747,178 @@ fn test_claw_chat_exits_cleanly_on_stdin_eof() {
         "EOF should use the normal shutdown path\nstdout: {stdout}"
     );
 }
+
+#[cfg(all(unix, feature = "headless"))]
+fn read_headless_runtime(
+    root: &std::path::Path,
+    socket: &std::path::Path,
+) -> (CliChild, claw_api::host::HostFrame<serde_json::Value>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let child = CliChild(
+        Command::new(env!("CARGO_BIN_EXE_claw"))
+            .current_dir(root)
+            .env("FSQ_RESOURCE_PROFILE", "diagnostic")
+            .args([
+                "serve",
+                "--socket",
+                socket.to_str().unwrap(),
+                "--principal",
+                "operator",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        match UnixStream::connect(socket) {
+            Ok(stream) => break stream,
+            Err(error) if Instant::now() < deadline => {
+                let _ = error;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("headless runtime did not accept its private socket: {error}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    serde_json::to_writer(
+        &mut stream,
+        &claw_api::host::HostRequest {
+            version: claw_api::host::HOST_PROTOCOL_VERSION,
+            principal: "operator".into(),
+            op: claw_api::host::HostOperation::Runtime,
+            run_id: String::new(),
+            body: serde_json::Value::Null,
+        },
+    )
+    .unwrap();
+    stream.write_all(b"\n").unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    (child, serde_json::from_str(&line).unwrap())
+}
+
+#[cfg(all(unix, feature = "headless"))]
+fn readiness_runtime_config(root: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = claw_config::Config::default();
+    config.workspace.root = root.into();
+    config.workspace.managed_roots = vec![root.into()];
+    config.workspace.memory_dir = root.join("runtime");
+    config.workspace.logs_dir = root.join("logs");
+    config.workspace.temp_dir = root.join("temp");
+    config.memory.path = root.join("memory.db");
+    config.agent.max_concurrent_runs = 2;
+    config.agent.context_window = 8192;
+    config.agent.max_tokens = 4096;
+    config.runtime.resources.active_tasks = 2;
+    config.runtime.resources.waiting_tasks = 3;
+    config.save(&root.join("config.toml")).unwrap();
+}
+
+#[cfg(all(unix, feature = "headless"))]
+#[test]
+fn runtime_reply_reports_effective_diagnostic_limits() {
+    let root = tempfile::tempdir().unwrap();
+    readiness_runtime_config(root.path());
+    let socket = root.path().join("runtime.sock");
+    let (mut child, frame) = read_headless_runtime(root.path(), &socket);
+    assert_eq!(frame.kind, claw_api::host::HostFrameKind::Result);
+    let reply = frame.data;
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    assert_eq!(reply["configuration"]["agent"]["max_concurrent_runs"], 2);
+    assert_eq!(reply["resource_usage"]["available_active"], 1);
+    assert_eq!(reply["resource_usage"]["available_waiting"], 0);
+    assert_eq!(reply["resource_usage_mode"], "diagnostic");
+    assert_eq!(reply["admission"]["ordinary"]["available_active"], 2);
+    assert_eq!(reply["admission"]["ordinary"]["available_waiting"], 3);
+    assert_eq!(reply["admission"]["diagnostic"], reply["resource_usage"]);
+}
+
+#[cfg(all(unix, feature = "headless"))]
+#[test]
+fn runtime_reply_reports_bound_model_budget_without_blocking_offline_startup() {
+    let root = tempfile::tempdir().unwrap();
+    readiness_runtime_config(root.path());
+    let socket = root.path().join("runtime.sock");
+    let (mut child, frame) = read_headless_runtime(root.path(), &socket);
+    assert_eq!(frame.kind, claw_api::host::HostFrameKind::Result);
+    let reply = frame.data;
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    assert_eq!(reply["configuration"]["agent"]["context_window"], 8192);
+    assert_eq!(reply["configuration"]["agent"]["max_tokens"], 4096);
+    assert_eq!(reply["model_context"]["context_window"], 4096);
+    assert_eq!(reply["model_context"]["output_reserve"], 2048);
+    assert_eq!(reply["resource_status"]["online_allowed"], false);
+
+    let invalid_root = tempfile::tempdir().unwrap();
+    readiness_runtime_config(invalid_root.path());
+    let config_path = invalid_root.path().join("config.toml");
+    let mut config = claw_config::Config::load(&config_path).unwrap();
+    config.agent.system_prompt = Some("budget input ".repeat(4096));
+    config.save(&config_path).unwrap();
+    let model_socket = invalid_root.path().join("model.sock");
+    let model = std::os::unix::net::UnixListener::bind(&model_socket).unwrap();
+    model.set_nonblocking(true).unwrap();
+    let invalid_socket = invalid_root.path().join("runtime.sock");
+    let mut invalid = CliChild(
+        Command::new(env!("CARGO_BIN_EXE_claw"))
+            .current_dir(invalid_root.path())
+            .env("FSQ_RESOURCE_PROFILE", "full")
+            .args([
+                "serve",
+                "--socket",
+                invalid_socket.to_str().unwrap(),
+                "--principal",
+                "operator",
+                "--model-socket",
+                model_socket.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = invalid.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "invalid online model started serving"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!status.success());
+    let mut error = String::new();
+    use std::io::Read;
+    invalid
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    assert!(
+        error.contains("Model has no conversation input capacity"),
+        "{error}"
+    );
+    assert!(matches!(model.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+    assert!(
+        !invalid_socket.exists(),
+        "rejected startup retained its socket"
+    );
+}

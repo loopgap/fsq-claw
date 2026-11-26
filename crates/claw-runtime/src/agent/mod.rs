@@ -14,6 +14,7 @@ mod tools;
 
 // Re-export KGR types for public API
 pub use kgr::{KgrResult, StepAction, ThinkingStep};
+pub use process::ModelContextBudget;
 pub use skill_model::SkillModelDiscard;
 
 use crate::checkpoint::CheckpointManager;

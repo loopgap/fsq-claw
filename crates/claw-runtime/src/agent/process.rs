@@ -50,6 +50,47 @@ pub(super) const MIN_PROVIDER_HEADROOM_TOKENS: usize = 256;
 pub(super) const PROVIDER_HEADROOM_DIVISOR: usize = 20;
 pub(super) const TOOL_DEFINITION_PROTOCOL_OVERHEAD_TOKENS: usize = 32;
 
+/// Fixed input and output reservations for one already-bound model projection.
+///
+/// This reports feasibility before conversation/media input, not model availability.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ModelContextBudget {
+    /// Effective context ceiling after host/profile binding.
+    pub context_window: usize,
+    /// Effective maximum output reserved in every provider request.
+    pub output_reserve: usize,
+    /// Existing provider protocol/token-estimation reserve.
+    pub headroom: usize,
+    /// Full system-message estimate; prompt text is never included here.
+    pub system_tokens: usize,
+    /// Serialized visible tool definitions plus protocol overhead.
+    pub tool_schema_tokens: usize,
+    /// Space left for conversation and media; None means fixed inputs exceed the window.
+    pub input_budget_tokens: Option<usize>,
+}
+
+impl ModelContextBudget {
+    /// Reject a model configuration with no room for any conversation input.
+    ///
+    /// Explicit skills do not use this model-only preflight.
+    pub fn ensure_model_input_capacity(&self) -> Result<(), ClawError> {
+        if self
+            .input_budget_tokens
+            .is_some_and(|remaining| remaining > 0)
+        {
+            return Ok(());
+        }
+        Err(ClawError::Config(format!(
+            "Model has no conversation input capacity: window={}, output_reserve={}, headroom={}, system_tokens={}, tool_schema_tokens={}",
+            self.context_window,
+            self.output_reserve,
+            self.headroom,
+            self.system_tokens,
+            self.tool_schema_tokens,
+        )))
+    }
+}
+
 pub(super) fn budget_error(error: BudgetError) -> ClawError {
     match error {
         BudgetError::Exceeded(error) => ClawError::RunBudgetExceeded(error),
@@ -97,6 +138,18 @@ impl Drop for ProviderWait {
 
 fn serialized_size<T: serde::Serialize>(value: &T, limit: usize) -> Result<usize, ClawError> {
     claw_api::budget::serialized_json_size(value, limit)
+}
+
+fn ensure_provider_output_not_truncated(
+    finish_reason: Option<&str>,
+    max_tokens: Option<u32>,
+) -> Result<(), ClawError> {
+    if let Some(reason @ ("length" | "max_tokens")) = finish_reason {
+        return Err(ClawError::Provider(format!(
+            "provider output truncated: finish_reason={reason}, max_tokens={max_tokens:?}"
+        )));
+    }
+    Ok(())
 }
 
 struct PreparedProvider {
@@ -346,6 +399,7 @@ impl Agent {
         let prepared = self
             .prepare_provider(trace_id, &mut request, &budget)
             .await?;
+        let output_limit = request.max_tokens;
         let deadline = prepared.context.deadline;
         let mut wait = ProviderWait {
             work: prepared.work.clone(),
@@ -386,6 +440,7 @@ impl Agent {
         .map_err(|error| ClawError::Execution(format!("provider task failed: {error}")))?;
         wait.finished = true;
         let response = result?;
+        ensure_provider_output_not_truncated(response.finish_reason.as_deref(), output_limit)?;
         if response
             .content
             .as_ref()
@@ -413,6 +468,7 @@ impl Agent {
         let prepared = self
             .prepare_provider(trace_id, &mut request, &budget)
             .await?;
+        let output_limit = request.max_tokens;
         let deadline = prepared.context.deadline;
         let mut wait = ProviderWait {
             work: prepared.work.clone(),
@@ -438,7 +494,7 @@ impl Agent {
                     return Err(error);
                 }
             };
-            let mut terminal = false;
+            let mut terminal = None;
             let mut total = 0usize;
             let mut delivering = true;
             while let Some(chunk) = stream.next().await {
@@ -449,7 +505,9 @@ impl Agent {
                         return Err(error);
                     }
                 };
-                terminal |= chunk.finish_reason.is_some();
+                if chunk.finish_reason.is_some() {
+                    terminal = chunk.finish_reason;
+                }
                 if delivering
                     && chunk
                         .delta
@@ -481,13 +539,13 @@ impl Agent {
                         delivering = false;
                     }
                 }
-                if terminal {
+                if terminal.is_some() {
                     break;
                 }
             }
-            finish_dependency(&prepared.dependency, terminal, &work).await?;
-            if terminal {
-                Ok(())
+            finish_dependency(&prepared.dependency, terminal.is_some(), &work).await?;
+            if terminal.is_some() {
+                Ok(terminal)
             } else {
                 Err(ClawError::Provider(
                     "provider stream ended without a terminal response".to_string(),
@@ -510,10 +568,10 @@ impl Agent {
                 on_content(content.clone());
                 response.push_str(&content);
             }
-            worker.await.map_err(|error| {
+            let finish_reason = worker.await.map_err(|error| {
                 ClawError::Execution(format!("provider task failed: {error}"))
             })??;
-            Ok::<_, ClawError>(response)
+            Ok::<_, ClawError>((response, finish_reason))
         };
         let result = await_provider(
             self.provider_cancellation.clone(),
@@ -524,7 +582,8 @@ impl Agent {
         if result.is_ok() {
             wait.finished = true;
         }
-        let response = result?;
+        let (response, finish_reason) = result?;
+        ensure_provider_output_not_truncated(finish_reason.as_deref(), output_limit)?;
         if response.trim().is_empty() {
             return Err(ClawError::Provider(
                 "provider stream returned no text".into(),
@@ -1409,6 +1468,60 @@ impl Agent {
         Ok((final_content, input.iteration))
     }
 
+    /// Inspect the same fixed costs used by request construction without provider I/O.
+    pub fn model_context_budget(&self) -> Result<ModelContextBudget, ClawError> {
+        self.fixed_model_input().map(|(budget, _messages)| budget)
+    }
+
+    fn fixed_model_input(&self) -> Result<(ModelContextBudget, Vec<Message>), ClawError> {
+        let context_window = self.context.token_budget();
+        let capabilities = ModelCapabilities::for_runtime(
+            context_window,
+            self.config.max_tokens as usize,
+            self.config.embedded,
+        );
+        let mut messages = Vec::new();
+        if let Some(prompt) = PromptAssembler::compose(
+            self.config.system_prompt.as_deref(),
+            capabilities,
+            self.config.enable_reflection,
+            self.config.enable_kgr,
+            self.cached_tool_defs.len(),
+        ) {
+            messages.push(Message {
+                role: Role::System,
+                content: prompt.into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            });
+        }
+        let system_tokens = TokenEstimator::estimate_messages(&messages);
+        let tool_schema_tokens = serde_json::to_vec(self.cached_tool_defs.as_ref())
+            .map_err(|error| ClawError::Agent(format!("Cannot size tool definitions: {error}")))?
+            .len()
+            .saturating_add(TOOL_DEFINITION_PROTOCOL_OVERHEAD_TOKENS);
+        let headroom = (context_window / PROVIDER_HEADROOM_DIVISOR)
+            .max(MIN_PROVIDER_HEADROOM_TOKENS)
+            .min(context_window / 4);
+        let output_reserve = self.config.max_tokens as usize;
+        let reserved = output_reserve
+            .saturating_add(headroom)
+            .saturating_add(system_tokens)
+            .saturating_add(tool_schema_tokens);
+        Ok((
+            ModelContextBudget {
+                context_window,
+                output_reserve,
+                headroom,
+                system_tokens,
+                tool_schema_tokens,
+                input_budget_tokens: context_window.checked_sub(reserved),
+            },
+            messages,
+        ))
+    }
+
     /// Build a chat request from context
     #[instrument(skip(self))]
     pub(super) fn build_request(&self) -> Result<claw_api::ChatRequest, ClawError> {
@@ -1420,11 +1533,6 @@ impl Agent {
         let temperature = self.config.temperature.or(Some(0.7));
 
         let context_window = self.context.token_budget();
-        let capabilities = ModelCapabilities::for_runtime(
-            context_window,
-            self.config.max_tokens as usize,
-            self.config.embedded,
-        );
         let history = self.context.messages_arc();
         let latest_user_text = claw_api::latest_user_message_index(history.as_ref())
             .and_then(|index| history.get(index))
@@ -1455,31 +1563,12 @@ impl Agent {
         let media_tokens = input_parts
             .as_deref()
             .map_or(0, |parts| TokenEstimator::estimate_content_parts(parts));
-        let mut messages = Vec::new();
-        if let Some(prompt) = PromptAssembler::compose(
-            self.config.system_prompt.as_deref(),
-            capabilities,
-            self.config.enable_reflection,
-            self.config.enable_kgr,
-            self.cached_tool_defs.len(),
-        ) {
-            messages.push(Message {
-                role: Role::System,
-                content: prompt.into(),
-                name: None,
-                tool_call_id: None,
-                tool_calls: None,
-            });
-        }
-        let system_tokens = TokenEstimator::estimate_messages(&messages);
-        let tool_tokens = serde_json::to_vec(self.cached_tool_defs.as_ref())
-            .map_err(|error| ClawError::Agent(format!("Cannot size tool definitions: {error}")))?
-            .len()
-            .saturating_add(TOOL_DEFINITION_PROTOCOL_OVERHEAD_TOKENS);
-        let headroom = (context_window / PROVIDER_HEADROOM_DIVISOR)
-            .max(MIN_PROVIDER_HEADROOM_TOKENS)
-            .min(context_window / 4);
-        let reserved = (self.config.max_tokens as usize)
+        let (fixed, mut messages) = self.fixed_model_input()?;
+        let system_tokens = fixed.system_tokens;
+        let tool_tokens = fixed.tool_schema_tokens;
+        let headroom = fixed.headroom;
+        let reserved = fixed
+            .output_reserve
             .saturating_add(headroom)
             .saturating_add(system_tokens)
             .saturating_add(tool_tokens)
