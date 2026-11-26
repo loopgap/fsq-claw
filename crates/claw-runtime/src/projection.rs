@@ -52,6 +52,8 @@ pub struct RunDiagnostics {
     pub snapshot_fingerprint: String,
     pub budget: Option<claw_api::BudgetSnapshot>,
     pub persisted_budget: Option<claw_api::budget::BudgetCheckpoint>,
+    /// Latest primary Agent estimate, read from the original live or durable budget.
+    pub agent_context_budget: Option<claw_api::budget::ContextBudgetSnapshot>,
     /// Original trace's WAL tail; absent after retirement or in legacy state.
     pub storage_tail: Option<claw_api::storage_budget::RequestWalTailStatus>,
     pub cancelled: bool,

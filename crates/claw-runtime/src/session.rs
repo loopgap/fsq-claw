@@ -5411,6 +5411,11 @@ fn serialize_budget_checkpoint(
     checkpoint: &claw_api::budget::BudgetCheckpoint,
 ) -> Result<String, ClawError> {
     checkpoint.limits.validate().map_err(ClawError::Config)?;
+    if let Some(context) = checkpoint.agent_context_budget {
+        context
+            .validate()
+            .map_err(|error| ClawError::Config(error.to_string()))?;
+    }
     let duration_ms = i64::try_from(checkpoint.limits.run.max_duration_ms)
         .map_err(|_| ClawError::Config("budget duration is too large".to_string()))?;
     let deadline = checkpoint
@@ -5487,6 +5492,20 @@ fn request_from_row(row: RequestRow) -> Result<RequestRecord, ClawError> {
     let tool_profile = serde_json::from_str(&tool_profile)
         .map_err(|error| ClawError::Serialization(error.to_string()))?;
     let (input_parts, skill_invocations, tool_call) = decode_request_input(&input_parts)?;
+    let budget: Option<claw_api::budget::BudgetCheckpoint> = budget_json
+        .map(|value| {
+            serde_json::from_str(&value)
+                .map_err(|error| ClawError::Serialization(error.to_string()))
+        })
+        .transpose()?;
+    if let Some(context) = budget
+        .as_ref()
+        .and_then(|budget| budget.agent_context_budget)
+    {
+        context
+            .validate()
+            .map_err(|error| ClawError::Serialization(error.to_string()))?;
+    }
     Ok(RequestRecord {
         namespace,
         thread_id,
@@ -5521,12 +5540,7 @@ fn request_from_row(row: RequestRow) -> Result<RequestRecord, ClawError> {
         created_at,
         updated_at,
         ecc: None,
-        budget: budget_json
-            .map(|value| {
-                serde_json::from_str(&value)
-                    .map_err(|error| ClawError::Serialization(error.to_string()))
-            })
-            .transpose()?,
+        budget,
         dedupe_expires_at: dedupe_expiry(dedupe_expires_at)?,
     })
 }
@@ -7924,6 +7938,24 @@ mod tests {
         )
         .unwrap();
         budget.restrict_to_read_only();
+        let tokens = crate::context::TokenEstimator::estimate_message(&sample_message("request"));
+        let context = claw_api::budget::ContextBudgetSnapshot {
+            context_window: 2048,
+            output_reserve: 64,
+            headroom: 256,
+            system_tokens: 0,
+            tool_schema_tokens: 0,
+            input_parts_tokens: 0,
+            conversation_tokens: tokens,
+            conversation_messages: 1,
+            protected_tokens: tokens,
+            protected_messages: 1,
+            selected_tokens: tokens,
+            selected_messages: 1,
+            request_upper_bound: 320 + tokens,
+            outcome: claw_api::budget::ContextBudgetOutcome::Fits,
+        };
+        budget.record_agent_context_budget(context).unwrap();
         let checkpoint = budget.checkpoint().unwrap();
         manager
             .begin_request_with_agent_and_profile_and_input_bounded_with_budget(
@@ -7957,7 +7989,47 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(stored.budget.unwrap().read_only);
+        let stored = stored.budget.unwrap();
+        assert!(stored.read_only);
+        assert_eq!(stored.agent_context_budget, Some(context));
+        let mut malformed = stored.clone();
+        malformed
+            .agent_context_budget
+            .as_mut()
+            .unwrap()
+            .request_upper_bound += 1;
+        assert!(matches!(
+            manager
+                .update_request_budget("runtime", "thread", "request", &malformed)
+                .await,
+            Err(ClawError::Config(_))
+        ));
+        assert_eq!(
+            manager
+                .get_request("runtime", "thread", "request")
+                .await
+                .unwrap()
+                .unwrap()
+                .budget,
+            Some(stored.clone())
+        );
+        sqlx::query("UPDATE runtime_requests SET budget_json=? WHERE namespace='runtime' AND thread_id='thread' AND request_id='request'")
+            .bind(serde_json::to_string(&malformed).unwrap()).execute(&manager.pool).await.unwrap();
+        assert!(matches!(
+            manager.get_request("runtime", "thread", "request").await,
+            Err(ClawError::Serialization(_))
+        ));
+        sqlx::query("UPDATE runtime_requests SET budget_json=? WHERE namespace='runtime' AND thread_id='thread' AND request_id='request'")
+            .bind(serde_json::to_string(&stored).unwrap()).execute(&manager.pool).await.unwrap();
+        assert_eq!(
+            manager
+                .get_request("runtime", "thread", "request")
+                .await
+                .unwrap()
+                .unwrap()
+                .budget,
+            Some(stored)
+        );
         manager.close().await;
     }
 

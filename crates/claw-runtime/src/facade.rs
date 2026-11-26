@@ -4727,6 +4727,19 @@ impl RuntimeFacade {
             .as_ref()
             .and_then(|control| control.task_budget.as_ref())
             .map(TaskBudget::snapshot);
+        let agent_context_budget = control
+            .as_ref()
+            .and_then(|control| control.task_budget.as_ref())
+            .map(TaskBudget::agent_context_budget)
+            .transpose()
+            .map_err(|error| ClawError::Execution(error.to_string()))?
+            .flatten()
+            .or_else(|| {
+                record
+                    .budget
+                    .as_ref()
+                    .and_then(|budget| budget.agent_context_budget)
+            });
         let cancelled = control
             .as_ref()
             .is_some_and(|control| control.cancelled.load(Ordering::Acquire))
@@ -4788,6 +4801,7 @@ impl RuntimeFacade {
             snapshot_fingerprint: record.snapshot_fingerprint,
             budget,
             persisted_budget: record.budget,
+            agent_context_budget,
             storage_tail,
             cancelled,
             worker_settled,

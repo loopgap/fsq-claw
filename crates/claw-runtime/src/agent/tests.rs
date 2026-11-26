@@ -1,10 +1,12 @@
 use super::*;
 use async_trait::async_trait;
 use claw_api::{
-    FunctionCall, Provider, Response, RunBudget, Tool, ToolCall, error::Result as ClawResult,
+    FunctionCall, Provider, ResourceLimits, Response, RunBudget, Tool, ToolCall,
+    error::Result as ClawResult,
 };
 use claw_memory::compression::{CompressionConfig, CompressionStrategy};
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 #[tokio::test]
 async fn missing_graph_control_context_preserves_identity_and_blocks_dispatch() {
@@ -2753,7 +2755,8 @@ fn build_request_reserves_output_tools_and_protocol_headroom() {
         system_prompt: Some("trusted system prompt".to_string()),
         ..AgentConfig::default()
     };
-    let mut agent = Agent::new(provider, vec![tool], config);
+    let budget = claw_api::TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+    let mut agent = Agent::new(provider, vec![tool], config).with_task_budget(budget.clone());
     for index in 0..20 {
         agent.context.add_message(Message {
             role: claw_api::Role::User,
@@ -2781,6 +2784,23 @@ fn build_request_reserves_output_tools_and_protocol_headroom() {
         .min(context_window / 4);
 
     assert!(input_upper_bound + output_reserve as usize + headroom <= context_window);
+    let accounting = budget.agent_context_budget().unwrap().unwrap();
+    accounting.validate().unwrap();
+    assert_eq!(
+        accounting.request_upper_bound,
+        input_upper_bound + output_reserve as usize + headroom
+    );
+    assert_eq!(
+        accounting.conversation_tokens,
+        agent.context.estimated_tokens()
+    );
+    assert_eq!(accounting.conversation_messages, agent.context.len());
+    assert_eq!(accounting.selected_messages + 1, request.messages.len());
+    assert_eq!(accounting.protected_messages, 1);
+    assert_eq!(
+        accounting.protected_tokens,
+        request.messages.last().unwrap().estimated_tokens()
+    );
     assert!(
         request
             .messages
@@ -2798,7 +2818,10 @@ fn test_auxiliary_requests_share_the_hard_context_budget() {
         ..AgentConfig::default()
     };
     let provider = Arc::new(MockProvider {});
-    let agent = Agent::new(provider, vec![], config);
+    let budget = claw_api::TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+    let agent = Agent::new(provider, vec![], config).with_task_budget(budget.clone());
+    agent.build_request().unwrap();
+    let primary_accounting = budget.agent_context_budget().unwrap();
 
     let request = agent
         .build_auxiliary_request(
@@ -2825,6 +2848,7 @@ fn test_auxiliary_requests_share_the_hard_context_budget() {
         error,
         ClawError::Context(message) if message.contains("reflection request exceeds")
     ));
+    assert_eq!(budget.agent_context_budget().unwrap(), primary_accounting);
 }
 
 #[test]
@@ -3615,10 +3639,15 @@ async fn streaming_text_preserves_token_order_and_persists_final_message() {
 
         async fn stream_chat(
             &self,
-            _request: &claw_api::ChatRequest,
+            request: &claw_api::ChatRequest,
         ) -> ClawResult<
             Box<dyn futures::Stream<Item = ClawResult<claw_api::StreamChunk>> + Send + Unpin>,
         > {
+            assert!(
+                request.tools.is_none(),
+                "text streams must not expose tool execution"
+            );
+            assert_eq!(request.stream, Some(true));
             Ok(Box::new(futures::stream::iter(vec![
                 Ok(claw_api::StreamChunk {
                     delta: claw_api::Delta {
@@ -3646,7 +3675,16 @@ async fn streaming_text_preserves_token_order_and_persists_final_message() {
         }
     }
 
-    let mut agent = Agent::new(Arc::new(StreamingProvider), vec![], AgentConfig::default());
+    let budget = claw_api::TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+    let mut agent = Agent::new(
+        Arc::new(StreamingProvider),
+        vec![Arc::new(MockTool {
+            name: "catalog_only",
+            result: "unused".into(),
+        })],
+        AgentConfig::default(),
+    )
+    .with_task_budget(budget.clone());
     let mut tokens = Vec::new();
     let response = agent
         .stream_text_with_trace("stream-trace", "say hello", |token| tokens.push(token))
@@ -3660,6 +3698,12 @@ async fn streaming_text_preserves_token_order_and_persists_final_message() {
     assert_eq!(messages[0].role, claw_api::Role::User);
     assert_eq!(messages[1].role, claw_api::Role::Assistant);
     assert_eq!(messages[1].content, "hello".into());
+    let accounting = budget.agent_context_budget().unwrap().unwrap();
+    accounting.validate().unwrap();
+    assert_eq!(accounting.tool_schema_tokens, 0);
+    assert_eq!(accounting.conversation_messages, 1);
+    assert_eq!(accounting.selected_messages, 1);
+    assert_eq!(budget.snapshot().usage.provider_calls, 1);
 
     // The canonical event-capable path must use the same native stream rather
     // than silently falling back to one opaque provider response.

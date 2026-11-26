@@ -9,10 +9,15 @@ try {
     Import-Module (Join-Path $repoRoot 'scripts/quality-contracts.psm1') -Force
     $contracts = @(Get-RuntimeContractDefinitions)
     $settlement = @($contracts | Where-Object Name -eq 'budget-work-settlement-contract')
-    $settlementCases = @('budget::tests::work_settlement_waits_for_all_owners_and_wakes_every_waiter','budget::tests::work_settlement_survives_an_abandoned_wait_and_a_new_work_generation','budget::tests::work_settlement_handles_release_before_subscription_without_new_admission')
+    $settlementCases = @('budget::tests::work_settlement_waits_for_all_owners_and_wakes_every_waiter','budget::tests::work_settlement_survives_an_abandoned_wait_and_a_new_work_generation','budget::tests::work_settlement_handles_release_before_subscription_without_new_admission','budget::tests::context_budget_roundtrip_keeps_original_counters_and_deadline','budget::tests::context_budget_rejects_invalid_and_overflowing_metadata')
     if ($settlement.Count -ne 1 -or $settlement[0].Package -ne 'claw-api' -or $settlement[0].Command -notcontains '--lib' -or
         (($settlement[0].RequiredTests | Sort-Object) -join ',') -cne (($settlementCases | Sort-Object) -join ',')) {
         throw 'Real work settlement must retain its native multiwaiter, cancellation and readmission regressions'
+    }
+    $contextCases = @('agent::tests::build_request_reserves_output_tools_and_protocol_headroom','agent::tests::test_auxiliary_requests_share_the_hard_context_budget','agent::tests::streaming_text_preserves_token_order_and_persists_final_message','session::tests::persisted_request_budget_cannot_clear_read_only')
+    $failureCases = @(($contracts | Where-Object Name -eq 'failure-race-unit-contract').RequiredTests)
+    if (@($contextCases | Where-Object { $failureCases -notcontains $_ }).Count) {
+        throw 'Primary context, auxiliary isolation, text-stream catalog and durable decoding regressions must remain required'
     }
     $scopeCases = @((Get-RuntimeContractDefinitions -Group skills | Where-Object Name -eq 'skill-scope-contract').RequiredTests)
     $requiredScopeCases = @('invalid_last_invocation_prevents_every_leaf_dispatch','skill_inherits_original_snapshot_and_budget','skill_cannot_refill_the_parent_tool_budget','skill_confirmation_resumes_the_original_child_once','effectful_skill_confirmation_resumes_the_original_child_once','rejected_effectful_skill_confirmation_performs_no_leaf_io','skill_executes_with_one_global_tool_slot','rejected_skill_confirmation_performs_no_leaf_io','cancelling_a_waiting_skill_performs_no_leaf_io')

@@ -754,6 +754,7 @@ async fn context_refusal_is_durable_and_replay_does_not_retry_the_provider() {
         let provider = Arc::new(ScriptedProvider::default());
         let (_root, services, facade) =
             facade_fixture(context_window, max_tokens, provider.clone()).await;
+        let config = services.config().clone();
         let thread_id = "context-refusal";
         services
             .session_manager()
@@ -798,7 +799,13 @@ async fn context_refusal_is_durable_and_replay_does_not_retry_the_provider() {
             .session_manager()
             .get_request_by_run("runtime", &accepted.run_id)
             .await;
-        let mut valid = request;
+        let diagnostics = facade.run_diagnostics(&accepted.run_id, None).await;
+        let diagnostics_again = facade.run_diagnostics(&accepted.run_id, None).await;
+        let after_diagnosis = services
+            .session_manager()
+            .get_request_by_run("runtime", &accepted.run_id)
+            .await;
+        let mut valid = request.clone();
         valid.request_id = "after-context-refusal".into();
         valid.user_message = "new bounded request".into();
         let successor = facade.start(valid).await;
@@ -817,9 +824,21 @@ async fn context_refusal_is_durable_and_replay_does_not_retry_the_provider() {
         } else {
             (None, None)
         };
+        let successor_diagnostics = if let Ok(run) = &successor {
+            Some(facade.run_diagnostics(&run.run_id, None).await)
+        } else {
+            None
+        };
         let shutdown = facade.shutdown().await;
+        let (reopened_services, reopened_facade) = open_facade(config, provider.clone()).await;
+        let reopened_diagnostics = reopened_facade
+            .run_diagnostics(&accepted.run_id, None)
+            .await;
+        let reopened_replay = reopened_facade.start(request).await;
+        let reopened_shutdown = reopened_facade.shutdown().await;
 
         assert!(shutdown.is_ok(), "{shutdown:?}");
+        assert!(reopened_shutdown.is_ok(), "{reopened_shutdown:?}");
         let failure = failure.expect("context refusal must settle");
         assert_eq!(failure.state, RunLifecycleState::Failed, "{failure:?}");
         let durable_failure = durable_failure
@@ -829,6 +848,60 @@ async fn context_refusal_is_durable_and_replay_does_not_retry_the_provider() {
         assert_eq!(durable_failure.error, failure.error);
         assert_eq!(durable_failure.run_id, accepted.run_id);
         assert_eq!(durable_failure.trace_id, accepted.trace_id);
+        let diagnostics = diagnostics.unwrap();
+        let accounting = diagnostics
+            .agent_context_budget
+            .expect("context refusal must preserve its numeric budget diagnosis");
+        accounting.validate().unwrap();
+        assert_eq!(accounting.context_window, context_window as usize);
+        assert_eq!(accounting.output_reserve, max_tokens as usize);
+        assert_eq!(
+            accounting.outcome,
+            claw_api::budget::ContextBudgetOutcome::ProtectedContextExceedsWindow
+        );
+        assert_eq!(accounting.selected_messages, 0);
+        assert!(accounting.request_upper_bound > context_window as usize);
+        assert_eq!(accounting.protected_tokens, accounting.conversation_tokens);
+        assert_eq!(
+            durable_failure
+                .budget
+                .as_ref()
+                .unwrap()
+                .agent_context_budget,
+            Some(accounting)
+        );
+        assert_eq!(
+            diagnostics_again.unwrap().agent_context_budget,
+            Some(accounting)
+        );
+        assert_eq!(
+            after_diagnosis.unwrap().unwrap().budget,
+            durable_failure.budget
+        );
+        assert!(
+            !serde_json::to_string(&diagnostics)
+                .unwrap()
+                .contains("private-context-content")
+        );
+        assert_eq!(
+            reopened_diagnostics.unwrap().agent_context_budget,
+            Some(accounting)
+        );
+        let reopened_replay = reopened_replay.unwrap();
+        assert!(reopened_replay.replay);
+        assert_eq!(reopened_replay.run_id, accepted.run_id);
+        assert_eq!(reopened_replay.trace_id, accepted.trace_id);
+        let success_accounting = successor_diagnostics
+            .unwrap()
+            .unwrap()
+            .agent_context_budget
+            .unwrap();
+        success_accounting.validate().unwrap();
+        assert_eq!(
+            success_accounting.outcome,
+            claw_api::budget::ContextBudgetOutcome::Fits
+        );
+        assert!(success_accounting.request_upper_bound <= context_window as usize);
         println!(
             "context_refusal_stage={}",
             json!({
@@ -872,6 +945,14 @@ async fn context_refusal_is_durable_and_replay_does_not_retry_the_provider() {
             .unwrap();
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         assert_eq!(services.storage_status().await.unwrap().reservations, 0);
+        assert_eq!(
+            reopened_services
+                .storage_status()
+                .await
+                .unwrap()
+                .reservations,
+            0
+        );
     }
 }
 

@@ -27,6 +27,7 @@
 //! └─────────────────────────────────────────────────────────────────┘
 //! ```
 
+use claw_api::budget::{ContextBudgetOutcome, ContextBudgetSnapshot};
 use claw_api::{
     BudgetError, BudgetPhase, ChatRequest, ClawError, ContentPart, MemoryMetadata, Message,
     ProviderRequestContext, ResourceLimits, Response, Role, RunBudgetExceeded, StepEvent,
@@ -1037,7 +1038,7 @@ impl Agent {
                     warn!("Checkpoint save failed before provider call: {error}");
                 }
 
-                let request = self.build_request()?;
+                let request = self.build_provider_request(&trace_id, true).await?;
                 let response = self
                     .managed_provider_chat(&trace_id, request, task_budget.clone())
                     .await;
@@ -1338,8 +1339,7 @@ impl Agent {
             warn!("Checkpoint save failed before streaming provider call: {error}");
         }
 
-        let mut request = self.build_request()?;
-        request.tools = None;
+        let mut request = self.build_provider_request(trace_id, false).await?;
         request.stream = Some(true);
         let budget = self.task_budget.clone().ok_or_else(|| {
             ClawError::Execution("provider call requires a task budget".to_string())
@@ -1470,10 +1470,14 @@ impl Agent {
 
     /// Inspect the same fixed costs used by request construction without provider I/O.
     pub fn model_context_budget(&self) -> Result<ModelContextBudget, ClawError> {
-        self.fixed_model_input().map(|(budget, _messages)| budget)
+        self.fixed_model_input(true)
+            .map(|(budget, _messages)| budget)
     }
 
-    fn fixed_model_input(&self) -> Result<(ModelContextBudget, Vec<Message>), ClawError> {
+    fn fixed_model_input(
+        &self,
+        include_tools: bool,
+    ) -> Result<(ModelContextBudget, Vec<Message>), ClawError> {
         let context_window = self.context.token_budget();
         let capabilities = ModelCapabilities::for_runtime(
             context_window,
@@ -1486,7 +1490,11 @@ impl Agent {
             capabilities,
             self.config.enable_reflection,
             self.config.enable_kgr,
-            self.cached_tool_defs.len(),
+            if include_tools {
+                self.cached_tool_defs.len()
+            } else {
+                0
+            },
         ) {
             messages.push(Message {
                 role: Role::System,
@@ -1497,10 +1505,16 @@ impl Agent {
             });
         }
         let system_tokens = TokenEstimator::estimate_messages(&messages);
-        let tool_schema_tokens = serde_json::to_vec(self.cached_tool_defs.as_ref())
-            .map_err(|error| ClawError::Agent(format!("Cannot size tool definitions: {error}")))?
-            .len()
-            .saturating_add(TOOL_DEFINITION_PROTOCOL_OVERHEAD_TOKENS);
+        let tool_schema_tokens = if include_tools {
+            serde_json::to_vec(self.cached_tool_defs.as_ref())
+                .map_err(|error| {
+                    ClawError::Agent(format!("Cannot size tool definitions: {error}"))
+                })?
+                .len()
+                .saturating_add(TOOL_DEFINITION_PROTOCOL_OVERHEAD_TOKENS)
+        } else {
+            0
+        };
         let headroom = (context_window / PROVIDER_HEADROOM_DIVISOR)
             .max(MIN_PROVIDER_HEADROOM_TOKENS)
             .min(context_window / 4);
@@ -1525,6 +1539,33 @@ impl Agent {
     /// Build a chat request from context
     #[instrument(skip(self))]
     pub(super) fn build_request(&self) -> Result<claw_api::ChatRequest, ClawError> {
+        self.build_request_with_tools(true)
+    }
+
+    async fn build_provider_request(
+        &self,
+        trace_id: &str,
+        include_tools: bool,
+    ) -> Result<claw_api::ChatRequest, ClawError> {
+        let request = if include_tools {
+            self.build_request()
+        } else {
+            self.build_request_with_tools(false)
+        };
+        // A refusal never reaches prepare_provider's original-owner budget write.
+        if request.is_err() && (self.request_ledger.is_some() || self.durable_runtime_bound) {
+            let budget = self.task_budget.as_ref().ok_or_else(|| {
+                ClawError::Execution("context refusal has no original task budget".into())
+            })?;
+            self.persist_request_budget(trace_id, budget).await?;
+        }
+        request
+    }
+
+    fn build_request_with_tools(
+        &self,
+        include_tools: bool,
+    ) -> Result<claw_api::ChatRequest, ClawError> {
         let model = self
             .config
             .model
@@ -1563,7 +1604,7 @@ impl Agent {
         let media_tokens = input_parts
             .as_deref()
             .map_or(0, |parts| TokenEstimator::estimate_content_parts(parts));
-        let (fixed, mut messages) = self.fixed_model_input()?;
+        let (fixed, mut messages) = self.fixed_model_input(include_tools)?;
         let system_tokens = fixed.system_tokens;
         let tool_tokens = fixed.tool_schema_tokens;
         let headroom = fixed.headroom;
@@ -1573,6 +1614,33 @@ impl Agent {
             .saturating_add(system_tokens)
             .saturating_add(tool_tokens)
             .saturating_add(media_tokens);
+        let protected =
+            claw_api::protected_message_indices(history.as_ref(), self.context.pinned_count());
+        let mut accounting = ContextBudgetSnapshot {
+            context_window,
+            output_reserve: fixed.output_reserve,
+            headroom,
+            system_tokens,
+            tool_schema_tokens: tool_tokens,
+            input_parts_tokens: media_tokens,
+            conversation_tokens: self.context.estimated_tokens(),
+            conversation_messages: history.len(),
+            protected_tokens: protected.iter().fold(0usize, |tokens, &index| {
+                tokens.saturating_add(TokenEstimator::estimate_message(&history[index]))
+            }),
+            protected_messages: protected.len(),
+            selected_tokens: 0,
+            selected_messages: 0,
+            request_upper_bound: reserved,
+            outcome: ContextBudgetOutcome::FixedInputExceedsWindow,
+        };
+        let record = |accounting| {
+            self.task_budget.as_ref().map_or(Ok(()), |budget| {
+                budget
+                    .record_agent_context_budget(accounting)
+                    .map_err(budget_error)
+            })
+        };
         let message_budget = context_window.checked_sub(reserved).ok_or_else(|| {
             ClawError::Agent(format!(
                 "Provider context budget exhausted before conversation messages: window={context_window}, output_reserve={}, headroom={headroom}, fixed_input={}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}, conversation_tokens={}, pinned_messages={}",
@@ -1583,7 +1651,14 @@ impl Agent {
                 self.context.estimated_tokens(),
                 self.context.pinned_count(),
             ))
-        })?;
+        });
+        let message_budget = match message_budget {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                record(accounting)?;
+                return Err(error);
+            }
+        };
         let context_messages = self
             .context
             .messages_within_budget(message_budget)
@@ -1594,13 +1669,32 @@ impl Agent {
                     self.context.estimated_tokens(),
                     self.context.pinned_count(),
                 ))
-            })?;
+            });
+        let context_messages = match context_messages {
+            Ok(messages) => messages,
+            Err(error) => {
+                accounting.outcome = ContextBudgetOutcome::ProtectedContextExceedsWindow;
+                accounting.request_upper_bound =
+                    reserved.saturating_add(accounting.protected_tokens);
+                record(accounting)?;
+                return Err(error);
+            }
+        };
+        accounting.selected_tokens = TokenEstimator::estimate_messages(&context_messages);
+        accounting.selected_messages = context_messages.len();
         messages.extend(context_messages);
         let request_upper_bound = TokenEstimator::estimate_messages(&messages)
             .saturating_add(tool_tokens)
             .saturating_add(media_tokens)
             .saturating_add(self.config.max_tokens as usize)
             .saturating_add(headroom);
+        accounting.request_upper_bound = request_upper_bound;
+        accounting.outcome = if request_upper_bound > context_window {
+            ContextBudgetOutcome::RequestExceedsWindow
+        } else {
+            ContextBudgetOutcome::Fits
+        };
+        record(accounting)?;
         if request_upper_bound > context_window {
             return Err(ClawError::Agent(format!(
                 "Provider request exceeds configured context window: upper_bound={request_upper_bound}, window={context_window}, output_reserve={}, headroom={headroom}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}",
@@ -1621,7 +1715,7 @@ impl Agent {
                 .then_some(self.config.request_timeout.as_secs()),
             max_retries: Some(self.config.max_retries),
             max_tokens: Some(self.config.max_tokens),
-            tools: Some(Arc::clone(&self.cached_tool_defs)),
+            tools: include_tools.then(|| Arc::clone(&self.cached_tool_defs)),
             stream: Some(false),
             input_parts,
         })
@@ -2113,7 +2207,7 @@ impl Agent {
             warn!("Checkpoint save failed before streaming provider call: {error}");
         }
 
-        let mut request = self.build_request()?;
+        let mut request = self.build_provider_request(trace_id, false).await?;
         request.stream = Some(true);
         let response = self
             .managed_provider_stream(trace_id, request, budget, &mut on_token)
@@ -3195,6 +3289,16 @@ mod managed_budget_tests {
         agent.request_ledger = Some(fixture.manager.clone());
         assert_eq!(stored_budget().await, original);
 
+        agent.context.add_message(Message {
+            role: Role::User,
+            content: "bounded request".into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+        agent.build_request().unwrap();
+        let context = fixture.budget.agent_context_budget().unwrap().unwrap();
+
         fixture.budget.charge_tool(BudgetPhase::Ordinary).unwrap();
         fixture.budget.charge_output(162).unwrap();
         fixture.budget.restrict_to_read_only();
@@ -3211,6 +3315,25 @@ mod managed_budget_tests {
         assert_eq!(stored.usage.tool_output_bytes, 162);
         assert!(stored.usage.elapsed_ms >= original.usage.elapsed_ms);
         assert!(stored.cancelled && stored.read_only);
+        assert_eq!(stored.agent_context_budget, Some(context));
+        let mut malformed = stored.clone();
+        malformed
+            .agent_context_budget
+            .as_mut()
+            .unwrap()
+            .request_upper_bound += 1;
+        let work = fixture
+            .budget
+            .try_begin_work(BudgetPhase::Recovery)
+            .unwrap();
+        assert!(matches!(
+            fixture
+                .manager
+                .update_request_budget_for_owner(&fixture.owner, &malformed, work)
+                .await,
+            Err(ClawError::Config(_))
+        ));
+        assert_eq!(stored_budget().await, stored);
 
         let reset = TaskBudget::new(original.limits, Instant::now()).unwrap();
         assert!(matches!(
@@ -3222,6 +3345,23 @@ mod managed_budget_tests {
         assert_eq!(reset.active_work(), 0);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
         fixture.manager.close().await;
+        agent.context.add_message(Message {
+            role: Role::User,
+            content: "oversized ".repeat(20_000).into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+        let error = agent
+            .build_provider_request(&fixture.owner.trace_id, true)
+            .await
+            .unwrap_err();
+        assert!(
+            !matches!(error, ClawError::Agent(_)),
+            "a failed durable refusal write must stay explicit: {error}"
+        );
+        assert_eq!(fixture.budget.active_work(), 0);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

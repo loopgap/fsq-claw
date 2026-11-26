@@ -299,6 +299,102 @@ pub struct BudgetCheckpoint {
     /// A diagnostic request cannot gain permission to produce side effects.
     #[serde(default)]
     pub read_only: bool,
+    /// Last primary Agent request estimate; absent in legacy or model-free runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_context_budget: Option<ContextBudgetSnapshot>,
+}
+
+/// Outcome of estimating one primary Agent request, before provider I/O.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextBudgetOutcome {
+    Fits,
+    FixedInputExceedsWindow,
+    ProtectedContextExceedsWindow,
+    RequestExceedsWindow,
+}
+
+/// Bounded numeric accounting from the original Agent's context estimator.
+/// This contains no prompt, payload or permission and does not renew the budget.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextBudgetSnapshot {
+    pub context_window: usize,
+    pub output_reserve: usize,
+    pub headroom: usize,
+    pub system_tokens: usize,
+    pub tool_schema_tokens: usize,
+    pub input_parts_tokens: usize,
+    /// All original conversation messages, before request selection.
+    pub conversation_tokens: usize,
+    pub conversation_messages: usize,
+    /// Pinned messages, latest User request and trailing atomic tool group.
+    pub protected_tokens: usize,
+    pub protected_messages: usize,
+    /// Selected conversation messages, excluding the generated system prompt.
+    pub selected_tokens: usize,
+    pub selected_messages: usize,
+    /// Fixed costs plus selected input, or the input that caused refusal.
+    pub request_upper_bound: usize,
+    pub outcome: ContextBudgetOutcome,
+}
+
+impl ContextBudgetSnapshot {
+    /// Reject inconsistent or overflowing checkpoint metadata.
+    pub fn validate(&self) -> Result<(), BudgetError> {
+        let invalid = || BudgetError::Invalid("inconsistent Agent context budget".into());
+        let fixed = [
+            self.output_reserve,
+            self.headroom,
+            self.system_tokens,
+            self.tool_schema_tokens,
+            self.input_parts_tokens,
+        ]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .ok_or_else(invalid)?;
+        if self.context_window == 0
+            || self.protected_messages > self.conversation_messages
+            || self.selected_messages > self.conversation_messages
+            || self.protected_tokens > self.conversation_tokens
+            || self.selected_tokens > self.conversation_tokens
+            || (self.conversation_messages == 0) != (self.conversation_tokens == 0)
+            || (self.protected_messages == 0) != (self.protected_tokens == 0)
+            || (self.selected_messages == 0) != (self.selected_tokens == 0)
+        {
+            return Err(invalid());
+        }
+        let required = fixed
+            .checked_add(self.protected_tokens)
+            .ok_or_else(invalid)?;
+        let selected = fixed
+            .checked_add(self.selected_tokens)
+            .ok_or_else(invalid)?;
+        let (expected, valid) = match self.outcome {
+            ContextBudgetOutcome::FixedInputExceedsWindow => (
+                fixed,
+                fixed > self.context_window && self.selected_messages == 0,
+            ),
+            ContextBudgetOutcome::ProtectedContextExceedsWindow => (
+                required,
+                fixed <= self.context_window
+                    && required > self.context_window
+                    && self.selected_messages == 0,
+            ),
+            ContextBudgetOutcome::Fits | ContextBudgetOutcome::RequestExceedsWindow => (
+                selected,
+                self.selected_tokens >= self.protected_tokens
+                    && self.selected_messages >= self.protected_messages
+                    && required <= self.context_window
+                    && (selected <= self.context_window)
+                        == (self.outcome == ContextBudgetOutcome::Fits),
+            ),
+        };
+        if valid && expected == self.request_upper_bound {
+            Ok(())
+        } else {
+            Err(invalid())
+        }
+    }
 }
 
 /// Current consumption and outstanding retained bytes.
@@ -357,6 +453,7 @@ struct BudgetState {
     retained_work: AtomicUsize,
     work_settled: AtomicWaker,
     work_owners: Mutex<WorkOwners>,
+    agent_context_budget: Mutex<Option<ContextBudgetSnapshot>>,
 }
 
 #[derive(Debug, Default)]
@@ -474,6 +571,7 @@ impl TaskBudget {
                 retained_work: AtomicUsize::new(0),
                 work_settled: AtomicWaker::new(),
                 work_owners: Mutex::new(WorkOwners::default()),
+                agent_context_budget: Mutex::new(None),
             }),
         })
     }
@@ -522,11 +620,15 @@ impl TaskBudget {
         if checkpoint.read_only {
             budget.restrict_to_read_only();
         }
+        if let Some(context) = checkpoint.agent_context_budget {
+            budget.record_agent_context_budget(context)?;
+        }
         Ok(budget)
     }
 
     /// Snapshot the original deadline and current counters for durable storage.
     pub fn checkpoint(&self) -> Result<BudgetCheckpoint, BudgetError> {
+        let agent_context_budget = self.agent_context_budget()?;
         let (now_instant, now) = loop {
             let previous = self.state.last_checkpoint_us.load(Ordering::Acquire);
             let now_instant = Instant::now();
@@ -563,7 +665,32 @@ impl TaskBudget {
             retained_bytes: snapshot.retained_bytes,
             cancelled: self.is_cancelled(),
             read_only: self.is_read_only(),
+            agent_context_budget,
         })
+    }
+
+    /// Record the latest primary request without consuming resources or extending time.
+    pub fn record_agent_context_budget(
+        &self,
+        snapshot: ContextBudgetSnapshot,
+    ) -> Result<(), BudgetError> {
+        snapshot.validate()?;
+        *self
+            .state
+            .agent_context_budget
+            .lock()
+            .map_err(|_| BudgetError::Invalid("Agent context budget lock is poisoned".into()))? =
+            Some(snapshot);
+        Ok(())
+    }
+
+    /// Read existing accounting without rebuilding a request or checkpointing clocks.
+    pub fn agent_context_budget(&self) -> Result<Option<ContextBudgetSnapshot>, BudgetError> {
+        self.state
+            .agent_context_budget
+            .lock()
+            .map(|snapshot| *snapshot)
+            .map_err(|_| BudgetError::Invalid("Agent context budget lock is poisoned".into()))
     }
 
     /// Remaining time in the selected phase; zero means no new work may start.
@@ -1055,6 +1182,141 @@ mod tests {
     use super::*;
     use std::future::Future;
     use std::task::{Context, Wake, Waker};
+
+    fn sample_context_budget() -> ContextBudgetSnapshot {
+        ContextBudgetSnapshot {
+            context_window: 4096,
+            output_reserve: 512,
+            headroom: 256,
+            system_tokens: 64,
+            tool_schema_tokens: 128,
+            input_parts_tokens: 0,
+            conversation_tokens: 420,
+            conversation_messages: 3,
+            protected_tokens: 100,
+            protected_messages: 1,
+            selected_tokens: 200,
+            selected_messages: 2,
+            request_upper_bound: 1160,
+            outcome: ContextBudgetOutcome::Fits,
+        }
+    }
+
+    #[test]
+    fn context_budget_roundtrip_keeps_original_counters_and_deadline() {
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        assert_eq!(budget.agent_context_budget().unwrap(), None);
+        budget.charge_provider().unwrap();
+        budget.charge_tool(BudgetPhase::Ordinary).unwrap();
+        let before = budget.checkpoint().unwrap();
+        let checkpoint_clock = budget.state.last_checkpoint_us.load(Ordering::Acquire);
+        let context = sample_context_budget();
+        budget.clone().record_agent_context_budget(context).unwrap();
+        for _ in 0..2 {
+            assert_eq!(budget.agent_context_budget().unwrap(), Some(context));
+        }
+        assert_eq!(
+            budget.state.last_checkpoint_us.load(Ordering::Acquire),
+            checkpoint_clock
+        );
+        assert_eq!(
+            budget.snapshot().usage.provider_calls,
+            before.usage.provider_calls
+        );
+        assert_eq!(budget.snapshot().usage.tool_calls, before.usage.tool_calls);
+        assert_eq!(budget.active_work(), 0);
+        budget.cancel();
+        budget.restrict_to_read_only();
+        let checkpoint = budget.checkpoint().unwrap();
+        let encoded = serde_json::to_value(&checkpoint).unwrap();
+        let restored = TaskBudget::from_checkpoint(
+            serde_json::from_value(encoded.clone()).unwrap(),
+            Instant::now(),
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(restored.agent_context_budget().unwrap(), Some(context));
+        assert_eq!(restored.state.deadline_utc, before.deadline_utc);
+        assert_eq!(
+            restored.snapshot().usage.provider_calls,
+            before.usage.provider_calls
+        );
+        assert!(restored.is_cancelled() && restored.is_read_only());
+        let mut legacy = encoded;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("agent_context_budget");
+        let legacy = TaskBudget::from_checkpoint(
+            serde_json::from_value(legacy).unwrap(),
+            Instant::now(),
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(legacy.agent_context_budget().unwrap(), None);
+        assert_eq!(legacy.state.deadline_utc, before.deadline_utc);
+        assert!(legacy.is_cancelled() && legacy.is_read_only());
+        assert!(serialized_json_size(&context, 1024).is_ok());
+    }
+
+    #[test]
+    fn context_budget_rejects_invalid_and_overflowing_metadata() {
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let context = sample_context_budget();
+        budget.record_agent_context_budget(context).unwrap();
+        let checkpoint = budget.checkpoint().unwrap();
+        for fault in [
+            "total",
+            "protected",
+            "count",
+            "outcome",
+            "fixed_overflow",
+            "input_overflow",
+        ] {
+            let mut invalid = context;
+            match fault {
+                "total" => invalid.request_upper_bound += 1,
+                "protected" => invalid.protected_tokens = invalid.conversation_tokens + 1,
+                "count" => invalid.selected_messages = 0,
+                "outcome" => invalid.outcome = ContextBudgetOutcome::RequestExceedsWindow,
+                "fixed_overflow" => invalid.output_reserve = usize::MAX,
+                _ => {
+                    invalid.conversation_tokens = usize::MAX;
+                    invalid.protected_tokens = usize::MAX;
+                }
+            }
+            assert!(
+                budget.record_agent_context_budget(invalid).is_err(),
+                "{fault}"
+            );
+            assert_eq!(budget.agent_context_budget().unwrap(), Some(context));
+            let mut damaged = checkpoint.clone();
+            damaged.agent_context_budget = Some(invalid);
+            assert!(
+                TaskBudget::from_checkpoint(damaged, Instant::now(), Utc::now()).is_err(),
+                "{fault}"
+            );
+        }
+        for (window, outcome, upper_bound) in [
+            (900, ContextBudgetOutcome::FixedInputExceedsWindow, 960),
+            (
+                1000,
+                ContextBudgetOutcome::ProtectedContextExceedsWindow,
+                1060,
+            ),
+            (1100, ContextBudgetOutcome::RequestExceedsWindow, 1160),
+        ] {
+            let mut refusal = context;
+            refusal.context_window = window;
+            refusal.outcome = outcome;
+            refusal.request_upper_bound = upper_bound;
+            if outcome != ContextBudgetOutcome::RequestExceedsWindow {
+                refusal.selected_tokens = 0;
+                refusal.selected_messages = 0;
+            }
+            refusal.validate().unwrap();
+        }
+    }
 
     #[derive(Default)]
     struct SettlementWake(AtomicUsize);
