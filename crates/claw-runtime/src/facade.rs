@@ -2399,13 +2399,7 @@ impl RuntimeFacade {
         claw_api::skill::validate_invocations(invocations)?;
         let lease = self.controller.lease().await?;
         let snapshot = lease.snapshot();
-        let profile = self
-            .tool_profiles
-            .read()
-            .await
-            .get(agent_id)
-            .cloned()
-            .ok_or_else(|| ClawError::NotFound(format!("agent '{agent_id}'")))?;
+        let profile = self.agent_tool_profile(agent_id).await?;
         let resolved = profile
             .resolve(&self.services.kernel().tool_catalog())
             .map_err(|error| ClawError::PermissionDenied(error.to_string()))?;
@@ -6420,13 +6414,7 @@ impl RuntimeFacade {
         lease: &RuntimeLease,
         agent_id: &str,
     ) -> Result<Agent, RuntimeFacadeError> {
-        let profile = self
-            .tool_profiles
-            .read()
-            .await
-            .get(agent_id)
-            .cloned()
-            .unwrap_or_else(AgentToolProfile::all);
+        let profile = self.agent_tool_profile(agent_id).await?;
         Ok(lease.bind_agent()?.with_tool_profile(profile)?)
     }
 
@@ -8834,8 +8822,48 @@ mod configured_model_tests {
     #[tokio::test]
     async fn manual_compression_reports_original_context_without_provider_calls() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let (facade, _services, _directory) =
+        let (facade, services, _directory) =
             test_facade_with_provider_count(None, None, Some(Arc::clone(&calls))).await;
+        let mut profile = facade.agent_tool_profile("default-agent").await.unwrap();
+        profile.id = "compression-only".into();
+        profile.enabled_tools = Some(std::collections::BTreeSet::new());
+        services
+            .session_manager()
+            .update_agent_tool_profile("default-agent", &profile)
+            .await
+            .unwrap();
+        facade.tool_profiles.write().await.clear();
+        let preview = facade
+            .preview_skills(
+                "default-agent",
+                &[claw_api::SkillInvocation {
+                    skill: "profile-binding-missing".into(),
+                    arguments: serde_json::json!({}),
+                }],
+            )
+            .await;
+        assert!(
+            matches!(
+                &preview,
+                Err(RuntimeFacadeError::Claw(ClawError::Tool(message)))
+                    if message.contains("unknown skill")
+            ),
+            "cache-miss preview must read the durable agent: {preview:?}"
+        );
+        facade.tool_profiles.write().await.clear();
+        let lease = facade.controller.lease().await.unwrap();
+        let bound = facade
+            .bind_agent_for(&lease, "default-agent")
+            .await
+            .unwrap();
+        assert_eq!(bound.tool_profile, profile);
+        assert!(bound.visible_tool_names.is_empty());
+        assert!(matches!(
+            facade.bind_agent_for(&lease, "unregistered-agent").await,
+            Err(RuntimeFacadeError::Claw(ClawError::NotFound(_)))
+        ));
+        drop(bound);
+        drop(lease);
         let messages: Vec<_> = (0..105)
             .map(|index| Message {
                 role: claw_api::Role::User,

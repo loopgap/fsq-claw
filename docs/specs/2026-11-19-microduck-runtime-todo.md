@@ -10,7 +10,7 @@
 
 ## 当前收口状态（2026-11-27）
 
-治理工具 profile 已完成同库原子应用及两平台后验，见[本批证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/profile-atomic-closure-20261127.json)。真实 SQL 拒绝会同时回滚 profile 与 Applied；提交前后强杀各重开两次，客户端丢弃等待仍完成原写入及投影，原回执重复读取不再次更新。原工具/技能、claim、管理写入、VFS、严格 Clippy、消费者与框架通过；Linux 原八轮急停许可泄漏为零。该结果只关闭工具 profile 的原子应用，模型跨存储对账、GUI 应用消费者和压缩/预览的旧缓存读取接点分别继续验收。
+治理工具 profile 已完成同库原子应用及两平台后验，见[本批证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/profile-atomic-closure-20261127.json)。真实 SQL 拒绝会同时回滚 profile 与 Applied；提交前后强杀各重开两次，客户端丢弃等待仍完成原写入及投影，原回执重复读取不再次更新。原工具/技能、claim、管理写入、VFS、严格 Clippy、消费者与框架通过；Linux 原八轮急停许可泄漏为零。模型跨存储对账和 GUI 应用消费者继续验收。压缩/预览已复用原持久 profile 读取：原缓存缺失反例真实失败，候选 Windows 的 25 项上下文/媒体及 33 项工具/技能、Linux 的对应 25 项及 34 项均通过；严格 Clippy、全库消费者、框架、fmt 和输入稳定性通过，见[持久读取证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/profile-binding-closure-20261127.json)。这些结果不替代完整门或发布资格。
 
 真实 Unix 模型 socket 已完成本批软件后验，见[准入与断供证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/model-socket-closure-20261127.json)。共享 Facade 在 durable claim 前保留客户端生命周期，取消、丢弃和过期等待释放原槽位；claim 开始后继续原持久写入与收尾。Linux 原 binary 35项、CLI 13项、原取消/claim 53项及八轮急停通过，Windows 原53项和两平台严格 Clippy、框架自检与格式通过；各平台与框架自检不累加为独立产品覆盖。EOF 的远端工作仍为 Uncertain，重启保持原身份和隔离，新请求不能绕过；可信终止对账与其后恢复接口仍待实现。本批不改变额度、期限、权限或路由，不涉及真机、媒体GC和另一所有者文件。
 
@@ -175,7 +175,7 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 
 - [x] 工具 profile 与 Applied 同库事务已完成；原 SQL 回滚、提交前后强杀/两次重开、丢弃等待、并发原回执及持久状态变化反例通过，原必需用例并入同一测试框架。额度、格式、权限授予与活跃 lease 保持；证据见本批 profile 核对。
 - [ ] 原模型激活与 Applied 之间的跨存储窗口：复用原 ledger/activation CAS 对账，仅在完整后像可证明时补 Applied，旧身份零重复激活；持久失败、强杀、重启和并发配置变更一起验收。
-- [ ] 压缩与技能预览复用原持久 profile 读取；缓存缺失不默认 all、不把存在的持久 agent 误报为不存在，非法持久记录仍拒绝。
+- [x] 压缩与技能预览复用原持久 profile 读取；缓存缺失不默认 all、不把存在的持久 agent 误报为不存在，未知 Agent 明确拒绝，原非法记录继续隔离为空工具目录。扩展原手动压缩用例验证真实持久读取、最新请求和零 provider 调用；两平台原上下文、工具/技能、消费者及静态检查通过，证据见本批持久读取核对。
 - [ ] 接通已有Tauri应用消费者；413/ACK Busy/gap/确认/输入/恢复状态统一适配，正文与草稿保护。GUI五门和桌面/移动渲染、原生Tauri分别验证。
 - [ ] T13源端最新帧/每适配器一次在途、原生命周期降载/沉降/恢复；先从板卡规格、thermal trip、cgroup和原配置冻结热/内存参数，短测再8h/24h，不改变控制与250ms保障。
 - [ ] 当前release文字/技能/视觉/八并发/恢复分别测RSS/PSS、线程、CPU、模型/工具、payload、SQLite/WAL、媒体/备份；一次预热三次中位、压力p95/p99，旧dev采样不替代。
