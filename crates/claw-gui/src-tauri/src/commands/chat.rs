@@ -10,10 +10,36 @@
 //! as finished while its agent task was still in flight.
 
 use crate::state::{AppState, ChatMessage};
-use claw_api::{CommandRequest, ContentPart, Message, Role};
+use claw_api::{ClawError, CommandRequest, ContentPart, Message, Role, RuntimeErrorInfo};
+use claw_runtime::RunStartError;
 use tauri::State;
 
 const MAX_GUI_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// Core error information plus the admission outcome of this native invocation.
+/// A rejection cannot disprove a durable claim from an earlier lost reply.
+#[derive(Debug, serde::Serialize)]
+pub struct RunAdmissionError {
+    #[serde(flatten)]
+    error: RuntimeErrorInfo,
+    request_not_admitted: bool,
+}
+
+impl RunAdmissionError {
+    fn before_runtime(error: ClawError) -> Self {
+        Self {
+            error: RuntimeErrorInfo::from_error(&error),
+            request_not_admitted: true,
+        }
+    }
+
+    fn from_start(failure: RunStartError) -> Self {
+        Self {
+            error: failure.error.runtime_error_info(),
+            request_not_admitted: failure.request_not_admitted,
+        }
+    }
+}
 
 /// Start the canonical durable run used by the GUI event stream.
 #[tauri::command]
@@ -23,7 +49,7 @@ pub async fn start_run(
     request_id: String,
     content: String,
     agent_id: Option<String>,
-) -> Result<String, String> {
+) -> Result<String, RunAdmissionError> {
     start_run_inner(&state, thread_id, request_id, content, agent_id, Vec::new()).await
 }
 
@@ -39,7 +65,7 @@ pub async fn start_multimodal_run(
     content: String,
     input_parts: Vec<ContentPart>,
     agent_id: Option<String>,
-) -> Result<String, String> {
+) -> Result<String, RunAdmissionError> {
     start_run_inner(
         &state,
         thread_id,
@@ -58,34 +84,39 @@ async fn start_run_inner(
     content: String,
     agent_id: Option<String>,
     input_parts: Vec<ContentPart>,
-) -> Result<String, String> {
-    state.ensure_open()?;
-    validate_thread_id(&thread_id)?;
-    validate_request_id(&request_id)?;
+) -> Result<String, RunAdmissionError> {
+    state
+        .ensure_open()
+        .map_err(|error| RunAdmissionError::before_runtime(ClawError::Execution(error)))?;
+    validate_thread_id(&thread_id)
+        .map_err(|error| RunAdmissionError::before_runtime(ClawError::Config(error)))?;
+    validate_request_id(&request_id)
+        .map_err(|error| RunAdmissionError::before_runtime(ClawError::Config(error)))?;
     if !content.trim().is_empty() || input_parts.is_empty() {
         validate_content(&content)?;
     }
     let fingerprint = state.facade.current_snapshot().fingerprint.clone();
+    let request = CommandRequest {
+        skill_invocations: None,
+        thread_id,
+        request_id,
+        user_message: content,
+        snapshot_fingerprint: fingerprint,
+        agent_id,
+        input_parts,
+    };
     let accepted = state
         .facade
-        .start(CommandRequest {
-            skill_invocations: None,
-            thread_id,
-            request_id,
-            user_message: content,
-            snapshot_fingerprint: fingerprint,
-            agent_id,
-            input_parts,
-        })
+        .start_with_admission(request)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(RunAdmissionError::from_start)?;
     let run_id = accepted.run_id.clone();
     if accepted.replay {
         let snapshot = state
             .facade
             .get_run_snapshot(&run_id)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| RunAdmissionError::from_start(error.into()))?;
         crate::state::emit_runtime_snapshot(&state.app, snapshot);
     }
     Ok(run_id)
@@ -232,14 +263,19 @@ pub async fn clear_history(state: State<'_, AppState>, thread_id: String) -> Res
     Ok(())
 }
 
-fn validate_content(content: &str) -> Result<(), String> {
+fn validate_content(content: &str) -> Result<(), RunAdmissionError> {
     if content.trim().is_empty() {
-        return Err("Message cannot be empty".to_string());
+        return Err(RunAdmissionError::before_runtime(ClawError::Config(
+            "Message cannot be empty".to_string(),
+        )));
     }
     if content.len() > MAX_GUI_MESSAGE_BYTES {
-        return Err(format!(
-            "Message is too large (maximum {MAX_GUI_MESSAGE_BYTES} bytes)"
-        ));
+        return Err(RunAdmissionError::before_runtime(ClawError::ResourceLimit(
+            format!(
+                "Message is too large ({} bytes; maximum {MAX_GUI_MESSAGE_BYTES} bytes)",
+                content.len()
+            ),
+        )));
     }
     Ok(())
 }
@@ -281,5 +317,43 @@ pub(crate) fn to_chat_message(
             .and_then(|value| value.as_array().cloned()),
         usage: None,
         thread_id: Some(thread_id.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_content_has_a_structured_pre_admission_error() {
+        for content in [
+            "x".repeat(MAX_GUI_MESSAGE_BYTES + 1),
+            "中".repeat(MAX_GUI_MESSAGE_BYTES / 3 + 1),
+        ] {
+            let error = validate_content(&content).unwrap_err();
+            let value = serde_json::to_value(error).unwrap();
+            assert_eq!(value["code"], "resource_limit");
+            assert_eq!(value["request_not_admitted"], true);
+            assert_eq!(value["retryable"], false);
+        }
+        assert!(validate_content(&"x".repeat(MAX_GUI_MESSAGE_BYTES)).is_ok());
+    }
+
+    #[test]
+    fn runtime_admission_outcome_is_preserved() {
+        for request_not_admitted in [true, false] {
+            let failure = RunStartError {
+                error: claw_runtime::RuntimeFacadeError::Busy {
+                    scope: "original".into(),
+                    limit: 1,
+                    active: 1,
+                },
+                request_not_admitted,
+            };
+            let value = serde_json::to_value(RunAdmissionError::from_start(failure)).unwrap();
+            assert_eq!(value["code"], "busy");
+            assert_eq!(value["retryable"], true);
+            assert_eq!(value["request_not_admitted"], request_not_admitted);
+        }
     }
 }

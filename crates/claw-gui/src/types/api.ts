@@ -38,6 +38,21 @@ export type ContentPart =
   | { type: "image_url"; url: string; detail?: ImageDetail }
   | { type: "image_base64"; media_type: string; data: string; detail?: ImageDetail };
 
+/** Core error classification; adapters preserve these fields without parsing message text. */
+export interface RuntimeErrorInfo {
+  code: string;
+  message: string;
+  retryable: boolean;
+  recovery_required: boolean;
+  audit_reference?: string | null;
+}
+
+/** A failed native start may have reached its durable claim despite a lost reply. */
+export interface RunAdmissionError extends RuntimeErrorInfo {
+  /** This attempt admitted no new request; it does not settle an earlier uncertain attempt. */
+  request_not_admitted: boolean;
+}
+
 export interface ToolCall {
   id: string;
   name: string;

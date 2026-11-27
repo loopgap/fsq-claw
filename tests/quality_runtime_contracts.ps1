@@ -20,8 +20,18 @@ try {
         throw 'Primary context, auxiliary isolation, text-stream catalog and durable decoding regressions must remain required'
     }
     $claimCases = @('facade::configured_model_tests::dropped_start_waiter_keeps_claim_registration_and_original_permit','facade::configured_model_tests::dropped_start_waiter_quiesces_when_claim_settlement_fails','facade::configured_model_tests::resource_pause_before_registration_cancels_the_late_claim')
+    $claimCases += @('facade::configured_model_tests::admission_timeout_preserves_the_durable_claim')
     if (@($claimCases | Where-Object { $failureCases -notcontains $_ }).Count) {
         throw 'Admission handoff must retain original durable claim, failed settlement and resource-pause regressions'
+    }
+    $payload = @($contracts | Where-Object Name -eq 'http-payload-contract')
+    if (($IsWindows -and $payload.Count -ne 0) -or (-not $IsWindows -and (
+        $payload.Count -ne 1 -or $payload[0].Package -ne 'claw-gateway' -or
+        $payload[0].SectionKind -ne 'unittests src/main.rs' -or $payload[0].SectionBin -ne 'claw-gateway' -or
+        $payload[0].RequiredTests.Count -ne 1 -or
+        $payload[0].RequiredTests -notcontains 'unix::tests::http_oversized_body_and_envelope_return_413_before_host_io'
+    ))) {
+        throw 'Linux HTTP payload limits require the real pre-I/O boundary regression'
     }
     $scopeCases = @((Get-RuntimeContractDefinitions -Group skills | Where-Object Name -eq 'skill-scope-contract').RequiredTests)
     $requiredScopeCases = @('invalid_last_invocation_prevents_every_leaf_dispatch','skill_inherits_original_snapshot_and_budget','skill_cannot_refill_the_parent_tool_budget','skill_confirmation_resumes_the_original_child_once','effectful_skill_confirmation_resumes_the_original_child_once','rejected_effectful_skill_confirmation_performs_no_leaf_io','skill_executes_with_one_global_tool_slot','rejected_skill_confirmation_performs_no_leaf_io','cancelling_a_waiting_skill_performs_no_leaf_io')
@@ -76,6 +86,7 @@ try {
     }
     $requiredToolCases = @('explicit_tool_uses_zero_provider_calls_and_original_owner','explicit_tool_replay_and_ack_do_not_repeat_io','explicit_tool_changed_payload_conflicts_after_ack','explicit_tool_media_digest_rejects_changed_arguments','explicit_tool_confirmation_resumes_original_child_once','explicit_tool_rejection_performs_no_leaf_io','explicit_tool_missing_context_never_falls_back_to_provider','explicit_tool_shutdown_retains_real_work_until_settlement','external_safety_declaration_cannot_enter_stop_admission','stop_admission_exhaustion_does_not_release_live_worker','embedded_single_slot_rejects_burst_before_claim_and_releases_after_ack','pending_ack_does_not_hold_single_execution_slot_or_repeat_tool','explicit_tool_cancel_registers_without_inventing_recovery_or_retiring_live_work','missing_graph_confirmation_is_durable_recovery_without_dispatch','legacy_graph_cancel_cannot_cancel_a_facade_owned_live_task')
     $requiredToolCases += $governanceToolCases
+    $requiredToolCases += @('chat_admission_rejections_do_not_create_durable_requests')
     if ($IsWindows) { $requiredToolCases = @($requiredToolCases | Where-Object { $_ -ne 'stop_admission_exhaustion_does_not_release_live_worker' }) }
     if (($IsWindows -and $directTool[0].RequiredTests -contains 'stop_admission_exhaustion_does_not_release_live_worker') -or
         (-not $IsWindows -and $directTool[0].RequiredTests -notcontains 'stop_admission_exhaustion_does_not_release_live_worker')) {
@@ -354,6 +365,21 @@ try {
     $changed.Command = @('cargo','test','--locked','-p','claw-runtime','--no-default-features','--test',$changed.SectionBin)
     if (@(Get-RuntimeContractBatches -Contracts @($skills[1],$changed)).Count -ne 2) {
         throw 'Different feature sets must not share execution evidence'
+    }
+    $artifactLog = Join-Path $fixtureRoot 'cargo-artifact.log'
+    foreach ($artifactCase in @(
+        @{ Artifact='claw_gui-0123.exe'; Expected=$true },
+        @{ Artifact='claw-gui-0123'; Expected=$true },
+        @{ Artifact='unrelated-claw_gui-0123.exe'; Expected=$false },
+        @{ Artifact='claw_gui_extra-0123.exe'; Expected=$false }
+    )) {
+        @("    Running unittests src\main.rs (D:/target/debug/deps/$($artifactCase.Artifact))", 'running 1 test',
+          'test native_case ... ok', 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out') |
+            Set-Content -LiteralPath $artifactLog
+        $artifact = Get-TestSectionEvidence -LogPath $artifactLog -SectionKind 'unittests src/main.rs' -SectionBin 'claw-gui' -RequiredTests native_case
+        if (($null -ne $artifact) -ne $artifactCase.Expected -or ($artifactCase.Expected -and ($artifact.ExecutedTests -ne 1 -or $artifact.MissingTests.Count))) {
+            throw 'Cargo artifact attribution must match the exact normalized target name'
+        }
     }
     $cases = @(
         @{ Name='selected-pass'; Count=1; Result=1; Exit=0; Expected=0; Test='required_case' },

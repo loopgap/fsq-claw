@@ -1,10 +1,10 @@
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { ActionSummary, ChatHistoryMessage, RobotDiagnostics } from "@/types/api";
+import type { ActionSummary, ChatHistoryMessage, ContentPart, RobotDiagnostics, RuntimeErrorInfo } from "@/types/api";
 import { translateText } from "@/i18n";
 
-export type { ActionSummary, RobotDiagnostics } from "@/types/api";
+export type { ActionSummary, ContentPart, RobotDiagnostics } from "@/types/api";
 
 export type ProjectionStatus = "loading" | "ready" | "empty" | "error" | "unavailable";
 
@@ -70,11 +70,31 @@ function projectChatHistoryMessage(message: ChatHistoryMessage): ChatMessage {
 
 export type ImageDetail = "auto" | "low" | "high";
 
-export type ContentPart =
-  | { type: "text"; text: string }
-  | { type: "file_text"; name: string; media_type: string; text: string }
-  | { type: "image_url"; url: string; detail?: ImageDetail }
-  | { type: "image_base64"; media_type: string; data: string; detail?: ImageDetail };
+export function isRuntimeErrorInfo(value: unknown): value is RuntimeErrorInfo {
+  if (!value || typeof value !== "object") return false;
+  const error = value as Partial<RuntimeErrorInfo>;
+  return typeof error.code === "string" && typeof error.message === "string"
+    && typeof error.retryable === "boolean" && typeof error.recovery_required === "boolean"
+    && (error.audit_reference == null || typeof error.audit_reference === "string");
+}
+
+export function runtimeErrorMessage(value: unknown): string {
+  if (isRuntimeErrorInfo(value)) return value.message;
+  return value instanceof Error ? value.message : String(value);
+}
+
+export interface PendingChatRequest {
+  threadId: string;
+  requestId: string;
+  content: string;
+  inputParts: ContentPart[];
+  messageId: string;
+  mayExist: boolean;
+}
+
+function matchesPendingChat(pending: PendingChatRequest | null, identity: { thread_id: string; request_id: string }): boolean {
+  return pending?.threadId === identity.thread_id && pending.requestId === identity.request_id;
+}
 
 export interface ToolInfo {
   name: string;
@@ -403,13 +423,7 @@ export interface RunSnapshot {
   sequence: number;
   messages: Array<{ role: string; content: string }>;
   pending_action: ActionSummary | null;
-  error: {
-    code: string;
-    message: string;
-    retryable: boolean;
-    recovery_required: boolean;
-    audit_reference?: string | null;
-  } | null;
+  error: RuntimeErrorInfo | null;
   recovery_required: boolean;
   ack_required: boolean;
   ecc: EccCycleProjection | null;
@@ -666,6 +680,8 @@ export interface AppState {
   isLoading: boolean;
 
   messages: ChatMessage[];
+  /** One bounded, volatile admission draft; canonical replies/events settle its identity. */
+  pendingChatRequest: PendingChatRequest | null;
   streamingMessageId: string | null;
   currentModel: string | null;
   configStatus: ProjectionStatus;
@@ -829,6 +845,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   mobileNavOpen: false,
   isLoading: false,
   messages: [],
+  pendingChatRequest: null,
   streamingMessageId: null,
   /**
    * The active model is a durable runtime/config fact. It stays null until
@@ -906,6 +923,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   sendMessage: async (content, inputParts = []) => {
+    if (get().isLoading) return false;
     if (!isTauriRuntimeAvailable()) {
       const errorMsg: ChatMessage = {
         id: crypto.randomUUID(),
@@ -917,39 +935,66 @@ export const useAppStore = create<AppState>((set, get) => ({
       return false;
     }
     let { activeThreadId } = get();
+    let request: PendingChatRequest | null = null;
     try {
+      const pending = get().pendingChatRequest;
+      const partFields = ["type", "text", "name", "media_type", "url", "detail", "data"];
+      if (pending && (pending.threadId !== activeThreadId || pending.content !== content
+        || JSON.stringify(pending.inputParts, partFields) !== JSON.stringify(inputParts, partFields))) {
+        throw new Error(translateText("chat.pendingAdmission"));
+      }
+      set({ isLoading: true });
       if (!activeThreadId) {
         const thread = await invoke<Thread>("create_thread", { title: content.slice(0, 80) });
+        if (get().activeThreadId !== null) return false;
         set((s) => ({ threads: [thread, ...s.threads], activeThreadId: thread.id }));
         activeThreadId = thread.id;
       }
+      request = pending ?? { threadId: activeThreadId, requestId: crypto.randomUUID(), content,
+        inputParts: inputParts.map((part) => ({ ...part })), messageId: crypto.randomUUID(), mayExist: false };
       const userMsg: ChatMessage = {
-        id: crypto.randomUUID(),
+        id: request.messageId,
         role: "user",
         content,
         timestamp: new Date().toISOString(),
         threadId: activeThreadId,
-        inputParts: inputParts.length > 0 ? inputParts : undefined,
+        inputParts: request.inputParts.length > 0 ? request.inputParts : undefined,
       };
-      const requestId = crypto.randomUUID();
-      set((s) => ({ messages: [...s.messages, userMsg], isLoading: true }));
-      const runId = await invoke<string>(inputParts.length > 0 ? "start_multimodal_run" : "start_run", {
-        threadId: activeThreadId,
-        requestId,
-        content,
+      set((s) => ({ messages: s.messages.some((message) => message.id === userMsg.id) ? s.messages : [...s.messages, userMsg],
+        isLoading: true, pendingChatRequest: request }));
+      const runId = await invoke<string>(request.inputParts.length > 0 ? "start_multimodal_run" : "start_run", {
+        threadId: request.threadId,
+        requestId: request.requestId,
+        content: request.content,
         agentId: null,
-        ...(inputParts.length > 0 ? { inputParts } : {}),
+        ...(request.inputParts.length > 0 ? { inputParts: request.inputParts } : {}),
       });
-      set({ activeRunId: runId });
+      set((s) => {
+        const run = s.runs[runId];
+        return { pendingChatRequest: s.pendingChatRequest?.requestId === request?.requestId ? null : s.pendingChatRequest,
+          ...(s.activeThreadId === activeThreadId ? { activeRunId: runId,
+            isLoading: run ? !isTerminalRunState(run.state) && !requiresOperatorRunState(run.state) : true } : {}) };
+      });
       return true;
     } catch (e) {
       const errorMsg: ChatMessage = {
         id: crypto.randomUUID(),
         role: "system",
-        content: translateText("run.failed", { detail: String(e) }),
+        content: translateText("run.failed", { detail: runtimeErrorMessage(e) }),
         timestamp: new Date().toISOString(),
+        threadId: activeThreadId ?? undefined,
       };
-      set((s) => ({ messages: [...s.messages, errorMsg], isLoading: false }));
+      const notSubmitted = isRuntimeErrorInfo(e) && "request_not_admitted" in e && e.request_not_admitted === true;
+      set((s) => {
+        const run = request ? Object.values(s.runs).find((run) => matchesPendingChat(request, run)) : undefined;
+        const samePending = request?.requestId === s.pendingChatRequest?.requestId;
+        const discard = notSubmitted && !run && !request?.mayExist && samePending;
+        const messages = discard ? s.messages.filter((message) => message.id !== request?.messageId) : s.messages;
+        return { pendingChatRequest: discard ? null : samePending && s.pendingChatRequest
+          ? { ...s.pendingChatRequest, mayExist: true } : s.pendingChatRequest,
+          ...(s.activeThreadId === activeThreadId ? { messages: [...messages, errorMsg],
+            isLoading: run ? !isTerminalRunState(run.state) && !requiresOperatorRunState(run.state) : false } : {}) };
+      });
       return false;
     }
   },
@@ -1636,6 +1681,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             : state.activeRunId;
         return {
           ...(replaceRun ? { runs: boundRunProjection(nextRuns, runId) } : {}),
+          pendingChatRequest: matchesPendingChat(state.pendingChatRequest, latest) ? null : state.pendingChatRequest,
           activeRunId: replaceRun ? nextActiveRunId : state.activeRunId,
           streamingMessageId: replaceRun
             ? terminal ? null : runId
@@ -1797,6 +1843,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             : state.activeRunId;
         return {
           runs: boundRunProjection(nextRuns, snapshot.run_id),
+          pendingChatRequest: matchesPendingChat(state.pendingChatRequest, snapshot) ? null : state.pendingChatRequest,
           eccCycles: snapshot.ecc
             ? boundEccProjection(
                 { ...state.eccCycles, [snapshot.ecc.cycle_id]: snapshot.ecc },
@@ -1936,6 +1983,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             : state.activeRunId;
         return {
           runs: boundRunProjection(nextRuns, runId),
+          pendingChatRequest: matchesPendingChat(state.pendingChatRequest, payload) ? null : state.pendingChatRequest,
           eccCycles: ecc
             ? boundEccProjection({ ...state.eccCycles, [ecc.cycle_id]: ecc }, runId)
             : state.eccCycles,

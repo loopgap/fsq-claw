@@ -100,6 +100,7 @@ function Get-TestSectionEvidence {
         return $null
     }
     $wantedKind = $SectionKind.Replace('\', '/')
+    $wantedBin = $SectionBin.Replace('-', '_')
     $sectionLines = $null
     $sectionHeader = $null
     $reader = [IO.File]::OpenText($LogPath)
@@ -109,9 +110,12 @@ function Get-TestSectionEvidence {
         if ($line -match '^\s*Doc-tests\s+' -and $null -ne $sectionLines) { break }
         if ($line -match '^\s*Running\s+(?<kind>\S.*?)\s+\((?<bin>[^)]+)\)\s*$') {
             $currentKind = $Matches["kind"].Replace('\', '/')
+            $artifact = ($Matches["bin"].Replace('\', '/') -split '/')[-1]
+            $artifactName = [regex]::Match($artifact, '^(?<name>.+)-[^-]+$')
             if ($null -eq $sectionLines -and
                 $currentKind -eq $wantedKind -and
-                $Matches["bin"].Contains($SectionBin)) {
+                $artifactName.Success -and
+                $artifactName.Groups['name'].Value.Replace('-', '_') -ceq $wantedBin) {
                 $sectionLines = New-Object System.Collections.Generic.List[string]
                 $sectionHeader = $line.Trim()
             }
@@ -217,15 +221,18 @@ function Get-RuntimeContractDefinitions {
         @('measured-checkpoint-unit-contract','storage','claw-runtime','claw_runtime','recovery',@('services::checkpoint_space_tests::concurrent_memory_reads_release_snapshots_before_checkpoint','services::checkpoint_space_tests::measured_checkpoint_defers_for_a_reader_then_preserves_committed_memory','services::checkpoint_space_tests::measured_checkpoint_backfills_committed_frames_while_a_writer_is_active','services::checkpoint_space_tests::measured_checkpoint_counts_existing_reservations_before_the_wal_soft_limit','services::checkpoint_space_tests::measured_checkpoint_finishes_after_a_contended_writer_releases','services::checkpoint_space_tests::checkpoint_main_growth_commitment_persists_after_receipt_settlement','services::checkpoint_space_tests::checkpoint_headroom_rejects_log_reservation_before_uncheckpointed_growth'),'lib')
     )
     if (-not $IsWindows) {
+        $definitions += ,@('http-payload-contract','execution','claw-gateway','claw-gateway','hardware',@('unix::tests::http_oversized_body_and_envelope_return_413_before_host_io'),'bin')
         $definitions += ,@('model-socket-admission-contract','execution','claw','claw','hardware',@('host::provider::tests::model_socket_ordinary_queue_is_bounded_and_fifo','host::provider::tests::model_socket_cancelled_and_expired_waiters_never_claim_or_send','host::provider::tests::model_socket_disconnect_is_durable_and_blocks_unconfirmed_reuse'),'bin')
     }
     foreach ($definition in $definitions) {
         if ($Group -ne 'all' -and $definition[1] -ne $Group) { continue }
         if ($definition[0] -eq 'failure-race-unit-contract') {
+            $definition[5] += @('facade::configured_model_tests::admission_timeout_preserves_the_durable_claim')
             $definition[5] += @('facade::configured_model_tests::dropped_start_waiter_keeps_claim_registration_and_original_permit','facade::configured_model_tests::dropped_start_waiter_quiesces_when_claim_settlement_fails','facade::configured_model_tests::resource_pause_before_registration_cancels_the_late_claim')
             $definition[5] += @('session::review::tests::managed_governance_review_preserves_state_and_settles_real_ledger','session::review::tests::managed_profile_apply_process_kill_keeps_pair_atomic')
         }
         if ($definition[0] -eq 'direct-tool-request-contract') {
+            $definition[5] += @('chat_admission_rejections_do_not_create_durable_requests')
             $definition[5] += @('profile_apply_rolls_back_failure_and_replays_after_restart','profile_apply_dropped_waiter_finishes_original_projection','profile_apply_rechecks_durable_state_before_updating_the_projection','model_apply_process_kill_reconciles_original_receipt','model_apply_rejects_unreviewed_legacy_and_changed_candidates')
             if ($IsWindows) {
                 $definition[5] = @($definition[5] | Where-Object { $_ -ne 'stop_admission_exhaustion_does_not_release_live_worker' })

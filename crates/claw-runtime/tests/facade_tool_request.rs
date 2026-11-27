@@ -1623,6 +1623,65 @@ async fn explicit_tool_invalid_requests_never_claim_or_execute() {
 }
 
 #[tokio::test]
+async fn chat_admission_rejections_do_not_create_durable_requests() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool::new());
+    let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let original = request(&facade, &services, "chat-rejection").await;
+    let mut empty = original.clone();
+    empty.user_message.clear();
+    let mut oversized = original.clone();
+    oversized.user_message = "中".repeat(config.runtime.resources.max_item_bytes / 3 + 1);
+    let mut file = original.clone();
+    file.input_parts.push(ContentPart::FileText {
+        name: "notes.txt".into(),
+        media_type: "text/plain".into(),
+        text: "x".repeat(config.runtime.resources.max_item_bytes),
+    });
+    let mut escaped = original.clone();
+    escaped.input_parts.push(ContentPart::Text {
+        text: "\n\"\\".repeat(config.runtime.resources.max_item_bytes / 4),
+    });
+    let mut snapshot = original.clone();
+    snapshot.snapshot_fingerprint = "0".repeat(64);
+    for rejected in [empty, oversized, file, escaped, snapshot] {
+        let legacy = facade.start(rejected.clone()).await.unwrap_err();
+        let failure = facade.start_with_admission(rejected).await.unwrap_err();
+        assert!(failure.request_not_admitted, "{failure:?}");
+        assert_eq!(
+            failure.error.runtime_error_info(),
+            legacy.runtime_error_info()
+        );
+        assert!(
+            services
+                .session_manager()
+                .get_request("runtime", &original.thread_id, &original.request_id,)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    let accepted = facade
+        .start_tool(original, call(TOOL, "after rejection"))
+        .await
+        .unwrap();
+    wait_state(
+        &facade,
+        &accepted.run_id,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    facade.acknowledge(&accepted.run_id).await.unwrap();
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    facade.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn explicit_tool_missing_physical_identity_performs_no_io() {
     let root = tempfile::tempdir().unwrap();
     let provider = Arc::new(NoProvider::default());

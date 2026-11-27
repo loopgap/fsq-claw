@@ -2755,6 +2755,34 @@ describe("Components", () => {
     expect(screen.queryByText("diagram.png")).not.toBeInTheDocument();
   });
 
+  it("checks complete UTF-8 JSON input at send time and rejects oversized images before reading", async () => {
+    const { ChatInput } = await import("@/components/chat/ChatInput");
+    const onSend = vi.fn().mockResolvedValue(true);
+    const { unmount } = render(<ChatInput onSend={onSend} isLoading={false} />);
+    try {
+      const textbox = screen.getByRole("textbox", { name: "Message Claw" });
+      for (const value of ["中".repeat(Math.ceil(8 * 1024 * 1024 / 3)), '"'.repeat(4 * 1024 * 1024)]) {
+        fireEvent.change(textbox, { target: { value } });
+        fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+        await screen.findByRole("alert");
+        expect(onSend).not.toHaveBeenCalled();
+        expect(textbox).toHaveValue(value);
+      }
+      fireEvent.change(textbox, { target: { value: "smaller draft" } });
+      const file = new File([new Uint8Array([1])], "oversized.png", { type: "image/png" });
+      Object.defineProperty(file, "size", { value: 8 * 1024 * 1024 });
+      const read = vi.fn().mockResolvedValue(new Uint8Array([1]).buffer);
+      Object.defineProperty(file, "arrayBuffer", { value: read });
+      fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, { target: { files: [file] } });
+      await screen.findByRole("alert");
+      expect(read).not.toHaveBeenCalled();
+      expect(screen.queryByText("oversized.png")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+      await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+      expect(onSend).toHaveBeenCalledWith("smaller draft", []);
+    } finally { unmount(); }
+  });
+
   it("accepts text files through drag and drop", async () => {
     const { ChatInput } = await import("@/components/chat/ChatInput");
     const onSend = vi.fn().mockResolvedValue(true);

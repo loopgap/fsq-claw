@@ -149,6 +149,7 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 - [ ] 原320/640及受控帧分别进入原相机五场景；两帧聚合同时验传输和context，结果区分接受、写入、后观测、判据与物理unknown。
 - [ ] 原图/ToolOutput/MediaRef/checkpoint/provider/ACK/重启关联；缺失/损坏/过期/错owner/旧session失败，重放零重拍/动作，新合法请求验证恢复。
 - [ ] HTTP/宿主包装/checkpoint/MCP/桥真实JSON/Base64边界及多图/Unicode/chunked通过；413草稿可编辑，context失败可读，修改输入使用新ID。
+- [x] GUI输入暂存使用真实UTF-8 JSON字节，图片读取前拒绝超限；原native错误保留核心类型与本次准入结果，明确拒绝保留可编辑草稿，不确定回复保留原身份，后一次拒绝不能覆盖前一次不确定性。原健康claim/丢弃/超时/取消和HTTP 413零宿主I/O回归已执行；新必需用例并入原框架，修正Cargo目标名匹配并保留解析失败。GUI五项检查与受控桌面/375px/浅色/键盘通过，native错误契约实际非零执行。证据见[本批输入核对](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/gui-input-closure-20261127.json)；此项不关闭checkpoint/MCP/桥或已接纳后的异步失败恢复。
 - [ ] context原子组、最新User、pinned、8引用窗口及完整召回预算复验；手动压缩真实收益和Session冲突保存，不能把旧证据变为新事实。
 
 ### 等待输入、技能与观测判据
@@ -179,6 +180,7 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 - [x] GUI 工具 profile 消费者已接通提案、人工审批、显式应用和持久回读；enabled/disabled 同步过滤，编辑或切换 Agent 清除候选，迟到结果不覆盖新选择。丢回复、矛盾回执/配置和显式重试复用原身份并入原四用例，未增加测试数量。原五项 npm 检查、273 项测试、审计与 UI/UX 静态门通过；受控组件已验桌面/窄屏/浅色、横屏 DOM 和键盘焦点。详见[GUI 核对](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/gui-profile-closure-20261127.json)。原生 Tauri IPC 仍单独验收。
 - [x] GUI 模型显式应用及回读已接通：不自动批准，核对准确候选、配置、generation/完整指纹及 Applied，丢回复保留原候选和提案重试。原 StrictMode、单飞、错快照/回复、Unicode 限制及治理入口导航回归通过；原五项 npm 检查、审计、UI/UX 静态门和治理检查通过。受控组件实际验桌面、375px 窄屏、浅色和键盘焦点，按钮至少 44px；详见[本批核对](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/gui-model-closure-20261127.json)。这些结果不替代原生 Tauri 或完整门。
 - [ ] GUI 的 413/ACK Busy/gap/确认/输入/恢复状态统一适配，保留正文与可编辑草稿；原生 Tauri、完整 GUI 阶段及全门继续验收。
+- [ ] 已接纳请求进入context/resource_limit终态Failed时，从原持久请求恢复可编辑输入，关联原thread/request/run与附件；不能撤销已接纳User、自动重发、覆写新草稿或借恢复延长原预算。事件先于启动回复、gap/快照、线程切换、迟到结果、重启及超限附件均复验，显式修改后使用新身份。
 - [ ] T13源端最新帧/每适配器一次在途、原生命周期降载/沉降/恢复；先从板卡规格、thermal trip、cgroup和原配置冻结热/内存参数，短测再8h/24h，不改变控制与250ms保障。
 - [ ] 当前release文字/技能/视觉/八并发/恢复分别测RSS/PSS、线程、CPU、模型/工具、payload、SQLite/WAL、媒体/备份；一次预热三次中位、压力p95/p99，旧dev采样不替代。
 - [ ] linked feature/依赖/link map定位5MiB差额，最小收敛且保留安全/恢复/serve/gateway；双架构私有SQLite/loader/manifest/probe及5MiB原守卫实际验。

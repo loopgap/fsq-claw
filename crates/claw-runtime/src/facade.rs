@@ -109,6 +109,48 @@ pub enum RuntimeFacadeError {
     },
 }
 
+/// A start failure with the outcome of this admission attempt.
+#[derive(Debug, Error)]
+#[error("{error}")]
+pub struct RunStartError {
+    /// The original shared error, without changing its classification.
+    #[source]
+    pub error: RuntimeFacadeError,
+    /// This attempt ended without creating a durable request. This does not
+    /// settle an earlier uncertain attempt with the same request identity.
+    pub request_not_admitted: bool,
+}
+
+impl RunStartError {
+    fn rejected(error: impl Into<RuntimeFacadeError>) -> Self {
+        Self {
+            error: error.into(),
+            request_not_admitted: true,
+        }
+    }
+}
+
+impl From<RuntimeFacadeError> for RunStartError {
+    fn from(error: RuntimeFacadeError) -> Self {
+        Self {
+            error,
+            request_not_admitted: false,
+        }
+    }
+}
+
+impl From<ClawError> for RunStartError {
+    fn from(error: ClawError) -> Self {
+        RuntimeFacadeError::from(error).into()
+    }
+}
+
+impl From<RuntimeControllerError> for RunStartError {
+    fn from(error: RuntimeControllerError) -> Self {
+        RuntimeFacadeError::from(error).into()
+    }
+}
+
 impl RuntimeFacadeError {
     /// Convert facade admission/lifecycle failures to the shared presentation
     /// error contract. In particular, Busy is explicitly retryable while no
@@ -2576,12 +2618,25 @@ impl RuntimeFacade {
         self: &Arc<Self>,
         request: CommandRequest,
     ) -> Result<RunAccepted, RuntimeFacadeError> {
+        self.start_with_admission(request)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// Start through the shared durable chain and report whether this attempt
+    /// was rejected. Timeouts and post-claim failures retain uncertain status;
+    /// callers must retry the original identity rather than create another run.
+    pub async fn start_with_admission(
+        self: &Arc<Self>,
+        request: CommandRequest,
+    ) -> Result<RunAccepted, RunStartError> {
         let budget = TaskBudget::new(
             self.controller.current().config.runtime.resources.clone(),
             Instant::now(),
         )
-        .map_err(|error| ClawError::Execution(error.to_string()))?;
-        self.start_with_budget(request, budget).await
+        .map_err(|error| RunStartError::rejected(ClawError::Execution(error.to_string())))?;
+        self.start_in_mode(request, budget, None, RunAdmission::Ordinary)
+            .await
     }
 
     /// Start a request with a budget established by a trusted host entry point.
@@ -2593,6 +2648,7 @@ impl RuntimeFacade {
     ) -> Result<RunAccepted, RuntimeFacadeError> {
         self.start_in_mode(request, budget, None, RunAdmission::Ordinary)
             .await
+            .map_err(|failure| failure.error)
     }
 
     /// Start one frozen tool through the original request, lease and durable Agent chain.
@@ -2620,6 +2676,7 @@ impl RuntimeFacade {
         .map_err(|error| ClawError::Execution(error.to_string()))?;
         self.start_in_mode(request, budget, Some(tool_call), mode)
             .await
+            .map_err(|failure| failure.error)
     }
 
     fn single_tool_admission(&self, call: &ToolCall) -> RunAdmission {
@@ -2699,6 +2756,7 @@ impl RuntimeFacade {
         budget.restrict_to_read_only();
         self.start_in_mode(request, budget, None, RunAdmission::Diagnostic)
             .await
+            .map_err(|failure| failure.error)
     }
 
     async fn start_in_mode(
@@ -2707,28 +2765,29 @@ impl RuntimeFacade {
         budget: TaskBudget,
         tool_call: Option<ToolCall>,
         admission_mode: RunAdmission,
-    ) -> Result<RunAccepted, RuntimeFacadeError> {
+    ) -> Result<RunAccepted, RunStartError> {
         let admission_generation = self.optional_work_generation.load(Ordering::Acquire);
-        self.check_optional_admission(admission_mode)?;
+        self.check_optional_admission(admission_mode)
+            .map_err(RunStartError::rejected)?;
         let mut allowed = self.controller.current().config.runtime.resources.clone();
         let requested = budget
             .checkpoint()
-            .map_err(|error| ClawError::Execution(error.to_string()))?
+            .map_err(|error| RunStartError::rejected(ClawError::Execution(error.to_string())))?
             .limits;
         if requested.run.max_duration_ms > allowed.run.max_duration_ms {
-            return Err(ClawError::Config(
+            return Err(RunStartError::rejected(ClawError::Config(
                 "host request cannot extend its task deadline".to_string(),
-            )
-            .into());
+            )));
         }
         allowed.run.max_duration_ms = requested.run.max_duration_ms;
         if requested != allowed {
-            return Err(ClawError::Config(
+            return Err(RunStartError::rejected(ClawError::Config(
                 "host request limits differ from the runtime snapshot".to_string(),
-            )
-            .into());
+            )));
         }
-        let waiting = self.enter_admission(admission_mode)?;
+        let waiting = self
+            .enter_admission(admission_mode)
+            .map_err(RunStartError::rejected)?;
         let remaining = budget.remaining(BudgetPhase::Ordinary);
         let facade = Arc::clone(self);
         let worker_budget = budget.clone();
@@ -2748,12 +2807,18 @@ impl RuntimeFacade {
                 },
             );
             tokio::pin!(start);
-            tokio::select! {
+            let (result, handed_off) = tokio::select! {
                 biased;
-                _ = &mut claim_handoff => start.await,
-                _ = &mut disconnected => Err(ClawError::Execution("request caller left before its durable claim".into()).into()),
-                result = &mut start => result,
-            }
+                handoff = &mut claim_handoff => (start.await, handoff.is_ok()),
+                _ = &mut disconnected => return Err(RunStartError::rejected(ClawError::Execution("request caller left before its durable claim".into()))),
+                result = &mut start => (result, matches!(claim_handoff.try_recv(), Ok(()))),
+            };
+            result.map_err(|mut failure| {
+                if !handed_off {
+                    failure.request_not_admitted = true;
+                }
+                failure
+            })
         });
         match tokio::time::timeout(remaining, worker).await {
             Ok(Ok(result)) => result,
@@ -2768,7 +2833,7 @@ impl RuntimeFacade {
         budget: TaskBudget,
         tool_call: Option<ToolCall>,
         admission: RequestAdmission,
-    ) -> Result<RunAccepted, RuntimeFacadeError> {
+    ) -> Result<RunAccepted, RunStartError> {
         let RequestAdmission {
             waiting,
             mode: admission_mode,
@@ -2783,7 +2848,7 @@ impl RuntimeFacade {
             .map_err(|error| ClawError::Execution(error.to_string()))?;
         let phase = *self.phase.read().await;
         if phase != LifecyclePhase::Running {
-            return Err(RuntimeFacadeError::NotAccepting(phase));
+            return Err(RuntimeFacadeError::NotAccepting(phase).into());
         }
 
         let _claim_gate = self
@@ -2810,10 +2875,11 @@ impl RuntimeFacade {
                 request.skill_invocations.as_deref(),
                 tool_call.as_ref(),
             ) {
-                return Err(RuntimeFacadeError::Claw(ClawError::IdempotencyConflict {
+                return Err(ClawError::IdempotencyConflict {
                     thread_id: request.thread_id.clone(),
                     request_id: request.request_id.clone(),
-                }));
+                }
+                .into());
             }
             validate_durable_replay_identity(&record)?;
             return Ok(RunAccepted {
@@ -2928,7 +2994,8 @@ impl RuntimeFacade {
                 scope: "runtime_controls".to_string(),
                 limit: outstanding_limit,
                 active: retained_controls,
-            });
+            }
+            .into());
         }
         let outstanding = self
             .services
@@ -2941,7 +3008,8 @@ impl RuntimeFacade {
                 scope: "runtime_outstanding".to_string(),
                 limit: outstanding_limit,
                 active: outstanding,
-            });
+            }
+            .into());
         }
         self.outstanding_peak
             .fetch_max(outstanding.saturating_add(1), Ordering::AcqRel);
@@ -2979,7 +3047,7 @@ impl RuntimeFacade {
         let start = match start {
             Ok(start) => start,
             Err(crate::session::RequestClaimError::Rejected(error)) => {
-                return Err(error.into());
+                return Err(RunStartError::rejected(error));
             }
             Err(crate::session::RequestClaimError::PersistenceIncomplete(error)) => {
                 tracing::error!(%error, "request claim persistence is incomplete");
@@ -3128,7 +3196,7 @@ impl RuntimeFacade {
                 ))
                 .into());
             }
-            return Err(error);
+            return Err(error.into());
         }
         drop(outstanding_gate);
         drop(_claim_gate);
@@ -3175,9 +3243,10 @@ impl RuntimeFacade {
             control.terminal_claimed.store(true, Ordering::Release);
             if !self.stop_control_worker_and_wait(&control).await {
                 self.remove_control(&control).await;
-                return Err(RuntimeFacadeError::Claw(ClawError::Execution(
+                return Err(ClawError::Execution(
                     "agent worker spawn cleanup timed out".to_string(),
-                )));
+                )
+                .into());
             }
             if let Err(cleanup_error) = self
                 .services
@@ -3186,10 +3255,10 @@ impl RuntimeFacade {
                 .await
             {
                 self.remove_control(&control).await;
-                return Err(RuntimeFacadeError::Claw(cleanup_error));
+                return Err(cleanup_error.into());
             }
             self.remove_control(&control).await;
-            return Err(RuntimeFacadeError::Claw(error));
+            return Err(error.into());
         }
         Ok(RunAccepted {
             thread_id: control.request.thread_id.clone(),
@@ -11380,6 +11449,76 @@ mod configured_model_tests {
             .unwrap();
         connection.close().await.unwrap();
         facade.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn admission_timeout_preserves_the_durable_claim() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (facade, services, _directory) =
+            test_facade_with_provider_count(None, None, Some(Arc::clone(&calls))).await;
+        let hook = Arc::new(ControlRegistrationHook {
+            reached: Notify::new(),
+            release: Notify::new(),
+        });
+        *facade.registration_hook.lock().unwrap() = Some(Arc::clone(&hook));
+        let request = CommandRequest {
+            skill_invocations: None,
+            thread_id: "fault-thread".into(),
+            request_id: "admission-timeout".into(),
+            user_message: "preserve the claimed request after timeout".into(),
+            snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+            agent_id: None,
+            input_parts: Vec::new(),
+        };
+        let mut limits = facade.current_snapshot().config.runtime.resources.clone();
+        limits.run.max_duration_ms = limits.recovery_reserved_ms + 5_000;
+        let budget = TaskBudget::new(limits, Instant::now()).unwrap();
+        let waiting = {
+            let facade = Arc::clone(&facade);
+            let request = request.clone();
+            let budget = budget.clone();
+            tokio::spawn(async move {
+                facade
+                    .start_in_mode(request, budget, None, RunAdmission::Ordinary)
+                    .await
+            })
+        };
+        timeout(Duration::from_secs(5), hook.reached.notified())
+            .await
+            .unwrap();
+        let original = services
+            .session_manager()
+            .get_request(RUNTIME_NAMESPACE, &request.thread_id, &request.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(facade.run_slots.snapshot().active, 1);
+        let failure = timeout(Duration::from_secs(6), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(!failure.request_not_admitted, "{failure:?}");
+        assert!(failure.to_string().contains("admission deadline expired"));
+        assert_eq!(facade.run_slots.snapshot().active, 1);
+        facade
+            .suspend_optional_work("test timeout cleanup")
+            .await
+            .unwrap();
+        facade.resume_optional_work().await.unwrap();
+        *facade.registration_hook.lock().unwrap() = None;
+        hook.release.notify_one();
+        let replay = timeout(Duration::from_secs(5), facade.start_with_admission(request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(replay.replay);
+        assert_eq!(replay.run_id, original.run_id);
+        assert_eq!(replay.trace_id, original.trace_id);
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        facade.shutdown().await.unwrap();
+        assert_eq!(budget.active_work(), 0);
+        assert_eq!(calls.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

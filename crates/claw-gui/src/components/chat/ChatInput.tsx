@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { FileText, ImagePlus, LoaderCircle, Paperclip, Send, X } from "lucide-react";
 import { useI18n } from "@/i18n";
-import type { ContentPart } from "@/store/appStore";
+import { runtimeErrorMessage, type ContentPart } from "@/store/appStore";
 
 interface Props {
   onSend: (content: string, inputParts?: ContentPart[]) => Promise<boolean>;
@@ -44,14 +44,9 @@ async function encodeFile(file: File): Promise<string> {
   return btoa(binary);
 }
 
-function attachmentBytes(attachment: PendingAttachment): number {
-  if (attachment.part.type === "image_base64") {
-    return attachment.part.media_type.length + attachment.part.data.length;
-  }
-  if (attachment.part.type === "file_text") {
-    return attachment.part.name.length + attachment.part.media_type.length + attachment.part.text.length;
-  }
-  return 0;
+function inputJsonBytes(content: string, inputParts: ContentPart[]): number {
+  // This bounds local staging. The runtime and each transport check their own envelopes.
+  return new TextEncoder().encode(JSON.stringify({ content, inputParts })).byteLength;
 }
 
 export function ChatInput({ onSend, isLoading }: Props) {
@@ -83,29 +78,39 @@ export function ChatInput({ onSend, isLoading }: Props) {
     setIsPreparingAttachment(true);
     try {
       const next: PendingAttachment[] = [];
-      let requestBytes = new TextEncoder().encode(input).byteLength + attachments.reduce(
-        (total, attachment) => total + attachmentBytes(attachment),
-        0,
-      );
+      const content = input.trim();
+      const staged = attachments.map(({ part }) => part);
+      let requestBytes = inputJsonBytes(content, staged);
+      if (requestBytes > MAX_REQUEST_BYTES) {
+        setAttachmentError(t("chat.attachmentBudget"));
+        return;
+      }
       for (const file of selected) {
         const id = file.name + ":" + file.lastModified + ":" + file.size;
         if (attachments.some((attachment) => attachment.id === id) || next.some((attachment) => attachment.id === id)) {
           continue;
         }
         if (SUPPORTED_IMAGE_TYPES.has(file.type)) {
-          const data = await encodeFile(file);
-          const encodedBytes = file.type.length + data.length;
-          if (requestBytes + encodedBytes > MAX_REQUEST_BYTES) {
+          const empty: ContentPart = { type: "image_base64", media_type: file.type, data: "", detail: "auto" };
+          const lowerBound = inputJsonBytes(content, [...staged, empty]) + Math.ceil(file.size / 3) * 4;
+          if (lowerBound > MAX_REQUEST_BYTES) {
             setAttachmentError(t("chat.attachmentBudget"));
             break;
           }
-          requestBytes += encodedBytes;
+          const data = await encodeFile(file);
+          const part: ContentPart = { ...empty, data };
+          requestBytes = inputJsonBytes(content, [...staged, part]);
+          if (requestBytes > MAX_REQUEST_BYTES) {
+            setAttachmentError(t("chat.attachmentBudget"));
+            break;
+          }
+          staged.push(part);
           next.push({
             id,
             name: file.name,
             size: file.size,
             kind: "image",
-            part: { type: "image_base64", media_type: file.type, data, detail: "auto" },
+            part,
           });
           continue;
         }
@@ -119,18 +124,19 @@ export function ChatInput({ onSend, isLoading }: Props) {
         }
         const text = (await file.text()) || "(empty file)";
         const mediaType = file.type || "text/plain";
-        const encodedBytes = file.name.length + mediaType.length + text.length;
-        if (requestBytes + encodedBytes > MAX_REQUEST_BYTES) {
+        const part: ContentPart = { type: "file_text", name: file.name, media_type: mediaType, text };
+        requestBytes = inputJsonBytes(content, [...staged, part]);
+        if (requestBytes > MAX_REQUEST_BYTES) {
           setAttachmentError(t("chat.attachmentBudget"));
           break;
         }
-        requestBytes += encodedBytes;
+        staged.push(part);
         next.push({
           id,
           name: file.name,
           size: file.size,
           kind: "text",
-          part: { type: "file_text", name: file.name, media_type: mediaType, text },
+          part,
         });
       }
       if (next.length > 0) setAttachments((current) => [...current, ...next]);
@@ -146,6 +152,10 @@ export function ChatInput({ onSend, isLoading }: Props) {
     if ((!input.trim() && attachments.length === 0) || isLoading || isPreparingAttachment) return;
     const content = input.trim();
     const parts = attachments.map(({ part }) => part);
+    if (inputJsonBytes(content, parts) > MAX_REQUEST_BYTES) {
+      setAttachmentError(t("chat.attachmentBudget"));
+      return;
+    }
     try {
       const started = await onSend(content, parts);
       if (started !== true) {
@@ -155,8 +165,8 @@ export function ChatInput({ onSend, isLoading }: Props) {
       setInput("");
       setAttachments([]);
       setAttachmentError("");
-    } catch {
-      setAttachmentError(t("chat.sendNotStarted"));
+    } catch (error) {
+      setAttachmentError(`${t("chat.sendNotStarted")} ${runtimeErrorMessage(error)}`);
     }
   };
 

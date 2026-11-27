@@ -166,6 +166,7 @@ describe("AppStore", () => {
     Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
     useAppStore.setState({
       messages: [],
+      pendingChatRequest: null,
       isLoading: false,
       activePanel: "chat",
       isDarkMode: true,
@@ -968,6 +969,50 @@ describe("AppStore", () => {
     expect(started).toBe(false);
     const messages = useAppStore.getState().messages;
     expect(messages[messages.length - 1]?.role).toBe("system");
+  });
+
+  it("keeps the original admission identity until a definite rejection or matching reply", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    for (const requestMayExist of [true, false]) {
+      useAppStore.setState({ messages: [], isLoading: false, pendingChatRequest: null, activeThreadId: "thread-1" });
+      vi.mocked(invoke).mockClear();
+      const error = { code: "resource_limit", message: "Input exceeds 262144 bytes", retryable: false,
+        recovery_required: false, audit_reference: null, request_not_admitted: !requestMayExist };
+      vi.mocked(invoke).mockRejectedValueOnce(error).mockResolvedValue("run-retried");
+      expect(await useAppStore.getState().sendMessage("original draft")).toBe(false);
+      const original = vi.mocked(invoke).mock.calls[0]?.[1] as { requestId: string };
+      const feedback = useAppStore.getState().messages;
+      expect(feedback[feedback.length - 1]?.content).toContain(error.message);
+      expect(feedback[feedback.length - 1]?.content).not.toContain("[object Object]");
+      if (requestMayExist) {
+        expect(useAppStore.getState().pendingChatRequest?.requestId).toBe(original.requestId);
+        expect(await useAppStore.getState().sendMessage("changed draft")).toBe(false);
+        expect(invoke).toHaveBeenCalledOnce();
+        expect(await useAppStore.getState().sendMessage("original draft")).toBe(true);
+        expect(vi.mocked(invoke).mock.calls[1]?.[1]).toEqual(expect.objectContaining({ requestId: original.requestId }));
+        expect(useAppStore.getState().messages.filter((message) => message.role === "user")).toHaveLength(1);
+      } else {
+        expect(useAppStore.getState().pendingChatRequest).toBeNull();
+        expect(useAppStore.getState().messages.filter((message) => message.role === "user")).toHaveLength(0);
+        expect(await useAppStore.getState().sendMessage("changed draft")).toBe(true);
+        expect((vi.mocked(invoke).mock.calls[1]?.[1] as { requestId: string }).requestId).not.toBe(original.requestId);
+      }
+      expect(useAppStore.getState().pendingChatRequest).toBeNull();
+      expect(vi.mocked(invoke).mock.calls).toHaveLength(2);
+    }
+    useAppStore.setState({ messages: [], isLoading: false, pendingChatRequest: null });
+    vi.mocked(invoke).mockClear();
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("reply lost"))
+      .mockRejectedValueOnce({ code: "busy", message: "runtime is busy", retryable: true,
+        recovery_required: false, request_not_admitted: true }).mockResolvedValue("original-run");
+    expect(await useAppStore.getState().sendMessage("original draft")).toBe(false);
+    const pendingId = useAppStore.getState().pendingChatRequest?.requestId;
+    expect(await useAppStore.getState().sendMessage("original draft")).toBe(false);
+    expect(await useAppStore.getState().sendMessage("changed draft")).toBe(false);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(useAppStore.getState().pendingChatRequest?.requestId).toBe(pendingId);
+    expect(await useAppStore.getState().sendMessage("original draft")).toBe(true);
+    for (const [, args] of vi.mocked(invoke).mock.calls) expect(args).toEqual(expect.objectContaining({ requestId: pendingId }));
   });
 
   it("reduces canonical runtime events and clears streaming state on durable completion", async () => {

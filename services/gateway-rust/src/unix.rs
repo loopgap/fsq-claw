@@ -116,6 +116,26 @@ fn failure(status: StatusCode, code: &str, message: &str) -> Response<Body> {
     )
 }
 
+fn payload_too_large(layer: &str, encoded_bytes: Option<usize>) -> Response<Body> {
+    response(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        json!({
+            "code": "invalid_request",
+            "message": format!("请求超过 {HOST_REQUEST_BYTES} 字节上限，本次未提交到宿主。请缩小内容后显式提交新请求；已受理的请求请查询原 run_id，保持原 request_id 和内容。"),
+            "retryable": false,
+            "recovery_required": false,
+            "audit_reference": null,
+            "request_not_admitted": true,
+            "payload_limit": {
+                "layer": layer,
+                "limit_bytes": HOST_REQUEST_BYTES,
+                "encoded_bytes": encoded_bytes,
+                "encoding": "utf8_json",
+            },
+        }),
+    )
+}
+
 fn error_status(data: &Value) -> StatusCode {
     match data.get("code").and_then(Value::as_str) {
         Some("invalid_request") => StatusCode::BAD_REQUEST,
@@ -373,13 +393,7 @@ impl Gateway {
             let bytes = match result {
                 Ok(Ok(bytes)) => bytes,
                 Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
-                    return failure(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "invalid_request",
-                        &format!(
-                            "请求体超过 {HOST_REQUEST_BYTES} 字节上限，本次未提交到宿主。请缩小新请求；已受理的请求请查询原 run_id，保持原 request_id 和内容。"
-                        ),
-                    );
+                    return payload_too_large("http_body", None);
                 }
                 Ok(Err(_)) => {
                     return failure(
@@ -434,14 +448,18 @@ impl Gateway {
                 body: body.clone(),
             })
         };
-        if envelope.map_or(true, |bytes| bytes.len() >= HOST_REQUEST_BYTES) {
-            return failure(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "invalid_request",
-                &format!(
-                    "请求封装后超过 {HOST_REQUEST_BYTES} 字节上限，本次未提交到宿主。请缩小新请求；已受理的请求请查询原 run_id，保持原 request_id 和内容。"
-                ),
-            );
+        let envelope_bytes = match envelope {
+            Ok(bytes) => bytes.len().saturating_add(1),
+            Err(_) => {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "无法编码请求，本次未提交到宿主。请检查输入后显式提交新请求。",
+                );
+            }
+        };
+        if envelope_bytes > HOST_REQUEST_BYTES {
+            return payload_too_large("host_frame", Some(envelope_bytes));
         }
         if op == HostOperation::Events {
             return self.events(run_id).await;
@@ -1760,6 +1778,19 @@ mod tests {
             );
             assert_eq!(data["code"], "invalid_request");
             assert_eq!(data["retryable"], false);
+            assert_eq!(data["request_not_admitted"], true);
+            assert_eq!(data["payload_limit"]["limit_bytes"], HOST_REQUEST_BYTES);
+            assert_eq!(data["payload_limit"]["encoding"], "utf8_json");
+            if bytes > HOST_REQUEST_BYTES {
+                assert_eq!(data["payload_limit"]["layer"], "http_body");
+                assert!(data["payload_limit"]["encoded_bytes"].is_null());
+            } else {
+                assert_eq!(data["payload_limit"]["layer"], "host_frame");
+                assert!(
+                    data["payload_limit"]["encoded_bytes"].as_u64().unwrap()
+                        > HOST_REQUEST_BYTES as u64
+                );
+            }
             assert!(data["message"].as_str().unwrap().contains("262144"));
             assert!(data["message"].as_str().unwrap().contains("未提交到宿主"));
         }
