@@ -206,7 +206,7 @@ RuntimeServices 启动时必须成功创建或验证审计链。每个 dispatch 
 stateDiagram-v2
     [*] --> BeforeProvider: save checkpoint
     BeforeProvider --> ProviderCall
-    ProviderCall --> TerminalSaved: final text + v3 tombstone
+    ProviderCall --> TerminalSaved: final text + v5 tombstone
     ProviderCall --> ToolsPending: persist tool calls
     ToolsPending --> AwaitConfirmation: policy asks
     AwaitConfirmation --> Prepared: approve same run
@@ -225,7 +225,7 @@ stateDiagram-v2
     Cancelled --> BeforeProvider: cancellation result continues
 ```
 
-Agent checkpoint schema v3 的关键字段包括 `trace_id`、消息、iteration、累计 tool call 数、`BeforeProvider | ToolsPending | Completed` phase、pending calls 与可选 final response。最终文本先作为 `Completed` 回执持久化；终态不会出现在面向操作者的 pending discovery 中，但相同 namespace/message 的恢复查找仍会命中原 trace 并直接返回已保存结果，不调用 provider 或工具。只有宿主在安装、flush 或持久保存响应后调用显式 ACK，终态回执才会被删除；ACK 拒绝删除任何非 `Completed` 状态。终态细节按 `terminal_retention_days` 和 `max_terminal_requests` 回收；ACK 前的 Completed 回执不自动删除，ACK 后仍保留原请求的固定去重期限与摘要，期限内回执容量满则拒绝新请求，不提前淘汰身份。清理前先压缩对应 presentation events；非终态 operator backlog 不自动删除，并受 `runtime.max_outstanding_runs=256` 准入上限保护，避免失联宿主造成无界增长。Graph run 使用由 trace 和 tool call id 派生的稳定 `run_id` 作为持久化/幂等键；稳定 `thread_id` 则作为工具执行上下文和机器人 lease 身份，并保存 action id、工具语义、阶段和输出。
+Agent checkpoint schema v5 的关键字段包括 `trace_id`、消息、持久输入媒体引用、固定技能或单工具请求、iteration、累计 tool call 数、`BeforeProvider | ToolsPending | Completed` phase、pending calls 与可选 final response；GraphCheckpoint 使用 graph v2。最终文本先作为 `Completed` 回执持久化；终态不会出现在面向操作者的 pending discovery 中，但相同 namespace/message 的恢复查找仍会命中原 trace 并直接返回已保存结果，不调用 provider 或工具。只有宿主在安装、flush 或持久保存响应后调用显式 ACK，终态回执才会被删除；ACK 拒绝删除任何非 `Completed` 状态。终态细节按 `terminal_retention_days` 和 `max_terminal_requests` 回收；ACK 前的 Completed 回执不自动删除，ACK 后仍保留原请求的固定去重期限与摘要，期限内回执容量满则拒绝新请求，不提前淘汰身份。清理前先压缩对应 presentation events；非终态 operator backlog 不自动删除，并受 `runtime.max_outstanding_runs=256` 准入上限保护，避免失联宿主造成无界增长。Graph run 使用由 trace 和 tool call id 派生的稳定 `run_id` 作为持久化/幂等键；稳定 `thread_id` 则作为工具执行上下文和机器人 lease 身份，并保存 action id、工具语义、阶段和输出。
 
 确认流程返回结构化 `ConfirmationRequired { trace_id, run_id, tool_name, reason }`。批准或拒绝解析该 `run_id`，随后用原 `trace_id` 继续 Agent；不会重新请求 provider 以生成另一组工具调用。
 
