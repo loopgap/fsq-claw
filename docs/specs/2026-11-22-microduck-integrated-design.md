@@ -377,17 +377,31 @@ GC 每轮 32 对象的工作量限制保持。现存先取最旧 32 条再判断
 | 结果已提交、终态或 ACK 投影受压 | 原结果可读，原 ID 显式重试只完成投影/ACK；正文、附件和调用次数保持 |
 | 关闭与迟到提交竞争 | 控制记录、lease、graph guard、WAL 预约随实际工作沉降；关闭失败明确报告，不能清空记录掩盖剩余许可 |
 
-`GraphRequestLimiter` 能控制预约入口，不能替代真实账本发布；`WalWritePublishBarrier` 能控制账本发布后窗口，不能替代 SQLite 写入；VFS 的 `pause_next_write` 能控制真实 WAL 写入，不能证明图写锁排队。原 `managed_checkpoint_request_uses_original_trace_and_keeps_work_until_cancelled`、`managed_graph_runner_uses_original_trace_for_actions_and_cancel` 与 `managed_prepared_action_and_budget_share_one_actual_wal_receipt` 分别保留并扩展缺失窗口，不能用一个替身通过覆盖整条链。跨进程故障由父进程握手确认边界后强杀，最多保存一份必要输入与首错，不循环复制整树。
+`GraphRequestLimiter` 能控制预约入口，不能替代真实账本发布；`WalWritePublishBarrier` 能控制账本发布后窗口，不能替代 SQLite 写入；VFS 的 `pause_next_write` 能控制真实 WAL 写入，不能证明图写锁排队。该 VFS hook 仅在 claw-memory 的 crate 内 cfg(test) 可用，不能假设 runtime 测试可直接调用。原 `managed_checkpoint_request_uses_original_trace_and_keeps_work_until_cancelled`、`managed_graph_runner_uses_original_trace_for_actions_and_cancel` 与 `managed_prepared_action_and_budget_share_one_actual_wal_receipt` 分别保留并扩展缺失窗口，不能用一个替身通过覆盖整条链。跨进程故障由父进程握手确认边界后强杀，最多保存一份必要输入与首错，不循环复制整树。
 
 #### 修复选择、资源与验收
 
 先量化实际阻塞再选择改法：图锁排队占主因时评估缩短临界区或原受信停止/终态的有界调度，不能把所有预约提前到锁外造成新的容量饱和；账本成本占主因时仅合并有证据证明等价的转换或消除真正无状态变化的重复发布，不能省掉必需同步；SQLite 等待占主因时核对原池、事务、维护锁和 worker 生命周期，不直接增加池、busy_timeout 或重试。必要持久成本或外部 I/O 没有安全优化空间时如实保留门失败，不牺牲稳定性与恢复来达标。
 
+2026-11-28 对原 `graph-write-linux-console-r6.log` 的只读分析覆盖 32 个成功诊断样本、128 个唯一完整写作用域和 1,024 段观测；偶数样本中位取两个中间值平均。图写锁等待中位 5 µs、预约 15,127 µs、COMMIT 5,290 µs、WAL 结算 9,226.5 µs，完整来源和哈希见原统一证据的 `build_input_cache_20261128.codegraph_review`。成功且未截断的样本不能证明失败窗口；预约包含 checkpoint 校验/编码，`finished` 也不证明提交成功。当前 `StorageBudget::lock` 的本地 mutex 等待先于 100 ms OS 文件锁期限，不能把该期限称作整次锁等待上限；`status` 持同一锁读取并扫描但不发布账本。`reserve_wal_write_sync` 已单次发布预约和 VFS 授权，不再次提出相同合并。下一项先证明 `reconcile_checkpoint_capacity` 在无状态变化时是否实际发布及其成本，再决定是否消除该发布；不改变有状态转换的同步要求。
+
 编译前运行原受管缓存容量检查。`a7d3531` 发布后 Linux 缓存实测 8,386,587,019 B，Windows 消费者后 8,177,081,970 B，各自保留原 8 GiB 上限；这些末次读数不证明中途峰值或 `.tmp`、evidence 及合计容量通过。新编译须先确认增量及可退休的本批生成物，不另设缓存目录隐藏超额，保护数据与其他所有者文件不作为可删除缓存。Rust 改动后只重测受影响资源场景，旧发布包/RSS不能代替新源码；真实发布/CI profile 的 5 MiB 守卫与本轮 8 MiB 对照分别运行。
 
 本阶段按原 932 项 runtime 加 3 项真实 SQLite worker 故障日志的哈希复用产品证据，另执行 runtime_services、两平台共享消费者和原八轮急停的一次预热及三次实测。普通准备实测 442–510 ms，停止 p50 的三次中位为 301.539 ms，未见许可泄漏或停止饥饿；更细的账本、COMMIT 窗口和历史间歇根因仍开放。双架构当前包及无 model socket 的文字/固定技能 RSS 已重测，完整门、其他资源场景和原输入缺失项不能由这些局部结果关闭。日志只保留一份，摘要和哈希合并到原统一收口证据。
 
-缓存统计沿用 `Get-CargoTargetBytes`、所有权/链接拒绝及原 8 GiB 断言；Docker bind 内同一次统计实测 53,140 ms，宿主对同一受管源为 863 ms。因此发布入口在宿主执行子进程前后检查，原生失败和末次容量错误均保留，不在每个 selector 后重复扫描。构建路径变化是否导致 Cargo 重编译须由实际 fingerprint 和同输入小目标验证，再复用已安装工具链入口；不得通过删除 SDK、减少装载验证或整体清空依赖缓存求快。
+缓存统计沿用 `Get-CargoTargetBytes`、所有权/链接拒绝及原 8 GiB 断言；Docker bind 内同一次统计实测 53,140 ms，宿主对同一受管源为 863 ms。因此发布入口在宿主执行子进程前后检查，原生失败和末次容量错误均保留，不在每个 selector 后重复扫描。`e90da6f` 已稳定 SDK/SQLite/host 编译输入并接入四项真实脚本回归；但同输入 repeat 仍因 Windows bind 的亚秒 mtime 取整重新编译 43 个 Rust 单元，热缓存断言失败。后端元数据探针已在无编译条件下证实差异，原三个产物 inventory 与 canonical r6 一致；未到达的新 CLI 对拍不记作执行。后续不在已知不兼容后端盲目重试，不删除 SDK、减少装载验证、伪造 mtime 或整体清空依赖缓存。
+
+#### 原生 Linux 缓存迁移与验证效率
+
+| 步骤 | 实现边界与验收 |
+| --- | --- |
+| 入口与分区 | 核对 `quality-contracts.psm1` 的归属/计量、`quality-check.ps1 -InContainer`、L0 gate 与 `xtask/src/runner.rs`；容器内仍使用 `/cargo`、`/target`、`/verify-cache`。Linux 缓存采用显式登记的原生卷；Windows 原生 target 及其他所有者文件保持 |
+| 元数据先验 | 创建卷前记录具体归属和恢复路径，启动前 inspect 已存在的卷；缺失或 owner 不符明确停止。先用小文件验证时间精度、链接拒绝和原缓存契约，不先跑发布编译；仅有卷或文件系统名称不能证明兼容 |
+| 有界迁移 | 排空缓存消费者后计量旧根与新卷的联合逻辑字节，保留 8 GiB。按剩余额度逐文件或小批复制、校验普通文件 SHA-256 与所需元数据，再退休匹配源件；单文件超过余量则停止并保留两端状态，不先复制完整 8 GiB，也不创建第二完整备份 |
+| 恢复与切换 | 迁移记录保留每个已验证文件所在端，发布配置前证明中断可恢复、两端合计无漏计。复制、校验或发布失败不启动空缓存替代；全部入口使用同一后端和计量，再退休已匹配的旧目录与标记 |
+| 验证与复用 | 先验 metadata、小 Cargo 目标和原脚本契约，再验失败/恢复及包字节等价，之后才运行一次预热、三次同输入热测。任何一次零编译断言失败停止剩余性能重复，保留首错；常规 selector 合批只在子进程前后统计容量，不重复全量扫描 |
+
+既有四项脚本回归、静态检查和两平台框架自检按对应文件 SHA 复用；源码、锁、工具链、feature/profile、夹具或后端变化时，只重验受影响部分。元数据探针、日志分析、框架合成自检与产品执行分别计数。已经退休的 22 个重复包文件只保留原凭据，唯一 canonical、失败日志及输入 manifest 不重复复制或清理。迁移和更细的账本/COMMIT 反例仍是待办，局部通过不覆盖完整门的 Fail/NotRun。
 
 验证顺序继续使用原入口，先运行新反例的精确 selector，转绿后按兼容 feature/profile 合批；新必需用例并入 `quality-contracts.psm1` 和原框架自检：
 
