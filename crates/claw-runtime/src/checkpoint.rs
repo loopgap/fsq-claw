@@ -41,6 +41,7 @@ use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
 
 use crate::file_lock::{FileLock, LockKind};
+use crate::graph::{GraphWriteObservation, GraphWriteStage};
 use crate::{
     CheckpointStore, GraphCheckpoint, GraphOwner, GraphStep, GraphWriteGuard, NodeId, RunStatus,
     ToolActionPhase, ToolActionRecord,
@@ -3492,8 +3493,12 @@ impl SqliteCheckpointStore {
         max_steps: u64,
         prepared: Option<&ToolActionRecord>,
         previous: Option<(&GraphCheckpoint, &GraphStep)>,
+        observation: Option<&GraphWriteObservation>,
     ) -> Result<(), ClawError> {
         use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome};
+        if let Some(observation) = observation {
+            observation.stage(GraphWriteStage::LedgerReservation);
+        }
         let owner = checkpoint.owner.as_ref().ok_or_else(|| {
             ClawError::Execution("managed graph owner is unavailable".to_string())
         })?;
@@ -3526,6 +3531,9 @@ impl SqliteCheckpointStore {
                 return Err(error);
             }
         };
+        if let Some(observation) = observation {
+            observation.stage(GraphWriteStage::SqliteConnection);
+        }
         let mut connection = ManagedWalConnection::bind(pool, vfs, reservation).await?;
         let outcome = match connection.parts() {
             Ok((connection, _)) => {
@@ -3538,11 +3546,15 @@ impl SqliteCheckpointStore {
                     step_data,
                     prepared,
                     previous,
+                    observation,
                 )
                 .await
             }
             Err(error) => GraphTransactionOutcome::Uncertain(error),
         };
+        if let Some(observation) = observation {
+            observation.stage(GraphWriteStage::WalSettlement);
+        }
         settle_graph_transaction(connection, outcome).await
     }
 
@@ -3716,6 +3728,7 @@ impl SqliteCheckpointStore {
             step_data,
             prepared,
             previous,
+            None,
         )
         .await
         .into_result()
@@ -3731,13 +3744,20 @@ impl SqliteCheckpointStore {
         step_data: Vec<u8>,
         prepared: Option<Vec<u8>>,
         previous: Option<SerializedGraphStep>,
+        observation: Option<&GraphWriteObservation>,
     ) -> GraphTransactionOutcome<()> {
+        if let Some(observation) = observation {
+            observation.stage(GraphWriteStage::SqliteBegin);
+        }
         let mut transaction = match connection.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return GraphTransactionOutcome::Uncertain(ClawError::Database(error.to_string()));
             }
         };
+        if let Some(observation) = observation {
+            observation.stage(GraphWriteStage::SqliteWrite);
+        }
         let result: Result<(), ClawError> = async {
         let existing: Option<StoredGraphRow> = sqlx::query_as(
             "SELECT owner_namespace, owner_trace_id, data FROM graph_runs WHERE run_id = ?",
@@ -3803,6 +3823,13 @@ impl SqliteCheckpointStore {
         }
         Ok(())
         }.await;
+        if let Some(observation) = observation {
+            observation.stage(if result.is_ok() {
+                GraphWriteStage::SqliteCommit
+            } else {
+                GraphWriteStage::SqliteRollback
+            });
+        }
         finish_graph_transaction(transaction, result).await
     }
 
@@ -3811,13 +3838,20 @@ impl SqliteCheckpointStore {
         action: &ToolActionRecord,
         owner: Option<&GraphOwner>,
         data: Vec<u8>,
+        observation: Option<&GraphWriteObservation>,
     ) -> GraphTransactionOutcome<()> {
+        if let Some(observation) = observation {
+            observation.stage(GraphWriteStage::SqliteBegin);
+        }
         let mut tx = match connection.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
                 return GraphTransactionOutcome::Uncertain(ClawError::Database(error.to_string()));
             }
         };
+        if let Some(observation) = observation {
+            observation.stage(GraphWriteStage::SqliteWrite);
+        }
         let result: Result<(), ClawError> = async {
             let lengths: Option<(Option<i64>, Option<i64>, i64)> = sqlx::query_as(
                 "SELECT length(CAST(owner_namespace AS BLOB)), length(CAST(owner_trace_id AS BLOB)), length(CAST(data AS BLOB)) FROM graph_runs WHERE run_id = ?",
@@ -3892,6 +3926,13 @@ impl SqliteCheckpointStore {
             Ok(())
         }
         .await;
+        if let Some(observation) = observation {
+            observation.stage(if result.is_ok() {
+                GraphWriteStage::SqliteCommit
+            } else {
+                GraphWriteStage::SqliteRollback
+            });
+        }
         finish_graph_transaction(tx, result).await
     }
     async fn save_with_prepared_action(
@@ -3920,8 +3961,13 @@ impl SqliteCheckpointStore {
             let max_steps = self.max_steps;
             let operation_lock = self.operation_lock.clone();
             return tokio::spawn(async move {
+                let observation = guard
+                    .observe_write(Some(&checkpoint.state.action.id), Some(checkpoint.sequence));
                 let _guard = guard;
                 let _operation = graph_write_operation(operation_lock).await?;
+                if let Some(observation) = &observation {
+                    observation.stage(GraphWriteStage::GraphWriteLock);
+                }
                 let _gate = gate.lock_owned().await;
                 Self::save_managed_graph(
                     pool,
@@ -3934,6 +3980,7 @@ impl SqliteCheckpointStore {
                     previous
                         .as_ref()
                         .map(|(checkpoint, step)| (checkpoint, step)),
+                    observation.as_ref(),
                 )
                 .await
             })
@@ -4024,9 +4071,16 @@ impl CheckpointStore for SqliteCheckpointStore {
             let max_steps = self.max_steps;
             let operation_lock = self.operation_lock.clone();
             return tokio::spawn(async move {
+                let observation = guard.observe_write(None, None);
                 let _guard = guard;
                 let _operation = graph_write_operation(operation_lock).await?;
+                if let Some(observation) = &observation {
+                    observation.stage(GraphWriteStage::GraphWriteLock);
+                }
                 let _gate = gate.lock_owned().await;
+                if let Some(observation) = &observation {
+                    observation.stage(GraphWriteStage::SqliteConnection);
+                }
                 let row: Option<(Vec<u8>,)> =
                     sqlx::query_as("SELECT data FROM graph_runs WHERE run_id = ?")
                         .bind(&run_id)
@@ -4044,6 +4098,9 @@ impl CheckpointStore for SqliteCheckpointStore {
                     ));
                 }
                 if let Some(step) = Self::cancel_graph_checkpoint(&mut checkpoint) {
+                    if let Some(observation) = &observation {
+                        observation.identify(&checkpoint.state.action.id, checkpoint.sequence);
+                    }
                     Self::save_managed_graph(
                         pool,
                         vfs,
@@ -4053,6 +4110,7 @@ impl CheckpointStore for SqliteCheckpointStore {
                         max_steps,
                         None,
                         None,
+                        observation.as_ref(),
                     )
                     .await?;
                 }
@@ -4146,8 +4204,12 @@ impl CheckpointStore for SqliteCheckpointStore {
             let action = action.clone();
             let operation_lock = self.operation_lock.clone();
             return tokio::spawn(async move {
+                let observation = guard.observe_write(Some(&action.action_id), None);
                 let _guard = guard;
                 let _operation = graph_write_operation(operation_lock).await?;
+                if let Some(observation) = &observation {
+                    observation.stage(GraphWriteStage::LedgerReservation);
+                }
                 let reservation = reserve_managed_graph_request(
                     limiter.as_ref(),
                     &owner.trace_id,
@@ -4156,16 +4218,31 @@ impl CheckpointStore for SqliteCheckpointStore {
                     true,
                 )
                 .await?;
+                if let Some(observation) = &observation {
+                    observation.stage(GraphWriteStage::GraphWriteLock);
+                }
                 let _gate = gate.lock_owned().await;
+                if let Some(observation) = &observation {
+                    observation.stage(GraphWriteStage::SqliteConnection);
+                }
                 let mut connection =
                     claw_memory::sqlite::ManagedWalConnection::bind(pool, vfs, reservation).await?;
                 let outcome = match connection.parts() {
                     Ok((connection, _)) => {
-                        Self::save_owned_action_transaction(connection, &action, Some(&owner), data)
-                            .await
+                        Self::save_owned_action_transaction(
+                            connection,
+                            &action,
+                            Some(&owner),
+                            data,
+                            observation.as_ref(),
+                        )
+                        .await
                     }
                     Err(error) => GraphTransactionOutcome::Uncertain(error),
                 };
+                if let Some(observation) = &observation {
+                    observation.stage(GraphWriteStage::WalSettlement);
+                }
                 settle_graph_transaction(connection, outcome).await
             })
             .await
@@ -4186,7 +4263,7 @@ impl CheckpointStore for SqliteCheckpointStore {
                     .acquire()
                     .await
                     .map_err(|error| ClawError::Database(error.to_string()))?;
-                Self::save_owned_action_transaction(&mut connection, action, owner, data)
+                Self::save_owned_action_transaction(&mut connection, action, owner, data, None)
                     .await
                     .into_result()
             },
@@ -4605,6 +4682,7 @@ mod tests {
             store.max_steps,
             Some(&action),
             Some((&previous, &previous_step)),
+            None,
         )
         .await
         .unwrap();
@@ -4712,6 +4790,7 @@ mod tests {
                 &candidate,
                 Some(&owner),
                 serde_json::to_vec(&candidate).unwrap(),
+                None,
             )
             .await;
             assert!(
@@ -4737,6 +4816,7 @@ mod tests {
             &action,
             Some(&owner),
             serde_json::to_vec(&action).unwrap(),
+            None,
         )
         .await;
         assert!(matches!(outcome, GraphTransactionOutcome::Committed(())));
@@ -5788,6 +5868,31 @@ mod tests {
         manager.close().await;
     }
 
+    async fn wait_for_graph_write_stage(
+        runner: &crate::GraphRunner,
+        owner: &GraphOwner,
+        run_id: &str,
+        stage: GraphWriteStage,
+    ) -> Result<crate::GraphWriteDiagnostic, String> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(write) = runner
+                    .graph_write_diagnostics_for_owner(owner)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .writes
+                    .into_iter()
+                    .find(|write| write.run_id == run_id && write.stage == stage && !write.finished)
+                {
+                    return Ok(write);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
     #[tokio::test]
     async fn managed_graph_runner_uses_original_trace_for_actions_and_cancel() {
         use claw_api::storage_budget::WalDatabase;
@@ -5915,6 +6020,7 @@ mod tests {
                 &rejected,
                 Some(&other_owner),
                 data,
+                None,
             )
             .await
         };
@@ -5980,7 +6086,7 @@ mod tests {
                     run_id: cancel_id.into(),
                     reason: "rejected".into(),
                 },
-                Some(owner),
+                Some(owner.clone()),
                 expired,
             )
             .await;
@@ -5990,6 +6096,215 @@ mod tests {
             RunStatus::Cancelled
         );
         assert_eq!(calls.load(Ordering::Acquire), 1);
+        let blocked_id = "agent:original-trace:tool:blocked";
+        let blocked_budget = task_budget();
+        let started = runner
+            .command_with_owner_and_budget(
+                crate::GraphCommand::Start {
+                    run_id: blocked_id.into(),
+                    thread_id: owner.trace_id.clone(),
+                    goal: "cancel a blocked write".into(),
+                    action: claw_api::Action::new(
+                        "blocked",
+                        claw_api::ActionKind::Custom("managed-test".into()),
+                        "managed-test",
+                        serde_json::json!({}),
+                    ),
+                },
+                Some(owner.clone()),
+                blocked_budget.clone(),
+            )
+            .await;
+        assert!(matches!(
+            started,
+            crate::GraphOutcome::Interrupted(crate::Interrupt::Confirmation { .. })
+        ));
+        let write_gate = Arc::clone(&store.write_gate).lock_owned().await;
+        request_limiter.block_once.store(true, Ordering::Release);
+        let mut waiter = {
+            let runner = runner.clone();
+            let owner = owner.clone();
+            let budget = blocked_budget.clone();
+            tokio::spawn(async move {
+                runner
+                    .command_with_owner_and_budget(
+                        crate::GraphCommand::Resume {
+                            run_id: blocked_id.into(),
+                            approved: true,
+                        },
+                        Some(owner),
+                        budget,
+                    )
+                    .await
+            })
+        };
+        let reserved_before = counts.reserved.load(Ordering::Acquire);
+        let gate_phase = wait_for_graph_write_stage(
+            &runner,
+            &owner,
+            blocked_id,
+            GraphWriteStage::GraphWriteLock,
+        )
+        .await;
+        let diagnostic_reserved = counts.reserved.load(Ordering::Acquire);
+        drop(write_gate);
+        let reservation_entered =
+            tokio::time::timeout(Duration::from_secs(5), request_limiter.entered.notified()).await;
+        let reservation_phase = runner.graph_write_diagnostics_for_owner(&owner).await;
+        waiter.abort();
+        let joined = (&mut waiter).await;
+        blocked_budget.cancel();
+        let work_retained = blocked_budget.active_work();
+        let after_abort = runner.graph_write_diagnostics_for_owner(&owner).await;
+        request_limiter.block_once.store(false, Ordering::Release);
+        request_limiter.release.notify_one();
+        let settled = tokio::time::timeout(Duration::from_secs(5), async {
+            while blocked_budget.active_work() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        // Release both barriers and join the waiter before asserting the captured phases.
+        assert!(settled.is_ok());
+        assert!(joined.unwrap_err().is_cancelled());
+        assert_eq!(
+            reserved_before, diagnostic_reserved,
+            "reading a graph lock wait must not reserve storage"
+        );
+        assert_eq!(gate_phase.unwrap().action_id.as_deref(), Some("blocked"));
+        assert!(reservation_entered.is_ok());
+        assert_eq!(
+            reservation_phase.unwrap().writes[0].stage,
+            GraphWriteStage::LedgerReservation
+        );
+        assert_eq!(
+            after_abort.unwrap().writes[0].stage,
+            GraphWriteStage::LedgerReservation
+        );
+        assert_eq!(work_retained, 1);
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            1,
+            "cancelled write preparation must not dispatch the tool"
+        );
+        assert!(
+            store
+                .load(blocked_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                .is_terminal()
+        );
+        assert!(
+            runner
+                .graph_write_diagnostics_for_owner(&owner)
+                .await
+                .unwrap()
+                .writes
+                .is_empty()
+        );
+
+        let begin_id = "agent:original-trace:tool:sqlite-begin";
+        let begin_budget = task_budget();
+        let started = runner
+            .command_with_owner_and_budget(
+                crate::GraphCommand::Start {
+                    run_id: begin_id.into(),
+                    thread_id: owner.trace_id.clone(),
+                    goal: "SQLite contention".into(),
+                    action: claw_api::Action::new(
+                        "sqlite-begin",
+                        claw_api::ActionKind::Custom("managed-test".into()),
+                        "managed-test",
+                        serde_json::json!({}),
+                    ),
+                },
+                Some(owner.clone()),
+                begin_budget.clone(),
+            )
+            .await;
+        assert!(matches!(
+            started,
+            crate::GraphOutcome::Interrupted(crate::Interrupt::Confirmation { .. })
+        ));
+        let reservation =
+            reserve_managed_graph_request(limiter.as_ref(), &owner.trace_id, 1, false, true)
+                .await
+                .unwrap();
+        let mut blocker = claw_memory::sqlite::ManagedWalConnection::bind(
+            manager.shared_pool(),
+            vfs,
+            reservation,
+        )
+        .await
+        .unwrap();
+        let transaction = blocker
+            .parts()
+            .unwrap()
+            .0
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .unwrap();
+        let mut waiter = {
+            let runner = runner.clone();
+            let owner = owner.clone();
+            let budget = begin_budget.clone();
+            tokio::spawn(async move {
+                runner
+                    .command_with_owner_and_budget(
+                        crate::GraphCommand::Resume {
+                            run_id: begin_id.into(),
+                            approved: true,
+                        },
+                        Some(owner),
+                        budget,
+                    )
+                    .await
+            })
+        };
+        let begin_phase =
+            wait_for_graph_write_stage(&runner, &owner, begin_id, GraphWriteStage::SqliteBegin)
+                .await;
+        transaction.rollback().await.unwrap();
+        blocker
+            .finish(claw_memory::sqlite::ManagedWalOutcome::RolledBack)
+            .await
+            .unwrap();
+        let completed = tokio::time::timeout(Duration::from_secs(5), &mut waiter).await;
+        if completed.is_err() {
+            waiter.abort();
+            let _ = waiter.await;
+            begin_budget.cancel();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while begin_budget.active_work() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let begin_phase = begin_phase.unwrap();
+        assert!(
+            !begin_phase
+                .stages
+                .iter()
+                .any(|phase| phase.stage == GraphWriteStage::SqliteCommit)
+        );
+        assert!(matches!(
+            completed.unwrap().unwrap(),
+            crate::GraphOutcome::Completed(_)
+        ));
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert_eq!(
+            store
+                .load_action(begin_id, "sqlite-begin")
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            ToolActionPhase::Committed
+        );
         {
             let traces = request_limiter.traces.lock().unwrap();
             assert!(!traces.is_empty());

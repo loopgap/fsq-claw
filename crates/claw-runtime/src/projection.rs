@@ -56,6 +56,8 @@ pub struct RunDiagnostics {
     pub agent_context_budget: Option<claw_api::budget::ContextBudgetSnapshot>,
     /// Original trace's WAL tail; absent after retirement or in legacy state.
     pub storage_tail: Option<claw_api::storage_budget::RequestWalTailStatus>,
+    /// Live writer phases sampled before the durable reads below; not an action verdict.
+    pub graph_writes: crate::GraphWriteDiagnosticPage,
     pub cancelled: bool,
     pub worker_settled: Option<bool>,
     pub actions: Vec<RunActionDiagnostic>,

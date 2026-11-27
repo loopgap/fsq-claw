@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::Instant;
 use tokio::sync::{Mutex, Semaphore, broadcast};
 
 use crate::ExecutionKernel;
@@ -37,6 +38,185 @@ pub(crate) struct RunCancellation {
     settled: AtomicBool,
     budget: TaskBudget,
     owner: Option<GraphOwner>,
+    write: StdMutex<GraphWriteProgress>,
+}
+
+/// Observed writer phase; these measurements never authorize or recover an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphWriteStage {
+    OperationLock,
+    GraphWriteLock,
+    LedgerReservation,
+    SqliteConnection,
+    SqliteBegin,
+    SqliteWrite,
+    SqliteCommit,
+    SqliteRollback,
+    WalSettlement,
+}
+
+/// One completed phase, measured on the writer's monotonic clock.
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphWriteStageDuration {
+    pub stage: GraphWriteStage,
+    pub elapsed_us: u64,
+}
+
+/// Current write or last write summary while the original graph worker is alive.
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphWriteDiagnostic {
+    pub observed_at: DateTime<Utc>,
+    pub run_id: String,
+    /// Unknown until cancellation loads its original checkpoint.
+    pub action_id: Option<String>,
+    /// Action-only writes have no checkpoint sequence and report `None`.
+    pub sequence: Option<u64>,
+    pub stage: GraphWriteStage,
+    pub elapsed_us: u64,
+    pub stage_elapsed_us: u64,
+    /// The observed write scope ended; this is not a successful-commit verdict.
+    pub finished: bool,
+    pub stages: Vec<GraphWriteStageDuration>,
+    pub stages_truncated: bool,
+}
+
+/// Bounded live observations captured before the facade reads durable diagnostics.
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphWriteDiagnosticPage {
+    pub observed_at: DateTime<Utc>,
+    pub writes: Vec<GraphWriteDiagnostic>,
+    pub truncated: bool,
+}
+
+const MAX_GRAPH_WRITE_DIAGNOSTICS: usize = 16;
+const MAX_GRAPH_WRITE_STAGES: usize = 9;
+
+#[derive(Default)]
+struct GraphWriteProgress {
+    generation: u64,
+    current: Option<ObservedGraphWrite>,
+}
+
+struct ObservedGraphWrite {
+    run_id: String,
+    action_id: Option<String>,
+    sequence: Option<u64>,
+    started: Instant,
+    stage_started: Instant,
+    finished: Option<Instant>,
+    stage: GraphWriteStage,
+    stages: Vec<GraphWriteStageDuration>,
+    stages_truncated: bool,
+}
+
+fn elapsed_micros(start: Instant, end: Instant) -> u64 {
+    u64::try_from(end.saturating_duration_since(start).as_micros()).unwrap_or(u64::MAX)
+}
+
+impl ObservedGraphWrite {
+    fn finish_stage(&mut self, now: Instant) {
+        if self.stages.len() < MAX_GRAPH_WRITE_STAGES {
+            self.stages.push(GraphWriteStageDuration {
+                stage: self.stage,
+                elapsed_us: elapsed_micros(self.stage_started, now),
+            });
+        } else {
+            self.stages_truncated = true;
+        }
+    }
+
+    fn diagnostic(&self, now: Instant) -> GraphWriteDiagnostic {
+        let end = self.finished.unwrap_or(now);
+        GraphWriteDiagnostic {
+            observed_at: Utc::now(),
+            run_id: self.run_id.clone(),
+            action_id: self.action_id.clone(),
+            sequence: self.sequence,
+            stage: self.stage,
+            elapsed_us: elapsed_micros(self.started, end),
+            stage_elapsed_us: elapsed_micros(self.stage_started, end),
+            finished: self.finished.is_some(),
+            stages: self.stages.clone(),
+            stages_truncated: self.stages_truncated,
+        }
+    }
+}
+
+/// A weak observation cannot retain the task or overwrite a later write.
+pub(crate) struct GraphWriteObservation {
+    state: Weak<RunCancellation>,
+    generation: u64,
+}
+
+impl GraphWriteObservation {
+    fn update(&self, update: impl FnOnce(&mut ObservedGraphWrite)) {
+        if let Some(state) = self.state.upgrade()
+            && let Ok(mut progress) = state.write.lock()
+            && progress.generation == self.generation
+            && let Some(write) = progress.current.as_mut()
+            && write.finished.is_none()
+        {
+            update(write);
+        }
+    }
+
+    pub(crate) fn stage(&self, stage: GraphWriteStage) {
+        self.update(|write| {
+            if write.stage != stage {
+                let now = Instant::now();
+                write.finish_stage(now);
+                write.stage = stage;
+                write.stage_started = now;
+            }
+        });
+    }
+
+    pub(crate) fn identify(&self, action_id: &str, sequence: u64) {
+        self.update(|write| {
+            write.action_id = Some(action_id.into());
+            write.sequence = Some(sequence);
+        });
+    }
+}
+
+impl Drop for GraphWriteObservation {
+    fn drop(&mut self) {
+        self.update(|write| {
+            let now = Instant::now();
+            write.finish_stage(now);
+            write.finished = Some(now);
+        });
+    }
+}
+
+impl RunCancellation {
+    fn observe_write(
+        self: &Arc<Self>,
+        run_id: &str,
+        action_id: Option<&str>,
+        sequence: Option<u64>,
+    ) -> Option<GraphWriteObservation> {
+        let mut progress = self.write.lock().ok()?;
+        progress.current = None;
+        progress.generation = progress.generation.checked_add(1)?;
+        let started = Instant::now();
+        progress.current = Some(ObservedGraphWrite {
+            run_id: run_id.into(),
+            action_id: action_id.map(str::to_string),
+            sequence,
+            started,
+            stage_started: started,
+            finished: None,
+            stage: GraphWriteStage::OperationLock,
+            stages: Vec::with_capacity(MAX_GRAPH_WRITE_STAGES),
+            stages_truncated: false,
+        });
+        Some(GraphWriteObservation {
+            state: Arc::downgrade(self),
+            generation: progress.generation,
+        })
+    }
 }
 
 struct GraphRunGuard(Arc<RunCancellation>);
@@ -58,6 +238,14 @@ pub struct GraphWriteGuard {
 }
 
 impl GraphWriteGuard {
+    pub(crate) fn observe_write(
+        &self,
+        action_id: Option<&str>,
+        sequence: Option<u64>,
+    ) -> Option<GraphWriteObservation> {
+        self._run.0.observe_write(&self.run_id, action_id, sequence)
+    }
+
     pub(crate) fn permits_request_write(&self, run_id: &str) -> bool {
         self.run_id == run_id && self.work.is_some()
     }
@@ -1390,9 +1578,40 @@ impl GraphRunner {
             settled: AtomicBool::new(false),
             budget: budget.clone(),
             owner: owner.cloned(),
+            write: StdMutex::new(GraphWriteProgress::default()),
         });
         cancellations.insert(run_id.to_string(), Arc::downgrade(&state));
         state
+    }
+
+    pub(crate) async fn graph_write_diagnostics_for_owner(
+        &self,
+        owner: &GraphOwner,
+    ) -> claw_api::Result<GraphWriteDiagnosticPage> {
+        let cancellations = self.run_cancellations.lock().await;
+        let mut page = GraphWriteDiagnosticPage {
+            observed_at: Utc::now(),
+            writes: Vec::new(),
+            truncated: false,
+        };
+        for state in cancellations.values().filter_map(Weak::upgrade) {
+            if state.owner.as_ref() != Some(owner) {
+                continue;
+            }
+            let progress = state.write.lock().map_err(|_| {
+                ClawError::Execution("graph write diagnostics are unavailable".into())
+            })?;
+            if let Some(write) = &progress.current {
+                if page.writes.len() == MAX_GRAPH_WRITE_DIAGNOSTICS {
+                    page.truncated = true;
+                } else {
+                    page.writes.push(write.diagnostic(Instant::now()));
+                }
+            }
+        }
+        page.writes
+            .sort_by(|left, right| left.run_id.cmp(&right.run_id));
+        Ok(page)
     }
 
     async fn run_lock(&self, run_id: &str) -> Arc<RunLock> {
@@ -3100,6 +3319,114 @@ mod tests {
         let kernel = Arc::new(ExecutionKernel::new(registry, PolicyGate::default()));
         let store = Arc::new(MemoryCheckpointStore::default());
         (GraphRunner::new(kernel, store.clone()), store)
+    }
+
+    #[tokio::test]
+    async fn graph_write_diagnostics_preserve_owner_generation_and_work_lifetime() {
+        let (runner, _) = runner();
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let owner = GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "thread".into(),
+            request_id: "request".into(),
+            trace_id: "trace".into(),
+        };
+        let state = runner.run_cancellation("run", &budget, Some(&owner)).await;
+        let old = state.observe_write("run", Some("action"), Some(1)).unwrap();
+        old.stage(GraphWriteStage::LedgerReservation);
+        let current = state.observe_write("run", Some("action"), Some(2)).unwrap();
+        current.stage(GraphWriteStage::SqliteConnection);
+        old.stage(GraphWriteStage::SqliteCommit);
+        drop(old);
+        let page = runner
+            .graph_write_diagnostics_for_owner(&owner)
+            .await
+            .unwrap();
+        assert_eq!(page.writes.len(), 1);
+        assert_eq!(page.writes[0].sequence, Some(2));
+        assert_eq!(page.writes[0].stage, GraphWriteStage::SqliteConnection);
+        assert!(!page.writes[0].finished);
+        assert_eq!(Arc::strong_count(&state), 1);
+        let mut other = owner.clone();
+        other.request_id = "other-request".into();
+        assert!(
+            runner
+                .graph_write_diagnostics_for_owner(&other)
+                .await
+                .unwrap()
+                .writes
+                .is_empty()
+        );
+        for _ in 0..MAX_GRAPH_WRITE_STAGES {
+            current.stage(GraphWriteStage::SqliteBegin);
+            current.stage(GraphWriteStage::SqliteWrite);
+        }
+        drop(current);
+        let first = runner
+            .graph_write_diagnostics_for_owner(&owner)
+            .await
+            .unwrap();
+        let second = runner
+            .graph_write_diagnostics_for_owner(&owner)
+            .await
+            .unwrap();
+        assert!(first.writes[0].finished);
+        assert_eq!(first.writes[0].stages.len(), MAX_GRAPH_WRITE_STAGES);
+        assert!(first.writes[0].stages_truncated);
+        assert_eq!(first.writes[0].elapsed_us, second.writes[0].elapsed_us);
+        assert_eq!(budget.snapshot().usage.tool_calls, 0);
+        assert_eq!(budget.snapshot().usage.provider_calls, 0);
+        assert_eq!(budget.active_work(), 0);
+        let late = state.observe_write("run", None, None).unwrap();
+        drop(state);
+        late.stage(GraphWriteStage::WalSettlement);
+        assert!(
+            runner
+                .graph_write_diagnostics_for_owner(&owner)
+                .await
+                .unwrap()
+                .writes
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn graph_write_diagnostics_bound_the_page_and_report_missing_state() {
+        let (runner, _) = runner();
+        let owner = GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "thread".into(),
+            request_id: "request".into(),
+            trace_id: "trace".into(),
+        };
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let mut states = Vec::new();
+        for index in 0..=MAX_GRAPH_WRITE_DIAGNOSTICS {
+            let run_id = format!("run-{index}");
+            let state = runner
+                .run_cancellation(&run_id, &budget, Some(&owner))
+                .await;
+            drop(
+                state
+                    .observe_write(&run_id, Some("action"), Some(1))
+                    .unwrap(),
+            );
+            states.push(state);
+        }
+        let page = runner
+            .graph_write_diagnostics_for_owner(&owner)
+            .await
+            .unwrap();
+        assert_eq!(page.writes.len(), MAX_GRAPH_WRITE_DIAGNOSTICS);
+        assert!(page.truncated);
+        assert!(page.writes.iter().all(|write| write.finished));
+        drop(states);
+        let page = runner
+            .graph_write_diagnostics_for_owner(&owner)
+            .await
+            .unwrap();
+        assert!(page.writes.is_empty());
+        assert!(!page.truncated);
     }
 
     #[tokio::test]

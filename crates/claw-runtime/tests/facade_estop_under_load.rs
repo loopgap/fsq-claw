@@ -60,7 +60,8 @@ use claw_api::{
 use claw_config::Config;
 use claw_runtime::voice::{VoiceError, VoiceFrame, VoiceLimits, VoiceSession};
 use claw_runtime::{
-    GraphOutcome, RuntimeController, RuntimeFacade, RuntimeProfile, RuntimeServices,
+    GraphOutcome, GraphWriteStage, RuntimeController, RuntimeFacade, RuntimeProfile,
+    RuntimeServices,
 };
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -563,6 +564,7 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
     let safety_peak = Arc::new(AtomicUsize::new(0));
     let mut safety_starvation = 0usize;
     let mut estop_latencies = Vec::with_capacity(ESTOP_ITERATIONS);
+    let mut missing_prepared_diagnostics = 0;
 
     for iteration in 0..ESTOP_ITERATIONS {
         // Each saturation round uses its own original held-request deadlines.
@@ -616,7 +618,8 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
         })
         .await;
         let saturation_elapsed_ms = saturation_started.elapsed().as_millis();
-        let saturation_sample = if saturation.is_err()
+        let saturation_sample = if iteration == 0
+            || saturation.is_err()
             || matches!(
                 std::env::var("FSQ_FACADE_ESTOP_METRICS").as_deref(),
                 Ok("1")
@@ -634,6 +637,40 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
                 Ok::<_, claw_runtime::RuntimeFacadeError>(diagnostics)
             })
             .await;
+            if saturation.is_ok() {
+                let valid =
+                    match &samples {
+                        Ok(Ok(diagnostics)) => {
+                            diagnostics.len() == NORMAL_WIDTH
+                                && diagnostics.iter().all(|diagnostic| {
+                                    !diagnostic.graph_writes.truncated
+                                        && diagnostic.graph_writes.writes.iter().any(|write| {
+                                            write.finished
+                                                && write.sequence.is_some()
+                                                && diagnostic.actions.iter().any(|action| {
+                                                    action.run_id == write.run_id
+                                                        && Some(&action.action_id)
+                                                            == write.action_id.as_ref()
+                                                })
+                                                && [
+                                                    GraphWriteStage::LedgerReservation,
+                                                    GraphWriteStage::SqliteCommit,
+                                                    GraphWriteStage::WalSettlement,
+                                                ]
+                                                .iter()
+                                                .all(|stage| {
+                                                    write
+                                                        .stages
+                                                        .iter()
+                                                        .any(|phase| phase.stage == *stage)
+                                                })
+                                        })
+                                })
+                        }
+                        _ => false,
+                    };
+                missing_prepared_diagnostics += usize::from(!valid);
+            }
             Some(json!({
                 "iteration":iteration, "observed_at_utc":chrono::Utc::now(),
                 "saturation_elapsed_ms":saturation_elapsed_ms, "saturated":saturation.is_ok(),
@@ -864,4 +901,8 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
         ESTOP_ITERATIONS
     );
     std::fs::remove_dir_all(&root).ok();
+    assert_eq!(
+        missing_prepared_diagnostics, 0,
+        "the original prepared writes must reach the facade diagnostics"
+    );
 }

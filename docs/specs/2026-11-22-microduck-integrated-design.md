@@ -335,7 +335,9 @@ GC 每轮 32 对象的工作量限制保持。现存先取最旧 32 条再判断
 
 ### 图写入阻塞、急停与完整门收口（2026-11-28）
 
-本节细化上一批的原一秒准备反例及 r42/D15 待办，作为这部分后续实现的执行顺序。当前基线为 `2f804330ff9461d0e77a933ad1e54db81a90ea10`；只读核对与计划更新不代表生产修复或测试通过。继续使用 Karpathy、Ponytail 和 Stop That Shit 的最小共享修复原则。
+本节的原计划以 `2f804330ff9461d0e77a933ad1e54db81a90ea10` 为基线，细化原一秒准备反例及 r42/D15 待办；当时的只读核对与计划更新不代表生产修复或测试通过。继续使用 Karpathy、Ponytail 和 Stop That Shit 的最小共享修复原则，当前阶段实现和未收齐的验收分别登记。
+
+2026-11-28 的阶段实现以 `4ece2bdec52f7b9324f5286ed17a880d7ae6843e` 为前像，复用 `RunCancellation`、`GraphWriteGuard` 和 managed graph 写入链，新增 `RunDiagnostics.graph_writes`。每个原图运行保留一个当前写入或末次摘要，每页 16 条、每条 9 段；弱引用及 generation 保持任务生命周期和迟到更新隔离。无活跃观测返回空页，`finished` 表示作用域结束。原图锁与预约取消屏障、真实 SQLite BEGIN 竞争、owner/预算继承及原 Prepared 回执在 Windows/Linux 五项回归中实际执行；更细的账本发布阶段、COMMIT 阻塞与完整性能根因继续按下表验收，不能以这些通过关闭历史一秒准备失败。
 
 **已证实的边界与仍缺的证据。** 原失败样本的前三轮普通准备为 852、857、885 ms，第四轮 1,001 ms 时只进入三个工具，停止尚未提交。之后读取的第四请求快照中 `tool_calls=1`、`active_work=1`，保存节点仍为 `AuthorizeTool`、动作 phase 为空。`ExecutionKernel::acquire_selected_tool_permit` 在取得全局、工具及适用的物理许可后才调用 `charge_tool`；因此在该诊断读数形成时许可已取得，Prepared 尚未在读取的图中可见。诊断发生在一秒期限之后，且各请求顺序读取，不能反推超时瞬间的阶段或排除更早的许可等待。
 

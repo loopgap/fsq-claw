@@ -113,6 +113,8 @@ system messages
 
 `RuntimeFacade::run_diagnostics` 先读取原活跃预算，再回退到持久记录；不重建提示、不刷新时钟，也不创建第二张预算表。旧记录缺值表示未知；恢复和 Session 写入校验分项算术。这些数值是保守估算，不能替代完整 wire 字节上限或厂商实际 token 使用量。该诊断供现有宿主适配使用，当前公共 HTTP 契约没有 run-diagnostics endpoint。
 
+`RunDiagnostics.graph_writes` 从原 `RunCancellation` 取得图写入阶段，先于图和动作的持久诊断读取采样。每页最多 16 条、每条最多 9 个阶段，按原 owner 过滤并保留 run/action/sequence、单调耗时和各自观测时间。弱引用不保留任务，generation 防止旧写入更新覆盖新写入；任务结束后返回空页，截断显式报告。阶段包括操作锁、图锁、预约、SQLite 连接、BEGIN、写入、COMMIT/回滚和 WAL 结算。`finished` 只表示观测作用域结束，提交结果仍以持久记录为准；这些分段不能相加代替请求墙钟，也不包含账本内部每次同步的细分耗时。
+
 ### 3.3 工具消息结构不可拆分
 
 Assistant 的 `tool_calls` 与所有匹配 `tool_call_id` 的 Tool 结果形成原子组。消息数量淘汰、token 淘汰和 provider request 选择必须整体处理该组。工具并发执行可以提升吞吐，但结果按 provider 声明的调用顺序写回上下文，使恢复后的消息序列确定。

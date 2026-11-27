@@ -376,7 +376,12 @@ try {
         'storage_budget::tests::fused_wal_publication_survives_waiter_cancellation',
         'storage_budget::tests::fused_wal_grant_rejects_wrong_database_and_owner_without_releasing_evidence',
         'storage_budget::tests::fused_wal_settles_real_sqlite_transaction_and_keeps_unknown_io_reserved',
-        'storage_budget::tests::fused_wal_process_kill_keeps_issued_recovery_boundary'
+        'storage_budget::tests::fused_wal_process_kill_keeps_issued_recovery_boundary',
+        'graph::tests::graph_write_diagnostics_preserve_owner_generation_and_work_lifetime',
+        'graph::tests::graph_write_diagnostics_bound_the_page_and_report_missing_state',
+        'checkpoint::tests::managed_graph_runner_uses_original_trace_for_actions_and_cancel',
+        'checkpoint::tests::managed_prepared_action_and_budget_share_one_actual_wal_receipt',
+        'checkpoint::tests::managed_checkpoint_request_uses_original_trace_and_keeps_work_until_cancelled'
     )
     $walExpected = @($failureUnit[0].RequiredTests)
     $walLog = Join-Path $fixtureRoot 'wal-required-cases.log'
@@ -393,7 +398,31 @@ try {
             throw "Missing WAL regression was accepted: $missingCase"
         }
     }
-    Write-Output 'WAL parser self-checks passed: one complete case and eight missing-case negatives; product tests=0.'
+    Write-Output "WAL and graph writer parser self-checks passed: one complete case and $($walWriteCases.Count) missing-case negatives; product tests=0."
+    $splitLog = Join-Path $fixtureRoot 'split-parent-result.log'
+    $splitHeader = @('    Running tests/parent.rs (target/debug/deps/parent-fixture)', 'running 1 test')
+    $splitSummary = 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+    $splitCases = @(
+        @{ Name='diagnostic-output'; Lines=@('test parent_case ... diagnostic=value', 'diagnostic=next', 'ok'); Summary=$splitSummary; Accept=$true },
+        @{ Name='empty-prefix'; Lines=@('test parent_case ...', 'diagnostic=value', 'ok'); Summary=$splitSummary; Accept=$true },
+        @{ Name='missing-status'; Lines=@('test parent_case ... diagnostic=value'); Summary=$splitSummary; Accept=$false },
+        @{ Name='failed-status'; Lines=@('test parent_case ... diagnostic=value', 'FAILED'); Summary='test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'; Accept=$false },
+        @{ Name='ignored-status'; Lines=@('test parent_case ... ignored, unavailable', 'ok'); Summary=$splitSummary; Accept=$false },
+        @{ Name='wrong-parent'; Lines=@('test other_case ... diagnostic=value', 'ok'); Summary=$splitSummary; Accept=$false },
+        @{ Name='standalone-status'; Lines=@('diagnostic=value', 'ok'); Summary=$splitSummary; Accept=$false },
+        @{ Name='child-output'; Lines=@('test parent_case ... diagnostic=value', 'running 1 test', 'test child_case ... ok', $splitSummary, 'ok'); Summary=$splitSummary; Accept=$false },
+        @{ Name='overlapping-parents'; Lines=@('test parent_case ... diagnostic=value', 'test other_case ... diagnostic=other', 'ok', 'ok'); Summary=$splitSummary; Accept=$false },
+        @{ Name='incomplete-summary'; Lines=@('test parent_case ... diagnostic=value', 'ok'); Summary=$null; Accept=$false }
+    )
+    foreach ($case in $splitCases) {
+        $lines = $splitHeader + $case.Lines
+        if ($case.Summary) { $lines += $case.Summary }
+        [IO.File]::WriteAllLines($splitLog, $lines)
+        $evidence = Get-TestSectionEvidence -LogPath $splitLog -SectionKind 'tests/parent.rs' -SectionBin 'parent' -RequiredTests @('parent_case') -Filter 'parent_case'
+        $accepted = $null -ne $evidence -and $evidence.ExecutedTests -eq 1 -and $evidence.MissingTests.Count -eq 0 -and $evidence.FilterMatches -eq 1
+        if ($accepted -ne $case.Accept) { throw "Split parent result attribution disagrees: $($case.Name)" }
+    }
+    Write-Output "Split parent result parser self-checks passed: $($splitCases.Count) cases; product tests=0."
     $mixed = @(Get-RuntimeContractBatches -Contracts @($failureUnit[0],$checkpointUnit[0],$skills[0]))
     if ($mixed.Count -ne 1 -or @($mixed[0].Command | Where-Object { $_ -eq '--lib' }).Count -ne 1 -or
         @($mixed[0].Command | Where-Object { $_ -eq '--test' }).Count -ne 1 -or $mixed[0].Sections.Count -ne 3 -or $mixed[0].Command -contains '--exact') {
@@ -419,6 +448,42 @@ try {
             throw 'Cargo artifact attribution must match the exact normalized target name'
         }
     }
+    $progressChild = Join-Path $fixtureRoot 'live-progress.ps1'
+    [IO.File]::WriteAllText($progressChild, @'
+param([string]$ObservedLog, [string]$Format)
+$ErrorActionPreference = 'Stop'
+$lines = switch ($Format) {
+    Cargo { @('    Running tests/progress.rs (target/debug/deps/progress-123)', 'running 1 test', 'test progress_case ... ok', 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out') }
+    Unittest { @('Ran 1 test in 0.001s', 'OK') }
+    Vitest { @('Test Files  1 passed (1)', 'Tests  1 passed (1)') }
+}
+$lines | Write-Output
+$timer = [Diagnostics.Stopwatch]::StartNew()
+while ($timer.ElapsedMilliseconds -lt 5000) {
+    try {
+        $reader = [IO.StreamReader]::new([IO.FileStream]::new($ObservedLog, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite))
+        try {
+            if ($reader.ReadToEnd().Contains($lines[-1])) { exit 0 }
+        } finally { $reader.Dispose() }
+    } catch [IO.IOException] { }
+    Start-Sleep -Milliseconds 10
+}
+throw 'The completed section was not readable while its process was still running.'
+'@)
+    foreach ($format in @('Cargo','Unittest','Vitest')) {
+        $progressLog = Join-Path $fixtureRoot "live-progress-$format.log"
+        $parameters = @{ Command=@('pwsh','-NoProfile','-File',$progressChild,'-ObservedLog',$progressLog,'-Format',$format); Format=$format; LogPath=$progressLog }
+        if ($format -eq 'Cargo') {
+            $parameters.SectionKind = 'tests/progress.rs'
+            $parameters.SectionBin = 'progress'
+            $parameters.RequiredTests = @('progress_case')
+        }
+        $progress = Invoke-ContractTest @parameters
+        if (-not $progress.Passed -or $progress.ExecutedTests -ne 1) {
+            throw "Live $format section visibility must not wait for process exit."
+        }
+    }
+    Write-Output 'Live section visibility self-checks passed: Cargo, unittest and Vitest; product tests=0.'
     $cases = @(
         @{ Name='selected-pass'; Count=1; Result=1; Exit=0; Expected=0; Test='required_case' },
         @{ Name='selected-nested-child'; Count=3; Result=3; Exit=0; Expected=0; Test='required_case'; Child=$true },

@@ -5011,6 +5011,11 @@ impl RuntimeFacade {
             request_id: record.request_id.clone(),
             trace_id: record.trace_id.clone(),
         };
+        let graph_writes = self
+            .services
+            .graph_runner()
+            .graph_write_diagnostics_for_owner(&owner)
+            .await?;
         let storage_tail = self
             .services
             .storage_limiter()
@@ -5097,6 +5102,7 @@ impl RuntimeFacade {
             persisted_budget: record.budget,
             agent_context_budget,
             storage_tail,
+            graph_writes,
             cancelled,
             worker_settled,
             actions,

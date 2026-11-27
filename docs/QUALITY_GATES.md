@@ -23,6 +23,8 @@ For **required** gates (`Required=true`; the runner computes `releaseRequired = 
 
 Linux CI 和本地完整门共用 `scripts/check-test-execution.ps1 -Group all`，合并 execution、skills、media、storage 的兼容 Cargo 目标；独立 hardware/recovery 阶段仍可单跑对应分组。目标明细行从同次分组日志核对实际 section 和必需用例，记录共享来源，不能算成第二次执行。批量使用 `--no-fail-fast` 收齐目标失败。恢复与安全专项、Python 和 GUI 共用 `quality-contracts.psm1` 的执行证据解析；零测试、全跳过、缺少父测试汇总、截断日志和子进程非零退出不能判为通过。测试框架自身的反例及 Cargo 缓存归属/清理检查均接入 hygiene 和 CI。
 
+共享框架允许其他进程只读运行日志，在测试段标题和汇总处刷新内存缓冲，便于定位仍在执行的目标；不逐行同步磁盘。Cargo、unittest 与 Vitest 的自检在子进程退出前实际读取完整段。最终判定继续核对原生退出码、完整父测试汇总、必需名称及日志容量；诊断插入导致分行的单个 Cargo 父结果可恢复归属，子进程、交错及不完整结果仍拒绝。
+
 专项批次仅包含库、且每个契约均声明完整 `RequiredTests` 时，用 `-- --exact` 执行全部去重后的必需用例；含集成目标的混合批次继续完整执行，workspace 命令保持原范围。专项通过不能覆盖原整库失败。测试框架自测通过 `check-test-execution.ps1 -LogDir` 将合成日志放入自身隔离夹具，并在退出时清理；真实运行仍默认保留独立 `.tmp/quality/<run-id>` 日志。
 
 测试清理须先确定独立契约和保留目标。仅验证自写替身、没有触达产品的测试应合入真实实现测试；相同测试在同次、同 feature/platform 下的重复执行可复用证据。故障条件、持久状态、平台或 feature 不同的检查保留。`ignored` 的能力反例、由父测试启动的子进程 helper 和需要外部环境的用例必须分别登记，不能一起当作废弃测试删除。上述框架能力不代表全库结果已经通过。

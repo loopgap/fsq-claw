@@ -81,9 +81,9 @@ try {
         $violations.Add("working tree is not clean")
     }
 
-    $stagedCount = $stagedPaths.Count
+    $stagedCount = @($status | Where-Object { $_.Length -ge 2 -and $_.Substring(0, 1) -notin @(' ', '?') }).Count
     $untrackedCount = @($status | Where-Object { $_.StartsWith("??") }).Count
-    $unstagedCount = @($status | Where-Object { $_.Length -ge 2 -and -not $_.StartsWith("??") -and $_.Substring(0, 1) -eq " " }).Count
+    $unstagedCount = @($status | Where-Object { $_.Length -ge 2 -and $_.Substring(1, 1) -notin @(' ', '?') }).Count
     $changedCount = $status.Count - $untrackedCount
 
     Write-Host "Git preflight: $($script:RootPath)"
