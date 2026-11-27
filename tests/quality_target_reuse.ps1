@@ -22,6 +22,17 @@ if ($budgetChecks.Count -ne 2 -or $stepCalls.Count -ne 1 -or
     $budgetChecks[1].Extent.StartOffset -le $stepCalls[0].Extent.StartOffset) {
     throw "Cargo target must be checked before and after the quality steps"
 }
+$finalBudgetStart = @($ast.FindAll({ param($node)
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+    $node.Left.Extent.Text -eq '$cargoTargetBudgetCheckFailed' -and
+    $node.Extent.StartOffset -gt $stepCalls[0].Extent.StartOffset
+}, $true))[0].Extent.StartOffset
+$reportStart = @($ast.FindAll({ param($node)
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+    $node.Left.Extent.Text -eq '$generatedUtc' -and
+    $node.Extent.StartOffset -gt $finalBudgetStart
+}, $true))[0].Extent.StartOffset
+$finalBudgetBlock = [scriptblock]::Create($ast.Extent.Text.Substring($finalBudgetStart, $reportStart - $finalBudgetStart))
 $cleanupBlocks = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.TryStatementAst] -and
     $null -ne $node.Finally -and $node.Finally.Extent.Text -match "Remove-OwnedCargoTarget" }, $true))
 if ($cleanupBlocks.Count -ne 1) { throw "Missing Cargo target cleanup block" }
@@ -166,6 +177,58 @@ try {
     $finalBytes = Get-CargoTargetBytes -TargetPath $target
     if ($finalBytes -ne ($initialBytes + 1)) { throw "Cargo target growth was not measured" }
     Assert-Rejected { Assert-CargoTargetBudget -Bytes $finalBytes -BudgetBytes $initialBytes }
+
+    $savedVerify = $env:CLAW_VERIFY
+    $savedCacheRoot = $env:CLAW_VERIFY_CACHE_ROOT
+    try {
+        $env:CLAW_VERIFY = ''
+        $script:MaxCargoTargetBytes = $initialBytes
+        $cargoTargetDir = $target
+        $repositoryRoot = $cacheRepository
+        $selectedStages = @('hygiene')
+        $LogDir = Join-Path $fixtureRoot 'final-budget-logs'
+        [IO.Directory]::CreateDirectory($LogDir) | Out-Null
+        $results = [Collections.Generic.List[object]]::new()
+        $previousResult = [pscustomobject]@{ Name='completed-product-check'; Status='Pass' }
+        $results.Add($previousResult)
+        . $finalBudgetBlock
+        if (-not $cargoTargetBudgetCheckFailed -or $finalCargoTargetBytes -ne $finalBytes -or
+            $results.Count -ne 2 -or $results[0] -ne $previousResult -or
+            $results[1].Status -ne 'Fail' -or -not $results[1].Required -or
+            $results[1].Category -ne 'Maintainability' -or $results[1].ExitCode -ne 1 -or
+            $results[1].Note -notmatch [regex]::Escape("$finalBytes logical bytes") -or
+            $results[1].LogSha256 -cne (Get-FileHash -LiteralPath $results[1].LogPath -Algorithm SHA256).Hash.ToLowerInvariant() -or
+            $results[1].LogBytes -ne (Get-Item -LiteralPath $results[1].LogPath).Length -or
+            [IO.File]::ReadAllText($sentinel) -cne 'preserve compiled dependencies') {
+            throw 'Final growth must retain earlier results, a required failure and the original cache'
+        }
+        $script:MaxCargoTargetBytes = $finalBytes
+        $results = [Collections.Generic.List[object]]::new()
+        . $finalBudgetBlock
+        if ($cargoTargetBudgetCheckFailed -or $results.Count -ne 0) {
+            throw 'An exact-boundary final cache must not produce a failed result'
+        }
+        $env:CLAW_VERIFY = '1'
+        $env:CLAW_VERIFY_CACHE_ROOT = $verificationCache
+        $originalCacheAssert = (Get-Command Assert-VerificationCacheBudget).ScriptBlock
+        try {
+            Set-Item Function:Assert-VerificationCacheBudget -Value {
+                param([string]$CacheRoot)
+                throw "Joint cache budget refusal: $CacheRoot"
+            }
+            . $finalBudgetBlock
+            if (-not $cargoTargetBudgetCheckFailed -or $results.Count -ne 1 -or
+                $results[0].Status -ne 'Fail' -or -not $results[0].Required -or
+                $results[0].Note -notmatch 'Joint cache budget refusal') {
+                throw 'Joint cache refusal must remain an explicit required failure'
+            }
+        } finally {
+            Set-Item Function:Assert-VerificationCacheBudget -Value $originalCacheAssert
+        }
+    } finally {
+        $env:CLAW_VERIFY = $savedVerify
+        $env:CLAW_VERIFY_CACHE_ROOT = $savedCacheRoot
+    }
     Assert-Rejected { Get-CargoTargetBytes -TargetPath (Join-Path $fixtureRoot "missing") }
     Assert-Rejected { Get-CargoTargetBytes -TargetPath $sentinel }
 
@@ -174,6 +237,7 @@ try {
     New-Item -ItemType $linkType -Path $link -Target $linkDestination | Out-Null
     Assert-Rejected { Get-CargoTargetBytes -TargetPath $target } "contains a reparse point"
     Assert-Rejected { Get-CargoTargetBytes -TargetPath $link } "non-reparse directory"
+    Assert-Rejected { . $finalBudgetBlock } "contains a reparse point"
     Remove-FixtureLink -Link $link -Destination $linkDestination -Fixture $fixtureRoot
 
     $script:EvidenceTempPaths = @()

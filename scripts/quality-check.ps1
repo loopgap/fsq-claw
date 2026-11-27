@@ -1900,11 +1900,38 @@ foreach ($step in $allSteps) {
 $cargoTargetBudgetCheckFailed = $true
 $null = Resolve-ExternalCargoTarget -RepositoryRoot $repositoryRoot -RequestedPath $cargoTargetDir
 $finalCargoTargetBytes = Get-CargoTargetBytes -TargetPath $cargoTargetDir
-Assert-CargoTargetBudget -Bytes $finalCargoTargetBytes -BudgetBytes $script:MaxCargoTargetBytes
+try {
+    Assert-CargoTargetBudget -Bytes $finalCargoTargetBytes -BudgetBytes $script:MaxCargoTargetBytes
     if ($env:CLAW_VERIFY -eq '1' -and $env:CLAW_VERIFY_CACHE_ROOT) {
         $null = Assert-VerificationCacheBudget -CacheRoot $env:CLAW_VERIFY_CACHE_ROOT
     }
-$cargoTargetBudgetCheckFailed = $false
+    $cargoTargetBudgetCheckFailed = $false
+} catch {
+    # Preserve completed gate results; a failed final measurement still blocks
+    # qualification and cleanup of the cache that produced the evidence.
+    $budgetFailure = $_.Exception.Message
+    $budgetStage = $selectedStages[-1]
+    $budgetLogPath = Join-Path $LogDir ("{0}-cargo-target-budget.log" -f $budgetStage)
+    [IO.File]::WriteAllText($budgetLogPath, $budgetFailure + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+    $results.Add([pscustomobject]@{
+        Stage = $budgetStage
+        Category = 'Maintainability'
+        Name = 'cargo-target-budget'
+        Command = 'Assert-CargoTargetBudget; Assert-VerificationCacheBudget (final validation)'
+        Required = $true
+        Status = 'Fail'
+        ExitCode = 1
+        DurationMs = $null
+        StartedUtc = $null
+        CompletedUtc = [DateTimeOffset]::UtcNow.ToString('o')
+        LogPath = $budgetLogPath
+        LogSha256 = (Get-FileHash -LiteralPath $budgetLogPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        LogBytes = (Get-Item -LiteralPath $budgetLogPath).Length
+        LogTruncated = $false
+        postRepository = $null
+        Note = "Internal validation, no subprocess executed. Final cache check failed: $budgetFailure"
+    })
+}
 
 # Reserve same-directory temporary evidence paths before the closing repository
 # probe. This keeps a caller-supplied, non-ignored managed ReportDir visible to
