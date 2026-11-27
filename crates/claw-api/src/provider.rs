@@ -1,9 +1,10 @@
 //! Provider trait for LLM backends
 
 use crate::error::Result;
-use crate::types::{ChatRequest, Response, StreamChunk};
+use crate::types::{ChatRequest, ContentPart, Message, Response, StreamChunk};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Trusted request limits and identity passed to a provider adapter.
@@ -293,6 +294,18 @@ pub trait Provider: Send + Sync {
         self.resource_identity()
     }
 
+    /// Select declarations from shared history for a deterministic request, without I/O.
+    /// `None` retains the bound catalog. The runtime intersects these names with
+    /// that catalog; this projection never grants tool permissions.
+    #[must_use]
+    fn tool_names_for_request(
+        &self,
+        _messages: &[Arc<Message>],
+        _input_parts: Option<&[ContentPart]>,
+    ) -> Option<Vec<String>> {
+        None
+    }
+
     /// Return the explicitly supported protocol feature set.
     ///
     /// The default is conservative so third-party providers cannot silently
@@ -405,6 +418,7 @@ mod tests {
             available: true,
         };
         assert_eq!(p.name(), "openai");
+        assert!(p.tool_names_for_request(&[], None).is_none());
     }
 
     #[test]

@@ -172,6 +172,14 @@ impl Provider for RetryingProvider {
         self.inner.capabilities()
     }
 
+    fn tool_names_for_request(
+        &self,
+        messages: &[Arc<claw_api::Message>],
+        input_parts: Option<&[claw_api::ContentPart]>,
+    ) -> Option<Vec<String>> {
+        self.inner.tool_names_for_request(messages, input_parts)
+    }
+
     fn diagnostics(&self) -> ProviderDiagnostics {
         ProviderDiagnostics {
             logical_calls: self.logical_calls.load(Ordering::Relaxed),

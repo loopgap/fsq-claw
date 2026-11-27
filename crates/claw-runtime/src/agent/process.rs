@@ -1468,15 +1468,15 @@ impl Agent {
         Ok((final_content, input.iteration))
     }
 
-    /// Inspect the same fixed costs used by request construction without provider I/O.
+    /// Inspect the full bound catalog before request-specific projection, without I/O.
     pub fn model_context_budget(&self) -> Result<ModelContextBudget, ClawError> {
-        self.fixed_model_input(true)
+        self.fixed_model_input(Some(self.cached_tool_defs.as_slice()))
             .map(|(budget, _messages)| budget)
     }
 
     fn fixed_model_input(
         &self,
-        include_tools: bool,
+        tools: Option<&[claw_api::ToolDefinition]>,
     ) -> Result<(ModelContextBudget, Vec<Message>), ClawError> {
         let context_window = self.context.token_budget();
         let capabilities = ModelCapabilities::for_runtime(
@@ -1490,11 +1490,7 @@ impl Agent {
             capabilities,
             self.config.enable_reflection,
             self.config.enable_kgr,
-            if include_tools {
-                self.cached_tool_defs.len()
-            } else {
-                0
-            },
+            tools.map_or(0, |definitions| definitions.len()),
         ) {
             messages.push(Message {
                 role: Role::System,
@@ -1505,8 +1501,8 @@ impl Agent {
             });
         }
         let system_tokens = TokenEstimator::estimate_messages(&messages);
-        let tool_schema_tokens = if include_tools {
-            serde_json::to_vec(self.cached_tool_defs.as_ref())
+        let tool_schema_tokens = if let Some(definitions) = tools {
+            serde_json::to_vec(definitions)
                 .map_err(|error| {
                     ClawError::Agent(format!("Cannot size tool definitions: {error}"))
                 })?
@@ -1604,7 +1600,23 @@ impl Agent {
         let media_tokens = input_parts
             .as_deref()
             .map_or(0, |parts| TokenEstimator::estimate_content_parts(parts));
-        let (fixed, mut messages) = self.fixed_model_input(include_tools)?;
+        let tools = include_tools.then(|| {
+            self.provider
+                .tool_names_for_request(history.as_ref(), input_parts.as_deref().map(Vec::as_slice))
+                .map_or_else(
+                    || Arc::clone(&self.cached_tool_defs),
+                    |names| {
+                        Arc::new(
+                            self.cached_tool_defs
+                                .iter()
+                                .filter(|definition| names.contains(&definition.function.name))
+                                .cloned()
+                                .collect(),
+                        )
+                    },
+                )
+        });
+        let (fixed, mut messages) = self.fixed_model_input(tools.as_deref().map(Vec::as_slice))?;
         let system_tokens = fixed.system_tokens;
         let tool_tokens = fixed.tool_schema_tokens;
         let headroom = fixed.headroom;
@@ -1715,7 +1727,7 @@ impl Agent {
                 .then_some(self.config.request_timeout.as_secs()),
             max_retries: Some(self.config.max_retries),
             max_tokens: Some(self.config.max_tokens),
-            tools: include_tools.then(|| Arc::clone(&self.cached_tool_defs)),
+            tools,
             stream: Some(false),
             input_parts,
         })

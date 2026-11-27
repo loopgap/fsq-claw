@@ -403,6 +403,14 @@ impl claw_api::Provider for OllamaOpenAiProvider {
         self.inner.capabilities()
     }
 
+    fn tool_names_for_request(
+        &self,
+        messages: &[std::sync::Arc<claw_api::Message>],
+        input_parts: Option<&[claw_api::ContentPart]>,
+    ) -> Option<Vec<String>> {
+        self.inner.tool_names_for_request(messages, input_parts)
+    }
+
     fn diagnostics(&self) -> claw_api::ProviderDiagnostics {
         self.inner.diagnostics()
     }

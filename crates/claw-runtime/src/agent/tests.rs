@@ -151,6 +151,53 @@ impl Provider for MockProvider {
     }
 }
 
+#[derive(Default)]
+struct RequestCatalogProvider {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Provider for RequestCatalogProvider {
+    fn name(&self) -> &'static str {
+        "request-catalog"
+    }
+
+    fn tool_names_for_request(
+        &self,
+        messages: &[Arc<Message>],
+        _input_parts: Option<&[claw_api::ContentPart]>,
+    ) -> Option<Vec<String>> {
+        claw_api::latest_user_message_index(messages)
+            .filter(|&index| messages[index].content.text_projection() == "microduck health")
+            .map(|_| vec!["test_tool".into(), "missing_tool".into()])
+    }
+
+    async fn is_available(&self) -> bool {
+        true
+    }
+
+    async fn chat(&self, request: &claw_api::ChatRequest) -> ClawResult<Response> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        MockProviderAlwaysToolCalls {}.chat(request).await
+    }
+
+    async fn stream_chat(
+        &self,
+        _request: &claw_api::ChatRequest,
+    ) -> ClawResult<Box<dyn futures::Stream<Item = ClawResult<claw_api::StreamChunk>> + Send + Unpin>>
+    {
+        Err(ClawError::Provider("not supported".into()))
+    }
+
+    async fn warmup(&self) -> ClawResult<()> {
+        Ok(())
+    }
+
+    async fn models(&self) -> ClawResult<Vec<String>> {
+        Ok(vec![])
+    }
+}
+
 struct NeverCalledProvider {
     calls: Arc<AtomicUsize>,
 }
@@ -2807,6 +2854,146 @@ fn build_request_reserves_output_tools_and_protocol_headroom() {
             .iter()
             .any(|message| message.content == "latest request".into())
     );
+}
+
+#[test]
+fn request_tool_catalog_uses_projected_costs_without_mutating_the_lease() {
+    let tools: Vec<Arc<dyn Tool>> = [
+        "test_tool",
+        "file_read",
+        "file_write",
+        "file_search",
+        "shell_exec",
+        "http_fetch",
+        "memory_search",
+        "memory_store",
+        "workspace_map",
+        "skill_run",
+        "robot_observe",
+        "robot_move",
+        "robot_stop",
+        "robot_calibrate",
+        "device_status",
+        "device_query",
+    ]
+    .into_iter()
+    .map(|name| {
+        Arc::new(MockTool {
+            name,
+            result: "unused".into(),
+        }) as Arc<dyn Tool>
+    })
+    .collect();
+    let config = AgentConfig {
+        max_context_tokens: 4096,
+        max_tokens: 2048,
+        enable_reflection: false,
+        enable_kgr: false,
+        embedded: true,
+        ..AgentConfig::default()
+    };
+    let user = Message {
+        role: claw_api::Role::User,
+        content: "microduck health".into(),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+    };
+    let mut original = Agent::new(Arc::new(MockProvider {}), tools.clone(), config.clone());
+    original.context.add_message(user.clone());
+    assert!(matches!(
+        original.build_request(),
+        Err(ClawError::Context(_))
+    ));
+
+    let provider = Arc::new(RequestCatalogProvider::default());
+    let budget = claw_api::TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+    let mut agent = Agent::new(provider.clone(), tools, config).with_task_budget(budget.clone());
+    agent.context.add_message(user);
+    let catalog = Arc::clone(&agent.cached_tool_defs);
+    let visible = Arc::clone(&agent.visible_tool_names);
+    let full_cost = agent.model_context_budget().unwrap();
+    assert!(full_cost.ensure_model_input_capacity().is_err());
+    let request = agent.build_request().unwrap();
+    let projected = request.tools.as_ref().unwrap();
+    assert_eq!(projected.len(), 1);
+    assert_eq!(projected[0].function.name, "test_tool");
+    assert_eq!(request.max_tokens, Some(2048));
+    let accounting = budget.agent_context_budget().unwrap().unwrap();
+    accounting.validate().unwrap();
+    assert_eq!(accounting.outcome, claw_api::ContextBudgetOutcome::Fits);
+    assert_eq!(
+        accounting.tool_schema_tokens,
+        serde_json::to_vec(projected.as_ref()).unwrap().len()
+            + super::process::TOOL_DEFINITION_PROTOCOL_OVERHEAD_TOKENS,
+    );
+    assert_eq!(
+        accounting.request_upper_bound,
+        crate::TokenEstimator::estimate_messages(&request.messages)
+            + accounting.tool_schema_tokens
+            + accounting.output_reserve
+            + accounting.headroom,
+    );
+    assert!(accounting.request_upper_bound <= 4096);
+    assert!(accounting.tool_schema_tokens < full_cost.tool_schema_tokens);
+
+    agent.context.add_message(Message {
+        role: claw_api::Role::User,
+        content: "ordinary goal".into(),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+    });
+    assert!(matches!(agent.build_request(), Err(ClawError::Context(_))));
+    assert_eq!(
+        budget
+            .agent_context_budget()
+            .unwrap()
+            .unwrap()
+            .tool_schema_tokens,
+        full_cost.tool_schema_tokens,
+    );
+    assert!(Arc::ptr_eq(&catalog, &agent.cached_tool_defs));
+    assert!(Arc::ptr_eq(&visible, &agent.visible_tool_names));
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(budget.snapshot().usage.provider_calls, 0);
+}
+
+#[tokio::test]
+async fn request_tool_catalog_cannot_restore_disabled_or_missing_tools() {
+    let provider = Arc::new(RequestCatalogProvider::default());
+    let mut profile = crate::AgentToolProfile::all();
+    profile.disabled_tools.insert("test_tool".into());
+    let mut agent = Agent::new(
+        provider.clone(),
+        vec![
+            Arc::new(MockTool {
+                name: "test_tool",
+                result: "must not execute".into(),
+            }),
+            Arc::new(MockTool {
+                name: "other_tool",
+                result: "unused".into(),
+            }),
+        ],
+        AgentConfig::default(),
+    )
+    .with_tool_profile(profile.clone())
+    .unwrap();
+    agent.context.add_message(Message {
+        role: claw_api::Role::User,
+        content: "microduck health".into(),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+    });
+    assert!(agent.build_request().unwrap().tools.unwrap().is_empty());
+    assert_eq!(agent.tool_profile(), &profile);
+    assert!(!agent.visible_tool_names.contains("test_tool"));
+    assert!(!agent.visible_tool_names.contains("missing_tool"));
+    let error = agent.process("microduck health").await.unwrap_err();
+    assert!(matches!(error, ClawError::PermissionDenied(_)));
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]

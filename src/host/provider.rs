@@ -54,11 +54,24 @@ impl Provider for HostProvider {
     }
 
     fn resource_identity_for(&self, request: &ChatRequest) -> String {
-        if self.0.is_none() || is_inspection_turn(request) {
+        if self.0.is_none()
+            || is_inspection_turn(
+                &request.messages,
+                request.input_parts.as_deref().map(Vec::as_slice),
+            )
+        {
             "provider:local-inspection".into()
         } else {
             self.resource_identity()
         }
+    }
+
+    fn tool_names_for_request(
+        &self,
+        messages: &[Arc<claw_api::Message>],
+        input_parts: Option<&[claw_api::ContentPart]>,
+    ) -> Option<Vec<String>> {
+        is_inspection_turn(messages, input_parts).then(|| vec![HEALTH_TOOL.to_string()])
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -81,7 +94,10 @@ impl Provider for HostProvider {
     }
 
     async fn chat(&self, request: &ChatRequest) -> claw_api::Result<Response> {
-        if is_inspection_turn(request) {
+        if is_inspection_turn(
+            &request.messages,
+            request.input_parts.as_deref().map(Vec::as_slice),
+        ) {
             return inspect(request);
         }
         match &self.0 {
@@ -100,7 +116,11 @@ impl Provider for HostProvider {
         request: &ChatRequest,
         context: &ProviderRequestContext,
     ) -> claw_api::Result<Response> {
-        if is_inspection_turn(request) || self.0.is_none() {
+        if is_inspection_turn(
+            &request.messages,
+            request.input_parts.as_deref().map(Vec::as_slice),
+        ) || self.0.is_none()
+        {
             if std::time::Instant::now() >= context.deadline {
                 return Err(ClawError::Provider("巡检请求已超过期限".into()));
             }
@@ -193,24 +213,39 @@ impl Provider for HostProvider {
     }
 }
 
-fn is_inspection_turn(request: &ChatRequest) -> bool {
-    if request.messages.iter().any(|message| matches!(&message.content, claw_api::MessageContent::User { parts, .. } if parts.iter().any(|part|matches!(part,claw_api::ContentPart::ImageUrl { .. } | claw_api::ContentPart::ImageBase64 { .. } | claw_api::ContentPart::ImageRef { .. })))) {
+fn is_inspection_turn<M: AsRef<claw_api::Message>>(
+    messages: &[M],
+    input_parts: Option<&[claw_api::ContentPart]>,
+) -> bool {
+    if messages.iter().any(|message| matches!(&message.as_ref().content, claw_api::MessageContent::User { parts, .. } if parts.iter().any(|part|matches!(part,claw_api::ContentPart::ImageUrl { .. } | claw_api::ContentPart::ImageBase64 { .. } | claw_api::ContentPart::ImageRef { .. })))) {
         return false;
     }
-    if request.input_parts.as_ref().is_some_and(|parts| parts.iter().any(|part| matches!(part, claw_api::ContentPart::ImageUrl { .. } | claw_api::ContentPart::ImageBase64 { .. })))
-        || request.messages.iter().any(|message| matches!(&message.content, claw_api::MessageContent::Tool(output) if output.content.iter().any(|content| matches!(content, claw_api::ToolContent::Binary { .. } | claw_api::ToolContent::Media { .. }))))
+    if input_parts.is_some_and(|parts| parts.iter().any(|part| matches!(part, claw_api::ContentPart::ImageUrl { .. } | claw_api::ContentPart::ImageBase64 { .. } | claw_api::ContentPart::ImageRef { .. })))
+        || messages.iter().any(|message| matches!(&message.as_ref().content, claw_api::MessageContent::Tool(output) if output.content.iter().any(|content| matches!(content, claw_api::ToolContent::Binary { .. } | claw_api::ToolContent::Media { .. }))))
     {
         return false;
     }
-    let Some((latest, earlier)) = request.messages.split_last() else {
+    let Some(user) = claw_api::latest_user_message_index(messages)
+        .and_then(|index| messages.get(index))
+        .map(AsRef::as_ref)
+    else {
         return false;
     };
+    if !matches!(&user.content, claw_api::MessageContent::Text(text) if text.trim() == HEALTH_COMMAND)
+    {
+        return false;
+    }
+    let Some((latest, earlier)) = messages.split_last() else {
+        return false;
+    };
+    let latest = latest.as_ref();
     if latest.role == Role::User {
         return matches!(&latest.content, claw_api::MessageContent::Text(text) if text.trim() == HEALTH_COMMAND);
     }
     latest.role == Role::Tool
         && latest.tool_call_id.as_ref().is_some_and(|id| {
             earlier.iter().rev().any(|message| {
+                let message = message.as_ref();
                 message.role == Role::Assistant
                     && message.tool_calls.as_ref().is_some_and(|calls| {
                         calls
@@ -404,6 +439,11 @@ fn provider_error(error: impl std::fmt::Display) -> ClawError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn catalog_for_request(provider: &dyn Provider, request: &ChatRequest) -> Option<Vec<String>> {
+        let history: Vec<_> = request.messages.iter().cloned().map(Arc::new).collect();
+        provider.tool_names_for_request(&history, request.input_parts.as_deref().map(Vec::as_slice))
+    }
 
     async fn socket_facade(
         root: &Path,
@@ -797,13 +837,55 @@ mod tests {
             "model":"vision", "messages":[{"role":"User","content":"microduck health"}],
         }))
         .unwrap();
-        assert!(is_inspection_turn(&request));
-        request.input_parts = Some(Arc::new(vec![claw_api::ContentPart::ImageBase64 {
-            media_type: "image/png".into(),
-            data: "AQI=".into(),
-            detail: Some(claw_api::ImageDetail::Low),
-        }]));
-        assert!(!is_inspection_turn(&request));
+        assert_eq!(
+            catalog_for_request(&gateway, &request),
+            Some(vec![HEALTH_TOOL.into()]),
+        );
+        for part in [
+            claw_api::ContentPart::ImageBase64 {
+                media_type: "image/png".into(),
+                data: "AQI=".into(),
+                detail: Some(claw_api::ImageDetail::Low),
+            },
+            claw_api::ContentPart::ImageUrl {
+                url: "https://example.invalid/observation.png".into(),
+                detail: None,
+            },
+            claw_api::ContentPart::ImageRef {
+                reference: claw_api::media::MediaRef {
+                    id: "original-media".into(),
+                    mime_type: "image/png".into(),
+                    length: 2,
+                    sha256: "0".repeat(64),
+                },
+                original_sha256: "1".repeat(64),
+                request_sha256: "2".repeat(64),
+                detail: Some(claw_api::ImageDetail::Low),
+            },
+        ] {
+            request.input_parts = Some(Arc::new(vec![part]));
+            assert!(catalog_for_request(&gateway, &request).is_none());
+            assert_eq!(
+                gateway.resource_identity_for(&request),
+                gateway.resource_identity()
+            );
+        }
+        request.input_parts = None;
+        request.messages.push(claw_api::Message {
+            role: Role::Tool,
+            content: claw_api::ToolOutput {
+                content: vec![claw_api::ToolContent::Binary {
+                    mime_type: "image/png".into(),
+                    data: vec![1, 2],
+                }],
+                is_error: false,
+            }
+            .into(),
+            name: None,
+            tool_call_id: Some("observation-call".into()),
+            tool_calls: None,
+        });
+        assert!(catalog_for_request(&gateway, &request).is_none());
         assert_eq!(
             gateway.resource_identity_for(&request),
             gateway.resource_identity()
@@ -816,6 +898,89 @@ mod tests {
         assert_eq!(model_timeout(Some(1)).unwrap(), Duration::from_secs(1));
         assert_eq!(model_timeout(Some(31)).unwrap(), MODEL_TIMEOUT);
         assert_eq!(model_timeout(None).unwrap(), MODEL_TIMEOUT);
+    }
+
+    #[test]
+    fn local_inspection_catalog_requires_original_user_and_matching_call() {
+        let provider = HostProvider(None);
+        let mut request: ChatRequest = serde_json::from_value(serde_json::json!({
+            "model":"local",
+            "messages":[{"role":"User","content":"microduck health"}],
+            "tools":[{"type":"function","function":{"name":"microduck_health","description":"","parameters":{}}}]
+        })).unwrap();
+        assert_eq!(
+            catalog_for_request(&provider, &request),
+            Some(vec![HEALTH_TOOL.into()]),
+        );
+        let response = inspect(&request).unwrap();
+        let calls = response.tool_calls.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, HEALTH_TOOL);
+        let call_id = calls[0].id.clone();
+        request.messages.push(claw_api::Message {
+            role: Role::Assistant,
+            content: "".into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Some(calls),
+        });
+        request.messages.push(claw_api::Message {
+            role: Role::Tool,
+            content: claw_api::ToolOutput::text("daemon health facts").into(),
+            name: None,
+            tool_call_id: Some(call_id),
+            tool_calls: None,
+        });
+        assert_eq!(
+            catalog_for_request(&provider, &request),
+            Some(vec![HEALTH_TOOL.into()]),
+        );
+        assert_eq!(
+            inspect(&request).unwrap().content.as_deref(),
+            Some("daemon health facts")
+        );
+        request.messages.last_mut().unwrap().tool_call_id = Some("unmatched-call".into());
+        assert!(catalog_for_request(&provider, &request).is_none());
+        assert!(inspect(&request).is_err());
+    }
+
+    #[tokio::test]
+    async fn local_inspection_result_of_an_ordinary_goal_reaches_model_socket() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("model.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let provider = selected(Some(&socket));
+        let request: ChatRequest = serde_json::from_value(serde_json::json!({
+            "model":"online",
+            "messages":[
+                {"role":"User","content":"ordinary request health-result"},
+                {"role":"Assistant","content":"","tool_calls":[{"id":"health-call","function":{"name":"microduck_health","arguments":"{}"}}]},
+                {"role":"Tool","content":"daemon health facts","tool_call_id":"health-call"}
+            ],
+            "tools":[{"type":"function","function":{"name":"microduck_health","description":"","parameters":{}}}]
+        })).unwrap();
+        assert!(catalog_for_request(provider.as_ref(), &request).is_none());
+        assert_eq!(
+            provider.resource_identity_for(&request),
+            provider.resource_identity()
+        );
+        let context = ProviderRequestContext {
+            call_id: "model-call".into(),
+            trace_id: "model-trace".into(),
+            deadline: std::time::Instant::now() + Duration::from_secs(5),
+            deadline_utc: chrono::Utc::now(),
+            max_request_bytes: 4096,
+            max_response_bytes: 4096,
+        };
+        let pending =
+            tokio::spawn(async move { provider.chat_with_context(&request, &context).await });
+        let stream = model_call(&listener, "health-result").await;
+        reply_model(stream, "model evaluates the health result").await;
+        let response = pending.await.unwrap().unwrap();
+        assert_eq!(
+            response.content.as_deref(),
+            Some("model evaluates the health result")
+        );
     }
 
     #[tokio::test]
