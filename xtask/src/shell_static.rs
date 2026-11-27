@@ -620,7 +620,7 @@ fn run_shellcheck_block(
 ///    coreutils（dirname/mktemp/truncate/wc），而门禁环境 PATH 可能只登记了
 ///    `Git\cmd`（有 git.exe、无 bash.exe/coreutils），甚至完全没有 Git 目录；
 ///    前置而非替换，python3 等仍从继承 PATH 解析。
-/// 2. CLAW_PROBE_BIN 指向 $CARGO_TARGET_DIR/debug/claw（容器化门禁产物目录，
+/// 2. CLAW_PROBE_BIN 指向 $CARGO_TARGET_DIR/debug/claw（Windows 为 claw.exe），
 ///    health-probe.sh :299 的第一查找序）——容器内 $REPO_ROOT/target 是宿主
 ///    产物挂载（Windows 构建），Linux 版 claw 只在 /target；不注入时 storage_
 ///    ledger / wal_db_sizes 用例如实退出 2（unavailable），注入后执行真实探测。
@@ -635,12 +635,11 @@ fn selftest_bash_spec(bash_program: &str, script_path: &str, bash: &Path) -> Com
         );
     }
     if let Some(target_root) = std::env::var_os("CARGO_TARGET_DIR") {
-        let container_claw = PathBuf::from(target_root).join("debug").join("claw");
-        if container_claw.is_file() {
-            spec = spec.env(
-                "CLAW_PROBE_BIN",
-                container_claw.to_string_lossy().into_owned(),
-            );
+        let claw = PathBuf::from(target_root)
+            .join("debug")
+            .join(format!("claw{}", std::env::consts::EXE_SUFFIX));
+        if claw.is_file() {
+            spec = spec.env("CLAW_PROBE_BIN", forward_slash(&claw));
         }
     }
     spec
