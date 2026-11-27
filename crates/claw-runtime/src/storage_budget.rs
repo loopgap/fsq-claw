@@ -353,10 +353,18 @@ impl StorageBudget {
         tokio::task::spawn_blocking(move || {
             let _guard = budget.lock()?;
             let mut ledger = budget.read_current_ledger()?;
+            let pending_before = ledger.pending_main_growth.clone();
+            let baseline_before = ledger.main_growth_baseline.clone();
             let actual = budget.realize_main_growth(&mut ledger)?;
             let (usage, active) = ledger_usage(actual, &ledger)?;
             budget.check_capacity(actual, usage, usage, active, &[])?;
-            budget.write_ledger(&ledger)
+            if ledger.pending_main_growth != pending_before
+                || ledger.main_growth_baseline != baseline_before
+            {
+                budget.write_ledger(&ledger)
+            } else {
+                Ok(())
+            }
         })
         .await
         .map_err(|error| ClawError::Io(format!("checkpoint accounting worker failed: {error}")))?
@@ -2629,6 +2637,83 @@ mod tests {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => panic!("cannot inspect ledger preimage: {error}"),
         }
+    }
+
+    #[tokio::test]
+    async fn unchanged_checkpoint_accounting_does_not_republish_ledger() {
+        for pending_growth in [0, 4096] {
+            let (_directory, budget, _) = fixture();
+            budget.reserve_sync(&fused_memory_demands(), None).unwrap();
+            if pending_growth != 0 {
+                fs::write(append_suffix(&budget.layout.graph, "-wal"), [0; 8192]).unwrap();
+                let mut ledger = budget.read_current_ledger().unwrap();
+                ledger
+                    .pending_main_growth
+                    .insert("graph".into(), pending_growth);
+                ledger.main_growth_baseline.insert("graph".into(), 0);
+                budget.write_ledger(&ledger).unwrap();
+            }
+            let path = budget.layout.root.join(".claw-storage-ledger.json");
+            let probe = budget.layout.root.join("ledger-identity-probe.json");
+            let mut original = fs::read(&path).unwrap();
+            // A hard link detects replacement without relying on timestamp precision.
+            fs::hard_link(&path, &probe).unwrap();
+
+            budget.reconcile_checkpoint_capacity().await.unwrap();
+
+            assert_eq!(fs::read(&path).unwrap(), original);
+            original.push(b'\n');
+            fs::write(&probe, &original).unwrap();
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                original,
+                "unchanged checkpoint accounting replaced the ledger file"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_accounting_persists_main_growth_and_wal_reduction() {
+        let (_directory, budget, _) = fixture();
+        let wal = append_suffix(&budget.layout.graph, "-wal");
+        fs::write(&wal, [0; 8192]).unwrap();
+        let mut ledger = budget.read_current_ledger().unwrap();
+        ledger.pending_main_growth.insert("graph".into(), 4096);
+        ledger.main_growth_baseline.insert("graph".into(), 0);
+        budget.write_ledger(&ledger).unwrap();
+
+        fs::write(&budget.layout.graph, [0; 1024]).unwrap();
+        budget.reconcile_checkpoint_capacity().await.unwrap();
+        let ledger = budget.read_current_ledger().unwrap();
+        assert_eq!(ledger.pending_main_growth.get("graph"), Some(&3072));
+        assert_eq!(ledger.main_growth_baseline.get("graph"), Some(&1024));
+
+        fs::write(&wal, [0; 2048]).unwrap();
+        budget.reconcile_checkpoint_capacity().await.unwrap();
+        let ledger = budget.read_current_ledger().unwrap();
+        assert_eq!(ledger.pending_main_growth.get("graph"), Some(&2048));
+        assert_eq!(ledger.main_growth_baseline.get("graph"), Some(&1024));
+
+        fs::write(&wal, []).unwrap();
+        budget.reconcile_checkpoint_capacity().await.unwrap();
+        let ledger = budget.read_current_ledger().unwrap();
+        assert!(ledger.pending_main_growth.is_empty());
+        assert!(ledger.main_growth_baseline.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unchanged_checkpoint_accounting_still_rejects_capacity_overflow() {
+        let (_directory, budget, memory) = fixture();
+        budget.reserve_sync(&fused_memory_demands(), None).unwrap();
+        let path = budget.layout.root.join(".claw-storage-ledger.json");
+        let original = fs::read(&path).unwrap();
+        let oversized = usize::try_from(limits().memory_db_bytes + 1).unwrap();
+        fs::write(&memory, vec![0; oversized]).unwrap();
+
+        let error = budget.reconcile_checkpoint_capacity().await.unwrap_err();
+
+        assert!(matches!(error, ClawError::ResourceLimit(_)), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[tokio::test]

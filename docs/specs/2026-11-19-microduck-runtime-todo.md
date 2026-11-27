@@ -10,11 +10,13 @@
 
 ## 当前收口状态（2026-11-28）
 
+本批在 `ec023af` 前像上消除 `StorageBudget::reconcile_checkpoint_capacity` 的无状态变化账本发布。真实文件替换红测已复现；修复后 Windows 原存储/检查点/图写取消与回执合批 70 项、原存储集成 6 项全部通过，严格 runtime Clippy、全库 fmt 和两平台框架自检通过。第一次合批的 69 通过/1 个新夹具初始化失败保留，修正夹具后同批复验，不计入最终覆盖。来源统一登记为 `release-gate-targeted-20261127.json` 的 `checkpoint_accounting_20261128`。Linux Rust 后验、原一秒准备根因、COMMIT/结算故障窗口和完整门仍开放；下面的 r6 包/RSS 是本次 Rust 修改前的历史证据，不能代替新候选资源验收。
+
 缓存末次容量拒绝现在进入原完整失败报告，保留此前各阶段结果、必需 Fail、真实错误日志及哈希；8 GiB 上限、启动前检查、所有权/链接拒绝和失败缓存保护不变。修复已本地提交为 `c57841c5bf3a99fdbd4ced9add895209b96bea19`，Windows 原目标及解析器自检通过，Linux 原目标通过，剩余两份框架自检在补齐 Unix 专用治理脚本输入后通过；首次归档漏依赖的失败保留。框架自检不计入产品覆盖，详见[统一收口证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/release-gate-targeted-20261127.json)的 `final_cache_report_20261128`。
 
 原 Linux `check-test-execution.ps1 -Group all` 在 `11cd2a2` 的固定输入上退出 0，包含实际 runtime 库、并发、执行恢复、存储、robot_brain 与宿主目标；不把重叠归属和子进程累加。其后的首份原八轮急停复测退出 101：第 3 轮一秒准备结束时只进入三个普通工具，第四请求已受理，保存的节点为 `authorize_tool`、动作尚未 Prepared、预算未耗尽；该轮停止尚未提交。后两份样本未运行，原现场及日志哈希保留。这个持久节点也可能覆盖下一阶段尚未提交的准备写入，不能直接判定为许可等待或停止饥饿。一次复用原测试程序的 fsync 诊断八轮通过，普通准备为 453–529 ms、许可泄漏为零，测得 2,822 次账本文件同步及 2,828 次 runtime 目录同步；未证明逐次配对，未修改 Rust、未编译、缓存只读。诊断未复现原失败，耗时不进入性能对比；首次驱动参数拒绝发生在产品调用前并保留。继续沿原共享持久写入链定位；旧 r42/native/D15 及完整门保持未关闭。
 
-当前发布测量已更新到 `a7d35310c8c6451e6b8aae65ca6198726f7737f7` 的图写诊断输入：AArch64 宿主 6,579,440 B，x86_64 linux-embedded 宿主 8,043,720 B；双架构依赖、RUNPATH、私有 SQLite 加载和 CLI 对拍均通过。AArch64 仍超过适用 5 MiB 守卫，x86 包不代替 minimal 门。原生 Linux x86 纯文字/固定技能的 RSS 峰值为 13,164,544 B（12.55 MiB）、10 线程，一次预热后三次中位墙钟分别为 476.993/421.782 ms；实测配置为 context_window=4096、max_tokens=2048、max_concurrent_runs=2，无 model socket。视觉、八并发、恢复、512 token 可用性与长稳证据仍待补。原 Windows 完整门退出 1、39 Pass/2 Fail/39 NotRun 及末次缓存超额中止均保留；缓存报告修复不将旧门转为通过。其他所有者暂存删除和未跟踪 `deploy/` 保持，容量、完整门、原生 GUI、真机/HIL/长稳与 VHDX 压缩仍独立验收；媒体 GC 继续暂缓，整体为 **UNVERIFIED**。
+本次 Rust 修改前的最近发布测量绑定 `a7d35310c8c6451e6b8aae65ca6198726f7737f7` 的图写诊断输入：AArch64 宿主 6,579,440 B，x86_64 linux-embedded 宿主 8,043,720 B；双架构依赖、RUNPATH、私有 SQLite 加载和 CLI 对拍均通过。AArch64 仍超过适用 5 MiB 守卫，x86 包不代替 minimal 门。原生 Linux x86 纯文字/固定技能的 RSS 峰值为 13,164,544 B（12.55 MiB）、10 线程，一次预热后三次中位墙钟分别为 476.993/421.782 ms；实测配置为 context_window=4096、max_tokens=2048、max_concurrent_runs=2，无 model socket。视觉、八并发、恢复、512 token 可用性与长稳证据仍待补。原 Windows 完整门退出 1、39 Pass/2 Fail/39 NotRun 及末次缓存超额中止均保留；缓存报告修复不将旧门转为通过。其他所有者暂存删除和未跟踪 `deploy/` 保持，容量、完整门、原生 GUI、真机/HIL/长稳与 VHDX 压缩仍独立验收；媒体 GC 继续暂缓，整体为 **UNVERIFIED**。
 
 本轮已分批提交 embedded 依赖体积优化（`d669616`）、Linux 失败夹具自检（`8d6dec5`）、离线巡检工具目录裁剪（`48974cb`）和启动恢复探测收尾（`b00074e`）。原并行宿主的启动失败已取得真实回复并定位：记忆布局探测遇到 SQLite 损坏时提前返回，后台连接仍持有共享生命周期锁，导致配对恢复误报维护忙。原反例在 Windows/Linux 均测得锁引用为 2；修复后只读探测返回前实际关闭连接，原损坏字节保持，原三项宿主目标及 Linux embedded profile 的 123 项均退出 0。两平台服务、备份、恢复集成、框架自检和严格 Clippy 通过；针对性用例与整组存在重叠，不累加覆盖。当前本任务源码范围已提交，他人暂存删除及未跟踪 `deploy/` 保持；整体工作树及发布资格仍为 UNVERIFIED。[本轮统一记录](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/release-gate-targeted-20261127.json)保留原失败、输入和后验，当前产物/RSS及完整门继续验收。
 
@@ -193,6 +195,8 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 - [x] 原失败读数与计费点核对：852/857/885 ms 后第四轮 1,001 ms 未准备齐，停止未提交；之后第四请求 `tool_calls=1`、`active_work=1`、旧 AuthorizeTool/空 phase。当前计费点在许可取得后，因此诊断读取时许可已获得；顺序读取不能反推期限瞬间或排除更早等待。
 - [x] 原图运行接通有界阶段观测：操作/图锁等待、预约、SQLite 连接/BEGIN/写入/COMMIT/回滚和 WAL 结算复用原任务生命周期，保留 owner/run/action/sequence 和单调耗时。两平台原五项回归及严格 Clippy 通过；诊断不申请新许可、不写入、不调用 provider/tool，迟到 generation、空页、截断及真实工作沉降均有断言。`finished` 不作为提交成功判据。
 - [ ] 账本内部 mutex、OS 锁、序列化、同步、rename 与目录同步继续按原上下文细分。原 r6 日志的 32 个成功诊断样本含 128 个完整写作用域，图写锁等待中位 5 µs、预约 15,127 µs、COMMIT 5,290 µs、WAL 结算 9,226.5 µs；这是原日志分析，没有新增产品执行。预约还含 checkpoint 校验与编码，不能等同于账本 I/O；缺失的失败窗口和本地 mutex 无期限等待仍需验证。
+- [x] 无状态对账的实际重复发布已复现并最小修复：原锁内仍读取和核对容量，只有 `pending_main_growth` 或 `main_growth_baseline` 改变才持久发布。新增真实文件身份、主库增长/WAL 减少、超额拒绝三项回归，接入原 required 清单和缺名自检；Windows 原库、存储集成与 Clippy 已通过，没有增加测试 hook、依赖、额度或格式。
+- [ ] 在原生 Linux 后端对同候选复验新增回归、原取消/回执/压力与停止，再核对实际发布次数和失败窗口。当前 Windows 通过不关闭原 Linux 一秒准备问题；r6 包和 RSS 按历史输入保留，新 Rust 候选的发布与资源验收另行登记。
 - [ ] 复用原预约、账本发布后与真实 VFS 写入屏障，补足图写锁、COMMIT 和回执结算的确定性窗口；先证明故障发生，失败后解除屏障、abort/join 并保存首错。
 - [ ] 在 CodeGraph 核对的共享责任点修复真实主因；红测转绿后验证全部调用者。调整临界区、合并转换或调度前分别证明容量、owner、durable-before-I/O 与恢复不变量，不直接放宽期限或额度。
 - [ ] 覆盖预约前失败、同步/rename 失败、授权后取消、SQLite 阻塞/提交未知、回执失败、Prepared/发送强杀；重开保留原身份，未决零自动重发。

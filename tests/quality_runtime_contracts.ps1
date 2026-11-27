@@ -369,6 +369,9 @@ try {
     Write-Output "Completion and storage parser self-checks passed; $missingCaseCount missing-case negatives; product tests=0."
 
     $walWriteCases = @(
+        'storage_budget::tests::unchanged_checkpoint_accounting_does_not_republish_ledger',
+        'storage_budget::tests::checkpoint_accounting_persists_main_growth_and_wal_reduction',
+        'storage_budget::tests::unchanged_checkpoint_accounting_still_rejects_capacity_overflow',
         'storage_budget::tests::fused_wal_independent_handoff_is_durable_and_single_use',
         'storage_budget::tests::fused_wal_initial_and_request_writes_keep_owner_and_future_tail',
         'storage_budget::tests::fused_wal_replenishment_does_not_recreate_retired_requests',
