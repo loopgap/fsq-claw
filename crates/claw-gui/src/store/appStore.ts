@@ -1054,11 +1054,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const proposal = await invoke<GovernanceProposal>("review_governance_change", {
         proposalId,
-        // 语义说明：`reviewerId` 记录的是**审批角色**，不是个人身份。
-        // 这条链只在治理面板的人工点击（DebugPanel onReview）后发生。
-        // 服务端目前不校验 reviewer != requester，因此这里的 ledger 记录
-        // 不构成职责分离证明；真正的门禁是"提案必须由人在面板上决定"。
-        // 待主代理同步 docs/STATUS.md 的对应表述。
+        // reviewerId names an operator role, not a verified personal identity.
+        // Review requires an explicit human action; proposing or applying never approves.
         reviewerId,
         decision,
       });

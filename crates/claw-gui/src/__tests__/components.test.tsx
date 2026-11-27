@@ -4,10 +4,24 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useAppStore, type ContextState, type WorktreeState } from "@/store/appStore";
+import { useAppStore, type ContextState, type GovernanceProposal, type WorktreeState } from "@/store/appStore";
 import { workspacePathLabel } from "@/components/workspace/WorkspacePath";
-import type { MemorySearchResult } from "@/types/api";
+import type { AgentToolProfile, MemorySearchResult } from "@/types/api";
 import App from "@/App";
+
+const governanceActions = {
+  loadGovernanceProposals: useAppStore.getState().loadGovernanceProposals,
+  reviewGovernanceChange: useAppStore.getState().reviewGovernanceChange,
+};
+
+function toolProfileProposal(): GovernanceProposal {
+  return {
+    proposal_id: "proposal-1", domain: "permission", target: "agent:agent-1/tool-profile",
+    summary: "Change the visible tools for new runs", before_fingerprint: "sha256:before",
+    after_fingerprint: "sha256:after", requested_by: "desktop-agent-tools", status: "proposed",
+    reviewer_id: null, audit_reference: null, created_at: "2026-11-27T00:00:00Z", decided_at: null, applied_at: null,
+  };
+}
 
 /**
  * Explicit context fixture. The store ships no fabricated default context, so
@@ -65,6 +79,10 @@ describe("Components", () => {
       return {};
     });
     useAppStore.setState({
+      ...governanceActions,
+      governanceProposals: [],
+      governanceStatus: "empty",
+      governanceError: null,
       activePanel: "chat",
       isDarkMode: true,
       sidebarCollapsed: false,
@@ -3736,6 +3754,11 @@ describe("Components", () => {
     let resolvePropose!: (value: { proposal_id: string }) => void;
     const pendingPropose = new Promise<{ proposal_id: string }>((resolve) => { resolvePropose = resolve; });
     let proposeArgs: { profile: typeof profile } | undefined;
+    let proposal = toolProfileProposal();
+    let resolveApply!: (value: AgentToolProfile) => void;
+    const pendingApply = new Promise<AgentToolProfile>((resolve) => { resolveApply = resolve; });
+    const secondProfile: AgentToolProfile = { id: "profile-2", enabled_tools: ["read"], disabled_tools: [], plugins: {} };
+    let appliedProfile: AgentToolProfile | undefined;
     useAppStore.setState({
       agentsStatus: "ready",
       agentsError: null,
@@ -3759,10 +3782,23 @@ describe("Components", () => {
     vi.mocked(confirm).mockResolvedValue(true);
     vi.mocked(invoke).mockImplementation(async (command, args) => {
       if (command === "list_tools") return catalog;
-      if (command === "get_agent_tool_profile") return profile;
+      if (command === "get_agent_tool_profile") {
+        return (args as { agentId: string }).agentId === "agent-2" ? secondProfile : appliedProfile ?? profile;
+      }
       if (command === "propose_agent_tool_profile") {
         proposeArgs = args as typeof proposeArgs;
         return pendingPropose;
+      }
+      if (command === "list_governance_proposals") return [proposal];
+      if (command === "review_governance_change") {
+        proposal = { ...proposal, status: "approved", reviewer_id: "desktop-operator", decided_at: now };
+        return proposal;
+      }
+      if (command === "apply_agent_tool_profile") {
+        appliedProfile = (args as { profile: AgentToolProfile }).profile;
+        await pendingApply;
+        proposal = { ...proposal, status: "applied", applied_at: now };
+        return appliedProfile;
       }
       return {};
     });
@@ -3792,6 +3828,30 @@ describe("Components", () => {
     await waitFor(() => expect(screen.getByText("Autonomous changes remain proposals until an operator approves them.")).toBeInTheDocument());
     expect(screen.queryByText("Tool profile saved for new runs")).not.toBeInTheDocument();
     expect(checkboxes[1]).toBeEnabled();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Apply approved tool profile" }));
+    await waitFor(() => expect(appliedProfile).toBeDefined());
+    expect(checkboxes[1]).toBeDisabled();
+    act(() => {
+      const firstAgent = useAppStore.getState().agents[0];
+      useAppStore.setState({ agents: [firstAgent, { ...firstAgent, id: "agent-2", name: "Executor" }] });
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Executor/ }));
+    await waitFor(() => expect(screen.getAllByRole("checkbox")[0]).not.toBeChecked());
+    expect(screen.getAllByRole("checkbox")[1]).toBeChecked();
+    await act(async () => {
+      resolveApply(appliedProfile!);
+      await pendingApply;
+    });
+    await waitFor(() => expect(useAppStore.getState().governanceProposals[0]?.status).toBe("applied"));
+    expect(invoke).toHaveBeenCalledWith("apply_agent_tool_profile", {
+      proposalId: "proposal-1", agentId: "agent-1", profile: proposeArgs?.profile,
+    });
+    expect(screen.queryByText("Tool profile saved for new runs")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Apply approved tool profile" })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("checkbox")[0]).not.toBeChecked();
+    expect(screen.getAllByRole("checkbox")[1]).toBeChecked();
   });
 
   it("never approves its own tool profile proposal", async () => {
@@ -3801,7 +3861,11 @@ describe("Components", () => {
       { name: "bash", description: "Run commands", category: "system", parameters: { type: "object" }, requiresConfirmation: true },
       { name: "read", description: "Read files", category: "filesystem", parameters: { type: "object" }, requiresConfirmation: false },
     ];
-    const profile = { id: "profile-1", enabled_tools: ["bash"], disabled_tools: [], plugins: {} };
+    const profile: AgentToolProfile = { id: "profile-1", enabled_tools: ["bash"], disabled_tools: ["bash"], plugins: {} };
+    let durableProfile = profile;
+    let proposedProfile: AgentToolProfile | undefined;
+    let proposal = toolProfileProposal();
+    const applyArguments: unknown[] = [];
     useAppStore.setState({
       agentsStatus: "ready",
       agentsError: null,
@@ -3824,17 +3888,34 @@ describe("Components", () => {
     });
     vi.mocked(confirm).mockResolvedValue(true);
     const invokedCommands: string[] = [];
-    vi.mocked(invoke).mockImplementation(async (command) => {
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
       invokedCommands.push(command);
       if (command === "list_tools") return catalog;
-      if (command === "get_agent_tool_profile") return profile;
-      if (command === "propose_agent_tool_profile") return { proposal_id: "proposal-1" };
+      if (command === "get_agent_tool_profile") return durableProfile;
+      if (command === "propose_agent_tool_profile") {
+        proposedProfile = (args as { profile: AgentToolProfile }).profile;
+        return proposal;
+      }
+      if (command === "list_governance_proposals") return [proposal];
+      if (command === "review_governance_change") {
+        expect(args).toEqual({ proposalId: "proposal-1", reviewerId: "desktop-operator", decision: "approve" });
+        proposal = { ...proposal, status: "approved", reviewer_id: "desktop-operator", decided_at: now };
+        return proposal;
+      }
+      if (command === "apply_agent_tool_profile") {
+        applyArguments.push(args);
+        durableProfile = proposedProfile!;
+        proposal = { ...proposal, status: "applied", applied_at: now };
+        if (applyArguments.length === 1) throw new Error("application reply lost");
+        return durableProfile;
+      }
       return {};
     });
     const { AgentsPanel } = await import("@/components/agents/AgentsPanel");
 
     render(<AgentsPanel />);
     await waitFor(() => expect(screen.getAllByRole("checkbox")).toHaveLength(2));
+    expect(screen.getAllByRole("checkbox")[0]).not.toBeChecked();
     fireEvent.click(screen.getAllByRole("checkbox")[1]);
     fireEvent.click(screen.getByRole("button", { name: "Save tool profile" }));
 
@@ -3842,6 +3923,29 @@ describe("Components", () => {
     // 权限/策略路径不得自批：profile 决定 provider-visible 工具裁剪。
     expect(invokedCommands).not.toContain("review_governance_change");
     expect(invokedCommands).not.toContain("apply_agent_tool_profile");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    const apply = await screen.findByRole("button", { name: "Apply approved tool profile" });
+    expect(apply).toHaveClass("min-h-11");
+    expect(invokedCommands).not.toContain("apply_agent_tool_profile");
+    fireEvent.click(apply);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("application reply lost");
+    expect(screen.queryByText("Tool profile saved for new runs")).not.toBeInTheDocument();
+    expect(invokedCommands.filter((command) => command === "get_agent_tool_profile")).toHaveLength(2);
+    expect(invokedCommands.filter((command) => command === "list_governance_proposals")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "Apply approved tool profile" }));
+    await screen.findByText("Tool profile saved for new runs");
+    expect(applyArguments).toEqual([
+      { proposalId: "proposal-1", agentId: "agent-1", profile: proposedProfile },
+      { proposalId: "proposal-1", agentId: "agent-1", profile: proposedProfile },
+    ]);
+    expect(invokedCommands.filter((command) => command === "propose_agent_tool_profile")).toHaveLength(1);
+    expect(invokedCommands.filter((command) => command === "review_governance_change")).toHaveLength(1);
+    expect(durableProfile.enabled_tools).toEqual(["read"]);
+    expect(screen.getAllByRole("checkbox")[0]).not.toBeChecked();
+    expect(screen.getAllByRole("checkbox")[1]).toBeChecked();
+    expect(screen.queryByRole("button", { name: "Apply approved tool profile" })).not.toBeInTheDocument();
   });
 
   it("preserves a failed tool profile draft and exposes a retry", async () => {
@@ -3853,6 +3957,11 @@ describe("Components", () => {
     ];
     const profile = { id: "profile-1", enabled_tools: ["bash"], disabled_tools: [], plugins: {} };
     let proposeAttempts = 0;
+    let proposal = toolProfileProposal();
+    let proposedProfile: AgentToolProfile = profile;
+    let durableProfile: AgentToolProfile = profile;
+    let inconsistentRead: "receipt" | "profile" = "receipt";
+    const applyArguments: unknown[] = [];
     useAppStore.setState({
       agentsStatus: "ready",
       agentsError: null,
@@ -3874,13 +3983,25 @@ describe("Components", () => {
       }],
     });
     vi.mocked(confirm).mockResolvedValue(true);
-    vi.mocked(invoke).mockImplementation(async (command) => {
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
       if (command === "list_tools") return catalog;
-      if (command === "get_agent_tool_profile") return profile;
+      if (command === "get_agent_tool_profile") return durableProfile;
       if (command === "propose_agent_tool_profile") {
         proposeAttempts += 1;
         if (proposeAttempts === 1) throw new Error("write blocked");
-        return { proposal_id: `proposal-${proposeAttempts}` };
+        proposedProfile = (args as { profile: AgentToolProfile }).profile;
+        return proposal;
+      }
+      if (command === "list_governance_proposals") return [proposal];
+      if (command === "review_governance_change") {
+        proposal = { ...proposal, status: "approved", reviewer_id: "desktop-operator", decided_at: now };
+        return proposal;
+      }
+      if (command === "apply_agent_tool_profile") {
+        applyArguments.push(args);
+        proposal = { ...proposal, status: inconsistentRead === "receipt" ? "approved" : "applied" };
+        durableProfile = inconsistentRead === "profile" ? { ...proposedProfile, id: "concurrent-profile" } : proposedProfile;
+        return proposedProfile;
       }
       return {};
     });
@@ -3901,6 +4022,18 @@ describe("Components", () => {
     await waitFor(() => expect(proposeAttempts).toBe(2));
     await waitFor(() => expect(screen.getByText("Autonomous changes remain proposals until an operator approves them.")).toBeInTheDocument());
     expect(screen.queryByText("Tool profile saved for new runs")).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Apply approved tool profile" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("current profile and application receipt do not match"));
+    expect(screen.queryByText("Tool profile saved for new runs")).not.toBeInTheDocument();
+    inconsistentRead = "profile";
+    fireEvent.click(screen.getByRole("button", { name: "Apply approved tool profile" }));
+    await waitFor(() => expect(applyArguments).toHaveLength(2));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("current profile and application receipt do not match"));
+    expect(screen.queryByText("Tool profile saved for new runs")).not.toBeInTheDocument();
+    expect(applyArguments[0]).toEqual(applyArguments[1]);
+    expect(proposeAttempts).toBe(2);
+    expect(readCheckbox).toBeChecked();
   });
 
   it("recovers from an initial tool profile load failure", async () => {

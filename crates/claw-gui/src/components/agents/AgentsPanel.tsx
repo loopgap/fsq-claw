@@ -12,6 +12,7 @@ import { StateNotice } from "@/components/ui/StateNotice";
 import { RuntimeUnavailableState } from "@/components/ui/RuntimeUnavailableState";
 
 type AgentAction = "create" | "status" | "archive";
+type ToolProfileCandidate = { proposalId: string; agentId: string; profile: AgentToolProfile };
 
 const statusText: Record<string, string> = {
   running: "text-success-500",
@@ -33,6 +34,11 @@ export function AgentsPanel() {
   const deleteAgent = useAppStore((state) => state.deleteAgent);
   const updateAgentStatus = useAppStore((state) => state.updateAgentStatus);
   const dispatchToAgent = useAppStore((state) => state.dispatchToAgent);
+  const governanceProposals = useAppStore((state) => state.governanceProposals);
+  const governanceStatus = useAppStore((state) => state.governanceStatus);
+  const governanceError = useAppStore((state) => state.governanceError);
+  const loadGovernanceProposals = useAppStore((state) => state.loadGovernanceProposals);
+  const reviewGovernanceChange = useAppStore((state) => state.reviewGovernanceChange);
   const [showCreate, setShowCreate] = useState(false);
   const [newName, setNewName] = useState("");
   const [dispatchText, setDispatchText] = useState("");
@@ -43,7 +49,8 @@ export function AgentsPanel() {
   const agentActionRef = useRef<AgentAction | null>(null);
   const [toolCatalog, setToolCatalog] = useState<ToolInfo[]>([]);
   const [toolProfile, setToolProfile] = useState<AgentToolProfile | null>(null);
-  const [toolProfileStatus, setToolProfileStatus] = useState<"idle" | "loading" | "ready" | "unavailable" | "error" | "proposed">("idle");
+  const [toolProfileStatus, setToolProfileStatus] = useState<"idle" | "loading" | "ready" | "unavailable" | "error" | "proposed" | "applied">("idle");
+  const [toolProfileCandidate, setToolProfileCandidate] = useState<ToolProfileCandidate | null>(null);
   const [toolProfileError, setToolProfileError] = useState<string | null>(null);
   const [savingToolProfile, setSavingToolProfile] = useState(false);
   const toolProfileRequestRef = useRef(0);
@@ -59,6 +66,7 @@ export function AgentsPanel() {
   const loadToolProfile = useCallback(async () => {
     const requestId = ++toolProfileRequestRef.current;
     toolProfileRevisionRef.current += 1;
+    setToolProfileCandidate(null);
     if (!selectedAgentId || !isTauriRuntimeAvailable()) {
       setToolCatalog([]);
       setToolProfile(null);
@@ -100,9 +108,15 @@ export function AgentsPanel() {
     ? Math.min(Math.max((selected.contextTokens / selected.maxContextTokens) * 100, 0), 100)
     : 0;
 
-  const visibleToolNames = toolProfile?.enabled_tools === null
-    ? new Set(toolCatalog.map((tool) => tool.name).filter((name) => !toolProfile.disabled_tools.includes(name)))
-    : new Set(toolProfile?.enabled_tools ?? []);
+  const visibleToolNames = new Set(
+    (toolProfile?.enabled_tools ?? toolCatalog.map((tool) => tool.name))
+      .filter((name) => !toolProfile?.disabled_tools.includes(name)),
+  );
+  const toolProfileProposal = toolProfileCandidate?.agentId === selectedAgentId
+    ? governanceProposals.find((proposal) => proposal.proposal_id === toolProfileCandidate.proposalId
+      && proposal.target === `agent:${toolProfileCandidate.agentId}/tool-profile`
+      && (proposal.domain === "permission" || proposal.domain === "plugin"))
+    : undefined;
 
   const beginAgentAction = (action: AgentAction) => {
     if (agentActionRef.current !== null) return false;
@@ -124,6 +138,7 @@ export function AgentsPanel() {
     if (next.has(toolName)) next.delete(toolName);
     else next.add(toolName);
     toolProfileRevisionRef.current += 1;
+    setToolProfileCandidate(null);
     setToolProfile({
       ...toolProfile,
       enabled_tools: [...next].sort(),
@@ -134,9 +149,10 @@ export function AgentsPanel() {
   };
 
   const saveToolProfile = async () => {
-    if (!selected || !toolProfile) return;
+    if (!selected || !toolProfile || savingToolProfile || toolProfileCandidate) return;
     const saveAgentId = selected.id;
     const saveRevision = toolProfileRevisionRef.current;
+    const requestId = toolProfileRequestRef.current;
     const draft = toolProfile;
     setSavingToolProfile(true);
     setToolProfileError(null);
@@ -146,19 +162,90 @@ export function AgentsPanel() {
         kind: "warning",
       });
       if (!accepted) return;
-      if (selectedAgentIdRef.current !== saveAgentId || toolProfileRevisionRef.current !== saveRevision) return;
-      await invoke<{ proposal_id: string }>("propose_agent_tool_profile", {
+      if (selectedAgentIdRef.current !== saveAgentId || toolProfileRevisionRef.current !== saveRevision
+        || requestId !== toolProfileRequestRef.current) return;
+      const proposal = await invoke<{ proposal_id: string }>("propose_agent_tool_profile", {
         agentId: saveAgentId,
         profile: draft,
         requestedBy: "desktop-agent-tools",
       });
-      // 上面的 confirm() 是操作员意图确认；治理审批是另一个环节，
-      // 由人在治理面板上决定。这里只提案，不自行批准，也不应用。
-      if (selectedAgentIdRef.current !== saveAgentId || toolProfileRevisionRef.current !== saveRevision) return;
+      // Creating a proposal does not approve or apply the frozen draft.
+      if (selectedAgentIdRef.current !== saveAgentId || toolProfileRevisionRef.current !== saveRevision
+        || requestId !== toolProfileRequestRef.current) return;
+      setToolProfileCandidate({ proposalId: proposal.proposal_id, agentId: saveAgentId, profile: draft });
       setToolProfileStatus("proposed");
+      await loadGovernanceProposals();
     } catch (error) {
-      if (selectedAgentIdRef.current !== saveAgentId || toolProfileRevisionRef.current !== saveRevision) return;
+      if (selectedAgentIdRef.current !== saveAgentId || toolProfileRevisionRef.current !== saveRevision
+        || requestId !== toolProfileRequestRef.current) return;
       setToolProfileStatus("error");
+      setToolProfileError(String(error));
+    } finally {
+      setSavingToolProfile(false);
+    }
+  };
+
+  const reviewToolProfile = async (decision: "approve" | "reject") => {
+    const candidate = toolProfileCandidate;
+    if (!candidate || !toolProfileProposal || toolProfileProposal.status !== "proposed"
+      || savingToolProfile || governanceStatus !== "ready") return;
+    const revision = toolProfileRevisionRef.current;
+    const requestId = toolProfileRequestRef.current;
+    setSavingToolProfile(true);
+    setToolProfileError(null);
+    try {
+      const accepted = await confirm(t(decision === "approve" ? "panel.governanceApproveConfirm" : "panel.governanceRejectConfirm", {
+        target: toolProfileProposal.target,
+      }), { title: t("panel.governanceReview"), kind: "warning" });
+      if (!accepted || selectedAgentIdRef.current !== candidate.agentId || toolProfileRevisionRef.current !== revision
+        || requestId !== toolProfileRequestRef.current) return;
+      await reviewGovernanceChange(candidate.proposalId, decision, "desktop-operator");
+    } catch (error) {
+      if (selectedAgentIdRef.current !== candidate.agentId || toolProfileRevisionRef.current !== revision
+        || requestId !== toolProfileRequestRef.current) return;
+      setToolProfileError(String(error));
+    } finally {
+      setSavingToolProfile(false);
+    }
+  };
+
+  const applyToolProfile = async () => {
+    const candidate = toolProfileCandidate;
+    if (!candidate || !toolProfileProposal || savingToolProfile || governanceStatus !== "ready"
+      || (toolProfileProposal.status !== "approved" && toolProfileProposal.status !== "applied")) return;
+    const revision = toolProfileRevisionRef.current;
+    const requestId = toolProfileRequestRef.current;
+    setSavingToolProfile(true);
+    setToolProfileError(null);
+    try {
+      const application = await invoke<AgentToolProfile>("apply_agent_tool_profile", {
+        proposalId: candidate.proposalId,
+        agentId: candidate.agentId,
+        profile: candidate.profile,
+      }).then(
+        (profile) => ({ profile, error: null }),
+        (error) => ({ profile: null, error: String(error) }),
+      );
+      // A lost reply still requires reading both durable projections.
+      const [current] = await Promise.all([
+        invoke<AgentToolProfile>("get_agent_tool_profile", { agentId: candidate.agentId }),
+        loadGovernanceProposals(),
+      ]);
+      if (selectedAgentIdRef.current !== candidate.agentId || toolProfileRevisionRef.current !== revision
+        || requestId !== toolProfileRequestRef.current) return;
+      if (application.error !== null) throw new Error(application.error);
+      const governance = useAppStore.getState();
+      const receipt = governance.governanceProposals.find((proposal) => proposal.proposal_id === candidate.proposalId);
+      if (governance.governanceStatus !== "ready" || receipt?.status !== "applied" || receipt.target !== `agent:${candidate.agentId}/tool-profile`
+        || JSON.stringify(current) !== JSON.stringify(application.profile)) {
+        throw new Error(t("panel.toolProfileUnconfirmed"));
+      }
+      setToolProfile(current);
+      setToolProfileCandidate(null);
+      setToolProfileStatus("applied");
+    } catch (error) {
+      if (selectedAgentIdRef.current !== candidate.agentId || toolProfileRevisionRef.current !== revision
+        || requestId !== toolProfileRequestRef.current) return;
       setToolProfileError(String(error));
     } finally {
       setSavingToolProfile(false);
@@ -510,7 +597,7 @@ export function AgentsPanel() {
                     {t("panel.toolProfileDescription")}
                   </p>
                 </div>
-                {toolProfileStatus === "ready" || toolProfileStatus === "proposed" ? (
+                {!toolProfileCandidate && (toolProfileStatus === "ready" || toolProfileStatus === "applied") ? (
                   <button
                     type="button"
                     onClick={() => void saveToolProfile()}
@@ -522,23 +609,24 @@ export function AgentsPanel() {
                 ) : null}
               </div>
 
-              {toolProfileStatus === "error" && (
+              {(toolProfileStatus === "error" || toolProfileError !== null) && (
                 <div className="mb-3">
                   <StateNotice
                     tone="danger"
-                    title={toolProfile && toolCatalog.length > 0 ? t("panel.toolProfileSaveFailed") : t("panel.toolProfileLoadFailed")}
+                    title={toolProfileCandidate ? t("panel.toolProfileChangeFailed") : toolProfile && toolCatalog.length > 0 ? t("panel.toolProfileSaveFailed") : t("panel.toolProfileLoadFailed")}
                     meta={toolProfileError ?? undefined}
                     action={(
                       <button
                         type="button"
                         onClick={() => {
-                          if (toolProfile && toolCatalog.length > 0) void saveToolProfile();
+                          if (toolProfileCandidate) void loadGovernanceProposals();
+                          else if (toolProfile && toolCatalog.length > 0) void saveToolProfile();
                           else void loadToolProfile();
                         }}
                         disabled={savingToolProfile}
                         className="ui-btn ui-btn-secondary min-h-11 px-3 text-xs"
                       >
-                        {toolProfile && toolCatalog.length > 0 ? t("panel.toolProfileSave") : t("common.retry")}
+                        {toolProfileCandidate ? t("panel.toolProfileRefresh") : toolProfile && toolCatalog.length > 0 ? t("panel.toolProfileSave") : t("common.retry")}
                       </button>
                     )}
                   />
@@ -592,10 +680,42 @@ export function AgentsPanel() {
                 </p>
               ) : null}
 
-              {toolProfileStatus === "proposed" && (
-                <p className="mt-3 text-sm text-text-secondary" role="status" aria-live="polite">
-                  {t("panel.governanceReviewDescription")}
-                </p>
+              {toolProfileCandidate?.agentId === selectedAgentId && (
+                <section className="mt-3 space-y-3 border-t border-border-primary pt-3" aria-labelledby="tool-profile-review-title">
+                  <h4 id="tool-profile-review-title" className="ui-label">{t("panel.governanceReview")}</h4>
+                  <p className="text-sm text-text-secondary">{t("panel.governanceReviewDescription")}</p>
+                  <p className="text-sm text-text-secondary">{t("panel.toolProfileApplyDescription")}</p>
+                  {toolProfileProposal && (
+                    <div className="space-y-1">
+                      <p className="text-sm text-text-secondary" role="status" aria-live="polite">
+                        {t("panel.toolProfileProposalStatus", { status: toolProfileProposal.status })}
+                      </p>
+                      <p className="break-all font-mono text-xs text-text-muted">{toolProfileProposal.after_fingerprint}</p>
+                    </div>
+                  )}
+                  {governanceError && <p className="break-words text-sm text-danger-500" role="alert">{governanceError}</p>}
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={() => void loadGovernanceProposals()} disabled={savingToolProfile || governanceStatus === "loading"}
+                      className="ui-btn ui-btn-secondary min-h-11 px-3 text-sm">
+                      {governanceStatus === "loading" ? t("panel.governanceLoading") : t("panel.toolProfileRefresh")}
+                    </button>
+                    {toolProfileProposal?.status === "proposed" && (
+                      <>
+                        <button type="button" onClick={() => void reviewToolProfile("approve")} disabled={savingToolProfile || governanceStatus !== "ready"}
+                          className="ui-btn ui-btn-secondary min-h-11 px-3 text-sm">{t("panel.governanceApprove")}</button>
+                        <button type="button" onClick={() => void reviewToolProfile("reject")} disabled={savingToolProfile || governanceStatus !== "ready"}
+                          className="ui-btn ui-btn-danger min-h-11 px-3 text-sm">{t("panel.governanceReject")}</button>
+                      </>
+                    )}
+                    {(toolProfileProposal?.status === "approved" || toolProfileProposal?.status === "applied") && (
+                      <button type="button" onClick={() => void applyToolProfile()} disabled={savingToolProfile || governanceStatus !== "ready"}
+                        className="ui-btn ui-btn-primary min-h-11 px-3 text-sm">{t("panel.toolProfileApply")}</button>
+                    )}
+                  </div>
+                </section>
+              )}
+              {toolProfileStatus === "applied" && (
+                <p className="mt-3 text-sm text-success-500" role="status" aria-live="polite">{t("panel.toolProfileApplied")}</p>
               )}
             </section>
 
