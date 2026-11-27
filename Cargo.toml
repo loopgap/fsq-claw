@@ -114,6 +114,9 @@ strip = true
 panic = "abort"
 overflow-checks = false
 
+[profile.embedded-release.package."*"]
+opt-level = "z"
+
 # Fast release: quick compile with decent optimization (for testing)
 [profile.fast-release]
 inherits = "dev"
