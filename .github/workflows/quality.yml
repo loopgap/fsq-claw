@@ -265,6 +265,8 @@ jobs:
       - name: Deploy script contracts
         shell: pwsh
         run: ./scripts/check-deploy-contracts.ps1
+      - name: Microduck build cache contracts
+        run: python3 -B integrations/microduck/test_build_cache.py
       - name: Runtime execution, skill, media and storage contracts
         shell: pwsh
         run: ./scripts/check-test-execution.ps1 -Group all

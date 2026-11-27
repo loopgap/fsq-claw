@@ -18,6 +18,10 @@ case "$#:$*" in
     *) echo 'Usage: check-microduck-linux.sh [x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu]' >&2; exit 2 ;;
 esac
 
+mkdir -p "$CARGO_TARGET_DIR"
+exec 9> "$CARGO_TARGET_DIR/.microduck-build.lock"
+flock -n 9 || { echo 'Microduck build cache is already in use' >&2; exit 2; }
+
 arm_qemu=${MICRODUCK_AARCH64_QEMU:-qemu-aarch64}
 arm_qemu_prefix=/usr/aarch64-linux-gnu
 arm_compiler=aarch64-linux-gnu-gcc
@@ -57,10 +61,17 @@ case " $targets " in
             [ -d "$MICRODUCK_AARCH64_RUST_SYSROOT/lib/rustlib/aarch64-unknown-linux-gnu/lib" ] || {
                 echo 'Private AArch64 SDK or Rust target libraries are unavailable' >&2; exit 2;
             }
-            private_tool_dir=$(mktemp -d "$output/.aarch64-toolchain.XXXXXXXX")
-            trap 'rm -f -- "$private_tool_dir/cc" "$private_tool_dir/ar"; rmdir -- "$private_tool_dir"' EXIT
             export MICRODUCK_AARCH64_SDK
-            cat > "$private_tool_dir/cc" <<'EOF'
+            # The pinned image already has fixed entrypoints with these SDK flags.
+            if [ "${MICRODUCK_DEPLOY_SDK:-}" = "$MICRODUCK_AARCH64_SDK" ] && \
+                command -v fsq-deploy-aarch64-cc >/dev/null 2>&1 && \
+                command -v fsq-deploy-aarch64-ar >/dev/null 2>&1; then
+                arm_compiler=$(command -v fsq-deploy-aarch64-cc)
+                arm_ar=$(command -v fsq-deploy-aarch64-ar)
+            else
+                private_tool_dir=$(mktemp -d "$output/.aarch64-toolchain.XXXXXXXX")
+                trap 'rm -f -- "$private_tool_dir/cc" "$private_tool_dir/ar"; rmdir -- "$private_tool_dir"' EXIT
+                cat > "$private_tool_dir/cc" <<'EOF'
 #!/bin/sh
 set -eu
 sdk=$MICRODUCK_AARCH64_SDK
@@ -70,19 +81,20 @@ export LD_LIBRARY_PATH="$sdk/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIB
 exec "$sdk/usr/bin/aarch64-linux-gnu-gcc-10" --sysroot="$sdk" -B"$gcclib/" -B"$target/bin/" -B"$target/lib/" \
     -nostdinc -isystem "$gcclib/include" -isystem "$target/include" -L"$target/lib" "$@"
 EOF
-            cat > "$private_tool_dir/ar" <<'EOF'
+                cat > "$private_tool_dir/ar" <<'EOF'
 #!/bin/sh
 set -eu
 sdk=$MICRODUCK_AARCH64_SDK
 export LD_LIBRARY_PATH="$sdk/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$sdk/usr/bin/aarch64-linux-gnu-ar" "$@"
 EOF
-            chmod 700 "$private_tool_dir/cc" "$private_tool_dir/ar"
-            arm_compiler=$private_tool_dir/cc
-            arm_ar=$private_tool_dir/ar
+                chmod 700 "$private_tool_dir/cc" "$private_tool_dir/ar"
+                arm_compiler=$private_tool_dir/cc
+                arm_ar=$private_tool_dir/ar
+            fi
             arm_qemu_prefix=$MICRODUCK_AARCH64_SDK/usr/aarch64-linux-gnu
-            printf 'AArch64 SDK: %s\nAArch64 Rust sysroot: %s\nAArch64 QEMU root: %s\n' \
-                "$MICRODUCK_AARCH64_SDK" "$MICRODUCK_AARCH64_RUST_SYSROOT" "$arm_qemu_prefix"
+            printf 'AArch64 SDK: %s\nAArch64 Rust sysroot: %s\nAArch64 QEMU root: %s\nAArch64 compiler: %s\nAArch64 archiver: %s\n' \
+                "$MICRODUCK_AARCH64_SDK" "$MICRODUCK_AARCH64_RUST_SYSROOT" "$arm_qemu_prefix" "$arm_compiler" "$arm_ar"
         fi
         ;;
 esac
@@ -138,10 +150,11 @@ checksum=$(awk '
 ' Cargo.lock)
 [ -n "$checksum" ] || { echo 'Locked SQLite checksum not found' >&2; exit 1; }
 printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c -
-mkdir -p "$output/sqlite-source"
-tar -xzf "$archive" -C "$output/sqlite-source" --strip-components=1 \
+sqlite_cache="$CARGO_TARGET_DIR/microduck-sqlite/$checksum"
+mkdir -p "$sqlite_cache"
+tar -xzf "$archive" -C "$sqlite_cache" --strip-components=1 \
     libsqlite3-sys-0.37.0/sqlite3/sqlite3.c libsqlite3-sys-0.37.0/sqlite3/sqlite3.h
-sqlite_src="$output/sqlite-source/sqlite3"
+sqlite_src="$sqlite_cache/sqlite3"
 grep -Eq '^#define SQLITE_VERSION +"3\.51\.3"' "$sqlite_src/sqlite3.h"
 
 for target in $targets; do
@@ -150,7 +163,8 @@ for target in $targets; do
         aarch64-unknown-linux-gnu) compiler=$arm_compiler; machine=AArch64 ;;
     esac
     package="$output/$target"
-    mkdir -p "$package/bin" "$package/lib/claw"
+    sqlite_lib="$sqlite_cache/$target"
+    mkdir -p "$package/bin" "$package/lib/claw" "$sqlite_lib"
     cargo tree --locked -p claw --target "$target" --no-default-features \
         --features linux-embedded > "$output/tree-$target.txt"
     cargo tree --locked -p claw --target "$target" --no-default-features \
@@ -170,7 +184,10 @@ for target in $targets; do
         -DSQLITE_SOUNDEX -DSQLITE_THREADSAFE=1 -DSQLITE_USE_URI -DHAVE_USLEEP=1 \
         -DHAVE_ISNAN -DHAVE_LOCALTIME_R -DSQLITE_ENABLE_UNLOCK_NOTIFY \
         -D_POSIX_THREAD_SAFE_FUNCTIONS "$sqlite_src/sqlite3.c" \
-        -lm -ldl -lpthread -o "$package/lib/claw/libsqlite3.so.0"
+        -lm -ldl -lpthread -o "$sqlite_lib/libsqlite3.so.0"
+    # The managed Cargo cache rejects links; only the published package uses one.
+    install -m 755 "$sqlite_lib/libsqlite3.so.0" "$sqlite_lib/libsqlite3.so"
+    install -m 755 "$sqlite_lib/libsqlite3.so.0" "$package/lib/claw/libsqlite3.so.0"
     ln -sf libsqlite3.so.0 "$package/lib/claw/libsqlite3.so"
     nm -D --defined-only "$package/lib/claw/libsqlite3.so.0" > "$output/sqlite-symbols-$target.txt"
     for symbol in sqlite3_libversion sqlite3_sourceid sqlite3_unlock_notify sqlite3_serialize sqlite3_deserialize; do
@@ -187,17 +204,16 @@ for target in $targets; do
     (
         # Keep pkg-config from replacing the private SQLite with the native GUI library.
         export LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_STATIC=0 SQLITE3_NO_PKG_CONFIG=1
-        export SQLITE3_LIB_DIR="$package/lib/claw" SQLITE3_INCLUDE_DIR="$sqlite_src"
-        if [ "$target" = x86_64-unknown-linux-gnu ]; then
-            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$host_compiler"
-            export CC_x86_64_unknown_linux_gnu="$host_compiler"
-            export AR_x86_64_unknown_linux_gnu="$host_ar"
-        fi
+        export SQLITE3_LIB_DIR="$sqlite_lib" SQLITE3_INCLUDE_DIR="$sqlite_src"
+        # Both targets share host build scripts and proc macros in the same cache.
+        export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$host_compiler"
+        export CC_x86_64_unknown_linux_gnu="$host_compiler"
+        export AR_x86_64_unknown_linux_gnu="$host_ar"
         if [ "$target" = aarch64-unknown-linux-gnu ]; then
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$arm_compiler"
             export CC_aarch64_unknown_linux_gnu="$arm_compiler"
             export AR_aarch64_unknown_linux_gnu="$arm_ar"
-            if [ -n "$private_tool_dir" ]; then
+            if [ -n "${MICRODUCK_AARCH64_RUST_SYSROOT:-}" ]; then
                 if [ "${CARGO_ENCODED_RUSTFLAGS+x}" = x ]; then
                     CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$separator}--sysroot${separator}$MICRODUCK_AARCH64_RUST_SYSROOT"
                     export CARGO_ENCODED_RUSTFLAGS

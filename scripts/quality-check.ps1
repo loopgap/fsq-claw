@@ -427,6 +427,9 @@ function Get-StepDefinitions {
         New-Step "deploy-script-contracts" "hardware" "HardwareContract" @(
             "pwsh", "-NoProfile", "-File", "scripts/check-deploy-contracts.ps1"
         ) $false "shared with CI hardware-contracts job; bash missing -> advisory NotRun"
+        New-Step "microduck-build-cache-contracts" "hardware" "HardwareContract" @(
+            "python3", "-B", "integrations/microduck/test_build_cache.py"
+        ) -Required $IsLinux -RequiredPlatform Linux -Note "compiler/cache path contracts; no Rust compilation or physical device"
 
         New-Step "gui-typecheck" "gui" "Software" @(
             $npm, "--prefix", "crates/claw-gui", "run", "typecheck"
