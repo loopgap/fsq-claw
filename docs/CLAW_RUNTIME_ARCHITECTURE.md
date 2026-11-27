@@ -144,7 +144,7 @@ Assistant 的 `tool_calls` 与所有匹配 `tool_call_id` 的 Tool 结果形成�
 
 自主迭代只能产生元数据提案，不能直接改变 prompt、model、permission、plugin、source 或 workspace rule。每个高风险提案写入 SQLite `governance_changes` ledger，内容只包含目标、摘要、请求者、前后 SHA-256 fingerprint、状态和审计引用，不保存原始 prompt、模型回复、源码或凭据。
 
-生效顺序固定为：`Proposed → 人工 Approve/Reject → fingerprint 再校验 → 实际应用 → Applied`。核心的 `RuntimeFacade::apply_approved_model_change` 和 `apply_approved_agent_tool_profile` 由已注册的 Tauri 应用命令调用。GUI 工具 profile 已接通提案、人工审批、显式应用和持久回读；模型应用的前端交互仍待接通。审批本身不构成应用完成，原生 Tauri 验收也不能由浏览器组件验证代替。
+生效顺序固定为：`Proposed → 人工 Approve/Reject → fingerprint 再校验 → 实际应用 → Applied`。核心的 `RuntimeFacade::apply_approved_model_change` 和 `apply_approved_agent_tool_profile` 由已注册的 Tauri 应用命令调用。GUI 工具 profile 和模型均接通提案、人工审批、显式应用和持久回读。模型选择器只提交提案，治理面板要求输入准确的已审模型；应用后核对配置、provider 快照的 generation/完整指纹和 Applied。回复丢失时保留候选，显式重试同一提案；迟到的旧 generation 不覆盖新投影。审批本身不构成应用完成，原生 Tauri 验收也不能由浏览器组件验证代替。
 
 durable 提案只保存元数据；应用调用另行提供候选模型或 profile，核心重新核对前后 fingerprint。审批必须有非空 reviewer identity；重复相同决定幂等，冲突决定返回 collision。运行时 snapshot 或候选内容发生变化时提案变为 stale，不能通过重新提交不同 payload 绕过审批。模型变更经过 `RuntimeController` 的 prepare/activate，工具 profile 只有在批准后影响新 lease；活跃 run 保持旧 snapshot/profile。ECC 审批与治理审批是两条独立链路，ECC 不得代替配置、权限、插件或源码审批；这两个应用方法也不提供任意 prompt、源码或 workspace rule 的通用应用能力。
 

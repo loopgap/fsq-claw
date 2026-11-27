@@ -15,6 +15,7 @@ export function ModelSelector({ onClose }: Props) {
   const currentModel = useAppStore((state) => state.currentModel);
   const setModel = useAppStore((state) => state.setModel);
   const loadModels = useAppStore((state) => state.loadModels);
+  const setActivePanel = useAppStore((state) => state.setActivePanel);
   const { t } = useI18n();
   const listRef = useRef<HTMLDivElement>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -68,8 +69,9 @@ export function ModelSelector({ onClose }: Props) {
     loadModels();
   }, [loadModels]);
 
-  useEffect(() => () => {
-    disposedRef.current = true;
+  useEffect(() => {
+    disposedRef.current = false;
+    return () => { disposedRef.current = true; };
   }, []);
 
   const handleModelSelection = async (model: string) => {
@@ -193,6 +195,10 @@ export function ModelSelector({ onClose }: Props) {
         <div className="px-3 py-2 text-xs text-text-secondary" role="status" aria-live="polite">
           <span className="block">{t("panel.governanceReviewDescription")}</span>
           <span className="mt-1 block font-mono text-text-muted">{submittedModel}</span>
+          <button type="button" className="ui-btn ui-btn-secondary mt-2 min-h-11 w-full text-xs"
+            onClick={() => { setActivePanel("debug"); onClose(); }}>
+            {t("panel.openGovernanceReview")}
+          </button>
         </div>
       )}
       {showRefresh && (

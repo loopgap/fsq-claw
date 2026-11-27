@@ -143,7 +143,7 @@ Shell/Bash 工具在注册、capability、policy、允许/阻止命令列表和�
 
 ## 自主迭代与高风险变更审批
 
-Claw 将自动生成与自动生效严格分开。任何 prompt、model、permission、plugin、source 或 workspace rule 变更都必须先记录为 metadata-only governance proposal，并经过人工 reviewer 明确批准；未审批、已拒绝或指纹不匹配的候选一律 fail-closed。审批写入 `governance-review:<proposal_id>` audit reference，实际应用的持久回执写入 `governance-apply:<proposal_id>`。Tauri 已注册模型和工具 profile 应用命令，GUI 工具 profile 已接通显式应用及持久回读；GUI 模型应用仍待接通。
+Claw 将自动生成与自动生效严格分开。任何 prompt、model、permission、plugin、source 或 workspace rule 变更都必须先记录为 metadata-only governance proposal，并经过人工 reviewer 明确批准；未审批、已拒绝或指纹不匹配的候选一律 fail-closed。审批写入 `governance-review:<proposal_id>` audit reference，实际应用的持久回执写入 `governance-apply:<proposal_id>`。Tauri 已注册模型和工具 profile 应用命令，GUI 均接通显式应用及持久回读。模型候选限制为 1–256 UTF-8 字节；GUI 不自动批准、不从命令成功直接推断生效，必须核对配置、provider 快照与 Applied。丢回复仍回读真实投影并报告原错误，重试保留原提案；迟到旧 generation 不覆盖较新状态。原生 Tauri 的端到端验收仍独立进行。
 
 治理 ledger 不保存原始提示词、模型回答、源码内容或密钥，只保存目标、摘要和候选前后 fingerprint。工具 profile 与 Applied 在同一 SQLite 事务提交，只影响新 Agent lease。模型提案绑定完整配置前后像，经 `RuntimeController` 原子保存并激活后另行写 Applied；回执失败不证明配置未改变。原提案重试仅在当前完整后像匹配时补回执，不再次激活；其他配置变化及模型名旧指纹明确拒绝，不能绕过重新审查。插件不能替换 builtin 或取得 PolicyGate、GraphRunner、Checkpoint、Audit、Recovery、Event Ledger、ConfigStore 等 protected core。ECC 的学习候选审批不等同于治理审批，也不会自动发布技能或修改权限。
 

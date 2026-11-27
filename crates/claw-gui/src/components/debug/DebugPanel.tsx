@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { isTauriRuntimeAvailable, useAppStore } from "@/store/appStore";
+import { isTauriRuntimeAvailable, useAppStore, type GovernanceProposal } from "@/store/appStore";
 import { useI18n, type TranslationKey } from "@/i18n";
 import { StateNotice } from "@/components/ui/StateNotice";
 import {
@@ -66,6 +66,7 @@ export function DebugPanel() {
   const governanceError = useAppStore((state) => state.governanceError);
   const loadGovernanceProposals = useAppStore((state) => state.loadGovernanceProposals);
   const reviewGovernanceChange = useAppStore((state) => state.reviewGovernanceChange);
+  const applyModelChange = useAppStore((state) => state.applyModelChange);
 
   const refresh = useCallback(async (includeGovernance = false) => {
     if (refreshInFlight.current) return;
@@ -254,6 +255,7 @@ export function DebugPanel() {
               error={governanceError}
               onRetry={() => void loadGovernanceProposals()}
               onReview={reviewGovernanceChange}
+              onApplyModel={applyModelChange}
               t={t}
             />
             <StateNotice
@@ -318,6 +320,7 @@ export function DebugPanel() {
           error={governanceError}
           onRetry={() => void loadGovernanceProposals()}
           onReview={reviewGovernanceChange}
+          onApplyModel={applyModelChange}
           t={t}
         />
         {diagnosticsError && (
@@ -470,16 +473,20 @@ function GovernanceReviewSection({
   error,
   onRetry,
   onReview,
+  onApplyModel,
   t,
 }: {
-  proposals: import("@/store/appStore").GovernanceProposal[];
+  proposals: GovernanceProposal[];
   status: import("@/store/appStore").ProjectionStatus;
   error: string | null;
   onRetry: () => void;
   onReview: (proposalId: string, decision: "approve" | "reject") => Promise<void>;
+  onApplyModel: (proposalId: string, model: string) => Promise<void>;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
 }) {
-  const pending = proposals.filter((proposal) => proposal.status === "proposed");
+  const pending = proposals.filter((proposal) => proposal.status === "proposed"
+    || (proposal.domain === "model" && proposal.target === "config.agent.model"
+      && (proposal.status === "approved" || proposal.status === "applied")));
   const canReview = status === "ready";
   if (status === "unavailable") return null;
   return (
@@ -516,52 +523,85 @@ function GovernanceReviewSection({
       )}
       {pending.length > 0 && (
         <ul className="min-w-0">
-        {pending.map((proposal) => (
-          <li key={proposal.proposal_id} className="flex min-w-0 flex-wrap items-start justify-between gap-3 border-t border-border-subtle px-4 py-3">
-            <div className="min-w-0">
-              <p className="text-sm font-medium">{proposal.domain} · {proposal.target}</p>
-              <p className="mt-1 break-words text-xs text-text-muted">{proposal.summary}</p>
-              <p className="mt-1 break-all font-mono text-[11px] text-text-muted">{proposal.after_fingerprint}</p>
-            </div>
-            <div className="flex shrink-0 gap-2">
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-primary min-h-11 text-xs"
-                  disabled={!canReview}
-                  aria-disabled={!canReview}
-                  onClick={async () => {
-                    if (!canReview) return;
-                    const accepted = await confirm(t("panel.governanceApproveConfirm", { target: proposal.target }), {
-                      title: t("panel.governanceApprove"),
-                      kind: "warning",
-                    });
-                    if (accepted) await onReview(proposal.proposal_id, "approve");
-                  }}
-                >
-                  {t("panel.governanceApprove")}
-                </button>
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-secondary min-h-11 text-xs"
-                  disabled={!canReview}
-                  aria-disabled={!canReview}
-                  onClick={async () => {
-                    if (!canReview) return;
-                    const accepted = await confirm(t("panel.governanceRejectConfirm", { target: proposal.target }), {
-                      title: t("panel.governanceReject"),
-                      kind: "warning",
-                    });
-                    if (accepted) await onReview(proposal.proposal_id, "reject");
-                  }}
-                >
-                  {t("panel.governanceReject")}
-                </button>
-              </div>
-            </li>
-          ))}
+        {pending.map((proposal) => <GovernanceReviewItem key={proposal.proposal_id} proposal={proposal}
+          canReview={canReview} onReview={onReview} onApplyModel={onApplyModel} t={t} />)}
         </ul>
       )}
     </section>
+  );
+}
+
+function GovernanceReviewItem({ proposal, canReview, onReview, onApplyModel, t }: {
+  proposal: GovernanceProposal;
+  canReview: boolean;
+  onReview: (proposalId: string, decision: "approve" | "reject") => Promise<void>;
+  onApplyModel: (proposalId: string, model: string) => Promise<void>;
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string;
+}) {
+  const [model, setModel] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [verified, setVerified] = useState(false);
+  const inFlight = useRef(false);
+  const disposed = useRef(false);
+  const isModel = proposal.domain === "model" && proposal.target === "config.agent.model";
+  useEffect(() => {
+    disposed.current = false;
+    return () => { disposed.current = true; };
+  }, []);
+  const perform = async (action: "approve" | "reject" | "apply") => {
+    if (!canReview || inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      if (action === "apply") {
+        await onApplyModel(proposal.proposal_id, model.trim());
+        if (!disposed.current) setVerified(true);
+      } else {
+        const accepted = await confirm(t(action === "approve" ? "panel.governanceApproveConfirm" : "panel.governanceRejectConfirm", {
+          target: proposal.target,
+        }), { title: t(action === "approve" ? "panel.governanceApprove" : "panel.governanceReject"), kind: "warning" });
+        if (accepted && !disposed.current) await onReview(proposal.proposal_id, action);
+      }
+    } catch (failure) {
+      if (!disposed.current) setError(`${action === "apply" ? t("panel.modelApplyFailed") + " " : ""}${String(failure)}`);
+    } finally {
+      inFlight.current = false;
+      if (!disposed.current) setBusy(false);
+    }
+  };
+  return (
+    <li className="min-w-0 space-y-3 border-t border-border-subtle px-4 py-3" aria-busy={busy}>
+      <div className="min-w-0">
+        <p className="break-words text-sm font-medium">{proposal.domain} · {proposal.target}</p>
+        <p className="mt-1 break-words text-xs text-text-secondary">{proposal.summary}</p>
+        <p className="mt-1 break-all font-mono text-xs text-text-secondary">{proposal.after_fingerprint}</p>
+        <p className="mt-1 text-xs text-text-secondary">{t("panel.toolProfileProposalStatus", { status: proposal.status })}</p>
+      </div>
+      {isModel && (proposal.status === "approved" || proposal.status === "applied") && (
+        <div className="space-y-2">
+          <label className="block text-sm text-text-secondary" htmlFor={`model-${proposal.proposal_id}`}>{t("panel.modelCandidate")}</label>
+          <input id={`model-${proposal.proposal_id}`} value={model} maxLength={256} autoComplete="off"
+            disabled={!canReview || busy} className="ui-input min-h-11 w-full min-w-0"
+            onChange={(event) => { setModel(event.target.value); setVerified(false); setError(null); }} />
+          <p className="text-xs text-text-secondary">{t("panel.modelApplyDescription")}</p>
+        </div>
+      )}
+      <div className="flex flex-wrap gap-2">
+        {proposal.status === "proposed" ? <>
+          <button type="button" className="ui-btn ui-btn-primary min-h-11 text-xs" disabled={!canReview || busy}
+            aria-disabled={!canReview || busy} onClick={() => void perform("approve")}>{t("panel.governanceApprove")}</button>
+          <button type="button" className="ui-btn ui-btn-secondary min-h-11 text-xs" disabled={!canReview || busy}
+            aria-disabled={!canReview || busy} onClick={() => void perform("reject")}>{t("panel.governanceReject")}</button>
+        </> : isModel && (
+          <button type="button" className="ui-btn ui-btn-primary min-h-11 text-xs"
+            disabled={!canReview || busy || !model.trim()} onClick={() => void perform("apply")}>{t("panel.modelApply")}</button>
+        )}
+      </div>
+      {error && <p role="alert" className="break-words text-sm text-danger-500">{error}</p>}
+      {verified && <p role="status" aria-live="polite" className="text-sm text-success-500">{t("panel.modelApplied")}</p>}
+    </li>
   );
 }
 

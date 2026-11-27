@@ -1,5 +1,5 @@
 import { beforeEach, describe, it, expect, vi } from "vitest";
-import { Profiler } from "react";
+import { Profiler, StrictMode } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
@@ -12,6 +12,7 @@ import App from "@/App";
 const governanceActions = {
   loadGovernanceProposals: useAppStore.getState().loadGovernanceProposals,
   reviewGovernanceChange: useAppStore.getState().reviewGovernanceChange,
+  applyModelChange: useAppStore.getState().applyModelChange,
 };
 
 function toolProfileProposal(): GovernanceProposal {
@@ -802,7 +803,7 @@ describe("Components", () => {
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
   });
 
-  it("requires native confirmation before applying a model change", async () => {
+  it("requires native confirmation before proposing a model change", async () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
     const setModel = vi.fn().mockResolvedValue(undefined);
     const onClose = vi.fn();
@@ -841,14 +842,14 @@ describe("Components", () => {
     vi.mocked(confirm).mockResolvedValue(true);
     const { ModelSelector } = await import("@/components/chat/ModelSelector");
 
-    render(<ModelSelector onClose={onClose} />);
+    render(<StrictMode><ModelSelector onClose={onClose} /></StrictMode>);
     const option = screen.getByRole("option", { name: "other-model" });
     fireEvent.click(option);
 
     await waitFor(() => expect(setModel).toHaveBeenCalledOnce());
     expect(screen.getByRole("listbox", { name: "Available models" })).toHaveAttribute("aria-busy", "true");
     expect(option).toBeDisabled();
-    expect(screen.getByRole("status")).toHaveTextContent("Switching new requests to other-model");
+    expect(screen.getByRole("status")).toHaveTextContent("Submitting a model proposal for other-model");
     fireEvent.click(option);
     expect(confirm).toHaveBeenCalledOnce();
     expect(setModel).toHaveBeenCalledOnce();
@@ -888,6 +889,9 @@ describe("Components", () => {
     expect(screen.getByRole("option", { name: "test-model" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("option", { name: "other-model" })).toHaveAttribute("aria-selected", "false");
     expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Open governance review" }));
+    expect(useAppStore.getState().activePanel).toBe("debug");
+    expect(onClose).toHaveBeenCalledOnce();
   });
 
   it("distinguishes model discovery loading from an empty model list", async () => {
@@ -1111,7 +1115,7 @@ describe("Components", () => {
     fireEvent.click(screen.getByRole("option", { name: /other-model/i }));
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Could not change the model");
+    expect(alert).toHaveTextContent("Could not confirm the model change");
     expect(alert).toHaveTextContent("proposal rejected");
     expect(useAppStore.getState().currentModel).toBe("test-model");
     expect(onClose).not.toHaveBeenCalled();
@@ -5898,6 +5902,54 @@ describe("Components", () => {
     } finally {
       unmount();
     }
+  });
+
+  it("applies an approved model explicitly and retains the original candidate after a failed readback", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    let proposal = { ...toolProfileProposal(), proposal_id: "model-reviewed", domain: "model" as const,
+      target: "config.agent.model", status: "approved" as GovernanceProposal["status"], reviewer_id: "operator" };
+    let applications = 0;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "run_diagnostics") return { status: "healthy", provider_available: true,
+        memory_available: true, uptime_seconds: 1, metrics: null, issues: [] };
+      if (command === "get_logs") return [];
+      if (command === "list_governance_proposals") return [proposal];
+      if (command === "apply_model_change") {
+        expect(args).toEqual({ proposalId: "model-reviewed", model: "reviewed-model" });
+        applications += 1;
+        if (applications === 1) throw new Error("Applied write failed");
+        proposal = { ...proposal, status: "applied" };
+        return { generation: 2, fingerprint: "sha256:after" };
+      }
+      if (command === "get_config") return { model: "reviewed-model", theme: "dark" };
+      if (command === "get_models") return ["reviewed-model"];
+      if (command === "get_provider_projection") return { providerName: "test", model: "reviewed-model",
+        generation: 2, snapshotFingerprint: "sha256:after", available: true, capabilities: {}, limitations: [] };
+      throw new Error(`unexpected command: ${command}`);
+    });
+    useAppStore.setState({ ...governanceActions, governanceProposals: [proposal], governanceStatus: "ready",
+      currentModel: "test-model", providerProjection: null });
+    const { DebugPanel } = await import("@/components/debug/DebugPanel");
+    const { unmount } = render(<DebugPanel />);
+    try {
+      const candidate = await screen.findByRole("textbox", { name: "Reviewed model identifier" });
+      const apply = screen.getByRole("button", { name: "Apply reviewed model" });
+      expect(apply).toBeDisabled();
+      expect(applications).toBe(0);
+      fireEvent.change(candidate, { target: { value: "reviewed-model" } });
+      fireEvent.click(apply);
+      await screen.findByText(/Applied write failed/);
+      expect(candidate).toHaveValue("reviewed-model");
+      expect(applications).toBe(1);
+      expect(useAppStore.getState().governanceProposals[0]?.status).toBe("approved");
+      fireEvent.click(apply);
+      await screen.findByText("Model applied for new requests. Active runs keep their snapshot.");
+      expect(applications).toBe(2);
+      expect(useAppStore.getState().currentModel).toBe("reviewed-model");
+      expect(useAppStore.getState().governanceProposals[0]?.status).toBe("applied");
+      expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).not.toContain("review_governance_change");
+      expect(confirm).not.toHaveBeenCalled();
+    } finally { unmount(); }
   });
 
   it("pauses debug diagnostics polling while hidden and refreshes once when visible", async () => {

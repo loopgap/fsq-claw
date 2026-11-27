@@ -2647,12 +2647,64 @@ describe("AppStore", () => {
     expect(useAppStore.getState().currentModel).toBe("old-model");
   });
 
-  it("keeps the old model when governance application fails", async () => {
+  it("keeps the old model when proposing its change fails", async () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
     useAppStore.setState({ currentModel: "old-model" });
     vi.mocked(invoke).mockRejectedValue(new Error("governance approval required"));
 
     await expect(useAppStore.getState().setModel("new-model")).rejects.toThrow("governance approval required");
     expect(useAppStore.getState().currentModel).toBe("old-model");
+  });
+
+  it("reconciles explicit model applications only from matching durable and runtime readback", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
+    for (const scenario of ["success", "lost-reply", "uncommitted", "wrong-config", "wrong-snapshot", "wrong-reply", "late-readback"]) {
+      const proposal = governanceProposalFixture({ status: scenario === "uncommitted" ? "approved" : "applied" });
+      const projection = { providerName: "test", model: "new-model", generation: 2,
+        snapshotFingerprint: scenario === "wrong-snapshot" ? "sha256:other" : "sha256:after",
+        available: true, capabilities: { tools: true, streaming_tool_calls: true, model_discovery: true,
+          structured_output: false, multimodal_input: false }, limitations: [] };
+      useAppStore.setState({ currentModel: scenario === "late-readback" ? "newer-model" : "old-model", modelsError: null,
+        providerProjection: scenario === "late-readback" ? { ...projection, model: "newer-model", generation: 3,
+          snapshotFingerprint: "sha256:newer" } : null });
+      vi.mocked(invoke).mockClear();
+      let applications = 0;
+      vi.mocked(invoke).mockImplementation(async (command) => {
+        if (command === "apply_model_change") {
+          applications += 1;
+          if (scenario === "lost-reply" && applications === 1) throw new Error("reply lost");
+          return { generation: 2, fingerprint: scenario === "wrong-reply" ? "sha256:wrong" : "sha256:after" };
+        }
+        if (command === "get_config") return { model: scenario === "wrong-config" ? "another-model" : "new-model", theme: "dark" };
+        if (command === "get_provider_projection") return projection;
+        if (command === "list_governance_proposals") return [proposal];
+        if (command === "get_models") return ["new-model"];
+        throw new Error(`unexpected command: ${command}`);
+      });
+      const application = useAppStore.getState().applyModelChange("gov:model-1", "new-model");
+      if (scenario === "success") {
+        await application;
+        expect(useAppStore.getState().currentModel).toBe("new-model");
+        expect(useAppStore.getState().modelsError).toBeNull();
+      } else {
+        await expect(application).rejects.toThrow();
+        expect(useAppStore.getState().modelsError).not.toBeNull();
+        if (scenario === "late-readback") expect(useAppStore.getState().currentModel).toBe("newer-model");
+        if (scenario === "lost-reply") {
+          await useAppStore.getState().applyModelChange("gov:model-1", "new-model");
+          expect(useAppStore.getState().currentModel).toBe("new-model");
+          expect(useAppStore.getState().modelsError).toBeNull();
+        }
+      }
+      expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "apply_model_change")).toEqual(
+        Array.from({ length: scenario === "lost-reply" ? 2 : 1 }, () => ["apply_model_change", { proposalId: "gov:model-1", model: "new-model" }]),
+      );
+      expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).not.toContain("review_governance_change");
+    }
+    vi.mocked(invoke).mockClear();
+    for (const candidate of ["", "x".repeat(257), "模".repeat(100)]) {
+      await expect(useAppStore.getState().applyModelChange("gov:model-1", candidate)).rejects.toThrow();
+    }
+    expect(invoke).not.toHaveBeenCalled();
   });
 });

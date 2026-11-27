@@ -734,6 +734,7 @@ export interface AppState {
   loadTools: () => Promise<void>;
   loadModels: () => Promise<void>;
   setModel: (model: string) => Promise<GovernanceProposal | undefined>;
+  applyModelChange: (proposalId: string, model: string) => Promise<void>;
   loadGovernanceProposals: () => Promise<void>;
   reviewGovernanceChange: (proposalId: string, decision: "approve" | "reject", reviewerId?: string) => Promise<void>;
 
@@ -1025,6 +1026,43 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (e) {
       set({ modelsError: String(e) });
       throw e;
+    }
+  },
+
+  applyModelChange: async (proposalId, model) => {
+    try {
+      if (!isTauriRuntimeAvailable()) throw new Error(translateText("run.previewUnavailable"));
+      const candidate = model.trim();
+      if (!candidate || new TextEncoder().encode(candidate).byteLength > 256) throw new Error(translateText("panel.modelCandidateInvalid"));
+      const application = await invoke<{ generation: number; fingerprint: string }>("apply_model_change", {
+        proposalId, model: candidate,
+      }).then((value) => ({ value, error: null }), (error: unknown) => ({ value: null, error }));
+      // A lost reply can follow activation. Read the actual state before reporting it.
+      const [projection, config, proposals] = await Promise.all([
+        invoke<ProviderProjection>("get_provider_projection"),
+        invoke<{ model: string }>("get_config"),
+        invoke<GovernanceProposal[]>("list_governance_proposals"),
+      ]);
+      const newer = get().providerProjection;
+      if ((newer && newer.generation > projection.generation) || config.model !== projection.model) {
+        throw new Error(translateText("panel.modelReadbackMismatch"));
+      }
+      set({ currentModel: config.model, configStatus: "ready", providerProjection: projection,
+        providerProjectionStatus: "ready", providerProjectionError: null,
+        governanceProposals: proposals, governanceStatus: proposals.length > 0 ? "ready" : "empty", governanceError: null });
+      if (application.error !== null) throw application.error;
+      const receipt = proposals.find((proposal) => proposal.proposal_id === proposalId);
+      if (receipt?.domain !== "model" || receipt.target !== "config.agent.model" || receipt.status !== "applied"
+        || config.model !== candidate || receipt.after_fingerprint !== projection.snapshotFingerprint
+        || application.value?.fingerprint !== receipt.after_fingerprint
+        || application.value.generation !== projection.generation) {
+        throw new Error(translateText("panel.modelReadbackMismatch"));
+      }
+      set({ modelsError: null });
+      await get().loadModels();
+    } catch (error) {
+      set({ modelsError: String(error) });
+      throw error;
     }
   },
 
