@@ -14,7 +14,7 @@ try {
         (($settlement[0].RequiredTests | Sort-Object) -join ',') -cne (($settlementCases | Sort-Object) -join ',')) {
         throw 'Real work settlement must retain its native multiwaiter, cancellation and readmission regressions'
     }
-    $contextCases = @('agent::tests::build_request_reserves_output_tools_and_protocol_headroom','agent::tests::test_auxiliary_requests_share_the_hard_context_budget','agent::tests::streaming_text_preserves_token_order_and_persists_final_message','session::tests::persisted_request_budget_cannot_clear_read_only')
+    $contextCases = @('agent::tests::build_request_reserves_output_tools_and_protocol_headroom','agent::tests::request_tool_catalog_uses_projected_costs_without_mutating_the_lease','agent::tests::request_tool_catalog_cannot_restore_disabled_or_missing_tools','agent::tests::agent_tool_profile_filters_prompt_and_fails_closed_at_dispatch','agent::tests::test_auxiliary_requests_share_the_hard_context_budget','agent::tests::streaming_text_preserves_token_order_and_persists_final_message','session::tests::persisted_request_budget_cannot_clear_read_only','services::tests::startup_read_probes_close_before_lifecycle_upgrade')
     $failureCases = @(($contracts | Where-Object Name -eq 'failure-race-unit-contract').RequiredTests)
     if (@($contextCases | Where-Object { $failureCases -notcontains $_ }).Count) {
         throw 'Primary context, auxiliary isolation, text-stream catalog and durable decoding regressions must remain required'
@@ -58,7 +58,7 @@ try {
         throw 'Original connection, owner isolation, renewal and cancellation must retain their native executable regressions'
     }
     $modelSocket = @($contracts | Where-Object Name -eq 'model-socket-admission-contract')
-    $requiredModelSocket = @('host::provider::tests::model_socket_ordinary_queue_is_bounded_and_fifo','host::provider::tests::model_socket_cancelled_and_expired_waiters_never_claim_or_send','host::provider::tests::model_socket_disconnect_is_durable_and_blocks_unconfirmed_reuse')
+    $requiredModelSocket = @('host::provider::tests::model_socket_ordinary_queue_is_bounded_and_fifo','host::provider::tests::model_socket_cancelled_and_expired_waiters_never_claim_or_send','host::provider::tests::model_socket_disconnect_is_durable_and_blocks_unconfirmed_reuse','host::provider::tests::local_inspection_catalog_requires_original_user_and_matching_call','host::provider::tests::local_inspection_result_of_an_ordinary_goal_reaches_model_socket','host::provider::tests::multimodal_history_uses_selected_gateway_and_local_inspection_stays_text_only','host::provider::tests::local_inspection_obeys_the_context_limits_and_deadline')
     if ($IsWindows) {
         if ($modelSocket.Count) { throw 'Unix model socket evidence cannot be inferred on Windows' }
     } elseif ($modelSocket.Count -ne 1 -or $modelSocket[0].Group -ne 'execution' -or
@@ -67,6 +67,13 @@ try {
         (($modelSocket[0].RequiredTests | Sort-Object) -join ',') -cne (($requiredModelSocket | Sort-Object) -join ',')) {
         throw 'Ordinary admission requires all native model socket and durable replay regressions'
     }
+    $headless = @($contracts | Where-Object Name -eq 'headless-inspection-contract')
+    if (($IsWindows -and $headless.Count) -or (-not $IsWindows -and (
+        $headless.Count -ne 1 -or $headless[0].Package -ne 'claw' -or
+        $headless[0].Command -notcontains 'linux-embedded' -or
+        $headless[0].RequiredTests.Count -ne 1 -or
+        $headless[0].RequiredTests -notcontains 'private_host_projects_runs_and_replays_after_restart'
+    ))) { throw 'Default offline health must retain real request, ACK, replay and restart evidence on Linux' }
     if (-not $IsWindows) {
         $hostBatch = @(Get-RuntimeContractBatches -Contracts @($modelSocket[0], ($contracts | Where-Object Name -eq 'explicit-skill-cli-contract')))
         if ($hostBatch.Count -ne 1 -or $hostBatch[0].Sections.Count -ne 2 -or

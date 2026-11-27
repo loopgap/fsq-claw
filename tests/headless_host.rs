@@ -176,11 +176,13 @@ fn damaged_storage_without_backup_returns_static_startup_error() {
     assert_eq!(runtime["type"], "result", "{runtime}");
     assert_eq!(runtime["data"]["mode"], "storage_recovery");
     assert_eq!(runtime["data"]["reconciliation_required"], true);
+    eprintln!("damaged-store startup diagnostic: {runtime}");
     assert!(
         runtime["data"]["startup_error"]
             .as_str()
             .unwrap()
-            .contains("paired backup")
+            .contains("paired backup"),
+        "unexpected storage recovery diagnostic: {runtime}"
     );
     assert_eq!(std::fs::read(&config.memory.path).unwrap(), damaged);
     let rejected = rpc(&socket, request("start", "", json!({})));

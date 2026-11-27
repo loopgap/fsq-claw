@@ -1827,42 +1827,47 @@ async fn verify_existing_memory_layout(
             )));
         }
     };
-    let exists: Result<(i64,), _> = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_storage_layout')")
-        .fetch_one(&mut connection).await;
-    let (exists,) = match exists {
-        Ok(value) => value,
-        Err(error) if sqlite_damage(&error) => return Ok(()),
-        Err(error) => {
-            return Err(RuntimeServiceError::State(format!(
-                "inspect memory layout: {error}"
-            )));
+    let result = async {
+        let exists: Result<(i64,), _> = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_storage_layout')")
+            .fetch_one(&mut connection).await;
+        let (exists,) = match exists {
+            Ok(value) => value,
+            Err(error) if sqlite_damage(&error) => return Ok(()),
+            Err(error) => {
+                return Err(RuntimeServiceError::State(format!(
+                    "inspect memory layout: {error}"
+                )));
+            }
+        };
+        if exists != 0 {
+            let layout: Option<(String, String)> = sqlx::query_as(
+                "SELECT graph_database, memory_backups FROM runtime_storage_layout WHERE id=1",
+            )
+            .fetch_optional(&mut connection)
+            .await
+            .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+            let graph = graph_path
+                .to_str()
+                .ok_or_else(|| RuntimeServiceError::State("graph path is not UTF-8".to_string()))?;
+            let backups = memory_backups
+                .to_str()
+                .ok_or_else(|| RuntimeServiceError::State("backup path is not UTF-8".to_string()))?;
+            if layout
+                .as_ref()
+                .is_some_and(|(old_graph, old_backups)| old_graph != graph || old_backups != backups)
+            {
+                return Err(RuntimeServiceError::State("memory.path is already bound to a different workspace.memory_dir; use the original workspace or a separate memory database".to_string()));
+            }
         }
-    };
-    if exists != 0 {
-        let layout: Option<(String, String)> = sqlx::query_as(
-            "SELECT graph_database, memory_backups FROM runtime_storage_layout WHERE id=1",
-        )
-        .fetch_optional(&mut connection)
-        .await
-        .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
-        let graph = graph_path
-            .to_str()
-            .ok_or_else(|| RuntimeServiceError::State("graph path is not UTF-8".to_string()))?;
-        let backups = memory_backups
-            .to_str()
-            .ok_or_else(|| RuntimeServiceError::State("backup path is not UTF-8".to_string()))?;
-        if layout
-            .as_ref()
-            .is_some_and(|(old_graph, old_backups)| old_graph != graph || old_backups != backups)
-        {
-            return Err(RuntimeServiceError::State("memory.path is already bound to a different workspace.memory_dir; use the original workspace or a separate memory database".to_string()));
-        }
+        Ok(())
     }
+    .await;
+    // Recovery may upgrade this shared lifecycle lock immediately after the probe.
     connection
         .close()
         .await
         .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
-    Ok(())
+    result
 }
 
 fn sqlite_damage(error: &sqlx::Error) -> bool {
@@ -3630,6 +3635,64 @@ mod tests {
         let resolved = resolve_runtime_path(Path::new("memory.sqlite3")).unwrap();
         assert!(resolved.is_absolute());
         assert!(resolved.parent().is_some_and(Path::is_dir));
+    }
+
+    #[tokio::test]
+    async fn startup_read_probes_close_before_lifecycle_upgrade() {
+        use sqlx::Connection;
+
+        let root = tempfile::tempdir().unwrap();
+        let memory = root.path().join("memory.sqlite3");
+        let graph = root.path().join("graph.sqlite3");
+        let backups = root.path().join("backups");
+        std::fs::write(&memory, b"not a sqlite database").unwrap();
+        let mut connection = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&graph)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::query("CREATE TABLE graph_runs (id INTEGER PRIMARY KEY)")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO graph_runs VALUES (1)")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+        let memory_lock = FileLock::for_database(&memory, LockKind::Lifecycle).unwrap();
+        let graph_lock = FileLock::for_database(&graph, LockKind::Lifecycle).unwrap();
+
+        for iteration in 0..16 {
+            let memory_guard = Arc::new(memory_lock.shared().await.unwrap());
+            verify_existing_memory_layout(&memory, &graph, &backups, Arc::clone(&memory_guard))
+                .await
+                .unwrap();
+            assert_eq!(
+                Arc::strong_count(&memory_guard),
+                1,
+                "damaged-memory worker still holds the lifecycle lease at iteration {iteration}"
+            );
+            drop(memory_guard);
+            assert!(memory_lock.try_exclusive().await.unwrap().is_some());
+
+            let graph_guard = Arc::new(graph_lock.shared().await.unwrap());
+            assert!(
+                graph_has_history(&graph, Arc::clone(&graph_guard))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                Arc::strong_count(&graph_guard),
+                1,
+                "history worker still holds the lifecycle lease at iteration {iteration}"
+            );
+            drop(graph_guard);
+            assert!(graph_lock.try_exclusive().await.unwrap().is_some());
+        }
+        assert_eq!(std::fs::read(memory).unwrap(), b"not a sqlite database");
     }
 
     #[tokio::test]
