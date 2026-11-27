@@ -1,4 +1,4 @@
-# Microduck 集成运行时设计与验证（2026-11-22；2026-11-26 剩余工作整合）
+# Microduck 集成运行时设计与验证（2026-11-22；2026-11-28 收口设计更新）
 
 本文将现有实现、剩余缺口和框架比较收敛为后续实施设计。它不是全部功能通过或发布资格声明。实施清单与历史证据继续保留在 [Microduck TODO](D:/Destop/test/fsq-claw/docs/specs/2026-11-19-microduck-runtime-todo.md)，不复制另一套完成状态。
 
@@ -332,6 +332,70 @@ GC 每轮 32 对象的工作量限制保持。现存先取最旧 32 条再判断
 6. 终态/ACK 时延先按同输入拆解，不预设清理为根因。取消、迟到结果、未沉降 worker、关闭补偿、同/不同run ACK与重开交叉验证；恢复使用原健康连续60秒机制和实际资源，不新增恢复计数表。
 
 退出条件：原100请求、八并发、真实饱和/保护、ACK/取消/关闭及原r42组合通过，记录回到合理基线；解除故障后旧ID零执行、新合法请求非空并完成持久终态。D15缺原账本或等价产物、r42缺原现场时明确保留证据缺口；机制测试可以发现和修复缺陷，不能倒推旧失败的唯一原因。
+
+### 图写入阻塞、急停与完整门收口（2026-11-28）
+
+本节细化上一批的原一秒准备反例及 r42/D15 待办，作为这部分后续实现的执行顺序。当前基线为 `2f804330ff9461d0e77a933ad1e54db81a90ea10`；只读核对与计划更新不代表生产修复或测试通过。继续使用 Karpathy、Ponytail 和 Stop That Shit 的最小共享修复原则。
+
+**已证实的边界与仍缺的证据。** 原失败样本的前三轮普通准备为 852、857、885 ms，第四轮 1,001 ms 时只进入三个工具，停止尚未提交。之后读取的第四请求快照中 `tool_calls=1`、`active_work=1`，保存节点仍为 `AuthorizeTool`、动作 phase 为空。`ExecutionKernel::acquire_selected_tool_permit` 在取得全局、工具及适用的物理许可后才调用 `charge_tool`；因此在该诊断读数形成时许可已取得，Prepared 尚未在读取的图中可见。诊断发生在一秒期限之后，且各请求顺序读取，不能反推超时瞬间的阶段或排除更早的许可等待。
+
+`GraphRunner::advance` 的 `ExecuteTool` 与 Prepared 预算/动作由同一提交保存；`SqliteCheckpointStore::save_with_prepared_action` 的图写锁覆盖账本预约、SQLite 工作及回执结算。当前累计同步日志和旧节点不足以区分图锁排队、账本锁/发布与 SQLite 提交。原通过的同步诊断、完整契约组与后续失败分别保留，不合成新的通过结论。
+
+#### 功能与诊断契约
+
+- 原请求、GraphOwner、run/action、快照、图 sequence 与 TaskBudget 始终关联；不创建另一张任务表、配置表、许可表或诊断执行器。普通准备、停止、结果提交、终态投影及 ACK 是不同阶段，分别报告是否提交和是否实际进入。
+- 在原 `GraphWriteGuard`/`RunCancellation` 的工作生命周期与既有 tracing 装配点记录操作锁等待、图写锁等待、账本预约、SQLite 连接/事务、回执结算及 Prepared 可见时刻。每个现有图运行只保留一条活跃写入记录；结束时清除或留下一个有界摘要，不持有新强引用延长任务。需要扩展 `RunDiagnostics` 时只增加可缺失的只读字段，旧记录为未知，全部消费者同步验证；不改变 graph v2、checkpoint v5 或 ledger v3。
+- 阶段记录使用单调时钟，带原身份、sequence、阶段进入/结束及观测时间。写锁持有与等待分别计量；嵌套阶段、不同线程或不同请求的累计时间不得相加当作墙钟。由受信代码记录的阶段用于定位，不能成为授权、恢复或成功判据。
+- 账本内部的本地 mutex、OS 锁、序列化、文件同步、rename 与目录同步从原写入函数记录，使用原调用上下文关联。SQLite 的连接获取、BEGIN/写入/COMMIT、WAL 解绑与实际回执分别确认；没有原身份的维护写入明确标记为维护，不猜测所属请求。
+- 诊断不得预约写入、调用 provider/工具、刷新期限或导出 prompt、SQL 参数、Base64 和其他 owner 的数据。常态不连续保存逐次同步日志；细粒度采样只在原诊断开关或测试中启用，并验证关闭时的开销。记录缺失、截断或并发变化明确显示，不能填零或以旧节点冒充当前阻塞点。
+
+#### 串行实施与退出条件
+
+| 工作 | 原实现与文件责任 | 同批验证及退出条件 |
+| --- | --- | --- |
+| 固定失败与输入 | 原 `facade_estop_under_load`、捕获 manifest、原质量 registry；复用已提交源码和锁文件 | 保存原首错；六普通席、四普通持有者、两 provider、零 waiting、八轮和一秒断言不变。按原 UTC/单调时钟区分期限与后续诊断，不把停止未提交计作停止延迟 |
+| 补齐阶段观测 | `graph.rs`、`checkpoint.rs`、`storage_budget.rs`、原 `ManagedWalConnection`；需要时扩展 `projection.rs` 与 `facade.rs` 只读投影 | 可定位许可取得后至 Prepared 可见间的阶段；同 run 两次写入、取消后的迟到写入不能相互覆盖。诊断读取零写入、零新许可和零外部调用；旧消费者、字段缺失及日志截断明确处理 |
+| 建立确定性反例 | 原 checkpoint/graph、storage、VFS 和 facade 目标，复用现有通知与写入屏障 | 每个故障先证明屏障实际到达、真实 SQLite/账本或 socket 发生预期行为。失败时解除屏障、abort/join 模拟任务并排空实际工作，保留必要现场；不新增测试 runner 或重写被测存储器 |
+| 共享根因修复 | 只修改反例证实的共享函数及其调用者，先核对 CodeGraph 影响面与当前源码 | 红测转绿且原成功路径保持；保留原 owner、容量、回执、durable-before-I/O、取消沉降和未决隔离。改锁范围、合并转换或调度前均证明其资源和恢复后果 |
+| 跨层闭环 | 原存储累积、八并发、动作恢复、robot_brain、关闭及 ACK 目标 | 成功/失败/取消、迟到结算、显式 ACK 重试、强杀/重开各有真实结果；Prepared/Uncertain 零自动重发。ACKPending 与未沉降工作继续保护；只在 ACK 及真实工作结束后要求可退休记录归零 |
+| 性能与完整门 | 原 Linux 镜像、Windows 原生入口、profile/包、原 `quality-check.ps1` | 局部和跨层通过后，按同输入一次预热及三次原八轮样本验收；首次失败保留并停止剩余性能重复。最后固定同 HEAD/锁、处理文件归属和容量，再实际执行全部 required stage；任一 Fail/NotRun 不关闭全局状态 |
+
+#### 必须落入原目标的故障矩阵
+
+| 故障位置 | 必须观察的行为 |
+| --- | --- |
+| 等待图写锁或操作锁时取消 | 未开始写入的任务不新增 leaf I/O；已经由工作者持有的原许可直到实际沉降才释放；后续合法请求可用 |
+| 账本预约发布前失败 | 不向 VFS 返回新授权、不派发工具；原账本及已有 owner/未决记录保持 |
+| 文件同步、rename 或目录同步失败 | 不把失败发布解释为已成功预约；原临时/发布状态可以诊断，显式恢复不丢失已承诺容量 |
+| 授权已发布、SQLite 尚未写入时丢弃等待者 | 原预约、owner 和工作仍受保护；实际未绑定路径按原规则结算，不能提前制造零增长回执 |
+| SQLite 工作或 COMMIT 被阻塞、取消及返回错误 | 区分尚未开始、已回滚、已提交与未知；未知状态保留，取消不能释放仍由 SQLite 工作者持有的 grant/写锁 |
+| COMMIT 后回执解绑或结算失败 | 已提交数据仍存在，原回执可用于显式结算；不重复 SQL、重新申请身份或重执行工具 |
+| Prepared 提交前强杀 | 重开读取原图/预算/账本，按真实持久边界恢复；不能将仅已获得许可误判为动作已发送 |
+| Prepared 后、发送后丢 ACK 或强杀 | 原动作继续 Uncertain/恢复隔离；停止与普通动作分别保存，零自动重发，停止 ACK 不宣称物理静止 |
+| 结果已提交、终态或 ACK 投影受压 | 原结果可读，原 ID 显式重试只完成投影/ACK；正文、附件和调用次数保持 |
+| 关闭与迟到提交竞争 | 控制记录、lease、graph guard、WAL 预约随实际工作沉降；关闭失败明确报告，不能清空记录掩盖剩余许可 |
+
+`GraphRequestLimiter` 能控制预约入口，不能替代真实账本发布；`WalWritePublishBarrier` 能控制账本发布后窗口，不能替代 SQLite 写入；VFS 的 `pause_next_write` 能控制真实 WAL 写入，不能证明图写锁排队。原 `managed_checkpoint_request_uses_original_trace_and_keeps_work_until_cancelled`、`managed_graph_runner_uses_original_trace_for_actions_and_cancel` 与 `managed_prepared_action_and_budget_share_one_actual_wal_receipt` 分别保留并扩展缺失窗口，不能用一个替身通过覆盖整条链。跨进程故障由父进程握手确认边界后强杀，最多保存一份必要输入与首错，不循环复制整树。
+
+#### 修复选择、资源与验收
+
+先量化实际阻塞再选择改法：图锁排队占主因时评估缩短临界区或原受信停止/终态的有界调度，不能把所有预约提前到锁外造成新的容量饱和；账本成本占主因时仅合并有证据证明等价的转换或消除真正无状态变化的重复发布，不能省掉必需同步；SQLite 等待占主因时核对原池、事务、维护锁和 worker 生命周期，不直接增加池、busy_timeout 或重试。必要持久成本或外部 I/O 没有安全优化空间时如实保留门失败，不牺牲稳定性与恢复来达标。
+
+编译前运行原联合缓存容量检查。最近实测 8,445,273,609 B，距 8 GiB 上限仅 144,660,983 B；新编译须先确认峰值及可退休的本批生成物，不另设缓存目录隐藏超额。`.tmp`、evidence 及合计容量各自验收，保护数据与其他所有者文件不作为可删除缓存。Rust 改动后只重测受影响资源场景，旧发布包/RSS不能代替新源码；真实发布/CI profile 的 5 MiB 守卫与本轮 8 MiB 对照分别运行。
+
+验证顺序继续使用原入口，先运行新反例的精确 selector，转绿后按兼容 feature/profile 合批；新必需用例并入 `quality-contracts.psm1` 和原框架自检：
+
+```text
+cargo test --locked -p claw-runtime --features robot --lib checkpoint::tests
+cargo test --locked -p claw-runtime --features robot --lib storage_budget::tests
+cargo test --locked -p claw-memory sqlite_vfs
+cargo test --locked -p claw-runtime --features robot --test facade_estop_under_load --test execution_recovery_contract --test microduck_action_recovery --test robot_brain
+cargo test --locked -p claw-runtime --features robot --test storage_reservation_accumulation --test embodied_concurrency_contract
+```
+
+批次边界补原备份/服务关闭、严格 Clippy、共享消费者与框架自检；输入最终固定后执行 `cargo fmt --all -- --check`、workspace Clippy/check/test 及 `quality-check.ps1 -Stage all -StrictGitState`，保留既有 GUI required 要求。Unix 专项必须在唯一镜像的原生 Linux `/tmp` 实际非零执行，Windows 原生存储/SHM/恢复证据另验；不能用两平台不同输入相互替代。性能诊断与产品执行数量分别记录，阶段耗时不累加为墙钟。
+
+收口必须同时具备根因反例、共享修复、故障与恢复结果、原一秒组合、无泄漏及同 HEAD 完整门。r42/D15 缺少原库或 model socket 输入时，只能登记可核对的等价验证及缺失项，不能标记原问题已复现或关闭。真机/HIL、长稳与物理急停仍为独立验收；本节不改变媒体 GC 暂缓、其他 Agent 所有权、真实数据和外部发布边界。
 
 ### context、传输与持久视觉批次
 
