@@ -35,8 +35,8 @@ export type ImageDetail = "auto" | "low" | "high";
 export type ContentPart =
   | { type: "text"; text: string }
   | { type: "file_text"; name: string; media_type: string; text: string }
-  | { type: "image_url"; url: string; detail?: ImageDetail }
-  | { type: "image_base64"; media_type: string; data: string; detail?: ImageDetail };
+  | { type: "image_url"; url: string; detail?: ImageDetail | null }
+  | { type: "image_base64"; media_type: string; data: string; detail?: ImageDetail | null };
 
 /** Core error classification; adapters preserve these fields without parsing message text. */
 export interface RuntimeErrorInfo {
@@ -45,6 +45,15 @@ export interface RuntimeErrorInfo {
   retryable: boolean;
   recovery_required: boolean;
   audit_reference?: string | null;
+}
+
+/** Read-only original input; editing it creates a new request identity. */
+export interface RunInput {
+  thread_id: string;
+  request_id: string;
+  run_id: string;
+  user_message: string;
+  input_parts: ContentPart[];
 }
 
 /** A failed native start may have reached its durable claim despite a lost reply. */

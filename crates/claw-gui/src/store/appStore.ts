@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { ActionSummary, ChatHistoryMessage, ContentPart, RobotDiagnostics, RuntimeErrorInfo } from "@/types/api";
+import type { ActionSummary, ChatHistoryMessage, ContentPart, RobotDiagnostics, RunInput, RuntimeErrorInfo } from "@/types/api";
 import { translateText } from "@/i18n";
 
 export type { ActionSummary, ContentPart, RobotDiagnostics } from "@/types/api";
@@ -47,6 +47,9 @@ export interface ChatMessage {
   };
   threadId?: string;
   inputParts?: ContentPart[];
+  /** Only a durable context/resource failure exposes an editable input source. */
+  failedRunId?: string;
+  failedRequestId?: string;
 }
 
 /** Project the Rust history wire DTO into the store's presentation shape. */
@@ -443,13 +446,15 @@ function projectRunSnapshot(snapshot: RunSnapshot): RunSnapshot {
 function appendRunFailureMessage(
   messages: ChatMessage[],
   runId: string,
+  requestId: string,
   threadId: string,
   activeThreadId: string | null,
   error: RunSnapshot["error"],
 ): ChatMessage[] {
   if (threadId !== activeThreadId) return messages;
   const messageId = `${runId}:error`;
-  if (messages.some((message) => message.id === messageId)) return messages;
+  const existing = messages.findIndex((message) => message.id === messageId);
+  if (existing >= 0 && !error) return messages;
   const detail = error?.message?.trim();
   // Only the core error classification may describe retry semantics, and the
   // durable event carries no wall-clock stamp: a locally generated timestamp
@@ -460,16 +465,17 @@ function appendRunFailureMessage(
   const content = error?.retryable
     ? `${base} (${translateText("run.retryable")})`
     : base;
-  return [
-    ...messages,
-    {
-      id: messageId,
-      role: "system",
-      content,
-      timestamp: null,
-      threadId,
-    },
-  ];
+  const failure: ChatMessage = {
+    id: messageId,
+    role: "system",
+    content,
+    timestamp: null,
+    threadId,
+    ...(error && !error.recovery_required && (error.code === "context" || error.code === "resource_limit")
+      ? { failedRunId: runId, failedRequestId: requestId } : {}),
+  };
+  return existing < 0 ? [...messages, failure]
+    : messages.map((message, index) => index === existing ? failure : message);
 }
 
 /**
@@ -682,6 +688,7 @@ export interface AppState {
   messages: ChatMessage[];
   /** One bounded, volatile admission draft; canonical replies/events settle its identity. */
   pendingChatRequest: PendingChatRequest | null;
+  readFailedRunInput: (runId: string) => Promise<RunInput>;
   streamingMessageId: string | null;
   currentModel: string | null;
   configStatus: ProjectionStatus;
@@ -971,9 +978,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
       set((s) => {
         const run = s.runs[runId];
+        const failed = s.messages.some((message) => message.id === `${runId}:error` && message.threadId === activeThreadId);
         return { pendingChatRequest: s.pendingChatRequest?.requestId === request?.requestId ? null : s.pendingChatRequest,
-          ...(s.activeThreadId === activeThreadId ? { activeRunId: runId,
-            isLoading: run ? !isTerminalRunState(run.state) && !requiresOperatorRunState(run.state) : true } : {}) };
+          ...(s.activeThreadId === activeThreadId ? { activeRunId: failed ? null : runId,
+            isLoading: run ? !isTerminalRunState(run.state) && !requiresOperatorRunState(run.state) : !failed } : {}) };
       });
       return true;
     } catch (e) {
@@ -997,6 +1005,28 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
       return false;
     }
+  },
+
+  readFailedRunInput: async (runId) => {
+    if (!isTauriRuntimeAvailable()) throw new Error(translateText("run.previewUnavailable"));
+    const state = get();
+    const source = state.messages.find((message) => message.failedRunId === runId);
+    const threadId = state.activeThreadId;
+    const generation = threadProjectionGeneration;
+    if (!threadId || source?.threadId !== threadId || !source.failedRequestId
+      || state.isLoading || state.pendingChatRequest) {
+      throw new Error(translateText("chat.failedInputUnavailable"));
+    }
+    const input = await invoke<RunInput>("get_failed_run_input", { threadId, runId });
+    if (!isCurrentThreadProjection(threadId, generation, get().activeThreadId)
+      || get().isLoading || get().pendingChatRequest || !get().messages.includes(source)) {
+      throw new Error(translateText("chat.newerDraftKept"));
+    }
+    if (input.thread_id !== threadId || input.run_id !== runId || input.request_id !== source.failedRequestId
+      || typeof input.user_message !== "string" || !Array.isArray(input.input_parts)) {
+      throw new Error(translateText("chat.failedInputUnavailable"));
+    }
+    return input;
   },
 
   clearChat: async () => {
@@ -1558,7 +1588,39 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const history = await invoke<ChatHistoryMessage[]>("get_history", { threadId: id });
       if (!isCurrentThreadProjection(id, requestGeneration, get().activeThreadId)) return;
-      set({ messages: history.map(projectChatHistoryMessage), isLoading: false });
+      const projected = history.map(projectChatHistoryMessage);
+      set({ messages: projected, isLoading: false });
+      const projectedRuns = get().runs;
+      const projectedActiveRunId = get().activeRunId;
+      try {
+        const latest = await invoke<RunSnapshot | null>("get_latest_run_snapshot", { threadId: id });
+        if (!isCurrentThreadProjection(id, requestGeneration, get().activeThreadId)
+          || get().messages !== projected) return;
+        if (!latest) return;
+        if (latest.thread_id !== id || typeof latest.run_id !== "string" || typeof latest.request_id !== "string") {
+          throw new Error(translateText("chat.failedInputUnavailable"));
+        }
+        if (get().runs[latest.run_id] !== projectedRuns[latest.run_id]
+          || get().activeRunId !== projectedActiveRunId) return;
+        const removed = isRemovedRunState(latest.state);
+        set((state) => {
+          const nextRuns = { ...state.runs };
+          if (removed) delete nextRuns[latest.run_id];
+          else nextRuns[latest.run_id] = projectRunSnapshot(latest);
+          return { runs: boundRunProjection(nextRuns, latest.run_id),
+            activeRunId: removed ? null : latest.run_id,
+            pendingChatRequest: matchesPendingChat(state.pendingChatRequest, latest) ? null : state.pendingChatRequest,
+            isLoading: !isTerminalRunState(latest.state) && !requiresOperatorRunState(latest.state),
+            messages: latest.state === "failed"
+              ? appendRunFailureMessage(state.messages, latest.run_id, latest.request_id, id, id, latest.error)
+              : state.messages };
+        });
+      } catch (error) {
+        if (!isCurrentThreadProjection(id, requestGeneration, get().activeThreadId)
+          || get().messages !== projected) return;
+        set((state) => ({ messages: [...state.messages, { id: crypto.randomUUID(), role: "system",
+          content: translateText("chat.latestRunUnavailable", { detail: runtimeErrorMessage(error) }), timestamp: null, threadId: id }] }));
+      }
     } catch (error) {
       console.error("Failed to restore thread:", error);
       if (!isCurrentThreadProjection(id, requestGeneration, get().activeThreadId)) return;
@@ -1825,6 +1887,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? appendRunFailureMessage(
               projectedMessages,
               snapshot.run_id,
+              snapshot.request_id,
               snapshot.thread_id,
               state.activeThreadId,
               snapshot.error,
@@ -1968,6 +2031,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? appendRunFailureMessage(
               projectedMessages,
               runId,
+              nextRun.request_id,
               nextRun.thread_id,
               state.activeThreadId,
               nextRun.error,

@@ -20,8 +20,9 @@ use claw_api::{
     Action, ActionSummary, BudgetPhase, ClawError, CommandRequest, ConfigUpdateResult,
     EccCycleProjection, EccReviewDecision, EccReviewStatus, EccStage, ExecutionRequest,
     GovernanceDecision, GovernanceDomain, GovernanceProposal, GovernanceStatus, LifecyclePhase,
-    Message, PolicyDecision, RunLifecycleState, RunSnapshot, RuntimeErrorInfo, RuntimeEvent,
-    RuntimeEventKind, RuntimeLifecycleSnapshot, StepEvent, TaskBudget, ToolCall, ToolSemantics,
+    Message, PolicyDecision, RunInput, RunLifecycleState, RunSnapshot, RuntimeErrorInfo,
+    RuntimeEvent, RuntimeEventKind, RuntimeLifecycleSnapshot, StepEvent, TaskBudget, ToolCall,
+    ToolSemantics,
 };
 use futures::FutureExt;
 use std::collections::{BTreeMap, HashMap};
@@ -4841,6 +4842,135 @@ impl RuntimeFacade {
             }
         }
         Ok(())
+    }
+
+    /// Read the latest durable run in a thread without admitting or executing work.
+    pub async fn get_latest_run_snapshot(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<RunSnapshot>, RuntimeFacadeError> {
+        Ok(self
+            .services
+            .session_manager()
+            .get_latest_request(RUNTIME_NAMESPACE, thread_id)
+            .await?
+            .map(record_to_snapshot))
+    }
+
+    /// Read original failed chat input for explicit editing into a new request.
+    /// This never changes the source run, renews its budget or re-executes its work.
+    pub async fn get_failed_run_input(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+    ) -> Result<RunInput, RuntimeFacadeError> {
+        let record = self
+            .services
+            .session_manager()
+            .get_request_by_run(RUNTIME_NAMESPACE, run_id)
+            .await?
+            .ok_or_else(|| RuntimeFacadeError::RunNotFound(run_id.to_string()))?;
+        if record.thread_id != thread_id {
+            return Err(ClawError::PermissionDenied(
+                "failed input belongs to another thread".into(),
+            )
+            .into());
+        }
+        if record.state != crate::RequestState::Failed
+            || record.lifecycle_state != RunLifecycleState::Failed
+            || !record.error.as_ref().is_some_and(|error| {
+                matches!(error.code.as_str(), "context" | "resource_limit")
+                    && !error.recovery_required
+            })
+            || record.recovery_action.is_some()
+            || record.skill_invocations.is_some()
+            || record.tool_call.is_some()
+        {
+            return Err(ClawError::Config(
+                "original failed chat input is unavailable for editing".into(),
+            )
+            .into());
+        }
+        validate_durable_replay_identity(&record)?;
+        let owner = crate::GraphOwner {
+            namespace: record.namespace,
+            thread_id: record.thread_id.clone(),
+            request_id: record.request_id.clone(),
+            trace_id: record.trace_id,
+        };
+        let mut input = RunInput {
+            thread_id: record.thread_id,
+            request_id: record.request_id,
+            run_id: record.run_id,
+            user_message: record.user_message,
+            input_parts: record.input_parts,
+        };
+        if input.input_parts.len() > claw_api::MAX_MULTIMODAL_PARTS {
+            return Err(ClawError::ResourceLimit("stored input has too many parts".into()).into());
+        }
+        let limit = self
+            .current_snapshot()
+            .config
+            .runtime
+            .resources
+            .max_item_bytes;
+        fn json_size<T: serde::Serialize>(value: &T, limit: usize) -> Result<usize, ClawError> {
+            claw_api::budget::serialized_json_size(value, limit)
+                .map_err(|error| ClawError::ResourceLimit(error.to_string()))
+        }
+        let mut encoded_bytes = json_size(&input, limit)?;
+        // Bound the complete reply before reading any image or allocating Base64.
+        for part in &input.input_parts {
+            if let claw_api::ContentPart::ImageRef {
+                reference, detail, ..
+            } = part
+            {
+                let encoded_image = reference
+                    .length
+                    .checked_add(2)
+                    .map(|length| length / 3)
+                    .and_then(|length| length.checked_mul(4))
+                    .and_then(|length| usize::try_from(length).ok())
+                    .ok_or_else(|| {
+                        ClawError::ResourceLimit("stored input encoded length overflow".into())
+                    })?;
+                let empty = claw_api::ContentPart::ImageBase64 {
+                    media_type: reference.mime_type.clone(),
+                    data: String::new(),
+                    detail: *detail,
+                };
+                let overhead = json_size(&empty, limit)?;
+                encoded_bytes = encoded_bytes
+                    .checked_sub(json_size(part, limit)?)
+                    .and_then(|bytes| bytes.checked_add(encoded_image))
+                    .and_then(|bytes| bytes.checked_add(overhead))
+                    .filter(|bytes| *bytes <= limit)
+                    .ok_or_else(|| {
+                        ClawError::ResourceLimit(
+                            "original input does not fit the complete encoded reply".into(),
+                        )
+                    })?;
+            }
+        }
+        for (index, part) in input.input_parts.iter_mut().enumerate() {
+            if let claw_api::ContentPart::ImageRef {
+                reference, detail, ..
+            } = part
+            {
+                let data = self
+                    .services
+                    .media_store()
+                    .read_user_input(reference, &owner, index)
+                    .await?;
+                *part = claw_api::ContentPart::ImageBase64 {
+                    media_type: reference.mime_type.clone(),
+                    data: claw_api::media::encode_image_base64(&data),
+                    detail: *detail,
+                };
+            }
+        }
+        json_size(&input, limit)?;
+        Ok(input)
     }
 
     pub async fn get_run_snapshot(&self, run_id: &str) -> Result<RunSnapshot, RuntimeFacadeError> {

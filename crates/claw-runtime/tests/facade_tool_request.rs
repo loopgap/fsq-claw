@@ -3,9 +3,9 @@
 use async_trait::async_trait;
 use claw_api::{
     ChatRequest, ClawError, CommandRequest, ContentPart, ExecutionState, FunctionCall,
-    GovernanceDecision, Provider, Response, RunLifecycleState, RunSnapshot, StreamChunk, Tool,
-    ToolCompletionEvidence, ToolContent, ToolExecutionContext, ToolLimits, ToolLocalWorkLifetime,
-    ToolOutput, ToolRecoveryCapabilities, ToolSemantics,
+    GovernanceDecision, Provider, ProviderCapabilities, Response, RunLifecycleState, RunSnapshot,
+    StreamChunk, Tool, ToolCompletionEvidence, ToolContent, ToolExecutionContext, ToolLimits,
+    ToolLocalWorkLifetime, ToolOutput, ToolRecoveryCapabilities, ToolSemantics,
 };
 use claw_config::Config;
 use claw_runtime::{
@@ -21,14 +21,23 @@ use tokio::sync::{Barrier, Notify, Semaphore};
 
 const TOOL: &str = "explicit_probe";
 const SETTLE: Duration = Duration::from_secs(5);
+const INPUT_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2uoAAAAASUVORK5CYII=";
 
 #[derive(Default)]
-struct NoProvider(AtomicUsize);
+struct NoProvider(AtomicUsize, bool);
 
 #[async_trait]
 impl Provider for NoProvider {
     fn name(&self) -> &'static str {
         "must-not-run"
+    }
+    fn capabilities(&self) -> ProviderCapabilities {
+        if self.1 {
+            ProviderCapabilities::openai_chat_completions()
+        } else {
+            ProviderCapabilities::text_only()
+        }
     }
     async fn is_available(&self) -> bool {
         true
@@ -1682,6 +1691,309 @@ async fn chat_admission_rejections_do_not_create_durable_requests() {
 }
 
 #[tokio::test]
+async fn accepted_failed_chat_input_survives_restarts_without_reexecution() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.agent.context_window = 16_384;
+    config.agent.max_tokens = 512;
+    let provider = Arc::new(NoProvider(AtomicUsize::new(0), true));
+    let tool = Arc::new(ProbeTool::new());
+    let (mut services, mut facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let mut original = request(&facade, &services, "failed-chat-input").await;
+    original.user_message = format!("你好🙂\n\"{}", "original ".repeat(20_000));
+    original.input_parts = vec![
+        ContentPart::FileText {
+            name: "事实.txt".into(),
+            media_type: "text/plain".into(),
+            text: "原始\n\"事实".into(),
+        },
+        ContentPart::ImageBase64 {
+            media_type: "image/png".into(),
+            data: INPUT_PNG.into(),
+            detail: Some(claw_api::ImageDetail::Low),
+        },
+    ];
+    let accepted = facade.start(original.clone()).await.unwrap();
+    let failed = wait_state(&facade, &accepted.run_id, RunLifecycleState::Failed).await;
+    assert_eq!(failed.error.as_ref().unwrap().code, "context", "{failed:?}");
+    let record = services
+        .session_manager()
+        .get_request_by_run("runtime", &accepted.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        record.input_parts[1],
+        ContentPart::ImageRef { .. }
+    ));
+    assert_eq!(record.budget.as_ref().unwrap().usage.provider_calls, 0);
+    assert_eq!(record.budget.as_ref().unwrap().usage.tool_calls, 0);
+    for reopen in 0..=2 {
+        if reopen > 0 {
+            facade.shutdown().await.unwrap();
+            drop(facade);
+            drop(services);
+            (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+        }
+        let input = facade
+            .get_failed_run_input(&original.thread_id, &accepted.run_id)
+            .await
+            .unwrap();
+        assert_eq!(input.thread_id, original.thread_id);
+        assert_eq!(input.request_id, original.request_id);
+        assert_eq!(input.run_id, accepted.run_id);
+        assert_eq!(input.user_message, original.user_message);
+        assert_eq!(input.input_parts, original.input_parts);
+        assert_eq!(
+            facade
+                .get_latest_run_snapshot(&original.thread_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .run_id,
+            accepted.run_id
+        );
+        let replay = facade.start(original.clone()).await.unwrap();
+        assert!(replay.replay);
+        assert_eq!(replay.run_id, accepted.run_id);
+        assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    }
+    assert!(matches!(
+        facade
+            .get_failed_run_input("wrong-thread", &accepted.run_id)
+            .await,
+        Err(RuntimeFacadeError::Claw(ClawError::PermissionDenied(_)))
+    ));
+    assert!(matches!(
+        facade
+            .get_failed_run_input(&original.thread_id, "missing-run")
+            .await,
+        Err(RuntimeFacadeError::RunNotFound(_))
+    ));
+    let mut edited = original.clone();
+    edited.user_message = "edited request".into();
+    edited.input_parts.clear();
+    assert!(matches!(
+        facade.start(edited.clone()).await,
+        Err(RuntimeFacadeError::Claw(
+            ClawError::IdempotencyConflict { .. }
+        ))
+    ));
+    edited.request_id = "edited-failed-chat-input".into();
+    let newer = facade
+        .start_tool(edited, call(TOOL, "new independent request"))
+        .await
+        .unwrap();
+    assert_ne!(newer.run_id, accepted.run_id);
+    wait_state(
+        &facade,
+        &newer.run_id,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    assert!(
+        facade
+            .get_failed_run_input(&original.thread_id, &newer.run_id)
+            .await
+            .is_err()
+    );
+    facade.acknowledge(&newer.run_id).await.unwrap();
+    let latest = facade
+        .get_latest_run_snapshot(&original.thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.run_id, newer.run_id);
+    assert_eq!(latest.state, RunLifecycleState::Completed);
+    assert!(
+        facade
+            .get_latest_run_snapshot("empty-thread")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+    facade.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_chat_input_readback_checks_media_owner_integrity_and_encoded_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.agent.context_window = 16_384;
+    config.agent.max_tokens = 512;
+    let provider = Arc::new(NoProvider(AtomicUsize::new(0), true));
+    let tool = Arc::new(ProbeTool::new());
+    let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let mut original = request(&facade, &services, "failed-file-media").await;
+    original.user_message = "input ".repeat(17_000);
+    let mut image =
+        claw_api::media::decode_image_base64("image/png", INPUT_PNG, 256 * 1024).unwrap();
+    // A valid PNG with bounded padding exercises the file-backed storage path.
+    image.resize(100 * 1024, 0);
+    original.input_parts = vec![ContentPart::ImageBase64 {
+        media_type: "image/png".into(),
+        data: claw_api::media::encode_image_base64(&image),
+        detail: None,
+    }];
+    let accepted = facade.start(original.clone()).await.unwrap();
+    let failed = wait_state(&facade, &accepted.run_id, RunLifecycleState::Failed).await;
+    assert_eq!(failed.error.as_ref().unwrap().code, "context", "{failed:?}");
+    let stored = services
+        .session_manager()
+        .get_request_by_run("runtime", &accepted.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let ContentPart::ImageRef { reference, .. } = &stored.input_parts[0] else {
+        panic!("input must persist a real media reference")
+    };
+    let media_path = config
+        .workspace
+        .memory_dir
+        .join("media")
+        .join(format!("{}.bin", reference.id));
+    assert_eq!(std::fs::read(&media_path).unwrap(), image);
+    let mut connection = sqlx::SqliteConnection::connect(&format!(
+        "sqlite://{}",
+        config
+            .workspace
+            .memory_dir
+            .join("graph-checkpoints.db")
+            .display()
+    ))
+    .await
+    .unwrap();
+    for (update, value) in [
+        (
+            "UPDATE media_objects SET namespace = ? WHERE id = ?",
+            "runtime",
+        ),
+        (
+            "UPDATE media_objects SET thread_id = ? WHERE id = ?",
+            original.thread_id.as_str(),
+        ),
+        (
+            "UPDATE media_objects SET request_id = ? WHERE id = ?",
+            original.request_id.as_str(),
+        ),
+        (
+            "UPDATE media_objects SET trace_id = ? WHERE id = ?",
+            accepted.trace_id.as_str(),
+        ),
+        (
+            "UPDATE media_objects SET action_id = ? WHERE id = ?",
+            "input:0",
+        ),
+        (
+            "UPDATE media_objects SET source = ? WHERE id = ?",
+            "user-input",
+        ),
+    ] {
+        sqlx::query(update)
+            .bind("wrong-owner")
+            .bind(&reference.id)
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        let rejected = facade
+            .get_failed_run_input(&original.thread_id, &accepted.run_id)
+            .await;
+        sqlx::query(update)
+            .bind(value)
+            .bind(&reference.id)
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                rejected,
+                Err(RuntimeFacadeError::Claw(ClawError::PermissionDenied(_)))
+            ),
+            "{update}: {rejected:?}"
+        );
+    }
+    sqlx::query("UPDATE media_objects SET pending_delete = 1 WHERE id = ?")
+        .bind(&reference.id)
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    let retired = facade
+        .get_failed_run_input(&original.thread_id, &accepted.run_id)
+        .await;
+    sqlx::query("UPDATE media_objects SET pending_delete = 0 WHERE id = ?")
+        .bind(&reference.id)
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    assert!(matches!(
+        retired,
+        Err(RuntimeFacadeError::Claw(ClawError::PermissionDenied(_)))
+    ));
+    connection.close().await.unwrap();
+    let mut damaged = image.clone();
+    damaged[100] ^= 1;
+    std::fs::write(&media_path, &damaged).unwrap();
+    let corrupt = facade
+        .get_failed_run_input(&original.thread_id, &accepted.run_id)
+        .await;
+    std::fs::write(&media_path, &image).unwrap();
+    assert!(matches!(
+        corrupt,
+        Err(RuntimeFacadeError::Claw(ClawError::Serialization(_)))
+    ));
+    std::fs::remove_file(&media_path).unwrap();
+    let missing = facade
+        .get_failed_run_input(&original.thread_id, &accepted.run_id)
+        .await;
+    std::fs::write(&media_path, &image).unwrap();
+    assert!(matches!(
+        missing,
+        Err(RuntimeFacadeError::Claw(ClawError::Io(_)))
+    ));
+    assert_eq!(
+        facade
+            .get_failed_run_input(&original.thread_id, &accepted.run_id)
+            .await
+            .unwrap()
+            .input_parts,
+        original.input_parts
+    );
+    facade.shutdown().await.unwrap();
+    drop(facade);
+    drop(services);
+    config.runtime.resources.max_item_bytes = 128 * 1024;
+    let (_, reopened) = open(&config, vec![tool.clone()], provider.clone()).await;
+    // The complete Base64 reply exceeds the new host limit. A missing file must
+    // not be read first, and the source request must remain unchanged.
+    std::fs::remove_file(&media_path).unwrap();
+    let overflow = reopened
+        .get_failed_run_input(&original.thread_id, &accepted.run_id)
+        .await;
+    std::fs::write(&media_path, &image).unwrap();
+    assert!(
+        matches!(
+            overflow,
+            Err(RuntimeFacadeError::Claw(ClawError::ResourceLimit(_)))
+        ),
+        "{overflow:?}"
+    );
+    assert_eq!(
+        reopened
+            .get_run_snapshot(&accepted.run_id)
+            .await
+            .unwrap()
+            .state,
+        RunLifecycleState::Failed
+    );
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn explicit_tool_missing_physical_identity_performs_no_io() {
     let root = tempfile::tempdir().unwrap();
     let provider = Arc::new(NoProvider::default());
@@ -1835,6 +2147,12 @@ async fn explicit_tool_shutdown_retains_real_work_until_settlement() {
         .await
         .unwrap();
     let entered = tokio::time::timeout(SETTLE, tool.entered.notified()).await;
+    assert!(
+        facade
+            .get_failed_run_input("tools-shutdown", &accepted.run_id)
+            .await
+            .is_err()
+    );
     let before = facade.resource_snapshot();
     let closing = {
         let facade = facade.clone();

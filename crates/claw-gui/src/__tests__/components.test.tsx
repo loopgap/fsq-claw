@@ -6,13 +6,18 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useAppStore, type ContextState, type GovernanceProposal, type WorktreeState } from "@/store/appStore";
 import { workspacePathLabel } from "@/components/workspace/WorkspacePath";
-import type { AgentToolProfile, MemorySearchResult } from "@/types/api";
+import type { AgentToolProfile, MemorySearchResult, RunInput } from "@/types/api";
 import App from "@/App";
 
 const governanceActions = {
   loadGovernanceProposals: useAppStore.getState().loadGovernanceProposals,
   reviewGovernanceChange: useAppStore.getState().reviewGovernanceChange,
   applyModelChange: useAppStore.getState().applyModelChange,
+};
+
+const chatActions = {
+  sendMessage: useAppStore.getState().sendMessage,
+  readFailedRunInput: useAppStore.getState().readFailedRunInput,
 };
 
 function toolProfileProposal(): GovernanceProposal {
@@ -101,6 +106,91 @@ describe("Components", () => {
     // Should render sidebar
     expect(document.querySelector("aside")).toBeInTheDocument();
     expect(document.querySelector(".motion-panel-view")).toHaveClass("motion-panel-view");
+  });
+
+  it("restores accepted failed input explicitly without replaying its original request", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    useAppStore.setState({ ...chatActions, activeThreadId: "failed-thread", activeRunId: null, pendingChatRequest: null,
+      messages: [
+        { id: "original-user", role: "user", content: "original request", timestamp: null, threadId: "failed-thread" },
+        { id: "failed-run:error", role: "system", content: "Context exceeded", timestamp: null, threadId: "failed-thread", failedRunId: "failed-run", failedRequestId: "original-request" },
+      ] });
+    const original: RunInput = { thread_id: "failed-thread", request_id: "original-request", run_id: "failed-run",
+      user_message: "original request", input_parts: [
+        { type: "file_text", name: "facts.txt", media_type: "text/plain", text: "原始事实" },
+        { type: "image_base64", media_type: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2uoAAAAASUVORK5CYII=", detail: null },
+      ] };
+    vi.mocked(invoke).mockImplementation(async (command) => command === "get_failed_run_input" ? original : "new-run");
+    const { ChatPanel } = await import("@/components/chat/ChatPanel");
+    const { unmount } = render(<StrictMode><ChatPanel /></StrictMode>);
+    try {
+      const restore = screen.getByRole("button", { name: "Restore failed input" });
+      await act(async () => fireEvent.click(restore));
+      await waitFor(() => expect(screen.getByRole("textbox", { name: "Message Claw" })).toHaveValue("original request"));
+      expect(screen.getByText("facts.txt")).toBeInTheDocument();
+      expect(screen.getByText("Stored image 2")).toBeInTheDocument();
+      expect(screen.getByText(/Review the original run before submitting/)).toBeInTheDocument();
+      expect(invoke).toHaveBeenCalledOnce();
+      expect(invoke).toHaveBeenCalledWith("get_failed_run_input", { threadId: "failed-thread", runId: "failed-run" });
+      fireEvent.change(screen.getByRole("textbox", { name: "Message Claw" }), { target: { value: "edited request" } });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send message" })));
+      await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+      const submitted = vi.mocked(invoke).mock.calls[1]?.[1] as { requestId: string; content: string; inputParts: unknown[] };
+      expect(submitted.content).toBe("edited request");
+      expect(submitted.requestId).not.toBe(original.request_id);
+      expect(submitted.inputParts).toEqual(original.input_parts);
+      expect(useAppStore.getState().messages.find((message) => message.id === "original-user")?.content).toBe("original request");
+    } finally { unmount(); }
+  });
+
+  it("keeps new drafts and threads when an original input read finishes late", async () => {
+    const { ChatInput } = await import("@/components/chat/ChatInput");
+    for (const change of ["edit", "thread", "source", "unmount"] as const) {
+      let finish!: (input: RunInput) => void;
+      const read = vi.fn(() => new Promise<RunInput>((resolve) => { finish = resolve; }));
+      const send = vi.fn().mockResolvedValue(true);
+      const view = render(<StrictMode><ChatInput onSend={send} isLoading={false} threadId="original-thread"
+        recoveryRunId="original-run" onRestore={read} /></StrictMode>);
+      const textbox = screen.getByRole("textbox", { name: "Message Claw" });
+      const restore = screen.getByRole("button", { name: "Restore failed input" });
+      fireEvent.click(restore);
+      fireEvent.click(restore);
+      expect(read).toHaveBeenCalledOnce();
+      expect(read).toHaveBeenCalledWith("original-run");
+      expect(restore).toHaveAttribute("aria-busy", "true");
+      if (change === "edit") fireEvent.change(textbox, { target: { value: "new local draft" } });
+      else if (change === "thread" || change === "source") view.rerender(<StrictMode><ChatInput onSend={send} isLoading={false}
+        threadId={change === "thread" ? "new-thread" : "original-thread"}
+        recoveryRunId={change === "source" ? "new-run" : "original-run"} onRestore={read} /></StrictMode>);
+      else view.unmount();
+      await act(async () => finish({ thread_id: "original-thread", request_id: "original-request", run_id: "original-run",
+        user_message: "late original", input_parts: [] }));
+      if (change !== "unmount") {
+        expect(screen.getByRole("textbox", { name: "Message Claw" })).toHaveValue(change === "edit" ? "new local draft" : "");
+        expect(screen.queryByText(/Review the original run before submitting/)).not.toBeInTheDocument();
+        view.unmount();
+      }
+      expect(send).not.toHaveBeenCalled();
+    }
+  });
+
+  it("does not replace a draft or send work when original input restoration fails or exceeds its limit", async () => {
+    const { ChatInput } = await import("@/components/chat/ChatInput");
+    for (const result of ["missing", "oversized"] as const) {
+      const read = result === "missing" ? vi.fn().mockRejectedValue(new Error("original media is missing"))
+        : vi.fn().mockResolvedValue({ thread_id: "thread", request_id: "original-request", run_id: "original-run",
+          user_message: "x".repeat(8 * 1024 * 1024), input_parts: [] });
+      const send = vi.fn().mockResolvedValue(true);
+      const { unmount } = render(<ChatInput onSend={send} isLoading={false} threadId="thread" recoveryRunId="original-run" onRestore={read} />);
+      fireEvent.click(screen.getByRole("button", { name: "Restore failed input" }));
+      await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(result === "missing" ? "original media is missing" : "8 MiB"));
+      expect(screen.getByRole("textbox", { name: "Message Claw" })).toHaveValue("");
+      fireEvent.change(screen.getByRole("textbox", { name: "Message Claw" }), { target: { value: "new draft" } });
+      expect(screen.getByRole("button", { name: "Restore failed input" })).toBeDisabled();
+      expect(read).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+      unmount();
+    }
   });
 
   it("provides workspace switching and management controls in the sidebar", async () => {

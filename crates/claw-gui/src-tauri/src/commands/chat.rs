@@ -184,6 +184,42 @@ pub async fn resume_run(
 }
 
 #[tauri::command]
+pub async fn get_latest_run_snapshot(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<Option<claw_api::RunSnapshot>, RuntimeErrorInfo> {
+    state
+        .ensure_open()
+        .map_err(|error| RuntimeErrorInfo::from_error(&ClawError::Execution(error)))?;
+    validate_thread_id(&thread_id)
+        .map_err(|error| RuntimeErrorInfo::from_error(&ClawError::Config(error)))?;
+    state
+        .facade
+        .get_latest_run_snapshot(&thread_id)
+        .await
+        .map_err(|error| error.runtime_error_info())
+}
+
+/// Project original input only; the user explicitly edits and submits a new request.
+#[tauri::command]
+pub async fn get_failed_run_input(
+    state: State<'_, AppState>,
+    thread_id: String,
+    run_id: String,
+) -> Result<claw_api::RunInput, RuntimeErrorInfo> {
+    state
+        .ensure_open()
+        .map_err(|error| RuntimeErrorInfo::from_error(&ClawError::Execution(error)))?;
+    validate_thread_id(&thread_id)
+        .map_err(|error| RuntimeErrorInfo::from_error(&ClawError::Config(error)))?;
+    state
+        .facade
+        .get_failed_run_input(&thread_id, &run_id)
+        .await
+        .map_err(|error| error.runtime_error_info())
+}
+
+#[tauri::command]
 pub async fn get_run_snapshot(
     state: State<'_, AppState>,
     run_id: String,

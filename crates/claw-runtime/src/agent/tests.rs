@@ -2917,7 +2917,12 @@ fn durable_user_media_is_not_reserved_twice() {
         tool_call_id: None,
         tool_calls: None,
     });
-    assert!(matches!(agent.build_request(), Err(ClawError::Agent(_))));
+    let error = agent.build_request().unwrap_err();
+    assert!(matches!(error, ClawError::Context(_)));
+    assert_eq!(
+        claw_api::RuntimeErrorInfo::from_error(&error).code,
+        "context"
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 

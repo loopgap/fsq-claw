@@ -10,6 +10,8 @@
 
 ## 当前收口状态（2026-11-27）
 
+已接纳失败输入的只读恢复已接通：原 thread/request/run、文字、文件和图片可在重开后恢复到空草稿，编辑后使用新身份；原 User 和已执行工作保留。事件先于启动回复、迟到快照、线程切换和读取期间编辑均由原 store/组件回归覆盖。两平台原 Facade、存储压力、Agent、Tauri chat 回归与严格静态/消费者、框架自检通过；GUI 五项检查、审计、治理及受控桌面/375px/键盘验收通过。Linux 首轮证据只读挂载失败和 Windows 的 WinGet rg 启动失败均保留，后验仅修正执行环境。[本批输入核对](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/gui-input-closure-20261127.json)追加当前阶段，完整门、容量、原生 GUI、发布和外部验收仍为 UNVERIFIED。
+
 治理工具 profile 已完成同库原子应用及两平台后验，见[本批证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/profile-atomic-closure-20261127.json)。真实 SQL 拒绝会同时回滚 profile 与 Applied；提交前后强杀各重开两次，客户端丢弃等待仍完成原写入及投影，原回执重复读取不再次更新。原工具/技能、claim、管理写入、VFS、严格 Clippy、消费者与框架通过；Linux 原八轮急停许可泄漏为零。模型跨存储软件对账已通过本批验证；GUI 模型应用已接通并通过受控组件验收；错误适配与原生 Tauri 继续验收。压缩/预览已复用原持久 profile 读取：原缓存缺失反例真实失败，候选 Windows 的 25 项上下文/媒体及 33 项工具/技能、Linux 的对应 25 项及 34 项均通过；严格 Clippy、全库消费者、框架、fmt 和输入稳定性通过，见[持久读取证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/profile-binding-closure-20261127.json)。这些结果不替代完整门或发布资格。
 
 真实 Unix 模型 socket 已完成本批软件后验，见[准入与断供证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/model-socket-closure-20261127.json)。共享 Facade 在 durable claim 前保留客户端生命周期，取消、丢弃和过期等待释放原槽位；claim 开始后继续原持久写入与收尾。Linux 原 binary 35项、CLI 13项、原取消/claim 53项及八轮急停通过，Windows 原53项和两平台严格 Clippy、框架自检与格式通过；各平台与框架自检不累加为独立产品覆盖。EOF 的远端工作仍为 Uncertain，重启保持原身份和隔离，新请求不能绕过；可信终止对账与其后恢复接口仍待实现。本批不改变额度、期限、权限或路由，不涉及真机、媒体GC和另一所有者文件。
@@ -180,7 +182,7 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 - [x] GUI 工具 profile 消费者已接通提案、人工审批、显式应用和持久回读；enabled/disabled 同步过滤，编辑或切换 Agent 清除候选，迟到结果不覆盖新选择。丢回复、矛盾回执/配置和显式重试复用原身份并入原四用例，未增加测试数量。原五项 npm 检查、273 项测试、审计与 UI/UX 静态门通过；受控组件已验桌面/窄屏/浅色、横屏 DOM 和键盘焦点。详见[GUI 核对](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/gui-profile-closure-20261127.json)。原生 Tauri IPC 仍单独验收。
 - [x] GUI 模型显式应用及回读已接通：不自动批准，核对准确候选、配置、generation/完整指纹及 Applied，丢回复保留原候选和提案重试。原 StrictMode、单飞、错快照/回复、Unicode 限制及治理入口导航回归通过；原五项 npm 检查、审计、UI/UX 静态门和治理检查通过。受控组件实际验桌面、375px 窄屏、浅色和键盘焦点，按钮至少 44px；详见[本批核对](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/gui-model-closure-20261127.json)。这些结果不替代原生 Tauri 或完整门。
 - [ ] GUI 的 413/ACK Busy/gap/确认/输入/恢复状态统一适配，保留正文与可编辑草稿；原生 Tauri、完整 GUI 阶段及全门继续验收。
-- [ ] 已接纳请求进入context/resource_limit终态Failed时，从原持久请求恢复可编辑输入，关联原thread/request/run与附件；不能撤销已接纳User、自动重发、覆写新草稿或借恢复延长原预算。事件先于启动回复、gap/快照、线程切换、迟到结果、重启及超限附件均复验，显式修改后使用新身份。
+- [x] 已接纳 context/resource_limit 终态 Failed 的原输入可只读恢复，关联原 thread/request/run 与有序附件。两次重开、零 provider/tool 重放、六类媒体 owner 错配、删除/损坏/缺失及编码聚合超限通过；原 ID 修改冲突，新 ID 独立执行，更新 ACK receipt 不复活旧失败。原事件/快照、线程切换和迟到编辑回归及两平台原集成/静态/消费者通过；GUI 恢复仅作用于空草稿，不自动发送或延长预算。详情见本批输入核对的追加阶段；原生 GUI 和完整门另行验收。
 - [ ] T13源端最新帧/每适配器一次在途、原生命周期降载/沉降/恢复；先从板卡规格、thermal trip、cgroup和原配置冻结热/内存参数，短测再8h/24h，不改变控制与250ms保障。
 - [ ] 当前release文字/技能/视觉/八并发/恢复分别测RSS/PSS、线程、CPU、模型/工具、payload、SQLite/WAL、媒体/备份；一次预热三次中位、压力p95/p99，旧dev采样不替代。
 - [ ] linked feature/依赖/link map定位5MiB差额，最小收敛且保留安全/恢复/serve/gateway；双架构私有SQLite/loader/manifest/probe及5MiB原守卫实际验。

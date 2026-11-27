@@ -1003,7 +1003,8 @@ impl RuntimeServices {
         &self.checkpoint_store
     }
 
-    #[cfg(test)]
+    /// Shared media storage used by trusted runtime projections.
+    #[must_use]
     pub(crate) fn media_store(&self) -> &Arc<crate::media::MediaStore> {
         &self.media
     }

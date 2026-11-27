@@ -233,6 +233,7 @@ function Get-RuntimeContractDefinitions {
         }
         if ($definition[0] -eq 'direct-tool-request-contract') {
             $definition[5] += @('chat_admission_rejections_do_not_create_durable_requests')
+            $definition[5] += @('accepted_failed_chat_input_survives_restarts_without_reexecution','failed_chat_input_readback_checks_media_owner_integrity_and_encoded_limit')
             $definition[5] += @('profile_apply_rolls_back_failure_and_replays_after_restart','profile_apply_dropped_waiter_finishes_original_projection','profile_apply_rechecks_durable_state_before_updating_the_projection','model_apply_process_kill_reconciles_original_receipt','model_apply_rejects_unreviewed_legacy_and_changed_candidates')
             if ($IsWindows) {
                 $definition[5] = @($definition[5] | Where-Object { $_ -ne 'stop_admission_exhaustion_does_not_release_live_worker' })

@@ -27,6 +27,8 @@ export function ChatPanel() {
   const streamingMessageId = useAppStore((state) => state.streamingMessageId);
   const clearChat = useAppStore((state) => state.clearChat);
   const sendMessage = useAppStore((state) => state.sendMessage);
+  const readFailedRunInput = useAppStore((state) => state.readFailedRunInput);
+  const activeThreadId = useAppStore((state) => state.activeThreadId);
   const currentModel = useAppStore((state) => state.currentModel);
   const { t } = useI18n();
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -41,6 +43,14 @@ export function ChatPanel() {
   const modelFocusRestoreTimerRef = useRef<number | null>(null);
   const [showModelSelector, setShowModelSelector] = useState(false);
   const [clearStatus, setClearStatus] = useState("");
+  const recoveryRunId = useMemo(() => {
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (message.role === "user") return undefined;
+      if (message.threadId === activeThreadId && message.failedRunId && message.failedRequestId) return message.failedRunId;
+    }
+    return undefined;
+  }, [activeThreadId, messages]);
 
   const { messageIdSnapshot, historyWasReplaced, renderedStartIndex } = useMemo(() => {
     const previousMessageIds = previousMessageIdsRef.current;
@@ -283,7 +293,8 @@ export function ChatPanel() {
       </div>
 
       <div className="flex-none">
-        <ChatInput onSend={sendMessage} isLoading={isLoading} />
+        <ChatInput onSend={sendMessage} isLoading={isLoading} threadId={activeThreadId}
+          recoveryRunId={recoveryRunId} onRestore={readFailedRunInput} />
       </div>
     </div>
   );

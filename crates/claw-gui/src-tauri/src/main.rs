@@ -77,6 +77,8 @@ fn main() {
             commands::chat::cancel_run,
             commands::chat::resume_run,
             commands::chat::get_run_snapshot,
+            commands::chat::get_latest_run_snapshot,
+            commands::chat::get_failed_run_input,
             commands::chat::get_runtime_lifecycle,
             commands::chat::acknowledge_run,
             commands::chat::get_history,

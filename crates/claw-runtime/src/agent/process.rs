@@ -1642,7 +1642,7 @@ impl Agent {
             })
         };
         let message_budget = context_window.checked_sub(reserved).ok_or_else(|| {
-            ClawError::Agent(format!(
+            ClawError::Context(format!(
                 "Provider context budget exhausted before conversation messages: window={context_window}, output_reserve={}, headroom={headroom}, fixed_input={}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}, conversation_tokens={}, pinned_messages={}",
                 self.config.max_tokens,
                 system_tokens
@@ -1663,7 +1663,7 @@ impl Agent {
             .context
             .messages_within_budget(message_budget)
             .ok_or_else(|| {
-                ClawError::Agent(format!(
+                ClawError::Context(format!(
                     "Pinned context and latest message group exceed provider input budget of {message_budget} tokens: window={context_window}, output_reserve={}, headroom={headroom}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}, conversation_tokens={}, pinned_messages={}",
                     self.config.max_tokens,
                     self.context.estimated_tokens(),
@@ -1696,7 +1696,7 @@ impl Agent {
         };
         record(accounting)?;
         if request_upper_bound > context_window {
-            return Err(ClawError::Agent(format!(
+            return Err(ClawError::Context(format!(
                 "Provider request exceeds configured context window: upper_bound={request_upper_bound}, window={context_window}, output_reserve={}, headroom={headroom}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}",
                 self.config.max_tokens,
             )));

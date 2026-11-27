@@ -28,7 +28,7 @@ import {
   type RunSnapshot,
   type WorktreeState,
 } from "@/store/appStore";
-import type { ChatHistoryMessage } from "@/types/api";
+import type { ChatHistoryMessage, RunInput } from "@/types/api";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -620,6 +620,7 @@ describe("AppStore", () => {
         const threadId = (args as { threadId: string }).threadId;
         return threadId === "thread-a" ? historyA.promise : historyB.promise;
       }
+      if (command === "get_latest_run_snapshot") return Promise.resolve(null);
       if (command === "get_context") return Promise.resolve(contextState());
       throw new Error(`unexpected command: ${command}`);
     });
@@ -670,6 +671,7 @@ describe("AppStore", () => {
     });
     vi.mocked(invoke).mockImplementation((command, args) => {
       if (command === "get_history") return historyB.promise;
+      if (command === "get_latest_run_snapshot") return Promise.resolve(null);
       if (command === "get_context") return contextB.promise;
       throw new Error(`unexpected command: ${command} ${(args as { threadId?: string } | undefined)?.threadId ?? ""}`);
     });
@@ -703,6 +705,7 @@ describe("AppStore", () => {
     const history = deferred<ChatHistoryMessage[]>();
     vi.mocked(invoke).mockImplementation((command) => {
       if (command === "get_history") return history.promise;
+      if (command === "get_latest_run_snapshot") return Promise.resolve(null);
       if (command === "get_context") return Promise.resolve(contextState());
       throw new Error(`unexpected command: ${command}`);
     });
@@ -742,6 +745,7 @@ describe("AppStore", () => {
           thread_id: "thread-history",
         }]);
       }
+      if (command === "get_latest_run_snapshot") return Promise.resolve(null);
       if (command === "get_context") return Promise.resolve(contextState());
       throw new Error(`unexpected command: ${command}`);
     });
@@ -898,6 +902,7 @@ describe("AppStore", () => {
           ? contextAWhileClearPending.promise
           : contextAAfterClear.promise;
       }
+      if (command === "get_latest_run_snapshot") return Promise.resolve(null);
       throw new Error(`unexpected command: ${command}`);
     });
     useAppStore.setState({
@@ -1013,6 +1018,151 @@ describe("AppStore", () => {
     expect(useAppStore.getState().pendingChatRequest?.requestId).toBe(pendingId);
     expect(await useAppStore.getState().sendMessage("original draft")).toBe(true);
     for (const [, args] of vi.mocked(invoke).mock.calls) expect(args).toEqual(expect.objectContaining({ requestId: pendingId }));
+  });
+
+  it("preserves a failed event before the start reply and fills its identity from gap recovery", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      runtimeEventHandlers.set(event, handler as (runtimeEvent: RuntimeEvent) => void);
+      return () => {};
+    });
+    const admission = deferred<string>();
+    const detailed = deferred<RunSnapshot>();
+    vi.mocked(invoke).mockImplementation((command) => {
+      if (command === "start_run") return admission.promise;
+      if (command === "get_run_snapshot") return detailed.promise;
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const stop = await useAppStore.getState().initializeRuntimeEvents();
+    try {
+      const send = useAppStore.getState().sendMessage("original failed input");
+      const requestId = useAppStore.getState().pendingChatRequest!.requestId;
+      const failure = runtimeSnapshot(3, { state: "failed", request_id: requestId });
+      runtimeEventHandlers.get("runtime-event")?.({ payload: { ...failure, kind: { type: "failed" } } });
+      expect(useAppStore.getState().pendingChatRequest).toBeNull();
+      const genericMessages = useAppStore.getState().messages;
+      expect(genericMessages[genericMessages.length - 1]?.failedRunId).toBeUndefined();
+      detailed.resolve({ ...failure, sequence: 4, error: { code: "context", message: "Original input exceeds context",
+        retryable: false, recovery_required: false, audit_reference: null } });
+      await detailed.promise;
+      await Promise.resolve();
+      admission.resolve(failure.run_id);
+      expect(await send).toBe(true);
+      const state = useAppStore.getState();
+      expect(state.isLoading).toBe(false);
+      expect(state.activeRunId).toBeNull();
+      expect(state.runs[failure.run_id]).toBeUndefined();
+      expect(state.messages.filter((message) => message.id === `${failure.run_id}:error`)).toEqual([
+        expect.objectContaining({ failedRunId: failure.run_id, failedRequestId: requestId,
+          content: expect.stringContaining("Original input exceeds context") }),
+      ]);
+      expect(state.messages.filter((message) => message.role === "user")).toHaveLength(1);
+    } finally { stop(); }
+  });
+
+  it("restores failed input identity from durable history without restoring an older failure after ACK", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const original: RunInput = { thread_id: "thread-1", request_id: "request-1", run_id: "run-1",
+      user_message: "durable original", input_parts: [{ type: "file_text", name: "facts.txt", media_type: "text/plain", text: "facts" }] };
+    const failed = runtimeSnapshot(2, { state: "failed", error: { code: "resource_limit", message: "Input is too large",
+      retryable: false, recovery_required: false, audit_reference: null } });
+    let latest = failed;
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_history") return [{ id: "durable-user", role: "user", content: original.user_message,
+        timestamp: null, thread_id: original.thread_id }];
+      if (command === "get_context") return contextState();
+      if (command === "get_latest_run_snapshot") return latest;
+      if (command === "get_failed_run_input") return original;
+      throw new Error(`unexpected command: ${command}`);
+    });
+    await useAppStore.getState().setActiveThread("thread-1");
+    const restoredMessages = useAppStore.getState().messages;
+    expect(restoredMessages[restoredMessages.length - 1]).toEqual(expect.objectContaining({
+      failedRunId: "run-1", failedRequestId: "request-1", timestamp: null,
+    }));
+    expect(await useAppStore.getState().readFailedRunInput("run-1")).toEqual(original);
+    expect(useAppStore.getState().messages[0].content).toBe(original.user_message);
+    expect(invoke).not.toHaveBeenCalledWith("start_run", expect.anything());
+    latest = runtimeSnapshot(1, { state: "completed", run_id: "new-ack", request_id: "new-request" });
+    await useAppStore.getState().setActiveThread("thread-1");
+    expect(useAppStore.getState().messages).toHaveLength(1);
+    expect(useAppStore.getState().messages[0].failedRunId).toBeUndefined();
+    expect(useAppStore.getState().activeRunId).toBeNull();
+  });
+
+  it("rejects failed input readback with a mismatched identity or unresolved admission", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const source: ChatMessage = { id: "run-1:error", role: "system", content: "context exceeded", timestamp: null,
+      threadId: "thread-1", failedRunId: "run-1", failedRequestId: "request-1" };
+    useAppStore.setState({ messages: [source] });
+    const original: RunInput = { thread_id: "thread-1", request_id: "request-1", run_id: "run-1",
+      user_message: "original", input_parts: [] };
+    for (const field of ["thread_id", "run_id", "request_id"] as const) {
+      vi.mocked(invoke).mockResolvedValue({ ...original, [field]: "wrong" });
+      await expect(useAppStore.getState().readFailedRunInput("run-1")).rejects.toThrow("unavailable for editing");
+      expect(useAppStore.getState().messages).toEqual([source]);
+    }
+    vi.mocked(invoke).mockClear();
+    const pending = { threadId: "thread-1", requestId: "unresolved", content: "new draft", inputParts: [],
+      messageId: "pending-user", mayExist: true };
+    useAppStore.setState({ pendingChatRequest: pending });
+    await expect(useAppStore.getState().readFailedRunInput("run-1")).rejects.toThrow("unavailable for editing");
+    expect(invoke).not.toHaveBeenCalled();
+    expect(useAppStore.getState().pendingChatRequest).toEqual(pending);
+  });
+
+  it("keeps newer thread and run projections when readbacks arrive late", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      runtimeEventHandlers.set(event, handler as (runtimeEvent: RuntimeEvent) => void);
+      return () => {};
+    });
+    const lateSnapshot = deferred<RunSnapshot>();
+    const lateInput = deferred<RunInput>();
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "get_history") return [];
+      if (command === "get_context") return contextState();
+      if (command === "get_latest_run_snapshot") return (args as { threadId: string }).threadId === "thread-1" ? lateSnapshot.promise : null;
+      if (command === "get_failed_run_input") return lateInput.promise;
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const stop = await useAppStore.getState().initializeRuntimeEvents();
+    try {
+      const loading = useAppStore.getState().setActiveThread("thread-1");
+      await Promise.resolve();
+      await Promise.resolve();
+      const newer = runtimeSnapshot(1, { run_id: "new-run", request_id: "new-request" });
+      runtimeEventHandlers.get("runtime-event")?.({ payload: { ...newer, kind: { type: "started" } } });
+      lateSnapshot.resolve(runtimeSnapshot(1));
+      await loading;
+      expect(useAppStore.getState().activeRunId).toBe(newer.run_id);
+      expect(useAppStore.getState().runs["run-1"]).toBeUndefined();
+      const source: ChatMessage = { id: "run-1:error", role: "system", content: "context exceeded", timestamp: null,
+        threadId: "thread-1", failedRunId: "run-1", failedRequestId: "request-1" };
+      useAppStore.setState({ messages: [source], isLoading: false, activeRunId: null });
+      const reading = useAppStore.getState().readFailedRunInput("run-1");
+      const rejected = expect(reading).rejects.toThrow("new input was kept");
+      await useAppStore.getState().setActiveThread("thread-2");
+      lateInput.resolve({ thread_id: "thread-1", request_id: "request-1", run_id: "run-1", user_message: "stale", input_parts: [] });
+      await rejected;
+      expect(useAppStore.getState().activeThreadId).toBe("thread-2");
+      expect(useAppStore.getState().messages).toEqual([]);
+    } finally { stop(); }
+  });
+
+  it("retains durable history when latest-run metadata is unavailable", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_history") return [{ id: "original", role: "user", content: "durable", timestamp: null, thread_id: "thread-1" }];
+      if (command === "get_context") return contextState();
+      if (command === "get_latest_run_snapshot") throw new Error("original ledger is unavailable");
+      throw new Error(`unexpected command: ${command}`);
+    });
+    await useAppStore.getState().setActiveThread("thread-1");
+    expect(useAppStore.getState().messages[0].content).toBe("durable");
+    expect(useAppStore.getState().messages[1].content).toContain("original ledger is unavailable");
+    expect(useAppStore.getState().messages.some((message) => message.failedRunId)).toBe(false);
+    expect(useAppStore.getState().isLoading).toBe(false);
   });
 
   it("reduces canonical runtime events and clears streaming state on durable completion", async () => {

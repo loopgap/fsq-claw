@@ -365,6 +365,25 @@ impl MediaStore {
         }).await.map_err(|error| ClawError::Execution(format!("media write task failed: {error}")))?
     }
 
+    pub(crate) async fn read_user_input(
+        &self,
+        reference: &MediaRef,
+        owner: &GraphOwner,
+        index: usize,
+    ) -> Result<Vec<u8>, ClawError> {
+        let owned: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM media_objects WHERE id = ? AND namespace = ? AND thread_id = ? AND request_id = ? AND trace_id = ? AND action_id = ? AND source = 'user-input' AND pending_delete = 0)")
+            .bind(&reference.id).bind(&owner.namespace).bind(&owner.thread_id)
+            .bind(&owner.request_id).bind(&owner.trace_id).bind(format!("input:{index}"))
+            .fetch_one(&self.pool).await.map_err(|error| ClawError::Database(error.to_string()))?;
+        if owned == 0 {
+            return Err(ClawError::PermissionDenied(
+                "stored input image does not belong to the original request".into(),
+            ));
+        }
+        self.read(reference, &owner.namespace, &owner.thread_id)
+            .await
+    }
+
     pub(crate) async fn read(
         &self,
         reference: &MediaRef,

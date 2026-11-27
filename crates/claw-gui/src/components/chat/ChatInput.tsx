@@ -2,10 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import { FileText, ImagePlus, LoaderCircle, Paperclip, Send, X } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { runtimeErrorMessage, type ContentPart } from "@/store/appStore";
+import type { RunInput } from "@/types/api";
 
 interface Props {
   onSend: (content: string, inputParts?: ContentPart[]) => Promise<boolean>;
   isLoading: boolean;
+  threadId?: string | null;
+  recoveryRunId?: string;
+  onRestore?: (runId: string) => Promise<RunInput>;
 }
 
 const MAX_ATTACHMENT_PARTS = 8;
@@ -21,7 +25,7 @@ const TEXT_EXTENSIONS = new Set([
 interface PendingAttachment {
   id: string;
   name: string;
-  size: number;
+  size: number | null;
   kind: "image" | "text";
   part: ContentPart;
 }
@@ -49,16 +53,27 @@ function inputJsonBytes(content: string, inputParts: ContentPart[]): number {
   return new TextEncoder().encode(JSON.stringify({ content, inputParts })).byteLength;
 }
 
-export function ChatInput({ onSend, isLoading }: Props) {
+export function ChatInput({ onSend, isLoading, threadId, recoveryRunId, onRestore }: Props) {
   const { t } = useI18n();
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [attachmentError, setAttachmentError] = useState("");
   const [isPreparingAttachment, setIsPreparingAttachment] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [isRestoring, setIsRestoring] = useState(false);
+  const [restorationNotice, setRestorationNotice] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
+  const draftRevisionRef = useRef(0);
+  const restoreFlightRef = useRef(false);
+  const mountedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; draftRevisionRef.current += 1; };
+  }, []);
+  useEffect(() => { draftRevisionRef.current += 1; }, [threadId, recoveryRunId]);
 
   useEffect(() => {
     if (textareaRef.current) {
@@ -69,6 +84,7 @@ export function ChatInput({ onSend, isLoading }: Props) {
 
   const handleFiles = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
+    draftRevisionRef.current += 1;
     setAttachmentError("");
     const selected = Array.from(files);
     if (attachments.length + selected.length > MAX_ATTACHMENT_PARTS) {
@@ -149,7 +165,8 @@ export function ChatInput({ onSend, isLoading }: Props) {
   };
 
   const handleSend = async () => {
-    if ((!input.trim() && attachments.length === 0) || isLoading || isPreparingAttachment) return;
+    if ((!input.trim() && attachments.length === 0) || isLoading || isPreparingAttachment || restoreFlightRef.current) return;
+    draftRevisionRef.current += 1;
     const content = input.trim();
     const parts = attachments.map(({ part }) => part);
     if (inputJsonBytes(content, parts) > MAX_REQUEST_BYTES) {
@@ -165,8 +182,43 @@ export function ChatInput({ onSend, isLoading }: Props) {
       setInput("");
       setAttachments([]);
       setAttachmentError("");
+      setRestorationNotice("");
     } catch (error) {
       setAttachmentError(`${t("chat.sendNotStarted")} ${runtimeErrorMessage(error)}`);
+    }
+  };
+
+  const handleRestore = async () => {
+    if (!recoveryRunId || !onRestore || input.length > 0 || attachments.length > 0
+      || isLoading || isPreparingAttachment || restoreFlightRef.current) return;
+    const revision = draftRevisionRef.current;
+    restoreFlightRef.current = true;
+    setIsRestoring(true);
+    setAttachmentError("");
+    try {
+      const original = await onRestore(recoveryRunId);
+      if (!mountedRef.current || revision !== draftRevisionRef.current) return;
+      if (original.input_parts.length > MAX_ATTACHMENT_PARTS
+        || inputJsonBytes(original.user_message, original.input_parts) > MAX_REQUEST_BYTES) {
+        throw new Error(t("chat.attachmentBudget"));
+      }
+      const restored = original.input_parts.map((part, index): PendingAttachment => {
+        const image = part.type === "image_base64" || part.type === "image_url";
+        const name = part.type === "file_text" ? part.name : t(image ? "chat.restoredImage" : "chat.restoredText", { index: index + 1 });
+        const size = part.type === "image_base64" ? part.data.length / 4 * 3 - (part.data.endsWith("==") ? 2 : part.data.endsWith("=") ? 1 : 0)
+          : part.type === "image_url" ? null : new TextEncoder().encode(part.text).byteLength;
+        return { id: `${original.run_id}:input:${index}`, name, size, kind: image ? "image" : "text", part };
+      });
+      draftRevisionRef.current += 1;
+      setInput(original.user_message);
+      setAttachments(restored);
+      setRestorationNotice(t("chat.restoredInputNotice"));
+      textareaRef.current?.focus();
+    } catch (error) {
+      if (mountedRef.current && revision === draftRevisionRef.current) setAttachmentError(runtimeErrorMessage(error));
+    } finally {
+      restoreFlightRef.current = false;
+      if (mountedRef.current) setIsRestoring(false);
     }
   };
 
@@ -197,13 +249,15 @@ export function ChatInput({ onSend, isLoading }: Props) {
   };
 
   const removeAttachment = (id: string) => {
+    draftRevisionRef.current += 1;
     setAttachments((current) => current.filter((attachment) => attachment.id !== id));
     setAttachmentError("");
   };
 
   const canSend = (input.trim().length > 0 || attachments.length > 0)
     && !isLoading
-    && !isPreparingAttachment;
+    && !isPreparingAttachment
+    && !isRestoring;
 
   return (
     <footer className="composer-shell">
@@ -228,7 +282,7 @@ export function ChatInput({ onSend, isLoading }: Props) {
                 <div key={attachment.id} className="inline-flex min-h-11 max-w-full items-center gap-2 rounded-[4px] border border-border-primary bg-surface-primary px-2 py-1.5 text-xs">
                   {attachment.kind === "image" ? <ImagePlus className="h-4 w-4 shrink-0 text-text-muted" aria-hidden="true" /> : <FileText className="h-4 w-4 shrink-0 text-text-muted" aria-hidden="true" />}
                   <span className="max-w-48 truncate" title={attachment.name}>{attachment.name}</span>
-                  <span className="shrink-0 font-mono text-[11px] text-text-muted">{Math.max(1, Math.round(attachment.size / 1024))} KB</span>
+                  <span className="shrink-0 font-mono text-[11px] text-text-muted">{attachment.size === null ? t("chat.unknownSize") : `${Math.max(1, Math.round(attachment.size / 1024))} KB`}</span>
                   <button
                     type="button"
                     onClick={() => removeAttachment(attachment.id)}
@@ -245,7 +299,7 @@ export function ChatInput({ onSend, isLoading }: Props) {
             id="chat-message"
             ref={textareaRef}
             value={input}
-            onChange={(event) => setInput(event.target.value)}
+            onChange={(event) => { draftRevisionRef.current += 1; setInput(event.target.value); }}
             onKeyDown={handleKeyDown}
             placeholder={t("chat.messagePlaceholder")}
             className="min-h-[3.25rem] max-h-[200px] w-full resize-none bg-transparent px-4 py-3 pr-28 text-base leading-6 text-text-primary placeholder:text-text-muted focus:outline-none"
@@ -292,6 +346,17 @@ export function ChatInput({ onSend, isLoading }: Props) {
         <div className="mt-1.5 min-h-4 text-xs text-danger-500" role={attachmentError ? "alert" : undefined} aria-live="polite">
           {attachmentError}
         </div>
+        {recoveryRunId && onRestore && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-text-secondary">
+            <button type="button" onClick={() => void handleRestore()}
+              disabled={input.length > 0 || attachments.length > 0 || isLoading || isPreparingAttachment || isRestoring}
+              aria-busy={isRestoring} className="ui-btn ui-btn-secondary min-h-11">
+              {t("chat.restoreFailedInput")}
+            </button>
+            <span>{t(input.length > 0 || attachments.length > 0 ? "chat.restoreDraftOccupied" : "chat.restoreInputHint")}</span>
+          </div>
+        )}
+        <div className="mt-1 text-xs text-text-secondary" role="status" aria-live="polite">{restorationNotice}</div>
         <div className="mt-2 flex items-center justify-between gap-3 font-mono text-[10px] uppercase tracking-[0.04em] text-text-muted">
           <span className="truncate">{t("chat.composerHint")}</span>
           <span className="shrink-0 tabular-nums">{attachments.length > 0 ? t("chat.attachments", { count: attachments.length }) : t("chat.chars", { count: input.length })}</span>

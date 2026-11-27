@@ -4526,6 +4526,28 @@ impl SessionManager {
         })
     }
 
+    /// Read the latest accepted identity in a thread, including retired ACK receipts.
+    pub(crate) async fn get_latest_request(
+        &self,
+        namespace: &str,
+        thread_id: &str,
+    ) -> Result<Option<RequestRecord>, ClawError> {
+        let run_id: Option<String> = sqlx::query_scalar(
+            "SELECT run_id FROM (SELECT run_id, created_at AS accepted_at FROM runtime_requests WHERE namespace = ? AND thread_id = ? UNION ALL SELECT run_id, accepted_at FROM runtime_request_receipts WHERE namespace = ? AND thread_id = ?) ORDER BY accepted_at DESC, run_id DESC LIMIT 1",
+        )
+        .bind(namespace)
+        .bind(thread_id)
+        .bind(namespace)
+        .bind(thread_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| ClawError::Database(error.to_string()))?;
+        match run_id {
+            Some(run_id) => self.get_request_by_run(namespace, &run_id).await,
+            None => Ok(None),
+        }
+    }
+
     /// Find a durable request by its stable run identity for reconnects after
     /// the presentation process has restarted.
     pub async fn get_request_by_run(

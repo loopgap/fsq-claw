@@ -654,6 +654,18 @@ pub struct RuntimeEvent {
     pub kind: RuntimeEventKind,
 }
 
+/// Original input projected for editing after a durable chat failure.
+/// Reading it does not resume the source run or authorize a new request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunInput {
+    pub thread_id: String,
+    pub request_id: String,
+    pub run_id: String,
+    pub user_message: String,
+    /// Original ordered parts; stored images are verified and encoded for this view.
+    pub input_parts: Vec<ContentPart>,
+}
+
 /// Durable projection returned when a consumer detects an event gap or
 /// reconnects after the presentation process was restarted.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

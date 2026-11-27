@@ -76,7 +76,9 @@ CLI、TUI、GUI 每个请求都要携带稳定的 `thread_id`、`request_id`、�
 
 `RuntimeFacade::start_with_admission` 保留原结构化错误，同时报告本次尝试是否明确未接纳；原 `start`、受信预算、工具和只读入口保持既有错误 API。该结果复用原 durable claim 交接：准备阶段拒绝和明确的 claim 拒绝可报告未接纳，超时、任务异常及持久化不完整仍是不确定状态。后一次拒绝不能清除同身份前一次丢回复的不确定性。GUI 只保留一个有界、易失的待确认输入，在原回复或匹配事件/快照到达前复用原身份，不自动重发，也不允许把修改后的输入发送为该身份。
 
-GUI 按 UTF-8 JSON 实际长度检查 8 MiB 本地输入暂存，图片先检查 Base64 长度下界再读取；该上限不替代运行时、传输和上下文限制。HTTP 网关在宿主 I/O 前以 413 拒绝超限，分别报告 HTTP body 或含末尾换行的宿主帧层及 262144 B 上限；截断请求的完整实测长度未知时返回空值。明确拒绝时保留可编辑草稿，已接纳后异步失败的草稿恢复仍需独立验收。
+GUI 按 UTF-8 JSON 实际长度检查 8 MiB 本地输入暂存，图片先检查 Base64 长度下界再读取；该上限不替代运行时、传输和上下文限制。HTTP 网关在宿主 I/O 前以 413 拒绝超限，分别报告 HTTP body 或含末尾换行的宿主帧层及 262144 B 上限；截断请求的完整实测长度未知时返回空值。明确拒绝时保留可编辑草稿。
+
+已接纳 chat 进入 `context`/`resource_limit` 终态 Failed 后，`RuntimeFacade::get_failed_run_input` 从原持久请求生成 `RunInput`，保留 thread/request/run 与有序附件；活跃、恢复中和显式工具/技能请求不提供编辑恢复。图片核对原 owner、输入位置、来源与完整性，完整 JSON/Base64 回复先受当前 `max_item_bytes` 约束。`get_latest_run_snapshot` 包含更新的 ACK receipt，避免重启后把旧失败显示为最新运行。Tauri 和 GUI 只适配这两条只读接口：用户显式恢复到空草稿，修改后提交新身份；不撤销原 User、不自动发送、不刷新原预算。读取期间的新草稿、线程切换和迟到结果受到保护。恢复输入不证明之前的工具未执行，操作者仍需查看原运行。
 
 跨 presentation 的运行事件使用 `claw-api::RuntimeEvent`，包含 `trace_id`、可选 `run_id`、单调 `sequence`、snapshot fingerprint 和结构化 `RuntimeEventKind`。UI 可以把它适配成自己的渲染事件，但不能重新定义核心错误、确认、恢复或 ACK 语义。事件缺口必须通过 run/thread snapshot 补偿，最终 assistant 消息以 durable completion 为准。
 
