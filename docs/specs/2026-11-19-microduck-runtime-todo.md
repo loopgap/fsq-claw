@@ -10,6 +10,8 @@
 
 ## 当前收口状态（2026-11-27）
 
+本轮已分批提交 embedded 依赖体积优化（`d669616`）、Linux 失败夹具自检（`8d6dec5`）、离线巡检工具目录裁剪（`48974cb`）和启动恢复探测收尾（`b00074e`）。原并行宿主的启动失败已取得真实回复并定位：记忆布局探测遇到 SQLite 损坏时提前返回，后台连接仍持有共享生命周期锁，导致配对恢复误报维护忙。原反例在 Windows/Linux 均测得锁引用为 2；修复后只读探测返回前实际关闭连接，原损坏字节保持，原三项宿主目标及 Linux embedded profile 的 123 项均退出 0。两平台服务、备份、恢复集成、框架自检和严格 Clippy 通过；针对性用例与整组存在重叠，不累加覆盖。当前本任务源码范围已提交，他人暂存删除及未跟踪 `deploy/` 保持；整体工作树及发布资格仍为 UNVERIFIED。[本轮统一记录](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/release-gate-targeted-20261127.json)保留原失败、输入和后验，当前产物/RSS及完整门继续验收。
+
 已接纳失败输入的只读恢复已接通：原 thread/request/run、文字、文件和图片可在重开后恢复到空草稿，编辑后使用新身份；原 User 和已执行工作保留。事件先于启动回复、迟到快照、线程切换和读取期间编辑均由原 store/组件回归覆盖。两平台原 Facade、存储压力、Agent、Tauri chat 回归与严格静态/消费者、框架自检通过；GUI 五项检查、审计、治理及受控桌面/375px/键盘验收通过。Linux 首轮证据只读挂载失败和 Windows 的 WinGet rg 启动失败均保留，后验仅修正执行环境。[本批输入核对](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/gui-input-closure-20261127.json)追加当前阶段，完整门、容量、原生 GUI、发布和外部验收仍为 UNVERIFIED。
 
 治理工具 profile 已完成同库原子应用及两平台后验，见[本批证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/profile-atomic-closure-20261127.json)。真实 SQL 拒绝会同时回滚 profile 与 Applied；提交前后强杀各重开两次，客户端丢弃等待仍完成原写入及投影，原回执重复读取不再次更新。原工具/技能、claim、管理写入、VFS、严格 Clippy、消费者与框架通过；Linux 原八轮急停许可泄漏为零。模型跨存储软件对账已通过本批验证；GUI 模型应用已接通并通过受控组件验收；错误适配与原生 Tauri 继续验收。压缩/预览已复用原持久 profile 读取：原缓存缺失反例真实失败，候选 Windows 的 25 项上下文/媒体及 33 项工具/技能、Linux 的对应 25 项及 34 项均通过；严格 Clippy、全库消费者、框架、fmt 和输入稳定性通过，见[持久读取证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/profile-binding-closure-20261127.json)。这些结果不替代完整门或发布资格。
@@ -126,12 +128,14 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 - [x] 启动预算与输出完成两项候选已在运动后像上按三方合并应用、核对12文件后像并通过两平台后验；提交 `48fa75867c23b2202ce046f9840f8a784cb47fad`。原 Linux 自检因漏带三份依赖失败，补齐后的同命令通过，299个产品输入保持，原失败不覆盖。
 - [x] 在原 `Agent::build_request` 保留动态context分项，进入原run/checkpoint诊断；读取不再组装prompt、不刷新预算，成功/拒绝都能重算。提交 `39f957a` 的原两平台回归覆盖拒绝持久化、重启读取、旧记录缺值及元数据算术校验；不将估算称为模型实际 token 消耗。
 - [ ] 按run裁剪原 `AgentToolProfile` 的provider catalog，冻结原允许集合/技能依赖；执行仍检查原权限，禁用工具经技能/人工入口也拒绝。
+- [x] 确定性 `microduck health` 使用当前 lease 目录的子集，提示数量、schema 预算与实际请求共用该投影；原 4096 window/2048 output 的宿主用例通过，无须降低输出。缺失/禁用工具不能被投影重新授予，普通模型任务的健康工具结果仍送入真实模型 socket，用户和工具图片不走文字捷径。通用模型任务的技能依赖裁剪仍待实施；静态启动诊断继续报告完整绑定目录。
 - [ ] 验实际window/output/headroom及钳制来源、schema与完整wire；4096/2048无余量、8192配置仍钳制、零边界和离线零provider分别验。
 - [ ] 在已通过的截断文字/流/工具参数、Failed重启零重放及Ollama完成语义回归之外，验证真实>512需求、慢生成、传输流中断和长回答质量；不能把明确拒绝截断等同于512足够。
 - [ ] 复验长线程目标保留、裁剪/压缩收益和真实history；`messages=1`、仿真usage或30次短health均不能关闭长回答能力。
 
 ### 预约、取消与恢复生命周期
 
+- [x] `verify_existing_memory_layout` 的所有查询结果均先等待原 SQLite 连接关闭再返回，避免当前宿主自己的共享锁阻挡配对恢复。`startup_read_probes_close_before_lifecycle_upgrade` 已纳入原必需契约及框架自检，验证损坏记忆、正常图库历史、真实独占锁获取与原件不变；两平台红测和后验均保留。图库历史成功路径原已有正确关闭，本轮没有重写它；维护许可、额度、格式、线程、重试与实际数据保持。
 - [ ] 原native TMPDIR、六席/四持有者/八轮、一秒准备与停止断言下定位r42；采样准入、claim、WAL授权、graph/Prepared、工具进入、终态和ACK的持有者/时延。保留第94/96及100请求旧失败。
 - [ ] 原足够空间active=8夹具证明八请求真实重叠，核对ordinary/tail/allocation/WAL峰值；ACK/沉降后回基线，64条真饱和准确拒绝，不扩大额度。
 - [x] 原facade夹具在普通和只读诊断准入各执行30个不ACK请求；真实工作和许可沉降、正文/尾记录保护、ACK退休、原身份回放及后续请求通过。仅关闭此软件回归，原输入和日志见本轮验证。
@@ -471,7 +475,7 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 - [ ] 验证：部署包真实重打包、manifest 未覆盖文件拒绝和 FILE-COUNT 溢出结构化错误原回归继续通过；原批准修复与本轮变更分别登记。
 - [ ] 测量：aarch64 产物、依赖、RSS、线程、provider/tool 调用、payload、序列化、SQLite/WAL、媒体和备份占用实际登记；纯文字路径与视觉增量分别比较。
 - [ ] 测量：保留静态层≤2秒、自证层≤8秒；预热一次与三次实测中位数，冷/热分开，全路径约8.5秒只登记实际值。
-- [ ] 体积门收口：当前隔离 r23 的 embedded-release/linux-embedded AArch64 `bin/claw` 为 6,972,064 B，5 MiB（5,242,880 B）守卫失败；8 MiB 实验门不能代替。两架构装载和 probe 通过不代表体积通过。二进制没有 debug/symtab，不能用再次 strip 宣告优化；旧依赖 z 实验因实测性能损失已撤销，保留现行 profile 与安全保证。
+- [ ] 体积门收口：历史隔离 r23 的 AArch64 `bin/claw` 为 6,972,064 B。11 月 27 日独立 profile 对照在旧 Rust 输入上验证 embedded-release 依赖 `opt-level=z`，原脚本产物为 x86_64 8,027,112 B、AArch64 6,565,680 B，两架构装载与 probe 对拍通过后提交 `d669616`；普通 release O3 保持。两者仍超过 5 MiB（5,242,880 B），8 MiB 实验通过不能替代；AArch64 QEMU 版本/探测中位数分别增加 7.84/2.19 ms。以上不是后续 Rust 修复的当前产物或 RSS 证据，继续按新输入重建和计量，不以再次 strip 或历史实验结论覆盖。
 - [ ] 验证：完成 fmt、严格 clippy、workspace check/test、Linux 专项与全部适用 required stage；GUI 产品功能不扩展，但公共 API 消费者和原门必须实际运行。
 - [ ] 验证：robot、headless、linux-embedded 的条件编译和相关专项分别实际执行并登记非零计数，普通 workspace 默认 feature 的成功不能覆盖缺失 feature 路径。
 - [ ] 证据：最终同 HEAD、同 dirty 差异、锁文件、工具链、feature/profile、夹具、产物和日志哈希登记；保留所有原始失败、未运行及外部限制。
