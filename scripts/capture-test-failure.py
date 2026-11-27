@@ -1,8 +1,10 @@
 """Retain one announced estop fixture before its disposable Linux container exits."""
 
 import argparse
+import contextlib
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -33,7 +35,7 @@ def preserve_fixture(log_path, output, temporary_root):
     temporary_root = temporary_root.resolve()
     if (
         source.is_symlink()
-        or source.is_junction()
+        or (os.name == "nt" and source.is_junction())
         or not source.is_dir()
         or source.parent.resolve() != temporary_root
         or not source.name.startswith(PREFIX)
@@ -51,7 +53,7 @@ def preserve_fixture(log_path, output, temporary_root):
         if entries > MAX_ENTRIES:
             raise ValueError("failure fixture exceeds 512 entries")
         mode = path.lstat().st_mode
-        if stat.S_ISLNK(mode) or path.is_junction():
+        if stat.S_ISLNK(mode) or (os.name == "nt" and path.is_junction()):
             raise ValueError("a generated fixture contains a link")
         if stat.S_ISREG(mode):
             length = path.stat().st_size
@@ -107,7 +109,9 @@ def self_test():
         (source / "memory.db-wal").write_bytes(b"synthetic WAL")
         peer = socket.socket(socket.AF_UNIX)
         try:
-            peer.bind(str(source / "peer.sock"))
+            # The generated fixture can exceed the Unix socket pathname limit.
+            with contextlib.chdir(source):
+                peer.bind("peer.sock")
         finally:
             peer.close()
         log = temporary / "failure.log"
