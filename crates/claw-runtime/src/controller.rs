@@ -278,8 +278,17 @@ impl RuntimeLease {
 /// A validated candidate that has not yet become active.
 pub struct PreparedSnapshot {
     base_generation: u64,
+    base_fingerprint: String,
     patch: ConfigPatch,
     snapshot: Arc<RuntimeSnapshot>,
+}
+
+impl PreparedSnapshot {
+    /// Complete source and candidate identities for a reviewed application.
+    #[must_use]
+    pub(crate) fn fingerprints(&self) -> (&str, &str) {
+        (&self.base_fingerprint, &self.snapshot.fingerprint)
+    }
 }
 
 /// Errors from prepare/activate are explicit so hosts can distinguish invalid
@@ -372,6 +381,7 @@ impl RuntimeController {
         )?);
         Ok(PreparedSnapshot {
             base_generation: current.generation,
+            base_fingerprint: current.fingerprint.clone(),
             patch,
             snapshot,
         })

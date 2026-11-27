@@ -226,7 +226,7 @@ function Get-RuntimeContractDefinitions {
             $definition[5] += @('session::review::tests::managed_governance_review_preserves_state_and_settles_real_ledger','session::review::tests::managed_profile_apply_process_kill_keeps_pair_atomic')
         }
         if ($definition[0] -eq 'direct-tool-request-contract') {
-            $definition[5] += @('profile_apply_rolls_back_failure_and_replays_after_restart','profile_apply_dropped_waiter_finishes_original_projection','profile_apply_rechecks_durable_state_before_updating_the_projection')
+            $definition[5] += @('profile_apply_rolls_back_failure_and_replays_after_restart','profile_apply_dropped_waiter_finishes_original_projection','profile_apply_rechecks_durable_state_before_updating_the_projection','model_apply_process_kill_reconciles_original_receipt','model_apply_rejects_unreviewed_legacy_and_changed_candidates')
             if ($IsWindows) {
                 $definition[5] = @($definition[5] | Where-Object { $_ -ne 'stop_admission_exhaustion_does_not_release_live_worker' })
             }

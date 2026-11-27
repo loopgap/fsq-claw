@@ -10,7 +10,7 @@
 
 ## 当前收口状态（2026-11-27）
 
-治理工具 profile 已完成同库原子应用及两平台后验，见[本批证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/profile-atomic-closure-20261127.json)。真实 SQL 拒绝会同时回滚 profile 与 Applied；提交前后强杀各重开两次，客户端丢弃等待仍完成原写入及投影，原回执重复读取不再次更新。原工具/技能、claim、管理写入、VFS、严格 Clippy、消费者与框架通过；Linux 原八轮急停许可泄漏为零。模型跨存储对账、GUI 错误适配与原生 Tauri 继续验收。压缩/预览已复用原持久 profile 读取：原缓存缺失反例真实失败，候选 Windows 的 25 项上下文/媒体及 33 项工具/技能、Linux 的对应 25 项及 34 项均通过；严格 Clippy、全库消费者、框架、fmt 和输入稳定性通过，见[持久读取证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/profile-binding-closure-20261127.json)。这些结果不替代完整门或发布资格。
+治理工具 profile 已完成同库原子应用及两平台后验，见[本批证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/profile-atomic-closure-20261127.json)。真实 SQL 拒绝会同时回滚 profile 与 Applied；提交前后强杀各重开两次，客户端丢弃等待仍完成原写入及投影，原回执重复读取不再次更新。原工具/技能、claim、管理写入、VFS、严格 Clippy、消费者与框架通过；Linux 原八轮急停许可泄漏为零。模型跨存储软件对账已通过本批验证；GUI 模型应用、错误适配与原生 Tauri 继续验收。压缩/预览已复用原持久 profile 读取：原缓存缺失反例真实失败，候选 Windows 的 25 项上下文/媒体及 33 项工具/技能、Linux 的对应 25 项及 34 项均通过；严格 Clippy、全库消费者、框架、fmt 和输入稳定性通过，见[持久读取证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/profile-binding-closure-20261127.json)。这些结果不替代完整门或发布资格。
 
 真实 Unix 模型 socket 已完成本批软件后验，见[准入与断供证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/model-socket-closure-20261127.json)。共享 Facade 在 durable claim 前保留客户端生命周期，取消、丢弃和过期等待释放原槽位；claim 开始后继续原持久写入与收尾。Linux 原 binary 35项、CLI 13项、原取消/claim 53项及八轮急停通过，Windows 原53项和两平台严格 Clippy、框架自检与格式通过；各平台与框架自检不累加为独立产品覆盖。EOF 的远端工作仍为 Uncertain，重启保持原身份和隔离，新请求不能绕过；可信终止对账与其后恢复接口仍待实现。本批不改变额度、期限、权限或路由，不涉及真机、媒体GC和另一所有者文件。
 
@@ -96,7 +96,7 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 | 人工确认与补充信息 | 原 run 确认、取消和恢复入口存在；`resume(run_id, approved)` 只处理 WaitingConfirmation | 补充输入功能尚未实现；区分运行、未沉降、确认、输入等待及 RecoveryRequired，保留原位置/计划/预算，输入不批准动作 |
 | 记忆与事件经验 | SQLite/FTS5、MemoryRouter、ECC 和 KGR 来源复用原实现，已批准读路径修复 | 从已提交事件形成有来源摘要，恢复/ACK 不重复抽取；验时间/设备查询与中文场景召回，失败经验保持待审 |
 | 资源保护与恢复 | WAL/SHM/尾退休及原 100 请求压力有目标证据；媒体保护和有界维护已存在 | 原 r42 与八并发的持有者/阶段定位；真饱和准确拒绝，沉降后恢复可用；备份/迁移/GC 崩溃窗口与重开验收，GC 暂缓继续阻断相应收口 |
-| 治理、客户端与交付 | 工具 profile 已原子应用，GUI 已接通提案、审批和显式应用；模型跨存储应用仍待验；统一 Docker 和现有门禁复用 | 继续验模型激活与 Applied 提交的失败/重启窗口；GUI 错误适配、全库测试语义审查、当前资源与产物、完整门及干净树共同验收 |
+| 治理、客户端与交付 | 工具 profile 已原子应用，GUI 已接通提案、审批和显式应用；模型完整后像对账已有软件验证；统一 Docker 和现有门禁复用 | 保留模型旧指纹拒绝和同次对账；继续 GUI 错误适配、全库测试语义审查、当前资源与产物、完整门及干净树共同验收 |
 
 最新 [八并发原始记录](../../.sisyphus/evidence/full-stack-20261122/raw/agent_concurrency8.json) 可直接核对四条准入容量错误和两条 Failed 的 `resource_limit`/`retryable=false`；两条完成正文确实为空。旧 [四并发记录](../../.sisyphus/evidence/full-stack-20261122/raw/agent_concurrency_after.json) 的两条 Failed 没有 error 字段，不能用八并发错误补写其历史原因。两组均未记录具体预约持有者、写入阶段或有效容量快照，根因仍未收口。资源是否暂时可恢复须由实际生命周期决定；不能因为 HTTP 429 就自动添加 Retry-After 或重试。原缺陷报告的“最多一个成功”只在实际单席占用夹具内核对，不能作为八席场景的通用期望。
 
@@ -174,7 +174,7 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 ### 测试框架、资源、清理与集成
 
 - [x] 工具 profile 与 Applied 同库事务已完成；原 SQL 回滚、提交前后强杀/两次重开、丢弃等待、并发原回执及持久状态变化反例通过，原必需用例并入同一测试框架。额度、格式、权限授予与活跃 lease 保持；证据见本批 profile 核对。
-- [ ] 原模型激活与 Applied 之间的跨存储窗口：复用原 ledger/activation CAS 对账，仅在完整后像可证明时补 Applied，旧身份零重复激活；持久失败、强杀、重启和并发配置变更一起验收。
+- [x] 原模型激活与 Applied 的软件窗口已收口：提案绑定完整配置前后像，原 ledger/activation CAS 仅在完整后像匹配时补 Applied，不重复激活。三处原生强杀各重开两次、回执写入拒绝、原身份并发重试、旧模型名指纹、错误目标与其他配置变化反例通过；两平台原工具/技能、取消/管理/VFS及严格Clippy、全库消费者、框架和fmt通过。原红测、首次编译和负例夹具失败保留于[本批验证](../../.tmp/closure-20261123/production-closure-20261127/model-governance/)。GUI模型应用和原生Tauri继续独立验收。
 - [x] 压缩与技能预览复用原持久 profile 读取；缓存缺失不默认 all、不把存在的持久 agent 误报为不存在，未知 Agent 明确拒绝，原非法记录继续隔离为空工具目录。扩展原手动压缩用例验证真实持久读取、最新请求和零 provider 调用；两平台原上下文、工具/技能、消费者及静态检查通过，证据见本批持久读取核对。
 - [x] GUI 工具 profile 消费者已接通提案、人工审批、显式应用和持久回读；enabled/disabled 同步过滤，编辑或切换 Agent 清除候选，迟到结果不覆盖新选择。丢回复、矛盾回执/配置和显式重试复用原身份并入原四用例，未增加测试数量。原五项 npm 检查、273 项测试、审计与 UI/UX 静态门通过；受控组件已验桌面/窄屏/浅色、横屏 DOM 和键盘焦点。详见[GUI 核对](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/gui-profile-closure-20261127.json)。原生 Tauri IPC 仍单独验收。
 - [ ] GUI 的模型应用、413/ACK Busy/gap/确认/输入/恢复状态统一适配，保留正文与可编辑草稿；原生 Tauri、完整 GUI 阶段及全门继续验收。

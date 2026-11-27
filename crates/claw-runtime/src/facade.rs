@@ -2088,8 +2088,7 @@ impl RuntimeFacade {
             .await?)
     }
 
-    /// Prepare a model proposal using the active immutable snapshot as its
-    /// before-version. A proposal never stores the model's response content.
+    /// Prepare a model proposal that binds both complete immutable snapshots.
     pub async fn propose_model_change(
         &self,
         model: String,
@@ -2101,8 +2100,19 @@ impl RuntimeFacade {
                 ClawError::Config("model identifier must contain 1-256 bytes".to_string()).into(),
             );
         }
-        let before_fingerprint = self.current_snapshot().fingerprint.clone();
-        let after_fingerprint = fingerprint_serializable(&model)?;
+        let prepared = self
+            .controller
+            .prepare(claw_config::ConfigPatch {
+                agent: Some(claw_config::AgentConfigPatch {
+                    model: Some(model),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await?;
+        let (before, after) = prepared.fingerprints();
+        let (before_fingerprint, after_fingerprint) = (before.to_string(), after.to_string());
+        drop(prepared);
         self.propose_governance_change(
             GovernanceDomain::Model,
             "config.agent.model".to_string(),
@@ -2114,8 +2124,8 @@ impl RuntimeFacade {
         .await
     }
 
-    /// Apply an approved model candidate only if both the runtime snapshot and
-    /// candidate fingerprint still match the reviewed proposal.
+    /// Apply a reviewed candidate, or reconcile its complete already-persisted
+    /// snapshot without activating it again. Model-only legacy digests fail closed.
     pub async fn apply_approved_model_change(
         &self,
         proposal_id: &str,
@@ -2132,40 +2142,84 @@ impl RuntimeFacade {
             .get_governance_proposal(RUNTIME_NAMESPACE, proposal_id)
             .await?
             .ok_or_else(|| RuntimeFacadeError::RunNotFound(proposal_id.to_string()))?;
-        if proposal.domain != GovernanceDomain::Model || !proposal.is_approved() {
+        if proposal.domain != GovernanceDomain::Model
+            || proposal.target != "config.agent.model"
+            || !matches!(
+                proposal.status,
+                GovernanceStatus::Approved | GovernanceStatus::Applied
+            )
+        {
             return Err(ClawError::GovernanceStale {
                 proposal_id: proposal_id.to_string(),
-                reason: "model proposal is not approved".to_string(),
-            }
-            .into());
-        }
-        if self.current_snapshot().fingerprint != proposal.before_fingerprint {
-            return Err(ClawError::GovernanceStale {
-                proposal_id: proposal_id.to_string(),
-                reason: "active runtime snapshot changed after review".to_string(),
+                reason: "model proposal does not match the reviewed application".to_string(),
             }
             .into());
         }
         let model = model.trim().to_string();
-        if fingerprint_serializable(&model)? != proposal.after_fingerprint {
-            return Err(ClawError::GovernanceStale {
-                proposal_id: proposal_id.to_string(),
-                reason: "model candidate fingerprint does not match".to_string(),
-            }
-            .into());
+        if model.is_empty() || model.len() > 256 {
+            return Err(
+                ClawError::Config("model identifier must contain 1-256 bytes".to_string()).into(),
+            );
         }
-        let prepared = self
-            .controller
-            .prepare(claw_config::ConfigPatch {
-                agent: Some(claw_config::AgentConfigPatch {
-                    model: Some(model),
-                    stream: None,
+        let applied_result = |snapshot: &crate::RuntimeSnapshot| ConfigUpdateResult {
+            generation: snapshot.generation,
+            fingerprint: snapshot.fingerprint.clone(),
+            changed_fields: vec!["agent.model".to_string()],
+            active_for_new_requests: true,
+            restart_required: false,
+        };
+        let current = self.current_snapshot();
+        let result = if current.fingerprint == proposal.after_fingerprint {
+            if current.config.agent.model != model {
+                return Err(ClawError::GovernanceStale {
+                    proposal_id: proposal_id.to_string(),
+                    reason: "model candidate does not match the applied snapshot".to_string(),
+                }
+                .into());
+            }
+            applied_result(&current)
+        } else {
+            if proposal.status != GovernanceStatus::Approved
+                || current.fingerprint != proposal.before_fingerprint
+            {
+                return Err(ClawError::GovernanceStale {
+                    proposal_id: proposal_id.to_string(),
+                    reason: "active runtime snapshot changed after review".to_string(),
+                }
+                .into());
+            }
+            let prepared = self
+                .controller
+                .prepare(claw_config::ConfigPatch {
+                    agent: Some(claw_config::AgentConfigPatch {
+                        model: Some(model.clone()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            })
-            .await?;
-        let result = self.controller.activate(prepared).await?;
+                })
+                .await?;
+            let (before, after) = prepared.fingerprints();
+            if before != proposal.before_fingerprint || after != proposal.after_fingerprint {
+                return Err(ClawError::GovernanceStale {
+                    proposal_id: proposal_id.to_string(),
+                    reason: "proposal does not bind this complete runtime candidate".to_string(),
+                }
+                .into());
+            }
+            match self.controller.activate(prepared).await {
+                Ok(result) => result,
+                Err(error @ RuntimeControllerError::Conflict { .. }) => {
+                    let current = self.current_snapshot();
+                    if current.fingerprint != proposal.after_fingerprint
+                        || current.config.agent.model != model
+                    {
+                        return Err(error.into());
+                    }
+                    applied_result(&current)
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
         self.services
             .session_manager()
             .mark_governance_applied(RUNTIME_NAMESPACE, proposal_id, &proposal.after_fingerprint)

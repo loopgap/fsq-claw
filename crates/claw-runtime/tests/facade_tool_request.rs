@@ -338,6 +338,334 @@ async fn profile_trigger(config: &Config, statement: &'static str) {
 }
 
 #[tokio::test]
+async fn model_apply_process_kill_reconciles_original_receipt() {
+    use claw_api::{GovernanceProposal, GovernanceStatus};
+    const ROOT_ENV: &str = "CLAW_MODEL_APPLY_TEST_ROOT";
+    const STAGE_ENV: &str = "CLAW_MODEL_APPLY_TEST_STAGE";
+    const MODEL: &str = "reviewed-model";
+    if let Some(root) = std::env::var_os(ROOT_ENV) {
+        let root = std::path::PathBuf::from(root);
+        let stage = std::env::var(STAGE_ENV).unwrap();
+        assert!(matches!(
+            stage.as_str(),
+            "before-activation" | "after-activation" | "after-receipt"
+        ));
+        let config = Config::load(&root.join("config.toml")).unwrap();
+        assert_eq!(config.workspace.root, root);
+        assert!(config.memory.path.starts_with(&root));
+        let proposal: GovernanceProposal =
+            serde_json::from_slice(&std::fs::read(root.join("model-application.json")).unwrap())
+                .unwrap();
+        let provider = Arc::new(NoProvider::default());
+        let (services, facade) =
+            open(&config, vec![Arc::new(ProbeTool::new())], provider.clone()).await;
+        if stage != "before-activation" {
+            let result = facade
+                .apply_approved_model_change(&proposal.proposal_id, MODEL.into())
+                .await;
+            if stage == "after-activation" {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("model receipt refused")
+                );
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(facade.current_snapshot().config.agent.model, MODEL);
+            assert_eq!(
+                Config::load(&root.join("config.toml")).unwrap().agent.model,
+                MODEL
+            );
+        }
+        assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+        let record = services
+            .session_manager()
+            .get_governance_proposal("runtime", &proposal.proposal_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.status,
+            if stage == "after-receipt" {
+                GovernanceStatus::Applied
+            } else {
+                GovernanceStatus::Approved
+            }
+        );
+        std::fs::write(root.join("model-apply.marker"), stage).unwrap();
+        std::future::pending::<()>().await;
+        unreachable!("the parent must kill and join the helper");
+    }
+
+    for stage in ["after-activation", "before-activation", "after-receipt"] {
+        let root = tempfile::tempdir().unwrap();
+        let config = config(root.path());
+        let path = root.path().join("config.toml");
+        config.save(&path).unwrap();
+        if stage == "after-activation" {
+            profile_trigger(
+                &config,
+                "CREATE TRIGGER reject_model_receipt BEFORE UPDATE ON governance_changes \
+                 WHEN NEW.domain = 'model' AND NEW.status = 'applied' \
+                 BEGIN SELECT RAISE(ABORT, 'model receipt refused'); END",
+            )
+            .await;
+        }
+        let provider = Arc::new(NoProvider::default());
+        let tool = Arc::new(ProbeTool::new());
+        let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+        let proposal = facade
+            .propose_model_change(MODEL.into(), "test-operator")
+            .await
+            .unwrap();
+        let approved = facade
+            .review_governance_change(
+                &proposal.proposal_id,
+                GovernanceDecision::Approve,
+                "test-reviewer",
+            )
+            .await
+            .unwrap();
+        std::fs::write(
+            root.path().join("model-application.json"),
+            serde_json::to_vec(&approved).unwrap(),
+        )
+        .unwrap();
+        facade.shutdown().await.unwrap();
+        drop(facade);
+        drop(services);
+        let child_path = root.path().join("model-child.log");
+        let child_log = std::fs::File::create(&child_path).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "model_apply_process_kill_reconciles_original_receipt",
+                "--nocapture",
+            ])
+            .env(ROOT_ENV, root.path())
+            .env(STAGE_ENV, stage)
+            .stdout(child_log.try_clone().unwrap())
+            .stderr(child_log)
+            .spawn()
+            .unwrap();
+        let marker = root.path().join("model-apply.marker");
+        let started = std::time::Instant::now();
+        let mut reached = false;
+        while started.elapsed() < SETTLE {
+            if std::fs::read(&marker).is_ok_and(|data| data == stage.as_bytes()) {
+                reached = true;
+                break;
+            }
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let killed = child.kill();
+        let exited = child.wait();
+        assert!(
+            reached,
+            "child missed {stage}: {}",
+            std::fs::read_to_string(&child_path).unwrap()
+        );
+        killed.unwrap();
+        assert!(!exited.unwrap().success());
+
+        for reopen in 0..2 {
+            let current_config = Config::load(&path).unwrap();
+            let (services, facade) =
+                open(&current_config, vec![tool.clone()], provider.clone()).await;
+            assert_eq!(
+                facade.current_snapshot().config.agent.model,
+                if stage == "before-activation" {
+                    &config.agent.model
+                } else {
+                    MODEL
+                },
+                "{stage}, reopen {reopen}"
+            );
+            let record = services
+                .session_manager()
+                .get_governance_proposal("runtime", &proposal.proposal_id)
+                .await
+                .unwrap()
+                .unwrap();
+            if stage == "after-receipt" {
+                assert_eq!(record.status, GovernanceStatus::Applied);
+                assert_eq!(record.after_fingerprint, approved.after_fingerprint);
+            } else {
+                assert_eq!(record, approved);
+            }
+            facade.shutdown().await.unwrap();
+            drop(facade);
+            drop(services);
+        }
+        if stage == "after-activation" {
+            profile_trigger(&config, "DROP TRIGGER reject_model_receipt").await;
+        }
+        let current_config = Config::load(&path).unwrap();
+        let before_bytes = std::fs::read(&path).unwrap();
+        let (services, facade) = open(&current_config, vec![tool.clone()], provider.clone()).await;
+        let (first, second) = tokio::join!(
+            facade.apply_approved_model_change(&proposal.proposal_id, MODEL.into()),
+            facade.apply_approved_model_change(&proposal.proposal_id, MODEL.into()),
+        );
+        let first = first.unwrap();
+        assert_eq!(first, second.unwrap());
+        assert_eq!(first.fingerprint, approved.after_fingerprint);
+        assert_eq!(facade.current_snapshot().fingerprint, first.fingerprint);
+        assert_eq!(first.generation, u64::from(stage == "before-activation"));
+        let applied = services
+            .session_manager()
+            .get_governance_proposal("runtime", &proposal.proposal_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(applied.status, GovernanceStatus::Applied);
+        assert_eq!(applied.reviewer_id, approved.reviewer_id);
+        assert_eq!(
+            facade
+                .apply_approved_model_change(&proposal.proposal_id, MODEL.into())
+                .await
+                .unwrap(),
+            first
+        );
+        assert_eq!(
+            services
+                .session_manager()
+                .get_governance_proposal("runtime", &proposal.proposal_id)
+                .await
+                .unwrap()
+                .unwrap(),
+            applied
+        );
+        if stage != "before-activation" {
+            assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
+        }
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+        facade.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn model_apply_rejects_unreviewed_legacy_and_changed_candidates() {
+    use claw_api::GovernanceStatus;
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let path = root.path().join("config.toml");
+    config.save(&path).unwrap();
+    let original_bytes = std::fs::read(&path).unwrap();
+    let provider = Arc::new(NoProvider::default());
+    let tool = Arc::new(ProbeTool::new());
+    let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let lease = facade.controller().lease().await.unwrap();
+    let before = facade.current_snapshot();
+    let candidate = "reviewed-model".to_string();
+    let proposal = facade
+        .propose_model_change(candidate.clone(), "test-operator")
+        .await
+        .unwrap();
+    assert!(matches!(
+        facade
+            .apply_approved_model_change(&proposal.proposal_id, candidate.clone())
+            .await,
+        Err(RuntimeFacadeError::Claw(ClawError::GovernanceStale { .. }))
+    ));
+    facade
+        .review_governance_change(
+            &proposal.proposal_id,
+            GovernanceDecision::Approve,
+            "test-reviewer",
+        )
+        .await
+        .unwrap();
+    for value in ["different-model".into(), String::new(), "x".repeat(257)] {
+        assert!(
+            facade
+                .apply_approved_model_change(&proposal.proposal_id, value)
+                .await
+                .is_err()
+        );
+    }
+    let legacy_fingerprint = format!(
+        "sha256:{:x}",
+        Sha256::digest(serde_json::to_vec(&candidate).unwrap())
+    );
+    for (target, after) in [
+        ("config.agent.model", legacy_fingerprint),
+        ("another-target", proposal.after_fingerprint.clone()),
+    ] {
+        let mut malformed = proposal.clone();
+        malformed.proposal_id = format!("gov:{}", uuid::Uuid::new_v4());
+        malformed.target = target.into();
+        malformed.after_fingerprint = after;
+        malformed.summary = "Metadata compatibility test".into();
+        services
+            .session_manager()
+            .create_governance_proposal("runtime", &malformed)
+            .await
+            .unwrap();
+        facade
+            .review_governance_change(
+                &malformed.proposal_id,
+                GovernanceDecision::Approve,
+                "test-reviewer",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            facade
+                .apply_approved_model_change(&malformed.proposal_id, candidate.clone())
+                .await,
+            Err(RuntimeFacadeError::Claw(ClawError::GovernanceStale { .. }))
+        ));
+        assert_eq!(
+            services
+                .session_manager()
+                .get_governance_proposal("runtime", &malformed.proposal_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            GovernanceStatus::Approved
+        );
+    }
+    assert_eq!(facade.current_snapshot().fingerprint, before.fingerprint);
+    assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+    let changed = facade
+        .controller()
+        .prepare(claw_config::ConfigPatch {
+            agent: Some(claw_config::AgentConfigPatch {
+                stream: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    facade.controller().activate(changed).await.unwrap();
+    let current = facade.current_snapshot();
+    let current_bytes = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        facade
+            .apply_approved_model_change(&proposal.proposal_id, candidate)
+            .await,
+        Err(RuntimeFacadeError::Claw(ClawError::GovernanceStale { .. }))
+    ));
+    assert_eq!(facade.current_snapshot().fingerprint, current.fingerprint);
+    assert_eq!(std::fs::read(&path).unwrap(), current_bytes);
+    assert_eq!(lease.snapshot().fingerprint, before.fingerprint);
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    drop(lease);
+    facade.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn profile_apply_rolls_back_failure_and_replays_after_restart() {
     use claw_api::GovernanceStatus;
     let root = tempfile::tempdir().unwrap();

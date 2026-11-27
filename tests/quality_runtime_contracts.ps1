@@ -69,13 +69,13 @@ try {
     }
     $skills = @(Get-RuntimeContractDefinitions -Group skills | Where-Object Package -eq 'claw-runtime')
     $directTool = @($contracts | Where-Object Name -eq 'direct-tool-request-contract')
-    $profileToolCases = @('profile_apply_rolls_back_failure_and_replays_after_restart','profile_apply_dropped_waiter_finishes_original_projection','profile_apply_rechecks_durable_state_before_updating_the_projection')
+    $governanceToolCases = @('profile_apply_rolls_back_failure_and_replays_after_restart','profile_apply_dropped_waiter_finishes_original_projection','profile_apply_rechecks_durable_state_before_updating_the_projection','model_apply_process_kill_reconciles_original_receipt','model_apply_rejects_unreviewed_legacy_and_changed_candidates')
     $profileUnitCases = @('session::review::tests::managed_governance_review_preserves_state_and_settles_real_ledger','session::review::tests::managed_profile_apply_process_kill_keeps_pair_atomic')
     if (@($profileUnitCases | Where-Object { $failureCases -notcontains $_ }).Count) {
         throw 'Tool profile application requires original governance receipts and real commit-boundary process kills'
     }
     $requiredToolCases = @('explicit_tool_uses_zero_provider_calls_and_original_owner','explicit_tool_replay_and_ack_do_not_repeat_io','explicit_tool_changed_payload_conflicts_after_ack','explicit_tool_media_digest_rejects_changed_arguments','explicit_tool_confirmation_resumes_original_child_once','explicit_tool_rejection_performs_no_leaf_io','explicit_tool_missing_context_never_falls_back_to_provider','explicit_tool_shutdown_retains_real_work_until_settlement','external_safety_declaration_cannot_enter_stop_admission','stop_admission_exhaustion_does_not_release_live_worker','embedded_single_slot_rejects_burst_before_claim_and_releases_after_ack','pending_ack_does_not_hold_single_execution_slot_or_repeat_tool','explicit_tool_cancel_registers_without_inventing_recovery_or_retiring_live_work','missing_graph_confirmation_is_durable_recovery_without_dispatch','legacy_graph_cancel_cannot_cancel_a_facade_owned_live_task')
-    $requiredToolCases += $profileToolCases
+    $requiredToolCases += $governanceToolCases
     if ($IsWindows) { $requiredToolCases = @($requiredToolCases | Where-Object { $_ -ne 'stop_admission_exhaustion_does_not_release_live_worker' }) }
     if (($IsWindows -and $directTool[0].RequiredTests -contains 'stop_admission_exhaustion_does_not_release_live_worker') -or
         (-not $IsWindows -and $directTool[0].RequiredTests -notcontains 'stop_admission_exhaustion_does_not_release_live_worker')) {
@@ -290,7 +290,7 @@ try {
             'provider-completion-contract' { $completionProviderCases }
             'storage-accumulation-contract' { $addedStorageCases }
             'model-socket-admission-contract' { $requiredModelSocket }
-            'direct-tool-request-contract' { $profileToolCases }
+            'direct-tool-request-contract' { $governanceToolCases }
             default { $completionRuntimeCases + $profileUnitCases }
         }
         $completionLog = Join-Path $fixtureRoot ($definition.Name + '-required.log')
@@ -316,7 +316,7 @@ try {
         ((@($providerMedia[0].RequiredTests) + @($completionProvider[0].RequiredTests) | Sort-Object -Unique) -join ',')) {
         throw 'Compatible provider completion and media cases must share one execution'
     }
-    $missingCaseCount = $completionRuntimeCases.Count + $completionProviderCases.Count + $addedStorageCases.Count + $modelSocket.Count * $requiredModelSocket.Count + $profileToolCases.Count + $profileUnitCases.Count
+    $missingCaseCount = $completionRuntimeCases.Count + $completionProviderCases.Count + $addedStorageCases.Count + $modelSocket.Count * $requiredModelSocket.Count + $governanceToolCases.Count + $profileUnitCases.Count
     Write-Output "Completion and storage parser self-checks passed; $missingCaseCount missing-case negatives; product tests=0."
 
     $walWriteCases = @(

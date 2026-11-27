@@ -144,11 +144,11 @@ Assistant 的 `tool_calls` 与所有匹配 `tool_call_id` 的 Tool 结果形成�
 
 自主迭代只能产生元数据提案，不能直接改变 prompt、model、permission、plugin、source 或 workspace rule。每个高风险提案写入 SQLite `governance_changes` ledger，内容只包含目标、摘要、请求者、前后 SHA-256 fingerprint、状态和审计引用，不保存原始 prompt、模型回复、源码或凭据。
 
-生效顺序固定为：`Proposed → 人工 Approve/Reject → fingerprint 再校验 → 实际应用 → Applied`。核心已实现 `RuntimeFacade::apply_approved_model_change` 和 `apply_approved_agent_tool_profile`；Tauri 的 `apply_model_change` 与 `apply_agent_tool_profile` 调用这些方法，并已注册到命令入口。当前 GUI 前端只调用 `review_governance_change`，未调用这两个应用命令，因此前端审批不构成端到端应用完成。不能把这个入口缺口描述成核心应用方法没有生产调用者，也不能从命令注册推断功能已可由用户完成。
+生效顺序固定为：`Proposed → 人工 Approve/Reject → fingerprint 再校验 → 实际应用 → Applied`。核心的 `RuntimeFacade::apply_approved_model_change` 和 `apply_approved_agent_tool_profile` 由已注册的 Tauri 应用命令调用。GUI 工具 profile 已接通提案、人工审批、显式应用和持久回读；模型应用的前端交互仍待接通。审批本身不构成应用完成，原生 Tauri 验收也不能由浏览器组件验证代替。
 
 durable 提案只保存元数据；应用调用另行提供候选模型或 profile，核心重新核对前后 fingerprint。审批必须有非空 reviewer identity；重复相同决定幂等，冲突决定返回 collision。运行时 snapshot 或候选内容发生变化时提案变为 stale，不能通过重新提交不同 payload 绕过审批。模型变更经过 `RuntimeController` 的 prepare/activate，工具 profile 只有在批准后影响新 lease；活跃 run 保持旧 snapshot/profile。ECC 审批与治理审批是两条独立链路，ECC 不得代替配置、权限、插件或源码审批；这两个应用方法也不提供任意 prompt、源码或 workspace rule 的通用应用能力。
 
-当前应用顺序是先激活模型配置或持久更新并发布工具 profile，再写 `Applied` 记录。这两个阶段并非同一原子事务，后一阶段失败时不能推断实际配置保持旧值。该窗口的故障、重启对账和恢复验收仍未收齐，不能宣称治理变更具备完整回退保证。后续接通前端时须同时验证这一边界；进度见 [Microduck TODO](specs/2026-11-19-microduck-runtime-todo.md)。
+工具 profile 与 `Applied` 在原 SessionManager 的同一 SQLite 事务中提交，再发布内存投影；重复回执只读取原结果。模型提案通过 `RuntimeController::prepare` 绑定完整配置前后像，应用先原子保存并激活配置，再记录 `Applied`。这两种存储不能合成一个事务：后一阶段失败时，模型配置可能已生效。重启或丢回复后，调用者可用原提案和候选重试；只有当前完整后像匹配时才补记原 `Applied`，不会再次激活。其他配置变化、错误目标和只含模型名的旧指纹均返回 `GovernanceStale`，不自动回退或重新申请批准。活跃 lease 保持原快照。故障与集成验收进度见 [Microduck TODO](specs/2026-11-19-microduck-runtime-todo.md)。
 
 Tauri、TUI 和 GUI 只能通过 `RuntimeFacade`/governance commands 读取或修改治理状态。浏览器预览、自动任务和插件没有隐式 reviewer；不支持的能力返回明确错误或 `Unavailable`。路径类 source/rule target 必须落在受管工作区根内并拒绝绝对路径和 `..`，插件仍不得申请 protected core component。
 
