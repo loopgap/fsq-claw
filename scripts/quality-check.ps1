@@ -66,63 +66,72 @@ $script:EmbodiedPythonVersion = if ($env:CI -eq "true") { $script:EmbodiedPython
 # exact section (and, where the gate used a filter, the filtered test lines)
 # actually executed, and records in its Note that it is a reference row, not
 # an independent run. Fallback: if the source gate did not run in this run
-# (partial stage), failed, or its log cannot prove the section executed, the
+# (partial stage), or its log cannot prove the section executed, the
 # gate executes its own command as before - attribution never fabricates a
 # pass and never silently widens what was verified.
+# A failed source gate propagates its failure without executing it again.
 #   SectionKind : cargo's "Running <kind>" token, matched slash-normalized
 #                 (cargo prints src\lib.rs on Windows, src/lib.rs on Linux)
-#   SectionBin  : disambiguating fragment of the test-binary path in the same
-#                 line's parenthesized target (deps\<bin>-<hash>)
+#   SectionBin  : exact Cargo target name before its artifact hash; hyphens
+#                 and underscores are normalized by the shared parser
 #   Filter      : the gate's cargo test-name filter, if any; matched with the
 #                 same substring semantics cargo applies to test names
 $script:AttributionSources = [ordered]@{
     "runtime-services-recovery-contract" = @{
         SourceGate = "test-workspace"
         SectionKind = "tests/runtime_services.rs"
-        SectionBin = "runtime_services-"
+        SectionBin = "runtime_services"
         Filter = $null
+        RequiredTests = @()
     }
     "graph-recovery-contract" = @{
         SourceGate = "test-workspace"
         SectionKind = "unittests src/lib.rs"
-        SectionBin = "claw_runtime-"
+        SectionBin = "claw_runtime"
         Filter = "graph::tests"
+        RequiredTests = @()
     }
     "state-backup-contract" = @{
         SourceGate = "test-workspace"
         SectionKind = "unittests src/lib.rs"
-        SectionBin = "claw_runtime-"
+        SectionBin = "claw_runtime"
         Filter = "backup::tests"
+        RequiredTests = @()
     }
     "config-preimage-contract" = @{
         SourceGate = "test-workspace"
         SectionKind = "unittests src/lib.rs"
-        SectionBin = "claw_config-"
+        SectionBin = "claw_config"
         Filter = "preimage"
+        RequiredTests = @()
     }
     "file-preimage-contract" = @{
         SourceGate = "test-workspace"
         SectionKind = "unittests src/lib.rs"
-        SectionBin = "claw_tools-"
+        SectionBin = "claw_tools"
         Filter = "overwrite_retains_exact_preimage_backup"
+        RequiredTests = @()
     }
     "security-boundary-contract" = @{
         SourceGate = "test-workspace"
         SectionKind = "tests/anti_regression_test.rs"
-        SectionBin = "anti_regression_test-"
+        SectionBin = "anti_regression_test"
         Filter = "security"
+        RequiredTests = @()
     }
     "sandbox-boundary-contract" = @{
         SourceGate = "test-workspace"
         SectionKind = "unittests src/lib.rs"
-        SectionBin = "claw_sandbox-"
+        SectionBin = "claw_sandbox"
         Filter = $null
+        RequiredTests = @()
     }
     "audit-chain-contract" = @{
         SourceGate = "test-workspace"
         SectionKind = "unittests src/lib.rs"
-        SectionBin = "claw_tools-"
+        SectionBin = "claw_tools"
         Filter = "audit"
+        RequiredTests = @()
     }
 }
 # Only artifacts this script publishes are eligible for evidence retention.
@@ -1874,8 +1883,8 @@ foreach ($step in $allSteps) {
     # New-AttributionGateResult returns a complete reference row (pass/fail,
     # inherited log evidence, proof from the source log) or $null, in which
     # case the gate executes its own command exactly as before - so partial
-    # stages, failed source gates, and unprovable sections all keep the
-    # previous behavior. Nothing here schedules or reorders execution.
+    # stages and unprovable sections keep independent execution; failed
+    # source gates propagate failure. Nothing here reorders execution.
     if ($script:AttributionSources.Contains($step.Name)) {
         $attributedRow = New-AttributionGateResult -Step $step `
             -Spec $script:AttributionSources[$step.Name] `

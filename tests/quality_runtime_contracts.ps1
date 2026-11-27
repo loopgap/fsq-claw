@@ -163,6 +163,13 @@ try {
     . ([scriptblock]::Create($attributionDefinition.Extent.Text))
     function Format-Command { param([string[]]$Command) $Command -join ' ' }
     function Get-AttributionPostRepository { [pscustomobject]@{ Root=$repoRoot; Commit='fixture'; Dirty=$true } }
+    $workspaceAttributionDefinition = $qualityAst.Find({ param($node)
+        $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left -is [Management.Automation.Language.VariableExpressionAst] -and
+        $node.Left.VariablePath.UserPath -ceq 'script:AttributionSources'
+    }, $true)
+    if ($null -eq $workspaceAttributionDefinition) { throw 'Missing workspace test attribution definitions' }
+    $workspaceSources = & ([scriptblock]::Create($workspaceAttributionDefinition.Right.Extent.Text))
     $ciChecks = @([regex]::Matches($workflow, '(?m)^\s+run: (./scripts/check-test-execution\.ps1 -Format Cargo .+)$'))
     $expectedChecks = @('graph-recovery-contract','state-backup-contract','runtime-services-recovery-contract','config-preimage-contract','file-preimage-contract','security-boundary-contract','sandbox-boundary-contract','audit-chain-contract')
     if ($ciChecks.Count -ne $expectedChecks.Count) { throw 'CI lost a recovery or security test entry' }
@@ -195,6 +202,29 @@ try {
         }
         if (($ciArgs | ConvertTo-Json -Compress) -cne ($localArgs | ConvertTo-Json -Compress)) {
             throw "CI and local Cargo command or section proof differs for '$entry'"
+        }
+        $workspaceSpec = $workspaceSources[$entry]
+        if ($null -eq $workspaceSpec -or $workspaceSpec.SourceGate -cne 'test-workspace') {
+            throw "Workspace attribution lost the original source for '$entry'"
+        }
+        $filterIndex = if ($testSelector -ge 0) { $testSelector + 2 } else { [Array]::IndexOf($localArgs, '--lib') + 1 }
+        $testName = if ($filterIndex -lt $localArgs.Count) { $localArgs[$filterIndex] + '::workspace_case' } else { 'workspace_case' }
+        $workspaceLog = Join-Path $fixtureRoot 'workspace-attribution.log'
+        [IO.File]::WriteAllLines($workspaceLog, @(
+            "    Running $expectedKind (target/debug/deps/$expectedBin-0123)", 'running 1 test',
+            "test $testName ... ok", 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+        ))
+        $workspaceSource = [pscustomobject]@{
+            Name='test-workspace'; Status='Pass'; ExitCode=0; LogPath=$workspaceLog;
+            LogSha256=(Get-FileHash -LiteralPath $workspaceLog).Hash; LogBytes=(Get-Item -LiteralPath $workspaceLog).Length;
+            LogTruncated=$false; DurationMs=1; StartedUtc='fixture'; CompletedUtc='fixture'
+        }
+        $workspaceRows = [System.Collections.Generic.List[object]]::new()
+        $workspaceRows.Add($workspaceSource)
+        $workspaceStep = [pscustomobject]@{Name=$entry;Stage='recovery';Category='Recovery';Required=$true;Command=$localArgs}
+        $workspaceResult = New-AttributionGateResult -Step $workspaceStep -Spec $workspaceSpec -Results $workspaceRows -RunId fixture
+        if ($null -eq $workspaceResult -or $workspaceResult.Status -ne 'Pass' -or $workspaceResult.LogSha256 -cne $workspaceSource.LogSha256) {
+            throw "Workspace attribution cannot reuse the exact Cargo target for '$entry'"
         }
     }
     $embodied = @($contracts | Where-Object Name -eq 'embodied-concurrency-contract')
