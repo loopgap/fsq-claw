@@ -392,6 +392,11 @@ try {
         'checkpoint::tests::managed_graph_reservation_deadline_does_not_dispatch_and_keeps_original_budget',
         'checkpoint::tests::managed_graph_real_ledger_lock_preserves_budget_and_cancellation',
         'storage_budget::tests::ledger_publication_process_kill_preserves_canonical_owner_and_unknown_receipt',
+        'storage_budget::tests::ledger_io_failure_preserves_original_receipt_and_explicit_retry',
+        'storage_budget::tests::ledger_io_failure_never_delivers_an_unpublished_wal_grant',
+        'storage_budget::tests::ledger_settlement_retry_preserves_frozen_outcome_and_current_canonical',
+        'storage_budget::tests::ledger_settlement_retry_rejects_missing_or_conflicting_canonical',
+        'storage_budget::tests::ledger_settlement_retry_survives_cancelled_waiter',
         'checkpoint::tests::managed_graph_receipt_waiter_cancel_retains_committed_graph_and_work',
         'checkpoint::tests::managed_checkpoint_request_uses_original_trace_and_keeps_work_until_cancelled'
     )
