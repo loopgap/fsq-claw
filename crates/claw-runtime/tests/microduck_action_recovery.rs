@@ -704,6 +704,50 @@ mod motion_owner_contract {
         prepared: usize,
     }
 
+    async fn assert_no_new_connection(
+        listener: &UnixListener,
+        endpoint: &str,
+        stage: &str,
+        frames: &Frames,
+    ) {
+        match tokio::time::timeout(Duration::from_millis(25), listener.accept()).await {
+            Err(_) => {}
+            Ok(Err(error)) => panic!(
+                "no-connection check failed: stage={stage}, endpoint={endpoint}, accept_error={error:?}, frames={frames:?}"
+            ),
+            Ok(Ok((stream, address))) => {
+                let mut stream = BufReader::new(tokio::io::AsyncReadExt::take(stream, 512));
+                let mut bytes = Vec::new();
+                let first_frame = match tokio::time::timeout(
+                    Duration::from_millis(100),
+                    stream.read_until(b'\n', &mut bytes),
+                )
+                .await
+                {
+                    Err(_) => format!(
+                        "read_timeout=100ms, bytes={}, partial={:?}",
+                        bytes.len(),
+                        String::from_utf8_lossy(&bytes)
+                    ),
+                    Ok(Err(error)) => format!(
+                        "read_error={error:?}, bytes={}, partial={:?}",
+                        bytes.len(),
+                        String::from_utf8_lossy(&bytes)
+                    ),
+                    Ok(Ok(0)) => "read_eof=true, bytes=0".into(),
+                    Ok(Ok(length)) => format!(
+                        "bytes={length}, newline={}, first_frame={:?}",
+                        bytes.last() == Some(&b'\n'),
+                        String::from_utf8_lossy(&bytes)
+                    ),
+                };
+                panic!(
+                    "unexpected connection: stage={stage}, endpoint={endpoint}, address={address:?}, frames={frames:?}, {first_frame}"
+                );
+            }
+        }
+    }
+
     async fn answer(
         stream: &mut BufReader<tokio::net::UnixStream>,
         expected: &str,
@@ -900,7 +944,8 @@ mod motion_owner_contract {
             stream.get_mut().write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":move_request["id"],"result":{"action_id":"original-move","accepted":true}})).as_bytes()).await.unwrap();
             answer(&mut stream, "agent.applied", json!({"applied":{"session":"boot","lease":"held-lease","action_id":"original-move","sequence":1,"observation":4,"applied_ms":1010}})).await;
             answer(&mut stream, "agent.observe", json!({"session":"boot","observation":5,"captured_ms":1020,"state":{"move":{"requested":[0.01,0,0],"applied":[0.01,0,0]}}})).await;
-            ready_tx.send(()).unwrap();
+            let ready_at = std::time::Instant::now();
+            ready_tx.send(ready_at).unwrap();
             line.clear();
             tokio::select! {
                 accepted = agent_listener.accept() => {
@@ -918,7 +963,12 @@ mod motion_owner_contract {
                     second.get_mut().write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":acquire["id"],"error":{"code":-32001,"message":"lease belongs to original connection"}})).as_bytes()).await.unwrap();
                 },
                 read = stream.read_line(&mut line) => {
-                    if read.unwrap() != 0 {
+                    if read.unwrap() == 0 {
+                        println!(
+                            "daemon original-connection EOF: stage=before first replay, ready_elapsed_us={}, frames={frames:?}",
+                            ready_at.elapsed().as_micros()
+                        );
+                    } else {
                         let observe: Value = serde_json::from_str(&line).unwrap();
                         assert_eq!(observe["method"], "agent.observe");
                         stream.get_mut().write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":observe["id"],"result":{"session":"boot","observation":6,"captured_ms":1030}})).as_bytes()).await.unwrap();
@@ -1017,15 +1067,19 @@ mod motion_owner_contract {
             ));
         }
         facade.resume(&movement.run_id, true).await.unwrap();
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(5), ready).await,
-            Ok(Ok(()))
-        ) {
-            daemon.abort();
-            let _ = daemon.await;
-            facade.shutdown().await.unwrap();
-            panic!("original move did not exchange the daemon protocol");
-        }
+        let ready_at = match tokio::time::timeout(Duration::from_secs(5), ready).await {
+            Ok(Ok(ready_at)) => ready_at,
+            _ => {
+                daemon.abort();
+                let _ = daemon.await;
+                facade.shutdown().await.unwrap();
+                panic!("original move did not exchange the daemon protocol");
+            }
+        };
+        println!(
+            "stop timeline: stage=before first replay, event=move_ready_received, ready_elapsed_us={}",
+            ready_at.elapsed().as_micros()
+        );
         let stop_thread = if matches!(scenario, Scenario::OtherThread) {
             "other-thread"
         } else {
@@ -1037,7 +1091,16 @@ mod motion_owner_contract {
             .start_tool(stop_request.clone(), stop_call.clone())
             .await
             .unwrap();
+        println!(
+            "stop timeline: stage=before first replay, event=start_tool_returned, ready_elapsed_us={}",
+            ready_at.elapsed().as_micros()
+        );
         let terminal = wait_outcome(&facade, &stopped.run_id).await;
+        println!(
+            "stop timeline: stage=before first replay, event=wait_outcome_returned, ready_elapsed_us={}, state={:?}",
+            ready_at.elapsed().as_micros(),
+            terminal.state
+        );
         let outcome = facade.tool_outcome(&stopped.run_id).await.unwrap();
         let diagnostic = facade.run_diagnostics(&stopped.run_id, None).await.unwrap();
         println!(
@@ -1048,13 +1111,6 @@ mod motion_owner_contract {
         );
         // A durable result can precede worker cleanup; replay still uses bounded admission.
         wait_stop_admission(&facade).await;
-        let replayed = facade
-            .start_tool(stop_request.clone(), stop_call.clone())
-            .await
-            .unwrap();
-        assert_eq!(replayed.run_id, stopped.run_id);
-        assert_eq!(replayed.trace_id, stopped.trace_id);
-        let replay = replayed.replay;
         wait_outcome(&facade, &movement.run_id).await;
         let (frames, agent_listener) =
             match tokio::time::timeout(Duration::from_secs(5), &mut daemon).await {
@@ -1066,6 +1122,33 @@ mod motion_owner_contract {
                     panic!("daemon failed to drain: {error}");
                 }
             };
+        println!(
+            "stop timeline: stage=before first replay, event=daemon_joined, ready_elapsed_us={}, frames={frames:?}",
+            ready_at.elapsed().as_micros()
+        );
+        assert_no_new_connection(&health_listener, "health", "before first replay", &frames).await;
+        assert_no_new_connection(&agent_listener, "agent", "before first replay", &frames).await;
+        if matches!(scenario, Scenario::LostAck) {
+            assert_eq!(
+                (
+                    frames.connections,
+                    frames.acquires,
+                    frames.moves,
+                    frames.stops,
+                    frames.stop_sequence,
+                    frames.prepared,
+                ),
+                (1, 1, 1, 1, Some(2), 2),
+                "lost stop ACK requires the original stop frame before first replay"
+            );
+        }
+        let replayed = facade
+            .start_tool(stop_request.clone(), stop_call.clone())
+            .await
+            .unwrap();
+        assert_eq!(replayed.run_id, stopped.run_id);
+        assert_eq!(replayed.trace_id, stopped.trace_id);
+        let replay = replayed.replay;
         if matches!(scenario, Scenario::LostAck) {
             assert_eq!(terminal.state, RunLifecycleState::RecoveryRequired);
         } else {
@@ -1074,16 +1157,20 @@ mod motion_owner_contract {
                     || terminal.state == RunLifecycleState::RecoveryRequired
             );
         }
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), health_listener.accept())
-                .await
-                .is_err()
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), agent_listener.accept())
-                .await
-                .is_err()
-        );
+        assert_no_new_connection(
+            &health_listener,
+            "health",
+            "after first replay, before first shutdown",
+            &frames,
+        )
+        .await;
+        assert_no_new_connection(
+            &agent_listener,
+            "agent",
+            "after first replay, before first shutdown",
+            &frames,
+        )
+        .await;
         let graphs = [
             (
                 format!("agent:{}:tool:original-move", movement.trace_id),
@@ -1166,16 +1253,20 @@ mod motion_owner_contract {
                 assert_eq!(record.action_id, *action);
                 assert_eq!(record.phase, phase);
             }
-            assert!(
-                tokio::time::timeout(Duration::from_millis(25), agent_listener.accept())
-                    .await
-                    .is_err()
-            );
-            assert!(
-                tokio::time::timeout(Duration::from_millis(25), health_listener.accept())
-                    .await
-                    .is_err()
-            );
+            assert_no_new_connection(
+                &agent_listener,
+                "agent",
+                "after restart, before reopened shutdown",
+                &frames,
+            )
+            .await;
+            assert_no_new_connection(
+                &health_listener,
+                "health",
+                "after restart, before reopened shutdown",
+                &frames,
+            )
+            .await;
             assert_eq!(provider.0.load(Ordering::SeqCst), 0);
             reopened.shutdown().await.unwrap();
             println!(
