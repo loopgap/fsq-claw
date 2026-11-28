@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { ActionSummary, ChatHistoryMessage, ContentPart, RobotDiagnostics, RunInput, RuntimeErrorInfo } from "@/types/api";
+import type { ActionSummary, ChatHistoryMessage, ContentPart, ContextProjection, RobotDiagnostics, RunInput, RuntimeErrorInfo } from "@/types/api";
 import { translateText } from "@/i18n";
 
 export type { ActionSummary, ContentPart, RobotDiagnostics } from "@/types/api";
@@ -139,6 +139,32 @@ export interface ContextState {
    */
   autoCompress: boolean | null;
   compressionThreshold: number | null;
+}
+
+/** Map the native wire response once at the IPC boundary. */
+function projectContext(context: ContextProjection): ContextState {
+  return {
+    totalTokens: context.total_tokens,
+    maxTokens: context.max_tokens,
+    messageTokens: context.message_tokens,
+    toolTokens: context.tool_tokens,
+    systemTokens: context.system_tokens,
+    compressionHistory: context.compression_history?.map((event) => ({
+      timestamp: event.timestamp,
+      beforeTokens: event.before_tokens,
+      afterTokens: event.after_tokens,
+      method: event.method,
+      entriesRemoved: event.entries_removed,
+    })) ?? null,
+    memoryLayers: {
+      shortTermCount: context.memory_layers.short_term_count,
+      longTermCount: context.memory_layers.long_term_count,
+      episodicCount: context.memory_layers.episodic_count,
+      semanticVectors: context.memory_layers.semantic_vectors,
+    },
+    autoCompress: context.auto_compress,
+    compressionThreshold: context.compression_threshold,
+  };
 }
 
 export interface CompressionEvent {
@@ -1318,7 +1344,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     set({ contextStatus: "loading", contextError: null });
     try {
-      const ctx = await invoke<ContextState>("get_context", { threadId });
+      const ctx = projectContext(await invoke<ContextProjection>("get_context", { threadId }));
       if (!isCurrentThreadProjection(threadId, requestGeneration, get().activeThreadId)) return;
       set({ context: ctx, contextStatus: "ready" });
     } catch (e) {
@@ -1331,10 +1357,14 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   triggerCompression: async (method) => {
     if (!isTauriRuntimeAvailable()) return false;
+    const threadId = get().activeThreadId;
+    const requestGeneration = threadProjectionGeneration;
+    if (!threadId) return false;
     try {
-      await invoke("compress_context", { method, threadId: get().activeThreadId });
+      await invoke("compress_context", { method, threadId });
+      if (!isCurrentThreadProjection(threadId, requestGeneration, get().activeThreadId)) return false;
       await get().loadContext();
-      return true;
+      return isCurrentThreadProjection(threadId, requestGeneration, get().activeThreadId);
     } catch (e) {
       console.error("Failed to compress context:", e);
       return false;

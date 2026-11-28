@@ -28,7 +28,7 @@ import {
   type RunSnapshot,
   type WorktreeState,
 } from "@/store/appStore";
-import type { ChatHistoryMessage, RunInput } from "@/types/api";
+import type { ChatHistoryMessage, ContextProjection, RunInput } from "@/types/api";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -82,6 +82,31 @@ function contextState(overrides: Partial<ContextState> = {}): ContextState {
     autoCompress: null,
     compressionThreshold: null,
     ...overrides,
+  };
+}
+
+function contextProjection(state = contextState()): ContextProjection {
+  return {
+    total_tokens: state.totalTokens,
+    max_tokens: state.maxTokens,
+    message_tokens: state.messageTokens,
+    tool_tokens: state.toolTokens,
+    system_tokens: state.systemTokens,
+    compression_history: state.compressionHistory?.map((event) => ({
+      timestamp: event.timestamp,
+      before_tokens: event.beforeTokens,
+      after_tokens: event.afterTokens,
+      method: event.method,
+      entries_removed: event.entriesRemoved,
+    })) ?? null,
+    memory_layers: {
+      short_term_count: state.memoryLayers.shortTermCount,
+      long_term_count: state.memoryLayers.longTermCount,
+      episodic_count: state.memoryLayers.episodicCount,
+      semantic_vectors: state.memoryLayers.semanticVectors,
+    },
+    auto_compress: state.autoCompress,
+    compression_threshold: state.compressionThreshold,
   };
 }
 
@@ -621,7 +646,7 @@ describe("AppStore", () => {
         return threadId === "thread-a" ? historyA.promise : historyB.promise;
       }
       if (command === "get_latest_run_snapshot") return Promise.resolve(null);
-      if (command === "get_context") return Promise.resolve(contextState());
+      if (command === "get_context") return Promise.resolve(contextProjection());
       throw new Error(`unexpected command: ${command}`);
     });
 
@@ -672,7 +697,7 @@ describe("AppStore", () => {
     vi.mocked(invoke).mockImplementation((command, args) => {
       if (command === "get_history") return historyB.promise;
       if (command === "get_latest_run_snapshot") return Promise.resolve(null);
-      if (command === "get_context") return contextB.promise;
+      if (command === "get_context") return contextB.promise.then(contextProjection);
       throw new Error(`unexpected command: ${command} ${(args as { threadId?: string } | undefined)?.threadId ?? ""}`);
     });
 
@@ -706,7 +731,7 @@ describe("AppStore", () => {
     vi.mocked(invoke).mockImplementation((command) => {
       if (command === "get_history") return history.promise;
       if (command === "get_latest_run_snapshot") return Promise.resolve(null);
-      if (command === "get_context") return Promise.resolve(contextState());
+      if (command === "get_context") return Promise.resolve(contextProjection());
       throw new Error(`unexpected command: ${command}`);
     });
 
@@ -746,7 +771,7 @@ describe("AppStore", () => {
         }]);
       }
       if (command === "get_latest_run_snapshot") return Promise.resolve(null);
-      if (command === "get_context") return Promise.resolve(contextState());
+      if (command === "get_context") return Promise.resolve(contextProjection());
       throw new Error(`unexpected command: ${command}`);
     });
 
@@ -772,7 +797,7 @@ describe("AppStore", () => {
       if (command === "get_history") return Promise.resolve([]);
       if (command === "get_context") {
         const threadId = (args as { threadId: string }).threadId;
-        return threadId === "thread-a" ? contextA.promise : contextB.promise;
+        return (threadId === "thread-a" ? contextA.promise : contextB.promise).then(contextProjection);
       }
       throw new Error(`unexpected command: ${command}`);
     });
@@ -806,7 +831,7 @@ describe("AppStore", () => {
       if (command === "get_history") return historyBeforeClear.promise;
       if (command === "get_context") {
         contextCalls += 1;
-        return contextCalls === 1 ? contextBeforeClear.promise : contextAfterClear.promise;
+        return (contextCalls === 1 ? contextBeforeClear.promise : contextAfterClear.promise).then(contextProjection);
       }
       throw new Error(`unexpected command: ${command}`);
     });
@@ -841,7 +866,7 @@ describe("AppStore", () => {
     vi.mocked(invoke).mockImplementation((command) => {
       if (command === "clear_history") return clearA.promise;
       if (command === "get_history") return Promise.resolve([]);
-      if (command === "get_context") return Promise.resolve(contextState());
+      if (command === "get_context") return Promise.resolve(contextProjection());
       throw new Error(`unexpected command: ${command}`);
     });
 
@@ -896,11 +921,11 @@ describe("AppStore", () => {
       }
       if (command === "get_context") {
         const threadId = (args as { threadId: string }).threadId;
-        if (threadId === "thread-b") return Promise.resolve(contextState());
+        if (threadId === "thread-b") return Promise.resolve(contextProjection());
         threadAContextCalls += 1;
-        return threadAContextCalls === 1
+        return (threadAContextCalls === 1
           ? contextAWhileClearPending.promise
-          : contextAAfterClear.promise;
+          : contextAAfterClear.promise).then(contextProjection);
       }
       if (command === "get_latest_run_snapshot") return Promise.resolve(null);
       throw new Error(`unexpected command: ${command}`);
@@ -941,10 +966,43 @@ describe("AppStore", () => {
     expect(useAppStore.getState().contextStatus).toBe("ready");
   });
 
+  it("projects the native context response into the presentation state", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    vi.mocked(invoke).mockResolvedValue({
+      total_tokens: 120,
+      max_tokens: 4096,
+      message_tokens: 80,
+      tool_tokens: 30,
+      system_tokens: 10,
+      compression_history: null,
+      memory_layers: {
+        short_term_count: 3,
+        long_term_count: 7,
+        episodic_count: null,
+        semantic_vectors: null,
+      },
+      auto_compress: null,
+      compression_threshold: null,
+    });
+
+    await useAppStore.getState().loadContext();
+
+    expect(useAppStore.getState().contextStatus).toBe("ready");
+    expect(useAppStore.getState().context).toEqual(contextState({
+      totalTokens: 120,
+      maxTokens: 4096,
+      messageTokens: 80,
+      toolTokens: 30,
+      systemTokens: 10,
+      compressionHistory: null,
+      memoryLayers: { shortTermCount: 3, longTermCount: 7, episodicCount: null, semanticVectors: null },
+    }));
+  });
+
   it("reports successful context compression after refreshing state", async () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
     vi.mocked(invoke).mockImplementation(async (command) => {
-      if (command === "get_context") return contextState();
+      if (command === "get_context") return contextProjection();
       return {};
     });
 
@@ -963,6 +1021,59 @@ describe("AppStore", () => {
     const compressed = await useAppStore.getState().triggerCompression("dream-deep");
 
     expect(compressed).toBe(false);
+  });
+
+  it.each([false, true])("does not refresh or report an old thread compression after switching (return to origin: %s)", async (returnToOrigin) => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const compression = deferred<void>();
+    vi.mocked(invoke).mockImplementation((command, args) => {
+      if (command === "compress_context") return compression.promise;
+      if (command === "get_history") return Promise.resolve([]);
+      if (command === "get_latest_run_snapshot") return Promise.resolve(null);
+      if (command === "get_context") {
+        const { threadId } = args as { threadId: string };
+        return Promise.resolve(contextProjection(contextState({ messageTokens: threadId === "thread-b" ? 22 : 11 })));
+      }
+      throw new Error("unexpected command");
+    });
+    await useAppStore.getState().setActiveThread("thread-a");
+    const compressing = useAppStore.getState().triggerCompression("budget-fit");
+    await useAppStore.getState().setActiveThread("thread-b");
+    if (returnToOrigin) await useAppStore.getState().setActiveThread("thread-a");
+    const contextRequests = vi.mocked(invoke).mock.calls.filter(([command]) => command === "get_context").length;
+
+    compression.resolve(undefined);
+
+    await expect(compressing).resolves.toBe(false);
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "get_context")).toHaveLength(contextRequests);
+    expect(useAppStore.getState().context?.messageTokens).toBe(returnToOrigin ? 11 : 22);
+    expect(invoke).toHaveBeenCalledWith("compress_context", { method: "budget-fit", threadId: "thread-a" });
+  });
+
+  it("does not report compression success after its refresh is superseded by another thread", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const refreshedA = deferred<ContextProjection>();
+    vi.mocked(invoke).mockImplementation((command, args) => {
+      if (command === "compress_context") return Promise.resolve({});
+      if (command === "get_history") return Promise.resolve([]);
+      if (command === "get_latest_run_snapshot") return Promise.resolve(null);
+      if (command === "get_context") {
+        return (args as { threadId: string }).threadId === "thread-a"
+          ? refreshedA.promise
+          : Promise.resolve(contextProjection(contextState({ messageTokens: 22 })));
+      }
+      throw new Error("unexpected command");
+    });
+    useAppStore.setState({ activeThreadId: "thread-a", context: contextState({ messageTokens: 11 }), contextStatus: "ready" });
+    const compressing = useAppStore.getState().triggerCompression("budget-fit");
+    await Promise.resolve();
+    expect(invoke).toHaveBeenCalledWith("get_context", { threadId: "thread-a" });
+    await useAppStore.getState().setActiveThread("thread-b");
+
+    refreshedA.resolve(contextProjection());
+
+    await expect(compressing).resolves.toBe(false);
+    expect(useAppStore.getState().context?.messageTokens).toBe(22);
   });
 
   it("records send failures as system feedback", async () => {
@@ -1070,7 +1181,7 @@ describe("AppStore", () => {
     vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === "get_history") return [{ id: "durable-user", role: "user", content: original.user_message,
         timestamp: null, thread_id: original.thread_id }];
-      if (command === "get_context") return contextState();
+      if (command === "get_context") return contextProjection();
       if (command === "get_latest_run_snapshot") return latest;
       if (command === "get_failed_run_input") return original;
       throw new Error(`unexpected command: ${command}`);
@@ -1121,7 +1232,7 @@ describe("AppStore", () => {
     const lateInput = deferred<RunInput>();
     vi.mocked(invoke).mockImplementation(async (command, args) => {
       if (command === "get_history") return [];
-      if (command === "get_context") return contextState();
+      if (command === "get_context") return contextProjection();
       if (command === "get_latest_run_snapshot") return (args as { threadId: string }).threadId === "thread-1" ? lateSnapshot.promise : null;
       if (command === "get_failed_run_input") return lateInput.promise;
       throw new Error(`unexpected command: ${command}`);
@@ -1154,7 +1265,7 @@ describe("AppStore", () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
     vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === "get_history") return [{ id: "original", role: "user", content: "durable", timestamp: null, thread_id: "thread-1" }];
-      if (command === "get_context") return contextState();
+      if (command === "get_context") return contextProjection();
       if (command === "get_latest_run_snapshot") throw new Error("original ledger is unavailable");
       throw new Error(`unexpected command: ${command}`);
     });

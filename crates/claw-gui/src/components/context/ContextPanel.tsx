@@ -1,16 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../../store/appStore";
 import { useI18n, type TranslationKey } from "@/i18n";
 import { RuntimeUnavailableState } from "@/components/ui/RuntimeUnavailableState";
 
-const compressionMethods = [
-  ["panel.light", "dream-light"],
-  ["panel.rem", "dream-rem"],
-  ["panel.deep", "dream-deep"],
-  ["panel.summarize", "summarize"],
-] as const;
-
 export function ContextPanel() {
+  const activeThreadId = useAppStore((state) => state.activeThreadId);
   const context = useAppStore((state) => state.context);
   const contextStatus = useAppStore((state) => state.contextStatus);
   const contextError = useAppStore((state) => state.contextError);
@@ -19,8 +13,15 @@ export function ContextPanel() {
   const { locale, t } = useI18n();
   const [isCompressing, setIsCompressing] = useState(false);
   const [compressionStatus, setCompressionStatus] = useState("");
+  const compressionGeneration = useRef(0);
 
   useEffect(() => { loadContext(); }, [loadContext]);
+  useEffect(() => {
+    compressionGeneration.current += 1;
+    setIsCompressing(false);
+    setCompressionStatus("");
+    return () => { compressionGeneration.current += 1; };
+  }, [activeThreadId]);
 
   const rawUsagePercent = context && context.maxTokens > 0
     ? (context.totalTokens / context.maxTokens) * 100
@@ -33,11 +34,14 @@ export function ContextPanel() {
       ? "text-warning-500"
       : "text-claw-500";
 
-  const compress = async (method: string) => {
+  const compress = async () => {
     if (isCompressing) return;
+    const requestGeneration = compressionGeneration.current;
     setIsCompressing(true);
     setCompressionStatus(t("panel.compressing"));
-    const success = await triggerCompression(method);
+    const success = await triggerCompression("budget-fit");
+    if (requestGeneration !== compressionGeneration.current
+      || activeThreadId !== useAppStore.getState().activeThreadId) return;
     setCompressionStatus(success ? t("panel.compressed") : t("panel.compressionFailed"));
     setIsCompressing(false);
   };
@@ -132,7 +136,7 @@ export function ContextPanel() {
           <section className="ui-panel" aria-labelledby="context-token-title">
             <div className="ui-panel-header">
               <h2 id="context-token-title" className="ui-label">
-                {t("panel.tokenUsage")}
+                {t("panel.sessionEstimate")}
               </h2>
               <span className="ui-meta">
                 {context.totalTokens.toLocaleString(locale)} / {context.maxTokens.toLocaleString(locale)}
@@ -212,17 +216,14 @@ export function ContextPanel() {
                 aria-busy={isCompressing}
                 className="flex flex-wrap gap-2"
               >
-                {compressionMethods.map(([labelKey, method]) => (
-                  <button
-                    type="button"
-                    key={method}
-                    onClick={() => compress(method)}
-                    disabled={isCompressing}
-                    className="ui-btn ui-btn-secondary min-h-11 min-w-28 flex-1 px-4 text-sm"
-                  >
-                    {t(labelKey)}
-                  </button>
-                ))}
+                <button
+                  type="button"
+                  onClick={() => void compress()}
+                  disabled={isCompressing}
+                  className="ui-btn ui-btn-secondary min-h-11 min-w-28 px-4 text-sm"
+                >
+                  {t("panel.budgetFit")}
+                </button>
               </div>
               <p role="status" aria-live="polite" className="mt-2 min-h-5 text-sm text-text-muted">
                 {compressionStatus}

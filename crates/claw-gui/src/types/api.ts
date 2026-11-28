@@ -262,6 +262,30 @@ export interface RunBudget {
   max_duration_ms: number;
 }
 
+/** Persisted-session estimates returned by get_context; not a live run budget. */
+export interface ContextProjection {
+  total_tokens: number;
+  max_tokens: number;
+  message_tokens: number;
+  tool_tokens: number;
+  system_tokens: number;
+  compression_history: {
+    timestamp: string;
+    before_tokens: number;
+    after_tokens: number;
+    method: string;
+    entries_removed: number;
+  }[] | null;
+  memory_layers: {
+    short_term_count: number;
+    long_term_count: number;
+    episodic_count: number | null;
+    semantic_vectors: number | null;
+  };
+  auto_compress: boolean | null;
+  compression_threshold: number | null;
+}
+
 export interface ContextItem {
   origin:
     | "runtime_contract"

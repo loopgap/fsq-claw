@@ -4492,9 +4492,10 @@ describe("Components", () => {
 
     expect(screen.getByRole("region", { name: "Context workspace" })).toHaveClass("min-w-0");
     expect(screen.getByRole("group", { name: "Compression methods" })).toHaveClass("flex-wrap");
-    for (const name of ["Light", "REM", "Deep", "Summarize"]) {
-      expect(screen.getByRole("button", { name })).toHaveClass("min-h-11");
-    }
+    expect(screen.getByRole("button", { name: "Fit to budget" })).toHaveClass("min-h-11");
+    expect(screen.getByRole("group", { name: "Compression methods" }).querySelectorAll("button")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: /^(Light|REM|Deep|Summarize)$/ })).not.toBeInTheDocument();
+    expect(screen.getByText(/Active runs may use a different snapshot and input budget/)).toBeInTheDocument();
   });
 
   it("keeps bounded compression history in the workspace scroll flow", async () => {
@@ -4532,14 +4533,46 @@ describe("Components", () => {
     const { ContextPanel } = await import("@/components/context/ContextPanel");
 
     render(<ContextPanel />);
-    fireEvent.click(screen.getByRole("button", { name: "Light" }));
+    fireEvent.click(screen.getByRole("button", { name: "Fit to budget" }));
 
-    expect(triggerCompression).toHaveBeenCalledWith("dream-light");
+    expect(triggerCompression).toHaveBeenCalledWith("budget-fit");
     expect(screen.getByRole("status")).toHaveTextContent("Compressing context");
-    expect(screen.getByRole("button", { name: "Light" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Fit to budget" })).toBeDisabled();
 
     finishCompression(true);
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Context compressed"));
+  });
+
+  it("keeps compression progress and completion attached to the original thread", async () => {
+    let finishA!: (success: boolean) => void;
+    let finishB!: (success: boolean) => void;
+    const triggerCompression = vi.fn()
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { finishA = resolve; }))
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { finishB = resolve; }));
+    useAppStore.setState({
+      activeThreadId: "thread-a",
+      loadContext: vi.fn().mockResolvedValue(undefined),
+      contextStatus: "ready",
+      context: contextState(),
+      triggerCompression,
+    });
+    const { ContextPanel } = await import("@/components/context/ContextPanel");
+    render(<ContextPanel />);
+    fireEvent.click(screen.getByRole("button", { name: "Fit to budget" }));
+    expect(screen.getByRole("button", { name: "Fit to budget" })).toBeDisabled();
+
+    act(() => { useAppStore.setState({ activeThreadId: "thread-b" }); });
+
+    expect(screen.getByRole("button", { name: "Fit to budget" })).toBeEnabled();
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    fireEvent.click(screen.getByRole("button", { name: "Fit to budget" }));
+    expect(triggerCompression).toHaveBeenCalledTimes(2);
+    await act(async () => { finishA(true); });
+    expect(screen.getByRole("button", { name: "Fit to budget" })).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("Compressing context");
+    await act(async () => { finishB(true); });
+    expect(screen.getByRole("button", { name: "Fit to budget" })).toBeEnabled();
+    expect(screen.getByRole("status")).toHaveTextContent("Context compressed");
   });
 
   it("skips overlapping worktree refreshes and exposes busy state", async () => {

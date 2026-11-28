@@ -5,7 +5,6 @@ use claw_api::Role;
 use claw_runtime::TokenEstimator;
 use tauri::State;
 
-/// Return token counts derived from the active runtime agent context.
 /// Return token counts for an explicit durable thread.
 #[tauri::command]
 pub async fn get_context(
@@ -97,6 +96,7 @@ pub async fn compress_context(
         "before": before,
         "after": after,
         "method": method,
+        "effective_method": "budget-fit",
         "entries_removed": removed,
         "ratio": ratio,
     }))
