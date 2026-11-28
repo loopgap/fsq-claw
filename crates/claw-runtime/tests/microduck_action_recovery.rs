@@ -694,6 +694,12 @@ mod motion_owner_contract {
         LostAck,
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum ReplaySchedule {
+        BeforeHolderDrain,
+        AfterHolderDrain,
+    }
+
     #[derive(Debug, Default)]
     struct Frames {
         connections: usize,
@@ -827,7 +833,10 @@ mod motion_owner_contract {
         .expect("the original stop admission must settle without replay");
     }
 
-    async fn run_case(scenario: Scenario) -> (GraphOutcome, Frames, bool, usize) {
+    async fn run_case(
+        scenario: Scenario,
+        replay_schedule: ReplaySchedule,
+    ) -> (GraphOutcome, Frames, bool, usize) {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let mut config = Config::default();
@@ -953,6 +962,10 @@ mod motion_owner_contract {
                     // another connection, which cannot acquire the held lease.
                     let (second, _) = accepted.unwrap();
                     frames.connections += 1;
+                    println!(
+                        "daemon second connection: stage=initial stop protocol, schedule={replay_schedule:?}, ready_elapsed_us={}, frames={frames:?}",
+                        ready_at.elapsed().as_micros()
+                    );
                     let mut second = BufReader::new(second);
                     answer(&mut second, "agent.observe", json!({"session":"boot","observation":6,"captured_ms":1030})).await;
                     let mut acquire = String::new();
@@ -965,7 +978,7 @@ mod motion_owner_contract {
                 read = stream.read_line(&mut line) => {
                     if read.unwrap() == 0 {
                         println!(
-                            "daemon original-connection EOF: stage=before first replay, ready_elapsed_us={}, frames={frames:?}",
+                            "daemon original-connection EOF: stage=initial stop protocol, schedule={replay_schedule:?}, ready_elapsed_us={}, frames={frames:?}",
                             ready_at.elapsed().as_micros()
                         );
                     } else {
@@ -976,9 +989,18 @@ mod motion_owner_contract {
                         stream.read_line(&mut line).await.unwrap();
                         let stop: Value = serde_json::from_str(&line).unwrap();
                         assert_eq!(stop["method"], "agent.stop");
+                        assert_eq!(stop["params"]["action_id"], "operator-stop");
                         assert_eq!(stop["params"]["lease"], "held-lease");
                         assert_eq!(stop["params"]["session"], "boot");
                         frames.stop_sequence = stop["params"]["sequence"].as_u64();
+                        println!(
+                            "daemon stop frame: stage=initial stop protocol, schedule={replay_schedule:?}, action_id={}, lease={}, session={}, sequence={}, ready_elapsed_us={}",
+                            stop["params"]["action_id"],
+                            stop["params"]["lease"],
+                            stop["params"]["session"],
+                            stop["params"]["sequence"],
+                            ready_at.elapsed().as_micros()
+                        );
                         prepared(&server_config, "operator-stop").await;
                         frames.prepared += 1;
                         frames.stops += 1;
@@ -1111,6 +1133,24 @@ mod motion_owner_contract {
         );
         // A durable result can precede worker cleanup; replay still uses bounded admission.
         wait_stop_admission(&facade).await;
+        let replayed_before_drain = match replay_schedule {
+            ReplaySchedule::BeforeHolderDrain => {
+                println!(
+                    "stop timeline: stage=before first replay, schedule={replay_schedule:?}, run_id={}, trace_id={}, action_id=operator-stop, ready_elapsed_us={}",
+                    stopped.run_id,
+                    stopped.trace_id,
+                    ready_at.elapsed().as_micros()
+                );
+                let replayed = facade
+                    .start_tool(stop_request.clone(), stop_call.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(replayed.run_id, stopped.run_id);
+                assert_eq!(replayed.trace_id, stopped.trace_id);
+                Some(replayed)
+            }
+            ReplaySchedule::AfterHolderDrain => None,
+        };
         wait_outcome(&facade, &movement.run_id).await;
         let (frames, agent_listener) =
             match tokio::time::timeout(Duration::from_secs(5), &mut daemon).await {
@@ -1123,29 +1163,39 @@ mod motion_owner_contract {
                 }
             };
         println!(
-            "stop timeline: stage=before first replay, event=daemon_joined, ready_elapsed_us={}, frames={frames:?}",
+            "stop timeline: stage=after holder drain, schedule={replay_schedule:?}, event=daemon_joined, ready_elapsed_us={}, frames={frames:?}",
             ready_at.elapsed().as_micros()
         );
-        assert_no_new_connection(&health_listener, "health", "before first replay", &frames).await;
-        assert_no_new_connection(&agent_listener, "agent", "before first replay", &frames).await;
-        if matches!(scenario, Scenario::LostAck) {
+        if matches!(replay_schedule, ReplaySchedule::AfterHolderDrain) {
+            assert_no_new_connection(&health_listener, "health", "before first replay", &frames)
+                .await;
+            assert_no_new_connection(&agent_listener, "agent", "before first replay", &frames)
+                .await;
+        }
+        let lost_ack_frames = (
+            frames.connections,
+            frames.acquires,
+            frames.moves,
+            frames.stops,
+            frames.stop_sequence,
+            frames.prepared,
+        );
+        if matches!(scenario, Scenario::LostAck)
+            && matches!(replay_schedule, ReplaySchedule::AfterHolderDrain)
+        {
             assert_eq!(
-                (
-                    frames.connections,
-                    frames.acquires,
-                    frames.moves,
-                    frames.stops,
-                    frames.stop_sequence,
-                    frames.prepared,
-                ),
+                lost_ack_frames,
                 (1, 1, 1, 1, Some(2), 2),
-                "lost stop ACK requires the original stop frame before first replay"
+                "lost stop ACK requires the original stop frame: schedule={replay_schedule:?}"
             );
         }
-        let replayed = facade
-            .start_tool(stop_request.clone(), stop_call.clone())
-            .await
-            .unwrap();
+        let replayed = match replayed_before_drain {
+            Some(replayed) => replayed,
+            None => facade
+                .start_tool(stop_request.clone(), stop_call.clone())
+                .await
+                .unwrap(),
+        };
         assert_eq!(replayed.run_id, stopped.run_id);
         assert_eq!(replayed.trace_id, stopped.trace_id);
         let replay = replayed.replay;
@@ -1171,6 +1221,15 @@ mod motion_owner_contract {
             &frames,
         )
         .await;
+        if matches!(scenario, Scenario::LostAck)
+            && matches!(replay_schedule, ReplaySchedule::BeforeHolderDrain)
+        {
+            assert_eq!(
+                lost_ack_frames,
+                (1, 1, 1, 1, Some(2), 2),
+                "lost stop ACK requires the original stop frame: schedule={replay_schedule:?}"
+            );
+        }
         let graphs = [
             (
                 format!("agent:{}:tool:original-move", movement.trace_id),
@@ -1278,7 +1337,8 @@ mod motion_owner_contract {
 
     #[tokio::test]
     async fn facade_stop_on_authenticated_owner_uses_original_lease_and_durable_action() {
-        let (outcome, frames, replay, models) = run_case(Scenario::Bound).await;
+        let (outcome, frames, replay, models) =
+            run_case(Scenario::Bound, ReplaySchedule::AfterHolderDrain).await;
         assert!(
             matches!(&outcome, GraphOutcome::Completed(result) if result.state == claw_api::ExecutionState::Succeeded),
             "{outcome:?}, {frames:?}"
@@ -1301,7 +1361,8 @@ mod motion_owner_contract {
 
     #[tokio::test]
     async fn facade_same_thread_without_host_binding_does_not_grant_cross_run_ownership() {
-        let (outcome, frames, replay, models) = run_case(Scenario::Unbound).await;
+        let (outcome, frames, replay, models) =
+            run_case(Scenario::Unbound, ReplaySchedule::AfterHolderDrain).await;
         assert!(
             !matches!(&outcome, GraphOutcome::Completed(result) if result.state == claw_api::ExecutionState::Succeeded)
         );
@@ -1314,7 +1375,8 @@ mod motion_owner_contract {
 
     #[tokio::test]
     async fn facade_bound_operator_cannot_stop_another_thread() {
-        let (outcome, frames, replay, models) = run_case(Scenario::OtherThread).await;
+        let (outcome, frames, replay, models) =
+            run_case(Scenario::OtherThread, ReplaySchedule::AfterHolderDrain).await;
         assert!(
             !matches!(&outcome, GraphOutcome::Completed(result) if result.state == claw_api::ExecutionState::Succeeded)
         );
@@ -1327,7 +1389,16 @@ mod motion_owner_contract {
 
     #[tokio::test]
     async fn facade_lost_stop_ack_keeps_separate_recovery_record_and_zero_replay_io() {
-        let (outcome, frames, replay, models) = run_case(Scenario::LostAck).await;
+        assert_lost_stop_ack(ReplaySchedule::AfterHolderDrain).await;
+    }
+
+    #[tokio::test]
+    async fn facade_lost_stop_ack_original_replay_schedule_keeps_zero_replay_io() {
+        assert_lost_stop_ack(ReplaySchedule::BeforeHolderDrain).await;
+    }
+
+    async fn assert_lost_stop_ack(replay_schedule: ReplaySchedule) {
+        let (outcome, frames, replay, models) = run_case(Scenario::LostAck, replay_schedule).await;
         assert!(
             matches!(
                 &outcome,
