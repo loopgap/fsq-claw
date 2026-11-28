@@ -1262,7 +1262,10 @@ impl RuntimeServices {
             removed_requests: outcome.deleted,
             probes_attempted: after.probes.saturating_sub(before),
             busy: outcome.busy || media.busy,
-            deferred: outcome.deferred || !checkpointed || media.orphan_scan_deferred,
+            deferred: outcome.deferred
+                || !checkpointed
+                || media.database_scan_deferred
+                || media.orphan_scan_deferred,
             media,
         })
     }

@@ -15140,4 +15140,167 @@ mod configured_model_tests {
         assert_eq!(before.updated_at, after.updated_at);
         facade.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn independent_review_periodic_media_collection_crosses_pressure_band_without_manual_gc()
+    {
+        use claw_api::storage_budget::{StorageClass, StorageDemand, commit_storage_reservation};
+
+        // This follows test_facade's assembly, but initializes only after the
+        // real files are published, so no timer can race fixture construction.
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let mut config = Config::default();
+        config.workspace.root = root.clone();
+        config.workspace.logs_dir = root.join("logs");
+        config.workspace.memory_dir = root.join("runtime");
+        config.workspace.temp_dir = root.join("tmp");
+        config.memory.path = root.join("memory.sqlite3");
+        config.agent.stream = false;
+        let media_limit = config.runtime.resources.storage.graph_db_bytes / 4;
+        assert_eq!(media_limit, 32 * 1024 * 1024);
+        let services = Arc::new(
+            RuntimeServices::start(&config, crate::RuntimeProfile::PcAgent)
+                .await
+                .unwrap(),
+        );
+        let provider: Arc<dyn Provider> = Arc::new(NeverProvider {
+            chat_entered: None,
+            chat_release: None,
+            calls: None,
+        });
+        let factory_provider = provider.clone();
+        let controller = Arc::new(
+            RuntimeController::new(
+                root.join("config.toml"),
+                config,
+                provider,
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(factory_provider.clone())),
+            )
+            .unwrap(),
+        );
+        let facade = RuntimeFacade::new(controller, services.clone());
+        let protected = "ffffffffffffffffffffffffffffffff";
+        services
+            .session_manager()
+            .ensure_session("pressure-thread", "Pressure")
+            .await
+            .unwrap();
+        services
+            .session_manager()
+            .save_messages(
+                "pressure-thread",
+                &[claw_api::Message {
+                    role: claw_api::Role::User,
+                    content: format!("Keep {protected}").into(),
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let data = vec![29_u8; 80 * 1024];
+        let bytes = data.len() as u64;
+        let media_root = services.data_root().join("media");
+        assert!(media_root.is_dir());
+        let limiter = services.storage_limiter();
+        let mut publication = limiter
+            .reserve(&[StorageDemand {
+                class: StorageClass::MediaFiles,
+                bytes: 370 * bytes,
+            }])
+            .await
+            .unwrap();
+        for index in 0..369 {
+            std::fs::write(media_root.join(format!("{index:032x}.bin")), &data).unwrap();
+        }
+        let protected_path = media_root.join(format!("{protected}.bin"));
+        std::fs::write(&protected_path, &data).unwrap();
+        commit_storage_reservation(publication.as_mut())
+            .await
+            .unwrap();
+        let initial = services.storage_status().await.unwrap();
+        assert_eq!(initial.media_file_bytes, 370 * bytes);
+        assert!(initial.media_file_bytes * 10 >= media_limit * 9);
+        assert!(
+            services
+                .session_manager()
+                .references_media(protected)
+                .await
+                .unwrap()
+        );
+        assert_eq!(facade.maintenance_status().attempts, 0);
+        let started = std::time::Instant::now();
+        facade.initialize().await.unwrap();
+
+        for tick in 1_u64..=2 {
+            let observed = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let status = facade.maintenance_status();
+                    if status.attempts >= tick {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the original periodic worker must make another real-clock attempt");
+            assert_eq!(observed.attempts, tick);
+            assert_eq!(observed.failures, 0, "{:?}", observed.last_error);
+            let report = observed.last_media.unwrap();
+            assert_eq!(report.removed_objects, 0);
+            assert_eq!(report.removed_orphan_files, 32);
+            assert_eq!(report.removed_file_bytes, 32 * bytes);
+            assert!(!report.busy);
+            let actual = services.storage_status().await.unwrap();
+            assert_eq!(actual.media_file_bytes, (370 - tick * 32) * bytes);
+            assert_eq!(std::fs::read(&protected_path).unwrap(), data);
+            assert!(
+                services
+                    .session_manager()
+                    .references_media(protected)
+                    .await
+                    .unwrap()
+            );
+            if tick == 1 {
+                assert!(started.elapsed() >= Duration::from_secs(5));
+                assert!(actual.media_file_bytes * 10 < media_limit * 9);
+                assert!(actual.media_file_bytes * 4 > media_limit * 3);
+            } else {
+                assert!(started.elapsed() >= Duration::from_secs(10));
+                assert!(actual.media_file_bytes * 4 <= media_limit * 3);
+            }
+        }
+
+        // Use the same ordinary reservation and actual file-publication path as
+        // the quota regression; an operation guard keeps GC out of publication.
+        let operation = services
+            .checkpoint_store()
+            .try_collection_lock()
+            .await
+            .unwrap()
+            .unwrap();
+        let mut publication = limiter
+            .reserve(&[StorageDemand {
+                class: StorageClass::MediaFiles,
+                bytes,
+            }])
+            .await
+            .unwrap();
+        let published_path = media_root.join("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.bin");
+        std::fs::write(&published_path, &data).unwrap();
+        commit_storage_reservation(publication.as_mut())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&published_path).unwrap(), data);
+        assert_eq!(
+            services.storage_status().await.unwrap().media_file_bytes,
+            307 * bytes
+        );
+        assert_eq!(std::fs::read(&protected_path).unwrap(), data);
+        drop(operation);
+        facade.shutdown().await.unwrap();
+    }
 }

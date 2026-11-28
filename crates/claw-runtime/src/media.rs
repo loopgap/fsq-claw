@@ -108,6 +108,9 @@ pub struct MediaGcReport {
     /// Published or temporary files reclaimed without a durable reference.
     #[serde(default)]
     pub removed_orphan_files: usize,
+    /// A full database page requires a later attempt to confirm exhaustion.
+    #[serde(default)]
+    pub database_scan_deferred: bool,
     /// The bounded file scan has more work for a later maintenance attempt.
     #[serde(default)]
     pub orphan_scan_deferred: bool,
@@ -488,7 +491,10 @@ impl MediaStore {
         } else {
             None
         };
-        let mut report = MediaGcReport::default();
+        let mut report = MediaGcReport {
+            database_scan_deferred: next_cursor.is_some(),
+            ..Default::default()
+        };
         for (id, file_length, trace, eligible) in rows {
             if !eligible
                 || id.len() != 32
@@ -2280,11 +2286,12 @@ mod tests {
         config.workspace.logs_dir = directory.path().join("logs");
         config.workspace.temp_dir = directory.path().join("tmp");
         config.memory.path = directory.path().join("memory.db");
-        let services = crate::RuntimeServices::start(&config, crate::RuntimeProfile::PcAgent)
-            .await
-            .unwrap();
+        let services = Arc::new(
+            crate::RuntimeServices::start(&config, crate::RuntimeProfile::PcAgent)
+                .await
+                .unwrap(),
+        );
         let media = services.media_store();
-        let sessions = services.session_manager();
         let eligible_id = "ffffffffffffffffffffffffffffffff";
         let digest = format!("{:x}", Sha256::digest([42_u8]));
         let guard = media
@@ -2318,8 +2325,8 @@ mod tests {
                 .chain(std::iter::once((eligible_id.to_string(), "user-input")));
             for (id, source) in prefix {
                 sqlx::query("INSERT INTO media_objects (id, mime_type, length, sha256, namespace, thread_id, request_id, trace_id, run_id, action_id, source, inline_data, created_at) VALUES (?, 'image/png', 1, ?, 'runtime', 'sparse', 'request', 'sparse-trace', 'missing-uncollected-run', 'capture', ?, ?, '2026-11-29')")
-                .bind(id).bind(&digest).bind(source).bind(vec![42_u8])
-                .execute(&mut *tx).await.unwrap();
+                    .bind(id).bind(&digest).bind(source).bind(vec![42_u8])
+                    .execute(&mut *tx).await.unwrap();
             }
             tx.commit().await.unwrap();
         }
@@ -2328,13 +2335,40 @@ mod tests {
             .await
             .unwrap();
         for page in 0..2 {
-            let report = media.collect(sessions).await.unwrap();
+            let maintenance = services.maintenance_once().await.unwrap();
+            assert!(!maintenance.busy);
+            let report = &maintenance.media;
+            assert!(
+                !report.orphan_scan_deferred,
+                "the empty directory must not mask database deferral"
+            );
+            assert_eq!(
+                serde_json::to_value(report).unwrap()["database_scan_deferred"],
+                serde_json::json!(true),
+                "raw page {page} has not confirmed the database inventory is exhausted"
+            );
+            assert!(
+                maintenance.deferred,
+                "raw database deferral must reach the shared maintenance report"
+            );
             assert_eq!(
                 report.removed_objects, 0,
                 "raw page {page} must stop at 32 rows before SQL eligibility filtering"
             );
         }
-        let report = media.collect(sessions).await.unwrap();
+        let maintenance = services.maintenance_once().await.unwrap();
+        assert!(!maintenance.busy);
+        let report = &maintenance.media;
+        assert!(!report.orphan_scan_deferred);
+        assert_eq!(
+            serde_json::to_value(report).unwrap()["database_scan_deferred"],
+            serde_json::json!(false),
+            "the short terminal page confirms database exhaustion"
+        );
+        assert!(
+            !maintenance.deferred,
+            "no retention, checkpoint or media work remains deferred"
+        );
         assert_eq!(
             report.removed_objects, 1,
             "ineligible and invalid raw rows must advance the cursor to the eligible suffix"
@@ -2354,6 +2388,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(suffix, 0);
+        // The two protected full pages now end exactly at the row limit.
+        // A full page remains conservatively deferred until a later EOF read.
+        for expected in [true, true, false] {
+            let maintenance = services.maintenance_once().await.unwrap();
+            assert!(!maintenance.busy);
+            assert_eq!(maintenance.media.removed_objects, 0);
+            assert!(!maintenance.media.orphan_scan_deferred);
+            assert_eq!(
+                serde_json::to_value(&maintenance.media).unwrap()["database_scan_deferred"],
+                serde_json::json!(expected)
+            );
+            assert_eq!(maintenance.deferred, expected);
+        }
+        // Reports persisted before the additive field still deserialize safely.
+        let mut legacy = serde_json::to_value(report).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("database_scan_deferred");
+        let legacy: MediaGcReport = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            serde_json::to_value(legacy).unwrap()["database_scan_deferred"],
+            serde_json::json!(false)
+        );
         services.shutdown().await.unwrap();
     }
 }

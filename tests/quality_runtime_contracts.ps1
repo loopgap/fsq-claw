@@ -277,6 +277,7 @@ try {
         'media::tests::independent_review_orphan_cursor_rechecks_new_protection_and_missing_files',
         'media::tests::independent_review_orphan_cursor_survives_recreated_directory',
         'media::tests::independent_review_raw_media_page_advances_through_sparse_and_invalid_prefix',
+        'facade::configured_model_tests::independent_review_periodic_media_collection_crosses_pressure_band_without_manual_gc',
         'session::retention::tests::independent_review_retention_preserves_unacknowledged_media_request',
         'session::retention::tests::independent_review_retention_compaction_rolls_back_before_graph_purge'
     )
