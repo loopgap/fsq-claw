@@ -522,11 +522,10 @@ mod tests {
                 "path": file_path.to_string_lossy()
             })),
         )
-        .await;
-        assert!(
-            result.is_ok(),
-            "Regex matching took too long — possible ReDoS"
-        );
+        .await
+        .expect("Regex matching took too long — possible ReDoS")
+        .expect("Valid nested regex search should succeed");
+        assert_eq!(result, "[]");
     }
 
     #[tokio::test]
