@@ -4657,6 +4657,23 @@ mod tests {
         (directory, manager, store, request_limiter)
     }
 
+    fn managed_graph_test_runner(
+        store: Arc<SqliteCheckpointStore>,
+        calls: &Arc<AtomicUsize>,
+    ) -> crate::GraphRunner {
+        let mut registry = claw_tools::ToolRegistry::new();
+        registry
+            .register(ManagedGraphTestTool(Arc::clone(calls)))
+            .unwrap();
+        crate::GraphRunner::new(
+            Arc::new(crate::ExecutionKernel::new(
+                registry,
+                claw_tools::PolicyGate::default(),
+            )),
+            store,
+        )
+    }
+
     #[tokio::test]
     async fn managed_prepared_action_and_budget_share_one_actual_wal_receipt() {
         let (_directory, manager, store, request_limiter) = managed_graph_fixture().await;
@@ -5509,6 +5526,9 @@ mod tests {
         reserved_notify: tokio::sync::Notify,
         settlement_attempts: AtomicUsize,
         settlement_busy: AtomicUsize,
+        settlement_block_once: std::sync::atomic::AtomicBool,
+        settlement_entered: tokio::sync::Notify,
+        settlement_release: tokio::sync::Notify,
     }
 
     struct CountingLimiter(Arc<ReservationCounts>);
@@ -5788,6 +5808,14 @@ mod tests {
             self.counts
                 .settlement_attempts
                 .fetch_add(1, Ordering::AcqRel);
+            if self
+                .counts
+                .settlement_block_once
+                .swap(false, Ordering::AcqRel)
+            {
+                self.counts.settlement_entered.notify_one();
+                self.counts.settlement_release.notified().await;
+            }
             if self
                 .counts
                 .settlement_busy
@@ -6202,6 +6230,287 @@ mod tests {
         })
         .await
         .map_err(|error| error.to_string())?
+    }
+
+    #[tokio::test]
+    async fn managed_graph_reservation_deadline_does_not_dispatch_and_keeps_original_budget() {
+        let (_directory, manager, store, limiter) = managed_graph_fixture().await;
+        let store = Arc::new(store);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner = managed_graph_test_runner(Arc::clone(&store), &calls);
+        let owner = GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "thread".into(),
+            request_id: "deadline-request".into(),
+            trace_id: "deadline-trace".into(),
+        };
+        let mut limits = claw_api::ResourceLimits::default();
+        // Shorten this fixture's ordinary window while retaining the full recovery reserve.
+        limits.run.max_duration_ms = 8_000;
+        let budget = claw_api::TaskBudget::new(limits, std::time::Instant::now()).unwrap();
+        let original_budget = budget.checkpoint().unwrap();
+        let run_id = "agent:deadline-trace:tool:deadline";
+        let started = runner
+            .command_with_owner_and_budget(
+                crate::GraphCommand::Start {
+                    run_id: run_id.into(),
+                    thread_id: owner.trace_id.clone(),
+                    goal: "expire while reserving the graph write".into(),
+                    action: claw_api::Action::new(
+                        "deadline",
+                        claw_api::ActionKind::Custom("managed-test".into()),
+                        "managed-test",
+                        serde_json::json!({}),
+                    ),
+                },
+                Some(owner.clone()),
+                budget.clone(),
+            )
+            .await;
+        assert!(matches!(
+            started,
+            crate::GraphOutcome::Interrupted(crate::Interrupt::Confirmation { .. })
+        ));
+        limiter.block_once.store(true, Ordering::Release);
+        let mut waiter = {
+            let runner = runner.clone();
+            let owner = owner.clone();
+            let budget = budget.clone();
+            tokio::spawn(async move {
+                runner
+                    .command_with_owner_and_budget(
+                        crate::GraphCommand::Resume {
+                            run_id: run_id.into(),
+                            approved: true,
+                        },
+                        Some(owner),
+                        budget,
+                    )
+                    .await
+            })
+        };
+        let entered =
+            tokio::time::timeout(Duration::from_secs(5), limiter.entered.notified()).await;
+        let blocked = runner.graph_write_diagnostics_for_owner(&owner).await;
+        let before_prepared = tokio::time::timeout(
+            Duration::from_secs(5),
+            store.load_action(run_id, "deadline"),
+        )
+        .await;
+        if entered.is_ok() {
+            tokio::time::sleep(budget.remaining(claw_api::BudgetPhase::Ordinary)).await;
+        }
+        let remaining = budget.remaining(claw_api::BudgetPhase::Ordinary);
+        let work_before_release = budget.active_work();
+        limiter.release.notify_one();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), &mut waiter).await;
+        if outcome.is_err() {
+            waiter.abort();
+            let _ = waiter.await;
+            budget.cancel();
+        }
+        let settled = tokio::time::timeout(Duration::from_secs(5), async {
+            while budget.active_work() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        // Settle the real worker before checking the captured deadline window.
+        assert!(entered.is_ok());
+        assert!(settled.is_ok());
+        assert_eq!(
+            blocked.unwrap().writes[0].stage,
+            GraphWriteStage::LedgerReservation
+        );
+        assert_eq!(remaining, Duration::ZERO);
+        assert_eq!(work_before_release, 1);
+        assert!(before_prepared.unwrap().unwrap().is_none());
+        assert!(matches!(
+            outcome.unwrap().unwrap(),
+            crate::GraphOutcome::Failed(ref reason)
+                if reason == "task budget expired before execution"
+        ));
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        let failure = store
+            .load_action(run_id, "deadline")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failure.phase, ToolActionPhase::FailedBeforeEffect);
+        assert!(failure.output.unwrap().content.is_empty());
+        assert_eq!(
+            failure.error.unwrap().message,
+            "task budget expired before execution"
+        );
+        assert_eq!(
+            failure.result_metadata.unwrap().state,
+            claw_api::ExecutionState::Denied
+        );
+        let saved = store.load(run_id).await.unwrap().unwrap();
+        assert_eq!(saved.status, RunStatus::Failed);
+        assert_eq!(saved.owner.as_ref(), Some(&owner));
+        let saved_budget = saved.state.budget.unwrap();
+        assert_eq!(
+            saved_budget.received_at_utc,
+            original_budget.received_at_utc
+        );
+        assert_eq!(saved_budget.deadline_utc, original_budget.deadline_utc);
+        assert_eq!(saved_budget.limits, original_budget.limits);
+        assert_eq!(saved_budget.usage.tool_calls, 1);
+        assert_eq!(budget.snapshot().retained_work, 0);
+        assert!(
+            runner
+                .graph_write_diagnostics_for_owner(&owner)
+                .await
+                .unwrap()
+                .writes
+                .is_empty()
+        );
+        store.close().await;
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_graph_receipt_waiter_cancel_retains_committed_graph_and_work() {
+        let (_directory, manager, store, limiter) = managed_graph_fixture().await;
+        let store = Arc::new(store);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner = managed_graph_test_runner(Arc::clone(&store), &calls);
+        let owner = GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "thread".into(),
+            request_id: "receipt-request".into(),
+            trace_id: "receipt-trace".into(),
+        };
+        let budget = task_budget();
+        let run_id = "agent:receipt-trace:tool:receipt";
+        let started = runner
+            .command_with_owner_and_budget(
+                crate::GraphCommand::Start {
+                    run_id: run_id.into(),
+                    thread_id: owner.trace_id.clone(),
+                    goal: "cancel the waiter after graph COMMIT".into(),
+                    action: claw_api::Action::new(
+                        "receipt",
+                        claw_api::ActionKind::Custom("managed-test".into()),
+                        "managed-test",
+                        serde_json::json!({}),
+                    ),
+                },
+                Some(owner.clone()),
+                budget.clone(),
+            )
+            .await;
+        assert!(matches!(
+            started,
+            crate::GraphOutcome::Interrupted(crate::Interrupt::Confirmation { .. })
+        ));
+        let previous = store.load(run_id).await.unwrap().unwrap();
+        let committed_before = limiter.counts.committed.load(Ordering::Acquire);
+        let released_before = limiter.counts.released.load(Ordering::Acquire);
+        limiter
+            .counts
+            .settlement_block_once
+            .store(true, Ordering::Release);
+        let waiter = {
+            let runner = runner.clone();
+            let owner = owner.clone();
+            let budget = budget.clone();
+            tokio::spawn(async move {
+                runner
+                    .command_with_owner_and_budget(
+                        crate::GraphCommand::Resume {
+                            run_id: run_id.into(),
+                            approved: true,
+                        },
+                        Some(owner),
+                        budget,
+                    )
+                    .await
+            })
+        };
+        let entered = tokio::time::timeout(
+            Duration::from_secs(5),
+            limiter.counts.settlement_entered.notified(),
+        )
+        .await;
+        let committed = tokio::time::timeout(Duration::from_secs(5), store.load(run_id)).await;
+        let prepared =
+            tokio::time::timeout(Duration::from_secs(5), store.load_action(run_id, "receipt"))
+                .await;
+        let during_write = runner.graph_write_diagnostics_for_owner(&owner).await;
+        let unacknowledged = limiter.counts.committed.load(Ordering::Acquire);
+        waiter.abort();
+        let joined = waiter.await;
+        budget.cancel();
+        let retained_work = budget.active_work();
+        let retained = budget.snapshot().retained_work;
+        let after_abort = runner.graph_write_diagnostics_for_owner(&owner).await;
+        let released_while_blocked = limiter.counts.released.load(Ordering::Acquire);
+        limiter.counts.settlement_release.notify_one();
+        let settled = tokio::time::timeout(Duration::from_secs(5), async {
+            while budget.active_work() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        // Release the receipt barrier and finish the writer before asserting its persisted state.
+        assert!(entered.is_ok());
+        assert!(settled.is_ok());
+        assert!(joined.unwrap_err().is_cancelled());
+        let committed = committed.unwrap().unwrap().unwrap();
+        assert!(committed.sequence > previous.sequence);
+        assert_eq!(committed.owner.as_ref(), Some(&owner));
+        assert_eq!(committed.status, RunStatus::Running);
+        assert_eq!(committed.state.budget.unwrap().usage.tool_calls, 1);
+        let prepared = prepared.unwrap().unwrap().unwrap();
+        assert_eq!(prepared.phase, ToolActionPhase::Prepared);
+        assert!(prepared.output.is_none());
+        assert!(prepared.error.is_none());
+        assert_eq!(
+            during_write.unwrap().writes[0].stage,
+            GraphWriteStage::WalSettlement
+        );
+        assert_eq!(
+            after_abort.unwrap().writes[0].stage,
+            GraphWriteStage::WalSettlement
+        );
+        assert_eq!(unacknowledged, committed_before);
+        assert_eq!(released_while_blocked, released_before);
+        assert_eq!(retained_work, 1);
+        assert_eq!(retained, 1);
+        assert_eq!(budget.snapshot().retained_work, 0);
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        let failure = store.load_action(run_id, "receipt").await.unwrap().unwrap();
+        assert_eq!(failure.phase, ToolActionPhase::FailedBeforeEffect);
+        assert!(failure.output.unwrap().content.is_empty());
+        assert_eq!(
+            failure.error.unwrap().message,
+            "task budget expired before execution"
+        );
+        assert_eq!(
+            failure.result_metadata.unwrap().state,
+            claw_api::ExecutionState::Cancelled
+        );
+        assert!(
+            store
+                .load(run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                .is_terminal()
+        );
+        assert!(
+            runner
+                .graph_write_diagnostics_for_owner(&owner)
+                .await
+                .unwrap()
+                .writes
+                .is_empty()
+        );
+        store.close().await;
+        manager.close().await;
     }
 
     #[tokio::test]

@@ -10,7 +10,9 @@
 
 ## 当前收口状态（2026-11-28）
 
-本批在 `ec023af` 前像上消除 `StorageBudget::reconcile_checkpoint_capacity` 的无状态变化账本发布。真实文件替换红测已复现；修复后 Windows 原存储/检查点/图写取消与回执合批 70 项、原存储集成 6 项全部通过，严格 runtime Clippy、全库 fmt 和两平台框架自检通过。第一次合批的 69 通过/1 个新夹具初始化失败保留，修正夹具后同批复验，不计入最终覆盖。来源统一登记为 `release-gate-targeted-20261127.json` 的 `checkpoint_accounting_20261128`。Linux Rust 后验、原一秒准备根因、COMMIT/结算故障窗口和完整门仍开放；下面的 r6 包/RSS 是本次 Rust 修改前的历史证据，不能代替新候选资源验收。
+本批在 `ec023af` 前像上消除 `StorageBudget::reconcile_checkpoint_capacity` 的无状态变化账本发布。真实文件替换红测已复现；修复后 Windows 原存储/检查点/图写取消与回执合批 70 项、原存储集成 6 项全部通过，严格 runtime Clippy、全库 fmt 和两平台框架自检通过。第一次合批的 69 通过/1 个新夹具初始化失败保留，修正夹具后同批复验，不计入最终覆盖。来源统一登记为 `release-gate-targeted-20261127.json` 的 `checkpoint_accounting_20261128`。后续 Windows/Linux 图写 COMMIT、结算及取消专项结果见下段；原一秒准备根因、账本内部发布/强杀窗口和完整门仍开放。下面的 r6 包/RSS 是本次 Rust 修改前的历史证据，不能代替新候选资源验收。
+
+图写取消已纳入原框架：预约屏障期间没有 Prepared，普通期限耗尽后零工具调用；Resume 首次写入同时持久化 Prepared 和已计费预算，COMMIT 后等待结算时取消客户端仍保留原 owner、预算及真实工作许可，解除屏障后保存 FailedBeforeEffect 和 Denied/Cancelled，许可归零。两项新回归与三项既有回归在 Windows/Linux 分别实际执行 5 项并通过，严格 runtime robot all-targets Clippy、两份框架自检及 Windows 全库 fmt 通过；生产 Rust 前缀保持一致。必需名称实际为 75，原探针因模块加载失败得到的 0 已由绝对路径、Stop 模式探针纠正，原失败记录保留；元数据修正和文档更新不重复产品测试。[统一证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/release-gate-targeted-20261127.json)保存两平台输入、日志及失败摘要，不将这些局部结果提升为完整验收。
 
 缓存末次容量拒绝现在进入原完整失败报告，保留此前各阶段结果、必需 Fail、真实错误日志及哈希；8 GiB 上限、启动前检查、所有权/链接拒绝和失败缓存保护不变。修复已本地提交为 `c57841c5bf3a99fdbd4ced9add895209b96bea19`，Windows 原目标及解析器自检通过，Linux 原目标通过，剩余两份框架自检在补齐 Unix 专用治理脚本输入后通过；首次归档漏依赖的失败保留。框架自检不计入产品覆盖，详见[统一收口证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/release-gate-targeted-20261127.json)的 `final_cache_report_20261128`。
 
