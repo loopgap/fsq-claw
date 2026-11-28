@@ -390,7 +390,11 @@ pwsh -NoProfile -File scripts/check-root-hygiene.ps1 -Root .
 
 ## 测试空间与缓存复用
 
-开发验证共用一个已经确认归属的 Cargo target，不为普通、诊断、回归或每个子代理再建一套依赖缓存。Cargo 按架构和 profile 分开保存产物，详见[官方缓存说明](https://doc.rust-lang.org/cargo/reference/build-cache.html)。原有 `profile.dev.incremental=false` 保持不变。跨 HEAD 或锁文件继续使用同一仓库、同一任务的 target 时，可以运行：
+开发验证共用一个已经确认归属的 Cargo target，不为普通、诊断、回归或每个子代理再建一套依赖缓存。Cargo 按架构和 profile 分开保存产物，详见[官方缓存说明](https://doc.rust-lang.org/cargo/reference/build-cache.html)。原有 `profile.dev.incremental=false` 保持不变。
+
+Windows 的 MSVC 包装只提供编译环境；自动验证仍须显式设置已经核对归属的 `CARGO_TARGET_DIR`，并按原守卫计量，不能把包装脚本视为缓存选择器。读取活动日志使用支持共享读取的入口；完整解析、哈希和结果判定在子进程结束后执行。帮助与阶段列表只验证入口，不计作产品测试。
+
+跨 HEAD 或锁文件继续使用同一仓库、同一任务的 target 时，可以运行：
 
 ```powershell
 pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all -StrictGitState -CargoTargetDir <已登记的缓存目录> -ReuseCargoTarget

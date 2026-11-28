@@ -4609,8 +4609,12 @@ mod tests {
         manager.close().await;
     }
 
-    #[tokio::test]
-    async fn managed_prepared_action_and_budget_share_one_actual_wal_receipt() {
+    async fn managed_graph_fixture() -> (
+        tempfile::TempDir,
+        CheckpointManager,
+        SqliteCheckpointStore,
+        Arc<GraphRequestLimiter>,
+    ) {
         use claw_api::storage_budget::WalDatabase;
         use claw_memory::sqlite_vfs::WalVfsDatabase;
         use std::sync::atomic::AtomicBool;
@@ -4650,6 +4654,15 @@ mod tests {
         )
         .await
         .unwrap();
+        (directory, manager, store, request_limiter)
+    }
+
+    #[tokio::test]
+    async fn managed_prepared_action_and_budget_share_one_actual_wal_receipt() {
+        let (_directory, manager, store, request_limiter) = managed_graph_fixture().await;
+        let counts = &request_limiter.counts;
+        let limiter: Arc<dyn StorageLimiter> = request_limiter.clone();
+        let vfs = store.wal_vfs.get().unwrap().clone();
         let owner = GraphOwner {
             namespace: "runtime".into(),
             thread_id: "thread".into(),
@@ -4722,6 +4735,280 @@ mod tests {
             ToolActionPhase::Prepared
         );
         assert_eq!(*request_limiter.traces.lock().unwrap(), ["original-trace"]);
+        store.close().await;
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_prepared_commit_failure_keeps_original_graph_and_allocation() {
+        use claw_api::storage_budget::WalDatabase;
+        use claw_memory::sqlite::ManagedWalConnection;
+
+        let (_directory, manager, store, request_limiter) = managed_graph_fixture().await;
+        let limiter: Arc<dyn StorageLimiter> = request_limiter.clone();
+        let vfs = store.wal_vfs.get().unwrap().clone();
+        for statement in [
+            "CREATE TABLE commit_fault_parent (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE commit_fault_child (parent_id INTEGER REFERENCES commit_fault_parent(id) DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TRIGGER fail_prepared_commit AFTER INSERT ON tool_actions BEGIN INSERT INTO commit_fault_child VALUES (1); END",
+        ] {
+            claw_memory::sqlite::execute_managed_schema_statement(
+                store.pool.clone(),
+                vfs.clone(),
+                Arc::clone(&limiter),
+                WalDatabase::Graph,
+                store.managed_wal_transaction_growth_bytes.unwrap(),
+                statement,
+            )
+            .await
+            .unwrap();
+        }
+        let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            foreign_keys, 1,
+            "COMMIT fault requires enabled foreign keys"
+        );
+        let owner = GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "thread".into(),
+            request_id: "request".into(),
+            trace_id: "commit-fault-trace".into(),
+        };
+        let (mut graph, mut step, mut action) = ack_graph_records(&owner, "prepared-call");
+        graph.status = RunStatus::Running;
+        graph.current_node = NodeId::ExecuteTool;
+        let budget = task_budget();
+        graph.state.budget = Some(budget.checkpoint().unwrap());
+        step.status = RunStatus::Running;
+        step.node = NodeId::ExecuteTool;
+        step.committed = false;
+        action.phase = ToolActionPhase::Prepared;
+        SqliteCheckpointStore::save_managed_graph(
+            manager.shared_pool(),
+            vfs.clone(),
+            Arc::clone(&limiter),
+            &graph,
+            &step,
+            store.max_steps,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let original = serde_json::to_vec(&graph).unwrap();
+        let mut previous = graph.clone();
+        previous.sequence += 1;
+        let mut previous_step = step.clone();
+        previous_step.sequence = previous.sequence;
+        budget.charge_tool(claw_api::BudgetPhase::Ordinary).unwrap();
+        graph.state.budget = Some(budget.checkpoint().unwrap());
+        graph.sequence = previous.sequence + 1;
+        step.sequence = graph.sequence;
+        let counts = &request_limiter.counts;
+        let reserved = counts.reserved.load(Ordering::Acquire);
+        let committed = counts.committed.load(Ordering::Acquire);
+        let released = counts.released.load(Ordering::Acquire);
+        let (graph_data, step_data) =
+            SqliteCheckpointStore::prepare_graph_write(&graph, &step).unwrap();
+        let prepared =
+            SqliteCheckpointStore::prepare_prepared_action(&graph, Some(&action)).unwrap();
+        let previous = SqliteCheckpointStore::prepare_previous_step(
+            &graph,
+            &step,
+            Some((&previous, &previous_step)),
+        )
+        .unwrap();
+        let reservation = reserve_managed_graph_request(
+            limiter.as_ref(),
+            &owner.trace_id,
+            graph_data.len()
+                + step_data.len()
+                + prepared.as_ref().unwrap().len()
+                + previous.as_ref().unwrap().1.len(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        let mut connection = ManagedWalConnection::bind(manager.shared_pool(), vfs, reservation)
+            .await
+            .unwrap();
+        let outcome = SqliteCheckpointStore::save_graph_transaction(
+            connection.parts().unwrap().0,
+            &graph,
+            &step,
+            store.max_steps,
+            graph_data,
+            step_data,
+            prepared,
+            previous,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(&outcome, GraphTransactionOutcome::Uncertain(ClawError::Database(message))
+                if message.contains("FOREIGN KEY constraint failed")),
+            "all statements must succeed and fail at the real COMMIT"
+        );
+        let error = settle_graph_transaction(connection, outcome)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY constraint failed"));
+        assert_eq!(counts.reserved.load(Ordering::Acquire), reserved + 1);
+        assert_eq!(counts.committed.load(Ordering::Acquire), committed);
+        assert_eq!(counts.released.load(Ordering::Acquire), released);
+        assert_eq!(
+            serde_json::to_vec(&store.load(&graph.run_id).await.unwrap().unwrap()).unwrap(),
+            original
+        );
+        let sequences: Vec<i64> = sqlx::query_scalar(
+            "SELECT sequence FROM graph_steps WHERE run_id = ? ORDER BY sequence",
+        )
+        .bind(&graph.run_id)
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(sequences, [1]);
+        assert!(
+            store
+                .load_action(&graph.run_id, &action.action_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM commit_fault_child")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            pending, 0,
+            "discard must await rollback of the failed COMMIT"
+        );
+        store.close().await;
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_prepared_receipt_contention_never_repeats_the_transaction() {
+        use claw_api::storage_budget::WalDatabase;
+
+        let (_directory, manager, store, request_limiter) = managed_graph_fixture().await;
+        let limiter: Arc<dyn StorageLimiter> = request_limiter.clone();
+        let vfs = store.wal_vfs.get().unwrap().clone();
+        for statement in [
+            "CREATE TABLE prepared_commits (action_id TEXT NOT NULL)",
+            "CREATE TRIGGER count_prepared_commit AFTER INSERT ON tool_actions BEGIN INSERT INTO prepared_commits VALUES (NEW.action_id); END",
+        ] {
+            claw_memory::sqlite::execute_managed_schema_statement(
+                store.pool.clone(),
+                vfs.clone(),
+                Arc::clone(&limiter),
+                WalDatabase::Graph,
+                store.managed_wal_transaction_growth_bytes.unwrap(),
+                statement,
+            )
+            .await
+            .unwrap();
+        }
+        let owner = GraphOwner {
+            namespace: "runtime".into(),
+            thread_id: "thread".into(),
+            request_id: "request".into(),
+            trace_id: "receipt-fault-trace".into(),
+        };
+        for failures in [1, 3] {
+            let (mut graph, mut step, mut action) =
+                ack_graph_records(&owner, &format!("prepared-call-{failures}"));
+            graph.status = RunStatus::Running;
+            graph.current_node = NodeId::ExecuteTool;
+            let budget = task_budget();
+            graph.state.budget = Some(budget.checkpoint().unwrap());
+            step.status = RunStatus::Running;
+            step.node = NodeId::ExecuteTool;
+            step.committed = false;
+            action.phase = ToolActionPhase::Prepared;
+            SqliteCheckpointStore::save_managed_graph(
+                manager.shared_pool(),
+                vfs.clone(),
+                Arc::clone(&limiter),
+                &graph,
+                &step,
+                store.max_steps,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let previous = graph.clone();
+            let previous_step = step.clone();
+            budget.charge_tool(claw_api::BudgetPhase::Ordinary).unwrap();
+            graph.state.budget = Some(budget.checkpoint().unwrap());
+            graph.sequence += 1;
+            step.sequence = graph.sequence;
+            let counts = &request_limiter.counts;
+            let reserved = counts.reserved.load(Ordering::Acquire);
+            let committed = counts.committed.load(Ordering::Acquire);
+            let released = counts.released.load(Ordering::Acquire);
+            let attempts = counts.settlement_attempts.load(Ordering::Acquire);
+            counts.settlement_busy.store(failures, Ordering::Release);
+            let result = SqliteCheckpointStore::save_managed_graph(
+                manager.shared_pool(),
+                vfs.clone(),
+                Arc::clone(&limiter),
+                &graph,
+                &step,
+                store.max_steps,
+                Some(&action),
+                Some((&previous, &previous_step)),
+                None,
+            )
+            .await;
+            if failures == 1 {
+                result.unwrap();
+            } else {
+                assert!(claw_memory::sqlite::is_managed_wal_settlement_pending(
+                    &result.unwrap_err()
+                ));
+            }
+            assert_eq!(counts.reserved.load(Ordering::Acquire), reserved + 1);
+            assert_eq!(
+                counts.committed.load(Ordering::Acquire),
+                committed + usize::from(failures == 1)
+            );
+            assert_eq!(counts.released.load(Ordering::Acquire), released);
+            assert_eq!(
+                counts.settlement_attempts.load(Ordering::Acquire),
+                attempts + if failures == 1 { 2 } else { 3 }
+            );
+            assert_eq!(
+                serde_json::to_vec(&store.load(&graph.run_id).await.unwrap().unwrap()).unwrap(),
+                serde_json::to_vec(&graph).unwrap()
+            );
+            let commits: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM prepared_commits WHERE action_id = ?")
+                    .bind(&action.action_id)
+                    .fetch_one(&store.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                commits, 1,
+                "receipt retries must not repeat graph or Prepared SQL"
+            );
+            assert_eq!(
+                store
+                    .load_action(&graph.run_id, &action.action_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .phase,
+                ToolActionPhase::Prepared
+            );
+        }
         store.close().await;
         manager.close().await;
     }
@@ -5220,6 +5507,8 @@ mod tests {
         committed: AtomicUsize,
         released: AtomicUsize,
         reserved_notify: tokio::sync::Notify,
+        settlement_attempts: AtomicUsize,
+        settlement_busy: AtomicUsize,
     }
 
     struct CountingLimiter(Arc<ReservationCounts>);
@@ -5496,14 +5785,36 @@ mod tests {
             {
                 return Err(ClawError::Execution("wrong graph WAL receipt".into()));
             }
+            self.counts
+                .settlement_attempts
+                .fetch_add(1, Ordering::AcqRel);
+            if self
+                .counts
+                .settlement_busy
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(ClawError::Busy {
+                    scope: "storage_accounting".into(),
+                    limit: 1,
+                    active: 1,
+                });
+            }
             self.counts.committed.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
 
         async fn release_with_wal_receipt(
             &mut self,
-            _receipt: &claw_api::storage_budget::WalAllocationReceipt,
+            receipt: &claw_api::storage_budget::WalAllocationReceipt,
         ) -> claw_api::Result<()> {
+            if receipt.allocation_id() != self.id
+                || receipt.database() != claw_api::storage_budget::WalDatabase::Graph
+            {
+                return Err(ClawError::Execution("wrong graph WAL receipt".into()));
+            }
             self.counts.released.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }

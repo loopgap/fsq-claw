@@ -369,6 +369,9 @@ try {
     Write-Output "Completion and storage parser self-checks passed; $missingCaseCount missing-case negatives; product tests=0."
 
     $walWriteCases = @(
+        'storage_budget::tests::accounting_lock_waits_for_a_short_writer',
+        'storage_budget::tests::accounting_lock_reports_busy_after_its_deadline',
+        'storage_budget::tests::local_accounting_waiter_survives_a_long_running_writer',
         'storage_budget::tests::unchanged_checkpoint_accounting_does_not_republish_ledger',
         'storage_budget::tests::checkpoint_accounting_persists_main_growth_and_wal_reduction',
         'storage_budget::tests::unchanged_checkpoint_accounting_still_rejects_capacity_overflow',
@@ -384,6 +387,8 @@ try {
         'graph::tests::graph_write_diagnostics_bound_the_page_and_report_missing_state',
         'checkpoint::tests::managed_graph_runner_uses_original_trace_for_actions_and_cancel',
         'checkpoint::tests::managed_prepared_action_and_budget_share_one_actual_wal_receipt',
+        'checkpoint::tests::managed_prepared_commit_failure_keeps_original_graph_and_allocation',
+        'checkpoint::tests::managed_prepared_receipt_contention_never_repeats_the_transaction',
         'checkpoint::tests::managed_checkpoint_request_uses_original_trace_and_keeps_work_until_cancelled'
     )
     $walExpected = @($failureUnit[0].RequiredTests)

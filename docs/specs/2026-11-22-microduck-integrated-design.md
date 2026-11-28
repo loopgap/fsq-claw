@@ -411,6 +411,10 @@ GC 每轮 32 对象的工作量限制保持。现存先取最旧 32 条再判断
 
 既有四项脚本回归、静态检查和两平台框架自检按对应文件 SHA 复用；源码、锁、工具链、feature/profile、夹具或后端变化时，只重验受影响部分。元数据探针、日志分析、框架合成自检与产品执行分别计数。已经退休的 22 个重复包文件只保留原凭据，唯一 canonical、失败日志及输入 manifest 不重复复制或清理。更细的账本/COMMIT 反例继续由原待办约束，局部通过不覆盖完整门的 Fail/NotRun。
 
+本批复用 `managed_graph_fixture` 增加两项真实故障回归，生产 checkpoint 前缀保持逐字一致。deferred foreign key 将失败固定在真实 COMMIT；回执替身只让结算返回 Busy，并用 SQLite trigger 验证 SQL 执行次数，不以 ACK 或 `finished` 证明成功。两项新用例与三项既有锁等待契约都进入原 required 清单及逐个缺名自检。Windows/Linux 精确回归、原集成、静态消费者与最终框架分别登记；框架变更后的后验只重跑三个锁用例和自检，不重复已通过的大批次。
+
+`StorageBudget::lock` 的现有本地 mutex 等待允许慢写者结束后继续成功；OS 文件锁另有 100 ms 期限。CodeGraph 与原三项测试共同确认这项兼容保证，不能将二者误合为同一个 100 ms 拒绝机制。后续内部观测区分本地等待、文件锁、编码、同步、rename 与目录同步，并核对原任务期限和真实工作沉降；只有故障证据支持时才改变共享责任点，不放宽急停一秒门或丢弃未决记录。
+
 验证顺序继续使用原入口，先运行新反例的精确 selector，转绿后按兼容 feature/profile 合批；新必需用例并入 `quality-contracts.psm1` 和原框架自检：
 
 ```text
