@@ -116,6 +116,24 @@ Microduck 当前 Agent socket 仅允许 FakeIo。`agent.applied` 匹配记录可
 
 首轮默认有限技能在原两次 provider 内完成选定与读取结果；显式技能无需 provider。跨请求的长程任务使用既有 session 和已终结请求的事件证据；新根请求需明确身份和授权。不能把确认/恢复解释为一个新根请求来绕过原期限。
 
+### 结构化数据、精度与时效核对（2026-11-28）
+
+本次核对源码基线为 `1078d916`，采用 CodeGraph 调用链与当前源码，只读复核既有测量，不构成新一轮产品测试。当前架构适合作为有界的具身任务编排内核；完整任务成功、持续控制、视觉精度和长稳仍须分别验收。沿用现有类型与存储，不为本次核对增加通用观测框架、第二份状态或常驻推理服务。
+
+| 数据与路径 | 当前事实 | 后续实现及验收条件 |
+| --- | --- | --- |
+| 工具结果与模型输入 | `ToolOutput`、`ToolActionRecord.output`、`MessageContent::Tool` 保持唯一持久结果，provider 使用临时投影；旧工具仍可返回字符串，部分结构值从 JSON 文字解析 | 新观测在原适配器内完成一次类型/范围验证；关键判据只消费宿主核验的字段，不依赖模型文字、展示摘要或任意插件 JSON |
+| 观测时钟与身份 | Microduck 观测含 session、序号及 daemon 单调时钟 `captured_ms`；媒体引用仅证明 ID、MIME、长度与摘要 | 在原观测记录关联设备、采集时间域、接收时间及 run/action；不得将媒体创建时间当成采集时间，或将两个未同步进程的单调时钟直接相减。无法证明年龄时拒绝用于动作判定 |
+| 单位、坐标与精度 | 现有设备协议提供具体字段；尚无覆盖所有未来观测的通用单位、校准或置信度保证 | 按具体任务声明单位、坐标系、校准版本、有效范围和允许误差；只给真实模型结果保存其可解释置信度，缺值为未知。整数时间/序号/身份保持精确，不用统一降精度或字符串四舍五入节省空间 |
+| 图片与结构化事实 | 已有持久引用、工作窗口和编码上限；这些不证明图像内容新鲜或识别准确 | 优先使用源端有界压缩帧与任务需要的 ROI/分辨率；固定成功/失败/模糊/遮挡/旧帧夹具，对比任务漏检、误判、wire 字节、推理耗时及峰值内存后再选参数。缺原图或判断不足保持未知，不以压缩后能传输代替任务精度验收 |
+| 控制、技能与持久记录 | 运动工具执行单次有界意图，有限谓词核对写入与新观测；`physical_target_status` 仍为 unknown | 控制器负责连续控制和超期撤销，Agent 负责目标、授权和事件级结果。高频原始遥测不逐帧进入 LLM/SQLite；仅适合替换的状态流采用有界最新值，动作、停止、确认和恢复回执不得丢弃、合并或自动重发 |
+
+精度与实时性必须一起定义。对具体任务先确定最大允许误差、最大观测年龄和安全停止条件，再选择采样率、帧尺寸与表示精度。对依赖位移的任务，可用“传感/量化误差上界 + 有效运动速度上界 × 端到端数据年龄 + 控制误差上界”核对误差预算；该上界超过任务容差时，不能凭此预算验收，须降低误差或年龄，或提供更准确的独立判据。这个保守检查只在坐标、单位和各误差上界真实成立时适用，不构成动力学或碰撞安全证明。缺乏这些参数时保持能力未验收，不填入假定精度。
+
+验收复用原 run/action/observation 身份，分别记录采集、接收、准入、持久准备、发送、反馈及结果提交的可观测时刻。端到端年龄和响应时延从同一有效时间基准及完整样本计算；分段 p99 不能相加冒充端到端 p99。50 Hz 表示名义周期 20 ms，须同时报告实际 tick、间隔分位/最大值、超期次数、队列年龄及停止响应；SDK 有 renew、平均接近 50 Hz 或设置 250 ms 意图上限均不等于实时保证。模型慢、存储竞争、队列满或观测过期时沿原有界取消/撤销/恢复路径退出，不能继续执行旧意图。
+
+测试并入原 `microduck_action_recovery`、`concurrent_workflow_matrix`、`storage_reservation_accumulation`、Agent/media 与 FakeIo/API47 目标：先覆盖乱序/重复/跨 session/时钟重置/非有限数拒绝/单位和坐标不符，再覆盖慢模型、慢提交、背压、取消后迟到结果及恢复后合法请求。故障通过原测试专用协议/存储夹具注入，不新增生产故障开关。资源验收同时观察任务正确性、真实模型调用及完整 wire、RSS/CPU/线程、WAL/媒体/备份和回收后的占用；短 health、无模型 RSS 或一次吞吐成功都不关闭视觉、并发或长稳验收。
+
 ## 7. 媒体、记忆与一次迁移
 
 `ToolOutput`、`MessageContent`、MediaRef、MediaStore、MCP/provider 投影及用户图片已有实现。继续扩展唯一表示与原存储，不恢复 String-only 媒体旁路或伪造 User 消息。
@@ -131,7 +149,11 @@ Microduck 当前 Agent socket 仅允许 FakeIo。`agent.applied` 匹配记录可
 
 六文件记忆修复已批准并应用：自然语言按字面 FTS 查询，Agent/KGR 在数据库 LIMIT 前排除待审和拒绝候选，完整证据消息使用同一 TokenEstimator，KGR 保留来源。Linux 419 项、Windows 418 项均零失败；各有两个由父测试实际调用的 process helper 保持原 ignored 声明，Linux 专项已非零执行。当前没有增加中文分词、语义模型或 Hindsight 服务，不能把这些能力写成已交付。
 
-GC 每轮 32 对象的工作量限制保持。现存先取最旧 32 条再判断保护的实现会被持续受保护对象阻塞；原红测已复现回收 0 而预期 2。隔离分页候选 8 项与严格 Clippy 通过只证明候选范围，用户暂缓后不应用。后续 GC 设计还必须覆盖页尾回绕、持续新增、孤儿目录超过 512 条、保护变更、崩溃和重开，不能用一次成功回收宣告整体完成。
+GC 的两路工作量分别有界：数据库每轮最多选取 32 条候选，孤儿文件另最多删除 32 个；孤儿目录最多评估 512 项，并读取第 513 项判断是否延后扫描。这不是全轮合计最多 32 对象。现存数据库候选先取最旧 32 条再判断保护，会被持续受保护的前缀阻塞；孤儿目录截断也不保证后段公平遍历。原红测已复现回收 0 而预期 2。隔离分页候选 8 项与严格 Clippy 通过只证明候选范围，用户暂缓后不应用。后续整体设计须覆盖两路游标、页尾回绕、持续新增、保护变更、崩溃和重开；保持每轮上限及保护规则，不能用一次成功回收宣告整体完成。
+
+2026-11-28核对发现，当前内置配对备份尚无生产按代数轮替：`StateBackupManager::enforce_retention` 仅在测试构建存在，生产 `create_pair/publish_pair` 不执行该清理器。已有 `existing_pair_can_prevent_next_reservation_and_remains_restorable` 反例验证旧pair阻止下一次预约时原备份仍可恢复；这证明保护性拒绝，不证明长期备份自愈。关停备份失败会保留store并返回错误，累计备份因此可能阻断干净关闭。默认复制速率及60秒期限也会拒绝较大快照，不能由两库额度推断满额均可备份。
+
+后续在原配对备份批次补整代生命周期，不直接启用单库测试删除器：先核验完整pair、两库、媒体及恢复/在用引用，再决定可退休代；新一代完整发布前不得删除最后有效恢复源。新旧代同时占用所需空间继续预约，空间不足且没有安全可退代时明确拒绝，不能先删唯一备份为新备份腾位。验证并入原backup/services目标，覆盖超过保留代数的连续启动/关闭、轮替与备份/恢复竞争、发布及退休边界中断、损坏新代、媒体引用、满盘，以及清理后真实备份与再次恢复。现有媒体GC暂停独立保持；本轮没有删除备份、启用轮替或新增格式。
 
 持久格式继续按原 graph v2、AgentCheckpoint v5、ledger v3 目标核对实际读写者与兼容矩阵；新增输入等待不能未经检查继续升版或让旧读取者误执行。实施仅用新库和旧库副本；包含新执行模式的记录必须让不支持的读取者明确拒绝，不能转自由对话。
 
@@ -233,7 +255,7 @@ GC 每轮 32 对象的工作量限制保持。现存先取最旧 32 条再判断
 | --- | --- |
 | 根任务准入 | ResourceLimits 默认及合法上限为 active 8、waiting 16；实际准入仍受 profile、运行槽及配置约束，单席配置不能承诺八并发。各夹具记录生效值；急停压力夹具普通六席不是默认上限 |
 | 模型/工具/期限 | provider≤2、tools≤12、总工具输出≤256 KiB、单项≤256 KiB、retained≤2 MiB、期限35秒；恢复预留5秒和2次工具，子步骤不得充值 |
-| 序列化/传输 | HTTP body、宿主请求帧、checkpoint 各自检查 256 KiB，宿主帧包括包装和末尾换行；Python 模型桥的中立 JSON 为 262144 B、stdio 完整行为 263168 B、Responses 请求/响应 JSON 为 1048576 B；MCP 响应 4 MiB。保留各自真实限值，不把桥外壳余量当宿主额度。引用不视为零字节，body 能容纳不等于封装帧能容纳 |
+| 序列化/传输 | HTTP body、宿主请求帧、checkpoint 各自检查 256 KiB，宿主请求帧包括包装和末尾换行，宿主响应帧独立为 1 MiB；Python 模型桥的中立 JSON 为 262144 B、stdio 完整行为 263168 B、Responses 请求/响应 JSON 为 1048576 B；MCP 响应 4 MiB。保留各自真实限值，不把桥外壳或响应余量当宿主请求额度。引用不视为零字节，body 能容纳不等于封装请求帧能容纳 |
 | 存储 | 保留总1 GiB、图/媒体联合128 MiB、文件媒体默认32 MiB及既有 WAL/备份/审计/恢复预算 |
 | OS | 继续原 OS/profile 限制；记录实际 RSS、线程、CPU/延迟、DB/WAL/媒体/备份，不从 Rust 包体推导运行占用 |
 | 门禁耗时 | 容器静态层≤2秒、自证层≤8秒保持；全路径约8.5秒继续实测，不创设新硬门 |
@@ -241,6 +263,8 @@ GC 每轮 32 对象的工作量限制保持。现存先取最旧 32 条再判断
 | Docker | 保留当前唯一 `fsq-claw-verify:20261119`，验证容器 `--rm`；逻辑回收与 VHDX 实际释放分开，不重复已验收压缩 |
 
 纯文字、显式技能、视觉三条路径分别记录增量。性能比较使用同口径一次预热、三次实测中位；冷/热缓存、架构、profile、输入与产物 hash 分开。新功能没有旧基线时登记绝对值，不虚构加速或跨框架资源排名。
+
+上述provider次数是主请求的既有预算契约，不足以证明KGR/反思等辅助路径及恢复usage全部受同一计数器覆盖；完整覆盖未核清前，不承诺整个进程最多调用模型两次。`retained`限制受计量的payload所有权，并不等于进程RSS上限；provider网络缓冲、SQLite、daemon、模型及网关须分别计量，服务组OS限制也须验证实际生效。图像token启发式估算、真实wire字节和厂商usage分开记录，不能用其中一项代替另外两项。
 
 2026-11-22实测的embedded依赖 `opt-level=z` 候选缩小465,048B，但同口径qemu probe中位数从193.246ms升到248.875ms，仍超过独立5MiB守卫。候选未保留，Cargo.toml精确恢复原摘要；记录在 `profile-evaluation-r31.json`。qemu结果不代替板端性能，后续体积优化应按实际产物/feature定位依赖和热点，不能仅降低全依赖优化级别。
 
@@ -500,7 +524,7 @@ cargo test --locked -p claw-runtime --features robot --test storage_reservation_
    | CLI/TUI/GUI、错误适配与原质量框架 | 同一 WaitingInput/schema/回执投影；输入、确认、恢复分别调用各自后端操作。所有消费者和旧记录读取者同步，新增必需用例并入原 `skill_scope`、`facade_skill_sequence` 与恢复目标 | 运行中及未沉降不能提交；确认不能替代输入；断流后从原快照恢复表单；空测试、缺必需用例和任何未执行平台证据均失败 |
 
    已接收输入的媒体随后缺失或损坏时，保留输入回执和恢复证据，后续执行明确失败或进入恢复；不能以再次提交同一输入重新采集。图锁和写许可不跨人工等待持有，原35秒期限及实际 `active_work` 沉降继续检查。上述表是待实现契约，不把旧 `ExternalInput` 转为可执行状态。
-5. 先建立真实Tool/Kernel两连接反例：move持有连接时，stop另一连接的acquire、同owner停止、取消、过期、丢ACK和人工接管。当前 [MicroduckMotionTool](../../crates/claw-tools/src/robot.rs) 的 `run_move` 和 `run_stop` 各自新建连接并acquire；[AgentClient](../../crates/claw-device-bridge/src/microduck_agent.rs) 同一连接最多一个在途请求，成功stop撤销本地lease。故必须分别验证Kernel许可、第二连接的daemon拒绝、原持有者停止、未决ACK及连接关闭；独立facade停止槽不保证daemon接受。不能借用其他连接lease或凭safety_action绕过仲裁。优先由已有控制持有者执行原停止，确需改变跨连接仲裁时单独冻结设备协议与身份契约。
+5. 原真实Tool/Kernel两连接反例覆盖move持有连接时，stop另一连接的acquire、同owner停止、取消、过期、丢ACK和人工接管。当前 [MicroduckMotionTool](../../crates/claw-tools/src/robot.rs) 的 `run_move` 新建并持有原连接；活跃move的合法 `run_stop` 核对原owner后复用该连接、session/lease及下一sequence，无活跃move时才另行observe/acquire。[AgentClient](../../crates/claw-device-bridge/src/microduck_agent.rs) 同一连接最多一个在途请求，成功stop撤销本地lease。Kernel许可、第二连接的daemon拒绝、原持有者停止、未决ACK及连接关闭仍分别验证；独立facade停止槽不保证daemon接受。不能借用其他连接lease或凭safety_action绕过仲裁；确需改变跨连接仲裁时单独冻结设备协议与身份契约。
 
    CodeGraph已核对 `ToolRegistry::execution_context`：当前只传trace、action、run及快照/动作指纹，没有操作者身份；`CommandRequest` 也没有principal，`GraphOwner`只绑定namespace/thread/request/trace。[私有宿主](../../src/host.rs)已核对peer UID和固定principal，并由宿主选择 `headless:{principal}` 线程。跨run停止不能把相同指纹、可指定的trace或线程字符串当principal，也不能从当前配置推断原owner。实现须复用原宿主已验证的身份绑定，再与facade的原control及完整GraphOwner对账；不新增客户端可签发的身份字段。身份不足时只允许原控制范围内有据可查的停止，跨run操作明确拒绝或进入恢复。原注册装配点只维护同设备的活跃连接位置，不另建任务、预算或配置表。停止仍先通过新动作的原durable checkpoint、能力及预算检查，再交给匹配操作者和原快照的既有持有者；其他操作者、人工接管或来源不明的连接明确拒绝或保持恢复隔离。
 
@@ -513,10 +537,10 @@ cargo test --locked -p claw-runtime --features robot --test storage_reservation_
    | move取消与stop竞争、旧future迟到退出、停止丢ACK及新lease | 连接生命周期与实际work沉降一致；旧身份不能删除新持有者；未知停止不重发，后续普通写仍按未决状态隔离 |
    | 意图/lease过期、人工接管和归还、session更换及renew | 过期资格不能复活；归还后显式重新取得资格；不重置250ms意图、sequence或任务预算；观察与物理unknown保持 |
 
-   上述行为已在11文件整批修复中实现、应用并本地提交，分别并入 `claw-tools` 的motion目标、原 `microduck_action_recovery` 和实际FakeIo socket/固定种子；同Mock成功不能替代真实两连接交换。[冻结提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/motion-owner-proposal-20261126.md)核对宿主一次绑定的已验证principal/peer UID、原facade control、完整GraphOwner、lease/profile、预算、动作参数与Prepared。共享位置仅存Weak引用，future Drop撤销资格，旧收尾不得清除新连接；跨owner、相同指纹、缺宿主绑定和错误快照均拒绝。停止使用原连接的后续sequence，move/stop分别持久化；停止ACK仍为unconfirmed。生产未应用，先取得该范围批准，再做应用后验；不改变当前生产身份或设备协议。
-6. 停止/归还/关闭矩阵成立后才接 `agent.renew`，当前生产客户端与[daemon补丁](../../integrations/microduck/robotd-agent.patch)均无该方法。续期绑定原连接/owner/session/lease；`expires_ms` 是daemon时钟上的绝对期限，新的期限最多为接收时刻加1000 ms，且必须严格增加，不能在旧期限上累加。过期或已撤销lease不得复活，不重置动作sequence、观测或250 ms意图期限，也不延长任务期限或预算。即使控制 tick 尚未处理超期意图，续期入口也须检查原意图期限及观测年龄，保持过期控制撤销。续期丢ACK或请求取消前先失效本地资格，不自动重发move/stop。覆盖同/异连接、错session/lease、停止后续期、临界过期及请求取消；高频renew在既有控制持有者处理，不由LLM逐周期调用，不新增常驻运行时线程。SDK/daemon候选只能在隔离环境验证；普通工具仍每次新建连接，不能据此宣告已具备持续控制或跨连接急停。
+    上述行为已在11文件整批修复中实现、应用并本地提交 `0a8a053`，分别并入 `claw-tools` 的motion目标、原 `microduck_action_recovery` 和实际FakeIo socket/固定种子；同Mock成功不能替代真实两连接交换。[冻结提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/motion-owner-proposal-20261126.md)核对宿主一次绑定的已验证principal/peer UID、原facade control、完整GraphOwner、lease/profile、预算、动作参数与Prepared。共享位置仅存Weak引用，future Drop撤销资格，旧收尾不得清除新连接；跨owner、相同指纹、缺宿主绑定和错误快照均拒绝。停止使用原连接的后续sequence，move/stop分别持久化；停止ACK仍为unconfirmed。当前实施与原应用后验见统一TODO；本轮只读源码核对不等于当前HEAD重跑该整批。
+6. 原停止/归还/关闭矩阵与 `agent.renew` 已在同一批实施；当前生产SDK与[daemon补丁](../../integrations/microduck/robotd-agent.patch)均有该方法。续期绑定原连接/owner/session/lease；`expires_ms` 是daemon时钟上的绝对期限，新的期限最多为接收时刻加1000 ms，且必须严格增加，不能在旧期限上累加。过期或已撤销lease不得复活，不重置动作sequence、观测或250 ms意图期限，也不延长任务期限或预算。即使控制 tick 尚未处理超期意图，续期入口也检查原意图期限及观测年龄，保持过期控制撤销。续期丢ACK或请求取消前先失效本地资格，不自动重发move/stop。覆盖同/异连接、错session/lease、停止后续期、临界过期及请求取消；未来持续控制的高频renew应在既有控制持有者处理，不由LLM逐周期调用，不新增常驻运行时线程。当前普通运动工具仍为单次有界意图，没有自动续租循环；SDK/daemon方法存在不等于持续控制或50Hz验收。
 
-   2026-11-26最终状态为停止、owner和续期整批候选已冻结，SDK不再作为单独启用草案。[冻结契约](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/motion-owner-contract-20261126.json)绑定11个前后像和实际执行来源：原恢复7项、装配9项、scope/health37项、stop/robot23项、SDK14项、显式FakeIo facade1项，运动工具23项按完整输入哈希复用；较早SDK27项不追加到当前覆盖。原停止丢ACK用例实际shutdown/drop并重开runtime，再按原请求重放，保持run_id/Uncertain且零新socket、零provider调用。强杀辅助入口改为由父测试显式运行，缺少隔离数据根拒绝；默认ignored不计功能通过。原两连接红测、closure-12未沉降失败、closure-13编译失败及早期环境失败全部保留。严格Clippy、消费者、范围格式和两平台框架通过，精确补丁在11份源副本实际应用并匹配全部后像；生产前像与index保持。客户端取消、丢回复、过期意图及daemon原仲裁锁下的身份/期限校验继续满足上段契约。整批仍待定向应用批准与Windows后验；不把候选验证当成生产、持续控制或50Hz验收。
+    以下保留2026-11-26隔离候选的历史验证归属，当前已应用状态以上段与统一TODO为准。[冻结契约](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/motion-owner-contract-20261126.json)绑定11个前后像和实际执行来源：原恢复7项、装配9项、scope/health37项、stop/robot23项、SDK14项、显式FakeIo facade1项，运动工具23项按完整输入哈希复用；较早SDK27项不追加到当前覆盖。原停止丢ACK用例实际shutdown/drop并重开runtime，再按原请求重放，保持run_id/Uncertain且零新socket、零provider调用。强杀辅助入口改为由父测试显式运行，缺少隔离数据根拒绝；默认ignored不计功能通过。原两连接红测、closure-12未沉降失败、closure-13编译失败及早期环境失败全部保留。隔离批严格Clippy、消费者、范围格式和两平台框架通过；当时精确补丁在11份源副本匹配后像，生产前像与index保持。随后已完成应用、Windows后验及本地提交；facade等文件又有后续变更，原整文件摘要不能冒充当前HEAD全量重跑。客户端取消、丢回复、过期意图及daemon原仲裁锁下的身份/期限契约继续保留；持续控制与50Hz仍独立验收。
 7. FakeIo/API47固定种子覆盖busy、切换skip、错action/session、旧观测和迟到结果。分别测命令尝试/接受Hz、robotd实际tick、抖动、租约边界及停止可用；47.72 Hz、49.854 Hz等不同输入不互相替代，消除235次拒绝不直接证明50 Hz。
 
 退出条件：输入/确认/恢复各操作可用且原身份不变，重复/重启零重复动作；巡检、受限意图、动作后观测和停止都有有限结果。续期若未证明停止与接管保证则保持不可用；真机身份/校准、50 Hz控制与物理急停另验，不伪造成功。
