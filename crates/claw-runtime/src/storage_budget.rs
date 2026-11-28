@@ -27,6 +27,11 @@ const MAX_SCANNED_DIRECTORIES: usize = 256;
 /// fixtures with a smaller WAL reserve keep their original behavior.
 const SHARED_REQUEST_TAIL_BYTES: u64 = 32 * 1024 * 1024;
 
+#[cfg(test)]
+const LEDGER_KILL_ROOT: &str = "FSQ_TEST_LEDGER_PUBLISH_ROOT";
+#[cfg(test)]
+const LEDGER_KILL_STAGE: &str = "FSQ_TEST_LEDGER_PUBLISH_STAGE";
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct StorageLayout {
@@ -456,13 +461,36 @@ impl StorageBudget {
             .and_then(|()| file.sync_all())
             .map_err(|error| ClawError::Io(format!("sync storage ledger: {error}")))?;
         drop(file);
+        #[cfg(test)]
+        self.pause_ledger_publication("before-rename")?;
         fs::rename(&temporary, &path)
             .map_err(|error| ClawError::Io(format!("publish storage ledger: {error}")))?;
+        #[cfg(test)]
+        self.pause_ledger_publication("after-rename")?;
         #[cfg(unix)]
         File::open(&self.layout.root)
             .and_then(|directory| directory.sync_all())
             .map_err(|error| ClawError::Io(format!("sync storage directory: {error}")))?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn pause_ledger_publication(&self, stage: &str) -> Result<(), ClawError> {
+        let Some(root) = std::env::var_os(LEDGER_KILL_ROOT) else {
+            return Ok(());
+        };
+        if Path::new(&root) != self.layout.root
+            || std::env::var(LEDGER_KILL_STAGE).as_deref() != Ok(stage)
+        {
+            return Ok(());
+        }
+        fs::write(self.layout.root.join("ledger-publish.marker"), stage)
+            .map_err(|error| ClawError::Io(format!("write ledger kill marker: {error}")))?;
+        // Only the isolated child waits here; it must be killed before any receipt is returned.
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        Err(ClawError::Io(
+            "ledger publication kill boundary expired".into(),
+        ))
     }
 
     fn check_capacity(
@@ -3636,6 +3664,135 @@ mod tests {
             .unwrap();
         reservation.release_blocking().unwrap();
         worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ledger_publication_process_kill_preserves_canonical_owner_and_unknown_receipt() {
+        let tail = RequestWalTail {
+            memory_bytes: 200_000,
+            graph_bytes: 0,
+        };
+        let write = RequestWalTail {
+            memory_bytes: 50_000,
+            graph_bytes: 0,
+        };
+        let open = |root: &Path| {
+            StorageBudget::new(
+                root,
+                &root.join("memory.db"),
+                &root.join("graph.db"),
+                &root.join("memory-backups"),
+                &root.join("graph-backups"),
+                &root.join("logs"),
+                limits(),
+            )
+            .unwrap()
+        };
+        if let Some(root) = std::env::var_os(LEDGER_KILL_ROOT) {
+            open(Path::new(&root))
+                .replenish_request_tail_and_wal("trace", write, &[])
+                .await
+                .unwrap();
+            panic!("ledger kill helper missed the publication boundary");
+        }
+        for stage in ["before-rename", "after-rename"] {
+            let (directory, budget, _) = fixture();
+            budget.reserve_request_tail("trace", tail).await.unwrap();
+            let root = budget.layout.root.clone();
+            let path = root.join(".claw-storage-ledger.json");
+            let before = fs::read(&path).unwrap();
+            drop(budget);
+            let child_log = File::create(root.join("ledger-child.log")).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "storage_budget::tests::ledger_publication_process_kill_preserves_canonical_owner_and_unknown_receipt",
+                    "--nocapture",
+                ])
+                .env(LEDGER_KILL_ROOT, &root)
+                .env(LEDGER_KILL_STAGE, stage)
+                .stdout(child_log.try_clone().unwrap())
+                .stderr(child_log)
+                .spawn()
+                .unwrap();
+            let started = std::time::Instant::now();
+            let reached = async {
+                while started.elapsed() < std::time::Duration::from_secs(5) {
+                    if fs::read(root.join("ledger-publish.marker"))
+                        .is_ok_and(|data| data == stage.as_bytes())
+                    {
+                        return Ok(true);
+                    }
+                    if child.try_wait()?.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Ok::<_, std::io::Error>(false)
+            }
+            .await;
+            let killed = child.kill();
+            let exited = child.wait();
+            assert!(
+                reached.unwrap(),
+                "child missed {stage}: {}",
+                fs::read_to_string(root.join("ledger-child.log")).unwrap()
+            );
+            killed.unwrap();
+            assert!(!exited.unwrap().success());
+            let published = fs::read(&path).unwrap();
+            for reopen in 0..2 {
+                let budget = open(&root);
+                let ledger = budget.read_ledger().unwrap();
+                assert_eq!(fs::read(&path).unwrap(), published, "reopen {reopen}");
+                assert_eq!(ledger.request_tails.len(), 1);
+                let record = &ledger.request_tails["trace"];
+                if stage == "before-rename" {
+                    assert_eq!(published, before);
+                    assert_eq!(record.remaining, tail);
+                    assert!(record.in_flight.is_empty());
+                    assert!(budget.recoverable.lock().unwrap().is_empty());
+                    let orphan = fs::read_dir(&root)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| {
+                            path.file_name().is_some_and(|name| {
+                                let name = name.to_string_lossy();
+                                name.starts_with(".claw-storage-") && name.ends_with(".tmp")
+                            })
+                        })
+                        .unwrap();
+                    let candidate: Ledger =
+                        serde_json::from_slice(&fs::read(&orphan).unwrap()).unwrap();
+                    assert_eq!(candidate.request_tails["trace"].in_flight.len(), 1);
+                    assert!(
+                        budget.status().await.unwrap().unknown_bytes
+                            >= fs::metadata(orphan).unwrap().len()
+                    );
+                } else {
+                    assert_ne!(published, before);
+                    assert_eq!(
+                        record.remaining.memory_bytes,
+                        tail.memory_bytes - write.memory_bytes
+                    );
+                    assert_eq!(record.in_flight.len(), 1);
+                    let (id, allocation) = record.in_flight.first_key_value().unwrap();
+                    assert!(allocation.receipt_required);
+                    assert!(budget.recoverable.lock().unwrap().contains(id));
+                    assert!(matches!(
+                        budget.finish_tail_sync("trace", id, RequestWalTailOutcome::RolledBack, None),
+                        Err(ClawError::Execution(ref message)) if message == "WAL receipt required to settle request tail"
+                    ));
+                    assert_eq!(fs::read(&path).unwrap(), published);
+                    let counts = budget.status().await.unwrap().reservation_records.unwrap();
+                    assert_eq!(counts.in_flight_allocations, 1);
+                    assert_eq!(counts.allocation_wal_writes, 1);
+                }
+                assert_eq!(fs::read(&path).unwrap(), published, "reopen {reopen}");
+                drop(budget);
+            }
+            drop(directory);
+        }
     }
 
     #[tokio::test]

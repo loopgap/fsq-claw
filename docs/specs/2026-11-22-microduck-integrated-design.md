@@ -417,6 +417,18 @@ GC 每轮 32 对象的工作量限制保持。现存先取最旧 32 条再判断
 
 `StorageBudget::lock` 的现有本地 mutex 等待允许慢写者结束后继续成功；OS 文件锁另有 100 ms 期限。CodeGraph 与原三项测试共同确认这项兼容保证，不能将二者误合为同一个 100 ms 拒绝机制。后续内部观测区分本地等待、文件锁、编码、同步、rename 与目录同步，并核对原任务期限和真实工作沉降；只有故障证据支持时才改变共享责任点，不放宽急停一秒门或丢弃未决记录。
 
+账本发布已补真实强杀边界，新增常量、两个暂停调用、暂停方法与父回归全部为 cfg(test)，去掉这些新增块后的非测试前缀与原 HEAD 一致。同步临时文件后、rename 前强杀保留旧账本，孤儿内容不被认领；rename 后、目录同步及返回前强杀保留原 owner 的未交付 WAL allocation，不能用无 receipt 的 rollback 退休。两窗口各重开两次，Windows/Linux 各 5 项回归、严格 Clippy 与框架通过。子进程退出不代替断电或文件系统持久性验收。
+
+下一批按以下共享责任点推进；已有通过的窗口不重新制造一套夹具或执行入口。
+
+| 共享函数或原用例 | 已有证据与保留约束 | 下一项精确验证和退出条件 |
+| --- | --- | --- |
+| `StorageBudget::lock` | 本地慢写者继续成功；OS 文件锁 100 ms 后返回结构化 Busy | 分开记录本地等待、OS 锁等待和持有时间，关联原 graph owner、期限及未决工作；在真实本地锁屏障中取消/耗尽预算，等待工作实际结束后核对零工具调用与许可归零。不能强制解锁或刷新预算 |
+| `StorageBudget::write_ledger` | rename 前后强杀保留正确 canonical 状态和 WAL owner | 区分编码、文件写入/同步、rename、目录同步；补真实同步/发布错误，验证发布前不交付授权、发布后未知记录保留。阶段耗时可嵌套，不能求和代替墙钟 |
+| `SqliteCheckpointStore` 与 `GraphRunner::command_with_owner_and_budget` | Prepared 和预算同事务；COMMIT 失败、结算 Busy 与等待者取消已有回归 | 将实际账本锁屏障与原受管图写夹具连接，读取阻塞期间的真实节点/动作/预算；核对控制记录、durable 状态和未决工作，不能由旧 checkpoint 推断正在执行的下一阶段 |
+| `facade_emergency_stop_is_not_queued_behind_ordinary_load` | 原一秒普通准备反例保留，停止尚未提交时的失败不能算停止饥饿 | 前述观测能关联工作后再执行原八轮组合；首错保留并停止性能重复，确认具体共享阶段后只修该责任点，再验原组合与无泄漏，不延长一秒断言 |
+| `Get-RuntimeContractDefinitions` 与 `Invoke-ContractTest` | 必需名称、完整父汇总、退出码与非零执行一起判定 | 新可靠反例并入原组和缺名自检；兼容 feature/profile 合批，文档/元数据变化复用未变产品输入。容量由整批前后 guard 检查，不逐用例扫描 |
+
 验证顺序继续使用原入口，先运行新反例的精确 selector，转绿后按兼容 feature/profile 合批；新必需用例并入 `quality-contracts.psm1` 和原框架自检：
 
 ```text

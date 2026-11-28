@@ -246,6 +246,7 @@ function Get-RuntimeContractDefinitions {
     foreach ($definition in $definitions) {
         if ($Group -ne 'all' -and $definition[1] -ne $Group) { continue }
         if ($definition[0] -eq 'failure-race-unit-contract') {
+            $definition[5] += @('storage_budget::tests::ledger_publication_process_kill_preserves_canonical_owner_and_unknown_receipt')
             $definition[5] += @('checkpoint::tests::managed_graph_reservation_deadline_does_not_dispatch_and_keeps_original_budget','checkpoint::tests::managed_graph_receipt_waiter_cancel_retains_committed_graph_and_work')
             $definition[5] += @('facade::configured_model_tests::admission_timeout_preserves_the_durable_claim')
             $definition[5] += @('facade::configured_model_tests::dropped_start_waiter_keeps_claim_registration_and_original_permit','facade::configured_model_tests::dropped_start_waiter_quiesces_when_claim_settlement_fails','facade::configured_model_tests::resource_pause_before_registration_cancels_the_late_claim')
