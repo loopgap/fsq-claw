@@ -385,6 +385,7 @@ try {
         'storage_budget::tests::fused_wal_process_kill_keeps_issued_recovery_boundary',
         'graph::tests::graph_write_diagnostics_preserve_owner_generation_and_work_lifetime',
         'graph::tests::graph_write_diagnostics_bound_the_page_and_report_missing_state',
+        'facade::configured_model_tests::immediate_graph_diagnostics_report_live_control_availability',
         'checkpoint::tests::managed_graph_runner_uses_original_trace_for_actions_and_cancel',
         'checkpoint::tests::managed_prepared_action_and_budget_share_one_actual_wal_receipt',
         'checkpoint::tests::managed_prepared_commit_failure_keeps_original_graph_and_allocation',

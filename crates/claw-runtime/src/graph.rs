@@ -1589,6 +1589,25 @@ impl GraphRunner {
         owner: &GraphOwner,
     ) -> claw_api::Result<GraphWriteDiagnosticPage> {
         let cancellations = self.run_cancellations.lock().await;
+        Self::collect_graph_write_diagnostics(&cancellations, owner, false)?
+            .ok_or_else(|| ClawError::Execution("graph write diagnostics are unavailable".into()))
+    }
+
+    pub(crate) fn try_graph_write_diagnostics_for_owner(
+        &self,
+        owner: &GraphOwner,
+    ) -> claw_api::Result<Option<GraphWriteDiagnosticPage>> {
+        let Ok(cancellations) = self.run_cancellations.try_lock() else {
+            return Ok(None);
+        };
+        Self::collect_graph_write_diagnostics(&cancellations, owner, true)
+    }
+
+    fn collect_graph_write_diagnostics(
+        cancellations: &HashMap<RunId, Weak<RunCancellation>>,
+        owner: &GraphOwner,
+        nonblocking: bool,
+    ) -> claw_api::Result<Option<GraphWriteDiagnosticPage>> {
         let mut page = GraphWriteDiagnosticPage {
             observed_at: Utc::now(),
             writes: Vec::new(),
@@ -1598,9 +1617,21 @@ impl GraphRunner {
             if state.owner.as_ref() != Some(owner) {
                 continue;
             }
-            let progress = state.write.lock().map_err(|_| {
-                ClawError::Execution("graph write diagnostics are unavailable".into())
-            })?;
+            let progress = if nonblocking {
+                match state.write.try_lock() {
+                    Ok(progress) => progress,
+                    Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(ClawError::Execution(
+                            "graph write diagnostics are unavailable".into(),
+                        ));
+                    }
+                }
+            } else {
+                state.write.lock().map_err(|_| {
+                    ClawError::Execution("graph write diagnostics are unavailable".into())
+                })?
+            };
             if let Some(write) = &progress.current {
                 if page.writes.len() == MAX_GRAPH_WRITE_DIAGNOSTICS {
                     page.truncated = true;
@@ -1611,7 +1642,7 @@ impl GraphRunner {
         }
         page.writes
             .sort_by(|left, right| left.run_id.cmp(&right.run_id));
-        Ok(page)
+        Ok(Some(page))
     }
 
     async fn run_lock(&self, run_id: &str) -> Arc<RunLock> {
@@ -3323,6 +3354,26 @@ mod tests {
 
     #[tokio::test]
     async fn graph_write_diagnostics_preserve_owner_generation_and_work_lifetime() {
+        fn sample_with_held_lock<T>(
+            held: T,
+            runner: &GraphRunner,
+            owner: &GraphOwner,
+        ) -> claw_api::Result<Option<GraphWriteDiagnosticPage>> {
+            let observed = std::thread::scope(|scope| {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let probe = scope.spawn(move || {
+                    sender
+                        .send(runner.try_graph_write_diagnostics_for_owner(owner))
+                        .unwrap();
+                });
+                let observed = receiver.recv_timeout(Duration::from_secs(1));
+                drop(held);
+                probe.join().unwrap();
+                observed
+            });
+            observed.expect("the observation must return before its lock is released")
+        }
+
         let (runner, _) = runner();
         let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
         let owner = GraphOwner {
@@ -3346,17 +3397,56 @@ mod tests {
         assert_eq!(page.writes[0].sequence, Some(2));
         assert_eq!(page.writes[0].stage, GraphWriteStage::SqliteConnection);
         assert!(!page.writes[0].finished);
+        let frozen = runner
+            .try_graph_write_diagnostics_for_owner(&owner)
+            .unwrap()
+            .unwrap();
+        assert_eq!(frozen.writes.len(), 1);
+        assert_eq!(frozen.writes[0].run_id, "run");
+        assert_eq!(frozen.writes[0].action_id.as_deref(), Some("action"));
+        assert_eq!(frozen.writes[0].sequence, Some(2));
+        assert!(!frozen.writes[0].finished);
         assert_eq!(Arc::strong_count(&state), 1);
-        let mut other = owner.clone();
-        other.request_id = "other-request".into();
+        let map_lock = runner.run_cancellations.lock().await;
         assert!(
-            runner
-                .graph_write_diagnostics_for_owner(&other)
-                .await
+            sample_with_held_lock(map_lock, &runner, &owner)
                 .unwrap()
-                .writes
-                .is_empty()
+                .is_none()
         );
+        let write_lock = state.write.lock().unwrap();
+        assert!(
+            sample_with_held_lock(write_lock, &runner, &owner)
+                .unwrap()
+                .is_none()
+        );
+        for field in ["namespace", "thread_id", "request_id", "trace_id"] {
+            let mut other = owner.clone();
+            match field {
+                "namespace" => other.namespace = "other".into(),
+                "thread_id" => other.thread_id = "other".into(),
+                "request_id" => other.request_id = "other".into(),
+                "trace_id" => other.trace_id = "other".into(),
+                _ => unreachable!(),
+            }
+            assert!(
+                runner
+                    .graph_write_diagnostics_for_owner(&other)
+                    .await
+                    .unwrap()
+                    .writes
+                    .is_empty(),
+                "{field}"
+            );
+            assert!(
+                runner
+                    .try_graph_write_diagnostics_for_owner(&other)
+                    .unwrap()
+                    .unwrap()
+                    .writes
+                    .is_empty(),
+                "{field}"
+            );
+        }
         for _ in 0..MAX_GRAPH_WRITE_STAGES {
             current.stage(GraphWriteStage::SqliteBegin);
             current.stage(GraphWriteStage::SqliteWrite);
@@ -3374,6 +3464,16 @@ mod tests {
         assert_eq!(first.writes[0].stages.len(), MAX_GRAPH_WRITE_STAGES);
         assert!(first.writes[0].stages_truncated);
         assert_eq!(first.writes[0].elapsed_us, second.writes[0].elapsed_us);
+        let immediate = runner
+            .try_graph_write_diagnostics_for_owner(&owner)
+            .unwrap()
+            .unwrap();
+        assert!(immediate.writes[0].finished);
+        assert_eq!(immediate.writes[0].stages.len(), MAX_GRAPH_WRITE_STAGES);
+        assert!(immediate.writes[0].stages_truncated);
+        assert_eq!(immediate.writes[0].elapsed_us, first.writes[0].elapsed_us);
+        assert_eq!(frozen.writes[0].stage, GraphWriteStage::SqliteConnection);
+        assert!(!frozen.writes[0].finished);
         assert_eq!(budget.snapshot().usage.tool_calls, 0);
         assert_eq!(budget.snapshot().usage.provider_calls, 0);
         assert_eq!(budget.active_work(), 0);
@@ -3420,6 +3520,13 @@ mod tests {
         assert_eq!(page.writes.len(), MAX_GRAPH_WRITE_DIAGNOSTICS);
         assert!(page.truncated);
         assert!(page.writes.iter().all(|write| write.finished));
+        let immediate = runner
+            .try_graph_write_diagnostics_for_owner(&owner)
+            .unwrap()
+            .unwrap();
+        assert_eq!(immediate.writes.len(), MAX_GRAPH_WRITE_DIAGNOSTICS);
+        assert!(immediate.truncated);
+        assert!(immediate.writes.iter().all(|write| write.finished));
         drop(states);
         let page = runner
             .graph_write_diagnostics_for_owner(&owner)
@@ -3427,6 +3534,12 @@ mod tests {
             .unwrap();
         assert!(page.writes.is_empty());
         assert!(!page.truncated);
+        let immediate = runner
+            .try_graph_write_diagnostics_for_owner(&owner)
+            .unwrap()
+            .unwrap();
+        assert!(immediate.writes.is_empty());
+        assert!(!immediate.truncated);
     }
 
     #[tokio::test]

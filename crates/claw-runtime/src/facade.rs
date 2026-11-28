@@ -4993,6 +4993,39 @@ impl RuntimeFacade {
         Ok(record_to_snapshot(record))
     }
 
+    /// Sample an active run's original graph-write progress without waiting or reading storage.
+    ///
+    /// `None` means a required observation lock is busy or no live control is available;
+    /// it does not establish whether an unknown or inactive run exists in storage.
+    /// `Some` contains an owner-filtered bounded sample, which may have no current writes.
+    /// A finished write scope does not establish a successful commit.
+    ///
+    /// # Errors
+    /// Returns an error when the original graph-write observation is poisoned.
+    pub fn try_run_graph_writes(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::GraphWriteDiagnosticPage>, RuntimeFacadeError> {
+        let owner = {
+            let Ok(controls) = self.controls.try_read() else {
+                return Ok(None);
+            };
+            let Some(control) = controls.get(run_id) else {
+                return Ok(None);
+            };
+            crate::GraphOwner {
+                namespace: RUNTIME_NAMESPACE.into(),
+                thread_id: control.request.thread_id.clone(),
+                request_id: control.request.request_id.clone(),
+                trace_id: control.trace_id.clone(),
+            }
+        };
+        Ok(self
+            .services
+            .graph_runner()
+            .try_graph_write_diagnostics_for_owner(&owner)?)
+    }
+
     /// Read bounded original run/child identities and accounting without executing anything.
     pub async fn run_diagnostics(
         &self,
@@ -9253,6 +9286,29 @@ mod configured_model_tests {
         drop(ordinary);
         assert_eq!(facade.admission_snapshot(), before);
         facade.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn immediate_graph_diagnostics_report_live_control_availability() {
+        let (facade, _services, _directory) = test_facade().await;
+        let control = started_control(&facade).await;
+        let run_id = control.run_id.clone();
+        {
+            let _controls = facade.controls.write().await;
+            assert!(facade.try_run_graph_writes(&run_id).unwrap().is_none());
+        }
+        assert!(
+            facade
+                .try_run_graph_writes("unknown-run")
+                .unwrap()
+                .is_none()
+        );
+        let page = facade.try_run_graph_writes(&run_id).unwrap().unwrap();
+        assert!(page.writes.is_empty());
+        assert!(!page.truncated);
+        drop(control);
+        facade.shutdown().await.unwrap();
+        assert!(facade.try_run_graph_writes(&run_id).unwrap().is_none());
     }
 
     async fn test_facade() -> (Arc<RuntimeFacade>, Arc<RuntimeServices>, tempfile::TempDir) {

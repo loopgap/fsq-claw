@@ -47,15 +47,16 @@
 
 #![cfg(all(feature = "robot", unix))]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use claw_api::budget::TaskBudget;
 use claw_api::{
     ChatRequest, ClawError, CommandRequest, ExecutionState, FunctionCall, Provider, Response,
-    RunLifecycleState, StreamChunk, Tool, ToolCall, ToolLimits, ToolSemantics,
+    RunLifecycleState, StreamChunk, Tool, ToolCall, ToolExecutionContext, ToolLimits, ToolOutput,
+    ToolSemantics,
 };
 use claw_config::Config;
 use claw_runtime::voice::{VoiceError, VoiceFrame, VoiceLimits, VoiceSession};
@@ -81,6 +82,12 @@ const SATURATION_DEADLINE: Duration = Duration::from_secs(1);
 const SETTLE_DEADLINE: Duration = Duration::from_secs(5);
 
 type ToolRequestResult = Result<(String, GraphOutcome), claw_runtime::RuntimeFacadeError>;
+
+#[derive(Default)]
+struct ToolRequestProgress {
+    started: AtomicBool,
+    accepted: OnceLock<(String, String)>,
+}
 
 /// Fake provider: every model call registers and then parks on a watch
 /// channel until the test flips it, mirroring the held-stream leg of the
@@ -164,6 +171,7 @@ struct FacadeNormalLoadTool {
     peak: Arc<AtomicUsize>,
     entered: Arc<Notify>,
     release: Arc<Semaphore>,
+    entered_by_worker: Arc<[AtomicBool; NORMAL_WIDTH]>,
 }
 
 impl FacadeNormalLoadTool {
@@ -228,6 +236,20 @@ impl Tool for FacadeNormalLoadTool {
                 "ordinary-load-applied".to_string()
             })
             .map_err(|_| ClawError::ResourceLimit("ordinary release closed".into()))
+    }
+
+    async fn execute_output_with_context(
+        &self,
+        arguments: serde_json::Value,
+        context: &ToolExecutionContext,
+    ) -> claw_api::Result<ToolOutput> {
+        let worker = context
+            .action_id
+            .rsplit_once('-')
+            .and_then(|(_, worker)| worker.parse::<usize>().ok())
+            .expect("the test action must identify its original worker");
+        self.entered_by_worker[worker].store(true, Ordering::Release);
+        self.execute_output(arguments).await
     }
 }
 
@@ -311,10 +333,14 @@ async fn run_tool_request(
     request_id: String,
     goal: &str,
     call: ToolCall,
+    progress: Option<&ToolRequestProgress>,
 ) -> ToolRequestResult {
     let started = Instant::now();
     let started_at_utc = chrono::Utc::now();
     let identity = request_id.clone();
+    if let Some(progress) = progress {
+        progress.started.store(true, Ordering::Release);
+    }
     let accepted = facade
         .start_tool(
             CommandRequest {
@@ -329,6 +355,12 @@ async fn run_tool_request(
             call,
         )
         .await?;
+    if let Some(progress) = progress {
+        progress
+            .accepted
+            .set((accepted.run_id.clone(), accepted.trace_id.clone()))
+            .expect("each original request is admitted only once");
+    }
     if matches!(
         std::env::var("FSQ_FACADE_ESTOP_METRICS").as_deref(),
         Ok("1")
@@ -425,6 +457,7 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
     let normal_peak = Arc::new(AtomicUsize::new(0));
     let normal_entered = Arc::new(Notify::new());
     let normal_release = Arc::new(Semaphore::new(0));
+    let normal_entered_by_worker = Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
     let entry_unsaturated = Arc::new(AtomicBool::new(false));
     std::fs::create_dir_all(&root).unwrap();
     let health_socket = root.join("health.sock");
@@ -435,6 +468,7 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
         peak: Arc::clone(&normal_peak),
         entered: Arc::clone(&normal_entered),
         release: Arc::clone(&normal_release),
+        entered_by_worker: Arc::clone(&normal_entered_by_worker),
     })];
 
     let services = Arc::new(
@@ -589,10 +623,14 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
         .expect("held runs never entered the parked model call");
 
         let mut ordinary = Vec::with_capacity(NORMAL_WIDTH);
+        let mut ordinary_progress = Vec::with_capacity(NORMAL_WIDTH);
         for worker in 0..NORMAL_WIDTH {
+            normal_entered_by_worker[worker].store(false, Ordering::Release);
             let facade = Arc::clone(&facade);
             let run_id = format!("facade-normal-{iteration}-{worker}");
             let action_id = format!("facade-normal-action-{iteration}-{worker}");
+            let progress = Arc::new(ToolRequestProgress::default());
+            ordinary_progress.push(Arc::clone(&progress));
             ordinary.push(tokio::spawn(async move {
                 run_tool_request(
                     &facade,
@@ -605,6 +643,7 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
                             arguments: json!({}).to_string(),
                         },
                     },
+                    Some(progress.as_ref()),
                 )
                 .await
             }));
@@ -624,6 +663,51 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
                 std::env::var("FSQ_FACADE_ESTOP_METRICS").as_deref(),
                 Ok("1")
             ) {
+            // Freeze original live state before any durable diagnostic read can await.
+            let boundary_started = Instant::now();
+            let boundary_observed_at_utc = chrono::Utc::now();
+            let boundary_normal_active = normal_active.load(Ordering::Acquire);
+            let boundary_resources = facade.resource_snapshot();
+            let boundary_runs: Vec<_> = ordinary
+                .iter()
+                .zip(&ordinary_progress)
+                .enumerate()
+                .map(|(worker, (task, progress))| {
+                    let accepted = progress.accepted.get();
+                    let graph_writes = match accepted {
+                        Some((run_id, _)) => match facade.try_run_graph_writes(run_id) {
+                            Ok(Some(page)) => json!({"status":"available", "page":page}),
+                            Ok(None) => {
+                                json!({"status":"unavailable", "reason":"busy_or_no_live_control"})
+                            }
+                            Err(error) => json!({"status":"error", "error":error.to_string()}),
+                        },
+                        None => json!({"status":"unavailable", "reason":"admission_not_observed"}),
+                    };
+                    json!({
+                        "request_id":format!("facade-normal-{iteration}-{worker}"),
+                        "action_id":format!("facade-normal-action-{iteration}-{worker}"),
+                        "request_task_id":task.id().to_string(),
+                        "request_task_finished":task.is_finished(),
+                        "request_started":progress.started.load(Ordering::Acquire),
+                        "run_id":accepted.map(|(run_id, _)| run_id),
+                        "trace_id":accepted.map(|(_, trace_id)| trace_id),
+                        "tool_entered":normal_entered_by_worker[worker].load(Ordering::Acquire),
+                        "graph_writes":graph_writes,
+                        "observed_at_utc":chrono::Utc::now(),
+                    })
+                })
+                .collect();
+            let boundary = json!({
+                "iteration":iteration, "observed_at_utc":boundary_observed_at_utc,
+                "saturation_elapsed_ms":saturation_elapsed_ms, "saturated":saturation.is_ok(),
+                "normal_active":boundary_normal_active, "resources":boundary_resources,
+                "runs":boundary_runs, "capture_elapsed_us":boundary_started.elapsed().as_micros(),
+            });
+            println!("facade_saturation_boundary={boundary}");
+            if let Err(error) = std::io::Write::flush(&mut std::io::stdout()) {
+                eprintln!("saturation boundary flush failed: {error}");
+            }
             let samples = tokio::time::timeout(SETTLE_DEADLINE, async {
                 let mut diagnostics = Vec::new();
                 for snapshot in facade.try_list_run_snapshots().await? {
@@ -676,6 +760,7 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
                 "saturation_elapsed_ms":saturation_elapsed_ms, "saturated":saturation.is_ok(),
                 "normal_active":normal_active.load(Ordering::Acquire),
                 "resources":facade.resource_snapshot(),
+                "boundary":boundary,
                 "diagnostics":samples.as_ref().map(|result| result.as_ref().map_err(|error|error.to_string())).map_err(|error|error.to_string())
             }))
         } else {
@@ -761,6 +846,7 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
                         arguments: json!({"action": "stop"}).to_string(),
                     },
                 },
+                None,
             )
             .await
         });
