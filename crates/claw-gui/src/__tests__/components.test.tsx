@@ -45,6 +45,7 @@ function contextState(overrides: Partial<ContextState> = {}): ContextState {
     // Matches `get_context`: the runtime exposes no compression policy.
     autoCompress: null,
     compressionThreshold: null,
+    budget: null,
     ...overrides,
   };
 }
@@ -98,6 +99,7 @@ describe("Components", () => {
       streamingMessageId: null,
       currentModel: "test-model",
       availableModels: ["test-model", "other-model"],
+      contextCompressionResult: null,
     });
   });
 
@@ -4452,6 +4454,91 @@ describe("Components", () => {
     expect(container.textContent).not.toContain("0.8");
   });
 
+  it("shows the native prospective request budget separately from persisted history", async () => {
+    useAppStore.setState({ loadContext: vi.fn().mockResolvedValue(undefined), contextStatus: "ready",
+      context: contextState({ totalTokens: 420, maxTokens: 4096, budget: {
+        context_window: 4096, output_reserve: 512, headroom: 256,
+        system_tokens: 64, tool_schema_tokens: 128, input_parts_tokens: 0,
+        conversation_tokens: 420, conversation_messages: 3,
+        protected_tokens: 100, protected_messages: 1,
+        selected_tokens: 200, selected_messages: 2,
+        request_upper_bound: 1160, outcome: "fits", input_budget_tokens: 3136,
+      } }),
+    });
+    const { ContextPanel } = await import("@/components/context/ContextPanel");
+
+    render(<ContextPanel />);
+
+    const budget = screen.getByRole("region", { name: "Next request budget" });
+    expect(within(budget).getByText("3,136")).toBeInTheDocument();
+    expect(within(budget).getByText("100")).toBeInTheDocument();
+    expect(within(budget).getByText("200")).toBeInTheDocument();
+    expect(within(budget).getByText("1,160")).toBeInTheDocument();
+    expect(within(budget).getByText("Fits this request window")).toBeInTheDocument();
+    expect(within(budget).getByText(/Preview for a new runtime lease/)).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuetext", "420 / 4,096 tokens (10.3%)");
+  });
+
+  it.each([
+    ["fixed_input_exceeds_window", null, "Fixed request costs exceed the context window."],
+    ["protected_context_exceeds_window", 40, "Protected messages exceed the remaining conversation allowance."],
+    ["request_exceeds_window", 40, "The selected request exceeds the context window."],
+  ] as const)("shows the backend request refusal %s without inventing allowance", async (outcome, inputBudget, reason) => {
+    useAppStore.setState({ loadContext: vi.fn().mockResolvedValue(undefined), contextStatus: "ready",
+      context: contextState({ budget: {
+        context_window: inputBudget === null ? 900 : 1000, output_reserve: 512, headroom: 256,
+        system_tokens: 64, tool_schema_tokens: 128, input_parts_tokens: 0,
+        conversation_tokens: 420, conversation_messages: 3,
+        protected_tokens: outcome === "request_exceeds_window" ? 20 : 100, protected_messages: 1,
+        selected_tokens: outcome === "request_exceeds_window" ? 200 : 0,
+        selected_messages: outcome === "request_exceeds_window" ? 2 : 0,
+        request_upper_bound: outcome === "fixed_input_exceeds_window" ? 960 : outcome === "protected_context_exceeds_window" ? 1060 : 1160,
+        outcome, input_budget_tokens: inputBudget,
+      } }),
+    });
+    const { ContextPanel } = await import("@/components/context/ContextPanel");
+
+    render(<ContextPanel />);
+
+    const budget = screen.getByRole("region", { name: "Next request budget" });
+    expect(within(budget).getByText(reason)).toBeInTheDocument();
+    expect(within(budget).getByText(inputBudget === null ? "No conversation allowance" : "40")).toBeInTheDocument();
+    expect(within(budget).queryByText("Fits this request window")).not.toBeInTheDocument();
+  });
+
+  it("keeps session estimates available when an old backend provides no request budget", async () => {
+    useAppStore.setState({ loadContext: vi.fn().mockResolvedValue(undefined), contextStatus: "ready",
+      context: contextState(),
+    });
+    const { ContextPanel } = await import("@/components/context/ContextPanel");
+
+    render(<ContextPanel />);
+
+    expect(screen.getByRole("progressbar")).toBeInTheDocument();
+    expect(screen.getByText("Request budget unavailable from this backend.")).toBeInTheDocument();
+  });
+
+  it.each([true, false])("does not claim token savings for a no-op or missing result (no-op: %s)", async (noOp) => {
+    useAppStore.setState({ loadContext: vi.fn().mockResolvedValue(undefined), contextStatus: "ready",
+      context: contextState(), contextCompressionResult: null,
+      triggerCompression: vi.fn().mockImplementation(async () => {
+        useAppStore.setState({ contextCompressionResult: noOp
+          ? { before: 120, after: 120, entries_removed: 0, method: "budget-fit", effective_method: "budget-fit", ratio: 1 }
+          : null });
+        return true;
+      }),
+    });
+    const { ContextPanel } = await import("@/components/context/ContextPanel");
+    render(<ContextPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Fit to budget" }));
+
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(noOp
+      ? "No token reduction: 120 → 120 tokens."
+      : "Compression finished; token savings unavailable."));
+    expect(screen.getByRole("status")).not.toHaveTextContent("Context compressed");
+  });
+
   it("exposes clamped context usage to assistive technology", async () => {
     useAppStore.setState({
       loadContext: vi.fn().mockResolvedValue(undefined),
@@ -4471,6 +4558,7 @@ describe("Components", () => {
         },
         autoCompress: true,
         compressionThreshold: 0.8,
+        budget: null,
       },
     });
     const { ContextPanel } = await import("@/components/context/ContextPanel");
@@ -4539,7 +4627,12 @@ describe("Components", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Compressing context");
     expect(screen.getByRole("button", { name: "Fit to budget" })).toBeDisabled();
 
-    finishCompression(true);
+    await act(async () => {
+      useAppStore.setState({ contextCompressionResult: {
+        before: 120, after: 60, entries_removed: 1, method: "budget-fit", ratio: 0.5,
+      } });
+      finishCompression(true);
+    });
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Context compressed"));
   });
 
@@ -4570,7 +4663,12 @@ describe("Components", () => {
     await act(async () => { finishA(true); });
     expect(screen.getByRole("button", { name: "Fit to budget" })).toBeDisabled();
     expect(screen.getByRole("status")).toHaveTextContent("Compressing context");
-    await act(async () => { finishB(true); });
+    await act(async () => {
+      useAppStore.setState({ contextCompressionResult: {
+        before: 120, after: 60, entries_removed: 1, method: "budget-fit", ratio: 0.5,
+      } });
+      finishB(true);
+    });
     expect(screen.getByRole("button", { name: "Fit to budget" })).toBeEnabled();
     expect(screen.getByRole("status")).toHaveTextContent("Context compressed");
   });

@@ -81,6 +81,7 @@ function contextState(overrides: Partial<ContextState> = {}): ContextState {
     // Matches `get_context`: the runtime exposes no compression policy.
     autoCompress: null,
     compressionThreshold: null,
+    budget: null,
     ...overrides,
   };
 }
@@ -118,6 +119,22 @@ function deferred<T>() {
     reject = rejectPromise;
   });
   return { promise, resolve, reject };
+}
+
+function contextBudget() {
+  return {
+    context_window: 4096, output_reserve: 512, headroom: 256,
+    system_tokens: 64, tool_schema_tokens: 128, input_parts_tokens: 0,
+    conversation_tokens: 420, conversation_messages: 3,
+    protected_tokens: 100, protected_messages: 1,
+    selected_tokens: 200, selected_messages: 2,
+    request_upper_bound: 1160, outcome: "fits" as const, input_budget_tokens: 3136,
+  };
+}
+
+function compressionResult() {
+  return { before: 420, after: 200, entries_removed: 1, method: "budget-fit",
+    effective_method: "budget-fit", ratio: 200 / 420, budget: contextBudget() };
 }
 
 function runtimeSnapshot(sequence: number, overrides: Partial<RunSnapshot> = {}): RunSnapshot {
@@ -201,6 +218,7 @@ describe("AppStore", () => {
       activeRunId: null,
       streamingMessageId: null,
       mobileNavOpen: false,
+      contextCompressionResult: null,
     });
     runtimeEventHandlers.clear();
     vi.mocked(listen).mockReset();
@@ -999,6 +1017,185 @@ describe("AppStore", () => {
     }));
   });
 
+  it("preserves the native prospective budget separately from session history", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const budget = contextBudget();
+    vi.mocked(invoke).mockResolvedValue({
+      ...contextProjection(contextState({ totalTokens: 420, maxTokens: 4096 })), budget,
+    });
+
+    await useAppStore.getState().loadContext();
+
+    expect(useAppStore.getState().context?.budget).toEqual(budget);
+    expect(useAppStore.getState().context?.totalTokens).toBe(420);
+    expect(useAppStore.getState().context?.maxTokens).toBe(4096);
+  });
+
+  it("keeps old context responses usable with an unavailable request budget", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    vi.mocked(invoke).mockResolvedValue(contextProjection());
+
+    await useAppStore.getState().loadContext();
+
+    expect(useAppStore.getState().contextStatus).toBe("ready");
+    expect(useAppStore.getState().context?.budget).toBeNull();
+  });
+
+  it("retains actual compression statistics after a current-thread refresh", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const result = compressionResult();
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === "compress_context" ? result : contextProjection());
+
+    await expect(useAppStore.getState().triggerCompression("budget-fit")).resolves.toBe(true);
+
+    expect(useAppStore.getState().contextCompressionResult).toEqual(result);
+    expect(useAppStore.getState().context?.compressionHistory).toEqual([]);
+  });
+
+  it.each([false, true])("preserves the last-started compression when an older operation finishes late (old error: %s)", async (oldError) => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const older = deferred<ReturnType<typeof compressionResult>>();
+    const newer = deferred<ReturnType<typeof compressionResult>>();
+    const newResult = { ...compressionResult(), method: "dream-light" };
+    const freshContext = contextProjection(contextState({ totalTokens: 200, messageTokens: 200 }));
+    let compressionCalls = 0;
+    vi.mocked(invoke).mockImplementation((command) => {
+      if (command === "compress_context") return ++compressionCalls === 1 ? older.promise : newer.promise;
+      if (command === "get_context") return Promise.resolve(freshContext);
+      throw new Error("unexpected command");
+    });
+    const oldCompression = useAppStore.getState().triggerCompression("budget-fit");
+    const newCompression = useAppStore.getState().triggerCompression("dream-light");
+    newer.resolve(newResult);
+    await expect(newCompression).resolves.toBe(true);
+
+    if (oldError) older.reject(new Error("old compression failed"));
+    else older.resolve(compressionResult());
+
+    await expect(oldCompression).resolves.toBe(!oldError);
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "get_context")).toHaveLength(1);
+    expect(useAppStore.getState().contextCompressionResult).toEqual(newResult);
+    expect(useAppStore.getState().context?.totalTokens).toBe(200);
+    expect(useAppStore.getState().contextStatus).toBe("ready");
+    expect(useAppStore.getState().contextError).toBeNull();
+  });
+
+  it.each([false, true])("retires an older compression after its refresh is superseded (old refresh error: %s)", async (oldError) => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const oldRefresh = deferred<ContextProjection>();
+    const newResult = { ...compressionResult(), method: "dream-light" };
+    let compressionCalls = 0;
+    let contextCalls = 0;
+    vi.mocked(invoke).mockImplementation((command) => {
+      if (command === "compress_context") return Promise.resolve(++compressionCalls === 1 ? compressionResult() : newResult);
+      if (command === "get_context") return ++contextCalls === 1
+        ? oldRefresh.promise
+        : Promise.resolve(contextProjection(contextState({ totalTokens: 200, messageTokens: 200 })));
+      throw new Error("unexpected command");
+    });
+    const oldCompression = useAppStore.getState().triggerCompression("budget-fit");
+    await Promise.resolve();
+    expect(contextCalls).toBe(1);
+    await expect(useAppStore.getState().triggerCompression("dream-light")).resolves.toBe(true);
+
+    if (oldError) oldRefresh.reject(new Error("old preview failed"));
+    else oldRefresh.resolve(contextProjection(contextState({ totalTokens: 420, messageTokens: 420 })));
+
+    await expect(oldCompression).resolves.toBe(true);
+    expect(contextCalls).toBe(2);
+    expect(useAppStore.getState().contextCompressionResult).toEqual(newResult);
+    expect(useAppStore.getState().context?.totalTokens).toBe(200);
+    expect(useAppStore.getState().contextStatus).toBe("ready");
+    expect(useAppStore.getState().contextError).toBeNull();
+  });
+
+  it("does not replace a newer failed compression with an older success", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const older = deferred<ReturnType<typeof compressionResult>>();
+    let compressionCalls = 0;
+    vi.mocked(invoke).mockImplementation((command) => {
+      if (command === "compress_context") return ++compressionCalls === 1 ? older.promise : Promise.reject(new Error("new compression failed"));
+      if (command === "get_context") return Promise.resolve(contextProjection());
+      throw new Error("unexpected command");
+    });
+    const oldCompression = useAppStore.getState().triggerCompression("budget-fit");
+    await expect(useAppStore.getState().triggerCompression("dream-light")).resolves.toBe(false);
+    older.resolve(compressionResult());
+
+    await expect(oldCompression).resolves.toBe(true);
+    expect(useAppStore.getState().contextCompressionResult).toBeNull();
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "get_context")).toHaveLength(0);
+  });
+
+  it.each([false, true])("retires a same-thread context request superseded by compression (old error: %s)", async (oldError) => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const olderContext = deferred<ContextProjection>();
+    const result = compressionResult();
+    const freshBudget = { ...contextBudget(), conversation_tokens: 200, conversation_messages: 2 };
+    const freshContext = { ...contextProjection(contextState({ totalTokens: 200, maxTokens: 4096 })), budget: freshBudget };
+    let contextRequests = 0;
+    vi.mocked(invoke).mockImplementation((command) => {
+      if (command === "compress_context") return Promise.resolve(result);
+      if (command === "get_context") return ++contextRequests === 1
+        ? olderContext.promise : Promise.resolve(freshContext);
+      throw new Error("unexpected command");
+    });
+    const loadingOlder = useAppStore.getState().loadContext();
+    await expect(useAppStore.getState().triggerCompression("budget-fit")).resolves.toBe(true);
+    expect(useAppStore.getState().context?.budget).toEqual(freshBudget);
+
+    if (oldError) olderContext.reject(new Error("old preview failed"));
+    else olderContext.resolve({ ...contextProjection(contextState({ totalTokens: 420 })), budget: contextBudget() });
+    await loadingOlder;
+
+    expect(useAppStore.getState().contextStatus).toBe("ready");
+    expect(useAppStore.getState().context?.totalTokens).toBe(200);
+    expect(useAppStore.getState().context?.budget).toEqual(freshBudget);
+    expect(useAppStore.getState().contextCompressionResult).toEqual(result);
+  });
+
+  it.each([{}, undefined])("retires old compression statistics when the backend provides none (%s)", async (result) => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    useAppStore.setState({ contextCompressionResult: compressionResult() });
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === "compress_context" ? result : contextProjection());
+
+    await expect(useAppStore.getState().triggerCompression("budget-fit")).resolves.toBe(true);
+
+    expect(useAppStore.getState().contextCompressionResult).toBeNull();
+  });
+
+  it.each([null, "thread-b"])("retires compression statistics when changing threads to %s", async (threadId) => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    useAppStore.setState({ contextCompressionResult: compressionResult() });
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === "get_context" ? contextProjection() : command === "get_history" ? [] : null);
+
+    await useAppStore.getState().setActiveThread(threadId);
+
+    expect(useAppStore.getState().contextCompressionResult).toBeNull();
+  });
+
+  it("retires compression statistics on clear and before a failing compression", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    useAppStore.setState({ contextCompressionResult: compressionResult() });
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === "get_context" ? contextProjection() : undefined);
+
+    await expect(useAppStore.getState().clearChat()).resolves.toBe(true);
+    expect(useAppStore.getState().contextCompressionResult).toBeNull();
+    useAppStore.setState({ contextCompressionResult: compressionResult() });
+    const pending = deferred<never>();
+    vi.mocked(invoke).mockReturnValue(pending.promise);
+    const compressing = useAppStore.getState().triggerCompression("budget-fit");
+    expect(useAppStore.getState().contextCompressionResult).toBeNull();
+    pending.reject(new Error("compression failed"));
+
+    await expect(compressing).resolves.toBe(false);
+    expect(useAppStore.getState().contextCompressionResult).toBeNull();
+  });
+
   it("reports successful context compression after refreshing state", async () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
     vi.mocked(invoke).mockImplementation(async (command) => {
@@ -1025,7 +1222,7 @@ describe("AppStore", () => {
 
   it.each([false, true])("does not refresh or report an old thread compression after switching (return to origin: %s)", async (returnToOrigin) => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
-    const compression = deferred<void>();
+    const compression = deferred<ReturnType<typeof compressionResult>>();
     vi.mocked(invoke).mockImplementation((command, args) => {
       if (command === "compress_context") return compression.promise;
       if (command === "get_history") return Promise.resolve([]);
@@ -1042,11 +1239,12 @@ describe("AppStore", () => {
     if (returnToOrigin) await useAppStore.getState().setActiveThread("thread-a");
     const contextRequests = vi.mocked(invoke).mock.calls.filter(([command]) => command === "get_context").length;
 
-    compression.resolve(undefined);
+    compression.resolve(compressionResult());
 
     await expect(compressing).resolves.toBe(false);
     expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "get_context")).toHaveLength(contextRequests);
     expect(useAppStore.getState().context?.messageTokens).toBe(returnToOrigin ? 11 : 22);
+    expect(useAppStore.getState().contextCompressionResult).toBeNull();
     expect(invoke).toHaveBeenCalledWith("compress_context", { method: "budget-fit", threadId: "thread-a" });
   });
 
@@ -1054,7 +1252,7 @@ describe("AppStore", () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
     const refreshedA = deferred<ContextProjection>();
     vi.mocked(invoke).mockImplementation((command, args) => {
-      if (command === "compress_context") return Promise.resolve({});
+      if (command === "compress_context") return Promise.resolve(compressionResult());
       if (command === "get_history") return Promise.resolve([]);
       if (command === "get_latest_run_snapshot") return Promise.resolve(null);
       if (command === "get_context") {
@@ -1074,6 +1272,7 @@ describe("AppStore", () => {
 
     await expect(compressing).resolves.toBe(false);
     expect(useAppStore.getState().context?.messageTokens).toBe(22);
+    expect(useAppStore.getState().contextCompressionResult).toBeNull();
   });
 
   it("records send failures as system feedback", async () => {

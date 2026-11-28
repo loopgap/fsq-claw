@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { ActionSummary, ChatHistoryMessage, ContentPart, ContextProjection, RobotDiagnostics, RunInput, RuntimeErrorInfo } from "@/types/api";
+import type { ActionSummary, ChatHistoryMessage, ContentPart, ContextBudgetProjection, ContextCompressionResult, ContextProjection, RobotDiagnostics, RunInput, RuntimeErrorInfo } from "@/types/api";
 import { translateText } from "@/i18n";
 
 export type { ActionSummary, ContentPart, RobotDiagnostics } from "@/types/api";
@@ -139,6 +139,8 @@ export interface ContextState {
    */
   autoCompress: boolean | null;
   compressionThreshold: number | null;
+  /** Exact backend request accounting; never recomputed from session estimates. */
+  budget: ContextBudgetProjection | null;
 }
 
 /** Map the native wire response once at the IPC boundary. */
@@ -164,6 +166,7 @@ function projectContext(context: ContextProjection): ContextState {
     },
     autoCompress: context.auto_compress,
     compressionThreshold: context.compression_threshold,
+    budget: context.budget ?? null,
   };
 }
 
@@ -739,6 +742,8 @@ export interface AppState {
   context: ContextState | null;
   contextStatus: ProjectionStatus;
   contextError: string | null;
+  /** Volatile result of the current thread's explicit compression, not history. */
+  contextCompressionResult: ContextCompressionResult | null;
   worktree: WorktreeState | null;
   worktreeStatus: ProjectionStatus;
   worktreeError: string | null;
@@ -829,6 +834,8 @@ let runtimeLifecycleRequestGeneration = 0;
 let worktreeRequestGeneration = 0;
 let workspaceRequestGeneration = 0;
 let threadProjectionGeneration = 0;
+let contextRequestGeneration = 0;
+let compressionRequestGeneration = 0;
 let workspaceLoadInFlight: Promise<void> | null = null;
 let workspaceMutationInFlight: Promise<boolean> | null = null;
 let activeRuntimeEventsCleanup: (() => void) | null = null;
@@ -903,6 +910,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   context: null,
   contextStatus: "empty",
   contextError: null,
+  contextCompressionResult: null,
   worktree: null,
   worktreeStatus: "empty",
   worktreeError: null,
@@ -1068,7 +1076,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         return true;
       }
       threadProjectionGeneration += 1;
-      set({ messages: [], contextStatus: "loading", contextError: null });
+      set({ messages: [], contextStatus: "loading", contextError: null, contextCompressionResult: null });
       void get().loadContext();
       return true;
     } catch (e) {
@@ -1330,6 +1338,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   // ── Context Management ───────────────────────────────────────
   loadContext: async () => {
+    const contextGeneration = ++contextRequestGeneration;
     if (!isTauriRuntimeAvailable()) {
       set({ contextStatus: "unavailable", contextError: null });
       return;
@@ -1345,26 +1354,39 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ contextStatus: "loading", contextError: null });
     try {
       const ctx = projectContext(await invoke<ContextProjection>("get_context", { threadId }));
-      if (!isCurrentThreadProjection(threadId, requestGeneration, get().activeThreadId)) return;
+      if (contextGeneration !== contextRequestGeneration
+        || !isCurrentThreadProjection(threadId, requestGeneration, get().activeThreadId)) return;
       set({ context: ctx, contextStatus: "ready" });
     } catch (e) {
+      if (contextGeneration !== contextRequestGeneration
+        || !isCurrentThreadProjection(threadId, requestGeneration, get().activeThreadId)) return;
       console.error("Failed to load context:", e);
       const error = String(e);
-      if (!isCurrentThreadProjection(threadId, requestGeneration, get().activeThreadId)) return;
       set({ contextStatus: error.toLowerCase().includes("unavailable") ? "unavailable" : "error", contextError: error });
     }
   },
 
   triggerCompression: async (method) => {
+    const compressionGeneration = ++compressionRequestGeneration;
+    set({ contextCompressionResult: null });
     if (!isTauriRuntimeAvailable()) return false;
     const threadId = get().activeThreadId;
     const requestGeneration = threadProjectionGeneration;
     if (!threadId) return false;
     try {
-      await invoke("compress_context", { method, threadId });
+      const result = await invoke<ContextCompressionResult | null>("compress_context", { method, threadId });
       if (!isCurrentThreadProjection(threadId, requestGeneration, get().activeThreadId)) return false;
+      if (compressionGeneration !== compressionRequestGeneration) return true;
       await get().loadContext();
-      return isCurrentThreadProjection(threadId, requestGeneration, get().activeThreadId);
+      if (!isCurrentThreadProjection(threadId, requestGeneration, get().activeThreadId)) return false;
+      if (compressionGeneration !== compressionRequestGeneration) return true;
+      // Older backends can acknowledge without returning statistics. Never
+      // retain a previous result or fabricate savings for that response.
+      if (result && Number.isSafeInteger(result.before) && result.before >= 0
+        && Number.isSafeInteger(result.after) && result.after >= 0) {
+        set({ contextCompressionResult: result });
+      }
+      return true;
     } catch (e) {
       console.error("Failed to compress context:", e);
       return false;
@@ -1593,6 +1615,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setActiveThread: async (id) => {
     const requestGeneration = ++threadProjectionGeneration;
+    set({ contextCompressionResult: null });
     if (!id) {
       set({
         activeThreadId: null,

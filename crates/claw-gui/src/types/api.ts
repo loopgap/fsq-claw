@@ -262,6 +262,37 @@ export interface RunBudget {
   max_duration_ms: number;
 }
 
+/** One backend request assembly for a new lease, not an active run snapshot. */
+export interface ContextBudgetProjection {
+  context_window: number;
+  output_reserve: number;
+  headroom: number;
+  system_tokens: number;
+  tool_schema_tokens: number;
+  input_parts_tokens: number;
+  conversation_tokens: number;
+  conversation_messages: number;
+  protected_tokens: number;
+  protected_messages: number;
+  selected_tokens: number;
+  selected_messages: number;
+  request_upper_bound: number;
+  outcome: "fits" | "fixed_input_exceeds_window" | "protected_context_exceeds_window" | "request_exceeds_window";
+  /** Null when fixed request costs exceed the window. Never computed by the UI. */
+  input_budget_tokens: number | null;
+}
+
+/** Actual manual compression result; older backends may omit the budget. */
+export interface ContextCompressionResult {
+  before: number;
+  after: number;
+  entries_removed: number;
+  method: string;
+  effective_method?: string;
+  ratio: number;
+  budget?: ContextBudgetProjection | null;
+}
+
 /** Persisted-session estimates returned by get_context; not a live run budget. */
 export interface ContextProjection {
   total_tokens: number;
@@ -284,6 +315,8 @@ export interface ContextProjection {
   };
   auto_compress: boolean | null;
   compression_threshold: number | null;
+  /** Absent on older backends; session estimates remain usable. */
+  budget?: ContextBudgetProjection | null;
 }
 
 export interface ContextItem {

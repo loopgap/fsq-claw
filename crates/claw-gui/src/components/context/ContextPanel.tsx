@@ -42,7 +42,12 @@ export function ContextPanel() {
     const success = await triggerCompression("budget-fit");
     if (requestGeneration !== compressionGeneration.current
       || activeThreadId !== useAppStore.getState().activeThreadId) return;
-    setCompressionStatus(success ? t("panel.compressed") : t("panel.compressionFailed"));
+    const result = useAppStore.getState().contextCompressionResult;
+    setCompressionStatus(!success ? t("panel.compressionFailed")
+      : !result ? t("panel.compressionFinished")
+        : t(result.after < result.before ? "panel.compressionMeasured" : "panel.compressionNoReduction", {
+          before: result.before.toLocaleString(locale), after: result.after.toLocaleString(locale),
+        }));
     setIsCompressing(false);
   };
 
@@ -117,6 +122,20 @@ export function ContextPanel() {
     ["panel.tools", context.toolTokens],
     ["panel.system", context.systemTokens],
   ];
+  const budget = context.budget;
+  const outcomeLabels: Record<string, TranslationKey> = {
+    fits: "panel.budgetFits",
+    fixed_input_exceeds_window: "panel.budgetFixedExceeded",
+    protected_context_exceeds_window: "panel.budgetProtectedExceeded",
+    request_exceeds_window: "panel.budgetRequestExceeded",
+  };
+  const fixedCosts: [TranslationKey, number][] = budget ? [
+    ["panel.budgetOutputReserve", budget.output_reserve],
+    ["panel.budgetHeadroom", budget.headroom],
+    ["panel.budgetSystem", budget.system_tokens],
+    ["panel.budgetToolSchema", budget.tool_schema_tokens],
+    ["panel.budgetInputParts", budget.input_parts_tokens],
+  ] : [];
 
   return (
     <section
@@ -168,6 +187,68 @@ export function ContextPanel() {
                   </div>
                 ))}
               </dl>
+            </div>
+          </section>
+
+          <section className="ui-panel" aria-labelledby="context-request-budget-title">
+            <div className="ui-panel-header">
+              <h2 id="context-request-budget-title" className="ui-label">{t("panel.requestBudget")}</h2>
+            </div>
+            <div className="space-y-3 p-3">
+              <p className="text-sm text-text-muted">{t("panel.requestBudgetDescription")}</p>
+              {!budget ? (
+                <p className="text-sm text-text-muted">{t("panel.requestBudgetUnavailable")}</p>
+              ) : (
+                <>
+                  <p className={budget.outcome === "fits" ? "text-sm text-success-500" : "text-sm text-warning-500"}>
+                    {t(outcomeLabels[budget.outcome] ?? "common.unavailable")}
+                  </p>
+                  <dl className="grid grid-cols-1 gap-px bg-border-subtle sm:grid-cols-2">
+                    <div className="bg-surface-secondary px-3 py-2">
+                      <dt className="ui-label">{t("panel.budgetAllowance")}</dt>
+                      <dd className="mt-1 font-mono text-sm tabular-nums text-text-primary">
+                        {budget.input_budget_tokens == null
+                          ? t("panel.budgetNoAllowance") : budget.input_budget_tokens.toLocaleString(locale)}
+                      </dd>
+                    </div>
+                    <div className="bg-surface-secondary px-3 py-2">
+                      <dt className="ui-label">{t("panel.budgetProtected")}</dt>
+                      <dd className="mt-1 font-mono text-sm tabular-nums text-text-primary">
+                        {budget.protected_tokens.toLocaleString(locale)}
+                      </dd>
+                      <p className="ui-meta">{t("panel.budgetMessageCount", { count: budget.protected_messages })}</p>
+                    </div>
+                    <div className="bg-surface-secondary px-3 py-2">
+                      <dt className="ui-label">{t("panel.budgetSelected")}</dt>
+                      <dd className="mt-1 font-mono text-sm tabular-nums text-text-primary">
+                        {budget.selected_tokens.toLocaleString(locale)}
+                      </dd>
+                      <p className="ui-meta">{t("panel.budgetMessageCount", { count: budget.selected_messages })}</p>
+                    </div>
+                    <div className="bg-surface-secondary px-3 py-2">
+                      <dt className="ui-label">{t("panel.budgetRequestUpperBound")}</dt>
+                      <dd className="mt-1 font-mono text-sm tabular-nums text-text-primary">
+                        {budget.request_upper_bound.toLocaleString(locale)}
+                      </dd>
+                    </div>
+                  </dl>
+                  <details>
+                    <summary className="ui-btn ui-btn-secondary min-h-11 w-fit cursor-pointer px-3 text-sm">
+                      {t("panel.budgetFixedCosts")}
+                    </summary>
+                    <dl className="mt-2 grid grid-cols-1 gap-px bg-border-subtle sm:grid-cols-2">
+                      {fixedCosts.map(([label, tokens]) => (
+                        <div key={label} className="bg-surface-secondary px-3 py-2">
+                          <dt className="ui-label">{t(label)}</dt>
+                          <dd className="mt-1 font-mono text-sm tabular-nums text-text-primary">
+                            {tokens.toLocaleString(locale)}
+                          </dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </details>
+                </>
+              )}
             </div>
           </section>
 
