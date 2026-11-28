@@ -1523,7 +1523,7 @@ mod tests {
             media.limiter.clone(),
             &config.workspace.memory_dir,
             &config.workspace.memory_dir.join("graph-checkpoints.db"),
-            config.runtime.resources.storage.clone(),
+            config.runtime.resources.storage,
         )
         .await
         .unwrap();
