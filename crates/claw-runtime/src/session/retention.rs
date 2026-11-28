@@ -600,6 +600,62 @@ impl RetentionCycle<'_> {
             if !retention_row_matches(&mut tx, owner, run_id, &expected).await? {
                 return Ok(TransactionDirective::Commit(OwnerStep::Deferred));
             }
+            // Retire acknowledged request payload references before graph purge.
+            // Media GC still checks history, active requests and recovery evidence.
+            let compacted_digest = if matches!(request.progress, GraphGc::BatchCollected { .. } | GraphGc::LegacyCollected { .. }) {
+                match delete_runtime_events_bounded(&mut tx, self.namespace, &owner.thread_id, &owner.request_id, &mut self.budget).await {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(TransactionDirective::Commit(OwnerStep::Deferred)),
+                    Err(ClawError::ResourceLimit(reason)) => {
+                        tracing::warn!(%reason, request_id = %owner.request_id, "retaining oversized request details");
+                        return Ok(TransactionDirective::Rollback(OwnerStep::Deferred));
+                    }
+                    Err(error) => return Err(error),
+                }
+                let lengths: Option<(i64, i64, i64, i64, i64)> = sqlx::query_as("SELECT length(CAST(user_message AS BLOB)), length(CAST(input_parts AS BLOB)), length(CAST(tool_profile AS BLOB)), length(CAST(messages AS BLOB)), coalesce(length(CAST(budget_json AS BLOB)),0) FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ? AND dedupe_expires_at IS NOT NULL")
+                    .bind(self.namespace).bind(&owner.thread_id).bind(&owner.request_id).fetch_optional(&mut *tx).await
+                    .map_err(|error| ClawError::Database(error.to_string()))?;
+                let Some((a, b, c, d, e)) = lengths else {
+                    return Err(ClawError::Execution("collected request is missing its deduplication expiry".to_string()));
+                };
+                let lengths = [a, b, c, d, e];
+                if lengths.iter().any(|length| !(0..=262_144).contains(length)) {
+                    tracing::warn!(request_id = %owner.request_id, "retaining request whose fields exceed 256 KiB");
+                    return Ok(TransactionDirective::Commit(OwnerStep::Deferred));
+                }
+                let field_bytes = usize::try_from(lengths.into_iter().sum::<i64>())
+                    .map_err(|_| ClawError::Serialization("invalid request field size".to_string()))?;
+                if !self.budget.consume_bytes(field_bytes.saturating_mul(2)) {
+                    return Ok(TransactionDirective::Commit(OwnerStep::Deferred));
+                }
+                let original: Option<RuntimeCompactionRow> = sqlx::query_as(
+                    "SELECT user_message, input_parts, tool_profile, messages, recovery_action FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ? AND dedupe_expires_at IS NOT NULL AND length(CAST(user_message AS BLOB)) <= 262144 AND length(CAST(input_parts AS BLOB)) <= 262144 AND length(CAST(tool_profile AS BLOB)) <= 262144 AND length(CAST(messages AS BLOB)) <= 262144",
+                ).bind(self.namespace).bind(&owner.thread_id).bind(&owner.request_id)
+                    .fetch_optional(&mut *tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+                let Some((user_message, input_parts_json, tool_profile_json, messages_json, recovery_action)) = original else {
+                    tracing::warn!(thread_id = %owner.thread_id, request_id = %owner.request_id, "retaining request whose fields exceed the collection limit");
+                    return Ok(TransactionDirective::Commit(OwnerStep::Deferred));
+                };
+                let (input_parts, skill_invocations, tool_call) = super::decode_request_input(&input_parts_json)?;
+                let already_compact = input_parts.is_empty() && skill_invocations.is_none() && tool_call.is_none() && tool_profile_json == "{}" && messages_json == "[]"
+                    && recovery_action.is_none() && acknowledged_payload_digest(&user_message).is_some();
+                let digest = if already_compact {
+                    user_message
+                } else {
+                    format!("{ACK_TOMBSTONE_PREFIX}{}", request_input_digest_with_tool(&user_message, &input_parts, skill_invocations.as_deref(), tool_call.as_ref())?)
+                };
+                if !already_compact {
+                    let changed = sqlx::query("UPDATE runtime_requests SET user_message = ?, input_parts = '[]', tool_profile = '{}', messages = '[]' WHERE namespace = ? AND thread_id = ? AND request_id = ? AND trace_id = ? AND run_id = ? AND graph_gc = ?")
+                        .bind(&digest).bind(self.namespace).bind(&owner.thread_id).bind(&owner.request_id).bind(&owner.trace_id).bind(run_id).bind(&expected)
+                        .execute(&mut *tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+                    if changed.rows_affected() != 1 {
+                        return Err(ClawError::Execution("request changed before media-safe compaction".to_string()));
+                    }
+                }
+                Some(digest)
+            } else {
+                None
+            };
             let next = match &request.progress {
                 GraphGc::BatchPrepared { store_id, run_ids } => {
                     if run_ids.len() > 1 {
@@ -715,37 +771,8 @@ impl RetentionCycle<'_> {
                 }
                 Err(error) => return Err(error),
             }
-            let lengths: Option<(i64, i64, i64, i64, i64)> = sqlx::query_as("SELECT length(CAST(user_message AS BLOB)), length(CAST(input_parts AS BLOB)), length(CAST(tool_profile AS BLOB)), length(CAST(messages AS BLOB)), coalesce(length(CAST(budget_json AS BLOB)),0) FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ? AND dedupe_expires_at IS NOT NULL")
-                .bind(self.namespace).bind(&owner.thread_id).bind(&owner.request_id).fetch_optional(&mut *tx).await
-                .map_err(|error| ClawError::Database(error.to_string()))?;
-            let Some((a, b, c, d, e)) = lengths else {
-                return Err(ClawError::Execution("collected request is missing its deduplication expiry".to_string()));
-            };
-            let lengths = [a, b, c, d, e];
-            if lengths.iter().any(|length| !(0..=262_144).contains(length)) {
-                tracing::warn!(request_id = %owner.request_id, "retaining request whose fields exceed 256 KiB");
-                return Ok(TransactionDirective::Commit(OwnerStep::Deferred));
-            }
-            let field_bytes = usize::try_from(lengths.into_iter().sum::<i64>())
-                .map_err(|_| ClawError::Serialization("invalid request field size".to_string()))?;
-            if !self.budget.consume_bytes(field_bytes.saturating_mul(2)) {
-                return Ok(TransactionDirective::Commit(OwnerStep::Deferred));
-            }
-            let original: Option<RuntimeCompactionRow> = sqlx::query_as(
-                "SELECT user_message, input_parts, tool_profile, messages, recovery_action FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ? AND dedupe_expires_at IS NOT NULL AND length(CAST(user_message AS BLOB)) <= 262144 AND length(CAST(input_parts AS BLOB)) <= 262144 AND length(CAST(tool_profile AS BLOB)) <= 262144 AND length(CAST(messages AS BLOB)) <= 262144",
-            ).bind(self.namespace).bind(&owner.thread_id).bind(&owner.request_id)
-                .fetch_optional(&mut *tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
-            let Some((user_message, input_parts_json, tool_profile_json, messages_json, recovery_action)) = original else {
-                tracing::warn!(thread_id = %owner.thread_id, request_id = %owner.request_id, "retaining request whose fields exceed the collection limit");
-                return Ok(TransactionDirective::Commit(OwnerStep::Deferred));
-            };
-        let (input_parts, skill_invocations, tool_call) = super::decode_request_input(&input_parts_json)?;
-        let digest = if input_parts.is_empty() && skill_invocations.is_none() && tool_call.is_none() && tool_profile_json == "{}" && messages_json == "[]"
-                && recovery_action.is_none() && acknowledged_payload_digest(&user_message).is_some()
-            {
-                user_message
-            } else {
-            format!("{ACK_TOMBSTONE_PREFIX}{}", request_input_digest_with_tool(&user_message, &input_parts, skill_invocations.as_deref(), tool_call.as_ref())?)
+            let Some(digest) = compacted_digest else {
+                return Err(ClawError::Execution("collected request has no compact payload".to_string()));
             };
             sqlx::query("INSERT INTO runtime_request_receipts (namespace, thread_id, request_id, payload_digest, trace_id, snapshot_fingerprint, agent_id, run_id, lifecycle_state, last_sequence, accepted_at, completed_at, expires_at, budget_json, runtime_error_json) SELECT namespace, thread_id, request_id, ?, trace_id, snapshot_fingerprint, agent_id, run_id, lifecycle_state, last_sequence, created_at, updated_at, dedupe_expires_at, budget_json, runtime_error_json FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ? AND dedupe_expires_at IS NOT NULL")
                 .bind(digest).bind(self.namespace).bind(&owner.thread_id).bind(&owner.request_id)
@@ -1732,6 +1759,671 @@ mod tests {
         drop(maintenance_guard);
         drop(operation_guard);
         assert!(fixture.store.load(&run_ids[0]).await.unwrap().is_none());
+        assert_eq!(
+            fixture.limiter.ledger.status().await.unwrap().reservations,
+            0
+        );
+        fixture.manager.close().await;
+        fixture.memory.close().await;
+        fixture.store.close().await;
+        fixture.checkpoints.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_retention_releases_media_payload_references_before_graph_purge() {
+        use sha2::{Digest, Sha256};
+
+        let fixture = managed_retention_fixture(&[crate::ToolActionPhase::Committed], true).await;
+        let (owner, run_id) = &fixture.requests[0];
+        let root = fixture._directory.path();
+        let graph_path = root.join("graph.sqlite3");
+        let graph_vfs = WalVfsDatabase::register(
+            &graph_path,
+            WalDatabase::Graph,
+            fixture.limits.wal_per_database_hard_bytes,
+        )
+        .unwrap();
+        let limiter: Arc<dyn StorageLimiter> = fixture.limiter.ledger.clone();
+        let media = crate::media::MediaStore::open(
+            fixture.checkpoints.shared_pool(),
+            graph_vfs.clone(),
+            limiter,
+            root,
+            &graph_path,
+            fixture.limits,
+        )
+        .await
+        .unwrap();
+        let id = "12345678901234567890123456789012";
+        let missing_run_id = "23456789012345678901234567890123";
+        let data = vec![42_u8; 80 * 1024];
+        let digest = format!("{:x}", Sha256::digest(&data));
+        let reference = claw_api::media::MediaRef {
+            id: id.into(),
+            mime_type: "image/png".into(),
+            length: data.len() as u64,
+            sha256: digest.clone(),
+        };
+        let mut file_guard = fixture
+            .limiter
+            .reserve(&[StorageDemand {
+                class: StorageClass::MediaFiles,
+                bytes: data.len() as u64 * 2,
+            }])
+            .await
+            .unwrap();
+        for object in [id, missing_run_id] {
+            std::fs::write(root.join("media").join(format!("{object}.bin")), &data).unwrap();
+        }
+        claw_api::storage_budget::commit_storage_reservation(file_guard.as_mut())
+            .await
+            .unwrap();
+        let guard = fixture
+            .limiter
+            .reserve(&[
+                StorageDemand {
+                    class: StorageClass::GraphDatabase,
+                    bytes: 16 * 1024,
+                },
+                StorageDemand {
+                    class: StorageClass::GraphWalRecovery,
+                    bytes: fixture.limits.wal_transaction_growth_bytes,
+                },
+            ])
+            .await
+            .unwrap();
+        let reservation = ManagedWalReservation::new(guard, WalDatabase::Graph, None)
+            .await
+            .unwrap();
+        let mut connection =
+            ManagedWalConnection::bind(fixture.checkpoints.shared_pool(), graph_vfs, reservation)
+                .await
+                .unwrap();
+        {
+            let (connection, _) = connection.parts().unwrap();
+            let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            for (object, graph_run) in [
+                (id, run_id.as_str()),
+                (missing_run_id, "missing-historical-run"),
+            ] {
+                sqlx::query("INSERT INTO media_objects (id, mime_type, length, sha256, namespace, thread_id, request_id, trace_id, run_id, action_id, source, inline_data, created_at) VALUES (?, 'image/png', ?, ?, ?, ?, ?, ?, ?, 'capture', 'test-camera', NULL, '2026-11-20')")
+                    .bind(object).bind(data.len() as i64).bind(&digest).bind(&owner.namespace).bind(&owner.thread_id)
+                    .bind(&owner.request_id).bind(&owner.trace_id).bind(graph_run)
+                    .execute(&mut *tx).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        connection
+            .finish(ManagedWalOutcome::Committed)
+            .await
+            .unwrap();
+
+        let input_parts = vec![claw_api::ContentPart::ImageUrl {
+            url: format!("https://example.invalid/{id}.png"),
+            detail: None,
+        }];
+        let legacy_input = serde_json::to_string(&input_parts).unwrap();
+        let original_request = fixture
+            .manager
+            .get_request(&owner.namespace, &owner.thread_id, &owner.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let original_updated_at: String =
+            sqlx::query_scalar("SELECT updated_at FROM runtime_requests WHERE request_id = ?")
+                .bind(&owner.request_id)
+                .fetch_one(&fixture.manager.pool)
+                .await
+                .unwrap();
+        let guard = fixture
+            .limiter
+            .reserve(&[StorageDemand {
+                class: StorageClass::MemoryWalRecovery,
+                bytes: fixture.limits.wal_transaction_growth_bytes,
+            }])
+            .await
+            .unwrap();
+        let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, None)
+            .await
+            .unwrap();
+        let mut connection = ManagedWalConnection::bind(
+            fixture.manager.pool.clone(),
+            fixture.memory_vfs.clone(),
+            reservation,
+        )
+        .await
+        .unwrap();
+        {
+            let (connection, _) = connection.parts().unwrap();
+            let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            sqlx::query("UPDATE runtime_requests SET input_parts = ?, messages = ?, last_sequence = 256 WHERE request_id = ?")
+                .bind(&legacy_input)
+                .bind(serde_json::to_string(&vec![claw_api::Message {
+                    role: claw_api::Role::User,
+                    content: format!("Observed {id}").into(),
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                }]).unwrap())
+                .bind(&owner.request_id)
+                .execute(&mut *tx).await.unwrap();
+            for sequence in 0_i64..257 {
+                let event = claw_api::RuntimeEvent {
+                    thread_id: owner.thread_id.clone(),
+                    request_id: owner.request_id.clone(),
+                    trace_id: owner.trace_id.clone(),
+                    run_id: Some(original_request.run_id.clone()),
+                    agent_id: Some(original_request.agent_id.clone()),
+                    sequence: u64::try_from(sequence).unwrap(),
+                    snapshot_fingerprint: original_request.snapshot_fingerprint.clone(),
+                    state: claw_api::RunLifecycleState::Completed,
+                    kind: claw_api::RuntimeEventKind::Token {
+                        content: if sequence == 256 { id } else { "unrelated" }.into(),
+                    },
+                };
+                sqlx::query("INSERT INTO runtime_events (namespace, thread_id, request_id, sequence, event, created_at) VALUES (?, ?, ?, ?, ?, '2026-11-20')")
+                    .bind(&owner.namespace).bind(&owner.thread_id).bind(&owner.request_id).bind(sequence).bind(serde_json::to_string(&event).unwrap())
+                    .execute(&mut *tx).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        connection
+            .finish(ManagedWalOutcome::Committed)
+            .await
+            .unwrap();
+        fixture
+            .manager
+            .ensure_session(&owner.thread_id, "Media history")
+            .await
+            .unwrap();
+        fixture
+            .manager
+            .save_messages(
+                &owner.thread_id,
+                &[claw_api::Message {
+                    role: claw_api::Role::User,
+                    content: format!("Keep {id}").into(),
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                }],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fixture
+                .manager
+                .maintain_runtime_retention("runtime", 30, 0)
+                .await
+                .unwrap(),
+            0
+        );
+        let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runtime_events")
+            .fetch_one(&fixture.manager.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            event_count, 1,
+            "a sweep must retire no more than 256 events"
+        );
+        assert!(fixture.store.load(run_id).await.unwrap().is_some());
+        let pending = fixture
+            .manager
+            .get_request(&owner.namespace, &owner.thread_id, &owner.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pending.input_parts, input_parts,
+            "an incomplete event sweep must not compact the payload"
+        );
+
+        assert_eq!(
+            fixture
+                .manager
+                .maintain_runtime_retention("runtime", 30, 0)
+                .await
+                .unwrap(),
+            0
+        );
+        let compact = fixture
+            .manager
+            .get_request(&owner.namespace, &owner.thread_id, &owner.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(acknowledged_payload_digest(&compact.user_message).is_some());
+        assert!(compact.input_parts.is_empty());
+        assert!(compact.messages.is_empty());
+        assert!(super::super::request_payload_matches(
+            &compact,
+            &original_request.user_message,
+            &input_parts
+        ));
+        assert!(!super::super::request_payload_matches(
+            &compact,
+            "changed request",
+            &input_parts
+        ));
+        let updated_at: String =
+            sqlx::query_scalar("SELECT updated_at FROM runtime_requests WHERE request_id = ?")
+                .bind(&owner.request_id)
+                .fetch_one(&fixture.manager.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            updated_at, original_updated_at,
+            "compaction must preserve retention age"
+        );
+        assert_eq!(
+            media
+                .collect(&fixture.manager)
+                .await
+                .unwrap()
+                .removed_objects,
+            0
+        );
+        assert_eq!(
+            media
+                .read(&reference, &owner.namespace, &owner.thread_id)
+                .await
+                .unwrap(),
+            data
+        );
+
+        fixture
+            .limiter
+            .fail_graph_once
+            .store(true, Ordering::Release);
+        let failed = fixture
+            .manager
+            .maintain_runtime_retention("runtime", 30, 0)
+            .await;
+        assert!(
+            matches!(&failed, Err(ClawError::ResourceLimit(_))),
+            "{failed:?}"
+        );
+        let after_failure = fixture
+            .manager
+            .get_request(&owner.namespace, &owner.thread_id, &owner.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_failure.user_message, compact.user_message,
+            "retry must not hash an existing digest again"
+        );
+        assert!(fixture.store.load(run_id).await.unwrap().is_some());
+        assert_eq!(
+            media
+                .read(&reference, &owner.namespace, &owner.thread_id)
+                .await
+                .unwrap(),
+            data
+        );
+        assert_eq!(
+            fixture
+                .manager
+                .maintain_runtime_retention("runtime", 30, 0)
+                .await
+                .unwrap(),
+            0
+        );
+
+        fixture
+            .manager
+            .save_messages(&owner.thread_id, &[])
+            .await
+            .unwrap();
+        let report = media.collect(&fixture.manager).await.unwrap();
+        assert_eq!(report.removed_objects, 1);
+        assert_eq!(report.removed_file_bytes, data.len() as u64);
+        assert_eq!(
+            fixture
+                .manager
+                .maintain_runtime_retention("runtime", 30, 0)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(fixture.store.load(run_id).await.unwrap().is_none());
+        assert!(!request_row_exists(&fixture).await);
+        let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runtime_request_receipts")
+            .fetch_one(&fixture.manager.pool)
+            .await
+            .unwrap();
+        assert_eq!(receipts, 1);
+        for _ in 0..2 {
+            assert_eq!(
+                media
+                    .collect(&fixture.manager)
+                    .await
+                    .unwrap()
+                    .removed_objects,
+                0
+            );
+        }
+        let retained: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_objects WHERE id = ?")
+            .bind(missing_run_id)
+            .fetch_one(&fixture.checkpoints.shared_pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            retained, 1,
+            "a missing historical owner is not evidence that media may be deleted"
+        );
+        assert!(
+            root.join("media")
+                .join(format!("{missing_run_id}.bin"))
+                .is_file()
+        );
+        assert_eq!(
+            fixture.limiter.ledger.status().await.unwrap().reservations,
+            0
+        );
+        drop(media);
+        fixture.manager.close().await;
+        fixture.memory.close().await;
+        fixture.store.close().await;
+        fixture.checkpoints.close().await;
+    }
+
+    async fn independent_review_memory_connection(
+        fixture: &ManagedRetentionFixture,
+    ) -> ManagedWalConnection {
+        let guard = fixture
+            .limiter
+            .reserve(&[
+                StorageDemand {
+                    class: StorageClass::MemoryDatabase,
+                    bytes: 256 * 1024,
+                },
+                StorageDemand {
+                    class: StorageClass::MemoryWalRecovery,
+                    bytes: fixture.limits.wal_transaction_growth_bytes,
+                },
+            ])
+            .await
+            .unwrap();
+        let reservation = ManagedWalReservation::new(guard, WalDatabase::Memory, None)
+            .await
+            .unwrap();
+        ManagedWalConnection::bind(
+            fixture.manager.pool.clone(),
+            fixture.memory_vfs.clone(),
+            reservation,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn independent_review_request_payload(
+        fixture: &ManagedRetentionFixture,
+    ) -> (String, String, String, String, String, String, i64) {
+        sqlx::query_as(
+            "SELECT user_message, input_parts, tool_profile, messages, graph_gc, lifecycle_state, ack_required FROM runtime_requests WHERE thread_id = ? AND request_id = ?",
+        )
+        .bind(&fixture.requests[0].0.thread_id)
+        .bind(&fixture.requests[0].0.request_id)
+        .fetch_one(&fixture.manager.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn independent_review_events_and_receipts(
+        fixture: &ManagedRetentionFixture,
+    ) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM runtime_events), (SELECT COUNT(*) FROM runtime_request_receipts)",
+        )
+        .fetch_one(&fixture.manager.pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn independent_review_retention_preserves_unacknowledged_media_request() {
+        let fixture = managed_retention_fixture(&[crate::ToolActionPhase::Committed], true).await;
+        let (owner, run_id) = &fixture.requests[0];
+        let mut connection = independent_review_memory_connection(&fixture).await;
+        {
+            let (connection, _) = connection.parts().unwrap();
+            let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            sqlx::query(
+                "UPDATE runtime_requests SET messages = ?, lifecycle_state = 'completed_pending_ack', ack_required = 1 WHERE thread_id = ? AND request_id = ?",
+            )
+            .bind(serde_json::to_string(&[claw_api::Message {
+                role: claw_api::Role::Assistant,
+                content: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            }]).unwrap())
+            .bind(&owner.thread_id)
+            .bind(&owner.request_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO runtime_events (namespace, thread_id, request_id, sequence, event, created_at) VALUES (?, ?, ?, 1, ?, '2026-11-29')",
+            )
+            .bind(&owner.namespace)
+            .bind(&owner.thread_id)
+            .bind(&owner.request_id)
+            .bind(r#"{"media_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        connection
+            .finish(ManagedWalOutcome::Committed)
+            .await
+            .unwrap();
+        let before = independent_review_request_payload(&fixture).await;
+        for _ in 0..3 {
+            assert_eq!(
+                fixture
+                    .manager
+                    .maintain_runtime_retention("runtime", 30, 0)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(independent_review_request_payload(&fixture).await, before);
+        assert_eq!(
+            independent_review_events_and_receipts(&fixture).await,
+            (1, 0)
+        );
+        assert!(fixture.store.load(run_id).await.unwrap().unwrap().collected);
+        assert_eq!(
+            fixture.limiter.ledger.status().await.unwrap().reservations,
+            0
+        );
+        fixture.manager.close().await;
+        fixture.memory.close().await;
+        fixture.store.close().await;
+        fixture.checkpoints.close().await;
+    }
+
+    #[tokio::test]
+    async fn independent_review_retention_compaction_rolls_back_before_graph_purge() {
+        let fixture = managed_retention_fixture(&[crate::ToolActionPhase::Committed], true).await;
+        let (owner, run_id) = &fixture.requests[0];
+        let has_media_table: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'media_objects')",
+        )
+        .fetch_one(&fixture.checkpoints.shared_pool())
+        .await
+        .unwrap();
+        assert!(
+            !has_media_table,
+            "this fixture must exercise legacy stores without media storage"
+        );
+        let mut connection = independent_review_memory_connection(&fixture).await;
+        {
+            let (connection, _) = connection.parts().unwrap();
+            let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            sqlx::query(
+            "UPDATE runtime_requests SET messages = ?, graph_gc = ? WHERE thread_id = ? AND request_id = ?",
+        )
+        .bind(
+            serde_json::to_string(&[claw_api::Message {
+                role: claw_api::Role::Assistant,
+                content: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            }])
+            .unwrap(),
+        )
+        .bind(serde_json::to_string(&GraphGc::BatchCollected {
+            store_id: fixture.store.database_identity().unwrap().to_string(),
+            run_ids: vec![run_id.clone()],
+        }).unwrap())
+        .bind(&owner.thread_id)
+        .bind(&owner.request_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+            sqlx::query(
+                "INSERT INTO runtime_events (namespace, thread_id, request_id, sequence, event, created_at) VALUES (?, ?, ?, 1, ?, '2026-11-29')",
+            )
+            .bind(&owner.namespace)
+            .bind(&owner.thread_id)
+            .bind(&owner.request_id)
+            .bind(r#"{"media_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER review_reject_compaction BEFORE UPDATE OF user_message ON runtime_requests BEGIN SELECT RAISE(ABORT, 'review compaction rollback'); END",
+            )
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        connection
+            .finish(ManagedWalOutcome::Committed)
+            .await
+            .unwrap();
+        let before = independent_review_request_payload(&fixture).await;
+        let result = fixture
+            .manager
+            .maintain_runtime_retention("runtime", 30, 0)
+            .await;
+        assert!(
+            matches!(&result, Err(ClawError::Database(reason)) if reason.contains("review compaction rollback")),
+            "{result:?}"
+        );
+        assert!(fixture.store.load(run_id).await.unwrap().unwrap().collected);
+        let after = independent_review_request_payload(&fixture).await;
+        assert_eq!(
+            (&after.0, &after.1, &after.2, &after.3, &after.5, after.6),
+            (
+                &before.0, &before.1, &before.2, &before.3, &before.5, before.6
+            )
+        );
+        assert_eq!(
+            independent_review_events_and_receipts(&fixture).await,
+            (1, 0)
+        );
+        assert_eq!(
+            fixture.limiter.ledger.status().await.unwrap().reservations,
+            0
+        );
+
+        let mut connection = independent_review_memory_connection(&fixture).await;
+        {
+            let (connection, _) = connection.parts().unwrap();
+            let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            sqlx::query("DROP TRIGGER review_reject_compaction")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER review_reject_receipt BEFORE INSERT ON runtime_request_receipts BEGIN SELECT RAISE(ABORT, 'review receipt rollback'); END",
+            ).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        connection
+            .finish(ManagedWalOutcome::Committed)
+            .await
+            .unwrap();
+        let result = fixture
+            .manager
+            .maintain_runtime_retention("runtime", 30, 0)
+            .await;
+        assert!(
+            matches!(&result, Err(ClawError::Database(reason)) if reason.contains("review receipt rollback")),
+            "{result:?}"
+        );
+        assert!(
+            fixture.store.load(run_id).await.unwrap().is_none(),
+            "graph purge must commit independently before the memory receipt fault"
+        );
+        let after = independent_review_request_payload(&fixture).await;
+        assert_eq!(
+            (&after.0, &after.1, &after.2, &after.3, &after.5, after.6),
+            (
+                &before.0, &before.1, &before.2, &before.3, &before.5, before.6
+            )
+        );
+        assert_eq!(
+            independent_review_events_and_receipts(&fixture).await,
+            (1, 0)
+        );
+        assert_eq!(
+            fixture.limiter.ledger.status().await.unwrap().reservations,
+            0
+        );
+
+        let mut connection = independent_review_memory_connection(&fixture).await;
+        {
+            let (connection, _) = connection.parts().unwrap();
+            let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            sqlx::query("DROP TRIGGER review_reject_receipt")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        connection
+            .finish(ManagedWalOutcome::Committed)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture
+                .manager
+                .maintain_runtime_retention("runtime", 30, 0)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            independent_review_events_and_receipts(&fixture).await,
+            (0, 1)
+        );
+        assert!(!request_row_exists(&fixture).await);
+        let replay = fixture
+            .manager
+            .get_request(&owner.namespace, &owner.thread_id, &owner.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(super::super::request_payload_matches(
+            &replay,
+            "request",
+            &[]
+        ));
+        assert!(!super::super::request_payload_matches(
+            &replay,
+            "different request",
+            &[]
+        ));
         assert_eq!(
             fixture.limiter.ledger.status().await.unwrap().reservations,
             0

@@ -79,6 +79,9 @@ pub(crate) struct MediaStore {
     root: PathBuf,
     operation: FileLock,
     transaction_growth_bytes: u64,
+    // Progress only: every visited object is rechecked against live protection.
+    collection_cursor: std::sync::Mutex<Option<String>>,
+    orphan_scan: std::sync::Mutex<Option<tokio::fs::ReadDir>>,
     #[cfg(test)]
     publication_pause: std::sync::Mutex<Option<Arc<MediaPublicationPause>>>,
 }
@@ -177,6 +180,8 @@ impl MediaStore {
             root: std::fs::canonicalize(root).map_err(|error| ClawError::Io(error.to_string()))?,
             operation: FileLock::for_database(graph_path, LockKind::Operations)?,
             transaction_growth_bytes: limits.wal_transaction_growth_bytes,
+            collection_cursor: std::sync::Mutex::new(None),
+            orphan_scan: std::sync::Mutex::new(None),
             #[cfg(test)]
             publication_pause: std::sync::Mutex::new(None),
         }))
@@ -468,11 +473,26 @@ impl MediaStore {
             });
         };
         let memory_write = Arc::new(memory_write);
-        let rows: Vec<(String, Option<i64>, String)> = sqlx::query_as("SELECT m.id, CASE WHEN m.inline_data IS NULL THEN m.length ELSE NULL END, m.trace_id FROM media_objects m LEFT JOIN graph_runs g ON g.run_id = m.run_id WHERE length(m.id) = 32 AND ((json_valid(g.data) AND json_extract(CAST(g.data AS TEXT), '$.collected') = 1) OR m.source = 'user-input') ORDER BY m.created_at LIMIT 32")
+        let cursor = self
+            .collection_cursor
+            .lock()
+            .map_err(|_| ClawError::Execution("media collection cursor is poisoned".into()))?
+            .clone();
+        // Page raw rows through the existing primary key: filtering first can
+        // scan the complete inventory when only sparse objects are eligible.
+        let rows: Vec<(String, Option<i64>, String, bool)> = sqlx::query_as("SELECT m.id, CASE WHEN m.inline_data IS NULL THEN m.length ELSE NULL END, m.trace_id, CASE WHEN length(m.id) = 32 AND ((json_valid(g.data) AND json_extract(CAST(g.data AS TEXT), '$.collected') = 1) OR m.source = 'user-input') THEN 1 ELSE 0 END FROM media_objects m LEFT JOIN graph_runs g ON g.run_id = m.run_id WHERE m.id > ? ORDER BY m.id LIMIT 32")
+            .bind(cursor.as_deref().unwrap_or(""))
             .fetch_all(&self.pool).await.map_err(|error| ClawError::Database(error.to_string()))?;
+        let next_cursor = if rows.len() == 32 {
+            rows.last().map(|(id, _, _, _)| id.clone())
+        } else {
+            None
+        };
         let mut report = MediaGcReport::default();
-        for (id, file_length, trace) in rows {
-            if !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        for (id, file_length, trace, eligible) in rows {
+            if !eligible
+                || id.len() != 32
+                || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
                 || sessions.references_media(&id).await?
             {
                 continue;
@@ -519,24 +539,33 @@ impl MediaStore {
             self.retire_object(&id, true).await?;
             report.removed_objects += 1;
         }
-        let root = self.root.clone();
-        let scan_guards = (operation.clone(), memory_write.clone());
-        let files = tokio::task::spawn_blocking(move || {
-            let _guards = scan_guards;
-            std::fs::read_dir(root)
-                .map_err(|error| ClawError::Io(format!("read managed media directory: {error}")))?
-                .take(513)
-                .map(|entry| {
-                    entry
-                        .map(|entry| entry.path())
-                        .map_err(|error| ClawError::Io(error.to_string()))
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .await
-        .map_err(|error| ClawError::Io(format!("media inventory worker failed: {error}")))??;
-        report.orphan_scan_deferred = files.len() > 512;
-        for file in files.into_iter().take(512) {
+        *self
+            .collection_cursor
+            .lock()
+            .map_err(|_| ClawError::Execution("media collection cursor is poisoned".into()))? =
+            next_cursor;
+        let files = self
+            .orphan_scan
+            .lock()
+            .map_err(|_| ClawError::Execution("media directory cursor is poisoned".into()))?
+            .take();
+        let mut files = match files {
+            Some(files) => files,
+            None => tokio::fs::read_dir(&self.root)
+                .await
+                .map_err(|error| ClawError::Io(format!("read managed media directory: {error}")))?,
+        };
+        let mut exhausted = false;
+        for _ in 0..512 {
+            let Some(entry) = files
+                .next_entry()
+                .await
+                .map_err(|error| ClawError::Io(format!("read managed media entry: {error}")))?
+            else {
+                exhausted = true;
+                break;
+            };
+            let file = entry.path();
             let Some(id) = file
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -544,7 +573,7 @@ impl MediaStore {
             else {
                 continue;
             };
-            let referenced: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM media_objects WHERE id = ?) OR EXISTS(SELECT 1 FROM checkpoints WHERE instr(CAST(data AS TEXT), ?) > 0) OR EXISTS(SELECT 1 FROM graph_runs WHERE instr(CAST(data AS TEXT), ?) > 0) OR EXISTS(SELECT 1 FROM graph_steps WHERE instr(CAST(data AS TEXT), ?) > 0) OR EXISTS(SELECT 1 FROM tool_actions WHERE instr(CAST(data AS TEXT), ?) > 0)")
+            let referenced: i64 = sqlx::query_scalar("SELECT CASE WHEN EXISTS(SELECT 1 FROM media_objects WHERE id = ?) THEN 1 WHEN EXISTS(SELECT 1 FROM checkpoints WHERE instr(CAST(data AS TEXT), ?) > 0) THEN 1 WHEN EXISTS(SELECT 1 FROM graph_runs WHERE instr(CAST(data AS TEXT), ?) > 0) THEN 1 WHEN EXISTS(SELECT 1 FROM graph_steps WHERE instr(CAST(data AS TEXT), ?) > 0) THEN 1 WHEN EXISTS(SELECT 1 FROM tool_actions WHERE instr(CAST(data AS TEXT), ?) > 0) THEN 1 ELSE 0 END")
                 .bind(id).bind(id).bind(id).bind(id).bind(id)
                 .fetch_one(&self.pool).await.map_err(|error|ClawError::Database(error.to_string()))?;
             if referenced != 0 || sessions.references_media(id).await? {
@@ -554,8 +583,13 @@ impl MediaStore {
             let delete_guards = (operation.clone(), memory_write.clone());
             let removed = tokio::task::spawn_blocking(move || {
                 let _guards = delete_guards;
-                let metadata = std::fs::symlink_metadata(&file)
-                    .map_err(|error| ClawError::Io(format!("inspect orphan media: {error}")))?;
+                let metadata = match std::fs::symlink_metadata(&file) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => {
+                        return Err(ClawError::Io(format!("inspect orphan media: {error}")));
+                    }
+                };
                 if !metadata.is_file()
                     || metadata.file_type().is_symlink()
                     || metadata.len() > 256 * 1024
@@ -572,10 +606,17 @@ impl MediaStore {
                 report.removed_orphan_files += 1;
                 report.removed_file_bytes = report.removed_file_bytes.saturating_add(bytes);
                 if report.removed_orphan_files == 32 {
-                    report.orphan_scan_deferred = true;
                     break;
                 }
             }
+        }
+        report.orphan_scan_deferred = !exhausted;
+        if !exhausted {
+            *self
+                .orphan_scan
+                .lock()
+                .map_err(|_| ClawError::Execution("media directory cursor is poisoned".into()))? =
+                Some(files);
         }
         Ok(report)
     }
@@ -1269,6 +1310,66 @@ mod tests {
             data
         );
         assert_eq!(std::fs::read(&unknown).unwrap(), b"keep unknown files");
+        let paged_ids: Vec<_> = (0..513).map(|index| format!("e{index:031x}")).collect();
+        let mut reservation = media
+            .limiter
+            .reserve(&[StorageDemand {
+                class: StorageClass::MediaFiles,
+                bytes: paged_ids.len() as u64,
+            }])
+            .await
+            .unwrap();
+        for id in &paged_ids {
+            publish_file(&media.root, id, b"x").unwrap();
+        }
+        claw_api::storage_budget::commit_storage_reservation(reservation.as_mut())
+            .await
+            .unwrap();
+        // Pick an actual directory entry beyond the first bounded scan; do not
+        // assume that directory enumeration follows filename or creation order.
+        let deferred_id = std::fs::read_dir(&media.root)
+            .unwrap()
+            .skip(512)
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .find_map(|name| {
+                managed_media_file_id(&name)
+                    .filter(|id| paged_ids.iter().any(|candidate| candidate.as_str() == *id))
+                    .map(str::to_owned)
+            })
+            .unwrap();
+        let retained: Vec<_> = paged_ids
+            .iter()
+            .filter(|id| id.as_str() != deferred_id.as_str())
+            .cloned()
+            .collect();
+        sessions
+            .save_messages(
+                "orphan-recovery",
+                &[claw_api::Message {
+                    role: claw_api::Role::Assistant,
+                    content: format!("recovery evidence {} {}", ids[1], retained.join(" ")).into(),
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let first_page = media.collect(sessions).await.unwrap();
+        assert_eq!(first_page.removed_orphan_files, 0);
+        assert!(first_page.orphan_scan_deferred);
+        let next_page = media.collect(sessions).await.unwrap();
+        assert_eq!(
+            next_page.removed_orphan_files, 1,
+            "protected directory entries must not starve later orphan files"
+        );
+        assert_eq!(next_page.removed_file_bytes, 1);
+        assert!(!media.root.join(format!("{deferred_id}.bin")).exists());
+        assert!(
+            retained
+                .iter()
+                .all(|id| media.root.join(format!("{id}.bin")).is_file())
+        );
         #[cfg(unix)]
         {
             let outside = directory.path().join("outside.bin");
@@ -1315,6 +1416,7 @@ mod tests {
         assert_eq!(blocked.removed_objects, 0);
         assert!(media.operation.try_exclusive().await.unwrap().is_some());
         drop(memory_write);
+        let protected: Vec<_> = (0..40).map(|index| format!("{index:032x}")).collect();
         let ids = [
             "11111111111111111111111111111111",
             "22222222222222222222222222222222",
@@ -1363,6 +1465,17 @@ mod tests {
             let (connection, _) = managed.parts().unwrap();
             use sqlx::Connection as _;
             let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            for id in &protected {
+                sqlx::query("INSERT INTO graph_runs (run_id, data) VALUES (?, ?)")
+                    .bind(id)
+                    .bind(serde_json::to_vec(&serde_json::json!({"collected": true})).unwrap())
+                    .execute(&mut *transaction)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO media_objects (id, mime_type, length, sha256, namespace, thread_id, request_id, trace_id, run_id, action_id, source, inline_data, created_at) VALUES (?, 'image/png', 1, ?, 'runtime', 'gc-thread', 'request', 'trace', ?, 'capture', 'test', ?, '2026-11-20')")
+                    .bind(id).bind(format!("{:x}", Sha256::digest([42_u8]))).bind(id).bind(vec![42_u8])
+                    .execute(&mut *transaction).await.unwrap();
+            }
             for (index, id) in ids.iter().enumerate() {
                 sqlx::query("INSERT INTO graph_runs (run_id, data) VALUES (?, ?)")
                     .bind(id)
@@ -1389,7 +1502,8 @@ mod tests {
                 "gc-thread",
                 &[claw_api::Message {
                     role: claw_api::Role::User,
-                    content: format!("Keep observation {}", ids[0]).into(),
+                    content: format!("Keep observation {} and {}", ids[0], protected.join(" "))
+                        .into(),
                     name: None,
                     tool_call_id: None,
                     tool_calls: None,
@@ -1400,8 +1514,30 @@ mod tests {
         let busy_guard = media.operation.shared().await.unwrap();
         assert!(media.collect(sessions).await.unwrap().busy);
         drop(busy_guard);
+        let first = media.collect(sessions).await.unwrap();
+        assert!(!first.busy);
+        assert_eq!(first.removed_objects, 0);
+        let reopened = MediaStore::open(
+            media.pool.clone(),
+            media.vfs.clone(),
+            media.limiter.clone(),
+            &config.workspace.memory_dir,
+            &config.workspace.memory_dir.join("graph-checkpoints.db"),
+            config.runtime.resources.storage.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reopened.collect(sessions).await.unwrap().removed_objects,
+            0,
+            "reopening starts a fresh bounded pass without inheriting a stale cursor"
+        );
+        drop(reopened);
         let report = media.collect(sessions).await.unwrap();
-        assert_eq!(report.removed_objects, 2);
+        assert_eq!(
+            report.removed_objects, 2,
+            "protected oldest objects must not starve later reclaimable objects"
+        );
         assert_eq!(
             report.removed_file_bytes,
             data.len() as u64,
@@ -1415,7 +1551,25 @@ mod tests {
             .fetch_one(&media.pool)
             .await
             .unwrap();
-        assert_eq!(remaining, 2);
+        assert_eq!(remaining, 2 + protected.len() as i64);
+        assert_eq!(media.collect(sessions).await.unwrap().removed_objects, 0);
+        sessions
+            .save_messages(
+                "gc-thread",
+                &[claw_api::Message {
+                    role: claw_api::Role::User,
+                    content: format!("Keep observation {}", ids[0]).into(),
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                }],
+            )
+            .await
+            .unwrap();
+        // Recheck the current protection set when finishing the tail, then wrap
+        // to the formerly protected first page without exceeding either page.
+        assert_eq!(media.collect(sessions).await.unwrap().removed_objects, 8);
+        assert_eq!(media.collect(sessions).await.unwrap().removed_objects, 32);
         assert_eq!(media.collect(sessions).await.unwrap().removed_objects, 0);
         services.shutdown().await.unwrap();
     }
@@ -1822,5 +1976,384 @@ mod tests {
             }
             reopened.shutdown().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn independent_review_media_quota_rejects_then_recovers_after_gc() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = claw_config::Config::default();
+        config.workspace.root = directory.path().into();
+        config.workspace.memory_dir = directory.path().join("runtime");
+        config.workspace.logs_dir = directory.path().join("logs");
+        config.workspace.temp_dir = directory.path().join("tmp");
+        config.memory.path = directory.path().join("memory.db");
+        let cap = config.runtime.resources.storage.graph_db_bytes / 4;
+        let services = crate::RuntimeServices::start(&config, crate::RuntimeProfile::PcAgent)
+            .await
+            .unwrap();
+        let media = services.media_store();
+        let sessions = services.session_manager();
+        let protected = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let orphan = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let data = vec![42_u8; 80 * 1024];
+        let length = data.len() as u64;
+        let mut publication = media
+            .limiter
+            .reserve(&[StorageDemand {
+                class: StorageClass::MediaFiles,
+                bytes: 2 * length,
+            }])
+            .await
+            .unwrap();
+        publish_file(&media.root, protected, &data).unwrap();
+        publish_file(&media.root, orphan, &data).unwrap();
+        publication.commit().await.unwrap();
+        let guard = media
+            .limiter
+            .reserve(&[
+                StorageDemand {
+                    class: StorageClass::GraphDatabase,
+                    bytes: 256 * 1024,
+                },
+                StorageDemand {
+                    class: StorageClass::GraphWalRecovery,
+                    bytes: media.transaction_growth_bytes,
+                },
+            ])
+            .await
+            .unwrap();
+        let reservation =
+            claw_memory::sqlite::ManagedWalReservation::new(guard, WalDatabase::Graph, None)
+                .await
+                .unwrap();
+        let mut connection =
+            ManagedWalConnection::bind(media.pool.clone(), media.vfs.clone(), reservation)
+                .await
+                .unwrap();
+        let reference = MediaRef {
+            id: protected.into(),
+            mime_type: "image/png".into(),
+            length,
+            sha256: format!("{:x}", Sha256::digest(&data)),
+        };
+        sqlx::query("INSERT INTO media_objects (id, mime_type, length, sha256, namespace, thread_id, request_id, trace_id, run_id, action_id, source, inline_data, created_at) VALUES (?, 'image/png', ?, ?, 'runtime', 'quota-thread', 'request', 'trace', 'quota-run', 'input', 'user-input', NULL, '2026-11-29')")
+            .bind(protected).bind(length as i64).bind(&reference.sha256)
+            .execute(connection.parts().unwrap().0).await.unwrap();
+        connection
+            .finish(ManagedWalOutcome::Committed)
+            .await
+            .unwrap();
+        sessions
+            .ensure_session("quota-thread", "Quota recovery")
+            .await
+            .unwrap();
+        sessions
+            .save_messages(
+                "quota-thread",
+                &[claw_api::Message {
+                    role: claw_api::Role::User,
+                    content: protected.into(),
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            services.storage_status().await.unwrap().media_file_bytes,
+            2 * length
+        );
+        let mut full = media
+            .limiter
+            .reserve(&[StorageDemand {
+                class: StorageClass::MediaFiles,
+                bytes: cap - 2 * length,
+            }])
+            .await
+            .unwrap();
+        let rejected = match media
+            .limiter
+            .reserve(&[StorageDemand {
+                class: StorageClass::MediaFiles,
+                bytes: 1,
+            }])
+            .await
+        {
+            Ok(mut unexpected) => {
+                unexpected.release().await.unwrap();
+                panic!("full media quota admitted another byte");
+            }
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&rejected, ClawError::ResourceLimit(reason) if reason.contains("media_files")),
+            "{rejected}"
+        );
+        assert_eq!(
+            media
+                .read(&reference, "runtime", "quota-thread")
+                .await
+                .unwrap(),
+            data
+        );
+        let collected = media.collect(sessions).await.unwrap();
+        assert_eq!(collected.removed_objects, 0);
+        assert_eq!(collected.removed_orphan_files, 1);
+        assert_eq!(collected.removed_file_bytes, length);
+        assert_eq!(
+            services.storage_status().await.unwrap().media_file_bytes,
+            length
+        );
+        assert!(!media.root.join(format!("{orphan}.bin")).exists());
+        assert_eq!(
+            media
+                .read(&reference, "runtime", "quota-thread")
+                .await
+                .unwrap(),
+            data
+        );
+        let mut recovered = media
+            .limiter
+            .reserve(&[StorageDemand {
+                class: StorageClass::MediaFiles,
+                bytes: length,
+            }])
+            .await
+            .unwrap();
+        publish_file(&media.root, orphan, &data).unwrap();
+        recovered.commit().await.unwrap();
+        assert_eq!(
+            services.storage_status().await.unwrap().media_file_bytes,
+            2 * length
+        );
+        assert_eq!(
+            std::fs::read(media.root.join(format!("{orphan}.bin"))).unwrap(),
+            data
+        );
+        full.release().await.unwrap();
+        services.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn independent_review_orphan_cursor_rechecks_new_protection_and_missing_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = claw_config::Config::default();
+        config.workspace.root = directory.path().into();
+        config.workspace.memory_dir = directory.path().join("runtime");
+        config.workspace.logs_dir = directory.path().join("logs");
+        config.workspace.temp_dir = directory.path().join("tmp");
+        config.memory.path = directory.path().join("memory.db");
+        let services = crate::RuntimeServices::start(&config, crate::RuntimeProfile::PcAgent)
+            .await
+            .unwrap();
+        let media = services.media_store();
+        let sessions = services.session_manager();
+        let ids: Vec<_> = (0..40).map(|index| format!("f{index:031x}")).collect();
+        let mut publication = media
+            .limiter
+            .reserve(&[StorageDemand {
+                class: StorageClass::MediaFiles,
+                bytes: ids.len() as u64,
+            }])
+            .await
+            .unwrap();
+        for id in &ids {
+            publish_file(&media.root, id, b"x").unwrap();
+        }
+        publication.commit().await.unwrap();
+        let first = media.collect(sessions).await.unwrap();
+        assert_eq!(first.removed_orphan_files, 32);
+        assert!(first.orphan_scan_deferred);
+        let remaining: Vec<_> = ids
+            .iter()
+            .filter(|id| media.root.join(format!("{id}.bin")).exists())
+            .cloned()
+            .collect();
+        assert_eq!(remaining.len(), 8);
+        sessions
+            .ensure_session("late-protection", "Late protection")
+            .await
+            .unwrap();
+        sessions
+            .save_messages(
+                "late-protection",
+                &[claw_api::Message {
+                    role: claw_api::Role::Assistant,
+                    content: remaining[0].clone().into(),
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                }],
+            )
+            .await
+            .unwrap();
+        std::fs::remove_file(media.root.join(format!("{}.bin", remaining[1]))).unwrap();
+        let second = media.collect(sessions).await.unwrap();
+        assert_eq!(
+            second.removed_orphan_files, 6,
+            "saved entries must be rechecked, and a disappeared entry must not reset progress"
+        );
+        assert_eq!(second.removed_file_bytes, 6);
+        assert!(media.root.join(format!("{}.bin", remaining[0])).is_file());
+        assert_eq!(services.storage_status().await.unwrap().media_file_bytes, 1);
+        sessions
+            .save_messages("late-protection", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            media.collect(sessions).await.unwrap().removed_orphan_files,
+            1
+        );
+        assert_eq!(services.storage_status().await.unwrap().media_file_bytes, 0);
+        services.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn independent_review_orphan_cursor_survives_recreated_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = claw_config::Config::default();
+        config.workspace.root = directory.path().into();
+        config.workspace.memory_dir = directory.path().join("runtime");
+        config.workspace.logs_dir = directory.path().join("logs");
+        config.workspace.temp_dir = directory.path().join("tmp");
+        config.memory.path = directory.path().join("memory.db");
+        let services = crate::RuntimeServices::start(&config, crate::RuntimeProfile::PcAgent)
+            .await
+            .unwrap();
+        let media = services.media_store();
+        let sessions = services.session_manager();
+        let ids: Vec<_> = (0..33).map(|index| format!("c{index:031x}")).collect();
+        let mut publication = media
+            .limiter
+            .reserve(&[StorageDemand {
+                class: StorageClass::MediaFiles,
+                bytes: ids.len() as u64,
+            }])
+            .await
+            .unwrap();
+        for id in &ids {
+            publish_file(&media.root, id, b"x").unwrap();
+        }
+        publication.commit().await.unwrap();
+        assert_eq!(
+            media.collect(sessions).await.unwrap().removed_orphan_files,
+            32
+        );
+        for id in &ids {
+            let file = media.root.join(format!("{id}.bin"));
+            if file.exists() {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+        std::fs::remove_dir(&media.root).unwrap();
+        std::fs::create_dir(&media.root).unwrap();
+        let new_id = "dddddddddddddddddddddddddddddddd";
+        let mut publication = media
+            .limiter
+            .reserve(&[StorageDemand {
+                class: StorageClass::MediaFiles,
+                bytes: 1,
+            }])
+            .await
+            .unwrap();
+        publish_file(&media.root, new_id, b"n").unwrap();
+        publication.commit().await.unwrap();
+        let mut removed = 0;
+        for _ in 0..3 {
+            removed += media.collect(sessions).await.unwrap().removed_orphan_files;
+        }
+        assert_eq!(
+            removed, 1,
+            "old iterator must eventually reopen the recreated root"
+        );
+        assert!(!media.root.join(format!("{new_id}.bin")).exists());
+        assert_eq!(services.storage_status().await.unwrap().media_file_bytes, 0);
+        services.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn independent_review_raw_media_page_advances_through_sparse_and_invalid_prefix() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = claw_config::Config::default();
+        config.workspace.root = directory.path().into();
+        config.workspace.memory_dir = directory.path().join("runtime");
+        config.workspace.logs_dir = directory.path().join("logs");
+        config.workspace.temp_dir = directory.path().join("tmp");
+        config.memory.path = directory.path().join("memory.db");
+        let services = crate::RuntimeServices::start(&config, crate::RuntimeProfile::PcAgent)
+            .await
+            .unwrap();
+        let media = services.media_store();
+        let sessions = services.session_manager();
+        let eligible_id = "ffffffffffffffffffffffffffffffff";
+        let digest = format!("{:x}", Sha256::digest([42_u8]));
+        let guard = media
+            .limiter
+            .reserve(&[
+                StorageDemand {
+                    class: StorageClass::GraphDatabase,
+                    bytes: 256 * 1024,
+                },
+                StorageDemand {
+                    class: StorageClass::GraphWalRecovery,
+                    bytes: media.transaction_growth_bytes,
+                },
+            ])
+            .await
+            .unwrap();
+        let reservation =
+            claw_memory::sqlite::ManagedWalReservation::new(guard, WalDatabase::Graph, None)
+                .await
+                .unwrap();
+        let mut connection =
+            ManagedWalConnection::bind(media.pool.clone(), media.vfs.clone(), reservation)
+                .await
+                .unwrap();
+        {
+            use sqlx::Connection;
+            let (connection, _) = connection.parts().unwrap();
+            let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let prefix = std::iter::once(("0".to_string(), "user-input"))
+                .chain((0..63).map(|index| (format!("{index:032x}"), "test-camera")))
+                .chain(std::iter::once((eligible_id.to_string(), "user-input")));
+            for (id, source) in prefix {
+                sqlx::query("INSERT INTO media_objects (id, mime_type, length, sha256, namespace, thread_id, request_id, trace_id, run_id, action_id, source, inline_data, created_at) VALUES (?, 'image/png', 1, ?, 'runtime', 'sparse', 'request', 'sparse-trace', 'missing-uncollected-run', 'capture', ?, ?, '2026-11-29')")
+                .bind(id).bind(&digest).bind(source).bind(vec![42_u8])
+                .execute(&mut *tx).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        connection
+            .finish(ManagedWalOutcome::Committed)
+            .await
+            .unwrap();
+        for page in 0..2 {
+            let report = media.collect(sessions).await.unwrap();
+            assert_eq!(
+                report.removed_objects, 0,
+                "raw page {page} must stop at 32 rows before SQL eligibility filtering"
+            );
+        }
+        let report = media.collect(sessions).await.unwrap();
+        assert_eq!(
+            report.removed_objects, 1,
+            "ineligible and invalid raw rows must advance the cursor to the eligible suffix"
+        );
+        assert_eq!(report.removed_file_bytes, 0);
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_objects")
+            .fetch_one(&media.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining, 64,
+            "all ineligible and invalid prefix rows must remain intact"
+        );
+        let suffix: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_objects WHERE id = ?")
+            .bind(eligible_id)
+            .fetch_one(&media.pool)
+            .await
+            .unwrap();
+        assert_eq!(suffix, 0);
+        services.shutdown().await.unwrap();
     }
 }

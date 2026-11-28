@@ -3249,6 +3249,17 @@ impl SqliteCheckpointStore {
                 "collected graph '{run_id}' still has action or step records"
             )));
         }
+        // Keep the collected owner until every media record has been retired.
+        // Legacy graph databases may not have initialized media storage.
+        let has_media_table: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'media_objects')")
+            .fetch_one(&mut *tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+        if has_media_table {
+            let has_media: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM media_objects WHERE run_id = ?)")
+                .bind(run_id).fetch_one(&mut *tx).await.map_err(|error| ClawError::Database(error.to_string()))?;
+            if has_media {
+                return Ok((false, false));
+            }
+        }
         sqlx::query("DELETE FROM graph_runs WHERE run_id = ?")
             .bind(run_id)
             .execute(&mut *tx)
