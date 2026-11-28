@@ -1,4 +1,4 @@
-# Microduck 集成运行时设计与验证（2026-11-22；2026-11-28 收口设计更新）
+# Microduck 集成运行时设计与验证（2026-11-22；2026-11-29 收口设计更新）
 
 本文将现有实现、剩余缺口和框架比较收敛为后续实施设计。它不是全部功能通过或发布资格声明。实施清单与历史证据继续保留在 [Microduck TODO](D:/Destop/test/fsq-claw/docs/specs/2026-11-19-microduck-runtime-todo.md)，不复制另一套完成状态。
 
@@ -6,7 +6,7 @@
 
 本次把剩余功能、接口、测试、资源和升级机制作为一套设计冻结，再按依赖串行实现。实施状态只在 [Microduck TODO](2026-11-19-microduck-runtime-todo.md) 维护；本文件规定职责、契约和退出条件。2026-11-26重整第11、12节并核对第7节应用事实，新增30请求ACK/沉降、注册前失败许可复用及默认4096窗口视觉裁决；最新板端输入见 [第二轮负载与重启记录](../../.sisyphus/evidence/npu-20261123/full-load-20261126b/ANALYSIS.md)。最新软件证据引用 [本批汇总](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/scope-validation.json)，板端事实引用 [TEST-REPORT.md](../../.sisyphus/evidence/full-stack-20261122/TEST-REPORT.md)。板端产物没有完整输入等价证明，不能把主线回归通过转记为板端问题已关闭。
 
-用户已选择暂不应用媒体 GC 分页候选。生产 `media.rs` 保持冻结前像，候选和红绿证据保留；不自动恢复应用或重复询问同一候选。分页公平性、水位和完整删除/恢复窗口仍是未解决事项，影响最终存储验收。
+用户已于 2026-11-29 明确恢复媒体 GC，并要求所有任务由执行与独立验证子代理配对推进。旧拒绝和冻结候选保留历史归属；本批基于当前源码复现、修复分页公平性及图/请求/媒体生命周期，并验证保护、水位和删除/恢复窗口。实施和测试状态只在原 TODO 与共享契约登记，不能用旧候选结果代替当前后像验收。
 
 ## 1. 目标、场景与验收范围
 
@@ -143,17 +143,19 @@ Microduck 当前 Agent socket 仅允许 FakeIo。`agent.applied` 匹配记录可
 - 默认工作窗口 8 个引用，保留关键事件帧。最新用户请求及工具原子组不可因裁剪被误认为不同输入。
 - 文件写入先预约、写临时对象、校验和同步、原子发布，再在数据库事务中登记引用与动作结果。数据库失败仅留下可识别孤儿；已提交结果不得指向未发布媒体。
 - 备份保护所需 live 引用，复制独立媒体并校验；数据库、媒体和 manifest 完整发布后解除保护。GC 不在备份复制期间破坏来源。
-- 容量和事件触发现有维护 worker；90% 高水位与 75% 目标低水位须通过实际占用验收。当前任务、未决动作、收藏和有效恢复证据受保护。
+- 复用现有每 5 秒维护 worker；当前实现各水位都会有界回收，不为实现 90%/75% 验收另加滞回状态或扫描线程。用实际占用验证从 90% 以上经中间水位持续降至 75% 以下，且保护不变、后续发布成功；不能通过缩短定时器或手动调用 collect 代替真实 worker。当前任务、未决动作、收藏和有效恢复证据受保护。
 - 数据库页未实际缩小或保护内容占满时，允许达不到低水位；拒绝新增媒体，不能强删恢复证据或在活跃任务中做无预约大型压缩。
 - 记忆复用 FTS5/bm25、MemoryRouter 和事件摘要；有界标签只保存可追溯事实。失败经验是待审候选，不能自动改变技能、prompt、policy 或模型路由。
 
 六文件记忆修复已批准并应用：自然语言按字面 FTS 查询，Agent/KGR 在数据库 LIMIT 前排除待审和拒绝候选，完整证据消息使用同一 TokenEstimator，KGR 保留来源。Linux 419 项、Windows 418 项均零失败；各有两个由父测试实际调用的 process helper 保持原 ignored 声明，Linux 专项已非零执行。当前没有增加中文分词、语义模型或 Hindsight 服务，不能把这些能力写成已交付。
 
-GC 的两路工作量分别有界：数据库每轮最多选取 32 条候选，孤儿文件另最多删除 32 个；孤儿目录最多评估 512 项，并读取第 513 项判断是否延后扫描。这不是全轮合计最多 32 对象。现存数据库候选先取最旧 32 条再判断保护，会被持续受保护的前缀阻塞；孤儿目录截断也不保证后段公平遍历。原红测已复现回收 0 而预期 2。隔离分页候选 8 项与严格 Clippy 通过只证明候选范围，用户暂缓后不应用。后续整体设计须覆盖两路游标、页尾回绕、持续新增、保护变更、崩溃和重开；保持每轮上限及保护规则，不能用一次成功回收宣告整体完成。
+GC 的两路工作量分别有界：数据库每轮最多读取 32 条原始对象记录，孤儿文件另最多删除 32 个；孤儿目录每轮最多评估 512 项。这不是全轮合计最多 32 对象，也不是操作系统预读硬上限。旧数据库查询先取最旧 32 条再判断保护，旧目录每次截断同一前缀，两者饥饿均已在本批真实红测复现。历史分页候选的通过和暂缓不代表当前实现状态。当前方案同时覆盖两路游标、页尾回绕、稀疏资格、持续新增、保护变更和重开；保持上限及保护规则，另核图/请求退休后的媒体资格，不用一次成功回收宣告整体完成。
 
 2026-11-28核对发现，当前内置配对备份尚无生产按代数轮替：`StateBackupManager::enforce_retention` 仅在测试构建存在，生产 `create_pair/publish_pair` 不执行该清理器。已有 `existing_pair_can_prevent_next_reservation_and_remains_restorable` 反例验证旧pair阻止下一次预约时原备份仍可恢复；这证明保护性拒绝，不证明长期备份自愈。关停备份失败会保留store并返回错误，累计备份因此可能阻断干净关闭。默认复制速率及60秒期限也会拒绝较大快照，不能由两库额度推断满额均可备份。
 
-后续在原配对备份批次补整代生命周期，不直接启用单库测试删除器：先核验完整pair、两库、媒体及恢复/在用引用，再决定可退休代；新一代完整发布前不得删除最后有效恢复源。新旧代同时占用所需空间继续预约，空间不足且没有安全可退代时明确拒绝，不能先删唯一备份为新备份腾位。验证并入原backup/services目标，覆盖超过保留代数的连续启动/关闭、轮替与备份/恢复竞争、发布及退休边界中断、损坏新代、媒体引用、满盘，以及清理后真实备份与再次恢复。现有媒体GC暂停独立保持；本轮没有删除备份、启用轮替或新增格式。
+后续在原配对备份批次补整代生命周期，不直接启用单库测试删除器：先核验完整pair、两库、媒体及恢复/在用引用，再决定可退休代；新一代完整发布前不得删除最后有效恢复源。新旧代同时占用所需空间继续预约，空间不足且没有安全可退代时明确拒绝，不能先删唯一备份为新备份腾位。验证并入原backup/services目标，覆盖超过保留代数的连续启动/关闭、轮替与备份/恢复竞争、发布及退休边界中断、损坏新代、媒体引用、满盘，以及清理后真实备份与再次恢复。媒体GC现由同一执行/验证对推进，备份轮替和GC分别取得证据；尚未删除真实备份、启用生产轮替或新增格式。
+
+配对恢复继续拒绝跨代引用，保留 live 数据与待恢复现场。单库 status 的 latest_valid 不能证明整个 pair 可恢复；不得据此把最新代损坏统一改成自动恢复较旧状态。需要显式选择旧完整代时，必须保持现有恢复锁、身份核对和外部效果隔离，作为原恢复接口的一项独立验收，不通过自动回退隐含授权续跑。
 
 持久格式继续按原 graph v2、AgentCheckpoint v5、ledger v3 目标核对实际读写者与兼容矩阵；新增输入等待不能未经检查继续升版或让旧读取者误执行。实施仅用新库和旧库副本；包含新执行模式的记录必须让不支持的读取者明确拒绝，不能转自由对话。
 
@@ -309,7 +311,7 @@ GC 的两路工作量分别有界：数据库每轮最多选取 32 条候选，�
 | 相机、输入等待、任务经验 | 图片持久链及现有技能已接通；真实相机来源、有限补充输入和事件摘要尚未完整交付 | 补真正缺失的接口；预览、确认、压缩和备份已有路径只扩展回归 |
 | 原 r42/D15、未 ACK 连续请求 | 原 facade 普通/诊断无 ACK 软件回归及 `11cd2a2` 的 Linux 完整契约组通过；之后原急停复测在停止提交前发生普通准备超时，原 r42/D15 仍缺匹配证据 | 区分准入、许可和尚未提交的 Prepared 写入；复用已有诊断及原一秒准备断言，不用预热通过覆盖首错，不把 ACK 纪律当作统一根因 |
 | WAL截断后的容量恢复 | 两函数共享修复已应用并完成Windows后验，Linux同输入原证据保持 | 零WAL恢复合法容量，真实在途预约/owner及越界拒绝保持；不清空账本或扩大额度 |
-| 媒体 GC | 最旧 32 个受保护对象会阻塞后续对象；原候选用户暂缓 | 完整设计公平分页、孤儿和删除窗口，继续保持未应用；不以另一个补丁绕过暂缓 |
+| 媒体 GC | 两路前缀饥饿已真实复现；旧暂缓已于2026-11-29撤销 | 执行与验证配对完成公平分页、稀疏资格、图/请求退休、孤儿和删除/恢复窗口；仅按本批后像验收 |
 | 升级、GUI、资源与发布 | profile 同库事务、模型 Applied 对账及受控 GUI 消费者已有后验；当前双架构包和文字/技能 RSS 已测，5 MiB、容量、原生 GUI 与完整门仍未通过 | 不重复已收口的治理接口；继续补升级/迁移编排和剩余资源场景，复用当前产物与失败记录；真机、长稳和发布资格分别登记 |
 
 启动与输出两份提案继续使用 [启动预算提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/runtime-readiness-proposal-20261126.md) 和 [输出完成提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/provider-completion-proposal-20261126.md)。本设计不替代其 fingerprint、文件范围或授权。宿主、provider、restart、deploy、NPU 的交接须以当前文件所有权为准；不能复制另一个写入者的旧文件覆盖其工作。
@@ -480,7 +482,7 @@ cargo test --locked -p claw-runtime --features robot --test storage_reservation_
 
 批次边界补原备份/服务关闭、严格 Clippy、共享消费者与框架自检；输入最终固定后执行 `cargo fmt --all -- --check`、workspace Clippy/check/test 及 `quality-check.ps1 -Stage all -StrictGitState`，保留既有 GUI required 要求。Unix 专项必须在唯一镜像的原生 Linux `/tmp` 实际非零执行，Windows 原生存储/SHM/恢复证据另验；不能用两平台不同输入相互替代。性能诊断与产品执行数量分别记录，阶段耗时不累加为墙钟。
 
-收口必须同时具备根因反例、共享修复、故障与恢复结果、原一秒组合、无泄漏及同 HEAD 完整门。r42/D15 缺少原库或 model socket 输入时，只能登记可核对的等价验证及缺失项，不能标记原问题已复现或关闭。真机/HIL、长稳与物理急停仍为独立验收；本节不改变媒体 GC 暂缓、其他 Agent 所有权、真实数据和外部发布边界。
+收口必须同时具备根因反例、共享修复、故障与恢复结果、原一秒组合、无泄漏及同 HEAD 完整门。r42/D15 缺少原库或 model socket 输入时，只能登记可核对的等价验证及缺失项，不能标记原问题已复现或关闭。真机/HIL、长稳与物理急停仍为独立验收；媒体GC按2026-11-29要求恢复推进，其他Agent所有权、真实数据和外部发布边界保持。
 
 ### context、传输与持久视觉批次
 
@@ -497,10 +499,16 @@ cargo test --locked -p claw-runtime --features robot --test storage_reservation_
 1. 在原 ToolRegistry 注册宿主选择的观测适配，真实声明 read capability、risk、来源和 local_work/completion。核验当前端点、session、单调sequence和同时间域采集年龄；run/action来自ToolExecutionContext。外部JSON字段与MediaRef hash只证明内容，不能自行认证设备或时间。
 2. Binary经过原验证/存储再转MediaRef，文字与媒体顺序、MIME/Base64/isError完整保存。Anthropic原tool_result、OpenAI关联观察与Responses桥保持工具来源；临时provider观察不写回最新User历史。文本模型遇必需图片明确拒绝。
 3. 复验原五相机场景和动作前后观测：图引用、checkpoint、实际wire、正文、ACK、关闭/两次重开与同ID重放一致。缺失/同长损坏、旧session/sequence、错owner/action、过期及超聚合上限分别失败；恢复不重拍、不重执行，修复文件后用新合法ID验证可用。
-4. context复用已应用保护与条件保存，覆盖长线程、模型工具多轮、等待确认/输入、最新User、pinned、原子组、8引用窗口和完整记忆成本。手动压缩显示真实before/after与裁剪原因，没收益或会话版本冲突不保存；摘要不把历史假设变成新事实。
+4. context复用原保护与条件保存，以同一请求装配冻结工具目录、媒体预留和完整消息估算，供预览、手动压缩及发送使用。净输入额度 B 为窗口扣除 system、schema、输出、headroom 与不重复新媒体；受保护消息成本 P 超过 B 时在 provider I/O 与 Session 保存前拒绝。软触发为 P + floor(0.85×(B−P))，目标为 P + floor(0.68×(B−P))；默认只保留原始完整消息组，不生成信任更高的摘要。显式 compressor 的兼容路径独立保留，不能声称其具备默认裁剪的全部保证。覆盖长线程、多轮工具、最新 User、pinned、原子组、8引用窗口及完整记忆成本；真实成本下降才计压缩，无收益不写 Session，版本冲突拒绝。
 5. HTTP、封装宿主帧、checkpoint、MCP、模型桥各按真实payload/JSON/Base64开销检查。测试262143/262144/262145 B、chunked、Unicode/转义、多图和封装新增字段。413显示限制及源端处理办法，草稿可编辑；已受理context失败保留run。修改后新request_id，不同内容不能覆写旧ID，不自动重试超大请求。
 
-退出条件：原图与受控图各自得到准确的接受/拒绝结果，有来源观测的有限任务完成，视觉provider和纯文字路径分别验收；持久与重启不丢来源。GUI消费者、原生WebView2/Tauri与真实模型证据分别登记，Mock opener不当作外部模型通过。
+响应失败在 provider 来源保持类型：400/413、完整非法 JSON 为永久错误，可确认的 5xx/传输中断才为瞬态，认证/限流/超时保留原类型；不得解析正文关键词决定重试。包装器转发原 context、取消、有界读取和资源身份，每次尝试及退避受原绝对期限约束。主运行时仍零重试，瞬态标记不授予工具或未知副作用重放权限，已建立流不重放。
+
+截至2026-11-29，上述核心实现与框架登记已按[十五文件联合提案](../../.sisyphus/evidence/runtime-context-20261128/proposal.md)批准、精确应用并提交 `b379e1b`，十五后像与两锁匹配。Windows核心后验通过；Linux原合批并发11项、技能13项通过，动作恢复6过/1败/2原有忽略、缓存超51,953,502 B及框架NotRun仍保留。后续诊断加强后的原恢复目标7过/2原有忽略，但调整了重放起点，不能据此关闭原间歇失败根因。
+
+GUI在早期 `f34391b` 的真实线协议与跨线程修复上接通 `session_context_preview`，展示受检查的预算、净输入额度、拒绝原因及实际压缩结果；同线程迟到压缩和预览以易失generation隔离，不取消或回滚已发出的后端压缩。当前全量前端312项、Tauri预算投影3项、GUI严格Clippy、全库fmt与原框架自检通过，来源见[本批验证汇总](../../.sisyphus/evidence/runtime-context-20261128/validation.json)。原290/307项记录保持各自输入归属；未变化组件的375/1440px渲染证据只作条件复用，原生WebView、真实模型和完整门分别验收。预览仅表示新lease下的前瞻Session，不冒充活动run固定快照；Session no-op只证明读取时匹配，不授予后续执行互斥。缓存精确退休与后验低于8GiB只证明阶段容量，未关闭完整门工作集、独立.tmp容量或VHDX物理回收。
+
+退出条件：原图与受控图各自得到准确的接受/拒绝结果，有来源观测的有限任务完成，视觉provider和纯文字路径分别验收；持久与重启不丢来源。GUI消费者、原生WebView2/Tauri与真实模型证据分别登记，前端夹具不当作外部模型或原生后端通过。
 
 ### 等待输入、技能与观测判据批次
 
@@ -511,6 +519,11 @@ cargo test --locked -p claw-runtime --features robot --test storage_reservation_
 1. r24已修复的运行、未沉降、确认缺元数据与恢复状态保持。真正等待输入仅由受信技能位置声明有限字段、类型/大小、消费步骤和等待序号；普通参数非法仍在I/O前拒绝。原 `resume(run_id, approved)` 只处理WaitingConfirmation。
 2. 新 `/v1/runs/{id}/input`、私有HostOperation及必要CLI/TUI/GUI进入同一个facade方法。提交包含 `submission_id`、原 `snapshot_fingerprint`、期望 `sequence` 与有限 `values`；owner、原child及等待位置从宿主持久记录取得，客户端不能指定新的动作或身份。复用原JSON大小检查及技能字段校验，完整宿主包装仍不得超过262144 B；不接受任意路径或客户端签发的MediaRef。服务端在原graph事务中持久保存submission摘要和消费位置，再推进原child。先核对原owner及已有submission：相同内容返回原回执且零执行，不同内容冲突；没有回执的新输入再检查等待状态、序号、快照、取消及原预算。已持久接收的回执在期限后仍可读取，不能因此刷新期限或重执行；迟到的新输入拒绝。输入不修改 `FrozenSkillPlan` 的原invocation/fingerprint，也不批准物理动作。
 3. 输入等待释放可释放的执行资源，保留原预算、计划、媒体与恢复证据。35秒原期限不刷新；无未知副作用的耗尽按原预算错误终结，已有Prepared/Uncertain继续恢复隔离。跨小时任务由session中的明确新根请求关联原已提交结果，不能借分段自动重发未知动作。
+
+   回执查询与继续执行必须分开：已提交输入的精确重放只读返回原回执，即使期限已过或普通准入已满也不重新派发。首次提交后的调度，以及提交已落盘但 worker 尚未启动就崩溃的恢复，使用明确的原 run 继续执行分支，继承剩余预算、lease、快照与确定性 child；不能借现有 `approved` 布尔将输入解释成动作批准。`RuntimeServices::restore_startup_quarantine` 必须从原 owned graph、等待位置及 receipt 判断合法输入等待和已接受待继续，不能只信滞后的 Session 状态，也不能放行真正的 Prepared/Uncertain。故障验收既要证明回执可读，也要证明后续 child 实际只执行一次；仅能读回回执但无法恢复推进仍为未完成。
+
+   提交入口返回有类型的输入回执，保留 `IdempotencyConflict`、`Unavailable` 等结构化错误；回执不得伪装成 `ToolOutput` 或动作完成。共享 worker 内部可用 `Result` 保留新操作的错误，既有 command 返回及旧错误适配保持兼容，不为新增输入复制调度器。现有 `GraphOutcome` 可克隆、`ClawError` 不可克隆，不能直接增加携带该错误的变体而忽略消费者。GUI 工具投影、停止及技能等现存分支遇到输入回执必须明确拒绝，不能将其计为成功。新增枚举分支须随全部消费者编译，静态影响面清单不能代替编译证据。
+
 4. 预览已有 `preview_skills`，未知前序值不编造。模板更新不改变等待中的原计划；structured/concise只改投影、执行等价。健康、运动写入观测、停止意图及视觉有限判据各自列成功/失败/unknown；StepsFinished只证明软件步骤，物理到达/避障/静止仍需真实传感与校准。
 
    输入等待整批落地时按下表检查共享实现。当前 `SkillExecutableStep.action` 是工具字符串，`SkillArgument` 已有 `Literal/Input/StepField`，`predicate_outcome` 按 builtin 工具及 `StepRecord.action` 取证；这些是现有事实，新增输入分支仍待实现。
@@ -547,7 +560,7 @@ cargo test --locked -p claw-runtime --features robot --test storage_reservation_
 
 ### 媒体、备份、迁移与事件记忆批次
 
-目标是保证已提交结果可读、满额可诊断、恢复源完整，并让历史数据具有明确生命周期。复用MediaStore、原维护worker、SQLite/FTS5/MemoryRouter及现有备份/迁移，不增加服务栈。媒体GC暂缓仍阻断其应用和完整存储验收。
+目标是保证已提交结果可读、满额可诊断、恢复源完整，并让历史数据具有明确生命周期。复用MediaStore、原维护worker、SQLite/FTS5/MemoryRouter及现有备份/迁移，不增加服务栈。媒体GC已恢复实施；完整存储验收仍须取得本批公平分页、引用保护、事务故障和恢复证据。
 
 | 对象 | 回收责任与保护 | 待补的精确契约 |
 | --- | --- | --- |
@@ -558,7 +571,7 @@ cargo test --locked -p claw-runtime --features robot --test storage_reservation_
 | 运行诊断/审计 | 原各自log manager与审计链 | 只回收精确受管命名与合格截止项；保留链锚、未决与恢复引用，普通日志不清审计 |
 | 构建缓存/测试临时文件 | 工作区所有者维护，属于第六批 | 与运行媒体GC分开；无消费者且可重建才精确清理，唯一失败现场不作缓存 |
 
-GC完整候选需同时解决两种饥饿。对象按稳定 `created_at,id` 做keyset分页，每次至多32个对象；受保护项仍推进游标，页尾回绕，重开可安全重复，游标不授予删除权。目录不能每轮只取read_dir的相同前512项；在既有维护持有者中保留单一有界扫描进度，每轮最多512项，并覆盖目录变化/回绕。选择前像匹配的最小实现，不增加持久任务表或扫描线程。删除前重新核对真实引用和原操作锁；无法取得恢复写入预约时不删文件。
+GC完整候选需同时解决两种饥饿，并约束查询本身的工作量。对象复用既有 `id` 主键做稳定keyset分页，每次先读取至多32条原始记录，再判断资格及保护；游标按原始页末行推进，即使整页均不合格也能继续，页尾回绕，重开可安全重复。此处显式替代原 `created_at,id` 候选顺序，年龄/retention和保护条件不变；不新增索引、schema或持久任务表。独立隔离SQLite对比已证明先在WHERE筛资格再LIMIT会在稀疏资格下全表扫描；该实验不代替产品测试或性能保证。目录不能每轮只取read_dir的相同前512项；在既有维护持有者中保留一个ReadDir进度，每轮最多评估512项，覆盖目录变化、提前达到32删除上限、EOF和重开。游标不授予删除权，删除前重新核对真实引用和原操作锁；无法取得恢复写入预约时不删文件。
 
 90%高水位、75%目标低水位按联合128 MiB和文件32 MiB实际占用验收；SQLite未缩页或保护内容占满时可达不到低水位，明确拒绝新增媒体并保持现存可读。恢复预留不可挪用；离线压缩如确有必要，先计算临时空间、排空和独占，不在活跃任务中无预约VACUUM。GC完整设计和删除/恢复故障验收仍未收齐；当前不应用旧单文件候选。后续按整批可恢复证据推进，不再以本批再次确认为阻塞。
 
@@ -568,7 +581,7 @@ GC完整候选需同时解决两种饥饿。对象按稳定 `created_at,id` 做k
 | 备份DB/媒体同步、目录与共同manifest发布 | 上一有效pair保留；只有完整同代可选；取消等待者不提前释放worker锁 | backup、sqlite_backup、原恢复窗口 |
 | restore隔离原件、媒体复制、两DB激活之间 | 替换前pending标记已持久；跨代/损坏标记阻断；原件和旁文件可回查 | backup/runtime_services |
 | 迁移转换、提交、切换与重启 | 只用旧库副本与一次preimage；未知原scope进入RecoveryRequired，失败不换空库 | migration、原恢复契约 |
-| pending_delete、unlink、目录sync及对象退休 | 已保护引用不删，中断删除可完成或保留明确状态，第二次重开仍一致 | 原media/CollectionBudget；GC保持暂缓 |
+| pending_delete、unlink、目录sync及对象退休 | 已保护引用不删，中断删除可完成或保留明确状态，第二次重开仍一致 | 原media/CollectionBudget；本批GC执行者与独立验证者共同验收 |
 
 每个窗口先使用原测试可执行文件和固定cfg(test)钩子，父进程只强杀自己的Child并wait/reap；超时/断言失败也收尾。两次重开同一 `RuntimeServices::data_root()`，核对quick_check、引用、哈希、原快照/预算、锁释放和零重拍/重执行。现有错误注入或PairSnapshotPause只证明实际暂停位置，不替代全部真实强杀。首错沿原512文件/32 MiB上限保存一份，成功数据收尾，不重复整库备份。
 
@@ -594,7 +607,7 @@ GC完整候选需同时解决两种饥饿。对象按稳定 `created_at,id` 做k
 | 源码提交的顺序与范围 | 入库前必须满足的依赖和检查 |
 | --- | --- |
 | 部署/探测基础：`claw-deploy-core`、`claw-probe-core`、`xtask`和唯一镜像/门禁入口 | 先确认原暂存文件归属；Cargo workspace注册、lock及脚本调用链一并核对，manifest只纳入本批依赖变化。原产物逐字节回归、ShellCheck/自证及Docker契约通过；`deploy/`另一所有者内容继续单独交接。 |
-| 统一API与已批准运行时：`claw-api`、runtime/tool/graph/checkpoint/session/storage/media和受影响消费者 | 从已批准应用凭据提取精确差异；共享API的所有构造者、序列化及CLI/TUI/GUI消费者必须随同编译。先把这些前置实现纳入可编译内容树，再提交依赖它们的设备候选；媒体GC暂缓候选不混入。 |
+| 统一API与已批准运行时：`claw-api`、runtime/tool/graph/checkpoint/session/storage/media和受影响消费者 | 从批准和应用凭据提取精确差异；共享API的所有构造者、序列化及CLI/TUI/GUI消费者必须随同编译。先把前置实现纳入可编译内容树，再提交依赖它们的设备候选。媒体GC按本批后像及独立验证单独集成，不混入历史未验候选。 |
 | 原连接停止、受信owner与续期11文件候选 | 11前像/后像、Windows后验及Linux原输入核对成立，原停止/恢复/取消和FakeIo框架实际执行。原35秒任务预算、250ms意图、停止unconfirmed及Uncertain零重发保持；不把原helper空跑计成功。 |
 | 启动可行性/实际准入及provider输出完成候选 | [启动/准入提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/runtime-readiness-proposal-20261126.md)和[输出完成提案](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/provider-completion-proposal-20261126.md)已在运动后像上三方合并应用、两平台后验并提交 `48fa758`。合并绑定 `924afa9d5c6c6df7708c8ab105f1b34f2f96382f517dce65552ba676fec495c1`；保留原owner和恢复用例，旧候选未直接覆盖。 |
 | 测试/消费者与发布资格收口 | GUI、provider、restart、NPU与部署修改先取得所有者交接；真实待提交内容树经独立验证副本执行适用门，记录feature/profile、锁和输入。全库未追踪源码及夹具归属明确后才入库；先修失败，不绕过hook、静态门或required门。 |
@@ -662,7 +675,7 @@ Windows经已可用的MSVC入口执行；Unix目标必须在唯一Linux镜像非
 
 既有 [RLinf](https://github.com/RLinf/RLinf)、[ros2_control](https://control.ros.org/rolling/doc/ros2_control/controller_manager/doc/userdoc.html)、[Nav2](https://docs.nav2.org/)、[GR00T](https://github.com/NVIDIA/Isaac-GR00T)、[Isaac ROS](https://nvidia-isaac-ros.github.io/getting_started/index.html) 和 [OM1](https://github.com/OpenMind/OM1) 继续作为可选控制、导航与平台参考，本轮未更新它们的实现对照。没有定位/导航场景或硬件资源依据时不增加相关服务。
 
-收敛顺序继续沿用第 11 节批次：本地备份预约与 ACK r5已按定向批准精确应用，两平台原合并命令各8条退出0、各104项产品测试通过，记录见当前批次的`recovery-validation.json`；继续补预算/存储诊断和 r42/D15 的匹配输入，再完善 context/413 与真实观测。图中断 r24 和上下文候选已批准应用，原确认期间取消、结构化恢复投影与消费者已有对应后验；继续完成有限输入、事件记忆与剩余强杀窗口，再做原负载和完整门。媒体 GC 保持暂缓，其他通过不能关闭完整存储验收。每种新功能合并入现有 Cargo/GUI/协议目标，独立期望值检查实际行为；不新增只重复原成功路径的测试、runner 或镜像。
+收敛顺序继续沿用第11节依赖：本地备份预约与ACK r5已按定向批准应用，两平台原合并命令各8条退出0、各104项产品测试通过，记录见原批次的`recovery-validation.json`。图中断r24和上下文候选已有对应后验；当前媒体生命周期、停止/恢复/有限输入、context/持久视觉三组按文件所有权并行，事件记忆和剩余强杀窗口按相同配对接续，再做原负载和完整门。媒体GC已恢复推进，其他通过不能关闭完整存储验收。每种新功能合并入现有Cargo/GUI/协议目标；独立验证者定义期望并核同次实际执行，合并共享输入避免重复编译，不新增只重复原成功路径的测试或镜像。
 
 原始资料复用 `.tmp/closure-20261123/agent-design-reference*-20261124.json` 的有界抓取；durable-execution 文档已重定向 persistence，GitHub docs 目录请求的限流和缺失页保留为未取得资料，不继续重复请求。比较没有外部框架部署、同设备性能对拍或跨框架安全审计；上述性能方向均是待测设计，不能转记为本板收益。
 
