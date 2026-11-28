@@ -1,6 +1,6 @@
 # Microduck 集成运行时功能与调试接口 TODO（2026-11-19）
 
-当前剩余实施设计见 [Microduck 集成运行时设计与验证（2026-11-26 剩余工作整合）](D:/Destop/test/fsq-claw/docs/specs/2026-11-22-microduck-integrated-design.md)，包含完整接口契约、六个依赖有序批次、配套测试/自愈、资源边界与部署后升级。先统一设计再串行实现；本文件维护状态，设计规定验收，历史日期条目用于追溯，不另建待办。
+当前剩余实施设计见 [Microduck 集成运行时设计与验证（2026-11-26 剩余工作整合）](D:/Destop/test/fsq-claw/docs/specs/2026-11-22-microduck-integrated-design.md)，包含完整接口契约、六个依赖有序批次、配套测试/自愈、资源边界与部署后升级。按依赖分批，批内按文件所有权并行，缓存保持单写者、资源测量独占；本文件维护状态，设计规定验收，历史日期条目用于追溯，不另建待办。
 
 本清单覆盖用户已批准的六批软件闭环计划，以及支撑实现、调试和验收所需的接口。当前结果以“当前收口状态”为准，人工工具细节见后续实施节。初始未勾选列表和日期条目保留批次验收与历史状态，不能据此判断对应源码仍全部缺失。勾选只证明注明的实现或目标验证，不代表完整门或发布资格；接口已经存在时只扩展共享实现，不另建执行器。
 
@@ -10,19 +10,26 @@
 
 ## 当前收口状态（2026-11-28）
 
-本批在 `ec023af` 前像上消除 `StorageBudget::reconcile_checkpoint_capacity` 的无状态变化账本发布。真实文件替换红测已复现；修复后 Windows 原存储/检查点/图写取消与回执合批 70 项、原存储集成 6 项全部通过，严格 runtime Clippy、全库 fmt 和两平台框架自检通过。第一次合批的 69 通过/1 个新夹具初始化失败保留，修正夹具后同批复验，不计入最终覆盖。来源统一登记为 `release-gate-targeted-20261127.json` 的 `checkpoint_accounting_20261128`。后续 Windows/Linux 图写 COMMIT、结算及取消专项结果见下段；原一秒准备根因、账本内部发布/强杀窗口和完整门仍开放。下面的 r6 包/RSS 是本次 Rust 修改前的历史证据，不能代替新候选资源验收。
+当前验收输入绑定 HEAD `607855a2f3f5a57f21a9defe67f84194412c97ad`。本任务 Rust 及框架实现已有分批本地提交；以下列明当前实测结果，历史包、旧轮次和局部通过不替代本批资格。统一记录继续使用 [release-gate-targeted-20261127.json](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/release-gate-targeted-20261127.json)，不新增另一份 TODO。
 
-图写取消已纳入原框架：预约屏障期间没有 Prepared，普通期限耗尽后零工具调用；Resume 首次写入同时持久化 Prepared 和已计费预算，COMMIT 后等待结算时取消客户端仍保留原 owner、预算及真实工作许可，解除屏障后保存 FailedBeforeEffect 和 Denied/Cancelled，许可归零。两项新回归与三项既有回归在 Windows/Linux 分别实际执行 5 项并通过，严格 runtime robot all-targets Clippy、两份框架自检及 Windows 全库 fmt 通过；生产 Rust 前缀保持一致。该次必需名称实际为 75，原探针因模块加载失败得到的 0 已由绝对路径、Stop 模式探针纠正，原失败记录保留；元数据修正和文档更新不重复产品测试。本批已提交 `cf965fc0cf11fb12f8203fa8d7dc08bb1e8b19ab`。[统一证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/release-gate-targeted-20261127.json)保存两平台输入、日志及失败摘要，不将这些局部结果提升为完整验收。
+| 收口项 | 当前证据 | 尚未满足的条件 |
+| --- | --- | --- |
+| 两平台完整门 | 原 Windows `all -StrictGitState` 已结束：required 39 Pass/2 Fail；原 Linux 已结束：required 74 Pass/3 Fail/1 NotRun，全部冻结输入保持 | 两者均退出 1。Windows 为 `.tmp`/target 超限，另有他人 deploy 脚本 advisory 失败；Linux 为 target 超限、两项 npm 审计 DNS 失败，image pin 未执行。不得改写原报告或跨平台拼成 VERIFIED |
+| 运行时与故障验证 | 原 Linux workspace 与 Group all 均实际执行；Group all 父汇总 1,333 项，包含并发矩阵、恢复及原八轮急停，父门退出 0 | 该汇总与 workspace 重叠，不累加。当前急停通过只证明当前源组合，不能关闭历史普通准备失败 |
+| 账本、图写与取消 | 锁等待、rename 前后强杀、真实 COMMIT/receipt、客户端取消、结算重试与恢复回执反例已合入原框架，最近实现提交至 `607855a` | 历史一秒准备失败时第四个普通动作尚未 Prepared，停止尚未发送；旧节点 `authorize_tool` 不足以确定实时锁/SQL阶段。没有该时刻证据，不新增症状补丁或延长期限 |
+| 当前发布包 | AArch64 6,586,352 B、x86_64 linux-embedded 8,052,552 B；双架构依赖、RUNPATH、版本和 probe 对拍通过 | AArch64 超正式 5 MiB 守卫 1,343,472 B；8 MiB 实验限制和 x86 产物不代替正式适用门。没有可安全删除 1.3 MiB 的已证实候选 |
+| 当前原生 RSS | x86_64 原包、4096 窗口/2048 输出、2 席配置、无模型 socket；普通健康与显式技能各预热一次、测三次，中位 458.964/445.708 ms；20 ms 采样峰值 RSS 13,926,400 B、10线程 | 仅为短诊断命令；不代表 ARM、模型推理、视觉、八并发、恢复或长稳。结束时预约记录为零，但 `reserved_bytes=3,250,712` 仍反映存活 WAL 计量，不能写成所有存储预留归零 |
+| 容量与文件归属 | Windows `.tmp` 4,016.07 MiB、target 8,650,899,928 B；Linux target 10,641,527,823 B，外层 cache 11,429,034,918 B；原失败均保留 | 独立 `.tmp` 1 GiB 和 cache 8 GiB 门继续失败。只退休本批生成且无消费者的目录；不删其他所有者 NPU 镜像、deploy、wheels、失败现场或来源不明缓存 |
 
-账本 rename 前后强杀已由一个参数化父回归覆盖：同步临时文件后、rename 前杀死真实子进程，重开只读取旧账本，孤儿文件计入实际容量而不成为授权；rename 后、目录同步及返回前强杀，原 owner 的 WAL allocation 保留，缺少真实 receipt 的退休请求被拒绝。每个窗口均重开两次，所有子进程实际 kill/wait；这是进程退出验证，不证明断电持久性。Windows/Linux 各执行 5 项锁、发布及回执回归并通过，严格 Clippy、两份框架自检和 Windows fmt 通过。新增代码均由 cfg(test) 隔离，非测试账本前缀对照保持；原门加入父用例后的实际名称为 76，不增加独立测试框架。Linux 只同步 6 个有变化的文件并核对 592 个源码副本条目，容量使用既有 wrapper 的整批前后检查，不逐 selector 重扫。
+最终缓存失败日志的跨轮覆盖已由真实反例复现：固定 stage 路径会使历史报告哈希失效。修复只复用 `Get-StepLogPath`，并在原 `quality_target_reuse.ps1` 验证两轮路径、归属目录、哈希和长度；Windows/Linux 的原三份框架自检均退出 0，独立审阅通过，精确本地提交为 `c77fa72c16b207c25a9681b6fbf1cb69afc5a89f`。框架自检不计产品覆盖，原始完整门保留在修改前输入上，本修复不会把它们转换为通过。
 
-末次容量检查中总量低于 8 GiB，但 `.tmp` 仍超过独立的 1 GiB 门；NPU 镜像、板端复测和 wheels 属于原记录明确保留的其他工作范围，不能为通过门禁删除它们。唯一 Docker 镜像和登记卷保持，本阶段容器使用 --rm；媒体 GC 和六份旧报告归档仍暂缓。下一批按照设计中的共享函数及故障矩阵定位真实账本等待和原一秒准备失败，不重复没有新观测能力的急停测试。
+原两项 Linux npm 审计已用四个只读输入和 bridge 网络分别补验，原完整/生产命令均退出 0，各级漏洞数和总数均为 0；没有安装或更新依赖、改例外或挂载生成目录。原离线 `all` 的 Fail 保持，本次仅补相应目标证据。原门退出且无运行中容器后，精确退休本轮 `linux-integration-20261128/gui/` 下的 `node_modules`、`dist` 和 `gen`，逻辑释放 236,454,317 B（约 225.50 MiB）；22 个内部文件链接先核对目标再移除。源副本、原日志/报告、发布包及其他所有者数据保持，不宣称容量门或 VHDX 物理释放通过。
 
-缓存末次容量拒绝现在进入原完整失败报告，保留此前各阶段结果、必需 Fail、真实错误日志及哈希；8 GiB 上限、启动前检查、所有权/链接拒绝和失败缓存保护不变。修复已本地提交为 `c57841c5bf3a99fdbd4ced9add895209b96bea19`，Windows 原目标及解析器自检通过，Linux 原目标通过，剩余两份框架自检在补齐 Unix 专用治理脚本输入后通过；首次归档漏依赖的失败保留。框架自检不计入产品覆盖，详见[统一收口证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/release-gate-targeted-20261127.json)的 `final_cache_report_20261128`。
+后续分别处理当前 ARM 体积及有所有权依据的容量处置；历史准备根因只有取得原输入或新的明确慢阶段证据后才进入下一次实现。媒体 GC、六份旧报告归档继续暂缓，真机/HIL/长稳、原生 GUI 和同 HEAD 干净树完整资格仍开放。VHDX 已有 2026-11-21 获准压缩与恢复自检记录，净释放 17,354,981,376 B，本批不重复压缩。
 
-原 Linux `check-test-execution.ps1 -Group all` 在 `11cd2a2` 的固定输入上退出 0，包含实际 runtime 库、并发、执行恢复、存储、robot_brain 与宿主目标；不把重叠归属和子进程累加。其后的首份原八轮急停复测退出 101：第 3 轮一秒准备结束时只进入三个普通工具，第四请求已受理，保存的节点为 `authorize_tool`、动作尚未 Prepared、预算未耗尽；该轮停止尚未提交。后两份样本未运行，原现场及日志哈希保留。这个持久节点也可能覆盖下一阶段尚未提交的准备写入，不能直接判定为许可等待或停止饥饿。一次复用原测试程序的 fsync 诊断八轮通过，普通准备为 453–529 ms、许可泄漏为零，测得 2,822 次账本文件同步及 2,828 次 runtime 目录同步；未证明逐次配对，未修改 Rust、未编译、缓存只读。诊断未复现原失败，耗时不进入性能对比；首次驱动参数拒绝发生在产品调用前并保留。继续沿原共享持久写入链定位；旧 r42/native/D15 及完整门保持未关闭。
+### 已提交批次与历史追溯
 
-本次 Rust 修改前的最近发布测量绑定 `a7d35310c8c6451e6b8aae65ca6198726f7737f7` 的图写诊断输入：AArch64 宿主 6,579,440 B，x86_64 linux-embedded 宿主 8,043,720 B；双架构依赖、RUNPATH、私有 SQLite 加载和 CLI 对拍均通过。AArch64 仍超过适用 5 MiB 守卫，x86 包不代替 minimal 门。原生 Linux x86 纯文字/固定技能的 RSS 峰值为 13,164,544 B（12.55 MiB）、10 线程，一次预热后三次中位墙钟分别为 476.993/421.782 ms；实测配置为 context_window=4096、max_tokens=2048、max_concurrent_runs=2，无 model socket。视觉、八并发、恢复、512 token 可用性与长稳证据仍待补。原 Windows 完整门退出 1、39 Pass/2 Fail/39 NotRun 及末次缓存超额中止均保留；缓存报告修复不将旧门转为通过。其他所有者暂存删除和未跟踪 `deploy/` 保持，容量、完整门、原生 GUI、真机/HIL/长稳与 VHDX 压缩仍独立验收；媒体 GC 继续暂缓，整体为 **UNVERIFIED**。
+以下日期和各轮结果保留其历史输入身份；出现的“当前”“本批”只指对应记录时点，不能覆盖上表。
 
 本轮已分批提交 embedded 依赖体积优化（`d669616`）、Linux 失败夹具自检（`8d6dec5`）、离线巡检工具目录裁剪（`48974cb`）和启动恢复探测收尾（`b00074e`）。原并行宿主的启动失败已取得真实回复并定位：记忆布局探测遇到 SQLite 损坏时提前返回，后台连接仍持有共享生命周期锁，导致配对恢复误报维护忙。原反例在 Windows/Linux 均测得锁引用为 2；修复后只读探测返回前实际关闭连接，原损坏字节保持，原三项宿主目标及 Linux embedded profile 的 123 项均退出 0。两平台服务、备份、恢复集成、框架自检和严格 Clippy 通过；针对性用例与整组存在重叠，不累加覆盖。当前本任务源码范围已提交，他人暂存删除及未跟踪 `deploy/` 保持；整体工作树及发布资格仍为 UNVERIFIED。[本轮统一记录](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/release-gate-targeted-20261127.json)保留原失败、输入和后验，当前产物/RSS及完整门继续验收。
 
@@ -329,7 +336,7 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 
 ## 推进规则与文件责任
 
-本轮由主代理单独写入。实施使用 [karpathy-guidelines](C:/Users/32806/.agents/skills/karpathy-guidelines/SKILL.md) 与已启用的 Ponytail full：先核对共享根因和调用者，复用已有实现，保持最小完整改动，不新增通用工作流 DSL、第二套任务表、预算表或调试数据库。
+本轮由主代理独占实现、Git index 与正式记录；独立验证代理只读审阅并仅写入其独占临时证据。并行任务明确文件、输入与命令契约，缓存写入和资源测量分别独占。实施使用 [karpathy-guidelines](C:/Users/32806/.agents/skills/karpathy-guidelines/SKILL.md) 与已启用的 Ponytail full：先核对共享根因和调用者，复用已有实现，保持最小完整改动，不新增通用工作流 DSL、第二套任务表、预算表或调试数据库。
 
 每项按“契约和反例、实现、目标测试、静态审查、跨层测试、资源证据”推进。勾选只代表所注明的范围通过，不能代表完整批次或发布资格。原失败不得由后续局部成功覆盖。新增接口及安全边界变化沿已批准计划落实；新增范围或实际不可逆操作另按 AGENTS.md 第 8.3 节登记具体 proposal、fingerprint、文件范围和授权，不从本清单推导额外权限。
 
