@@ -153,8 +153,12 @@ pub(crate) fn freeze_plan(
 pub(crate) fn guidance_description(
     skills: &[SkillTemplate],
     guidance: claw_api::skill::SkillGuidance,
+    visible_tools: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<String, ClawError> {
-    let entries = skills.iter().map(|skill| {
+    let entries = skills.iter().filter(|skill| {
+        skill.execution.is_none()
+            || visible_tools.is_none_or(|visible| validate_skill_visibility(skill, visible).is_ok())
+    }).map(|skill| {
         let availability = if skill.execution.is_some() { "executable" } else { "guidance" };
         match guidance {
             claw_api::skill::SkillGuidance::Structured => json!({
@@ -290,20 +294,25 @@ pub(crate) fn validate_plan_visibility(
     visible_tools: &std::collections::BTreeSet<String>,
 ) -> Result<(), ClawError> {
     for invocation in &plan.invocations {
-        let execution = invocation
-            .template
-            .execution
-            .as_ref()
-            .ok_or_else(|| ClawError::Tool("skill is guidance only".into()))?;
-        for step in &execution.steps {
-            if !invocation.template.allowed_tools.contains(&step.action)
-                || !visible_tools.contains(&step.action)
-            {
-                return Err(ClawError::PermissionDenied(format!(
-                    "skill step '{}' is disabled by the original skill or agent profile",
-                    step.action
-                )));
-            }
+        validate_skill_visibility(&invocation.template, visible_tools)?;
+    }
+    Ok(())
+}
+
+fn validate_skill_visibility(
+    skill: &SkillTemplate,
+    visible_tools: &std::collections::BTreeSet<String>,
+) -> Result<(), ClawError> {
+    let execution = skill
+        .execution
+        .as_ref()
+        .ok_or_else(|| ClawError::Tool("skill is guidance only".into()))?;
+    for step in &execution.steps {
+        if !skill.allowed_tools.contains(&step.action) || !visible_tools.contains(&step.action) {
+            return Err(ClawError::PermissionDenied(format!(
+                "skill step '{}' is disabled by the original skill or agent profile",
+                step.action
+            )));
         }
     }
     Ok(())
@@ -1201,7 +1210,8 @@ mod tests {
             claw_api::skill::SkillGuidance::Structured,
             claw_api::skill::SkillGuidance::Concise,
         ] {
-            let description = guidance_description(std::slice::from_ref(&template), mode).unwrap();
+            let description =
+                guidance_description(std::slice::from_ref(&template), mode, None).unwrap();
             assert!(description.contains("capture"));
             assert!(description.contains("Original task permissions"));
             assert_eq!(serde_json::to_string(&template).unwrap(), before);
@@ -1212,6 +1222,62 @@ mod tests {
                 plan.fingerprint
             );
         }
+    }
+
+    #[test]
+    fn skill_guidance_projects_only_actual_original_lease_dependencies() {
+        let mut allowed = skill("allowed", &["echo", "unused_disabled"]);
+        allowed.execution = Some(claw_api::SkillExecution {
+            steps: vec![claw_api::SkillExecutableStep {
+                action: "echo".into(),
+                args: Default::default(),
+            }],
+            predicate: claw_api::SkillPredicate::StepsFinished,
+        });
+        let mut disabled = allowed.clone();
+        disabled.id = "disabled".into();
+        disabled.allowed_tools.push("disabled_leaf".into());
+        disabled.execution.as_mut().unwrap().steps[0].action = "disabled_leaf".into();
+        let mut undeclared = allowed.clone();
+        undeclared.id = "undeclared".into();
+        undeclared.allowed_tools.clear();
+        let skills = vec![allowed, disabled, undeclared, skill("guidance", &[])];
+        let visible = std::collections::BTreeSet::from(["echo".into(), "skill_run".into()]);
+        let before = serde_json::to_vec(&skills).unwrap();
+        let arguments = json!({"invocations":[{"skill":"allowed","arguments":{}}]});
+        let fingerprint = freeze_plan(&skills, &arguments, 256 * 1024)
+            .unwrap()
+            .fingerprint;
+        for mode in [
+            claw_api::skill::SkillGuidance::Structured,
+            claw_api::skill::SkillGuidance::Concise,
+        ] {
+            let description = guidance_description(&skills, mode, Some(&visible)).unwrap();
+            let (_, catalog) = description.split_once("Catalog: ").unwrap();
+            let entries: Vec<Value> = serde_json::from_str(catalog).unwrap();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0]["skill"], "allowed");
+            assert_eq!(entries[0]["availability"], "executable");
+            assert_eq!(entries[1]["skill"], "guidance");
+            assert_eq!(entries[1]["availability"], "guidance");
+            let global = guidance_description(&skills, mode, None).unwrap();
+            let (_, global) = global.split_once("Catalog: ").unwrap();
+            assert_eq!(serde_json::from_str::<Vec<Value>>(global).unwrap().len(), 4);
+            assert_eq!(serde_json::to_vec(&skills).unwrap(), before);
+            assert_eq!(
+                freeze_plan(&skills, &arguments, 256 * 1024)
+                    .unwrap()
+                    .fingerprint,
+                fingerprint
+            );
+        }
+        let arguments = json!({"invocations":[{"skill":"disabled","arguments":{}}]});
+        let plan = freeze_plan(&skills, &arguments, 256 * 1024).unwrap();
+        assert!(matches!(
+            validate_plan_visibility(&plan, &visible),
+            Err(ClawError::PermissionDenied(reason))
+                if reason == "skill step 'disabled_leaf' is disabled by the original skill or agent profile"
+        ));
     }
 
     #[test]

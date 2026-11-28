@@ -357,6 +357,10 @@ function Get-RuntimeContractDefinitions {
             $definition[5] += @('facade::configured_model_tests::admission_timeout_preserves_the_durable_claim')
             $definition[5] += @('facade::configured_model_tests::dropped_start_waiter_keeps_claim_registration_and_original_permit','facade::configured_model_tests::dropped_start_waiter_quiesces_when_claim_settlement_fails','facade::configured_model_tests::resource_pause_before_registration_cancels_the_late_claim')
             $definition[5] += @('session::review::tests::managed_governance_review_preserves_state_and_settles_real_ledger','session::review::tests::managed_profile_apply_process_kill_keeps_pair_atomic')
+            $definition[5] += @('agent::tests::agent_tool_profile_projects_skill_dependencies_from_the_original_catalog','skill_run::tests::skill_guidance_projects_only_actual_original_lease_dependencies')
+        }
+        if ($definition[0] -eq 'skill-scope-contract') {
+            $definition[5] += @('model_selected_skill_cannot_execute_a_leaf_disabled_in_the_original_profile')
         }
         if ($definition[0] -eq 'durable-media-contract') {
             $definition[5] += @(

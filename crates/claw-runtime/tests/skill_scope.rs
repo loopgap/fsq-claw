@@ -55,6 +55,7 @@ impl Tool for Echo {
         }
     }
     async fn execute(&self, _: Value) -> claw_api::Result<String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
         Err(ClawError::PermissionDenied(
             "trusted context required".into(),
         ))
@@ -64,6 +65,7 @@ impl Tool for Echo {
         _: Value,
         context: &ToolExecutionContext,
     ) -> claw_api::Result<ToolOutput> {
+        self.0.fetch_add(1, Ordering::SeqCst);
         use sqlx::Connection;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(&self.1)
@@ -83,7 +85,6 @@ impl Tool for Echo {
             checkpoint["state"]["skill_plan"].is_object(),
             "leaf executed before its plan was durable"
         );
-        self.0.fetch_add(1, Ordering::SeqCst);
         Ok(ToolOutput::text(
             json!({"trace":context.trace_id,
             "snapshot":context.snapshot_fingerprint,"run":context.run_id})
@@ -95,6 +96,7 @@ impl Tool for Echo {
 struct Selector {
     calls: AtomicUsize,
     invocations: Value,
+    disabled_leaf: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -140,6 +142,11 @@ impl Provider for Selector {
     }
     async fn chat(&self, request: &ChatRequest) -> claw_api::Result<Response> {
         let (content, tool_calls) = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            if self.disabled_leaf {
+                let tools = request.tools.as_ref().unwrap();
+                assert!(tools.iter().any(|tool| tool.function.name == "skill_run"));
+                assert!(!tools.iter().any(|tool| tool.function.name == "scope_echo"));
+            }
             (
                 None,
                 Some(vec![ToolCall {
@@ -156,6 +163,16 @@ impl Provider for Selector {
                 .iter()
                 .find(|message| message.role == Role::Tool)
                 .ok_or_else(|| ClawError::Provider("skill output missing".into()))?;
+            if self.disabled_leaf {
+                assert_eq!(output.tool_call_id.as_deref(), Some("select-scope"));
+                let claw_api::MessageContent::Tool(result) = &output.content else {
+                    panic!("profile rejection lost its structured tool result: {output:?}");
+                };
+                assert!(result.is_error);
+                assert!(result.text_projection().contains(
+                    "Permission denied: skill step 'scope_echo' is disabled by the original skill or agent profile"
+                ));
+            }
             (Some(output.content.text_projection().into_owned()), None)
         };
         Ok(Response {
@@ -216,6 +233,27 @@ async fn exercise_with_guidance(
     explicit: bool,
     guidance: claw_api::skill::SkillGuidance,
 ) -> (String, usize, usize) {
+    exercise_with_profile(
+        steps,
+        invocations,
+        confirmation,
+        single_lane,
+        explicit,
+        guidance,
+        false,
+    )
+    .await
+}
+
+async fn exercise_with_profile(
+    steps: usize,
+    invocations: Value,
+    confirmation: Confirmation,
+    single_lane: bool,
+    explicit: bool,
+    guidance: claw_api::skill::SkillGuidance,
+    disabled_leaf: bool,
+) -> (String, usize, usize) {
     let call_id = if explicit {
         "explicit-skill"
     } else {
@@ -272,6 +310,7 @@ async fn exercise_with_guidance(
     let provider = Arc::new(Selector {
         calls: AtomicUsize::new(0),
         invocations: invocations.clone(),
+        disabled_leaf,
     });
     let factory = provider.clone();
     let controller = Arc::new(
@@ -286,6 +325,41 @@ async fn exercise_with_guidance(
     );
     let facade = RuntimeFacade::new(controller, services.clone());
     facade.initialize().await.unwrap();
+    if disabled_leaf {
+        let mut profile = claw_runtime::AgentToolProfile::all();
+        profile.disabled_tools.insert("scope_echo".into());
+        let proposal = facade
+            .propose_agent_tool_profile("default-agent", profile.clone(), "test-operator")
+            .await
+            .unwrap();
+        facade
+            .review_governance_change(
+                &proposal.proposal_id,
+                claw_api::GovernanceDecision::Approve,
+                "test-reviewer",
+            )
+            .await
+            .unwrap();
+        facade
+            .apply_approved_agent_tool_profile(
+                &proposal.proposal_id,
+                "default-agent",
+                profile.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            facade.agent_tool_profile("default-agent").await.unwrap(),
+            profile
+        );
+        let persisted = services
+            .session_manager()
+            .get_agent("default-agent")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.tool_profile, profile);
+    }
     let diagnostics = facade.projections().diagnostics().await;
     assert_eq!(diagnostics.provider_available, None);
     assert_eq!(diagnostics.storage.as_ref().unwrap().media_file_bytes, 0);
@@ -448,7 +522,7 @@ async fn exercise_with_guidance(
         confirmation_seen, confirm_leaf,
         "skill returned without the required confirmation: {output}"
     );
-    if calls.load(Ordering::SeqCst) > 0 {
+    if calls.load(Ordering::SeqCst) > 0 || disabled_leaf {
         let parent_run = format!("agent:{}:tool:{call_id}", accepted.trace_id);
         use sqlx::Connection;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
@@ -458,10 +532,20 @@ async fn exercise_with_guidance(
             .await
             .unwrap();
         let (data,): (Vec<u8>,) = sqlx::query_as("SELECT data FROM graph_runs WHERE run_id = ?")
-            .bind(parent_run)
+            .bind(&parent_run)
             .fetch_one(&mut connection)
             .await
             .unwrap();
+        if disabled_leaf {
+            let (children,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM graph_runs WHERE run_id <> ?")
+                    .bind(&parent_run)
+                    .fetch_one(&mut connection)
+                    .await
+                    .unwrap();
+            assert_eq!(children, 0, "disabled leaf created a child graph");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "disabled leaf entered I/O");
+        }
         connection.close().await.unwrap();
         let checkpoint: Value = serde_json::from_slice(&data).unwrap();
         let state = &checkpoint["state"];
@@ -469,13 +553,26 @@ async fn exercise_with_guidance(
             state["skill_plan"].is_object(),
             "executed skill has no durable frozen plan: {state}"
         );
-        let report: Value = serde_json::from_str(&output.text_projection()).unwrap();
-        let first: Value =
-            serde_json::from_str(report["skills"][0]["steps"][0]["message"].as_str().unwrap())
-                .unwrap();
-        assert_eq!(first["snapshot"], fingerprint);
-        assert_eq!(first["trace"], accepted.trace_id);
-        assert!(first["run"].as_str().unwrap().starts_with("agent:"));
+        if disabled_leaf {
+            assert_eq!(state["snapshot_fingerprint"], fingerprint);
+            assert_eq!(state["action"]["name"], "skill_run");
+            assert_eq!(
+                state["skill_plan"]["invocations"][0]["invocation"]["skill"],
+                "scope"
+            );
+            assert_eq!(checkpoint["owner"]["namespace"], "runtime");
+            assert_eq!(checkpoint["owner"]["thread_id"], "scope-thread");
+            assert_eq!(checkpoint["owner"]["request_id"], "scope-request");
+            assert_eq!(checkpoint["owner"]["trace_id"], accepted.trace_id);
+        } else {
+            let report: Value = serde_json::from_str(&output.text_projection()).unwrap();
+            let first: Value =
+                serde_json::from_str(report["skills"][0]["steps"][0]["message"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(first["snapshot"], fingerprint);
+            assert_eq!(first["trace"], accepted.trace_id);
+            assert!(first["run"].as_str().unwrap().starts_with("agent:"));
+        }
     }
     let tool_calls = budget.checkpoint().unwrap().usage.tool_calls;
     if explicit && output != "cancelled".into() {
@@ -547,6 +644,21 @@ async fn exercise_with_guidance(
         calls.load(Ordering::SeqCst),
         tool_calls,
     )
+}
+
+#[tokio::test]
+async fn model_selected_skill_cannot_execute_a_leaf_disabled_in_the_original_profile() {
+    let (output, calls, _) = exercise_with_profile(
+        1,
+        json!([{"skill":"scope","arguments":{}}]),
+        Confirmation::NotRequired,
+        false,
+        false,
+        claw_api::skill::SkillGuidance::Structured,
+        true,
+    )
+    .await;
+    assert_eq!(calls, 0, "disabled leaf entered I/O: {output}");
 }
 
 #[tokio::test]

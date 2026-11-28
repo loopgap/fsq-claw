@@ -28,6 +28,7 @@ try {
     }
     $contextCases = @('agent::tests::build_request_reserves_output_tools_and_protocol_headroom','agent::tests::request_tool_catalog_uses_projected_costs_without_mutating_the_lease','agent::tests::request_tool_catalog_cannot_restore_disabled_or_missing_tools','agent::tests::agent_tool_profile_filters_prompt_and_fails_closed_at_dispatch','agent::tests::test_auxiliary_requests_share_the_hard_context_budget','agent::tests::streaming_text_preserves_token_order_and_persists_final_message','session::tests::persisted_request_budget_cannot_clear_read_only','services::tests::startup_read_probes_close_before_lifecycle_upgrade')
     $failureCases = @(($contracts | Where-Object Name -eq 'failure-race-unit-contract').RequiredTests)
+    $contextCases += @('agent::tests::agent_tool_profile_projects_skill_dependencies_from_the_original_catalog','skill_run::tests::skill_guidance_projects_only_actual_original_lease_dependencies')
     if (@($contextCases | Where-Object { $failureCases -notcontains $_ }).Count) {
         throw 'Primary context, auxiliary isolation, text-stream catalog and durable decoding regressions must remain required'
     }
@@ -47,7 +48,7 @@ try {
     }
     $scope = @($contracts | Where-Object Name -eq 'skill-scope-contract')
     $scopeCases = @($scope[0].RequiredTests)
-    $addedScopeCases = @('guidance_modes_execute_identical_explicit_skills_without_provider_calls')
+    $addedScopeCases = @('guidance_modes_execute_identical_explicit_skills_without_provider_calls','model_selected_skill_cannot_execute_a_leaf_disabled_in_the_original_profile')
     $requiredScopeCases = @('invalid_last_invocation_prevents_every_leaf_dispatch','skill_inherits_original_snapshot_and_budget','skill_cannot_refill_the_parent_tool_budget','skill_confirmation_resumes_the_original_child_once','effectful_skill_confirmation_resumes_the_original_child_once','rejected_effectful_skill_confirmation_performs_no_leaf_io','skill_executes_with_one_global_tool_slot','rejected_skill_confirmation_performs_no_leaf_io','cancelling_a_waiting_skill_performs_no_leaf_io') + $addedScopeCases
     if (($contracts.Name | Sort-Object -Unique).Count -ne $contracts.Count -or
         @(@('skill-scope-contract','microduck-health-contract','microduck-action-recovery-contract','explicit-skill-cli-contract') | Where-Object { $contracts.Name -notcontains $_ }).Count -or
@@ -392,7 +393,7 @@ try {
             'direct-tool-request-contract' { $governanceToolCases + $toolMediaCases }
             'skill-scope-contract' { $addedScopeCases }
             'microduck-action-recovery-contract' { $addedRecoveryCases }
-            default { $completionRuntimeCases + $profileUnitCases }
+            default { $completionRuntimeCases + $profileUnitCases + $contextCases }
         }
         $completionLog = Join-Path $fixtureRoot ($definition.Name + '-required.log')
         foreach ($missingCase in @($null) + $added) {
@@ -424,7 +425,7 @@ try {
         ((@($providerMedia[0].RequiredTests) + @($completionProvider[0].RequiredTests) | Sort-Object -Unique) -join ',')) {
         throw 'Compatible provider completion and media cases must share one execution'
     }
-    $missingCaseCount = $completionRuntimeCases.Count + $completionProviderCases.Count + $providerErrorApiCases.Count + $requestBudgetCases.Count + $mediaLifecycleCases.Count + $addedStorageCases.Count + $modelSocket.Count * $requiredModelSocket.Count + $governanceToolCases.Count + $toolMediaCases.Count + $profileUnitCases.Count + $addedScopeCases.Count + $addedRecoveryCases.Count
+    $missingCaseCount = $completionRuntimeCases.Count + $completionProviderCases.Count + $providerErrorApiCases.Count + $requestBudgetCases.Count + $mediaLifecycleCases.Count + $addedStorageCases.Count + $modelSocket.Count * $requiredModelSocket.Count + $governanceToolCases.Count + $toolMediaCases.Count + $profileUnitCases.Count + $contextCases.Count + $addedScopeCases.Count + $addedRecoveryCases.Count
     Write-Output "Completion and storage parser self-checks passed; $missingCaseCount missing-case negatives; product tests=0."
 
     $walWriteCases = @(

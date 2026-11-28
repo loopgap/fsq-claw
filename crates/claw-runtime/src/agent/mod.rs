@@ -551,6 +551,7 @@ impl Agent {
                     definition.function.description = crate::skill_run::guidance_description(
                         self.graph_runner.skill_templates(),
                         self.config.skill_guidance,
+                        Some(&resolved.visible_tools),
                     )?;
                 }
             }

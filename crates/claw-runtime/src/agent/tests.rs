@@ -4160,6 +4160,69 @@ async fn agent_tool_profile_filters_prompt_and_fails_closed_at_dispatch() {
     assert!(matches!(error, claw_api::ClawError::PermissionDenied(_)));
 }
 
+#[test]
+fn agent_tool_profile_projects_skill_dependencies_from_the_original_catalog() {
+    let template: claw_api::SkillTemplate = serde_json::from_value(serde_json::json!({
+        "id":"profiled_skill", "description":"frozen skill", "prompt":"fixed steps",
+        "source":"/tmp/profiled_skill/SKILL.md", "fingerprint":"original-template",
+        "input_schema":{"type":"object","properties":{}}, "allowed_tools":["test_tool"],
+        "execution":{"steps":[{"action":"test_tool","args":{}}]}
+    }))
+    .unwrap();
+    let templates = Arc::new(vec![template]);
+    let (skill_tool, _) = crate::skill_run::SkillRunTool::new(templates.clone(), Arc::new(vec![]));
+    let mut registry = claw_tools::ToolRegistry::new();
+    registry.register_arc(skill_tool).unwrap();
+    registry
+        .register(MockTool {
+            name: "test_tool",
+            result: "must not execute while projecting".into(),
+        })
+        .unwrap();
+    let kernel = Arc::new(crate::ExecutionKernel::new(
+        registry,
+        claw_tools::PolicyGate::default(),
+    ));
+    let graph = Arc::new(
+        crate::GraphRunner::new(kernel, Arc::new(crate::MemoryCheckpointStore::default()))
+            .with_skill_templates(templates.clone()),
+    );
+    let original = serde_json::to_vec(templates.as_ref()).unwrap();
+    let mut profile = crate::AgentToolProfile::all();
+    profile.disabled_tools.insert("test_tool".into());
+    let mut agent = Agent::new(Arc::new(MockProvider {}), vec![], AgentConfig::default())
+        .with_graph_runner(graph)
+        .with_tool_profile(profile.clone())
+        .unwrap();
+    let request = agent.build_request().unwrap();
+    let definitions = request.tools.unwrap();
+    assert_eq!(definitions.len(), 1);
+    assert_eq!(
+        definitions[0].function.name,
+        crate::skill_run::SKILL_RUN_TOOL
+    );
+    let description = &definitions[0].function.description;
+    assert!(!description.contains("profiled_skill"));
+    assert_eq!(agent.tool_profile(), &profile);
+    assert!(!agent.visible_tool_names.contains("test_tool"));
+    agent = agent
+        .with_tool_profile(crate::AgentToolProfile::all())
+        .unwrap();
+    let request = agent.build_request().unwrap();
+    let definitions = request.tools.unwrap();
+    assert_eq!(definitions.len(), 2);
+    assert!(
+        definitions
+            .iter()
+            .find(|definition| definition.function.name == crate::skill_run::SKILL_RUN_TOOL)
+            .unwrap()
+            .function
+            .description
+            .contains("profiled_skill")
+    );
+    assert_eq!(serde_json::to_vec(templates.as_ref()).unwrap(), original);
+}
+
 /// Variant of [`durable_request_fixture`] with explicit resource limits so a
 /// test can shrink the task budget's window.
 async fn durable_request_fixture_with_limits(
