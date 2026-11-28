@@ -45,8 +45,10 @@ try {
     ))) {
         throw 'Linux HTTP payload limits require the real pre-I/O boundary regression'
     }
-    $scopeCases = @((Get-RuntimeContractDefinitions -Group skills | Where-Object Name -eq 'skill-scope-contract').RequiredTests)
-    $requiredScopeCases = @('invalid_last_invocation_prevents_every_leaf_dispatch','skill_inherits_original_snapshot_and_budget','skill_cannot_refill_the_parent_tool_budget','skill_confirmation_resumes_the_original_child_once','effectful_skill_confirmation_resumes_the_original_child_once','rejected_effectful_skill_confirmation_performs_no_leaf_io','skill_executes_with_one_global_tool_slot','rejected_skill_confirmation_performs_no_leaf_io','cancelling_a_waiting_skill_performs_no_leaf_io')
+    $scope = @($contracts | Where-Object Name -eq 'skill-scope-contract')
+    $scopeCases = @($scope[0].RequiredTests)
+    $addedScopeCases = @('guidance_modes_execute_identical_explicit_skills_without_provider_calls')
+    $requiredScopeCases = @('invalid_last_invocation_prevents_every_leaf_dispatch','skill_inherits_original_snapshot_and_budget','skill_cannot_refill_the_parent_tool_budget','skill_confirmation_resumes_the_original_child_once','effectful_skill_confirmation_resumes_the_original_child_once','rejected_effectful_skill_confirmation_performs_no_leaf_io','skill_executes_with_one_global_tool_slot','rejected_skill_confirmation_performs_no_leaf_io','cancelling_a_waiting_skill_performs_no_leaf_io') + $addedScopeCases
     if (($contracts.Name | Sort-Object -Unique).Count -ne $contracts.Count -or
         @(@('skill-scope-contract','microduck-health-contract','microduck-action-recovery-contract','explicit-skill-cli-contract') | Where-Object { $contracts.Name -notcontains $_ }).Count -or
         @($requiredScopeCases | Where-Object { $scopeCases -notcontains $_ }).Count) {
@@ -57,7 +59,8 @@ try {
     $renewal = @($contracts | Where-Object Name -eq 'microduck-lease-renewal-contract')
     $requiredRenewal = @('microduck_agent::tests::renewal_preserves_lease_identity_sequence_and_stop_revocation','microduck_agent::tests::renewal_invalid_input_sends_nothing_and_refusal_preserves_original_lease','microduck_agent::tests::invalid_renewal_response_revokes_control_without_retry','microduck_agent::tests::lost_and_cancelled_renewal_discard_authority_without_resending','microduck_agent::tests::cancelled_action_closes_connection_and_cannot_be_replayed')
     $recovery = @($contracts | Where-Object Name -eq 'microduck-action-recovery-contract')
-    $requiredRecovery = @('motion_owner_contract::facade_stop_on_authenticated_owner_uses_original_lease_and_durable_action','motion_owner_contract::facade_same_thread_without_host_binding_does_not_grant_cross_run_ownership','motion_owner_contract::facade_bound_operator_cannot_stop_another_thread','motion_owner_contract::facade_lost_stop_ack_keeps_separate_recovery_record_and_zero_replay_io')
+    $addedRecoveryCases = @('motion_owner_contract::facade_lost_stop_ack_original_replay_schedule_keeps_zero_replay_io')
+    $requiredRecovery = @('motion_owner_contract::facade_stop_on_authenticated_owner_uses_original_lease_and_durable_action','motion_owner_contract::facade_same_thread_without_host_binding_does_not_grant_cross_run_ownership','motion_owner_contract::facade_bound_operator_cannot_stop_another_thread','motion_owner_contract::facade_lost_stop_ack_keeps_separate_recovery_record_and_zero_replay_io') + $addedRecoveryCases
     if ($motion.Count -ne 1 -or $motion[0].Package -ne 'claw-tools' -or $motion[0].Stage -ne 'hardware' -or
         $motion[0].SectionKind -ne 'unittests src/lib.rs' -or $motion[0].SectionBin -ne 'claw_tools' -or
         $motion[0].Command -notcontains 'robot' -or $motion[0].Command -notcontains '--lib' -or
@@ -99,12 +102,14 @@ try {
     $skills = @(Get-RuntimeContractDefinitions -Group skills | Where-Object Package -eq 'claw-runtime')
     $directTool = @($contracts | Where-Object Name -eq 'direct-tool-request-contract')
     $governanceToolCases = @('profile_apply_rolls_back_failure_and_replays_after_restart','profile_apply_dropped_waiter_finishes_original_projection','profile_apply_rechecks_durable_state_before_updating_the_projection','model_apply_process_kill_reconciles_original_receipt','model_apply_rejects_unreviewed_legacy_and_changed_candidates')
+    $toolMediaCases = @('tool_image_keeps_call_identity_through_provider_ack_and_restart_without_recapture')
     $profileUnitCases = @('session::review::tests::managed_governance_review_preserves_state_and_settles_real_ledger','session::review::tests::managed_profile_apply_process_kill_keeps_pair_atomic')
     if (@($profileUnitCases | Where-Object { $failureCases -notcontains $_ }).Count) {
         throw 'Tool profile application requires original governance receipts and real commit-boundary process kills'
     }
     $requiredToolCases = @('explicit_tool_uses_zero_provider_calls_and_original_owner','explicit_tool_replay_and_ack_do_not_repeat_io','explicit_tool_changed_payload_conflicts_after_ack','explicit_tool_media_digest_rejects_changed_arguments','explicit_tool_confirmation_resumes_original_child_once','explicit_tool_rejection_performs_no_leaf_io','explicit_tool_missing_context_never_falls_back_to_provider','explicit_tool_shutdown_retains_real_work_until_settlement','external_safety_declaration_cannot_enter_stop_admission','stop_admission_exhaustion_does_not_release_live_worker','embedded_single_slot_rejects_burst_before_claim_and_releases_after_ack','pending_ack_does_not_hold_single_execution_slot_or_repeat_tool','explicit_tool_cancel_registers_without_inventing_recovery_or_retiring_live_work','missing_graph_confirmation_is_durable_recovery_without_dispatch','legacy_graph_cancel_cannot_cancel_a_facade_owned_live_task')
     $requiredToolCases += $governanceToolCases
+    $requiredToolCases += $toolMediaCases
     $requiredToolCases += @('chat_admission_rejections_do_not_create_durable_requests')
     $requiredToolCases += @('accepted_failed_chat_input_survives_restarts_without_reexecution','failed_chat_input_readback_checks_media_owner_integrity_and_encoded_limit')
     if ($IsWindows) { $requiredToolCases = @($requiredToolCases | Where-Object { $_ -ne 'stop_admission_exhaustion_does_not_release_live_worker' }) }
@@ -266,6 +271,16 @@ try {
         throw 'Stored image references must retain the encoded-payload budget regression'
     }
     $requiredMediaCases = @('media::tests::user_image_is_saved_once_and_checkpoint_and_history_reuse_owned_references','media::tests::collection_reclaims_unreferenced_publication_files_and_keeps_recovery_evidence','agent::tests::durable_user_media_is_not_reserved_twice')
+    $mediaLifecycleCases = @(
+        'session::retention::tests::managed_retention_releases_media_payload_references_before_graph_purge',
+        'media::tests::independent_review_media_quota_rejects_then_recovers_after_gc',
+        'media::tests::independent_review_orphan_cursor_rechecks_new_protection_and_missing_files',
+        'media::tests::independent_review_orphan_cursor_survives_recreated_directory',
+        'media::tests::independent_review_raw_media_page_advances_through_sparse_and_invalid_prefix',
+        'session::retention::tests::independent_review_retention_preserves_unacknowledged_media_request',
+        'session::retention::tests::independent_review_retention_compaction_rolls_back_before_graph_purge'
+    )
+    $requiredMediaCases += $mediaLifecycleCases
     if ($durableMedia.Count -ne 1 -or @($requiredMediaCases | Where-Object { $durableMedia[0].RequiredTests -notcontains $_ }).Count) {
         throw 'Durable user images must remain a required executable regression'
     }
@@ -365,15 +380,17 @@ try {
         @($completionRuntimeCases | Where-Object { $failureUnit[0].RequiredTests -notcontains $_ }).Count) {
         throw 'Provider completion must require actual adapter and durable runtime cases'
     }
-    foreach ($definition in (@($failureUnit[0], $completionProvider[0], $providerErrorApi[0], $durableMedia[0], $storage[0], $directTool[0]) + $modelSocket)) {
+    foreach ($definition in (@($failureUnit[0], $completionProvider[0], $providerErrorApi[0], $durableMedia[0], $storage[0], $directTool[0], $scope[0], $recovery[0]) + $modelSocket)) {
         $expected = @($definition.RequiredTests)
         $added = switch ($definition.Name) {
             'provider-completion-contract' { $completionProviderCases }
             'provider-error-api-contract' { $providerErrorApiCases }
-            'durable-media-contract' { $requestBudgetCases }
+            'durable-media-contract' { $requestBudgetCases + $mediaLifecycleCases }
             'storage-accumulation-contract' { $addedStorageCases }
             'model-socket-admission-contract' { $requiredModelSocket }
-            'direct-tool-request-contract' { $governanceToolCases }
+            'direct-tool-request-contract' { $governanceToolCases + $toolMediaCases }
+            'skill-scope-contract' { $addedScopeCases }
+            'microduck-action-recovery-contract' { $addedRecoveryCases }
             default { $completionRuntimeCases + $profileUnitCases }
         }
         $completionLog = Join-Path $fixtureRoot ($definition.Name + '-required.log')
@@ -406,7 +423,7 @@ try {
         ((@($providerMedia[0].RequiredTests) + @($completionProvider[0].RequiredTests) | Sort-Object -Unique) -join ',')) {
         throw 'Compatible provider completion and media cases must share one execution'
     }
-    $missingCaseCount = $completionRuntimeCases.Count + $completionProviderCases.Count + $providerErrorApiCases.Count + $requestBudgetCases.Count + $addedStorageCases.Count + $modelSocket.Count * $requiredModelSocket.Count + $governanceToolCases.Count + $profileUnitCases.Count
+    $missingCaseCount = $completionRuntimeCases.Count + $completionProviderCases.Count + $providerErrorApiCases.Count + $requestBudgetCases.Count + $mediaLifecycleCases.Count + $addedStorageCases.Count + $modelSocket.Count * $requiredModelSocket.Count + $governanceToolCases.Count + $toolMediaCases.Count + $profileUnitCases.Count + $addedScopeCases.Count + $addedRecoveryCases.Count
     Write-Output "Completion and storage parser self-checks passed; $missingCaseCount missing-case negatives; product tests=0."
 
     $walWriteCases = @(

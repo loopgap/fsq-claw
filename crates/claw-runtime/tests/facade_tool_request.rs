@@ -1,4 +1,4 @@
-//! Manual tools use the original durable request lifecycle, without a provider loop.
+//! Tool requests and image results retain the original durable request lifecycle.
 
 use async_trait::async_trait;
 use claw_api::{
@@ -23,6 +23,164 @@ const TOOL: &str = "explicit_probe";
 const SETTLE: Duration = Duration::from_secs(5);
 const INPUT_PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2uoAAAAASUVORK5CYII=";
+
+const IMAGE_TOOL: &str = "persistent_image_capture";
+const IMAGE_CALL: &str = "original-image-call";
+
+struct RecordedImageTool {
+    data: Arc<Vec<u8>>,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Tool for RecordedImageTool {
+    fn name(&self) -> &str {
+        IMAGE_TOOL
+    }
+    fn description(&self) -> &str {
+        "Capture one bounded test observation"
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object","additionalProperties":false})
+    }
+    fn semantics(&self) -> ToolSemantics {
+        ToolSemantics {
+            read_only: true,
+            idempotent: false,
+            external_side_effect: false,
+            ..Default::default()
+        }
+    }
+    fn recovery_capabilities_for(&self, _: &Value) -> ToolRecoveryCapabilities {
+        ToolRecoveryCapabilities {
+            local_work: ToolLocalWorkLifetime::FutureOwnsWork,
+            completion: ToolCompletionEvidence::ExecutionFinished,
+            ..Default::default()
+        }
+    }
+    async fn execute(&self, _: Value) -> claw_api::Result<String> {
+        Err(ClawError::Tool("structured image output required".into()))
+    }
+    async fn execute_output(&self, _: Value) -> claw_api::Result<ToolOutput> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutput {
+            is_error: false,
+            content: vec![
+                ToolContent::Text {
+                    text: "captured original frame".into(),
+                },
+                ToolContent::Binary {
+                    mime_type: "image/png".into(),
+                    data: self.data.as_ref().clone(),
+                },
+            ],
+        })
+    }
+}
+
+struct ToolImageProvider {
+    data: Arc<Vec<u8>>,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Provider for ToolImageProvider {
+    fn name(&self) -> &'static str {
+        "tool-image-lifecycle"
+    }
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::openai_chat_completions()
+    }
+    fn supports_bounded_io(&self) -> bool {
+        true
+    }
+    async fn is_available(&self) -> bool {
+        true
+    }
+    async fn warmup(&self) -> claw_api::Result<()> {
+        Ok(())
+    }
+    async fn models(&self) -> claw_api::Result<Vec<String>> {
+        Ok(vec![self.name().into()])
+    }
+    async fn chat(&self, request: &ChatRequest) -> claw_api::Result<Response> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            request.input_parts.is_none(),
+            "tool media is not user input"
+        );
+        if call == 0 {
+            return Ok(Response {
+                content: None,
+                tool_calls: Some(vec![claw_api::ToolCall {
+                    id: IMAGE_CALL.into(),
+                    function: FunctionCall {
+                        name: IMAGE_TOOL.into(),
+                        arguments: "{}".into(),
+                    },
+                }]),
+                finish_reason: Some("tool_calls".into()),
+                usage: None,
+            });
+        }
+        assert!(call <= 2, "replay must not call the provider");
+        let index = request
+            .messages
+            .iter()
+            .position(|message| message.tool_call_id.as_deref() == Some(IMAGE_CALL))
+            .expect("the original tool result must reach the provider");
+        let message = &request.messages[index];
+        assert_eq!(message.role, claw_api::Role::Tool);
+        let predecessor = index.checked_sub(1).map(|index| &request.messages[index]);
+        assert!(
+            predecessor.is_some_and(|message| {
+                message.role == claw_api::Role::Assistant
+                    && message.tool_calls.as_ref().is_some_and(|calls| {
+                        calls
+                            .iter()
+                            .any(|call| call.id == IMAGE_CALL && call.function.name == IMAGE_TOOL)
+                    })
+            }),
+            "the Assistant/Tool group must keep its call association"
+        );
+        let claw_api::MessageContent::Tool(output) = &message.content else {
+            panic!("the provider lost structured tool content");
+        };
+        assert!(!output.is_error);
+        assert!(matches!(output.content.as_slice(),
+            [ToolContent::Text { text }, ToolContent::Binary { mime_type, data }]
+                if text == "captured original frame"
+                    && mime_type == "image/png" && data == self.data.as_ref()));
+        let projected = claw_api::ProviderMessage::project(&request.messages, None)?;
+        assert!(!projected[index].tool_is_error());
+        assert!(matches!(projected[index].tool_parts()?.as_slice(),
+            [ContentPart::Text { text }, ContentPart::ImageBase64 { media_type, data, detail }]
+                if text == "captured original frame" && media_type == "image/png"
+                    && data == &claw_api::media::encode_image_base64(&self.data)
+                    && *detail == Some(claw_api::ImageDetail::Low)));
+        assert!(
+            request.messages.iter().all(|message| {
+                !matches!(&message.content, claw_api::MessageContent::User { parts, .. }
+                if parts.iter().any(|part| !matches!(part, ContentPart::Text { .. })))
+            }),
+            "tool observations must not be appended to a user message"
+        );
+        Ok(Response {
+            content: Some("observed original frame".into()),
+            tool_calls: None,
+            finish_reason: Some("stop".into()),
+            usage: None,
+        })
+    }
+    async fn stream_chat(
+        &self,
+        _: &ChatRequest,
+    ) -> claw_api::Result<
+        Box<dyn futures::Stream<Item = claw_api::Result<StreamChunk>> + Send + Unpin>,
+    > {
+        Err(ClawError::Provider("non-streaming fixture".into()))
+    }
+}
 
 #[derive(Default)]
 struct NoProvider(AtomicUsize, bool);
@@ -197,7 +355,7 @@ fn config(root: &std::path::Path) -> Config {
 async fn open(
     config: &Config,
     tools: Vec<Arc<dyn Tool>>,
-    provider: Arc<NoProvider>,
+    provider: Arc<dyn Provider>,
 ) -> (Arc<RuntimeServices>, Arc<RuntimeFacade>) {
     open_profile(config, tools, provider, RuntimeProfile::PcAgent).await
 }
@@ -205,7 +363,7 @@ async fn open(
 async fn open_profile(
     config: &Config,
     tools: Vec<Arc<dyn Tool>>,
-    provider: Arc<NoProvider>,
+    provider: Arc<dyn Provider>,
     profile: RuntimeProfile,
 ) -> (Arc<RuntimeServices>, Arc<RuntimeFacade>) {
     let services = Arc::new(
@@ -1235,6 +1393,182 @@ async fn explicit_tool_changed_payload_conflicts_after_ack() {
     assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
     assert_eq!(provider.0.load(Ordering::SeqCst), 0);
     facade.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tool_image_keeps_call_identity_through_provider_ack_and_restart_without_recapture() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.agent.context_window = 16_384;
+    config.agent.max_tokens = 512;
+    let mut image =
+        claw_api::media::decode_image_base64("image/png", INPUT_PNG, 256 * 1024).unwrap();
+    // The original PNG plus bounded padding exercises managed file storage.
+    image.resize(80 * 1024, 0);
+    let image = Arc::new(image);
+    let tool = Arc::new(RecordedImageTool {
+        data: image.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let provider = Arc::new(ToolImageProvider {
+        data: image.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let mut original = request(&facade, &services, "tool-image-lifecycle").await;
+    original.user_message = "Capture one frame and inspect its tool result".into();
+    let accepted = facade.start(original.clone()).await.unwrap();
+    let terminal = wait_state(
+        &facade,
+        &accepted.run_id,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    assert!(terminal.messages.iter().any(|message| {
+        message.role == claw_api::Role::Assistant
+            && message.content.text_projection() == "observed original frame"
+    }));
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+    let saved_reference = |messages: &[claw_api::Message]| {
+        let message = messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some(IMAGE_CALL))
+            .expect("history must retain the original tool result");
+        assert_eq!(message.role, claw_api::Role::Tool);
+        let claw_api::MessageContent::Tool(output) = &message.content else {
+            panic!("durable tool history lost structured output");
+        };
+        assert!(!output.is_error);
+        let [ToolContent::Text { text }, ToolContent::Media { reference }] =
+            output.content.as_slice()
+        else {
+            panic!("durable history must contain a media reference, not image bytes");
+        };
+        assert_eq!(text, "captured original frame");
+        assert_eq!(reference.mime_type, "image/png");
+        assert_eq!(reference.length, image.len() as u64);
+        assert!(serde_json::to_vec(messages).unwrap().len() < 16 * 1024);
+        reference.clone()
+    };
+    let history = services
+        .session_manager()
+        .get(&original.thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let reference = saved_reference(&history.messages);
+    let (_, action) = read_graph(
+        &config,
+        &format!("agent:{}:tool:{IMAGE_CALL}", accepted.trace_id),
+    )
+    .await;
+    assert_eq!(action.phase, claw_runtime::ToolActionPhase::Committed);
+    assert_eq!(action.action_id, IMAGE_CALL);
+    assert_eq!(action.tool_name, IMAGE_TOOL);
+    assert!(
+        matches!(action.output.as_ref().map(|output| output.content.as_slice()),
+        Some([ToolContent::Text { .. }, ToolContent::Media { reference: stored }])
+            if stored == &reference)
+    );
+    let media_file = config
+        .workspace
+        .memory_dir
+        .join("media")
+        .join(format!("{}.bin", reference.id));
+    assert_eq!(std::fs::read(&media_file).unwrap(), *image);
+    facade.acknowledge(&accepted.run_id).await.unwrap();
+    wait_state(&facade, &accepted.run_id, RunLifecycleState::Completed).await;
+    let replay = facade.start(original.clone()).await.unwrap();
+    assert!(replay.replay);
+    assert_eq!(replay.run_id, accepted.run_id);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+    facade.shutdown().await.unwrap();
+    drop(facade);
+    services.shutdown().await.unwrap();
+    drop(services);
+
+    let (services, reopened) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let replay = reopened.start(original.clone()).await.unwrap();
+    assert!(replay.replay);
+    assert_eq!(replay.run_id, accepted.run_id);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+    let history = services
+        .session_manager()
+        .get(&original.thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_reference(&history.messages), reference);
+    assert_eq!(std::fs::read(&media_file).unwrap(), *image);
+
+    // Inject file loss/damage only after a real tool result was committed,
+    // acknowledged, and reopened. No handcrafted history or MediaRef is used.
+    for (case, code) in [("missing", "io"), ("corrupt", "serialization")] {
+        if case == "missing" {
+            std::fs::remove_file(&media_file).unwrap();
+        } else {
+            let mut damaged = image.as_ref().clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            std::fs::write(&media_file, damaged).unwrap();
+        }
+        let mut rejected = original.clone();
+        rejected.request_id = format!("tool-image-{case}-after-restart");
+        rejected.user_message = "Inspect the saved observation without recapturing".into();
+        let rejected_run = reopened.start(rejected.clone()).await.unwrap();
+        let failed = wait_state(&reopened, &rejected_run.run_id, RunLifecycleState::Failed).await;
+        std::fs::write(&media_file, image.as_ref()).unwrap();
+        assert_eq!(
+            failed.error.as_ref().unwrap().code,
+            code,
+            "{case}: {failed:?}"
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "{case}");
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 1, "{case}");
+        let stored = services
+            .session_manager()
+            .get_request_by_run("runtime", &rejected_run.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let usage = stored.budget.unwrap().usage;
+        assert_eq!(usage.provider_calls, 0, "{case}");
+        assert_eq!(usage.tool_calls, 0, "{case}");
+        let replay = reopened.start(rejected).await.unwrap();
+        assert!(
+            replay.replay,
+            "{case}: restored files do not rerun a failed request"
+        );
+        assert_eq!(replay.run_id, rejected_run.run_id);
+        wait_state(&reopened, &replay.run_id, RunLifecycleState::Failed).await;
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "{case}");
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 1, "{case}");
+    }
+
+    let mut follow_up = original;
+    follow_up.request_id = "tool-image-after-restart".into();
+    follow_up.user_message = "Describe the saved observation without capturing again".into();
+    let later = reopened.start(follow_up).await.unwrap();
+    wait_state(
+        &reopened,
+        &later.run_id,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+    reopened.acknowledge(&later.run_id).await.unwrap();
+    let history = services
+        .session_manager()
+        .get(&replay.thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_reference(&history.messages), reference);
+    reopened.shutdown().await.unwrap();
+    services.shutdown().await.unwrap();
 }
 
 #[tokio::test]
