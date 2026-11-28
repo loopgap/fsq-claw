@@ -84,8 +84,14 @@ Write-Output "PASS offline audit uses the pinned image database only in the cont
 Import-TestedFunction (Join-Path $repoRoot "scripts/quality-check.ps1") "Invoke-ContainerizedQualityRun"
 Import-Module (Join-Path $repoRoot 'scripts/quality-contracts.psm1') -Force
 $dockerFixture = "$fixture-docker.ps1"
+$dockerCacheRoot = Join-Path $fixture 'container-cache'
 try {
     [IO.File]::WriteAllText($dockerFixture, @'
+if ($args[0] -eq "volume") {
+    $global:LASTEXITCODE = $global:nativeProbeExit
+    $global:nativeProbeLines
+    return
+}
 if ($args[0] -eq "run") { $global:capturedDockerArgs = @($args) }
 $global:LASTEXITCODE = 0
 '@)
@@ -93,6 +99,7 @@ $global:LASTEXITCODE = 0
     function script:Initialize-ContainerCargoTargetMount {}
     function script:Initialize-VerificationCache {}
     function script:Assert-VerificationCacheBudget { 0 }
+    function script:Resolve-VerificationCacheRoot { $dockerCacheRoot }
     $Stage = "gui"
     $LogTailLines = ""
     $InventoryUntrackedFileLimit = ""
@@ -111,9 +118,34 @@ $global:LASTEXITCODE = 0
     foreach ($mount in @("${expectedCache}:/verify-cache:ro", "${expectedCache}/cargo:/cargo", "${expectedCache}/target:/target", 'CLAW_VERIFY_CACHE_ROOT=/verify-cache')) {
         if ($capturedDockerArgs -cnotcontains $mount) { throw "External cache mount contract drifted: $mount" }
     }
+    [IO.Directory]::CreateDirectory($dockerCacheRoot) | Out-Null
+    $repositoryOwner = ConvertTo-VerificationOwnerPath $repoRoot
+    $cacheOwner = ConvertTo-VerificationOwnerPath $dockerCacheRoot
+    [IO.File]::WriteAllText((Join-Path $dockerCacheRoot '.fsq-claw-verification-cache-volume'), "fsq-claw-verification-volume-v1`n$repositoryOwner`n$cacheOwner`nfixture-native-cache`n")
+    $global:nativeProbeExit = 0
+    $global:nativeProbeLines = @('local', '1', $repositoryOwner, $cacheOwner)
+    if ((Invoke-ContainerizedQualityRun 'fixture-image') -ne 0) { throw 'Native container wrapper failed' }
+    foreach ($mount in @('type=volume,source=fixture-native-cache,target=/verify-cache,readonly,volume-nocopy',
+                         'type=volume,source=fixture-native-cache,target=/cargo,volume-subpath=cargo,volume-nocopy',
+                         'type=volume,source=fixture-native-cache,target=/target,volume-subpath=target,volume-nocopy',
+                         'CLAW_VERIFY_CACHE_CONTROL=/verify-cache-control')) {
+        if ($capturedDockerArgs -cnotcontains $mount) { throw "Native L1 mount contract drifted: $mount" }
+    }
+    Remove-Variable capturedDockerArgs -Scope Global
+    $global:nativeProbeExit = 1
+    $failure = $null
+    try { Invoke-ContainerizedQualityRun 'fixture-image' | Out-Null } catch { $failure = $_.Exception.Message }
+    if ($null -eq $failure -or $failure -notmatch 'missing or has a different owner' -or
+        (Get-Variable capturedDockerArgs -Scope Global -ErrorAction SilentlyContinue)) { throw 'L1 started a container after native cache inspection failed' }
     Write-Output "PASS GUI output mounts preserve read-only source and isolated Linux dependencies"
 } finally {
-    Remove-Item Function:Get-Command, Function:Initialize-ContainerCargoTargetMount, Function:Initialize-VerificationCache, Function:Assert-VerificationCacheBudget -ErrorAction SilentlyContinue
-    Remove-Variable capturedDockerArgs -Scope Global -ErrorAction SilentlyContinue
+    Remove-Item Function:Get-Command, Function:Initialize-ContainerCargoTargetMount, Function:Initialize-VerificationCache, Function:Assert-VerificationCacheBudget, Function:Resolve-VerificationCacheRoot -ErrorAction SilentlyContinue
+    Remove-Variable capturedDockerArgs, nativeProbeExit, nativeProbeLines -Scope Global -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $dockerFixture) { Remove-Item -LiteralPath $dockerFixture }
+    if (Test-Path -LiteralPath $fixture) {
+        $temporaryRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot '.tmp')).TrimEnd([char[]]@('\', '/'))
+        if (-not [IO.Path]::GetFullPath($fixture).StartsWith($temporaryRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
+            (Get-Item -LiteralPath $fixture -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe container fixture cleanup' }
+        Remove-Item -LiteralPath $fixture -Recurse -Force
+    }
 }

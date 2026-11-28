@@ -1540,7 +1540,6 @@ function Invoke-ContainerizedQualityRun {
     # bind mount 的宿主源目录在 docker run 时就已物化，必须先持有合法标记。
     $cacheRoot = Resolve-VerificationCacheRoot -RepositoryRoot $repoRoot
     $null = Initialize-VerificationCache -RepositoryRoot $repoRoot -CacheRoot $cacheRoot
-    $cacheRootUnix = $cacheRoot.Replace("\", "/")
     $null = Assert-VerificationCacheBudget -CacheRoot $cacheRoot
     foreach ($relative in @(".tmp", ".sisyphus/evidence", ".tmp/container-gui/node_modules",
             ".tmp/container-gui/dist", ".tmp/container-gui/gen")) {
@@ -1549,7 +1548,10 @@ function Invoke-ContainerizedQualityRun {
             New-Item -ItemType Directory -Force -Path $mountSource | Out-Null
         }
     }
-    Initialize-ContainerCargoTargetMount -RepositoryRoot $repoRoot -CacheRoot $cacheRoot
+    if (-not (Get-VerificationCacheVolume -RepositoryRoot $repoRoot -CacheRoot $cacheRoot)) {
+        Initialize-ContainerCargoTargetMount -RepositoryRoot $repoRoot -CacheRoot $cacheRoot
+    }
+    $cacheMounts = Get-VerificationCacheMounts -RepositoryRoot $repoRoot -CacheRoot $cacheRoot -DockerCommand $dockerCommand.Source
 
     $dockerArgs = [System.Collections.Generic.List[string]]::new()
     # -w /repo：镜像没有设定 WORKDIR，容器进程默认从 / 启动；脚本主体的
@@ -1560,13 +1562,11 @@ function Invoke-ContainerizedQualityRun {
         "-v", "${repoRootUnix}:/repo:ro",
         "-v", "${repoRootUnix}/.tmp:/repo/.tmp",
         "-v", "${repoRootUnix}/.sisyphus/evidence:/repo/.sisyphus/evidence",
-        "-v", "${cacheRootUnix}:/verify-cache:ro",
-        "-v", "${cacheRootUnix}/cargo:/cargo",
-        "-v", "${cacheRootUnix}/target:/target",
         "-v", "${repoRootUnix}/.tmp/container-gui/node_modules:/repo/crates/claw-gui/node_modules",
         "-v", "${repoRootUnix}/.tmp/container-gui/dist:/repo/crates/claw-gui/dist",
         "-v", "${repoRootUnix}/.tmp/container-gui/gen:/repo/crates/claw-gui/src-tauri/gen"
     ))
+    $dockerArgs.AddRange([string[]]$cacheMounts)
     $dockerArgs.AddRange([string[]]@(
         "-e", "LANG=C.UTF-8",
         "-e", "TZ=UTC",

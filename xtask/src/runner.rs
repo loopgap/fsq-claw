@@ -413,6 +413,7 @@ impl Runner for ContainerRunner {
         prepare_verification_cache(&repo_root, &cache_root)?;
         prepare_mount_sources(&repo_root, &cache_root)?;
         assert_verification_cache_budget(&cache_root)?;
+        let native_volume = verification_cache_volume(&repo_root, &cache_root)?;
 
         let mut docker = CommandSpec::new("docker")
             .arg("run")
@@ -422,10 +423,46 @@ impl Runner for ContainerRunner {
             .arg("-w")
             .arg("/repo");
         for (source, target, mode) in CONTAINER_MOUNTS {
+            if native_volume.is_some() && source.starts_with("@cache") {
+                continue;
+            }
             let host_side = mount_source(&repo_root, &cache_root, source)
                 .to_string_lossy()
                 .replace('\\', "/");
             docker = docker.arg("-v").arg(format!("{host_side}:{target}:{mode}"));
+        }
+        if let Some(volume) = &native_volume {
+            let format = "{{printf \"%s\\n%s\\n%s\\n%s\\n\" .Driver (index .Labels \"io.fsq.claw.verify-cache.schema\") (index .Labels \"io.fsq.claw.verify-cache.repository\") (index .Labels \"io.fsq.claw.verify-cache.root\")}}";
+            let probe = self.system.run(
+                &CommandSpec::new("docker").args(["volume", "inspect", "--format", format, volume]),
+            )?;
+            let expected = format!(
+                "local\n1\n{}\n{}",
+                owner_path(&repo_root)?,
+                owner_path(&cache_root)?
+            );
+            if probe.exit_code != Some(0) || probe.stdout.trim_end_matches(['\r', '\n']) != expected
+            {
+                return Err(cache_error("原生缓存卷不存在或所有权不符"));
+            }
+            for mount in [
+                format!("type=volume,source={volume},target=/verify-cache,readonly,volume-nocopy"),
+                format!(
+                    "type=volume,source={volume},target=/cargo,volume-subpath=cargo,volume-nocopy"
+                ),
+                format!(
+                    "type=volume,source={volume},target=/target,volume-subpath=target,volume-nocopy"
+                ),
+            ] {
+                docker = docker.arg("--mount").arg(mount);
+            }
+            docker = docker
+                .arg("-v")
+                .arg(format!(
+                    "{}:/verify-cache-control:ro",
+                    cache_root.to_string_lossy().replace('\\', "/")
+                ))
+                .args(["-e", "CLAW_VERIFY_CACHE_CONTROL=/verify-cache-control"]);
         }
         docker = docker
             .arg("-e")
@@ -461,10 +498,21 @@ impl Runner for ContainerRunner {
                 .arg("HOME=/tmp");
         }
 
-        docker = docker
-            .arg(&self.image)
-            .arg(&spec.program)
-            .args(spec.args.iter().cloned());
+        docker = docker.arg(&self.image);
+        if native_volume.is_some() {
+            docker = docker.args([
+                "python3",
+                "-B",
+                "/repo/scripts/verification-cache.py",
+                "run",
+                "--control",
+                "/verify-cache-control",
+                "--native",
+                "/verify-cache",
+                "--",
+            ]);
+        }
+        docker = docker.arg(&spec.program).args(spec.args.iter().cloned());
         let host_spec = CommandSpec {
             program: docker.program,
             args: docker.args,
@@ -488,8 +536,9 @@ fn mount_source(repo_root: &Path, cache_root: &Path, source: &str) -> PathBuf {
 }
 
 fn prepare_mount_sources(repo_root: &Path, cache_root: &Path) -> Result<(), RunError> {
+    let native = verification_cache_volume(repo_root, cache_root)?.is_some();
     for (source, _, _) in CONTAINER_MOUNTS {
-        if source.is_empty() {
+        if source.is_empty() || (native && source.starts_with("@cache")) {
             continue;
         }
         let path = mount_source(repo_root, cache_root, source);
@@ -576,6 +625,21 @@ fn verification_cache_root(
 }
 
 fn prepare_verification_cache(repo_root: &Path, cache_root: &Path) -> Result<(), RunError> {
+    if cache_root
+        .join(".fsq-claw-verification-cache-migrating")
+        .exists()
+    {
+        return Err(cache_error("验证缓存迁移未完成，先续接原迁移"));
+    }
+    if cache_root
+        .join(".fsq-claw-verification-cache-migration.jsonl")
+        .exists()
+        && !cache_root
+            .join(".fsq-claw-verification-cache-volume")
+            .exists()
+    {
+        return Err(cache_error("原生缓存登记缺失，不启动空的 bind 缓存"));
+    }
     for legacy in ["container-cargo", "container-target"] {
         if repo_root.join(".tmp").join(legacy).exists() {
             return Err(cache_error(format!(
@@ -621,6 +685,42 @@ fn prepare_verification_cache(repo_root: &Path, cache_root: &Path) -> Result<(),
         Err(error) => return Err(cache_error(error.to_string())),
     }
     Ok(())
+}
+
+fn verification_cache_volume(
+    repo_root: &Path,
+    cache_root: &Path,
+) -> Result<Option<String>, RunError> {
+    let marker = cache_root.join(".fsq-claw-verification-cache-volume");
+    let metadata = match std::fs::symlink_metadata(&marker) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(cache_error(error.to_string())),
+    };
+    if is_link(&metadata) || !metadata.is_file() || metadata.len() > 65536 {
+        return Err(cache_error("原生缓存登记不是普通文件"));
+    }
+    let body = std::fs::read_to_string(marker).map_err(|error| cache_error(error.to_string()))?;
+    let lines: Vec<_> = body.lines().collect();
+    if lines.len() != 4
+        || lines[0] != "fsq-claw-verification-volume-v1"
+        || lines[1] != owner_path(repo_root)?
+        || lines[2] != owner_path(cache_root)?
+        || lines[3].is_empty()
+        || lines[3].len() > 128
+        || !lines[3].starts_with(|value: char| value.is_ascii_lowercase() || value.is_ascii_digit())
+        || !lines[3].bytes().all(|value| {
+            value.is_ascii_lowercase() || value.is_ascii_digit() || b"_.-".contains(&value)
+        })
+    {
+        return Err(cache_error("原生缓存登记与仓库、路径或卷名不符"));
+    }
+    for part in ["cargo", "target"] {
+        if cache_root.join(part).exists() {
+            return Err(cache_error("原生缓存登记后仍有旧数据"));
+        }
+    }
+    Ok(Some(lines[3].to_string()))
 }
 
 fn assert_verification_cache_budget(cache_root: &Path) -> Result<(), RunError> {
@@ -1049,6 +1149,47 @@ mod tests {
         std::fs::create_dir_all(legacy).unwrap();
         assert!(prepare_verification_cache(&root, &base.join("new-cache")).is_err());
         assert!(!base.join("new-cache").exists());
+        std::fs::remove_dir(root.join(".tmp/container-target")).unwrap();
+        std::fs::write(&marker, &original).unwrap();
+        let volume_marker = cache.join(".fsq-claw-verification-cache-volume");
+        let registration = format!(
+            "fsq-claw-verification-volume-v1\n{}\n{}\nfixture-native-cache\n",
+            owner_path(&root).unwrap(),
+            owner_path(&cache).unwrap()
+        );
+        std::fs::write(&volume_marker, &registration).unwrap();
+        assert_eq!(
+            verification_cache_volume(&root, &cache).unwrap(),
+            Some("fixture-native-cache".to_string())
+        );
+        prepare_verification_cache(&root, &cache).unwrap();
+        prepare_mount_sources(&root, &cache).unwrap();
+        assert!(!cache.join("cargo").exists());
+        assert!(!cache.join("target").exists());
+        assert_eq!(std::fs::read(&marker).unwrap(), original);
+        std::fs::write(
+            &volume_marker,
+            registration.replace("fixture-native-cache", "../invalid"),
+        )
+        .unwrap();
+        assert!(verification_cache_volume(&root, &cache).is_err());
+        std::fs::write(&volume_marker, &registration).unwrap();
+        std::fs::write(cache.join(".fsq-claw-verification-cache-migrating"), "{}").unwrap();
+        assert!(prepare_verification_cache(&root, &cache).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&volume_marker).unwrap(),
+            registration
+        );
+        std::fs::remove_file(cache.join(".fsq-claw-verification-cache-migrating")).unwrap();
+        std::fs::remove_file(&volume_marker).unwrap();
+        std::fs::write(
+            cache.join(".fsq-claw-verification-cache-migration.jsonl"),
+            "",
+        )
+        .unwrap();
+        assert!(prepare_verification_cache(&root, &cache).is_err());
+        assert!(!cache.join("cargo").exists());
+        assert!(!cache.join("target").exists());
         std::fs::remove_dir_all(base).unwrap();
     }
 

@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import hashlib
+import importlib.util
 import io
 import os
 import shutil
@@ -10,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 
 class BuildCacheContracts(unittest.TestCase):
@@ -163,9 +165,170 @@ esac
                 self.assertEqual(values.get("AR_x86_64_unknown_linux_gnu"), environment["MICRODUCK_X86_64_AR"])
 
 
+class NativeVerificationCacheContracts(unittest.TestCase):
+    def setUp(self):
+        module_path = Path(__file__).resolve().parents[2] / "scripts/verification-cache.py"
+        spec = importlib.util.spec_from_file_location("verification_cache", module_path)
+        self.cache = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.cache)
+        temporary = tempfile.TemporaryDirectory(prefix="claw-native-cache-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.control, self.native = self.root / "control", self.root / "native"
+        (self.control / "cargo").mkdir(parents=True)
+        (self.control / "target").mkdir()
+        self.native.mkdir()
+        self.repository = "/fixture/repository"
+        self.owner = "fsq-claw-verification-cache-v1\n/fixture/repository\n/fixture/cache\n"
+        (self.control / self.cache.OWNER).write_text(self.owner)
+        self.source = self.control / "target/artifact"
+        self.source.write_bytes(b"cached artifact")
+        self.receipt = self.root / "receipt.json"
+
+    def migrate(self):
+        return self.cache.migrate(self.control, self.native, self.repository,
+                                  "/fixture/cache", "fixture-cache", self.receipt)
+
+    def test_migration_preserves_actual_bytes_mode_and_subsecond_time(self):
+        self.source.chmod(0o700)
+        os.utime(self.source, ns=(1700000000123456789, 1700000000123456789))
+        result = self.migrate()
+        destination = self.native / "target/artifact"
+        self.assertEqual(destination.read_bytes(), b"cached artifact")
+        self.assertEqual(destination.stat().st_mtime_ns, 1700000000123456789)
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o700)
+        self.assertFalse((self.control / "target").exists())
+        self.assertEqual(result["files"], 1)
+        self.assertEqual(result["combined_bytes"], self.cache.size(self.control, self.native))
+        self.cache.validate_native(self.control, self.native)
+
+    def test_single_copy_over_quota_preserves_the_recovery_source(self):
+        self.source.write_bytes(b"x" * 100000)
+        with mock.patch.object(self.cache, "BUDGET", 150000):
+            with self.assertRaisesRegex(ValueError, "exceeding"):
+                self.migrate()
+        self.assertEqual(self.source.read_bytes(), b"x" * 100000)
+        self.assertFalse((self.native / "target/artifact").exists())
+        self.assertFalse((self.control / self.cache.VOLUME).exists())
+
+    def test_interruption_after_copy_publication_resumes_without_recopied_data(self):
+        original = self.cache.os.replace
+
+        def interrupt(source, destination):
+            original(source, destination)
+            if Path(source).name == self.cache.TRANSFER:
+                raise OSError("interrupted after publishing the verified copy")
+
+        with mock.patch.object(self.cache.os, "replace", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.migrate()
+        self.assertTrue(self.source.exists())
+        self.assertEqual((self.native / "target/artifact").read_bytes(), self.source.read_bytes())
+        with mock.patch.object(self.cache.shutil, "copyfileobj", side_effect=AssertionError("duplicate copy")):
+            self.assertEqual(self.migrate()["files"], 1)
+        self.assertFalse((self.control / self.cache.MIGRATING).exists())
+
+    def test_journal_sync_failure_keeps_source_until_explicit_resume(self):
+        original = self.cache.os.fsync
+
+        def fail_journal(descriptor):
+            if Path(os.readlink(f"/proc/self/fd/{descriptor}")).name == self.cache.JOURNAL and os.fstat(descriptor).st_size:
+                raise OSError("journal sync failed")
+            original(descriptor)
+
+        with mock.patch.object(self.cache.os, "fsync", side_effect=fail_journal):
+            with self.assertRaisesRegex(OSError, "journal sync"):
+                self.migrate()
+        self.assertTrue(self.source.exists())
+        self.assertFalse((self.control / self.cache.VOLUME).exists())
+        self.migrate()
+        self.assertEqual(len((self.control / self.cache.JOURNAL).read_text().splitlines()), 1)
+
+    def test_registered_cache_can_recover_a_missing_final_receipt(self):
+        original = self.cache.publish
+
+        def fail_receipt(path, body):
+            if path == self.receipt:
+                raise OSError("receipt publication failed")
+            original(path, body)
+
+        with mock.patch.object(self.cache, "publish", side_effect=fail_receipt):
+            with self.assertRaisesRegex(OSError, "receipt publication"):
+                self.migrate()
+        self.assertTrue((self.control / self.cache.VOLUME).exists())
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.migrate()["files"], 1)
+        self.assertTrue(self.receipt.exists())
+
+    def test_corrupted_migrated_copy_blocks_resume_and_registration(self):
+        original = self.cache.publish
+
+        def fail_registration(path, body):
+            if path.name == self.cache.VOLUME:
+                raise OSError("registration unavailable")
+            original(path, body)
+
+        with mock.patch.object(self.cache, "publish", side_effect=fail_registration):
+            with self.assertRaises(OSError):
+                self.migrate()
+        destination = self.native / "target/artifact"
+        destination.write_bytes(b"corrupted")
+        with self.assertRaisesRegex(ValueError, "migrated file changed"):
+            self.migrate()
+        destination.unlink()
+        with self.assertRaisesRegex(ValueError, "migrated file changed or is missing"):
+            self.migrate()
+        self.assertFalse((self.control / self.cache.VOLUME).exists())
+        self.assertTrue((self.control / self.cache.MIGRATING).exists())
+
+    def test_link_rejection_occurs_before_source_retirement(self):
+        (self.control / "target/link").symlink_to(self.source)
+        with self.assertRaisesRegex(ValueError, "link or special"):
+            self.migrate()
+        self.assertTrue(self.source.exists())
+        self.assertFalse((self.control / self.cache.VOLUME).exists())
+
+    def test_cache_guard_rejects_wrong_owner_before_running_payload(self):
+        self.migrate()
+        (self.native / self.cache.OWNER).write_text("wrong owner")
+        sentinel = self.root / "must-not-execute"
+        result = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve().parents[2] / "scripts/verification-cache.py"),
+                                 "run", "--control", str(self.control), "--native", str(self.native), "--",
+                                 sys.executable, "-c", f"from pathlib import Path; Path({str(sentinel)!r}).touch()"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("[NotRun]", result.stderr)
+        self.assertFalse(sentinel.exists())
+
+    def test_cache_guard_keeps_native_child_failure_and_literal_arguments(self):
+        self.migrate()
+        sentinel = self.root / "arguments"
+        command = [sys.executable, "-c", f"from pathlib import Path; import sys; Path({str(sentinel)!r}).write_text(repr(sys.argv[1:])); sys.exit(7)",
+                   "--control", "literal-value"]
+        with mock.patch.object(sys, "argv", ["verification-cache", "run", "--control", str(self.control),
+                                            "--native", str(self.native), "--", *command]):
+            self.assertEqual(self.cache.main(), 7)
+        self.assertEqual(sentinel.read_text(), "['--control', 'literal-value']")
+
+    def test_post_payload_capacity_failure_is_not_reported_as_not_run(self):
+        self.migrate()
+        artifact = self.native / "target/new-artifact"
+        command = [sys.executable, "-c", f"from pathlib import Path; Path({str(artifact)!r}).write_bytes(b'x' * 256)"]
+        error = io.StringIO()
+        with mock.patch.object(sys, "argv", ["verification-cache", "run", "--control", str(self.control),
+                                            "--native", str(self.native), "--", *command]), \
+                mock.patch.object(self.cache, "BUDGET", self.cache.size(self.control, self.native) + 64), \
+                mock.patch.object(sys, "stderr", error):
+            self.assertEqual(self.cache.main(), 1)
+        self.assertTrue(artifact.exists())
+        self.assertIn("[Fail]", error.getvalue())
+        self.assertNotIn("[NotRun]", error.getvalue())
+
+
 if __name__ == "__main__":
     if not sys.platform.startswith("linux"):
         raise SystemExit("Microduck build cache contracts require Linux")
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(BuildCacheContracts)
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case)
+                               for case in (BuildCacheContracts, NativeVerificationCacheContracts))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() and result.testsRun > 0 and not result.skipped else 1)

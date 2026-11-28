@@ -530,6 +530,13 @@ function Initialize-VerificationCache {
     param([Parameter(Mandatory = $true)][string]$RepositoryRoot,
           [Parameter(Mandatory = $true)][string]$CacheRoot)
     $resolved = Resolve-VerificationCacheRoot -RepositoryRoot $RepositoryRoot -RequestedPath $CacheRoot
+    if (Test-Path -LiteralPath (Join-Path $resolved '.fsq-claw-verification-cache-migrating')) {
+        throw 'Verification cache migration is incomplete. Resume the registered migration before building.'
+    }
+    if ((Test-Path -LiteralPath (Join-Path $resolved '.fsq-claw-verification-cache-migration.jsonl')) -and
+        -not (Test-Path -LiteralPath (Join-Path $resolved '.fsq-claw-verification-cache-volume'))) {
+        throw 'Native cache registration is missing; do not start an empty bind cache.'
+    }
     foreach ($legacy in @('container-cargo', 'container-target')) {
         if (Test-Path -LiteralPath (Join-Path $RepositoryRoot ".tmp/$legacy")) {
             throw "Legacy verification cache still exists: .tmp/$legacy. Move the owned cache before starting a new build."
@@ -553,6 +560,7 @@ function Initialize-VerificationCache {
         try { $bytes = [Text.UTF8Encoding]::new($false).GetBytes($expected); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) }
         finally { $stream.Dispose() }
     }
+    if (Get-VerificationCacheVolume -RepositoryRoot $RepositoryRoot -CacheRoot $resolved) { return $resolved }
     foreach ($directory in @('cargo', 'target')) {
         $path = Join-Path $resolved $directory
         $null = Resolve-ExternalCargoTarget -RepositoryRoot $RepositoryRoot -RequestedPath $path
@@ -564,8 +572,71 @@ function Initialize-VerificationCache {
 function Assert-VerificationCacheBudget {
     param([Parameter(Mandatory = $true)][string]$CacheRoot)
     $bytes = Get-CargoTargetBytes -TargetPath $CacheRoot
+    if ($env:CLAW_VERIFY -eq '1' -and $env:CLAW_VERIFY_CACHE_CONTROL -and $env:CLAW_VERIFY_CACHE_ROOT -and
+        [IO.Path]::GetFullPath($CacheRoot) -ceq [IO.Path]::GetFullPath($env:CLAW_VERIFY_CACHE_ROOT)) {
+        $control = [IO.Path]::GetFullPath($env:CLAW_VERIFY_CACHE_CONTROL)
+        if ($control -ceq [IO.Path]::GetFullPath($CacheRoot)) { throw 'Native cache and control root must be distinct' }
+        $controlBytes = Get-CargoTargetBytes -TargetPath $control
+        if ($controlBytes -gt ([int64]::MaxValue - $bytes)) { throw 'Joint verification cache size overflow' }
+        $bytes += $controlBytes
+        $registration = [IO.File]::ReadAllLines((Join-Path $control '.fsq-claw-verification-cache-volume'))
+        if ($registration.Count -ne 4 -or $registration[0] -cne 'fsq-claw-verification-volume-v1' -or
+            $registration[3] -cnotmatch '^[a-z0-9][a-z0-9_.-]{0,127}$') { throw 'Invalid native cache registration' }
+        $owner = "fsq-claw-verification-cache-v1`n$($registration[1])`n$($registration[2])`n"
+        foreach ($root in @($control, $CacheRoot)) {
+            if ([IO.File]::ReadAllText((Join-Path $root '.fsq-claw-verification-cache-owner')) -cne $owner) {
+                throw 'Native cache owner differs from its control root'
+            }
+        }
+        if ((Test-Path -LiteralPath (Join-Path $control '.fsq-claw-verification-cache-migrating')) -or
+            (Test-Path -LiteralPath (Join-Path $control 'cargo')) -or
+            (Test-Path -LiteralPath (Join-Path $control 'target'))) { throw 'Native cache migration is incomplete' }
+    }
     Assert-CargoTargetBudget -Bytes $bytes -BudgetBytes (8GB)
     return $bytes
 }
 
-Export-ModuleMember -Function Add-BoundedLogRecord,Update-TestExecutionEvidence,Get-TestSectionEvidence,Get-RuntimeContractDefinitions,Get-RuntimeContractBatches,Invoke-ContractTest,Get-ContractInput,Resolve-ExternalCargoTarget,Get-CargoTargetBytes,Assert-CargoTargetBudget,Resolve-VerificationCacheRoot,ConvertTo-VerificationOwnerPath,Initialize-VerificationCache,Assert-VerificationCacheBudget
+function Get-VerificationCacheVolume {
+    param([Parameter(Mandatory = $true)][string]$RepositoryRoot,
+          [Parameter(Mandatory = $true)][string]$CacheRoot)
+    $marker = Join-Path $CacheRoot '.fsq-claw-verification-cache-volume'
+    if (-not (Test-Path -LiteralPath $marker)) { return $null }
+    $item = Get-Item -LiteralPath $marker -Force -ErrorAction Stop
+    if ($item.PSIsContainer -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint -or $item.Length -gt 64KB) {
+        throw 'Invalid native verification cache descriptor'
+    }
+    $lines = [IO.File]::ReadAllLines($marker)
+    if ($lines.Count -ne 4 -or $lines[0] -cne 'fsq-claw-verification-volume-v1' -or
+        $lines[1] -cne (ConvertTo-VerificationOwnerPath $RepositoryRoot) -or
+        $lines[2] -cne (ConvertTo-VerificationOwnerPath $CacheRoot) -or
+        $lines[3] -cnotmatch '^[a-z0-9][a-z0-9_.-]{0,127}$') {
+        throw 'Native verification cache descriptor does not match the repository/path/volume'
+    }
+    foreach ($part in @('cargo', 'target')) {
+        if (Test-Path -LiteralPath (Join-Path $CacheRoot $part)) { throw 'Legacy cache data remains after native volume registration' }
+    }
+    return $lines[3]
+}
+
+function Get-VerificationCacheMounts {
+    param([Parameter(Mandatory = $true)][string]$RepositoryRoot,
+          [Parameter(Mandatory = $true)][string]$CacheRoot,
+          [string]$DockerCommand = 'docker')
+    $volume = Get-VerificationCacheVolume -RepositoryRoot $RepositoryRoot -CacheRoot $CacheRoot
+    $hostRoot = $CacheRoot.Replace('\', '/')
+    if (-not $volume) {
+        return @('-v', "${hostRoot}:/verify-cache:ro", '-v', "${hostRoot}/cargo:/cargo", '-v', "${hostRoot}/target:/target")
+    }
+    $format = '{{printf "%s\n%s\n%s\n%s\n" .Driver (index .Labels "io.fsq.claw.verify-cache.schema") (index .Labels "io.fsq.claw.verify-cache.repository") (index .Labels "io.fsq.claw.verify-cache.root")}}'
+    $actual = @(& $DockerCommand volume inspect --format $format $volume 2>$null)
+    $expected = @('local', '1', (ConvertTo-VerificationOwnerPath $RepositoryRoot), (ConvertTo-VerificationOwnerPath $CacheRoot))
+    if ($LASTEXITCODE -ne 0 -or ($actual -join "`n").TrimEnd("`n", "`r") -cne ($expected -join "`n")) {
+        throw "Native verification volume is missing or has a different owner: $volume"
+    }
+    return @('--mount', "type=volume,source=$volume,target=/verify-cache,readonly,volume-nocopy",
+             '--mount', "type=volume,source=$volume,target=/cargo,volume-subpath=cargo,volume-nocopy",
+             '--mount', "type=volume,source=$volume,target=/target,volume-subpath=target,volume-nocopy",
+             '-v', "${hostRoot}:/verify-cache-control:ro", '-e', 'CLAW_VERIFY_CACHE_CONTROL=/verify-cache-control')
+}
+
+Export-ModuleMember -Function Add-BoundedLogRecord,Update-TestExecutionEvidence,Get-TestSectionEvidence,Get-RuntimeContractDefinitions,Get-RuntimeContractBatches,Invoke-ContractTest,Get-ContractInput,Resolve-ExternalCargoTarget,Get-CargoTargetBytes,Assert-CargoTargetBudget,Resolve-VerificationCacheRoot,ConvertTo-VerificationOwnerPath,Initialize-VerificationCache,Assert-VerificationCacheBudget,Get-VerificationCacheVolume,Get-VerificationCacheMounts

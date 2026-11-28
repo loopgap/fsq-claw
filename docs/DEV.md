@@ -305,7 +305,7 @@ root hygiene 的体积守卫只扫描以下生成/临时 scope，并同时执行
 
 managed total 上限为 8,192 MiB（8 GiB）。单项预算之和可以高于合计预算，合计仍是硬上限；这些预算只约束生成/临时状态，不是当前占用快照。logs、memory、output、audit、checkpoint、backup、recovery/quarantine 等运行时受保护状态不计入，也不由该 guard 清理。
 
-Linux 验证的 Cargo home 与 target 共用仓库外的构建缓存，默认路径为 `<仓库绝对路径>-build-cache`，可用 `CLAW_VERIFY_CACHE_ROOT` 指定另一个仓库外的绝对路径。L0、L1 与 xtask 共用该路径，保留 `.fsq-claw-verification-cache-owner` 所有权标记，拒绝链接、外来缓存和未迁移的 `.tmp/container-cargo`、`.tmp/container-target`。两类缓存合计执行 8 GiB 守卫；容器通过只读 `/verify-cache` 计量，通过 `/cargo`、`/target` 写入。GUI 依赖及输出继续隔离在 `.tmp/container-gui`。移动缓存只改变仓库计量范围，不释放磁盘空间；清理仍须核对所有权和消费者。
+Linux 验证的 Cargo home 与 target 共用仓库外的构建缓存，默认路径为 `<仓库绝对路径>-build-cache`，可用 `CLAW_VERIFY_CACHE_ROOT` 指定另一个仓库外的绝对路径。L0、L1 与 xtask 共用该路径，保留 `.fsq-claw-verification-cache-owner` 所有权标记，拒绝链接、外来缓存和未迁移的 `.tmp/container-cargo`、`.tmp/container-target`。存在 `.fsq-claw-verification-cache-volume` 时，该路径是控制根，实际缓存位于登记的 Linux 原生卷；入口先核对卷标签和两端 owner，不能重建空的旧 bind 缓存。控制根与原生卷合计执行 8 GiB 守卫；容器通过只读 `/verify-cache`、`/verify-cache-control` 计量，通过 `/cargo`、`/target` 写入。GUI 依赖及输出继续隔离在 `.tmp/container-gui`。移动缓存不证明磁盘实际释放；清理仍须核对所有权和消费者。
 
 体积守卫的安全清单：
 
@@ -402,9 +402,9 @@ pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all -StrictGitState -Carg
 
 质量门禁在确认外置 target 的路径和归属后，分别在执行命令前和全部命令结束后统计普通文件的逻辑字节，并在报告中记录两次结果和固定的 8 GiB 上限。目录内出现链接、扫描出错或超额时停止，不自动清理；即使指定了 `-CleanupCargoTarget`，容量检查失败时也保留该目录，其他情况下该选项的清理行为不变。这只是两个时点的检查，不是文件系统配额，不能阻止构建中途的峰值或其他进程并发写入；逻辑字节也不等于磁盘实际分配空间。
 
-缓存后端需先验证 Cargo 所需的时间精度；2026-11-28 的无编译探针已确认当前 Windows Docker bind 将亚秒 mtime 取整，原生 Linux 目录保留精度。稳定 compiler、SQLite 路径和 host 编译配置后仍发生同输入重编译，因此不在该后端重复大构建来验收热缓存，不通过修改时间戳、生产 sleep 或整套 clean 掩盖原因。原生卷迁移必须先登记归属、排空消费者和证明恢复路径，旧根与新卷共同遵守原 8 GiB；小文件/小目标、原契约和包等价通过后才进行性能重复，详见[当前收口设计](specs/2026-11-22-microduck-integrated-design.md#原生-linux-缓存迁移与验证效率)。
+缓存后端需先验证 Cargo 所需的时间精度；2026-11-28 的探针确认当前 Windows Docker bind 将亚秒 mtime 取整，原生 Linux 目录保留精度。稳定 compiler、SQLite 路径和 host 编译配置后仍发生同输入重编译，因此不在该后端重复大构建来验收热缓存，不通过修改时间戳、生产 sleep 或整套 clean 掩盖原因。原生卷迁移必须先登记归属、排空消费者和证明恢复路径，旧根与新卷共同遵守原 8 GiB。使用 `scripts/migrate-verification-cache.ps1 -VolumeName <明确卷名> -ReceiptPath <仓库.tmp内回执>` 进行一次迁移；中断时只续接同一归属和卷。完成登记并投入构建后，journal 是迁移时的历史凭据，不能再运行迁移命令检查已经合法更新或清理的缓存。小 Cargo 目标复用只证明该探针；产品热缓存和包等价另行验收，详见[当前收口设计](specs/2026-11-22-microduck-integrated-design.md#原生-linux-缓存迁移与验证效率)。
 
-本地构建与普通回归复用一个已登记的构建容器和共享缓存，不按子代理、用例或轮次新建容器。确需不同 cgroup 的隔离试验时，先固定容器数量和职责，跨轮复用；只读检查使用现有 Docker 或 WSL 命令，不启动诊断容器。现有环境不可用时先停止测试并核对原因，不自动创建同名替代环境。
+本地构建与普通回归复用已登记的镜像和共享缓存，兼容 selector 合批串行执行，不按子代理、用例或轮次新增镜像或缓存。常规验证使用 `--rm`，执行结束后不保留容器；确需持续运行或不同 cgroup 的隔离试验时，先固定容器数量和职责。只读检查使用现有 Docker 或 WSL 命令，不启动诊断容器。现有环境不可用时先停止测试并核对原因，不自动创建同名替代环境。
 
 启动前先用 `docker volume inspect` 核对所有命名卷已经存在及其归属；缺失时停止，不能让 `docker run --mount type=volume` 自动生成同名空卷后继续。镜像、卷和缓存分别计量，不把镜像的虚拟大小重复加到每个容器上。清理只针对已核对归属且无使用者的具体对象；卷显示 `0B` 不足以证明数据可删除，不执行全局 prune。
 

@@ -78,6 +78,12 @@ while [ "$cache_check" != / ] && [ "$cache_check" != . ]; do
     cache_check="$cache_parent"
 done
 cache_root="$(realpath -m "$cache_root")" || exit 2
+if [ -e "$cache_root/.fsq-claw-verification-cache-migrating" ] || [ -L "$cache_root/.fsq-claw-verification-cache-migrating" ]; then
+    printf '[NotRun] 验证缓存迁移未完成，先续接同一迁移\n'; exit 2
+fi
+if [ -e "$cache_root/.fsq-claw-verification-cache-migration.jsonl" ] && [ ! -e "$cache_root/.fsq-claw-verification-cache-volume" ]; then
+    printf '[NotRun] 原生缓存登记缺失，不启动空的 bind 缓存\n'; exit 2
+fi
 repo_owner="$repo_root"
 cache_owner="$cache_root"
 case "$(uname -s)" in
@@ -107,11 +113,37 @@ else
     fi
     (set -o noclobber; printf 'fsq-claw-verification-cache-v1\n%s\n%s\n' "$repo_owner" "$cache_owner" > "$cache_marker") || exit 2
 fi
+native_volume=""
+volume_marker="$cache_root/.fsq-claw-verification-cache-volume"
+if [ -e "$volume_marker" ] || [ -L "$volume_marker" ]; then
+    if [ -L "$volume_marker" ] || [ ! -f "$volume_marker" ]; then
+        printf '[NotRun] 原生缓存登记不能是链接或目录\n'; exit 2
+    fi
+    mapfile -t registration < "$volume_marker"
+    if [ "${#registration[@]}" -ne 4 ] || [ "${registration[0]}" != fsq-claw-verification-volume-v1 ] ||
+       [ "${registration[1]}" != "$repo_owner" ] || [ "${registration[2]}" != "$cache_owner" ] ||
+       [[ ! "${registration[3]}" =~ ^[a-z0-9][a-z0-9_.-]{0,127}$ ]]; then
+        printf '[NotRun] 原生缓存登记与仓库、路径或卷不符\n'; exit 2
+    fi
+    native_volume="${registration[3]}"
+    for cache_part in cargo target; do
+        if [ -e "$cache_root/$cache_part" ] || [ -L "$cache_root/$cache_part" ]; then
+            printf '[NotRun] 原生缓存登记后仍有旧数据\n'; exit 2
+        fi
+    done
+    volume_format='{{printf "%s\n%s\n%s\n%s\n" .Driver (index .Labels "io.fsq.claw.verify-cache.schema") (index .Labels "io.fsq.claw.verify-cache.repository") (index .Labels "io.fsq.claw.verify-cache.root")}}'
+    volume_identity="$(docker volume inspect --format "$volume_format" "$native_volume" 2>/dev/null)" || {
+        printf '[NotRun] 已登记的原生缓存卷不存在\n'; exit 2
+    }
+    if [ "$volume_identity" != "$(printf 'local\n1\n%s\n%s' "$repo_owner" "$cache_owner")" ]; then
+        printf '[NotRun] 原生缓存卷所有权不符\n'; exit 2
+    fi
+fi
+if [ -z "$native_volume" ]; then
 for cache_part in cargo target; do
     if [ -L "$cache_root/$cache_part" ]; then printf '[NotRun] 验证缓存目录不能是链接\n'; exit 2; fi
     mkdir -p "$cache_root/$cache_part" || exit 2
 done
-cache_root_unix="$cache_owner"
 container_target_dir="$cache_root/target"
 container_target_marker="$container_target_dir/.fsq-claw-cargo-target-owner.json"
 mkdir -p "$container_target_dir"
@@ -142,6 +174,7 @@ if [ ! -e "$container_target_marker" ] && [ -z "$(ls -A "$container_target_dir" 
     fi
     printf '{"createdUtc": "%s", "cargoLockSha256": "%s", "initialHead": "%s", "targetPath": "/target", "taskId": "%s", "repositoryRoot": "/repo", "schemaVersion": 1}\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%S.0000000Z)" "$marker_lock" "$marker_head" "$marker_task" > "$container_target_marker"
+fi
 fi
 
 # L0 与 L1 参数过滤对齐（scripts/quality-check.ps1 Invoke-ContainerizedQualityRun
@@ -181,15 +214,20 @@ docker_args=(run --rm --network none -w /repo
     -v "$repo_root_unix:/repo:ro"
     -v "$repo_root_unix/.tmp:/repo/.tmp"
     -v "$repo_root_unix/.sisyphus/evidence:/repo/.sisyphus/evidence"
-    -v "$cache_root_unix:/verify-cache:ro"
-    -v "$cache_root_unix/cargo:/cargo"
-    -v "$cache_root_unix/target:/target"
     -v "$repo_root_unix/.tmp/container-gui/node_modules:/repo/crates/claw-gui/node_modules"
     -v "$repo_root_unix/.tmp/container-gui/dist:/repo/crates/claw-gui/dist"
     -v "$repo_root_unix/.tmp/container-gui/gen:/repo/crates/claw-gui/src-tauri/gen"
     -e LANG=C.UTF-8 -e TZ=UTC
     -e CLAW_VERIFY=1 -e CLAW_VERIFY_IMAGE="$image"
     -e CLAW_VERIFY_CACHE_ROOT=/verify-cache -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target)
+if [ -n "$native_volume" ]; then
+    docker_args+=(--mount "type=volume,source=$native_volume,target=/verify-cache,readonly,volume-nocopy"
+        --mount "type=volume,source=$native_volume,target=/cargo,volume-subpath=cargo,volume-nocopy"
+        --mount "type=volume,source=$native_volume,target=/target,volume-subpath=target,volume-nocopy"
+        -v "$cache_owner:/verify-cache-control:ro" -e CLAW_VERIFY_CACHE_CONTROL=/verify-cache-control)
+else
+    docker_args+=(-v "$cache_owner:/verify-cache:ro" -v "$cache_owner/cargo:/cargo" -v "$cache_owner/target:/target")
+fi
 
 # 身份契约：Windows 宿主（含 Git Bash 调 Docker Desktop）省略 --user；
 # 其余宿主以调用者身份进容器，HOME 指到容器内可写目录。

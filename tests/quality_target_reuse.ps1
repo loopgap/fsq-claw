@@ -98,6 +98,79 @@ try {
     [IO.Directory]::CreateDirectory($legacyCache) | Out-Null
     Assert-Rejected { Initialize-VerificationCache -RepositoryRoot $cacheRepository -CacheRoot $verificationCache } 'Legacy verification cache'
     Remove-Item -LiteralPath $legacyCache
+    $migrationMarker = Join-Path $verificationCache '.fsq-claw-verification-cache-migrating'
+    [IO.File]::WriteAllText($migrationMarker, '{}')
+    Assert-Rejected { Initialize-VerificationCache -RepositoryRoot $cacheRepository -CacheRoot $verificationCache } 'migration is incomplete'
+    Remove-Item -LiteralPath $migrationMarker -Force
+
+    $nativeControl = Join-Path $fixtureRoot 'native-control'
+    $null = Initialize-VerificationCache -RepositoryRoot $cacheRepository -CacheRoot $nativeControl
+    Remove-Item -LiteralPath (Join-Path $nativeControl 'cargo'), (Join-Path $nativeControl 'target')
+    $nativeDescriptor = Join-Path $nativeControl '.fsq-claw-verification-cache-volume'
+    $nativeRepoOwner = ConvertTo-VerificationOwnerPath $cacheRepository
+    $nativeRootOwner = ConvertTo-VerificationOwnerPath $nativeControl
+    [IO.File]::WriteAllText($nativeDescriptor, "fsq-claw-verification-volume-v1`n$nativeRepoOwner`n$nativeRootOwner`nfixture-native-cache`n")
+    $nativeOwnerBefore = [IO.File]::ReadAllText((Join-Path $nativeControl '.fsq-claw-verification-cache-owner'))
+    $null = Initialize-VerificationCache -RepositoryRoot $cacheRepository -CacheRoot $nativeControl
+    if ((Test-Path -LiteralPath (Join-Path $nativeControl 'cargo')) -or (Test-Path -LiteralPath (Join-Path $nativeControl 'target'))) {
+        throw 'Native cache registration silently recreated the old bind cache'
+    }
+    $nativeDocker = Join-Path $fixtureRoot 'native-docker.ps1'
+    [IO.File]::WriteAllText($nativeDocker, @'
+if ($args[0] -cne 'volume' -or $args[1] -cne 'inspect') { throw 'Unexpected Docker mutation' }
+$global:cacheProbeCalls++
+$global:LASTEXITCODE = $global:cacheProbeExit
+$global:cacheProbeLines
+'@)
+    $global:cacheProbeCalls = 0
+    $global:cacheProbeExit = 0
+    $global:cacheProbeLines = @('local', '1', $nativeRepoOwner, $nativeRootOwner)
+    try {
+        $nativeMounts = @(Get-VerificationCacheMounts -RepositoryRoot $cacheRepository -CacheRoot $nativeControl -DockerCommand $nativeDocker)
+        foreach ($mount in @('type=volume,source=fixture-native-cache,target=/verify-cache,readonly,volume-nocopy',
+                             'type=volume,source=fixture-native-cache,target=/cargo,volume-subpath=cargo,volume-nocopy',
+                             'type=volume,source=fixture-native-cache,target=/target,volume-subpath=target,volume-nocopy',
+                             'CLAW_VERIFY_CACHE_CONTROL=/verify-cache-control')) {
+            if ($nativeMounts -cnotcontains $mount) { throw "Native cache mount missing: $mount" }
+        }
+        $global:cacheProbeExit = 1
+        Assert-Rejected { Get-VerificationCacheMounts -RepositoryRoot $cacheRepository -CacheRoot $nativeControl -DockerCommand $nativeDocker } 'missing or has a different owner'
+        $global:cacheProbeExit = 0
+        $global:cacheProbeLines[2] = 'foreign-repository'
+        Assert-Rejected { Get-VerificationCacheMounts -RepositoryRoot $cacheRepository -CacheRoot $nativeControl -DockerCommand $nativeDocker } 'missing or has a different owner'
+        Assert-Rejected { Initialize-VerificationCache -RepositoryRoot (Join-Path $fixtureRoot 'foreign-repository') -CacheRoot $nativeControl } 'ownership does not match'
+        if ([IO.File]::ReadAllText((Join-Path $nativeControl '.fsq-claw-verification-cache-owner')) -cne $nativeOwnerBefore -or
+            (Test-Path -LiteralPath (Join-Path $nativeControl 'target'))) { throw 'Rejected native cache changed its source' }
+    } finally {
+        Remove-Variable cacheProbeCalls, cacheProbeExit, cacheProbeLines -Scope Global -ErrorAction SilentlyContinue
+    }
+    $registrationBefore = [IO.File]::ReadAllText($nativeDescriptor)
+    $nativeJournal = Join-Path $nativeControl '.fsq-claw-verification-cache-migration.jsonl'
+    [IO.File]::WriteAllText($nativeJournal, '')
+    Remove-Item -LiteralPath $nativeDescriptor -Force
+    Assert-Rejected { Initialize-VerificationCache -RepositoryRoot $cacheRepository -CacheRoot $nativeControl } 'registration is missing'
+    if ((Test-Path -LiteralPath (Join-Path $nativeControl 'cargo')) -or (Test-Path -LiteralPath (Join-Path $nativeControl 'target'))) {
+        throw 'Missing registration started a duplicate bind cache'
+    }
+    [IO.File]::WriteAllText($nativeDescriptor, $registrationBefore)
+    Remove-Item -LiteralPath $nativeJournal -Force
+
+    $nativeData = Join-Path $fixtureRoot 'native-data'
+    [IO.Directory]::CreateDirectory($nativeData) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $nativeData '.fsq-claw-verification-cache-owner'), $nativeOwnerBefore)
+    [IO.File]::WriteAllBytes((Join-Path $nativeData 'artifact'), [byte[]](1, 2, 3))
+    $savedNativeVerify, $savedNativeRoot, $savedNativeControl = $env:CLAW_VERIFY, $env:CLAW_VERIFY_CACHE_ROOT, $env:CLAW_VERIFY_CACHE_CONTROL
+    try {
+        $env:CLAW_VERIFY = '1'
+        $env:CLAW_VERIFY_CACHE_ROOT = $nativeData
+        $env:CLAW_VERIFY_CACHE_CONTROL = $nativeControl
+        $expectedNativeBytes = (Get-CargoTargetBytes $nativeData) + (Get-CargoTargetBytes $nativeControl)
+        if ((Assert-VerificationCacheBudget $nativeData) -ne $expectedNativeBytes) { throw 'Native and control cache bytes were not counted exactly once' }
+        [IO.File]::WriteAllText((Join-Path $nativeData '.fsq-claw-verification-cache-owner'), 'foreign-owner')
+        Assert-Rejected { Assert-VerificationCacheBudget $nativeData } 'owner differs'
+    } finally {
+        $env:CLAW_VERIFY, $env:CLAW_VERIFY_CACHE_ROOT, $env:CLAW_VERIFY_CACHE_CONTROL = $savedNativeVerify, $savedNativeRoot, $savedNativeControl
+    }
 
     $bashCommand = if ($IsWindows) {
         Join-Path (Split-Path -Parent (Split-Path -Parent (Get-Command git).Source)) 'bin/bash.exe'
@@ -130,10 +203,31 @@ try {
         Remove-Item -LiteralPath $capturedArguments
         & $bashCommand --noprofile --norc -c $bashFixture -- $gateScript
         if ($LASTEXITCODE -ne 2 -or (Test-Path -LiteralPath $capturedArguments) -or (Test-Path -LiteralPath $invalidL0)) { throw 'L0 used or created an in-repository cache' }
+        $env:CLAW_VERIFY_CACHE_ROOT = $nativeControl
+        $env:CLAW_VERIFY_TEST_VOLUME_OWNER = "local`n1`n$nativeRepoOwner`n$nativeRootOwner"
+        $nativeBashFixture = 'docker() { if [ "$1" = version ]; then return 0; fi; if [ "$1" = volume ] && [ "$2" = inspect ]; then printf "%s\n" "$CLAW_VERIFY_TEST_VOLUME_OWNER"; return 0; fi; printf "%s\n" "$@" > "$CLAW_VERIFY_ARGV_LOG"; }; export -f docker; bash "$1" -PlanOnly'
+        & $bashCommand --noprofile --norc -c $nativeBashFixture -- $gateScript
+        if ($LASTEXITCODE -ne 0) { throw 'L0 rejected the registered native cache' }
+        $nativeL0Arguments = @([IO.File]::ReadAllLines($capturedArguments))
+        foreach ($mount in @('type=volume,source=fixture-native-cache,target=/cargo,volume-subpath=cargo,volume-nocopy',
+                             'type=volume,source=fixture-native-cache,target=/target,volume-subpath=target,volume-nocopy',
+                             'CLAW_VERIFY_CACHE_CONTROL=/verify-cache-control')) {
+            if ($nativeL0Arguments -cnotcontains $mount) { throw "L0 native cache contract drifted: $mount" }
+        }
+        Remove-Item -LiteralPath $capturedArguments
+        $env:CLAW_VERIFY_TEST_VOLUME_OWNER = 'foreign-owner'
+        & $bashCommand --noprofile --norc -c $nativeBashFixture -- $gateScript
+        if ($LASTEXITCODE -ne 2 -or (Test-Path -LiteralPath $capturedArguments)) { throw 'L0 ran with a foreign native volume owner' }
+        [IO.File]::WriteAllText($nativeJournal, '')
+        Remove-Item -LiteralPath $nativeDescriptor -Force
+        & $bashCommand --noprofile --norc -c $nativeBashFixture -- $gateScript
+        if ($LASTEXITCODE -ne 2 -or (Test-Path -LiteralPath $capturedArguments) -or
+            (Test-Path -LiteralPath (Join-Path $nativeControl 'target'))) { throw 'L0 replaced missing registration with an empty bind cache' }
     } finally {
         $env:CLAW_VERIFY_CACHE_ROOT = $savedCacheRoot
         $env:CLAW_VERIFY = $savedVerify
         $env:CLAW_VERIFY_ARGV_LOG = $savedCapture
+        Remove-Item Env:CLAW_VERIFY_TEST_VOLUME_OWNER -ErrorAction SilentlyContinue
     }
 
     $arguments = @{ TargetPath = $target; RepositoryRoot = $fixtureRoot; TaskId = "cache-reuse-test"; InitialHead = ("a" * 40); CargoLockHash = ("b" * 64) }
