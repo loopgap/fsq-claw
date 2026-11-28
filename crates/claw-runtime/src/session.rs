@@ -1889,6 +1889,25 @@ impl SessionManager {
                 "session messages exceed 256 KiB".to_string(),
             ));
         }
+        if expected.messages == messages {
+            // A no-op still checks the original snapshot and pending work, without a WAL write.
+            let current: Option<(String, String, Option<String>, bool)> = sqlx::query_as(
+                "SELECT messages, updated_at, agent_id, NOT EXISTS(SELECT 1 FROM runtime_requests WHERE thread_id = sessions.id AND (COALESCE(lifecycle_state, '') NOT IN ('completed', 'cancelled', 'failed') OR COALESCE(ack_required, 1) != 0 OR recovery_action IS NOT NULL)) AND NOT EXISTS(SELECT 1 FROM runtime_dependency_work WHERE thread_id = sessions.id AND (status IS NULL OR status != 'completed')) FROM sessions WHERE id = ?",
+            )
+            .bind(&expected.id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|error| ClawError::Database(error.to_string()))?;
+            let Some((current, updated_at, agent_id, idle)) = current else {
+                return Ok(false);
+            };
+            let current: Vec<Message> = serde_json::from_str(&current)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+            return Ok(idle
+                && updated_at == expected.updated_at
+                && agent_id == expected.agent_id
+                && current == expected.messages);
+        }
         self.management_write(
             replacement.len(),
             true,
@@ -11398,6 +11417,17 @@ mod tests {
             sample_message("new request"),
         ];
         manager.save_messages("context", &appended).await.unwrap();
+        sqlx::query("UPDATE sessions SET updated_at = ? WHERE id = 'context'")
+            .bind(&snapshot.updated_at)
+            .execute(&manager.pool)
+            .await
+            .unwrap();
+        assert!(
+            !manager
+                .save_messages_if_unchanged(&snapshot, &snapshot.messages)
+                .await
+                .unwrap()
+        );
         assert!(
             !manager
                 .save_messages_if_unchanged(&snapshot, &[])
@@ -11419,6 +11449,12 @@ mod tests {
             .unwrap();
         assert!(
             !manager
+                .save_messages_if_unchanged(&snapshot, &snapshot.messages)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !manager
                 .save_messages_if_unchanged(&snapshot, &[])
                 .await
                 .unwrap()
@@ -11426,6 +11462,16 @@ mod tests {
         let saved = manager.get("context").await.unwrap().unwrap();
         assert_eq!(saved.name, "Renamed by another writer");
         assert_eq!(saved.messages, appended);
+        sqlx::query("UPDATE sessions SET agent_id = 'different-agent' WHERE id = 'context'")
+            .execute(&manager.pool)
+            .await
+            .unwrap();
+        assert!(
+            !manager
+                .save_messages_if_unchanged(&saved, &saved.messages)
+                .await
+                .unwrap()
+        );
         manager.close().await;
     }
 
@@ -11521,6 +11567,14 @@ mod tests {
                 .await
                 .unwrap();
             let snapshot = manager.get(&thread).await.unwrap().unwrap();
+            assert_eq!(
+                manager
+                    .save_messages_if_unchanged(&snapshot, &snapshot.messages)
+                    .await
+                    .unwrap(),
+                allowed,
+                "no-op state={state:?}, ack={ack}, recovery={recovery:?}"
+            );
             let replacement = [sample_message("compressed history")];
             let applied = manager
                 .save_messages_if_unchanged(&snapshot, &replacement)
@@ -11552,6 +11606,14 @@ mod tests {
         for state in ["prepared", "uncertain", "completed"] {
             sqlx::query("INSERT OR REPLACE INTO runtime_dependency_work (namespace, thread_id, request_id, trace_id, call_id, resource, deadline_utc, status, updated_at) VALUES ('runtime', 'context', 'request', 'trace', 'call', 'provider', '2026-11-25T00:00:00Z', ?, '2026-11-25T00:00:00Z')")
                 .bind(state).execute(&manager.pool).await.unwrap();
+            assert_eq!(
+                manager
+                    .save_messages_if_unchanged(&snapshot, &snapshot.messages)
+                    .await
+                    .unwrap(),
+                state == "completed",
+                "no-op dependency state={state}"
+            );
             assert_eq!(
                 manager
                     .save_messages_if_unchanged(&snapshot, &[])
@@ -11598,6 +11660,25 @@ mod tests {
         let saved = manager.get("context").await.unwrap().unwrap();
         let before = limiter.inner.status().await.unwrap();
         limiter.fail_receipt.store(true, Ordering::Release);
+        let attempts = limiter.settlement_attempts.load(Ordering::Acquire);
+        assert!(
+            manager
+                .save_messages_if_unchanged(&saved, &saved.messages)
+                .await
+                .unwrap()
+        );
+        assert!(limiter.fail_receipt.load(Ordering::Acquire));
+        assert_eq!(
+            limiter.settlement_attempts.load(Ordering::Acquire),
+            attempts
+        );
+        let no_op = limiter.inner.status().await.unwrap();
+        assert_eq!(no_op.reservations, before.reservations);
+        assert_eq!(no_op.reserved_bytes, before.reserved_bytes);
+        assert_eq!(
+            manager.get("context").await.unwrap().unwrap().updated_at,
+            saved.updated_at
+        );
         limiter.settlement_release.notify_one();
         assert!(
             manager
@@ -11634,6 +11715,26 @@ mod tests {
             .await
             .unwrap();
         let snapshot = manager.get("context").await.unwrap().unwrap();
+        let (before_json,): (String,) =
+            sqlx::query_as("SELECT messages FROM sessions WHERE id = 'context'")
+                .fetch_one(&manager.pool)
+                .await
+                .unwrap();
+        assert!(
+            manager
+                .save_messages_if_unchanged(&snapshot, &snapshot.messages)
+                .await
+                .unwrap()
+        );
+        let (after_json,): (String,) =
+            sqlx::query_as("SELECT messages FROM sessions WHERE id = 'context'")
+                .fetch_one(&manager.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            before_json, after_json,
+            "a no-op must preserve legacy encoding"
+        );
         let replacement = [sample_message("replacement")];
         assert!(
             manager

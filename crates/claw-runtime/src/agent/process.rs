@@ -51,6 +51,11 @@ pub(super) const MIN_PROVIDER_HEADROOM_TOKENS: usize = 256;
 pub(super) const PROVIDER_HEADROOM_DIVISOR: usize = 20;
 pub(super) const TOOL_DEFINITION_PROTOCOL_OVERHEAD_TOKENS: usize = 32;
 
+struct RequestAssembly {
+    request: Result<claw_api::ChatRequest, ClawError>,
+    budget: ContextBudgetSnapshot,
+}
+
 /// Fixed input and output reservations for one already-bound model projection.
 ///
 /// This reports feasibility before conversation/media input, not model availability.
@@ -958,7 +963,7 @@ impl Agent {
         }
 
         // Maybe compress context before processing
-        if self.maybe_compress() {
+        if self.compressor.is_some() && self.maybe_compress() {
             task_budget.charge_compaction().map_err(budget_error)?;
             budget_usage.record_compaction(&run_budget)?;
         }
@@ -982,7 +987,13 @@ impl Agent {
         {
             budget_usage.consume_provider_call(&run_budget)?;
             let response = self
-                .stream_provider_text(&trace_id, message, start_iteration, on_event)
+                .stream_provider_text(
+                    &trace_id,
+                    message,
+                    start_iteration,
+                    on_event,
+                    &mut budget_usage,
+                )
                 .await?;
             return self
                 .complete_text_response(
@@ -1038,7 +1049,9 @@ impl Agent {
                     warn!("Checkpoint save failed before provider call: {error}");
                 }
 
-                let request = self.build_provider_request(&trace_id, true).await?;
+                let request = self
+                    .build_provider_request(&trace_id, true, Some(&mut budget_usage))
+                    .await?;
                 let response = self
                     .managed_provider_chat(&trace_id, request, task_budget.clone())
                     .await;
@@ -1285,7 +1298,7 @@ impl Agent {
                     )
                     .await;
             }
-            if self.maybe_compress() {
+            if self.compressor.is_some() && self.maybe_compress() {
                 task_budget.charge_compaction().map_err(budget_error)?;
                 budget_usage.record_compaction(&run_budget)?;
             }
@@ -1328,6 +1341,7 @@ impl Agent {
         message: &str,
         iteration: u32,
         on_event: &mut F,
+        usage: &mut claw_api::RunBudgetUsage,
     ) -> Result<String, ClawError>
     where
         F: FnMut(StepEvent),
@@ -1339,7 +1353,9 @@ impl Agent {
             warn!("Checkpoint save failed before streaming provider call: {error}");
         }
 
-        let mut request = self.build_provider_request(trace_id, false).await?;
+        let mut request = self
+            .build_provider_request(trace_id, false, Some(usage))
+            .await?;
         request.stream = Some(true);
         let budget = self.task_budget.clone().ok_or_else(|| {
             ClawError::Execution("provider call requires a task budget".to_string())
@@ -1534,20 +1550,31 @@ impl Agent {
 
     /// Build a chat request from context
     #[instrument(skip(self))]
+    #[cfg(test)]
     pub(super) fn build_request(&self) -> Result<claw_api::ChatRequest, ClawError> {
         self.build_request_with_tools(true)
     }
 
-    async fn build_provider_request(
-        &self,
+    pub(super) async fn build_provider_request(
+        &mut self,
         trace_id: &str,
         include_tools: bool,
+        usage: Option<&mut claw_api::RunBudgetUsage>,
     ) -> Result<claw_api::ChatRequest, ClawError> {
-        let request = if include_tools {
-            self.build_request()
-        } else {
-            self.build_request_with_tools(false)
-        };
+        let assembly = self.assemble_request(include_tools)?;
+        self.record_context_budget(assembly.budget)?;
+        let request = assembly.request;
+        if let Ok(request) = &request
+            && assembly.budget.selected_tokens < self.context.estimated_tokens()
+        {
+            if let Some(budget) = &self.task_budget {
+                budget.charge_compaction().map_err(budget_error)?;
+            }
+            if let Some(usage) = usage {
+                usage.record_compaction(&self.config.run_budget)?;
+            }
+            self.apply_request_projection(request, &assembly.budget);
+        }
         // A refusal never reaches prepare_provider's original-owner budget write.
         if request.is_err() && (self.request_ledger.is_some() || self.durable_runtime_bound) {
             let budget = self.task_budget.as_ref().ok_or_else(|| {
@@ -1558,10 +1585,46 @@ impl Agent {
         request
     }
 
+    #[cfg(test)]
     fn build_request_with_tools(
         &self,
         include_tools: bool,
     ) -> Result<claw_api::ChatRequest, ClawError> {
+        let assembly = self.assemble_request(include_tools)?;
+        self.record_context_budget(assembly.budget)?;
+        assembly.request
+    }
+
+    fn record_context_budget(&self, snapshot: ContextBudgetSnapshot) -> Result<(), ClawError> {
+        self.task_budget.as_ref().map_or(Ok(()), |budget| {
+            budget
+                .record_agent_context_budget(snapshot)
+                .map_err(budget_error)
+        })
+    }
+
+    pub(crate) fn request_context_budget(&self) -> Result<ContextBudgetSnapshot, ClawError> {
+        self.assemble_request(true).map(|assembly| assembly.budget)
+    }
+
+    pub(crate) fn compress_for_provider(&mut self) -> Result<ContextBudgetSnapshot, ClawError> {
+        let assembly = self.assemble_request(true)?;
+        let request = assembly.request?;
+        self.apply_request_projection(&request, &assembly.budget);
+        Ok(assembly.budget)
+    }
+
+    fn apply_request_projection(
+        &mut self,
+        request: &claw_api::ChatRequest,
+        budget: &ContextBudgetSnapshot,
+    ) -> bool {
+        let start = request.messages.len() - budget.selected_messages;
+        self.context
+            .replace_compressed_messages(request.messages[start..].to_vec())
+    }
+
+    fn assemble_request(&self, include_tools: bool) -> Result<RequestAssembly, ClawError> {
         let model = self
             .config
             .model
@@ -1646,13 +1709,6 @@ impl Agent {
             request_upper_bound: reserved,
             outcome: ContextBudgetOutcome::FixedInputExceedsWindow,
         };
-        let record = |accounting| {
-            self.task_budget.as_ref().map_or(Ok(()), |budget| {
-                budget
-                    .record_agent_context_budget(accounting)
-                    .map_err(budget_error)
-            })
-        };
         let message_budget = context_window.checked_sub(reserved).ok_or_else(|| {
             ClawError::Context(format!(
                 "Provider context budget exhausted before conversation messages: window={context_window}, output_reserve={}, headroom={headroom}, fixed_input={}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}, conversation_tokens={}, pinned_messages={}",
@@ -1667,13 +1723,15 @@ impl Agent {
         let message_budget = match message_budget {
             Ok(tokens) => tokens,
             Err(error) => {
-                record(accounting)?;
-                return Err(error);
+                return Ok(RequestAssembly {
+                    request: Err(error),
+                    budget: accounting,
+                });
             }
         };
         let context_messages = self
             .context
-            .messages_within_budget(message_budget)
+            .messages_for_request_budget(message_budget)
             .ok_or_else(|| {
                 ClawError::Context(format!(
                     "Pinned context and latest message group exceed provider input budget of {message_budget} tokens: window={context_window}, output_reserve={}, headroom={headroom}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}, conversation_tokens={}, pinned_messages={}",
@@ -1688,8 +1746,10 @@ impl Agent {
                 accounting.outcome = ContextBudgetOutcome::ProtectedContextExceedsWindow;
                 accounting.request_upper_bound =
                     reserved.saturating_add(accounting.protected_tokens);
-                record(accounting)?;
-                return Err(error);
+                return Ok(RequestAssembly {
+                    request: Err(error),
+                    budget: accounting,
+                });
             }
         };
         accounting.selected_tokens = TokenEstimator::estimate_messages(&context_messages);
@@ -1706,30 +1766,35 @@ impl Agent {
         } else {
             ContextBudgetOutcome::Fits
         };
-        record(accounting)?;
         if request_upper_bound > context_window {
-            return Err(ClawError::Context(format!(
-                "Provider request exceeds configured context window: upper_bound={request_upper_bound}, window={context_window}, output_reserve={}, headroom={headroom}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}",
-                self.config.max_tokens,
-            )));
+            return Ok(RequestAssembly {
+                request: Err(ClawError::Context(format!(
+                    "Provider request exceeds configured context window: upper_bound={request_upper_bound}, window={context_window}, output_reserve={}, headroom={headroom}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}",
+                    self.config.max_tokens,
+                ))),
+                budget: accounting,
+            });
         }
 
-        Ok(claw_api::ChatRequest {
-            model,
-            messages,
-            temperature,
-            top_p: self.config.top_p,
-            frequency_penalty: self.config.frequency_penalty,
-            presence_penalty: self.config.presence_penalty,
-            stop_sequences: (!self.config.stop_sequences.is_empty())
-                .then(|| self.config.stop_sequences.clone()),
-            request_timeout_secs: (self.config.request_timeout.as_secs() > 0)
-                .then_some(self.config.request_timeout.as_secs()),
-            max_retries: Some(self.config.max_retries),
-            max_tokens: Some(self.config.max_tokens),
-            tools,
-            stream: Some(false),
-            input_parts,
+        Ok(RequestAssembly {
+            request: Ok(claw_api::ChatRequest {
+                model,
+                messages,
+                temperature,
+                top_p: self.config.top_p,
+                frequency_penalty: self.config.frequency_penalty,
+                presence_penalty: self.config.presence_penalty,
+                stop_sequences: (!self.config.stop_sequences.is_empty())
+                    .then(|| self.config.stop_sequences.clone()),
+                request_timeout_secs: (self.config.request_timeout.as_secs() > 0)
+                    .then_some(self.config.request_timeout.as_secs()),
+                max_retries: Some(self.config.max_retries),
+                max_tokens: Some(self.config.max_tokens),
+                tools,
+                stream: Some(false),
+                input_parts,
+            }),
+            budget: accounting,
         })
     }
 
@@ -2219,7 +2284,7 @@ impl Agent {
             warn!("Checkpoint save failed before streaming provider call: {error}");
         }
 
-        let mut request = self.build_provider_request(trace_id, false).await?;
+        let mut request = self.build_provider_request(trace_id, false, None).await?;
         request.stream = Some(true);
         let response = self
             .managed_provider_stream(trace_id, request, budget, &mut on_token)
@@ -3365,7 +3430,7 @@ mod managed_budget_tests {
             tool_calls: None,
         });
         let error = agent
-            .build_provider_request(&fixture.owner.trace_id, true)
+            .build_provider_request(&fixture.owner.trace_id, true, None)
             .await
             .unwrap_err();
         assert!(

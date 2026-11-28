@@ -578,13 +578,56 @@ pub(crate) fn build_http_client_with_timeout(
     builder.build()
 }
 
+/// Classify request/stream errors before their typed origin is discarded.
+pub(crate) fn classify_request_error(
+    operation: &str,
+    error: reqwest::Error,
+) -> claw_api::ClawError {
+    use claw_api::ClawError;
+
+    let message = format!("{operation}: {error}");
+    if error.is_builder() || error.is_redirect() || error.is_decode() {
+        ClawError::Provider(message)
+    } else if error.is_timeout() {
+        ClawError::Timeout(message)
+    } else if error.is_connect() || error.is_request() || error.is_body() {
+        ClawError::ProviderTransient(message)
+    } else {
+        ClawError::Provider(message)
+    }
+}
+
+/// A failure while reading response bytes is not a JSON parser rejection.
+pub(crate) fn classify_body_error(operation: &str, error: reqwest::Error) -> claw_api::ClawError {
+    let message = format!("{operation}: {error}");
+    if error.is_timeout() {
+        claw_api::ClawError::Timeout(message)
+    } else {
+        claw_api::ClawError::ProviderTransient(message)
+    }
+}
+
+/// Keep interrupted body reads distinct from a complete but invalid JSON body.
+pub(crate) async fn decode_json_response<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> claw_api::Result<T> {
+    use claw_api::ClawError;
+
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| classify_body_error("HTTP body error", error))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| ClawError::Provider(format!("Parse error: {error}")))
+}
+
 /// Classify an HTTP error response into the appropriate [`claw_api::ClawError`] variant.
 ///
 /// Status code mapping:
 /// - 401/403 → `ClawError::Auth` (authentication/authorization failure)
 /// - 429 → `ClawError::RateLimit` (rate limited by provider)
 /// - 408 → `ClawError::Timeout` (request timed out at server)
-/// - 5xx → `ClawError::Provider` (server-side error, transient)
+/// - 5xx → `ClawError::ProviderTransient` (server-side error, transient)
 /// - Other → `ClawError::Provider` (client or unknown error)
 ///
 /// This ensures the runtime recovery system can classify errors correctly:
@@ -602,41 +645,21 @@ pub(crate) fn classify_http_error(status: reqwest::StatusCode, body: &str) -> cl
         )),
         408 => ClawError::Timeout(format!("{}: {}", status, body)),
         _ if status.is_server_error() => {
-            ClawError::Provider(format!("API error ({}): {}", status, body))
+            ClawError::ProviderTransient(format!("API error ({}): {}", status, body))
         }
         _ => ClawError::Provider(format!("API error ({}): {}", status, body)),
     }
 }
 
-/// Return whether retrying a provider operation is safe based on the
-/// structured error classification available at this layer.
-///
-/// Provider adapters do not retry requests themselves. The `RetryingProvider`
-/// wrapper retries only transport failures, timeouts, rate limits, and server
-/// failures. Client errors, authentication failures, serialization failures,
-/// and unknown provider errors are treated as permanent so a non-idempotent
-/// request is not repeated blindly.
-///
-/// `ClawError::Provider` carries a free-form message rather than a status
-/// code, so server errors are recognized by the text produced by
-/// [`classify_http_error`] (`"API error (5xx): ..."`) and by the transport /
-/// warmup prefixes that the provider adapters format. Reformatting those
-/// messages silently turns a retryable error into a permanent one. The
-/// classification stays fail-closed: anything unrecognized is not retried.
+/// Return the origin's transient classification, never a match on display text.
+/// Durable-run and side-effect replay checks remain the caller's responsibility.
 pub(crate) fn is_retryable_error(error: &claw_api::ClawError) -> bool {
-    use claw_api::ClawError;
-
-    match error {
-        ClawError::RateLimit(_) | ClawError::Timeout(_) => true,
-        ClawError::Provider(message) => {
-            let lower = message.to_ascii_lowercase();
-            lower.starts_with("http error:")
-                || lower.starts_with("stream error:")
-                || lower.starts_with("warmup error:")
-                || lower.contains("api error (5")
-        }
-        _ => false,
-    }
+    matches!(
+        error,
+        claw_api::ClawError::RateLimit(_)
+            | claw_api::ClawError::Timeout(_)
+            | claw_api::ClawError::ProviderTransient(_)
+    )
 }
 
 /// Compute exponential backoff with jitter.
@@ -925,31 +948,31 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_500_returns_provider() {
+    fn test_classify_500_returns_transient_provider() {
         let err = classify_http_error(
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             "Internal Server Error",
         );
         assert!(
-            matches!(err, ClawError::Provider(_)),
-            "500 should be Provider, got: {err}"
+            matches!(err, ClawError::ProviderTransient(_)),
+            "500 should be ProviderTransient, got: {err}"
         );
         assert!(err.to_string().contains("500"));
     }
 
     #[test]
-    fn test_classify_502_returns_provider() {
+    fn test_classify_502_returns_transient_provider() {
         let err = classify_http_error(reqwest::StatusCode::BAD_GATEWAY, "Bad Gateway");
-        assert!(matches!(err, ClawError::Provider(_)));
+        assert!(matches!(err, ClawError::ProviderTransient(_)));
     }
 
     #[test]
-    fn test_classify_503_returns_provider() {
+    fn test_classify_503_returns_transient_provider() {
         let err = classify_http_error(
             reqwest::StatusCode::SERVICE_UNAVAILABLE,
             "Service Unavailable",
         );
-        assert!(matches!(err, ClawError::Provider(_)));
+        assert!(matches!(err, ClawError::ProviderTransient(_)));
     }
 
     #[test]
@@ -971,9 +994,17 @@ mod tests {
     fn test_retry_classification_is_fail_closed_for_client_and_parse_errors() {
         assert!(is_retryable_error(&ClawError::Timeout("408".into())));
         assert!(is_retryable_error(&ClawError::RateLimit("429".into())));
-        assert!(is_retryable_error(&ClawError::Provider(
-            "API error (503): unavailable".into(),
+        assert!(is_retryable_error(&ClawError::ProviderTransient(
+            "temporarily unavailable".into()
         )));
+        for message in [
+            "API error (503): unavailable",
+            "HTTP error: invalid URL",
+            "Stream error: invalid JSON",
+            "Warmup error: invalid configuration",
+        ] {
+            assert!(!is_retryable_error(&ClawError::Provider(message.into())));
+        }
         assert!(!is_retryable_error(&ClawError::Provider(
             "API error (400): invalid request".into(),
         )));
@@ -981,6 +1012,209 @@ mod tests {
             "Parse error: malformed response".into(),
         )));
         assert!(!is_retryable_error(&ClawError::Auth("401".into())));
+    }
+
+    #[test]
+    fn http_status_classification_reaches_runtime_without_body_text_escalation() {
+        for (status, retryable, code) in [
+            (400, false, "provider"),
+            (401, false, "auth"),
+            (403, false, "auth"),
+            (408, true, "timeout"),
+            (413, false, "provider"),
+            (429, true, "rate_limit"),
+            (500, true, "provider"),
+            (503, true, "provider"),
+        ] {
+            let error = classify_http_error(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                "HTTP error: API error (503): misleading upstream text",
+            );
+            let projected = claw_api::RuntimeErrorInfo::from_error(&error);
+            assert_eq!(is_retryable_error(&error), retryable, "status {status}");
+            assert_eq!(projected.retryable, retryable, "status {status}");
+            assert_eq!(projected.code, code);
+            assert!(!projected.recovery_required);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_request_stays_permanent_despite_http_error_prefix() {
+        let error = reqwest::Client::new()
+            .get("http://[invalid")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_builder());
+        let error = classify_request_error("HTTP error", error);
+        assert!(matches!(error, ClawError::Provider(_)));
+        assert!(!is_retryable_error(&error));
+        assert!(!claw_api::RuntimeErrorInfo::from_error(&error).retryable);
+    }
+
+    #[tokio::test]
+    async fn interrupted_http_body_remains_transient_before_json_decoding() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 512];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let count = stream.read(&mut chunk).await.unwrap();
+                assert!(count > 0, "request ended before its headers");
+                request.extend_from_slice(&chunk[..count]);
+                assert!(
+                    request.len() <= 4096,
+                    "request headers exceeded fixture bound"
+                );
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\n{")
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+        let error = decode_json_response::<serde_json::Value>(response)
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(matches!(error, ClawError::ProviderTransient(_)));
+        assert!(is_retryable_error(&error));
+        assert!(claw_api::RuntimeErrorInfo::from_error(&error).retryable);
+    }
+
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "ollama"))]
+    fn providers_for_error_tests(base_url: &str) -> Vec<Box<dyn claw_api::Provider>> {
+        vec![
+            #[cfg(feature = "openai")]
+            Box::new(
+                openai::OpenAIProvider::try_with_base_url("test-key".into(), base_url.into())
+                    .unwrap(),
+            ),
+            #[cfg(feature = "anthropic")]
+            Box::new(
+                anthropic::AnthropicProvider::try_with_base_url_and_timeout(
+                    "test-key".into(),
+                    "test-model".into(),
+                    base_url.into(),
+                    Some(std::time::Duration::from_secs(2)),
+                )
+                .unwrap(),
+            ),
+            #[cfg(feature = "ollama")]
+            Box::new(
+                ollama::OllamaProvider::try_new("test-model".into(), base_url.into()).unwrap(),
+            ),
+        ]
+    }
+
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "ollama"))]
+    fn provider_error_test_request() -> claw_api::ChatRequest {
+        claw_api::ChatRequest {
+            model: "test-model".into(),
+            messages: vec![claw_api::Message {
+                role: claw_api::Role::User,
+                content: "hello".into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            }],
+            temperature: None,
+            top_p: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+            stop_sequences: None,
+            request_timeout_secs: Some(2),
+            max_retries: Some(0),
+            max_tokens: Some(16),
+            tools: None,
+            stream: None,
+            input_parts: None,
+        }
+    }
+
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "ollama"))]
+    #[tokio::test]
+    async fn provider_http_classification_survives_adapters_and_runtime_projection() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let providers = providers_for_error_tests(&server.uri());
+        let request = provider_error_test_request();
+        for (status, retryable) in [(400, false), (413, false), (429, true), (500, true)] {
+            server.reset().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .set_body_string("HTTP error: API error (503): misleading text"),
+                )
+                .mount(&server)
+                .await;
+            for provider in &providers {
+                let error = provider.chat(&request).await.unwrap_err();
+                assert_eq!(
+                    claw_api::RuntimeErrorInfo::from_error(&error).retryable,
+                    retryable,
+                    "{} chat {status}",
+                    provider.name()
+                );
+                let error = provider
+                    .stream_chat(&request)
+                    .await
+                    .err()
+                    .expect("HTTP status must reject stream establishment");
+                assert_eq!(
+                    claw_api::RuntimeErrorInfo::from_error(&error).retryable,
+                    retryable,
+                    "{} stream {status}",
+                    provider.name()
+                );
+                let error = provider.warmup().await.unwrap_err();
+                assert_eq!(
+                    claw_api::RuntimeErrorInfo::from_error(&error).retryable,
+                    retryable,
+                    "{} warmup {status}",
+                    provider.name()
+                );
+            }
+        }
+    }
+
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "ollama"))]
+    #[tokio::test]
+    async fn complete_invalid_json_is_permanent_across_provider_adapters() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("HTTP error: API error (503): not JSON"),
+            )
+            .mount(&server)
+            .await;
+        let request = provider_error_test_request();
+        for provider in providers_for_error_tests(&server.uri()) {
+            let error = provider.chat(&request).await.unwrap_err();
+            assert!(
+                matches!(error, ClawError::Provider(_)),
+                "{}: {error}",
+                provider.name()
+            );
+            assert!(!is_retryable_error(&error));
+            assert!(!claw_api::RuntimeErrorInfo::from_error(&error).retryable);
+        }
     }
 
     // ============ jittered_backoff tests ============

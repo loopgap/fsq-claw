@@ -6,8 +6,14 @@ pub type Result<T> = std::result::Result<T, ClawError>;
 
 #[derive(Error, Debug)]
 pub enum ClawError {
+    /// A permanent or unclassified provider failure.
     #[error("Provider error: {0}")]
     Provider(String),
+
+    /// A provider failure classified as transient at its transport or server origin.
+    /// This does not authorize replaying a durable run or external side effect.
+    #[error("Provider error: {0}")]
+    ProviderTransient(String),
 
     #[error("Tool error: {0}")]
     Tool(String),
@@ -144,6 +150,8 @@ mod tests {
     fn test_provider_error_display() {
         let err = ClawError::Provider("connection failed".into());
         assert_eq!(err.to_string(), "Provider error: connection failed");
+        let transient = ClawError::ProviderTransient("connection failed".into());
+        assert_eq!(transient.to_string(), err.to_string());
     }
 
     #[test]

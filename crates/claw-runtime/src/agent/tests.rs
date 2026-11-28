@@ -154,6 +154,7 @@ impl Provider for MockProvider {
 #[derive(Default)]
 struct RequestCatalogProvider {
     calls: AtomicUsize,
+    projections: AtomicUsize,
 }
 
 #[async_trait]
@@ -167,6 +168,7 @@ impl Provider for RequestCatalogProvider {
         messages: &[Arc<Message>],
         _input_parts: Option<&[claw_api::ContentPart]>,
     ) -> Option<Vec<String>> {
+        self.projections.fetch_add(1, Ordering::SeqCst);
         claw_api::latest_user_message_index(messages)
             .filter(|&index| messages[index].content.text_projection() == "microduck health")
             .map(|_| vec!["test_tool".into(), "missing_tool".into()])
@@ -4777,4 +4779,158 @@ async fn truncated_stream_has_no_completed_checkpoint() {
 #[tokio::test]
 async fn truncated_tool_response_cannot_dispatch() {
     assert_truncated_provider_response(false, true).await;
+}
+
+#[test]
+fn request_projection_compresses_against_net_input_allowance() {
+    let mut agent = Agent::new(
+        Arc::new(MockProvider {}),
+        vec![],
+        AgentConfig {
+            max_context_tokens: 4096,
+            max_tokens: 2048,
+            enable_reflection: false,
+            enable_kgr: false,
+            ..AgentConfig::default()
+        },
+    );
+    for (role, text) in [
+        (claw_api::Role::User, "a".repeat(800)),
+        (claw_api::Role::Assistant, "b".repeat(800)),
+        (claw_api::Role::User, "inspect now".into()),
+    ] {
+        agent.context.add_message(Message {
+            role,
+            content: text.into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+    }
+    let before = agent.messages();
+    let request = agent.build_request().unwrap();
+    assert!(
+        crate::TokenEstimator::estimate_messages(&request.messages)
+            < crate::TokenEstimator::estimate_messages(&before)
+    );
+    assert_eq!(request.messages.last(), before.last());
+    assert!(
+        request
+            .messages
+            .iter()
+            .all(|message| before.contains(message))
+    );
+    assert_eq!(
+        agent.messages(),
+        before,
+        "request preview must not mutate its source"
+    );
+}
+
+#[tokio::test]
+async fn request_projection_preview_compression_and_send_share_one_assembly() {
+    for mode in ["text", "new-media", "persisted-media"] {
+        let provider = Arc::new(RequestCatalogProvider::default());
+        let budget = claw_api::TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(MockTool {
+            name: "test_tool",
+            result: "ok".into(),
+        })];
+        let mut agent = Agent::new(
+            provider.clone(),
+            tools.clone(),
+            AgentConfig {
+                max_context_tokens: 4096,
+                max_tokens: 2048,
+                enable_reflection: false,
+                enable_kgr: false,
+                ..AgentConfig::default()
+            },
+        )
+        .with_task_budget(budget.clone());
+        for text in ["a".repeat(800), "b".repeat(800), "microduck health".into()] {
+            agent.context.add_message(Message {
+                role: claw_api::Role::User,
+                content: text.into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            });
+        }
+        let image = claw_api::ContentPart::ImageBase64 {
+            media_type: "image/png".into(),
+            data: "aA==".into(),
+            detail: Some(claw_api::ImageDetail::Low),
+        };
+        if mode == "new-media" {
+            agent.pending_input_parts = Some(Arc::new(vec![image]));
+        } else if mode == "persisted-media" {
+            let part = claw_api::ContentPart::ImageRef {
+                reference: claw_api::media::MediaRef {
+                    id: "a".repeat(32),
+                    mime_type: "image/png".into(),
+                    length: 1,
+                    sha256: "b".repeat(64),
+                },
+                original_sha256: "c".repeat(64),
+                request_sha256: "d".repeat(64),
+                detail: Some(claw_api::ImageDetail::Low),
+            };
+            let mut messages = agent.messages();
+            messages.last_mut().unwrap().content = claw_api::MessageContent::User {
+                text: "microduck health".into(),
+                parts: vec![part.clone()],
+            };
+            agent.context.replace_messages(messages);
+            agent.pending_input_parts = Some(Arc::new(vec![part]));
+        }
+        let preview = agent.request_context_budget().unwrap();
+        preview.validate().unwrap();
+        assert!(
+            preview.tool_schema_tokens > 0,
+            "the selected tool schema must consume budget"
+        );
+        assert_eq!(preview.input_parts_tokens > 0, mode == "new-media");
+        let original = agent.messages();
+        let mut manual = Agent::new(
+            Arc::new(RequestCatalogProvider::default()),
+            tools,
+            agent.config.clone(),
+        );
+        manual.pending_input_parts = agent.pending_input_parts.clone();
+        manual.context.replace_messages(original);
+        assert_eq!(manual.compress_for_provider().unwrap(), preview);
+        let projections = provider.projections.load(Ordering::SeqCst);
+        let mut usage = claw_api::RunBudgetUsage::default();
+        let request = agent
+            .build_provider_request("one-assembly", true, Some(&mut usage))
+            .await
+            .unwrap();
+        assert_eq!(provider.projections.load(Ordering::SeqCst), projections + 1);
+        assert_eq!(agent.messages(), manual.messages());
+        assert_eq!(
+            &request.messages[request.messages.len() - preview.selected_messages..],
+            manual.messages()
+        );
+        assert_eq!(request.tools.as_ref().unwrap().len(), 1);
+        assert_eq!(budget.agent_context_budget().unwrap(), Some(preview));
+        assert_eq!(budget.snapshot().usage.provider_calls, 0);
+        assert_eq!(budget.snapshot().usage.compactions, 1);
+        assert_eq!(usage.compactions, 1);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        assert!(
+            !agent.maybe_compress(),
+            "repeating an identical projection has no savings"
+        );
+        agent
+            .build_provider_request("same-assembly", true, Some(&mut usage))
+            .await
+            .unwrap();
+        assert_eq!(
+            budget.snapshot().usage.compactions,
+            1,
+            "no savings must not charge twice"
+        );
+        assert_eq!(usage.compactions, 1);
+    }
 }

@@ -405,6 +405,26 @@ impl Context {
         )
     }
 
+    /// Project a deterministic working window under the actual request allowance.
+    /// Protected groups keep their full cost; only optional history uses the soft thresholds.
+    pub(crate) fn messages_for_request_budget(&self, max_tokens: usize) -> Option<Vec<Message>> {
+        let protected =
+            claw_api::protected_message_indices(self.messages.as_ref(), self.pinned_count);
+        let protected_tokens = protected.iter().try_fold(0usize, |total, &index| {
+            total.checked_add(self.token_cache[index])
+        })?;
+        let available = max_tokens.checked_sub(protected_tokens)?;
+        // Divide first so even a maximal allowance cannot overflow.
+        let fraction = |percent| available / 100 * percent + available % 100 * percent / 100;
+        let trigger = protected_tokens + fraction(85);
+        let target = protected_tokens + fraction(68);
+        self.messages_within_budget(if self.estimated_tokens > trigger {
+            target
+        } else {
+            max_tokens
+        })
+    }
+
     /// 按 token 预算淘汰：跳过 pinned 区域，从最老的 unpinned 消息开始。
     pub fn compress_to_fit(&mut self) -> usize {
         let mut evicted = 0;
@@ -1268,5 +1288,33 @@ mod closure_contract_tests {
             context.estimated_tokens(),
             TokenEstimator::estimate_messages(&context.messages())
         );
+    }
+
+    #[test]
+    fn request_soft_budget_preserves_protected_boundary_and_rounding() {
+        let empty_cost = TokenEstimator::estimate_message(&text(Role::User, ""));
+        for (optional_tokens, expected_len) in [(85, 2), (86, 1)] {
+            let mut context = Context::new();
+            context.add_message(text(Role::User, &"x".repeat(optional_tokens - empty_cost)));
+            context.add_message(text(Role::User, "latest request"));
+            let latest = context.messages().last().unwrap().clone();
+            let protected = TokenEstimator::estimate_message(&latest);
+            assert_eq!(
+                context
+                    .messages_for_request_budget(protected + 100)
+                    .unwrap()
+                    .len(),
+                expected_len
+            );
+            assert_eq!(
+                context.messages_for_request_budget(protected).unwrap(),
+                vec![latest]
+            );
+            assert!(context.messages_for_request_budget(protected - 1).is_none());
+            assert_eq!(
+                context.messages_for_request_budget(usize::MAX).unwrap(),
+                context.messages()
+            );
+        }
     }
 }

@@ -305,6 +305,10 @@ function Get-RuntimeContractDefinitions {
     param([ValidateSet('execution','skills','media','storage','all')][string]$Group = 'all')
     $definitions = @(
         @('budget-work-settlement-contract','execution','claw-api','claw_api','recovery',@('budget::tests::work_settlement_waits_for_all_owners_and_wakes_every_waiter','budget::tests::work_settlement_survives_an_abandoned_wait_and_a_new_work_generation','budget::tests::work_settlement_handles_release_before_subscription_without_new_admission','budget::tests::context_budget_roundtrip_keeps_original_counters_and_deadline','budget::tests::context_budget_rejects_invalid_and_overflowing_metadata'),'lib'),
+        @('provider-error-api-contract','execution','claw-api','claw_api','recovery',@(
+            'runtime::tests::provider_retryability_preserves_type_without_parsing_the_message',
+            'runtime::tests::provider_error_projection_keeps_the_legacy_json_shape'
+        ),'lib'),
         @('device-controller-contract','execution','claw-device-bridge','robot_controller','hardware',@()),
         @('device-transport-fault-contract','execution','claw-device-bridge','tcp_device','hardware',@()),
         @('robot-brain-contract','execution','claw-runtime','robot_brain','hardware',@()),
@@ -353,6 +357,29 @@ function Get-RuntimeContractDefinitions {
             $definition[5] += @('facade::configured_model_tests::admission_timeout_preserves_the_durable_claim')
             $definition[5] += @('facade::configured_model_tests::dropped_start_waiter_keeps_claim_registration_and_original_permit','facade::configured_model_tests::dropped_start_waiter_quiesces_when_claim_settlement_fails','facade::configured_model_tests::resource_pause_before_registration_cancels_the_late_claim')
             $definition[5] += @('session::review::tests::managed_governance_review_preserves_state_and_settles_real_ledger','session::review::tests::managed_profile_apply_process_kill_keeps_pair_atomic')
+        }
+        if ($definition[0] -eq 'durable-media-contract') {
+            $definition[5] += @(
+                'agent::tests::request_projection_compresses_against_net_input_allowance',
+                'agent::tests::request_projection_preview_compression_and_send_share_one_assembly',
+                'context::closure_contract_tests::request_soft_budget_preserves_protected_boundary_and_rounding',
+                'facade::configured_model_tests::manual_compression_no_savings_keeps_session_timestamp_and_budget'
+            )
+        }
+        if ($definition[0] -eq 'provider-completion-contract') {
+            $definition[5] += @(
+                'tests::http_status_classification_reaches_runtime_without_body_text_escalation',
+                'tests::malformed_request_stays_permanent_despite_http_error_prefix',
+                'tests::interrupted_http_body_remains_transient_before_json_decoding',
+                'tests::provider_http_classification_survives_adapters_and_runtime_projection',
+                'tests::complete_invalid_json_is_permanent_across_provider_adapters',
+                'retry::tests::context_calls_forward_original_limits_and_release_stream_resources',
+                'retry::tests::cancelled_context_calls_drop_inner_pending_work',
+                'retry::tests::cancelled_context_backoff_does_not_start_another_attempt',
+                'retry::tests::zero_retry_context_request_keeps_one_physical_attempt',
+                'retry::tests::expired_context_does_not_start_chat_or_stream_attempts',
+                'retry::tests::original_context_deadline_prevents_followup_attempts'
+            )
         }
         if ($definition[0] -eq 'direct-tool-request-contract') {
             $definition[5] += @('chat_admission_rejections_do_not_create_durable_requests')

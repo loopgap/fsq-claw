@@ -586,7 +586,7 @@ impl Provider for AnthropicProvider {
         )
         .send()
         .await
-        .map_err(|e| ClawError::Provider(format!("HTTP error: {e}")))?;
+        .map_err(|error| crate::classify_request_error("HTTP error", error))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -597,10 +597,7 @@ impl Provider for AnthropicProvider {
             return Err(crate::classify_http_error(status, &error_text));
         }
 
-        let anthropic_response: AnthropicResponse = response
-            .json()
-            .await
-            .map_err(|e| ClawError::Provider(format!("Parse error: {e}")))?;
+        let anthropic_response: AnthropicResponse = crate::decode_json_response(response).await?;
 
         let mut text_parts = Vec::new();
         let mut tool_calls = Vec::new();
@@ -694,7 +691,7 @@ impl Provider for AnthropicProvider {
         )
         .send()
         .await
-        .map_err(|e| ClawError::Provider(format!("HTTP error: {e}")))?;
+        .map_err(|error| crate::classify_request_error("HTTP error", error))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -737,9 +734,9 @@ impl Provider for AnthropicProvider {
                         .collect();
                     futures::stream::iter(chunks)
                 }
-                Err(e) => futures::stream::iter(vec![Err(ClawError::Provider(format!(
-                    "Stream error: {e}"
-                )))]),
+                Err(e) => {
+                    futures::stream::iter(vec![Err(crate::classify_body_error("Stream error", e))])
+                }
             }
         });
 
@@ -756,12 +753,15 @@ impl Provider for AnthropicProvider {
             .header("anthropic-version", ANTHROPIC_API_VERSION)
             .send()
             .await
-            .map_err(|e| ClawError::Provider(format!("Warmup error: {e}")))?;
+            .map_err(|error| crate::classify_request_error("Warmup error", error))?;
 
         if response.status().is_success() {
             Ok(())
         } else {
-            Err(ClawError::Provider("Warmup failed".to_string()))
+            Err(crate::classify_http_error(
+                response.status(),
+                "Warmup failed",
+            ))
         }
     }
 
@@ -774,7 +774,7 @@ impl Provider for AnthropicProvider {
             .header("anthropic-version", ANTHROPIC_API_VERSION)
             .send()
             .await
-            .map_err(|e| ClawError::Provider(format!("HTTP error: {e}")))?;
+            .map_err(|error| crate::classify_request_error("HTTP error", error))?;
         let status = response.status();
         if !status.is_success() {
             let body = response
@@ -783,10 +783,7 @@ impl Provider for AnthropicProvider {
                 .unwrap_or_else(|_| "Unknown error".to_string());
             return Err(crate::classify_http_error(status, &body));
         }
-        let payload: AnthropicModelsResponse = response
-            .json()
-            .await
-            .map_err(|e| ClawError::Provider(format!("Parse error: {e}")))?;
+        let payload: AnthropicModelsResponse = crate::decode_json_response(response).await?;
         Ok(payload.data.into_iter().map(|model| model.id).collect())
     }
 }

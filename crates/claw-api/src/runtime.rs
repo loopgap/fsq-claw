@@ -593,7 +593,8 @@ impl RuntimeErrorInfo {
     #[must_use]
     pub fn from_error(error: &ClawError) -> Self {
         let (code, retryable, recovery_required) = match error {
-            ClawError::Provider(_) => ("provider", true, false),
+            ClawError::Provider(_) => ("provider", false, false),
+            ClawError::ProviderTransient(_) => ("provider", true, false),
             ClawError::Tool(_) => ("tool", false, false),
             ClawError::Memory(_) => ("memory", true, false),
             ClawError::Channel(_) => ("channel", true, false),
@@ -831,6 +832,46 @@ mod tests {
             detail: None,
         }];
         assert!(unsafe_request.validate().is_err());
+    }
+
+    #[test]
+    fn provider_retryability_preserves_type_without_parsing_the_message() {
+        for message in [
+            "HTTP error: connection reset",
+            "Stream error: connection reset",
+            "Warmup error: connection reset",
+            "API error (503): unavailable",
+            "Parse error: malformed response",
+        ] {
+            let permanent = RuntimeErrorInfo::from_error(&ClawError::Provider(message.into()));
+            let transient =
+                RuntimeErrorInfo::from_error(&ClawError::ProviderTransient(message.into()));
+            assert_eq!(permanent.code, "provider");
+            assert!(!permanent.retryable, "{message}");
+            assert!(!permanent.recovery_required);
+            assert_eq!(permanent.audit_reference, None);
+            assert_eq!(
+                transient,
+                RuntimeErrorInfo {
+                    retryable: true,
+                    ..permanent
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn provider_error_projection_keeps_the_legacy_json_shape() {
+        let legacy = serde_json::json!({
+            "code": "provider", "message": "Provider error: invalid request",
+            "retryable": false, "recovery_required": false, "audit_reference": null
+        });
+        let decoded: RuntimeErrorInfo = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy);
+        assert_eq!(
+            decoded,
+            RuntimeErrorInfo::from_error(&ClawError::Provider("invalid request".into()))
+        );
     }
 
     #[test]

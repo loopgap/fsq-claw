@@ -14,6 +14,18 @@ try {
         (($settlement[0].RequiredTests | Sort-Object) -join ',') -cne (($settlementCases | Sort-Object) -join ',')) {
         throw 'Real work settlement must retain its native multiwaiter, cancellation and readmission regressions'
     }
+    $providerErrorApi = @($contracts | Where-Object Name -eq 'provider-error-api-contract')
+    $providerErrorApiCases = @(
+        'runtime::tests::provider_retryability_preserves_type_without_parsing_the_message',
+        'runtime::tests::provider_error_projection_keeps_the_legacy_json_shape'
+    )
+    if ($providerErrorApi.Count -ne 1 -or $providerErrorApi[0].Group -ne 'execution' -or
+        $providerErrorApi[0].Stage -ne 'recovery' -or $providerErrorApi[0].Package -ne 'claw-api' -or
+        $providerErrorApi[0].SectionKind -ne 'unittests src/lib.rs' -or $providerErrorApi[0].SectionBin -ne 'claw_api' -or
+        $providerErrorApi[0].Command -notcontains '--lib' -or
+        (($providerErrorApi[0].RequiredTests | Sort-Object) -join ',') -cne (($providerErrorApiCases | Sort-Object) -join ',')) {
+        throw 'Provider error projection must preserve typed retryability and its existing JSON shape'
+    }
     $contextCases = @('agent::tests::build_request_reserves_output_tools_and_protocol_headroom','agent::tests::request_tool_catalog_uses_projected_costs_without_mutating_the_lease','agent::tests::request_tool_catalog_cannot_restore_disabled_or_missing_tools','agent::tests::agent_tool_profile_filters_prompt_and_fails_closed_at_dispatch','agent::tests::test_auxiliary_requests_share_the_hard_context_budget','agent::tests::streaming_text_preserves_token_order_and_persists_final_message','session::tests::persisted_request_budget_cannot_clear_read_only','services::tests::startup_read_probes_close_before_lifecycle_upgrade')
     $failureCases = @(($contracts | Where-Object Name -eq 'failure-race-unit-contract').RequiredTests)
     if (@($contextCases | Where-Object { $failureCases -notcontains $_ }).Count) {
@@ -277,6 +289,13 @@ try {
         'session::tests::conditional_session_projection_uses_managed_wal_and_reports_receipt_failure',
         'session::tests::conditional_session_projection_accepts_legacy_json_without_optional_fields'
     )
+    $requestBudgetCases = @(
+        'agent::tests::request_projection_compresses_against_net_input_allowance',
+        'agent::tests::request_projection_preview_compression_and_send_share_one_assembly',
+        'context::closure_contract_tests::request_soft_budget_preserves_protected_boundary_and_rounding',
+        'facade::configured_model_tests::manual_compression_no_savings_keeps_session_timestamp_and_budget'
+    )
+    $requiredContextCases += $requestBudgetCases
     if (@($requiredContextCases | Where-Object { $durableMedia[0].RequiredTests -notcontains $_ }).Count) {
         throw 'Context protection, real token savings and concurrent persistence must remain required'
     }
@@ -327,16 +346,31 @@ try {
     $completionProvider = @($contracts | Where-Object Name -eq 'provider-completion-contract')
     $completionRuntimeCases = @('agent::tests::truncated_chat_has_no_completed_checkpoint','agent::tests::truncated_stream_has_no_completed_checkpoint','agent::tests::truncated_tool_response_cannot_dispatch','facade::configured_model_tests::truncated_response_failure_survives_restart_without_replay')
     $completionProviderCases = @('ollama::tests::truncated_chat_preserves_done_reason','ollama::tests::truncated_stream_preserves_done_reason','ollama::tests::sampling_fields_are_forwarded_under_native_options','ollama::tests::nonterminal_chat_does_not_return_success')
+    $completionProviderCases += @(
+        'tests::http_status_classification_reaches_runtime_without_body_text_escalation',
+        'tests::malformed_request_stays_permanent_despite_http_error_prefix',
+        'tests::interrupted_http_body_remains_transient_before_json_decoding',
+        'tests::provider_http_classification_survives_adapters_and_runtime_projection',
+        'tests::complete_invalid_json_is_permanent_across_provider_adapters',
+        'retry::tests::context_calls_forward_original_limits_and_release_stream_resources',
+        'retry::tests::cancelled_context_calls_drop_inner_pending_work',
+        'retry::tests::cancelled_context_backoff_does_not_start_another_attempt',
+        'retry::tests::zero_retry_context_request_keeps_one_physical_attempt',
+        'retry::tests::expired_context_does_not_start_chat_or_stream_attempts',
+        'retry::tests::original_context_deadline_prevents_followup_attempts'
+    )
     if ($completionProvider.Count -ne 1 -or $completionProvider[0].Group -ne 'execution' -or
         $completionProvider[0].Stage -ne 'recovery' -or $completionProvider[0].Command -notcontains '--lib' -or
         (($completionProvider[0].RequiredTests | Sort-Object) -join ',') -cne (($completionProviderCases | Sort-Object) -join ',') -or
         @($completionRuntimeCases | Where-Object { $failureUnit[0].RequiredTests -notcontains $_ }).Count) {
         throw 'Provider completion must require actual adapter and durable runtime cases'
     }
-    foreach ($definition in (@($failureUnit[0], $completionProvider[0], $storage[0], $directTool[0]) + $modelSocket)) {
+    foreach ($definition in (@($failureUnit[0], $completionProvider[0], $providerErrorApi[0], $durableMedia[0], $storage[0], $directTool[0]) + $modelSocket)) {
         $expected = @($definition.RequiredTests)
         $added = switch ($definition.Name) {
             'provider-completion-contract' { $completionProviderCases }
+            'provider-error-api-contract' { $providerErrorApiCases }
+            'durable-media-contract' { $requestBudgetCases }
             'storage-accumulation-contract' { $addedStorageCases }
             'model-socket-admission-contract' { $requiredModelSocket }
             'direct-tool-request-contract' { $governanceToolCases }
@@ -357,6 +391,13 @@ try {
             }
         }
     }
+    $apiBatch = @(Get-RuntimeContractBatches -Contracts @($settlement[0], $providerErrorApi[0]))
+    if ($apiBatch.Count -ne 1 -or $apiBatch[0].Sections.Count -ne 2 -or
+        @($apiBatch[0].Command | Where-Object { $_ -eq '--lib' }).Count -ne 1 -or
+        (($apiBatch[0].Command[([Array]::IndexOf($apiBatch[0].Command,'--') + 2)..($apiBatch[0].Command.Count - 1)] | Sort-Object) -join ',') -cne
+        ((@($settlement[0].RequiredTests) + @($providerErrorApi[0].RequiredTests) | Sort-Object -Unique) -join ',')) {
+        throw 'Compatible API settlement and error contracts must share one exact library execution'
+    }
     $providerMedia = @($contracts | Where-Object Name -eq 'provider-tool-media-contract')
     $providerBatch = @(Get-RuntimeContractBatches -Contracts @($providerMedia[0], $completionProvider[0]))
     if ($providerBatch.Count -ne 1 -or $providerBatch[0].Sections.Count -ne 2 -or
@@ -365,7 +406,7 @@ try {
         ((@($providerMedia[0].RequiredTests) + @($completionProvider[0].RequiredTests) | Sort-Object -Unique) -join ',')) {
         throw 'Compatible provider completion and media cases must share one execution'
     }
-    $missingCaseCount = $completionRuntimeCases.Count + $completionProviderCases.Count + $addedStorageCases.Count + $modelSocket.Count * $requiredModelSocket.Count + $governanceToolCases.Count + $profileUnitCases.Count
+    $missingCaseCount = $completionRuntimeCases.Count + $completionProviderCases.Count + $providerErrorApiCases.Count + $requestBudgetCases.Count + $addedStorageCases.Count + $modelSocket.Count * $requiredModelSocket.Count + $governanceToolCases.Count + $profileUnitCases.Count
     Write-Output "Completion and storage parser self-checks passed; $missingCaseCount missing-case negatives; product tests=0."
 
     $walWriteCases = @(

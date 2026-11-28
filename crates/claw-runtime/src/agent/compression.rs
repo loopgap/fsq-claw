@@ -3,7 +3,6 @@
 use tracing::info;
 
 use super::Agent;
-use crate::intelligence::{AdaptiveCompressionPolicy, ModelCapabilities};
 
 impl Agent {
     /// Maybe compress the conversation context if compressor is configured.
@@ -23,27 +22,9 @@ impl Agent {
                 changed = true;
             }
         } else {
-            // Agents without an explicitly configured compressor still get a
-            // bounded, deterministic fallback. This avoids silently relying
-            // on eviction alone when a small model approaches its window.
-            let capabilities = ModelCapabilities::for_runtime(
-                self.context.token_budget(),
-                self.config.max_tokens as usize,
-                self.config.embedded,
-            );
-            let policy = AdaptiveCompressionPolicy::for_runtime(capabilities);
-            if self.context.estimated_tokens() > policy.trigger_tokens {
-                let messages = self.context.messages();
-                let compressed =
-                    claw_memory::compression::Compressor::new(policy.config).compress(&messages);
-                if self.context.replace_compressed_messages(compressed) {
-                    info!(
-                        "Adaptive compression: {} -> {} messages",
-                        messages.len(),
-                        self.context.len()
-                    );
-                    changed = true;
-                }
+            let before = self.context.estimated_tokens();
+            if self.compress_for_provider().is_ok() {
+                changed = self.context.estimated_tokens() < before;
             }
         }
 

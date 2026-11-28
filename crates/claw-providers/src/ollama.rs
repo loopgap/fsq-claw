@@ -402,7 +402,7 @@ impl Provider for OllamaProvider {
             Self::apply_request_timeout(self.client()?.post(&url).json(&ollama_request), request)
                 .send()
                 .await
-                .map_err(|e| ClawError::Provider(format!("HTTP error: {e}")))?;
+                .map_err(|error| crate::classify_request_error("HTTP error", error))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -413,10 +413,7 @@ impl Provider for OllamaProvider {
             return Err(crate::classify_http_error(status, &error_text));
         }
 
-        let ollama_response: OllamaChatResponse = response
-            .json()
-            .await
-            .map_err(|e| ClawError::Provider(format!("Parse error: {e}")))?;
+        let ollama_response: OllamaChatResponse = crate::decode_json_response(response).await?;
 
         if !ollama_response.done {
             return Err(ClawError::Provider(
@@ -489,7 +486,7 @@ impl Provider for OllamaProvider {
             Self::apply_request_timeout(self.client()?.post(&url).json(&ollama_request), request)
                 .send()
                 .await
-                .map_err(|e| ClawError::Provider(format!("HTTP error: {e}")))?;
+                .map_err(|error| crate::classify_request_error("HTTP error", error))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -546,7 +543,7 @@ impl Provider for OllamaProvider {
                         }
                         Some(Err(e)) => {
                             return Some((
-                                Err(ClawError::Provider(format!("Stream error: {e}"))),
+                                Err(crate::classify_body_error("Stream error", e)),
                                 (byte_stream, buffer, true),
                             ));
                         }
@@ -597,7 +594,7 @@ impl Provider for OllamaProvider {
             .get(format!("{}/api/tags", self.base_url))
             .send()
             .await
-            .map_err(|e| ClawError::Provider(format!("Warmup error: {e}")))?;
+            .map_err(|error| crate::classify_request_error("Warmup error", error))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -618,7 +615,7 @@ impl Provider for OllamaProvider {
             .get(&url)
             .send()
             .await
-            .map_err(|e| ClawError::Provider(format!("HTTP error: {e}")))?;
+            .map_err(|error| crate::classify_request_error("HTTP error", error))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -629,10 +626,7 @@ impl Provider for OllamaProvider {
             return Err(crate::classify_http_error(status, &error_text));
         }
 
-        let models_response: OllamaModelsResponse = response
-            .json()
-            .await
-            .map_err(|e| ClawError::Provider(format!("Parse error: {e}")))?;
+        let models_response: OllamaModelsResponse = crate::decode_json_response(response).await?;
 
         Ok(models_response.models.into_iter().map(|m| m.name).collect())
     }

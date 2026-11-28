@@ -1203,6 +1203,8 @@ pub struct ContextCompressionResult {
     pub before_tokens: usize,
     pub after_tokens: usize,
     pub entries_removed: usize,
+    /// Accounting from the same immutable request assembly used for compression.
+    pub budget: claw_api::budget::ContextBudgetSnapshot,
 }
 
 /// Observed work performed by this facade's periodic maintenance worker.
@@ -1963,6 +1965,28 @@ impl RuntimeFacade {
         self.controller.current().provider.is_available().await
     }
 
+    /// Preview a session working window using one new lease, without model I/O or writes.
+    /// This describes a prospective request, not an active run's original snapshot.
+    pub async fn session_context_preview(
+        &self,
+        session_id: &str,
+    ) -> Result<(crate::Session, claw_api::budget::ContextBudgetSnapshot), RuntimeFacadeError> {
+        let session = self
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| RuntimeFacadeError::Claw(ClawError::NotFound(session_id.to_string())))?;
+        let lease = self.controller.lease().await?;
+        let mut agent = self
+            .bind_agent_for(
+                &lease,
+                session.agent_id.as_deref().unwrap_or("default-agent"),
+            )
+            .await?;
+        agent.context.replace_messages(session.messages.clone());
+        let budget = agent.request_context_budget()?;
+        Ok((session, budget))
+    }
+
     /// Compress one durable thread using the same leased runtime snapshot as
     /// an active request, then persist the resulting messages atomically at
     /// the session boundary.
@@ -1978,16 +2002,13 @@ impl RuntimeFacade {
         let agent_id = session.agent_id.as_deref().unwrap_or("default-agent");
         let mut agent = self.bind_agent_for(&lease, agent_id).await?;
         let before_tokens = crate::TokenEstimator::estimate_messages(&session.messages);
-        agent.replace_messages(session.messages.clone());
-        agent.compress_to_fit();
+        agent.context.replace_messages(session.messages.clone());
+        let budget = agent.compress_for_provider().map_err(|error| match error {
+            ClawError::Context(message) => ClawError::ResourceLimit(message),
+            other => other,
+        })?;
         let messages = agent.messages();
         let after_tokens = crate::TokenEstimator::estimate_messages(&messages);
-        if after_tokens > agent.context.token_budget() {
-            return Err(ClawError::ResourceLimit(
-                "protected context exceeds the configured token budget".to_string(),
-            )
-            .into());
-        }
         if !self
             .services
             .session_manager()
@@ -2005,6 +2026,7 @@ impl RuntimeFacade {
             before_tokens,
             after_tokens,
             entries_removed,
+            budget,
         })
     }
 
@@ -15079,5 +15101,43 @@ mod configured_model_tests {
         )
         .unwrap();
         assert_eq!(fallback_models, fallback);
+    }
+
+    #[tokio::test]
+    async fn manual_compression_no_savings_keeps_session_timestamp_and_budget() {
+        let (facade, services, _directory) = test_facade().await;
+        let mut profile = facade.agent_tool_profile("default-agent").await.unwrap();
+        profile.enabled_tools = Some(std::collections::BTreeSet::new());
+        services
+            .session_manager()
+            .update_agent_tool_profile("default-agent", &profile)
+            .await
+            .unwrap();
+        facade.tool_profiles.write().await.clear();
+        let messages = vec![Message {
+            role: claw_api::Role::User,
+            content: "inspect".into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        facade
+            .save_session_messages("fault-thread", &messages)
+            .await
+            .unwrap();
+        let (before, preview) = facade
+            .session_context_preview("fault-thread")
+            .await
+            .unwrap();
+        let compressed = facade
+            .compress_session_to_fit("fault-thread")
+            .await
+            .unwrap();
+        let after = facade.get_session("fault-thread").await.unwrap().unwrap();
+        assert_eq!(compressed.budget, preview);
+        assert_eq!(compressed.messages, messages);
+        assert_eq!(compressed.before_tokens, compressed.after_tokens);
+        assert_eq!(before.updated_at, after.updated_at);
+        facade.shutdown().await.unwrap();
     }
 }

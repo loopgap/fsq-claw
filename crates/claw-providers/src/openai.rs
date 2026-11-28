@@ -556,7 +556,7 @@ impl Provider for OpenAIProvider {
         )
         .send()
         .await
-        .map_err(|e| ClawError::Provider(format!("HTTP error: {e}")))?;
+        .map_err(|error| crate::classify_request_error("HTTP error", error))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -567,10 +567,7 @@ impl Provider for OpenAIProvider {
             return Err(crate::classify_http_error(status, &error_text));
         }
 
-        let openai_response: OpenAIResponse = response
-            .json()
-            .await
-            .map_err(|e| ClawError::Provider(format!("Parse error: {e}")))?;
+        let openai_response: OpenAIResponse = crate::decode_json_response(response).await?;
 
         let choice = openai_response
             .choices
@@ -643,7 +640,7 @@ impl Provider for OpenAIProvider {
         )
         .send()
         .await
-        .map_err(|e| ClawError::Provider(format!("HTTP error: {e}")))?;
+        .map_err(|error| crate::classify_request_error("HTTP error", error))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -673,7 +670,7 @@ impl Provider for OpenAIProvider {
                 futures::stream::iter(chunks)
             }
             Err(e) => {
-                futures::stream::iter(vec![Err(ClawError::Provider(format!("Stream error: {e}")))])
+                futures::stream::iter(vec![Err(crate::classify_body_error("Stream error", e))])
             }
         });
 
@@ -689,12 +686,15 @@ impl Provider for OpenAIProvider {
             .header("Authorization", format!("Bearer {}", self.api_key))
             .send()
             .await
-            .map_err(|e| ClawError::Provider(format!("Warmup error: {e}")))?;
+            .map_err(|error| crate::classify_request_error("Warmup error", error))?;
 
         if response.status().is_success() {
             Ok(())
         } else {
-            Err(ClawError::Provider("Warmup failed".to_string()))
+            Err(crate::classify_http_error(
+                response.status(),
+                "Warmup failed",
+            ))
         }
     }
 
@@ -706,7 +706,7 @@ impl Provider for OpenAIProvider {
             .header("Authorization", format!("Bearer {}", self.api_key))
             .send()
             .await
-            .map_err(|e| ClawError::Provider(format!("HTTP error: {e}")))?;
+            .map_err(|error| crate::classify_request_error("HTTP error", error))?;
         let status = response.status();
         if !status.is_success() {
             let body = response
@@ -715,10 +715,7 @@ impl Provider for OpenAIProvider {
                 .unwrap_or_else(|_| "Unknown error".to_string());
             return Err(crate::classify_http_error(status, &body));
         }
-        let payload: OpenAIModelsResponse = response
-            .json()
-            .await
-            .map_err(|e| ClawError::Provider(format!("Parse error: {e}")))?;
+        let payload: OpenAIModelsResponse = crate::decode_json_response(response).await?;
         Ok(payload.data.into_iter().map(|model| model.id).collect())
     }
 }

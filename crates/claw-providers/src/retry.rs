@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use claw_api::{
-    ChatRequest, ClawError, Provider, ProviderDiagnostics, Response, Result, StreamChunk,
+    ChatRequest, ClawError, Provider, ProviderDiagnostics, ProviderRequestContext, Response,
+    Result, StreamChunk,
 };
 use futures::{Stream, StreamExt};
 use std::sync::Arc;
@@ -36,15 +37,29 @@ impl RetryingProvider {
         }
     }
 
-    async fn chat_with_retry(&self, request: &ChatRequest) -> Result<Response> {
+    async fn chat_with_retry(
+        &self,
+        request: &ChatRequest,
+        context: Option<&ProviderRequestContext>,
+    ) -> Result<Response> {
         crate::validate_chat_request(request)?;
         self.logical_calls.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
         let mut attempt = 1u32;
         let max_retries = request.max_retries.unwrap_or(self.max_retries).min(10);
         loop {
+            if context.is_some_and(|context| Instant::now() >= context.deadline) {
+                self.failed_logical_calls.fetch_add(1, Ordering::Relaxed);
+                return Err(ClawError::Timeout(
+                    "provider request deadline expired before attempt".into(),
+                ));
+            }
             self.physical_attempts.fetch_add(1, Ordering::Relaxed);
-            match self.inner.chat(request).await {
+            let response = match context {
+                Some(context) => self.inner.chat_with_context(request, context).await,
+                None => self.inner.chat(request).await,
+            };
+            match response {
                 Ok(response) => {
                     tracing::debug!(
                         provider = self.inner.name(),
@@ -78,7 +93,13 @@ impl RetryingProvider {
                         ),
                     );
                     tracing::warn!(provider = self.inner.name(), attempt, error_code = %error_code(&error), delay_ms = delay.as_millis() as u64, elapsed_ms = started.elapsed().as_millis() as u64, "transient provider error; retrying");
-                    tokio::time::sleep(delay).await;
+                    match context {
+                        Some(context) => {
+                            let retry_at = (Instant::now() + delay).min(context.deadline);
+                            tokio::time::sleep_until(retry_at.into()).await;
+                        }
+                        None => tokio::time::sleep(delay).await,
+                    }
                     attempt = attempt.saturating_add(1);
                 }
                 Err(error) => {
@@ -93,6 +114,7 @@ impl RetryingProvider {
     async fn stream_with_retry(
         &self,
         request: &ChatRequest,
+        context: Option<&ProviderRequestContext>,
     ) -> Result<Box<dyn Stream<Item = Result<StreamChunk>> + Send + Unpin>> {
         crate::validate_chat_request(request)?;
         self.logical_calls.fetch_add(1, Ordering::Relaxed);
@@ -100,9 +122,19 @@ impl RetryingProvider {
         let mut attempt = 1u32;
         let max_retries = request.max_retries.unwrap_or(self.max_retries).min(10);
         loop {
+            if context.is_some_and(|context| Instant::now() >= context.deadline) {
+                self.failed_logical_calls.fetch_add(1, Ordering::Relaxed);
+                return Err(ClawError::Timeout(
+                    "provider request deadline expired before attempt".into(),
+                ));
+            }
             self.physical_attempts.fetch_add(1, Ordering::Relaxed);
             self.stream_setup_attempts.fetch_add(1, Ordering::Relaxed);
-            match self.inner.stream_chat(request).await {
+            let response = match context {
+                Some(context) => self.inner.stream_chat_with_context(request, context).await,
+                None => self.inner.stream_chat(request).await,
+            };
+            match response {
                 Ok(stream) => {
                     tracing::debug!(
                         provider = self.inner.name(),
@@ -139,7 +171,13 @@ impl RetryingProvider {
                         ),
                     );
                     tracing::warn!(provider = self.inner.name(), attempt, error_code = %error_code(&error), delay_ms = delay.as_millis() as u64, elapsed_ms = started.elapsed().as_millis() as u64, "transient stream setup error; retrying");
-                    tokio::time::sleep(delay).await;
+                    match context {
+                        Some(context) => {
+                            let retry_at = (Instant::now() + delay).min(context.deadline);
+                            tokio::time::sleep_until(retry_at.into()).await;
+                        }
+                        None => tokio::time::sleep(delay).await,
+                    }
                     attempt = attempt.saturating_add(1);
                 }
                 Err(error) => {
@@ -156,7 +194,7 @@ fn error_code(error: &ClawError) -> &'static str {
     match error {
         ClawError::Timeout(_) => "timeout",
         ClawError::RateLimit(_) => "rate_limit",
-        ClawError::Provider(_) => "provider",
+        ClawError::Provider(_) | ClawError::ProviderTransient(_) => "provider",
         ClawError::Auth(_) => "auth",
         _ => "other",
     }
@@ -168,8 +206,24 @@ impl Provider for RetryingProvider {
         self.inner.name()
     }
 
+    fn resource_identity(&self) -> String {
+        self.inner.resource_identity()
+    }
+
+    fn resource_identity_for(&self, request: &ChatRequest) -> String {
+        self.inner.resource_identity_for(request)
+    }
+
     fn capabilities(&self) -> claw_api::ProviderCapabilities {
         self.inner.capabilities()
+    }
+
+    fn supports_request_cancellation(&self) -> bool {
+        self.inner.supports_request_cancellation()
+    }
+
+    fn supports_bounded_io(&self) -> bool {
+        self.inner.supports_bounded_io()
     }
 
     fn tool_names_for_request(
@@ -195,14 +249,30 @@ impl Provider for RetryingProvider {
     }
 
     async fn chat(&self, request: &ChatRequest) -> Result<Response> {
-        self.chat_with_retry(request).await
+        self.chat_with_retry(request, None).await
+    }
+
+    async fn chat_with_context(
+        &self,
+        request: &ChatRequest,
+        context: &ProviderRequestContext,
+    ) -> Result<Response> {
+        self.chat_with_retry(request, Some(context)).await
     }
 
     async fn stream_chat(
         &self,
         request: &ChatRequest,
     ) -> Result<Box<dyn Stream<Item = Result<StreamChunk>> + Send + Unpin>> {
-        self.stream_with_retry(request).await
+        self.stream_with_retry(request, None).await
+    }
+
+    async fn stream_chat_with_context(
+        &self,
+        request: &ChatRequest,
+        context: &ProviderRequestContext,
+    ) -> Result<Box<dyn Stream<Item = Result<StreamChunk>> + Send + Unpin>> {
+        self.stream_with_retry(request, Some(context)).await
     }
 
     async fn warmup(&self) -> Result<()> {
@@ -250,6 +320,7 @@ mod tests {
             &self,
             _request: &ChatRequest,
         ) -> Result<Box<dyn Stream<Item = Result<StreamChunk>> + Send + Unpin>> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
             Err(ClawError::Timeout("setup".to_string()))
         }
         async fn warmup(&self) -> Result<()> {
@@ -419,5 +490,353 @@ mod tests {
         ));
         assert_eq!(attempts.load(Ordering::SeqCst), 0);
         assert_eq!(provider.diagnostics(), ProviderDiagnostics::default());
+    }
+
+    struct RequestDrop(Arc<AtomicUsize>);
+
+    impl Drop for RequestDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct ContextProvider {
+        expected: ProviderRequestContext,
+        cancellation: bool,
+        bounded: bool,
+        pending_setup: bool,
+        calls: AtomicUsize,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl ContextProvider {
+        fn new(
+            expected: ProviderRequestContext,
+            guarantees: (bool, bool),
+            pending_setup: bool,
+        ) -> Self {
+            Self {
+                expected,
+                cancellation: guarantees.0,
+                bounded: guarantees.1,
+                pending_setup,
+                calls: AtomicUsize::new(0),
+                dropped: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        async fn begin_request(&self, context: &ProviderRequestContext) -> Result<RequestDrop> {
+            assert_eq!(context.call_id, self.expected.call_id);
+            assert_eq!(context.trace_id, self.expected.trace_id);
+            assert_eq!(context.deadline, self.expected.deadline);
+            assert_eq!(context.deadline_utc, self.expected.deadline_utc);
+            assert_eq!(context.max_request_bytes, self.expected.max_request_bytes);
+            assert_eq!(context.max_response_bytes, self.expected.max_response_bytes);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if context.max_request_bytes == 0 || context.max_response_bytes == 0 {
+                return Err(ClawError::ResourceLimit("fixture byte limit".into()));
+            }
+            let request = RequestDrop(self.dropped.clone());
+            if self.pending_setup {
+                std::future::pending::<()>().await;
+            }
+            Ok(request)
+        }
+    }
+
+    #[async_trait]
+    impl Provider for ContextProvider {
+        fn name(&self) -> &'static str {
+            "context-fixture"
+        }
+        fn resource_identity(&self) -> String {
+            "trusted:endpoint".into()
+        }
+        fn resource_identity_for(&self, request: &ChatRequest) -> String {
+            format!("trusted:{}", request.model)
+        }
+        fn supports_request_cancellation(&self) -> bool {
+            self.cancellation
+        }
+        fn supports_bounded_io(&self) -> bool {
+            self.bounded
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn chat(&self, _: &ChatRequest) -> Result<Response> {
+            panic!("trusted context must reach the original provider");
+        }
+        async fn stream_chat(
+            &self,
+            _: &ChatRequest,
+        ) -> Result<Box<dyn Stream<Item = Result<StreamChunk>> + Send + Unpin>> {
+            panic!("trusted stream context must reach the original provider");
+        }
+        async fn chat_with_context(
+            &self,
+            _: &ChatRequest,
+            context: &ProviderRequestContext,
+        ) -> Result<Response> {
+            let _request = self.begin_request(context).await?;
+            Ok(Response {
+                content: Some("ok".into()),
+                tool_calls: None,
+                finish_reason: Some("stop".into()),
+                usage: None,
+            })
+        }
+        async fn stream_chat_with_context(
+            &self,
+            _: &ChatRequest,
+            context: &ProviderRequestContext,
+        ) -> Result<Box<dyn Stream<Item = Result<StreamChunk>> + Send + Unpin>> {
+            let request = self.begin_request(context).await?;
+            Ok(Box::new(
+                futures::stream::pending::<Result<StreamChunk>>().inspect(move |_| {
+                    let _keep_alive = &request;
+                }),
+            ))
+        }
+        async fn warmup(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn models(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn context() -> ProviderRequestContext {
+        ProviderRequestContext {
+            call_id: "original-call".into(),
+            trace_id: "original-trace".into(),
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+            deadline_utc: "2026-11-28T01:02:03Z".parse().unwrap(),
+            max_request_bytes: 61,
+            max_response_bytes: 23,
+        }
+    }
+
+    #[test]
+    fn wrapper_preserves_inner_resource_identity_and_guarantees() {
+        for (cancellation, bounded) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let inner = Arc::new(ContextProvider::new(
+                context(),
+                (cancellation, bounded),
+                false,
+            ));
+            let provider = RetryingProvider::new(inner, 0);
+            assert_eq!(provider.resource_identity(), "trusted:endpoint");
+            assert_eq!(provider.resource_identity_for(&request()), "trusted:test");
+            assert_eq!(provider.supports_request_cancellation(), cancellation);
+            assert_eq!(provider.supports_bounded_io(), bounded);
+        }
+    }
+
+    #[tokio::test]
+    async fn context_calls_forward_original_limits_and_release_stream_resources() {
+        for streaming in [false, true] {
+            for (request_bytes, response_bytes) in [(0, 23), (61, 0), (61, 23)] {
+                let mut context = context();
+                context.max_request_bytes = request_bytes;
+                context.max_response_bytes = response_bytes;
+                let inner = Arc::new(ContextProvider::new(context.clone(), (true, true), false));
+                let provider = RetryingProvider::new(inner.clone(), 3);
+                let mut request = request();
+                request.max_retries = Some(0);
+                let result = if streaming {
+                    provider
+                        .stream_chat_with_context(&request, &context)
+                        .await
+                        .map(drop)
+                } else {
+                    provider
+                        .chat_with_context(&request, &context)
+                        .await
+                        .map(drop)
+                };
+                let bounded = request_bytes == 0 || response_bytes == 0;
+                if bounded {
+                    assert!(matches!(result, Err(ClawError::ResourceLimit(_))));
+                } else {
+                    result.expect("valid context should reach the original provider");
+                }
+                assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(inner.dropped.load(Ordering::SeqCst), usize::from(!bounded));
+                assert_eq!(provider.diagnostics().physical_attempts, 1);
+                assert_eq!(provider.diagnostics().retries, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_context_calls_drop_inner_pending_work() {
+        for streaming in [false, true] {
+            let context = context();
+            let inner = Arc::new(ContextProvider::new(context.clone(), (true, true), true));
+            let inner_lifetime = Arc::downgrade(&inner);
+            let provider = RetryingProvider::new(inner.clone(), 3);
+            let mut request = request();
+            request.max_retries = Some(0);
+            let mut call = Box::pin(async {
+                if streaming {
+                    provider
+                        .stream_chat_with_context(&request, &context)
+                        .await
+                        .map(drop)
+                } else {
+                    provider
+                        .chat_with_context(&request, &context)
+                        .await
+                        .map(drop)
+                }
+            });
+            assert!(futures::poll!(call.as_mut()).is_pending());
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(inner.dropped.load(Ordering::SeqCst), 0);
+            drop(call);
+            assert_eq!(inner.dropped.load(Ordering::SeqCst), 1);
+            assert_eq!(provider.diagnostics().physical_attempts, 1);
+            assert_eq!(provider.diagnostics().retries, 0);
+            drop(provider);
+            drop(inner);
+            assert!(inner_lifetime.upgrade().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_context_backoff_does_not_start_another_attempt() {
+        for streaming in [false, true] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let inner = Arc::new(FlakyProvider {
+                attempts: attempts.clone(),
+                failures: usize::MAX,
+            });
+            let inner_lifetime = Arc::downgrade(&inner);
+            let provider = RetryingProvider::new(inner.clone(), 3);
+            let request = request();
+            let context = context();
+            let mut call = Box::pin(async {
+                if streaming {
+                    provider
+                        .stream_chat_with_context(&request, &context)
+                        .await
+                        .map(drop)
+                } else {
+                    provider
+                        .chat_with_context(&request, &context)
+                        .await
+                        .map(drop)
+                }
+            });
+            assert!(futures::poll!(call.as_mut()).is_pending());
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(provider.diagnostics().retries, 1);
+            drop(call);
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(provider.diagnostics().physical_attempts, 1);
+            drop(provider);
+            drop(inner);
+            assert!(inner_lifetime.upgrade().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_retry_context_request_keeps_one_physical_attempt() {
+        for streaming in [false, true] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let provider = RetryingProvider::new(
+                Arc::new(FlakyProvider {
+                    attempts: attempts.clone(),
+                    failures: usize::MAX,
+                }),
+                3,
+            );
+            let mut request = request();
+            request.max_retries = Some(0);
+            let context = context();
+            let result = if streaming {
+                provider
+                    .stream_chat_with_context(&request, &context)
+                    .await
+                    .map(drop)
+            } else {
+                provider
+                    .chat_with_context(&request, &context)
+                    .await
+                    .map(drop)
+            };
+            assert!(result.is_err());
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            let diagnostics = provider.diagnostics();
+            assert_eq!(diagnostics.logical_calls, 1);
+            assert_eq!(diagnostics.physical_attempts, 1);
+            assert_eq!(diagnostics.stream_setup_attempts, u64::from(streaming));
+            assert_eq!(diagnostics.retries, 0);
+            assert_eq!(diagnostics.failed_logical_calls, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_context_does_not_start_chat_or_stream_attempts() {
+        for streaming in [false, true] {
+            let mut context = context();
+            context.deadline = Instant::now();
+            let inner = Arc::new(ContextProvider::new(context.clone(), (true, true), false));
+            let provider = RetryingProvider::new(inner.clone(), 3);
+            let request = request();
+            let result = if streaming {
+                provider
+                    .stream_chat_with_context(&request, &context)
+                    .await
+                    .map(drop)
+            } else {
+                provider
+                    .chat_with_context(&request, &context)
+                    .await
+                    .map(drop)
+            };
+            assert!(matches!(result, Err(ClawError::Timeout(_))));
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 0);
+            let diagnostics = provider.diagnostics();
+            assert_eq!(diagnostics.logical_calls, 1);
+            assert_eq!(diagnostics.physical_attempts, 0);
+            assert_eq!(diagnostics.stream_setup_attempts, 0);
+            assert_eq!(diagnostics.retries, 0);
+            assert_eq!(diagnostics.failed_logical_calls, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn original_context_deadline_prevents_followup_attempts() {
+        for streaming in [false, true] {
+            let mut context = context();
+            context.deadline = Instant::now() + std::time::Duration::from_millis(100);
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let provider = RetryingProvider::new(
+                Arc::new(FlakyProvider {
+                    attempts: attempts.clone(),
+                    failures: usize::MAX,
+                }),
+                3,
+            );
+            let request = request();
+            let result = if streaming {
+                provider
+                    .stream_chat_with_context(&request, &context)
+                    .await
+                    .map(drop)
+            } else {
+                provider
+                    .chat_with_context(&request, &context)
+                    .await
+                    .map(drop)
+            };
+            assert!(matches!(result, Err(ClawError::Timeout(_))));
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(provider.diagnostics().physical_attempts, 1);
+            assert_eq!(provider.diagnostics().failed_logical_calls, 1);
+        }
     }
 }
