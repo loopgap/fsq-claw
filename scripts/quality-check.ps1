@@ -1914,7 +1914,7 @@ try {
     # qualification and cleanup of the cache that produced the evidence.
     $budgetFailure = $_.Exception.Message
     $budgetStage = $selectedStages[-1]
-    $budgetLogPath = Join-Path $LogDir ("{0}-cargo-target-budget.log" -f $budgetStage)
+    $budgetLogPath = Get-StepLogPath -Step ([pscustomobject]@{ Stage = $budgetStage; Name = 'cargo-target-budget' })
     [IO.File]::WriteAllText($budgetLogPath, $budgetFailure + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
     $results.Add([pscustomobject]@{
         Stage = $budgetStage

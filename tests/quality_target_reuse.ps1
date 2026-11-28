@@ -7,7 +7,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $repoRoot "scripts/quality-check.ps1"), [ref]$tokens, [ref]$parseErrors
 )
 if ($parseErrors.Count) { throw "Quality script does not parse: $parseErrors" }
-foreach ($name in @("Read-CargoTargetMarker", "Assert-CargoTargetMarkerOwner", "Assert-CargoTargetRunMarker", "Remove-OwnedCargoTarget", "Initialize-OwnedCargoTarget")) {
+foreach ($name in @("Read-CargoTargetMarker", "Assert-CargoTargetMarkerOwner", "Assert-CargoTargetRunMarker", "Remove-OwnedCargoTarget", "Initialize-OwnedCargoTarget", "Get-StepLogPath")) {
     $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     if ($null -eq $definition) { throw "Missing quality function: $name" }
     Invoke-Expression $definition.Extent.Text
@@ -280,6 +280,7 @@ $global:cacheProbeLines
         $cargoTargetDir = $target
         $repositoryRoot = $cacheRepository
         $selectedStages = @('hygiene')
+        $script:QualityRunId = 'first-final-budget'
         $LogDir = Join-Path $fixtureRoot 'final-budget-logs'
         [IO.Directory]::CreateDirectory($LogDir) | Out-Null
         $results = [Collections.Generic.List[object]]::new()
@@ -296,6 +297,7 @@ $global:cacheProbeLines
             [IO.File]::ReadAllText($sentinel) -cne 'preserve compiled dependencies') {
             throw 'Final growth must retain earlier results, a required failure and the original cache'
         }
+        $firstBudgetFailure = $results[1]
         $script:MaxCargoTargetBytes = $finalBytes
         $results = [Collections.Generic.List[object]]::new()
         . $finalBudgetBlock
@@ -310,11 +312,24 @@ $global:cacheProbeLines
                 param([string]$CacheRoot)
                 throw "Joint cache budget refusal: $CacheRoot"
             }
+            $script:QualityRunId = 'second-final-budget'
             . $finalBudgetBlock
             if (-not $cargoTargetBudgetCheckFailed -or $results.Count -ne 1 -or
                 $results[0].Status -ne 'Fail' -or -not $results[0].Required -or
                 $results[0].Note -notmatch 'Joint cache budget refusal') {
                 throw 'Joint cache refusal must remain an explicit required failure'
+            }
+            $secondBudgetFailure = $results[0]
+            if ($secondBudgetFailure.LogPath -ceq $firstBudgetFailure.LogPath -or
+                (Split-Path -Leaf (Split-Path -Parent $firstBudgetFailure.LogPath)) -cne 'first-final-budget' -or
+                (Split-Path -Leaf (Split-Path -Parent $secondBudgetFailure.LogPath)) -cne 'second-final-budget' -or
+                -not (Test-Path -LiteralPath $firstBudgetFailure.LogPath -PathType Leaf) -or
+                -not (Test-Path -LiteralPath $secondBudgetFailure.LogPath -PathType Leaf) -or
+                $firstBudgetFailure.LogSha256 -cne (Get-FileHash -LiteralPath $firstBudgetFailure.LogPath -Algorithm SHA256).Hash.ToLowerInvariant() -or
+                $firstBudgetFailure.LogBytes -ne (Get-Item -LiteralPath $firstBudgetFailure.LogPath).Length -or
+                $secondBudgetFailure.LogSha256 -cne (Get-FileHash -LiteralPath $secondBudgetFailure.LogPath -Algorithm SHA256).Hash.ToLowerInvariant() -or
+                $secondBudgetFailure.LogBytes -ne (Get-Item -LiteralPath $secondBudgetFailure.LogPath).Length) {
+                throw 'Final budget failures from separate runs must retain distinct logs and unchanged evidence'
             }
         } finally {
             Set-Item Function:Assert-VerificationCacheBudget -Value $originalCacheAssert
