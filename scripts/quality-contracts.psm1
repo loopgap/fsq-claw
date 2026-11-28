@@ -20,6 +20,7 @@ function Add-BoundedLogRecord {
     if ($recordBytes.Length -le $payloadBudget) {
         $Stream.Write($recordBytes, 0, $recordBytes.Length)
         $BytesWritten.Value = [int64]$BytesWritten.Value + $recordBytes.Length
+        $Stream.Flush()
         return
     }
 
@@ -34,6 +35,7 @@ function Add-BoundedLogRecord {
         $BytesWritten.Value = [int64]$BytesWritten.Value + $markerBytes.Length
     }
     $Truncated.Value = $true
+    $Stream.Flush()
 }
 
 # Explicit opt-in observation; raw Cargo events stay in the original bounded log.

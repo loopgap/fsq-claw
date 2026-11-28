@@ -477,18 +477,22 @@ $lines = switch ($Format) {
     Unittest { @('Ran 1 test in 0.001s', 'OK') }
     Vitest { @('Test Files  1 passed (1)', 'Tests  1 passed (1)') }
 }
-$lines | Write-Output
+$progressLines = if ($Format -eq 'Cargo') { $lines[0..($lines.Count - 2)] } else { $lines }
+$progressLines | Write-Output
 $timer = [Diagnostics.Stopwatch]::StartNew()
 while ($timer.ElapsedMilliseconds -lt 5000) {
     try {
         $reader = [IO.StreamReader]::new([IO.FileStream]::new($ObservedLog, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite))
         try {
-            if ($reader.ReadToEnd().Contains($lines[-1])) { exit 0 }
+            if ($reader.ReadToEnd().Contains($progressLines[-1])) {
+                if ($Format -eq 'Cargo') { Write-Output $lines[-1] }
+                exit 0
+            }
         } finally { $reader.Dispose() }
     } catch [IO.IOException] { }
     Start-Sleep -Milliseconds 10
 }
-throw 'The completed section was not readable while its process was still running.'
+throw 'Emitted progress was not readable while its process was still running.'
 '@)
     foreach ($format in @('Cargo','Unittest','Vitest')) {
         $progressLog = Join-Path $fixtureRoot "live-progress-$format.log"
@@ -499,7 +503,7 @@ throw 'The completed section was not readable while its process was still runnin
             $parameters.RequiredTests = @('progress_case')
         }
         $progress = Invoke-ContractTest @parameters
-        if (-not $progress.Passed -or $progress.ExecutedTests -ne 1) {
+        if (-not $progress.Passed -or $progress.ExitCode -ne 0 -or $progress.ExecutedTests -ne 1) {
             throw "Live $format section visibility must not wait for process exit."
         }
     }

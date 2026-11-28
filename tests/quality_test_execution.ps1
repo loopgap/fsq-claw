@@ -178,6 +178,56 @@ try {
         finally { Pop-Location }
         Write-Output 'Unix ripgrep argument contracts passed.'
     }
+    $progressChild = Join-Path $fixtureRoot 'live-progress.ps1'
+    [IO.File]::WriteAllText($progressChild, @'
+param([string]$ObservedLog)
+$ErrorActionPreference = 'Stop'
+$progressLine = 'test progress_case ... ok'
+Write-Output $progressLine
+$timer = [Diagnostics.Stopwatch]::StartNew()
+while ($timer.ElapsedMilliseconds -lt 5000) {
+    try {
+        $reader = [IO.StreamReader]::new([IO.FileStream]::new($ObservedLog, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite))
+        try {
+            if ($reader.ReadToEnd().Contains($progressLine)) {
+                Write-Output 'Tests 1 passed (1)'
+                exit 0
+            }
+        } finally { $reader.Dispose() }
+    } catch [IO.IOException] { }
+    Start-Sleep -Milliseconds 10
+}
+throw 'Ordinary progress was not readable before its summary and process exit.'
+'@)
+    $progressStep = New-Step 'live-progress' 'hygiene' 'Maintainability' @('pwsh','-NoProfile','-File',$progressChild) -RequireTestExecution $true -TestFramework 'Vitest'
+    $progressStep.Command += @('-ObservedLog', (Get-StepLogPath $progressStep))
+    $progress = Invoke-Step $progressStep
+    if ($progress.Status -ne 'Pass' -or $progress.ExitCode -ne 0 -or $progress.LogTruncated -or
+        (Get-FileHash -LiteralPath $progress.LogPath).Hash.ToLowerInvariant() -cne $progress.LogSha256) {
+        throw 'Invoke-Step ordinary progress must be readable before its summary and process exit.'
+    }
+    $boundedPath = Join-Path $fixtureRoot 'bounded-live-progress.log'
+    $boundedStream = [IO.FileStream]::new($boundedPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    $boundedReader = $null
+    $boundedBytes = [int64]0
+    $boundedTruncated = $false
+    try {
+        $boundedReader = [IO.StreamReader]::new([IO.FileStream]::new($boundedPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite))
+        Add-BoundedLogRecord -Stream $boundedStream -Text 'accepted progress' -MaxBytes 256 -BytesWritten ([ref]$boundedBytes) -Truncated ([ref]$boundedTruncated)
+        if ($boundedReader.ReadToEnd() -cne ('accepted progress' + [Environment]::NewLine)) { throw 'Accepted record was not published before stream disposal' }
+        Add-BoundedLogRecord -Stream $boundedStream -Text ('x' * 512) -MaxBytes 256 -BytesWritten ([ref]$boundedBytes) -Truncated ([ref]$boundedTruncated)
+        $boundedReader.DiscardBufferedData()
+        $boundedReader.BaseStream.Position = 0
+        if (-not $boundedTruncated -or $boundedBytes -ne 256 -or
+            -not $boundedReader.ReadToEnd().Contains('[truncated] step log exceeded 256 bytes')) {
+            throw 'Bounded truncation marker was not published before stream disposal'
+        }
+        Add-BoundedLogRecord -Stream $boundedStream -Text 'ignored after truncation' -MaxBytes 256 -BytesWritten ([ref]$boundedBytes) -Truncated ([ref]$boundedTruncated)
+        if ($boundedBytes -ne 256 -or (Get-Item -LiteralPath $boundedPath).Length -ne 256) { throw 'Truncated stream exceeded its byte limit' }
+    } finally {
+        if ($null -ne $boundedReader) { $boundedReader.Dispose() }
+        $boundedStream.Dispose()
+    }
     foreach ($case in $cases) {
         $childPath = Join-Path $fixtureRoot ($case.Name + ".ps1")
         $childLines = @($case.Lines | ForEach-Object { "Write-Output '" + $_.Replace("'", "''") + "'" }) + "exit $($case.Exit)"
