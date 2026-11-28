@@ -75,7 +75,64 @@ $LogDir = $fixtureRoot
 $LogTailLines = 20
 $QuietAdvisory = $false
 $QuietAudit = $false
+# Collector fixtures do not execute Cargo, change gate results, or authorize cache deletion.
+$originalObservationFlag = $env:CLAW_VERIFY_OBSERVE_CARGO
+try {
+    $env:CLAW_VERIFY_OBSERVE_CARGO = '0'
+    if ($null -ne (New-CargoArtifactObservation -Command @('cargo','test'))) { throw 'Observation must be opt-in' }
+    $singleCommand = @('single-program-fixture')
+    $singleObservation = New-CargoArtifactObservation -Command $singleCommand
+    [string[]]$singleActualCommand = if ($null -eq $singleObservation) { $singleCommand } else { $singleObservation.ActualCommand }
+    $singleProgram = $singleActualCommand[0]
+    if ($singleActualCommand.Count -ne 1 -or $singleProgram -cne 'single-program-fixture') { throw 'Default single-program execution was split into characters' }
+    $env:CLAW_VERIFY_OBSERVE_CARGO = '1'
+    $observationCommand = @('cargo','test','--locked','--','--exact','test with spaces')
+    $observation = New-CargoArtifactObservation -Command $observationCommand
+    if (($observation.ActualCommand -join '|') -cne 'cargo|test|--locked|--message-format=json-render-diagnostics|--|--exact|test with spaces') { throw 'Observation changed argument boundaries' }
+    $rustupObservation = New-CargoArtifactObservation -Command @('rustup','run','stable','cargo','clippy','--','-D','warnings')
+    if ($rustupObservation.ActualCommand[5] -cne '--message-format=json-render-diagnostics') { throw 'rustup Cargo was not recognized' }
+    if ($null -ne (New-CargoArtifactObservation -Command @('cargo','tree'))) { throw 'Non-compiling command was changed' }
+    $existingFormat = New-CargoArtifactObservation -Command @('cargo','test','--message-format=json')
+    if ($existingFormat.Observing -or $existingFormat.ActualCommand.Count -ne 3) { throw 'Existing message format was rewritten' }
+    $lines = @(
+        '{"reason":"compiler-artifact","package_id":"fixture","target":{"name":"fixture"},"filenames":["/target/fixture"],"fresh":true}',
+        '{"reason":"compiler-artifact","package_id":"fixture-other-deps","target":{"name":"fixture"},"filenames":["/target/fixture-other"],"fresh":false}',
+        '{"reason":"build-script-executed","package_id":"fixture","out_dir":"/target/build/fixture/out"}',
+        '{"reason":"build-finished","success":true}',
+        'Running unittests src/lib.rs (/target/fixture)',
+        'running 1 test',
+        'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+    )
+    foreach ($line in $lines) {
+        $output = @(Update-CargoArtifactObservation -Observation $observation -Line $line)
+        if ($output.Count) { throw 'Collector polluted the child output pipeline' }
+    }
+    $receipt = Complete-CargoArtifactObservation -Observation $observation -ChildExitCode 0 -LogTruncated $false
+    if ($receipt.Status -cne 'Observed' -or $receipt.FreshArtifacts -ne 1 -or
+        $receipt.EventCounts['compiler-artifact'] -ne 2 -or $receipt.EventCounts['build-script-executed'] -ne 1 -or
+        $receipt.ClosureComplete -or $receipt.CanAuthorizeGc) { throw 'Observation summary claimed unsupported evidence' }
+    foreach ($case in @(@{ Code=7; Truncated=$false }, @{ Code=0; Truncated=$true })) {
+        $receipt = Complete-CargoArtifactObservation -Observation $observation -ChildExitCode $case.Code -LogTruncated $case.Truncated
+        if ($receipt.Status -cne 'Incomplete' -or $receipt.ChildExitCode -ne $case.Code) { throw 'Observation masked child failure or truncation' }
+    }
+    $invalidArtifact = New-CargoArtifactObservation -Command @('cargo','test')
+    Update-CargoArtifactObservation -Observation $invalidArtifact -Line '{"reason":"compiler-artifact","fresh":true}'
+    if ($invalidArtifact.Reasons.Count -ne 1) { throw 'Invalid artifact fields were not checked before build-finished' }
+    foreach ($line in $lines) { Update-CargoArtifactObservation -Observation $invalidArtifact -Line $line }
+    if ((Complete-CargoArtifactObservation -Observation $invalidArtifact -ChildExitCode 0 -LogTruncated $false).Status -cne 'Incomplete') { throw 'Invalid artifact was hidden by a later successful build' }
+    foreach ($badLine in @('{broken', '{"reason":"unknown"}', '{"reason":"build-finished","success":true}')) {
+        $bad = New-CargoArtifactObservation -Command @('cargo','test')
+        foreach ($line in $lines) { Update-CargoArtifactObservation -Observation $bad -Line $line }
+        Update-CargoArtifactObservation -Observation $bad -Line $badLine
+        if ((Complete-CargoArtifactObservation -Observation $bad -ChildExitCode 0 -LogTruncated $false).Status -cne 'Incomplete') { throw 'Malformed, unknown or late event was accepted' }
+    }
+    $missing = New-CargoArtifactObservation -Command @('cargo','test')
+    if ((Complete-CargoArtifactObservation -Observation $missing -ChildExitCode 0 -LogTruncated $false).Status -cne 'Incomplete') { throw 'Missing build events were accepted' }
+}
+finally { $env:CLAW_VERIFY_OBSERVE_CARGO = $originalObservationFlag }
+
 $cases = @(
+    @{ Name='single-program'; Format='Vitest'; Lines=@('Tests 1 passed (1)'); Status='Pass'; Exit=0; SingleProgram=$true },
     @{ Name="python-pass"; Format="Unittest"; Lines=@("Ran 3 tests in 0.010s", "OK (skipped=1)"); Status="Pass"; Exit=0 },
     @{ Name="python-empty"; Format="Unittest"; Lines=@("Ran 0 tests in 0.000s", "OK"); Status="Fail"; Exit=0 },
     @{ Name="python-skipped"; Format="Unittest"; Lines=@("Ran 3 tests in 0.010s", "OK (skipped=3)"); Status="Fail"; Exit=0 },
@@ -125,6 +182,7 @@ try {
         $childPath = Join-Path $fixtureRoot ($case.Name + ".ps1")
         $childLines = @($case.Lines | ForEach-Object { "Write-Output '" + $_.Replace("'", "''") + "'" }) + "exit $($case.Exit)"
         $command = @("pwsh", "-NoProfile", "-File", $childPath)
+        if ($case.ContainsKey("SingleProgram")) { $command = @($childPath) }
         if ($case.ContainsKey("ForwardOptions")) {
             $childLines = @('if ($args.Count -ne 2 -or $args[0] -cne "--" -or $args[1] -cne "--run") { exit 1 }') + $childLines
             $command += @("--", "--run")

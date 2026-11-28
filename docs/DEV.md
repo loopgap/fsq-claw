@@ -406,6 +406,10 @@ pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all -StrictGitState -Carg
 
 质量门禁在确认外置 target 的路径和归属后，分别在执行命令前和全部命令结束后统计普通文件的逻辑字节，并在报告中记录两次结果和固定的 8 GiB 上限。目录内出现链接、扫描出错或超额时停止，不自动清理；即使指定了 `-CleanupCargoTarget`，容量检查失败时也保留该目录，其他情况下该选项的清理行为不变。这只是两个时点的检查，不是文件系统配额，不能阻止构建中途的峰值或其他进程并发写入；逻辑字节也不等于磁盘实际分配空间。
 
+需要观察 Cargo 编译事件时，可在当前 PowerShell 进程显式设置 `$env:CLAW_VERIFY_OBSERVE_CARGO = '1'`，完成后移除该环境变量。`quality-check.ps1 -InContainer` 仅将该精确值透传为容器环境变量，其他值不透传。`Invoke-Step` 与 `Invoke-ContractTest` 共用观察器，只对识别的 Cargo 编译命令追加机器输出格式；已有 `--message-format` 时保持原命令并标为 `Incomplete`。默认不启用，任意脚本内部的其他写入者不因此获得覆盖。
+
+原有有界合并日志是事件的唯一载荷，`CargoObservation` 仅附命令、计数和完整性摘要；实际 artifact 路径仍从父结果 `LogPath` 对应的原始事件读取，并核对 `LogSha256`。未知或损坏事件、缺少成功结束事件、子进程失败或日志截断均标为 `Incomplete`，观察结果不改变原退出码、实际测试执行或 section 判定。合并流也可能包含测试自行输出的 JSON，因此这些记录不能证明完整缓存保留闭包、所有写入者覆盖或授权 GC。真实 Cargo 输出协议及跨平台兼容需要独立验收，合成事件测试不能替代。
+
 缓存后端需先验证 Cargo 所需的时间精度；2026-11-28 的探针确认当前 Windows Docker bind 将亚秒 mtime 取整，原生 Linux 目录保留精度。稳定 compiler、SQLite 路径和 host 编译配置后仍发生同输入重编译，因此不在该后端重复大构建来验收热缓存，不通过修改时间戳、生产 sleep 或整套 clean 掩盖原因。原生卷迁移必须先登记归属、排空消费者和证明恢复路径，旧根与新卷共同遵守原 8 GiB。使用 `scripts/migrate-verification-cache.ps1 -VolumeName <明确卷名> -ReceiptPath <仓库.tmp内回执>` 进行一次迁移；中断时只续接同一归属和卷。完成登记并投入构建后，journal 是迁移时的历史凭据，不能再运行迁移命令检查已经合法更新或清理的缓存。小 Cargo 目标复用只证明该探针；产品热缓存和包等价另行验收，详见[当前收口设计](specs/2026-11-22-microduck-integrated-design.md#原生-linux-缓存迁移与验证效率)。
 
 本地构建与普通回归复用已登记的镜像和共享缓存，兼容 selector 合批串行执行，不按子代理、用例或轮次新增镜像或缓存。常规验证使用 `--rm`，执行结束后不保留容器；确需持续运行或不同 cgroup 的隔离试验时，先固定容器数量和职责。只读检查使用现有 Docker 或 WSL 命令，不启动诊断容器。现有环境不可用时先停止测试并核对原因，不自动创建同名替代环境。

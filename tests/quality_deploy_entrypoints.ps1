@@ -85,6 +85,7 @@ Import-TestedFunction (Join-Path $repoRoot "scripts/quality-check.ps1") "Invoke-
 Import-Module (Join-Path $repoRoot 'scripts/quality-contracts.psm1') -Force
 $dockerFixture = "$fixture-docker.ps1"
 $dockerCacheRoot = Join-Path $fixture 'container-cache'
+$originalCargoObservation = $env:CLAW_VERIFY_OBSERVE_CARGO
 try {
     [IO.File]::WriteAllText($dockerFixture, @'
 if ($args[0] -eq "volume") {
@@ -103,20 +104,37 @@ $global:LASTEXITCODE = 0
     $Stage = "gui"
     $LogTailLines = ""
     $InventoryUntrackedFileLimit = ""
-    if ((Invoke-ContainerizedQualityRun "fixture-image") -ne 0) { throw "Container wrapper failed" }
-    foreach ($directory in @("node_modules", "dist", "gen")) {
-        $destination = "/repo/crates/claw-gui/$directory"
-        if ($directory -eq "gen") { $destination = "/repo/crates/claw-gui/src-tauri/gen" }
-        $mount = "$($repoRoot.Replace('\', '/'))/.tmp/container-gui/${directory}:$destination"
-        if ($capturedDockerArgs -cnotcontains $mount) { throw "Missing isolated GUI output: $directory" }
-    }
-    if ($capturedDockerArgs -cnotcontains "$($repoRoot.Replace('\', '/')):/repo:ro" -or
-        $capturedDockerArgs -cnotcontains "--rm" -or $capturedDockerArgs -cnotcontains "none") {
-        throw "Container lost source isolation, lifecycle or network contract"
-    }
-    $expectedCache = (Resolve-VerificationCacheRoot -RepositoryRoot $repoRoot).Replace('\', '/')
-    foreach ($mount in @("${expectedCache}:/verify-cache:ro", "${expectedCache}/cargo:/cargo", "${expectedCache}/target:/target", 'CLAW_VERIFY_CACHE_ROOT=/verify-cache')) {
-        if ($capturedDockerArgs -cnotcontains $mount) { throw "External cache mount contract drifted: $mount" }
+    foreach ($observationValue in @($null, '0', 'true', '01', '1 ', '1')) {
+        if ($null -eq $observationValue) { Remove-Item Env:CLAW_VERIFY_OBSERVE_CARGO -ErrorAction SilentlyContinue }
+        else { $env:CLAW_VERIFY_OBSERVE_CARGO = $observationValue }
+        if ((Invoke-ContainerizedQualityRun "fixture-image") -ne 0) { throw "Container wrapper failed" }
+        foreach ($directory in @("node_modules", "dist", "gen")) {
+            $destination = "/repo/crates/claw-gui/$directory"
+            if ($directory -eq "gen") { $destination = "/repo/crates/claw-gui/src-tauri/gen" }
+            $mount = "$($repoRoot.Replace('\', '/'))/.tmp/container-gui/${directory}:$destination"
+            if ($capturedDockerArgs -cnotcontains $mount) { throw "Missing isolated GUI output: $directory" }
+        }
+        if ($capturedDockerArgs -cnotcontains "$($repoRoot.Replace('\', '/')):/repo:ro" -or
+            $capturedDockerArgs -cnotcontains "--rm" -or $capturedDockerArgs -cnotcontains "none") {
+            throw "Container lost source isolation, lifecycle or network contract"
+        }
+        $expectedCache = (Resolve-VerificationCacheRoot -RepositoryRoot $repoRoot).Replace('\', '/')
+        foreach ($mount in @("${expectedCache}:/verify-cache:ro", "${expectedCache}/cargo:/cargo", "${expectedCache}/target:/target", 'CLAW_VERIFY_CACHE_ROOT=/verify-cache')) {
+            if ($capturedDockerArgs -cnotcontains $mount) { throw "External cache mount contract drifted: $mount" }
+        }
+        $forwardedObservation = @($capturedDockerArgs | Where-Object { $_.StartsWith('CLAW_VERIFY_OBSERVE_CARGO=') })
+        $imagePositions = @(for ($index = 0; $index -lt $capturedDockerArgs.Count; $index++) {
+            if ($capturedDockerArgs[$index] -ceq 'fixture-image') { $index }
+        })
+        if ($imagePositions.Count -ne 1) { throw 'Container image boundary changed' }
+        if ($observationValue -ceq '1') {
+            $flagIndex = [Array]::IndexOf($capturedDockerArgs, 'CLAW_VERIFY_OBSERVE_CARGO=1')
+            if ($forwardedObservation.Count -ne 1 -or $flagIndex -le 0 -or
+                $capturedDockerArgs[$flagIndex - 1] -cne '-e' -or $flagIndex -ge $imagePositions[0]) {
+                throw 'Explicit Cargo observation was not forwarded before the image'
+            }
+        }
+        elseif ($forwardedObservation.Count) { throw 'Cargo observation was forwarded without exact opt-in' }
     }
     [IO.Directory]::CreateDirectory($dockerCacheRoot) | Out-Null
     $repositoryOwner = ConvertTo-VerificationOwnerPath $repoRoot
@@ -139,6 +157,8 @@ $global:LASTEXITCODE = 0
         (Get-Variable capturedDockerArgs -Scope Global -ErrorAction SilentlyContinue)) { throw 'L1 started a container after native cache inspection failed' }
     Write-Output "PASS GUI output mounts preserve read-only source and isolated Linux dependencies"
 } finally {
+    if ($null -eq $originalCargoObservation) { Remove-Item Env:CLAW_VERIFY_OBSERVE_CARGO -ErrorAction SilentlyContinue }
+    else { $env:CLAW_VERIFY_OBSERVE_CARGO = $originalCargoObservation }
     Remove-Item Function:Get-Command, Function:Initialize-ContainerCargoTargetMount, Function:Initialize-VerificationCache, Function:Assert-VerificationCacheBudget, Function:Resolve-VerificationCacheRoot -ErrorAction SilentlyContinue
     Remove-Variable capturedDockerArgs, nativeProbeExit, nativeProbeLines -Scope Global -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $dockerFixture) { Remove-Item -LiteralPath $dockerFixture }

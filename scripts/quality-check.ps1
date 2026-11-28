@@ -1303,9 +1303,11 @@ function Invoke-Step {
         Write-Host $Step.Note -ForegroundColor DarkGray
     }
 
-    $exe = $Step.Command[0]
-    $stepArgs = if ($Step.Command.Count -gt 1) {
-        ,@($Step.Command[1..($Step.Command.Count - 1)])
+    $observation = New-CargoArtifactObservation -Command $Step.Command
+    [string[]]$actualCommand = if ($null -eq $observation) { $Step.Command } else { $observation.ActualCommand }
+    $exe = $actualCommand[0]
+    $stepArgs = if ($actualCommand.Count -gt 1) {
+        ,@($actualCommand[1..($actualCommand.Count - 1)])
     } else {
         @()
     }
@@ -1313,6 +1315,7 @@ function Invoke-Step {
     $started = [DateTimeOffset]::UtcNow
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
     $exitCode = $null
+    $childExitCode = $null
     $errorNote = $null
     $logStream = $null
     $logBytes = [int64]0
@@ -1334,6 +1337,7 @@ function Invoke-Step {
         & $exe @stepArgs 2>&1 |
             ForEach-Object {
                 $line = [string]$_
+                Update-CargoArtifactObservation -Observation $observation -Line $line
                 Add-BoundedLogRecord -Stream $logStream -Text $line -MaxBytes $script:MaxStepLogBytes `
                     -BytesWritten ([ref]$logBytes) -Truncated ([ref]$logTruncated)
                 Update-TestExecutionEvidence -Line $line -Format $Step.TestFramework -RunningTests ([ref]$runningTestCount) `
@@ -1341,6 +1345,7 @@ function Invoke-Step {
                 if (-not $quiet) { Write-Host $line }
             }
         $exitCode = if ($null -eq $LASTEXITCODE) { 0 } else { $LASTEXITCODE }
+        $childExitCode = $exitCode
         if ($Step.RequireTestExecution -and $exitCode -eq 0 -and
             ($runningTestCount -le 0 -or $executedTestCount -le 0)) {
             $errorNote = "required test gate did not report an executed $($Step.TestFramework) test (running=$runningTestCount, executed=$executedTestCount)"
@@ -1410,6 +1415,7 @@ function Invoke-Step {
         LogSha256    = $logHash
         LogBytes     = $logBytes
         LogTruncated = $logTruncated
+        CargoObservation = Complete-CargoArtifactObservation -Observation $observation -ChildExitCode $childExitCode -LogTruncated $logTruncated
         postRepository = [ordered]@{
             root            = $postRepositoryState.Root
             commit          = $postRepositoryState.Commit
@@ -1576,6 +1582,9 @@ function Invoke-ContainerizedQualityRun {
         "-e", "CARGO_HOME=/cargo",
         "-e", "CARGO_TARGET_DIR=/target"
     ))
+    if ($env:CLAW_VERIFY_OBSERVE_CARGO -ceq '1') {
+        $dockerArgs.AddRange([string[]]@('-e', 'CLAW_VERIFY_OBSERVE_CARGO=1'))
+    }
     $isWindowsHost = ($PSVersionTable.PSEdition -eq "Desktop") -or
         ($PSVersionTable.Platform -eq "Win32NT") -or $IsWindows
     if (-not $isWindowsHost) {

@@ -36,6 +36,103 @@ function Add-BoundedLogRecord {
     $Truncated.Value = $true
 }
 
+# Explicit opt-in observation; raw Cargo events stay in the original bounded log.
+# This summary never proves a complete Cargo cache closure or authorizes deletion.
+function New-CargoArtifactObservation {
+    param([Parameter(Mandatory = $true)][string[]]$Command)
+    if ($env:CLAW_VERIFY_OBSERVE_CARGO -cne '1') { return $null }
+    $cargo = -1
+    $program = [IO.Path]::GetFileNameWithoutExtension($Command[0])
+    if ($program -eq 'cargo') { $cargo = 0 }
+    elseif ($program -eq 'rustup' -and $Command.Count -ge 5 -and
+        $Command[1] -eq 'run' -and $Command[3] -eq 'cargo') { $cargo = 3 }
+    if ($cargo -lt 0 -or $Command.Count -le ($cargo + 1) -or
+        $Command[$cargo + 1] -notin @('check','test','build','clippy')) { return $null }
+    $actual = [Collections.Generic.List[string]]::new()
+    $actual.AddRange([string[]]$Command)
+    $separator = $actual.IndexOf('--')
+    if ($separator -lt 0) { $separator = $actual.Count }
+    $reasons = [Collections.Generic.List[string]]::new()
+    $observing = $true
+    for ($index = $cargo + 2; $index -lt $separator; $index++) {
+        if ($actual[$index] -eq '--message-format' -or $actual[$index].StartsWith('--message-format=')) {
+            $observing = $false
+            $reasons.Add('existing-message-format-not-rewritten')
+            break
+        }
+    }
+    if ($observing) { $actual.Insert($separator, '--message-format=json-render-diagnostics') }
+    [pscustomobject]@{
+        OriginalCommand = [string[]]$Command
+        ActualCommand = $actual.ToArray()
+        Observing = $observing
+        Reasons = $reasons
+        Counts = @{ 'compiler-artifact'=0; 'build-script-executed'=0; 'compiler-message'=0; 'build-finished'=0 }
+        FreshArtifacts = 0
+        BuildSucceeded = $false
+        LineCount = 0
+    }
+}
+
+function Update-CargoArtifactObservation {
+    param([AllowNull()]$Observation, [AllowEmptyString()][string]$Line)
+    if ($null -eq $Observation -or -not $Observation.Observing) { return }
+    $Observation.LineCount++
+    if (-not $Line.TrimStart().StartsWith('{')) { return }
+    try {
+        $event = ConvertFrom-Json -InputObject $Line -ErrorAction Stop
+        if ($null -eq $event -or $null -eq $event.PSObject.Properties['reason']) { return }
+        $reason = [string]$event.reason
+        if (-not $Observation.Counts.ContainsKey($reason)) { throw 'unknown-event' }
+        if ($Observation.Counts['build-finished'] -gt 0) { throw 'event-after-build-finished' }
+        if ($reason -eq 'compiler-artifact') {
+            if ($null -eq $event.PSObject.Properties['fresh'] -or $event.fresh -isnot [bool] -or
+                $null -eq $event.PSObject.Properties['filenames'] -or
+                $null -eq $event.PSObject.Properties['package_id'] -or
+                $null -eq $event.PSObject.Properties['target']) { throw 'invalid-artifact' }
+            if ($event.fresh) { $Observation.FreshArtifacts++ }
+        }
+        elseif ($reason -eq 'build-script-executed') {
+            if ($null -eq $event.PSObject.Properties['out_dir'] -or
+                $null -eq $event.PSObject.Properties['package_id']) { throw 'invalid-build-script' }
+        }
+        elseif ($reason -eq 'build-finished') {
+            if ($null -eq $event.PSObject.Properties['success'] -or $event.success -isnot [bool]) { throw 'invalid-build-finished' }
+            $Observation.BuildSucceeded = $event.success
+        }
+        $Observation.Counts[$reason]++
+    }
+    catch {
+        # Observing untrusted merged output must not alter child execution or gate status.
+        if ($Observation.Reasons.Count -lt 8) { $Observation.Reasons.Add('unrecognized-or-malformed-event') }
+    }
+}
+
+function Complete-CargoArtifactObservation {
+    param([AllowNull()]$Observation, [AllowNull()]$ChildExitCode, [bool]$LogTruncated)
+    if ($null -eq $Observation) { return $null }
+    $reasons = [Collections.Generic.List[string]]::new()
+    $reasons.AddRange([string[]]$Observation.Reasons.ToArray())
+    if ($LogTruncated) { $reasons.Add('raw-log-truncated') }
+    if ($null -eq $ChildExitCode -or $ChildExitCode -ne 0) { $reasons.Add('child-not-successful') }
+    if ($Observation.Counts['build-finished'] -ne 1 -or -not $Observation.BuildSucceeded) { $reasons.Add('missing-successful-build-finished') }
+    if ($Observation.Counts['compiler-artifact'] -eq 0) { $reasons.Add('no-artifact-observed') }
+    [pscustomobject]@{
+        Status = if ($reasons.Count) { 'Incomplete' } else { 'Observed' }
+        Scope = 'single-command-merged-output'
+        ClosureComplete = $false
+        CanAuthorizeGc = $false
+        OriginalCommand = $Observation.OriginalCommand
+        ActualCommand = $Observation.ActualCommand
+        ChildExitCode = $ChildExitCode
+        Reasons = $reasons.ToArray()
+        EventCounts = $Observation.Counts
+        FreshArtifacts = $Observation.FreshArtifacts
+        LineCount = $Observation.LineCount
+        Payload = 'parent LogPath and LogSha256; no duplicate event log'
+    }
+}
+
 function Update-TestExecutionEvidence {
     param(
         [AllowEmptyString()][string]$Line,
@@ -327,12 +424,15 @@ function Invoke-ContractTest {
     $bytes = [int64]0
     $truncated = $false
     $stream = [IO.FileStream]::new($LogPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-    $exe = $Command[0]
-    $commandArgs = @($Command | Select-Object -Skip 1)
+    $observation = New-CargoArtifactObservation -Command $Command
+    [string[]]$actualCommand = if ($null -eq $observation) { $Command } else { $observation.ActualCommand }
+    $exe = $actualCommand[0]
+    $commandArgs = @($actualCommand | Select-Object -Skip 1)
     $global:LASTEXITCODE = $null
     try {
         & $exe @commandArgs 2>&1 | ForEach-Object {
             $line = [string]$_
+            Update-CargoArtifactObservation -Observation $observation -Line $line
             Update-TestExecutionEvidence -Line $line -Format $Format -RunningTests ([ref]$running) -ExecutedTests ([ref]$executed)
             Add-BoundedLogRecord -Stream $stream -Text $line -MaxBytes 4MB -BytesWritten ([ref]$bytes) -Truncated ([ref]$truncated)
             # Publish section boundaries for live diagnosis without a disk sync per record.
@@ -392,6 +492,7 @@ function Invoke-ContractTest {
         LogSha256 = (Get-FileHash -LiteralPath $LogPath -Algorithm SHA256).Hash.ToLowerInvariant()
         LogTruncated = $truncated
         FailureFixture = $failureFixture
+        CargoObservation = Complete-CargoArtifactObservation -Observation $observation -ChildExitCode $exitCode -LogTruncated $truncated
     }
 }
 
@@ -644,4 +745,4 @@ function Get-VerificationCacheMounts {
              '-v', "${hostRoot}:/verify-cache-control:ro", '-e', 'CLAW_VERIFY_CACHE_CONTROL=/verify-cache-control')
 }
 
-Export-ModuleMember -Function Add-BoundedLogRecord,Update-TestExecutionEvidence,Get-TestSectionEvidence,Get-RuntimeContractDefinitions,Get-RuntimeContractBatches,Invoke-ContractTest,Get-ContractInput,Resolve-ExternalCargoTarget,Get-CargoTargetBytes,Assert-CargoTargetBudget,Resolve-VerificationCacheRoot,ConvertTo-VerificationOwnerPath,Initialize-VerificationCache,Assert-VerificationCacheBudget,Get-VerificationCacheVolume,Get-VerificationCacheMounts
+Export-ModuleMember -Function New-CargoArtifactObservation,Update-CargoArtifactObservation,Complete-CargoArtifactObservation,Add-BoundedLogRecord,Update-TestExecutionEvidence,Get-TestSectionEvidence,Get-RuntimeContractDefinitions,Get-RuntimeContractBatches,Invoke-ContractTest,Get-ContractInput,Resolve-ExternalCargoTarget,Get-CargoTargetBytes,Assert-CargoTargetBudget,Resolve-VerificationCacheRoot,ConvertTo-VerificationOwnerPath,Initialize-VerificationCache,Assert-VerificationCacheBudget,Get-VerificationCacheVolume,Get-VerificationCacheMounts
