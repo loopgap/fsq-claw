@@ -397,6 +397,8 @@ try {
         'storage_budget::tests::ledger_settlement_retry_preserves_frozen_outcome_and_current_canonical',
         'storage_budget::tests::ledger_settlement_retry_rejects_missing_or_conflicting_canonical',
         'storage_budget::tests::ledger_settlement_retry_survives_cancelled_waiter',
+        'storage_budget::tests::recovered_tail_settlement_retains_owner_and_explicit_retry',
+        'storage_budget::tests::recovered_tail_settlement_retry_survives_cancelled_waiter',
         'checkpoint::tests::managed_graph_receipt_waiter_cancel_retains_committed_graph_and_work',
         'checkpoint::tests::managed_checkpoint_request_uses_original_trace_and_keeps_work_until_cancelled'
     )

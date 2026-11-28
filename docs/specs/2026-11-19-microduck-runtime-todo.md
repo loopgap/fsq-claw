@@ -210,7 +210,7 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 - [x] 原 managed 夹具补真实 COMMIT 失败与回执竞争：deferred foreign key 证明语句成功而 COMMIT 失败，关闭/回滚后原图、预算和步骤保持且无 Prepared；回执一次 Busy 仅重试结算，三次 Busy 保留已提交结果和未决回执，两者 SQL 均一次。只修改测试范围，两项用例并入原 required 和缺名自检，Windows/Linux 实际执行通过。
 - [x] 真实账本锁与图写取消/期限联合回归：持锁期间保留原图及账本、无 Prepared、零工具调用和一个实际工作许可；abort/join 必须自行触发原预算取消，不以测试显式 cancel 遮蔽。释放写者并等待实际沉降后，验证原 owner/期限、FailedBeforeEffect、Cancelled/Denied、零普通预约和在途分配，原尾保留至显式释放；生产路径、额度、格式及线程不变。
 - [x] 原 Reservation 账本结算发布后错误恢复：真实 SQLite/VFS 回执红测转绿；同一许可保留 outcome、可选增长量及发布进度，发布后仅校验现存 canonical 并补同步，不重放 SQL、重复退款或覆盖其他写者。普通/尾部、异步/阻塞、错误回执、取消与缺失/损坏账本回归、框架自检和严格 Clippy 均在 Windows/Linux 通过；精确计数与输入见统一证据。故障注入不代替真实磁盘故障或断电验收。
-- [ ] 同根恢复接口补齐：recover_request_tail_step 目前每次新建临时结算状态，发布后错误或等待者取消仍可能丢失原进度。复用现有可恢复项保存 owner 与共享 attempt，成功交付后才退休；先补反例，再验原身份重试、错误 owner/outcome 和取消沉降。该 API 当前只发现测试调用，不宣称某个宿主生产链已受影响。
+- [x] 同根恢复接口补齐：recover_request_tail_step 的原目录同步错误反例已转绿；现有可恢复项原位保存 owner 与共享 attempt，仅观察到成功的调用方退休身份，错误或等待者取消后仍可按原身份显式重试。live/需回执分配、错误 owner/outcome、缺失/损坏/旧 canonical 均拒绝，其他写者与单次退款保持；两平台存储及 checkpoint 联合回归、框架自检和严格 Clippy 通过。该 API 当前只发现测试调用，不宣称某个宿主生产链已受影响；故障注入不代替断电验收。
 - [ ] 在 CodeGraph 核对的共享责任点修复真实主因；红测转绿后验证全部调用者。调整临界区、合并转换或调度前分别证明容量、owner、durable-before-I/O 与恢复不变量，不直接放宽期限或额度。
 - [ ] 覆盖预约前失败、同步/rename 失败、授权后取消、SQLite 阻塞/提交未知、回执失败、Prepared/发送强杀；重开保留原身份，未决零自动重发。
 - [ ] 联合验证终态、ACK Busy/显式重试、迟到结果与关闭：原结果及附件可读；只有 ACK 与真实工作沉降后要求可退休记录归零；控制记录不提前退休。

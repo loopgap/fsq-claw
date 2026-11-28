@@ -428,7 +428,7 @@ GC 每轮 32 对象的工作量限制保持。现存先取最旧 32 条再判断
 | 共享函数或原用例 | 已有证据与保留约束 | 下一项精确验证和退出条件 |
 | --- | --- | --- |
 | `StorageBudget::lock` | 本地慢写者继续成功；OS 文件锁 100 ms 后返回结构化 Busy；真实本地锁中的 GraphRunner 取消/期限及沉降两平台通过 | 分开记录本地等待、OS 锁等待和持有时间，关联原 graph owner、期限及未决工作；继续补内部发布 I/O 故障。不能强制解锁或刷新预算 |
-| StorageBudget::write_ledger | rename 前后强杀保留正确 canonical 状态和 WAL owner；原 Reservation 的真实 VFS 回执红测及发布/取消矩阵在 Windows/Linux 通过 | 原许可与实际 worker 共享有界结算进度；先验证回执，再固定 outcome 与可选增长量。rename 成功立即记录发布；仅同一调用可在原锁内核对现存有效 canonical 和已退休分配，再补目录同步，保留其他写者。无回执、不同 outcome/growth、未知缺失记录继续拒绝。仍须补 recover_request_tail_step 的相同状态生命周期；故障注入不证明真实磁盘故障或断电 |
+| StorageBudget::write_ledger | rename 前后强杀保留正确 canonical 状态和 WAL owner；原 Reservation 的真实 VFS 回执红测及恢复接口发布/取消矩阵在 Windows/Linux 通过 | 原许可与实际 worker 共享有界结算进度；先验证回执，再固定 outcome 与可选增长量。rename 成功立即记录发布；仅同一调用可在原锁内核对现存有效 canonical 和已退休分配，再补目录同步，保留其他写者。recover_request_tail_step 在原恢复集合保存 owner 与共享 attempt，首次冻结前核验资格及无需回执，释放 accounting/recovery 锁后复用结算器；仅成功 await 的调用方退休身份，错误和取消保留。无回执、不同 outcome/growth、未知缺失记录继续拒绝；故障注入不证明真实磁盘故障或断电 |
 | `SqliteCheckpointStore` 与 `GraphRunner::command_with_owner_and_budget` | Prepared 和预算同事务；COMMIT 失败、结算 Busy、真实账本锁下取消/期限及沉降已有回归 | 复用原场景核对终态、ACK 与控制记录；继续验证剩余发布/取消窗口，不能由旧 checkpoint 推断正在执行的下一阶段 |
 | `facade_emergency_stop_is_not_queued_behind_ordinary_load` | 原一秒普通准备反例保留，停止尚未提交时的失败不能算停止饥饿 | 前述观测能关联工作后再执行原八轮组合；首错保留并停止性能重复，确认具体共享阶段后只修该责任点，再验原组合与无泄漏，不延长一秒断言 |
 | `Get-RuntimeContractDefinitions` 与 `Invoke-ContractTest` | 必需名称、完整父汇总、退出码与非零执行一起判定 | 新可靠反例并入原组和缺名自检；兼容 feature/profile 合批，文档/元数据变化复用未变产品输入。容量由整批前后 guard 检查，不逐用例扫描 |

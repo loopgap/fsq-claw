@@ -114,7 +114,7 @@ pub(crate) struct StorageBudget {
     layout: StorageLayout,
     writers: Arc<File>,
     accounting: Arc<Mutex<()>>,
-    recoverable: Arc<Mutex<BTreeSet<String>>>,
+    recoverable: Arc<Mutex<BTreeMap<String, RecoveryEntry>>>,
     #[cfg(test)]
     scan_remove_after_enumeration: Arc<Mutex<Option<PathBuf>>>,
     #[cfg(test)]
@@ -174,6 +174,11 @@ struct SettlementAttempt {
     measured_wal_growth: Option<u64>,
     // Shared with detached workers, so cancelling an await cannot lose publication.
     published: AtomicBool,
+}
+
+struct RecoveryEntry {
+    trace_id: String,
+    settlement: Option<Arc<SettlementAttempt>>,
 }
 
 #[cfg(test)]
@@ -252,7 +257,7 @@ impl StorageBudget {
             layout,
             writers: Arc::new(file),
             accounting: Arc::new(Mutex::new(())),
-            recoverable: Arc::new(Mutex::new(BTreeSet::new())),
+            recoverable: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]
             scan_remove_after_enumeration: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -286,8 +291,16 @@ impl StorageBudget {
             let mut recoverable = budget.recoverable.lock().map_err(|_| {
                 ClawError::Execution("storage recovery lock is poisoned".to_string())
             })?;
-            for tail in ledger.request_tails.values() {
-                recoverable.extend(tail.in_flight.keys().cloned());
+            for (trace_id, tail) in &ledger.request_tails {
+                for id in tail.in_flight.keys() {
+                    recoverable.insert(
+                        id.clone(),
+                        RecoveryEntry {
+                            trace_id: trace_id.clone(),
+                            settlement: None,
+                        },
+                    );
+                }
             }
             drop(recoverable);
             File::unlock(&budget.writers)
@@ -1164,6 +1177,7 @@ impl StorageBudget {
         Ok(Some(id))
     }
 
+    #[cfg(test)]
     fn finish_tail_sync(
         &self,
         trace_id: &str,
@@ -2374,7 +2388,9 @@ impl StorageLimiter for StorageBudget {
                             allocation_id: id.clone(),
                             tail: allocation.tail,
                             demands: allocation.demands.clone(),
-                            recovery_eligible: recoverable.contains(id),
+                            recovery_eligible: recoverable
+                                .get(id)
+                                .is_some_and(|entry| entry.trace_id == trace_id),
                             receipt_required: allocation.receipt_required,
                         })
                         .collect(),
@@ -2407,30 +2423,76 @@ impl StorageLimiter for StorageBudget {
     ) -> Result<(), ClawError> {
         let budget = self.clone();
         let trace_id = trace_id.to_string();
-        let allocation_id = allocation_id.to_string();
+        let worker_allocation_id = allocation_id.to_string();
         tokio::task::spawn_blocking(move || {
-            let eligible = budget
-                .recoverable
-                .lock()
-                .map_err(|_| ClawError::Execution("storage recovery lock is poisoned".to_string()))?
-                .contains(&allocation_id);
-            if !eligible {
-                return Err(ClawError::Busy {
-                    scope: "request_tail_recovery".to_string(),
-                    limit: 0,
-                    active: 1,
-                });
-            }
-            budget.finish_tail_sync(&trace_id, &allocation_id, outcome, None)?;
-            budget
-                .recoverable
-                .lock()
-                .map_err(|_| ClawError::Execution("storage recovery lock is poisoned".to_string()))?
-                .remove(&allocation_id);
-            Ok(())
+            let settlement = {
+                // Match the status/startup lock order; never hold the recovery
+                // mutex while the shared finisher acquires accounting locks.
+                let _guard = budget.lock()?;
+                let mut recoverable = budget.recoverable.lock().map_err(|_| {
+                    ClawError::Execution("storage recovery lock is poisoned".to_string())
+                })?;
+                let entry =
+                    recoverable
+                        .get_mut(&worker_allocation_id)
+                        .ok_or_else(|| ClawError::Busy {
+                            scope: "request_tail_recovery".to_string(),
+                            limit: 0,
+                            active: 1,
+                        })?;
+                if entry.trace_id != trace_id {
+                    return Err(ClawError::Execution(
+                        "request tail recovery owner does not match".to_string(),
+                    ));
+                }
+                if let Some(settlement) = &entry.settlement {
+                    if settlement.outcome != outcome {
+                        return Err(ClawError::Execution(
+                            "storage settlement outcome or WAL measurement changed".to_string(),
+                        ));
+                    }
+                    Arc::clone(settlement)
+                } else {
+                    let ledger = budget.read_current_ledger()?;
+                    let allocation = ledger
+                        .request_tails
+                        .get(&trace_id)
+                        .and_then(|record| record.in_flight.get(&worker_allocation_id))
+                        .ok_or_else(|| {
+                            ClawError::NotFound("request tail allocation".to_string())
+                        })?;
+                    if allocation.receipt_required {
+                        return Err(ClawError::Execution(
+                            "WAL receipt required to settle request tail".to_string(),
+                        ));
+                    }
+                    let settlement = Arc::new(SettlementAttempt {
+                        outcome,
+                        measured_wal_growth: None,
+                        published: AtomicBool::new(false),
+                    });
+                    entry.settlement = Some(Arc::clone(&settlement));
+                    settlement
+                }
+            };
+            finish_reservation(
+                &budget,
+                &ReservationKind::Tail {
+                    trace_id,
+                    allocation_id: worker_allocation_id,
+                },
+                &settlement,
+            )
         })
         .await
-        .map_err(|error| ClawError::Io(format!("storage recovery worker failed: {error}")))?
+        .map_err(|error| ClawError::Io(format!("storage recovery worker failed: {error}")))??;
+        // Only an observing caller retires the retry identity. A cancelled
+        // waiter leaves the worker's publication evidence available to retry.
+        self.recoverable
+            .lock()
+            .map_err(|_| ClawError::Execution("storage recovery lock is poisoned".to_string()))?
+            .remove(allocation_id);
+        Ok(())
     }
 
     async fn release_request_tail(&self, trace_id: &str) -> Result<(), ClawError> {
@@ -3918,6 +3980,301 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn recovered_tail_settlement_retains_owner_and_explicit_retry() {
+        for stage in [
+            "file-sync",
+            "rename",
+            #[cfg(unix)]
+            "directory-sync",
+        ] {
+            let (_directory, budget, _) = fixture();
+            let reservation = settlement_reservation(&budget, true, false);
+            let ReservationKind::Tail { allocation_id, .. } = &reservation.kind else {
+                panic!("expected a request-tail reservation");
+            };
+            let id = allocation_id.clone();
+            let layout = budget.layout.clone();
+            assert!(matches!(
+                budget
+                    .recover_request_tail_step("owner", &id, RequestWalTailOutcome::RolledBack)
+                    .await,
+                Err(ClawError::Busy { ref scope, .. }) if scope == "request_tail_recovery"
+            ));
+            assert!(budget.recoverable.lock().unwrap().is_empty());
+            drop(reservation);
+            drop(budget);
+            // Every original writer is gone before reopening grants recovery eligibility.
+            let budget = StorageBudget::new(
+                &layout.root,
+                &layout.memory,
+                &layout.graph,
+                &layout.memory_backups,
+                &layout.graph_backups,
+                &layout.logs,
+                layout.limits,
+            )
+            .unwrap();
+            let status = budget.request_tail_status("owner").await.unwrap().unwrap();
+            assert_eq!(status.in_flight.len(), 1);
+            assert_eq!(status.in_flight[0].allocation_id, id);
+            assert!(status.in_flight[0].recovery_eligible);
+            assert!(!status.in_flight[0].receipt_required);
+            let path = layout.root.join(".claw-storage-ledger.json");
+            let before = fs::read(&path).unwrap();
+            assert!(
+                budget
+                    .recover_request_tail_step(
+                        "wrong-owner",
+                        &id,
+                        RequestWalTailOutcome::RolledBack
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert!(budget.recoverable.lock().unwrap()[&id].settlement.is_none());
+            *budget.ledger_io_fail_once.lock().unwrap() = Some(stage);
+            let first = budget
+                .recover_request_tail_step("owner", &id, RequestWalTailOutcome::RolledBack)
+                .await;
+            assert!(matches!(first, Err(ClawError::Io(ref message))
+                if message.contains("injected ledger") && message.contains(stage)));
+            let failed = fs::read(&path).unwrap();
+            if stage == "directory-sync" {
+                assert_ne!(failed, before);
+            } else {
+                assert_eq!(failed, before);
+            }
+            let attempt = Arc::clone(
+                budget.recoverable.lock().unwrap()[&id]
+                    .settlement
+                    .as_ref()
+                    .unwrap(),
+            );
+            assert!(
+                budget
+                    .recover_request_tail_step(
+                        "wrong-owner",
+                        &id,
+                        RequestWalTailOutcome::RolledBack
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                budget
+                    .recover_request_tail_step("owner", &id, RequestWalTailOutcome::Committed)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), failed);
+            assert!(Arc::ptr_eq(
+                &attempt,
+                budget.recoverable.lock().unwrap()[&id]
+                    .settlement
+                    .as_ref()
+                    .unwrap(),
+            ));
+            budget
+                .recover_request_tail_step("owner", &id, RequestWalTailOutcome::RolledBack)
+                .await
+                .unwrap_or_else(|error| panic!("same recovery retry after {stage}: {error}"));
+            let status = budget.request_tail_status("owner").await.unwrap().unwrap();
+            assert!(status.in_flight.is_empty());
+            assert_eq!(status.remaining.memory_bytes, 200_000);
+            assert!(!budget.recoverable.lock().unwrap().contains_key(&id));
+            let settled = fs::read(&path).unwrap();
+            assert!(
+                budget
+                    .recover_request_tail_step("owner", &id, RequestWalTailOutcome::RolledBack)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), settled);
+            budget.release_request_tail("owner").await.unwrap();
+        }
+
+        let (_directory, budget, _) = fixture();
+        let reservation = settlement_reservation(&budget, true, true);
+        let ReservationKind::Tail { allocation_id, .. } = &reservation.kind else {
+            panic!("expected a request-tail reservation");
+        };
+        let id = allocation_id.clone();
+        let layout = budget.layout.clone();
+        drop(reservation);
+        drop(budget);
+        let budget = StorageBudget::new(
+            &layout.root,
+            &layout.memory,
+            &layout.graph,
+            &layout.memory_backups,
+            &layout.graph_backups,
+            &layout.logs,
+            layout.limits,
+        )
+        .unwrap();
+        let path = layout.root.join(".claw-storage-ledger.json");
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(
+            budget
+                .recover_request_tail_step("owner", &id, RequestWalTailOutcome::RolledBack)
+                .await,
+            Err(ClawError::Execution(ref message))
+                if message == "WAL receipt required to settle request tail"
+        ));
+        assert!(budget.recoverable.lock().unwrap()[&id].settlement.is_none());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovered_tail_settlement_retry_survives_cancelled_waiter() {
+        let (_directory, budget, _) = fixture();
+        let reservation = settlement_reservation(&budget, true, false);
+        let ReservationKind::Tail { allocation_id, .. } = &reservation.kind else {
+            panic!("expected a request-tail reservation");
+        };
+        let id = allocation_id.clone();
+        let layout = budget.layout.clone();
+        let path = layout.root.join(".claw-storage-ledger.json");
+        let before = fs::read(&path).unwrap();
+        drop(reservation);
+        drop(budget);
+        let budget = StorageBudget::new(
+            &layout.root,
+            &layout.memory,
+            &layout.graph,
+            &layout.memory_backups,
+            &layout.graph_backups,
+            &layout.logs,
+            layout.limits,
+        )
+        .unwrap();
+        let (published_tx, published_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        *budget.ledger_after_rename.lock().unwrap() = Some(WalWritePublishBarrier {
+            published: published_tx,
+            resume: resume_rx,
+        });
+        let mut pending = Box::pin(budget.recover_request_tail_step(
+            "owner",
+            &id,
+            RequestWalTailOutcome::RolledBack,
+        ));
+        let reached = tokio::select! {
+            result = &mut pending => Err(format!("recovery missed its barrier: {result:?}")),
+            result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    match published_rx.try_recv() {
+                        Ok(()) => return Ok(()),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
+            }) => result.map_err(|error| error.to_string()).and_then(|result| result),
+        };
+        drop(pending);
+        let attempt = budget.recoverable.lock().ok().and_then(|recoverable| {
+            recoverable
+                .get(&id)
+                .and_then(|entry| entry.settlement.as_ref().map(Arc::clone))
+        });
+        // Release the worker before any assertion can leave it blocked.
+        let resumed = resume_tx.send(());
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            if let Some(attempt) = &attempt {
+                while Arc::strong_count(attempt) > 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            }
+        })
+        .await;
+        assert!(reached.is_ok(), "{}", reached.unwrap_err());
+        resumed.unwrap();
+        drained.unwrap();
+        let attempt = attempt.unwrap();
+        assert!(attempt.published.load(Ordering::Acquire));
+        assert!(Arc::ptr_eq(
+            &attempt,
+            budget.recoverable.lock().unwrap()[&id]
+                .settlement
+                .as_ref()
+                .unwrap(),
+        ));
+        let published = fs::read(&path).unwrap();
+        assert!(
+            budget
+                .recover_request_tail_step("wrong-owner", &id, RequestWalTailOutcome::RolledBack)
+                .await
+                .is_err()
+        );
+        assert!(
+            budget
+                .recover_request_tail_step("owner", &id, RequestWalTailOutcome::Committed)
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), published);
+
+        let peer = StorageBudget::new(
+            &layout.root,
+            &layout.memory,
+            &layout.graph,
+            &layout.memory_backups,
+            &layout.graph_backups,
+            &layout.logs,
+            layout.limits,
+        )
+        .unwrap();
+        let mut other = peer
+            .reserve_blocking(&[StorageDemand {
+                class: StorageClass::LogsAndAudit,
+                bytes: 7,
+            }])
+            .unwrap();
+        let current = fs::read(&path).unwrap();
+        for condition in ["missing", "malformed", "original-allocation"] {
+            match condition {
+                "missing" => fs::remove_file(&path).unwrap(),
+                "malformed" => fs::write(&path, b"{").unwrap(),
+                "original-allocation" => fs::write(&path, &before).unwrap(),
+                _ => unreachable!(),
+            }
+            let invalid = fs::read(&path).ok();
+            assert!(
+                budget
+                    .recover_request_tail_step("owner", &id, RequestWalTailOutcome::RolledBack)
+                    .await
+                    .is_err(),
+                "published recovery retry accepted {condition}"
+            );
+            assert_eq!(fs::read(&path).ok(), invalid);
+            assert!(Arc::ptr_eq(
+                &attempt,
+                budget.recoverable.lock().unwrap()[&id]
+                    .settlement
+                    .as_ref()
+                    .unwrap(),
+            ));
+            fs::write(&path, &current).unwrap();
+        }
+        budget
+            .recover_request_tail_step("owner", &id, RequestWalTailOutcome::RolledBack)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), current);
+        assert!(!budget.recoverable.lock().unwrap().contains_key(&id));
+        let status = budget.request_tail_status("owner").await.unwrap().unwrap();
+        assert!(status.in_flight.is_empty());
+        assert_eq!(status.remaining.memory_bytes, 200_000);
+        assert_eq!(peer.status().await.unwrap().reserved_bytes, 200_007);
+        other.release_blocking().unwrap();
+        budget.release_request_tail("owner").await.unwrap();
+        assert_eq!(peer.status().await.unwrap().reservations, 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn fused_wal_process_kill_keeps_issued_recovery_boundary() {
         const CHILD_ROOT: &str = "CLAW_FUSED_WAL_KILL_TEST_ROOT";
@@ -4565,7 +4922,7 @@ mod tests {
                     assert_eq!(record.in_flight.len(), 1);
                     let (id, allocation) = record.in_flight.first_key_value().unwrap();
                     assert!(allocation.receipt_required);
-                    assert!(budget.recoverable.lock().unwrap().contains(id));
+                    assert!(budget.recoverable.lock().unwrap().contains_key(id));
                     assert!(matches!(
                         budget.finish_tail_sync("trace", id, RequestWalTailOutcome::RolledBack, None),
                         Err(ClawError::Execution(ref message)) if message == "WAL receipt required to settle request tail"
