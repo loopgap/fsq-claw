@@ -198,7 +198,9 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 
 前次后验绑定 `a7d3531`：复用输入及日志哈希匹配的原 932 项 runtime 与 3 项真实 SQLite worker 故障证据，另补 runtime_services 26 passed、2 个跨进程 helper ignored；不将不同归属累加为覆盖总数。Linux 原两份框架自检、全工作区消费者与 Windows 全工作区消费者均退出 0。原八轮急停完成一次预热和三次实测，实测普通准备 442–510 ms，停止 p50 的三次中位为 301.539 ms，许可泄漏/停止饥饿均为零。该历史输入的发布及缓存读数不代替当前候选，结果继续保留于[原统一证据](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/release-gate-targeted-20261127.json)。
 
-2026-11-28 当前后验绑定 `a197a12` 和冻结 checkpoint 测试差异：Windows 原八项故障/图写回归及严格 Clippy通过；Linux 18 项精确回归、30 项原存储/恢复集成、runtime_services 26 passed/2 helper ignored、严格 Clippy和全库消费者检查通过。原八轮急停一次预热和三次实测均通过，普通准备 445–610 ms，实测停止 p50 的三次中位为 307.935 ms，零饥饿和许可泄漏；三次实测均零 Rust 重编。只在后续两份框架变化时补原三项锁回归和两平台自检，未重复大批次。末次 Linux 联合缓存 8,079,108,002 B、Windows 8,178,352,079 B；原完整门的 39 Pass/2 Fail/39 NotRun、当前包/RSS、仓库容量及源码归属保持开放，有限急停样本不关闭历史间歇失败。
+2026-11-28 前次后验绑定 `a197a12` 和冻结 checkpoint 测试差异：Windows 原八项故障/图写回归及严格 Clippy通过；Linux 18 项精确回归、30 项原存储/恢复集成、runtime_services 26 passed/2 helper ignored、严格 Clippy和全库消费者检查通过。原八轮急停一次预热和三次实测均通过，普通准备 445–610 ms，实测停止 p50 的三次中位为 307.935 ms，零饥饿和许可泄漏；三次实测均零 Rust 重编。只在后续两份框架变化时补原三项锁回归和两平台自检，未重复大批次。末次 Linux 联合缓存 8,079,108,002 B、Windows 8,178,352,079 B；原完整门的 39 Pass/2 Fail/39 NotRun、当前包/RSS、仓库容量及源码归属保持开放，有限急停样本不关闭历史间歇失败。
+
+本批以 `51423f3` 为父提交，实际账本 mutex 与受管 SQLite/VFS、GraphRunner 联合验证取消及原普通期限耗尽；两平台各 9 项精确回归、严格 Clippy 和两份原框架自检通过，新父回归加入原故障组的 77 项 required 清单及缺名自检。Windows 最终仅将测试 helper 的 `Path` 限定为同一 `std::path::Path`，复用未变测试正文的行为证据，并补最终全目标 Clippy；没有重复产品测试。Linux 原八轮普通准备为 516–633 ms，停止 p50/p95 为 383.878/433.361 ms，零饥饿和许可泄漏。32 个唯一 Prepared 写入的 256 段观测均与原 run/action 匹配；阶段耗时可重叠，不相加，当前通过仍不关闭历史间歇超时。统一证据见 `release-gate-targeted-20261127.json` 的 `real_ledger_graph_cancellation_20261128`；候选继续 UNVERIFIED。
 
 - [x] 原失败读数与计费点核对：852/857/885 ms 后第四轮 1,001 ms 未准备齐，停止未提交；之后第四请求 `tool_calls=1`、`active_work=1`、旧 AuthorizeTool/空 phase。当前计费点在许可取得后，因此诊断读取时许可已获得；顺序读取不能反推期限瞬间或排除更早等待。
 - [x] 原图运行接通有界阶段观测：操作/图锁等待、预约、SQLite 连接/BEGIN/写入/COMMIT/回滚和 WAL 结算复用原任务生命周期，保留 owner/run/action/sequence 和单调耗时。两平台原五项回归及严格 Clippy 通过；诊断不申请新许可、不写入、不调用 provider/tool，迟到 generation、空页、截断及真实工作沉降均有断言。`finished` 不作为提交成功判据。
@@ -206,7 +208,8 @@ T13仍为待验输入：独立camera/NPU工作者的沉降、最新帧背压、�
 - [x] 无状态对账的实际重复发布已复现并最小修复：原锁内仍读取和核对容量，只有 `pending_main_growth` 或 `main_growth_baseline` 改变才持久发布。新增真实文件身份、主库增长/WAL 减少、超额拒绝三项回归，接入原 required 清单和缺名自检；Windows 原库、存储集成与 Clippy 已通过，没有增加测试 hook、依赖、额度或格式。
 - [x] 在原生 Linux 后端对当前无状态对账候选完成精确回归、原取消/回执/压力、服务及停止后验，记录原输入和缓存计量；不由有限通过关闭原 Linux 一秒准备间歇失败。r6 包和 RSS 按历史输入保留，当前发布与资源验收另行登记。
 - [x] 原 managed 夹具补真实 COMMIT 失败与回执竞争：deferred foreign key 证明语句成功而 COMMIT 失败，关闭/回滚后原图、预算和步骤保持且无 Prepared；回执一次 Busy 仅重试结算，三次 Busy 保留已提交结果和未决回执，两者 SQL 均一次。只修改测试范围，两项用例并入原 required 和缺名自检，Windows/Linux 实际执行通过。
-- [ ] 继续复用原预约、账本发布后与真实 VFS 屏障补图写锁及剩余发布/取消窗口；先证明故障发生，失败后解除屏障、abort/join 并保存首错。
+- [x] 真实账本锁与图写取消/期限联合回归：持锁期间保留原图及账本、无 Prepared、零工具调用和一个实际工作许可；abort/join 必须自行触发原预算取消，不以测试显式 cancel 遮蔽。释放写者并等待实际沉降后，验证原 owner/期限、FailedBeforeEffect、Cancelled/Denied、零普通预约和在途分配，原尾保留至显式释放；生产路径、额度、格式及线程不变。
+- [ ] 继续复用原预约、账本发布后与真实 VFS 屏障补剩余同步/rename I/O 错误及发布/取消窗口；先证明故障发生，失败后解除屏障、abort/join 并保存首错。
 - [ ] 在 CodeGraph 核对的共享责任点修复真实主因；红测转绿后验证全部调用者。调整临界区、合并转换或调度前分别证明容量、owner、durable-before-I/O 与恢复不变量，不直接放宽期限或额度。
 - [ ] 覆盖预约前失败、同步/rename 失败、授权后取消、SQLite 阻塞/提交未知、回执失败、Prepared/发送强杀；重开保留原身份，未决零自动重发。
 - [ ] 联合验证终态、ACK Busy/显式重试、迟到结果与关闭：原结果及附件可读；只有 ACK 与真实工作沉降后要求可退休记录归零；控制记录不提前退休。

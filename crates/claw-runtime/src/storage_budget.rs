@@ -375,6 +375,11 @@ impl StorageBudget {
         .map_err(|error| ClawError::Io(format!("checkpoint accounting worker failed: {error}")))?
     }
 
+    #[cfg(test)]
+    pub(crate) fn accounting_mutex_for_test(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.accounting)
+    }
+
     // Tuple order releases the OS lock before another local writer can enter.
     fn lock(&self) -> Result<(File, MutexGuard<'_, ()>), ClawError> {
         let local = self

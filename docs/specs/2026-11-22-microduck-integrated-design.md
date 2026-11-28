@@ -419,13 +419,17 @@ GC 每轮 32 对象的工作量限制保持。现存先取最旧 32 条再判断
 
 账本发布已补真实强杀边界，新增常量、两个暂停调用、暂停方法与父回归全部为 cfg(test)，去掉这些新增块后的非测试前缀与原 HEAD 一致。同步临时文件后、rename 前强杀保留旧账本，孤儿内容不被认领；rename 后、目录同步及返回前强杀保留原 owner 的未交付 WAL allocation，不能用无 receipt 的 rollback 退休。两窗口各重开两次，Windows/Linux 各 5 项回归、严格 Clippy 与框架通过。子进程退出不代替断电或文件系统持久性验收。
 
+本批以 `51423f3` 为父提交，将真实 `StorageBudget` accounting mutex 接入既有受管图写夹具，分别覆盖等待者 abort/join 和原普通期限耗尽。持锁时图与账本未变、无 Prepared、零工具调用，工作许可仍由实际 worker 持有。取消分支在释放屏障前读取原预算的自动取消状态，不以手工 cancel 替代；释放后等待 worker 沉降，验证原 owner、期限和额度，持久动作分别为 FailedBeforeEffect/Cancelled 或 Denied，普通预约与在途分配归零，原尾仅在显式释放后退休。新增 accessor 只在 cfg(test)，checkpoint 非测试前缀和 storage 去除该 accessor 后均与父提交一致。两平台各 9 项精确回归、严格 Clippy、两份原框架自检通过；最终 Windows 只对测试 helper 作同类型的全限定，复用未变行为证据并补全目标 Clippy。原故障组实际为 77 项，新名称唯一，元数据探针不算产品执行。
+
+本次 Linux 原八轮急停保持一秒准备及停止断言，普通准备 516–633 ms、停止 p50/p95 为 383.878/433.361 ms，零饥饿及许可泄漏。32 个唯一 Prepared 写入的 256 段观测与原身份匹配，预约中位/最大 16,967.5/44,037 µs，COMMIT 为 5,723.5/15,835 µs，WAL 结算为 11,111.5/25,967 µs；重叠分段不相加，也不据成功样本断言旧间歇准备超时已修复。来源、哈希与原失败链合并到统一证据的 `real_ledger_graph_cancellation_20261128`。本次只读清理审查没有新增满足归属、可再生、无消费者及原生缓存副本条件的文件，可回收量为 0 B；不重复统计已退休产物。
+
 下一批按以下共享责任点推进；已有通过的窗口不重新制造一套夹具或执行入口。
 
 | 共享函数或原用例 | 已有证据与保留约束 | 下一项精确验证和退出条件 |
 | --- | --- | --- |
-| `StorageBudget::lock` | 本地慢写者继续成功；OS 文件锁 100 ms 后返回结构化 Busy | 分开记录本地等待、OS 锁等待和持有时间，关联原 graph owner、期限及未决工作；在真实本地锁屏障中取消/耗尽预算，等待工作实际结束后核对零工具调用与许可归零。不能强制解锁或刷新预算 |
+| `StorageBudget::lock` | 本地慢写者继续成功；OS 文件锁 100 ms 后返回结构化 Busy；真实本地锁中的 GraphRunner 取消/期限及沉降两平台通过 | 分开记录本地等待、OS 锁等待和持有时间，关联原 graph owner、期限及未决工作；继续补内部发布 I/O 故障。不能强制解锁或刷新预算 |
 | `StorageBudget::write_ledger` | rename 前后强杀保留正确 canonical 状态和 WAL owner | 区分编码、文件写入/同步、rename、目录同步；补真实同步/发布错误，验证发布前不交付授权、发布后未知记录保留。阶段耗时可嵌套，不能求和代替墙钟 |
-| `SqliteCheckpointStore` 与 `GraphRunner::command_with_owner_and_budget` | Prepared 和预算同事务；COMMIT 失败、结算 Busy 与等待者取消已有回归 | 将实际账本锁屏障与原受管图写夹具连接，读取阻塞期间的真实节点/动作/预算；核对控制记录、durable 状态和未决工作，不能由旧 checkpoint 推断正在执行的下一阶段 |
+| `SqliteCheckpointStore` 与 `GraphRunner::command_with_owner_and_budget` | Prepared 和预算同事务；COMMIT 失败、结算 Busy、真实账本锁下取消/期限及沉降已有回归 | 复用原场景核对终态、ACK 与控制记录；继续验证剩余发布/取消窗口，不能由旧 checkpoint 推断正在执行的下一阶段 |
 | `facade_emergency_stop_is_not_queued_behind_ordinary_load` | 原一秒普通准备反例保留，停止尚未提交时的失败不能算停止饥饿 | 前述观测能关联工作后再执行原八轮组合；首错保留并停止性能重复，确认具体共享阶段后只修该责任点，再验原组合与无泄漏，不延长一秒断言 |
 | `Get-RuntimeContractDefinitions` 与 `Invoke-ContractTest` | 必需名称、完整父汇总、退出码与非零执行一起判定 | 新可靠反例并入原组和缺名自检；兼容 feature/profile 合批，文档/元数据变化复用未变产品输入。容量由整批前后 guard 检查，不逐用例扫描 |
 

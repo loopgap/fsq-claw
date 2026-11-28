@@ -390,6 +390,7 @@ try {
         'checkpoint::tests::managed_prepared_commit_failure_keeps_original_graph_and_allocation',
         'checkpoint::tests::managed_prepared_receipt_contention_never_repeats_the_transaction',
         'checkpoint::tests::managed_graph_reservation_deadline_does_not_dispatch_and_keeps_original_budget',
+        'checkpoint::tests::managed_graph_real_ledger_lock_preserves_budget_and_cancellation',
         'storage_budget::tests::ledger_publication_process_kill_preserves_canonical_owner_and_unknown_receipt',
         'checkpoint::tests::managed_graph_receipt_waiter_cancel_retains_committed_graph_and_work',
         'checkpoint::tests::managed_checkpoint_request_uses_original_trace_and_keeps_work_until_cancelled'

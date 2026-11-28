@@ -4615,19 +4615,11 @@ mod tests {
         SqliteCheckpointStore,
         Arc<GraphRequestLimiter>,
     ) {
-        use claw_api::storage_budget::WalDatabase;
-        use claw_memory::sqlite_vfs::WalVfsDatabase;
         use std::sync::atomic::AtomicBool;
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("prepared.sqlite3");
         let limits = claw_api::budget::StorageLimits::default();
-        let vfs = WalVfsDatabase::register(
-            &path,
-            WalDatabase::Graph,
-            limits.wal_per_database_hard_bytes,
-        )
-        .unwrap();
         let counts = Arc::new(ReservationCounts::default());
         let request_limiter = Arc::new(GraphRequestLimiter {
             counts: Arc::clone(&counts),
@@ -4637,9 +4629,24 @@ mod tests {
             release: tokio::sync::Notify::new(),
         });
         let limiter: Arc<dyn StorageLimiter> = request_limiter.clone();
+        let (manager, store) = managed_graph_store(&path, &limits, limiter).await;
+        (directory, manager, store, request_limiter)
+    }
+
+    async fn managed_graph_store(
+        path: &std::path::Path,
+        limits: &claw_api::budget::StorageLimits,
+        limiter: Arc<dyn StorageLimiter>,
+    ) -> (CheckpointManager, SqliteCheckpointStore) {
+        use claw_api::storage_budget::WalDatabase;
+        use claw_memory::sqlite_vfs::WalVfsDatabase;
+
+        let vfs =
+            WalVfsDatabase::register(path, WalDatabase::Graph, limits.wal_per_database_hard_bytes)
+                .unwrap();
         let manager = CheckpointManager::open_with_managed_storage(
-            &path,
-            &limits,
+            path,
+            limits,
             Arc::clone(&limiter),
             vfs.clone(),
         )
@@ -4647,14 +4654,14 @@ mod tests {
         .unwrap();
         let store = SqliteCheckpointStore::from_shared_pool(
             manager.shared_pool(),
-            &path,
-            &limits,
+            path,
+            limits,
             Arc::clone(&limiter),
             Some(vfs.clone()),
         )
         .await
         .unwrap();
-        (directory, manager, store, request_limiter)
+        (manager, store)
     }
 
     fn managed_graph_test_runner(
@@ -6230,6 +6237,231 @@ mod tests {
         })
         .await
         .map_err(|error| error.to_string())?
+    }
+
+    #[tokio::test]
+    async fn managed_graph_real_ledger_lock_preserves_budget_and_cancellation() {
+        use claw_api::storage_budget::RequestWalTail;
+
+        for cancel_waiter in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let memory = root.join("memory.sqlite3");
+            let graph = root.join("graph.sqlite3");
+            std::fs::write(&memory, []).unwrap();
+            std::fs::write(&graph, []).unwrap();
+            for name in ["memory-backups", "graph-backups", "logs"] {
+                std::fs::create_dir(root.join(name)).unwrap();
+            }
+            let limits = claw_api::budget::StorageLimits::default();
+            let storage = crate::storage_budget::StorageBudget::new(
+                root,
+                &memory,
+                &graph,
+                &root.join("memory-backups"),
+                &root.join("graph-backups"),
+                &root.join("logs"),
+                limits,
+            )
+            .unwrap();
+            let limiter: Arc<dyn StorageLimiter> = storage.clone();
+            let (manager, store) = managed_graph_store(&graph, &limits, limiter).await;
+            let store = Arc::new(store);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let runner = managed_graph_test_runner(Arc::clone(&store), &calls);
+            let owner = GraphOwner {
+                namespace: "runtime".into(),
+                thread_id: "thread".into(),
+                request_id: "ledger-request".into(),
+                trace_id: "ledger-trace".into(),
+            };
+            storage
+                .reserve_request_tail(
+                    &owner.trace_id,
+                    RequestWalTail {
+                        memory_bytes: 0,
+                        graph_bytes: 2 * 1024 * 1024,
+                    },
+                )
+                .await
+                .unwrap();
+            let mut limits = claw_api::ResourceLimits::default();
+            limits.run.max_duration_ms = 8_000;
+            let budget = claw_api::TaskBudget::new(limits, std::time::Instant::now()).unwrap();
+            let original_budget = budget.checkpoint().unwrap();
+            let run_id = "agent:ledger-trace:tool:ledger";
+            let started = runner
+                .command_with_owner_and_budget(
+                    crate::GraphCommand::Start {
+                        run_id: run_id.into(),
+                        thread_id: owner.trace_id.clone(),
+                        goal: "cancel or expire at the real ledger mutex".into(),
+                        action: claw_api::Action::new(
+                            "ledger",
+                            claw_api::ActionKind::Custom("managed-test".into()),
+                            "managed-test",
+                            serde_json::json!({}),
+                        ),
+                    },
+                    Some(owner.clone()),
+                    budget.clone(),
+                )
+                .await;
+            assert!(matches!(
+                started,
+                crate::GraphOutcome::Interrupted(crate::Interrupt::Confirmation { .. })
+            ));
+            let previous = store.load(run_id).await.unwrap().unwrap();
+            let ledger_path = root.join(".claw-storage-ledger.json");
+            let ledger_before = std::fs::read(&ledger_path).unwrap();
+            let accounting = storage.accounting_mutex_for_test();
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let (release, resume) = tokio::sync::oneshot::channel();
+            let holder = tokio::task::spawn_blocking(move || {
+                let _guard = accounting.lock().unwrap();
+                let _ = entered.send(());
+                let _ = resume.blocking_recv();
+            });
+            tokio::time::timeout(Duration::from_secs(5), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut waiter = {
+                let runner = runner.clone();
+                let owner = owner.clone();
+                let budget = budget.clone();
+                tokio::spawn(async move {
+                    runner
+                        .command_with_owner_and_budget(
+                            crate::GraphCommand::Resume {
+                                run_id: run_id.into(),
+                                approved: true,
+                            },
+                            Some(owner),
+                            budget,
+                        )
+                        .await
+                })
+            };
+            let blocked = wait_for_graph_write_stage(
+                &runner,
+                &owner,
+                run_id,
+                GraphWriteStage::LedgerReservation,
+            )
+            .await;
+            let cancelled = if cancel_waiter {
+                // Exceed the separate OS-lock timeout while only the local mutex is held.
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                waiter.abort();
+                let joined = (&mut waiter).await;
+                Some(joined)
+            } else {
+                tokio::time::sleep(budget.remaining(claw_api::BudgetPhase::Ordinary)).await;
+                None
+            };
+            let cancelled_while_blocked = budget.is_cancelled();
+            let still_blocked = runner.graph_write_diagnostics_for_owner(&owner).await;
+            let before_prepared = store.load_action(run_id, "ledger").await;
+            let before_graph = store.load(run_id).await;
+            let ledger_unchanged = std::fs::read(&ledger_path).unwrap() == ledger_before;
+            let retained = budget.snapshot().retained_work;
+            let active = budget.active_work();
+            let calls_while_blocked = calls.load(Ordering::Acquire);
+            let _ = release.send(());
+            let holder_joined = holder.await;
+            let outcome = match cancelled {
+                Some(joined) => Ok(joined),
+                None => tokio::time::timeout(Duration::from_secs(5), &mut waiter).await,
+            };
+            if outcome.is_err() {
+                waiter.abort();
+                let _ = waiter.await;
+                budget.cancel();
+            }
+            let settled = tokio::time::timeout(Duration::from_secs(5), async {
+                while budget.active_work() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            // Always release the real writer before asserting the blocked window.
+            assert!(holder_joined.is_ok());
+            assert!(settled.is_ok());
+            assert!(blocked.is_ok());
+            let still_blocked = still_blocked.unwrap();
+            assert_eq!(still_blocked.writes.len(), 1);
+            assert_eq!(
+                still_blocked.writes[0].stage,
+                GraphWriteStage::LedgerReservation
+            );
+            assert!(!still_blocked.writes[0].finished);
+            assert_eq!(still_blocked.writes[0].run_id, run_id);
+            assert_eq!(before_graph.unwrap().unwrap().sequence, previous.sequence);
+            assert!(before_prepared.unwrap().is_none());
+            assert!(ledger_unchanged);
+            assert_eq!(active, 1);
+            assert_eq!(cancelled_while_blocked, cancel_waiter);
+            // A live waiter owns active work; only the abandoned waiter needs retention.
+            assert_eq!(retained, if cancel_waiter { 1 } else { 0 });
+            assert_eq!(calls_while_blocked, 0);
+            if cancel_waiter {
+                assert!(outcome.unwrap().unwrap_err().is_cancelled());
+            } else {
+                assert!(matches!(
+                    outcome.unwrap().unwrap(),
+                    crate::GraphOutcome::Failed(_)
+                ));
+            }
+            assert_eq!(calls.load(Ordering::Acquire), 0);
+            let saved = store.load(run_id).await.unwrap().unwrap();
+            assert!(saved.status.is_terminal());
+            assert_eq!(saved.owner.as_ref(), Some(&owner));
+            let saved_budget = saved.state.budget.unwrap();
+            assert_eq!(
+                saved_budget.received_at_utc,
+                original_budget.received_at_utc
+            );
+            assert_eq!(saved_budget.deadline_utc, original_budget.deadline_utc);
+            assert_eq!(saved_budget.limits, original_budget.limits);
+            assert_eq!(saved_budget.usage.tool_calls, 1);
+            let failure = store.load_action(run_id, "ledger").await.unwrap().unwrap();
+            assert_eq!(failure.phase, ToolActionPhase::FailedBeforeEffect);
+            assert_eq!(
+                failure.result_metadata.unwrap().state,
+                if cancel_waiter {
+                    claw_api::ExecutionState::Cancelled
+                } else {
+                    claw_api::ExecutionState::Denied
+                },
+            );
+            assert_eq!(budget.snapshot().retained_work, 0);
+            assert!(
+                runner
+                    .graph_write_diagnostics_for_owner(&owner)
+                    .await
+                    .unwrap()
+                    .writes
+                    .is_empty()
+            );
+            assert!(
+                storage
+                    .request_tail_status(&owner.trace_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .in_flight
+                    .is_empty()
+            );
+            let records = storage.status().await.unwrap().reservation_records.unwrap();
+            assert_eq!(records.ordinary_reservations, 0);
+            assert_eq!(records.request_tails, 1);
+            assert_eq!(records.in_flight_allocations, 0);
+            storage.release_request_tail(&owner.trace_id).await.unwrap();
+            assert_eq!(storage.status().await.unwrap().reservations, 0);
+            store.close().await;
+            manager.close().await;
+        }
     }
 
     #[tokio::test]
