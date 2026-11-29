@@ -228,6 +228,16 @@ throw 'Ordinary progress was not readable before its summary and process exit.'
         if ($null -ne $boundedReader) { $boundedReader.Dispose() }
         $boundedStream.Dispose()
     }
+    $staleExitChild = Join-Path $fixtureRoot 'single-program-stale-exit.ps1'
+    [IO.File]::WriteAllText($staleExitChild, "Write-Output 'Tests 1 passed (1)'")
+    $staleExitStep = New-Step 'single-program-stale-exit' 'hygiene' 'Maintainability' @($staleExitChild) -RequireTestExecution $true -TestFramework 'Vitest'
+    & pwsh -NoProfile -Command 'exit 7'
+    if ($LASTEXITCODE -ne 7) { throw 'Native failure fixture did not set its exit code' }
+    $staleExitResult = Invoke-Step $staleExitStep
+    if ($staleExitResult.Status -ne 'Pass' -or $staleExitResult.ExitCode -ne 0 -or $staleExitResult.LogTruncated -or
+        (Get-FileHash -LiteralPath $staleExitResult.LogPath).Hash.ToLowerInvariant() -cne $staleExitResult.LogSha256) {
+        throw "Invoke-Step inherited a previous native exit: $($staleExitResult | ConvertTo-Json -Compress)"
+    }
     foreach ($case in $cases) {
         $childPath = Join-Path $fixtureRoot ($case.Name + ".ps1")
         $childLines = @($case.Lines | ForEach-Object { "Write-Output '" + $_.Replace("'", "''") + "'" }) + "exit $($case.Exit)"

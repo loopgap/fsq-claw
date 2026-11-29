@@ -1334,6 +1334,7 @@ function Invoke-Step {
             [System.IO.FileAccess]::Write,
             [System.IO.FileShare]::Read
         )
+        $global:LASTEXITCODE = $null
         & $exe @stepArgs 2>&1 |
             ForEach-Object {
                 $line = [string]$_
