@@ -4921,10 +4921,11 @@ describe("Components", () => {
   });
 
   it.each([
-    ["unavailable", "status", "Worktree projection unavailable."],
-    ["invalid", "alert", "Could not load the worktree projection."],
-  ] as const)("keeps workspace management visible for a %s worktree projection", async (projection, noticeRole, noticeText) => {
-    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    ["unavailable", "status", "Worktree projection unavailable.", true],
+    ["unavailable without cached data", "status", "Worktree projection unavailable.", false],
+    ["invalid", "alert", "Could not load the worktree projection.", true],
+  ] as const)("keeps workspace management visible for a %s worktree projection", async (projection, noticeRole, noticeText, hasRuntime) => {
+    if (hasRuntime) Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
     const loadWorktree = vi.fn().mockResolvedValue(undefined);
     useAppStore.setState({
       workspace: { activeRoot: "C:/one", managedRoots: ["C:/one", "C:/two"] },
@@ -4933,7 +4934,7 @@ describe("Components", () => {
       loadWorkspaces: vi.fn().mockResolvedValue(undefined),
       activateWorkspace: vi.fn().mockResolvedValue(true),
       loadWorktree,
-      worktreeStatus: projection === "unavailable" ? "unavailable" : "ready",
+      worktreeStatus: projection === "invalid" ? "ready" : "unavailable",
       worktreeError: null,
       worktree: projection === "unavailable"
         ? {
@@ -4943,21 +4944,28 @@ describe("Components", () => {
           gitStatus: { branch: "main", modified: 0, staged: 0, untracked: 0, ahead: 0, behind: 0, isClean: true },
           recentBranches: [],
         }
-        : {
+        : projection === "invalid" ? {
           rootPath: "C:/broken",
           currentBranch: "main",
           files: [],
           recentBranches: [],
-        } as unknown as WorktreeState,
+        } as unknown as WorktreeState : null,
     });
     const { WorktreePanel } = await import("@/components/worktree/WorktreePanel");
     const { unmount } = render(<WorktreePanel />);
 
     try {
       expect(screen.getByRole("list", { name: "Managed workspace folders" })).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Make …/C:/two active" })).toBeEnabled();
+      const activate = screen.getByRole("button", { name: "Make …/C:/two active" });
+      if (hasRuntime) expect(activate).toBeEnabled();
+      else expect(activate).toBeDisabled();
       expect(screen.getByText(noticeText).closest(`[role="${noticeRole}"]`)).toBeInTheDocument();
       expect(screen.queryByRole("region", { name: /Files/ })).not.toBeInTheDocument();
+      if (projection !== "invalid") {
+        expect(screen.getByText("Unavailable")).toBeInTheDocument();
+        expect(screen.queryByText(/incomplete worktree projection/)).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+      }
     } finally {
       unmount();
     }

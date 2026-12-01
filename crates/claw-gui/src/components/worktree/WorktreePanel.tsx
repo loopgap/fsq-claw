@@ -288,7 +288,7 @@ export function WorktreePanel() {
   }, [worktreeFiles.length]);
 
   const showWorktreeNotice = !validWorktree || worktreeStatus === "unavailable" || worktreeStatus === "error";
-  const worktreeNoticeIsError = !validWorktree || worktreeStatus === "error";
+  const worktreeNoticeIsError = worktreeStatus !== "unavailable" && (!validWorktree || worktreeStatus === "error");
 
   return (
     <div className="panel-scroll h-full min-w-0 overflow-y-auto p-4 sm:p-6">
@@ -429,7 +429,7 @@ export function WorktreePanel() {
           code={worktreeNoticeIsError ? "Error" : "Unavailable"}
           title={worktreeNoticeIsError ? t("panel.worktreeLoadFailed") : t("panel.worktreeUnavailable")}
           description={worktreeNoticeIsError ? t("panel.worktreeRetryDescription") : t("panel.openDesktopWorktree")}
-          meta={worktreeError ?? (!validWorktree ? t("panel.worktreeContractError") : undefined)}
+          meta={worktreeError ?? (worktreeNoticeIsError && !validWorktree ? t("panel.worktreeContractError") : undefined)}
           action={worktreeNoticeIsError ? (
             <button
               type="button"
