@@ -3,8 +3,8 @@
 //! 规则集整体迁移自 scripts/check-deploy-contracts.ps1（该文件已降级为
 //! 委托层，只做二进制解析与退出码透传）：
 //!
-//! 1. `bash -n` 对全部目标（通用层 5 个 + 板卡层 deploy/**）一次调用批量执行；
-//!    批量失败时逐文件归因复跑（失败路径会附带缩进的 bash 输出，归因更可读）。
+//! 1. `bash -n` 对全部目标（通用层 5 个 + 板卡层 deploy/**）逐文件执行；
+//!    全部通过时汇总，失败路径附带对应文件与缩进的 bash 输出。
 //! 2. `shellcheck --severity=warning` 逐文件并发执行（目标文件互不依赖，容器
 //!    实测批量单调用 ~1.4s 是 16 文件解析成本之和，并行后墙钟=最重文件）；
 //!    工具不可用时显式 SKIP 登记，绝不当作通过；单文件失败精确归因。
@@ -439,59 +439,41 @@ fn finish_block(handle: std::thread::ScopedJoinHandle<'_, BlockReport>) -> Block
     })
 }
 
-/// 第 1 块：bash -n 批量语法检查。批量成功 → 逐目标 PASS 行；批量失败 →
-/// 逐文件归因复跑（失败附退出码与缩进输出）；bash 本身无法执行 → 单条 FAIL。
+/// 第 1 块：bash -n 逐文件检查；全部通过时汇总，失败保留文件归因和原始输出。
 fn run_syntax_block(runner: &dyn Runner, bash: &Path, targets: &[ShellTarget]) -> BlockReport {
     let mut report = BlockReport::new();
     let bash_program = bash.to_string_lossy().into_owned();
-    let mut batch_args = Vec::new();
     for target in targets {
-        if target.exists {
-            batch_args.push(forward_slash(&target.path));
-        } else {
+        if !target.exists {
             report.fail(format!("[FAIL] bash -n {}: 脚本不存在", target.label));
+            continue;
         }
-    }
-    if batch_args.is_empty() {
-        return report;
-    }
-    let batch = CommandSpec::new(bash_program.clone())
-        .arg("-n")
-        .args(batch_args.clone());
-    match runner.run(&batch) {
-        Ok(result) if result.is_pass() => {
-            // 输出精简：批量一次通过只记一条汇总行（逐目标明细仅在批量失败
-            // 归因复跑时输出，判定语义与退出码不变）。
-            let passed = targets.iter().filter(|target| target.exists).count();
-            report.emit(format!("[PASS] bash -n {passed} 个目标（批量一次通过）"));
-        }
-        Ok(_) => {
-            // 批量失败：逐文件归因复跑（旧脚本逐文件语义）。
-            for target in targets.iter().filter(|target| target.exists) {
-                let single = CommandSpec::new(bash_program.clone())
-                    .arg("-n")
-                    .arg(forward_slash(&target.path));
-                match runner.run(&single) {
-                    Ok(single_result) if single_result.is_pass() => {
-                        report.emit(format!("[PASS] bash -n {}", target.label));
-                    }
-                    Ok(single_result) => {
-                        report.fail(format!(
-                            "[FAIL] bash -n {}（退出码 {}）",
-                            target.label,
-                            single_result.exit_display()
-                        ));
-                        report.dump_output(&single_result);
-                    }
-                    Err(error) => {
-                        report.fail(format!("[FAIL] bash -n {}（{error}）", target.label));
-                    }
-                }
+        // Bash only parses its first script argument; later paths would be positional arguments.
+        let single = CommandSpec::new(bash_program.clone())
+            .arg("-n")
+            .arg(forward_slash(&target.path));
+        match runner.run(&single) {
+            Ok(result) if result.is_pass() => {
+                report.emit(format!("[PASS] bash -n {}", target.label));
+            }
+            Ok(result) => {
+                report.fail(format!(
+                    "[FAIL] bash -n {}（退出码 {}）",
+                    target.label,
+                    result.exit_display()
+                ));
+                report.dump_output(&result);
+            }
+            Err(error) => {
+                report.fail(format!("[FAIL] bash -n {}（{error}）", target.label));
             }
         }
-        Err(error) => {
-            report.fail(format!("[FAIL] bash -n 批量检查执行失败（{error}）"));
-        }
+    }
+    if report.fails == 0 && !targets.is_empty() {
+        report.lines = vec![format!(
+            "[PASS] bash -n {} 个目标（逐文件检查通过）",
+            targets.len()
+        )];
     }
     report
 }
@@ -872,7 +854,7 @@ fn shell_static_usage(code: i32) -> ! {
     let text = r#"用法: xtask shell-static
 
 部署脚本契约门禁的唯一事实源（scripts/check-deploy-contracts.ps1 已降级为委托层）：
-  1. bash -n 全部目标一次批量执行，失败时逐文件归因复跑
+  1. bash -n 全部目标逐文件执行，失败保留文件归因与输出
   2. shellcheck --severity=warning 逐文件并行执行，失败精确归因；工具不可用显式 SKIP
   3. test-health-probe.sh / test-deploy-bundle.sh 回归自证，汇总行 fail-closed 解析
 
@@ -896,6 +878,116 @@ Program Files 扫描）→ 全部不可用显式 NotRun 退出 2，绝不静默�
 mod tests {
     use super::*;
     use crate::runner::FakeRunner;
+
+    #[test]
+    fn syntax_checks_later_script_before_reporting_success() {
+        let targets: Vec<_> = ["first.sh", "later.sh"]
+            .into_iter()
+            .map(|name| ShellTarget {
+                label: name.into(),
+                path: name.into(),
+                exists: true,
+            })
+            .collect();
+        for later_exit in [0, 2] {
+            let runner = FakeRunner::new();
+            runner.enqueue_exit(Some(0));
+            runner.enqueue_output(Some(later_exit), "", "later syntax error\n");
+            let report = run_syntax_block(&runner, Path::new("bash"), &targets);
+            assert_eq!(report.fails, u64::from(later_exit != 0));
+            if later_exit == 0 {
+                assert_eq!(report.lines.len(), 1);
+                assert!(report.lines[0].contains("[PASS] bash -n 2 个目标"));
+            } else {
+                assert!(
+                    report
+                        .lines
+                        .iter()
+                        .any(|line| line.contains("[FAIL] bash -n later.sh"))
+                );
+                assert!(
+                    report
+                        .lines
+                        .iter()
+                        .any(|line| line.contains("later syntax error"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn real_bash_rejects_later_syntax_error_when_shellcheck_unavailable() {
+        use crate::runner::SystemRunner;
+
+        let Some(bash) = discover_bash(&SystemRunner).selected else {
+            eprintln!(
+                "SKIP real Bash syntax regression: no usable Bash; deterministic coverage remains"
+            );
+            return;
+        };
+        struct BashOnlyRunner(String);
+        impl Runner for BashOnlyRunner {
+            fn run(&self, spec: &CommandSpec) -> Result<RawResult, RunError> {
+                if spec.program == self.0 {
+                    SystemRunner.run(spec)
+                } else {
+                    Err(RunError::Spawn {
+                        program: spec.program.clone(),
+                        context: "shellcheck unavailable in the regression fixture".into(),
+                    })
+                }
+            }
+        }
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "xtask-real-syntax-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let first = root.join("first valid.sh");
+        let later = root.join("later invalid.sh");
+        std::fs::write(&first, b"printf executed > \"$0.executed\"\n").unwrap();
+        std::fs::write(&later, b"if then\n").unwrap();
+        let targets = vec![
+            ShellTarget {
+                label: "first valid.sh".into(),
+                path: first.clone(),
+                exists: true,
+            },
+            ShellTarget {
+                label: "later invalid.sh".into(),
+                path: later.clone(),
+                exists: true,
+            },
+        ];
+        let runner = BashOnlyRunner(bash.to_string_lossy().into_owned());
+        let syntax = run_syntax_block(&runner, &bash, &targets);
+        let shellcheck = run_shellcheck_block(&runner, &targets, &root);
+        let executed = root.join("first valid.sh.executed").exists();
+        std::fs::remove_file(first).unwrap();
+        std::fs::remove_file(later).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert_eq!(syntax.fails, 1, "{:?}", syntax.lines);
+        assert!(
+            syntax
+                .lines
+                .iter()
+                .any(|line| line.contains("[FAIL] bash -n later invalid.sh"))
+        );
+        assert_eq!(shellcheck.fails, 0, "{:?}", shellcheck.lines);
+        assert!(
+            shellcheck
+                .lines
+                .iter()
+                .any(|line| line.starts_with("[SKIP] shellcheck 不可用"))
+        );
+        assert!(!executed, "syntax checking must not execute a script");
+        eprintln!(
+            "Real Bash syntax regression executed with {}",
+            bash.display()
+        );
+    }
 
     /// 汇总行解析：正常行命中并返回两个计数。
     #[test]
