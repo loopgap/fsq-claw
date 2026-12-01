@@ -449,6 +449,9 @@ function Get-StepDefinitions {
         New-Step "ui-ux-score" "gui" "Software" @(
             "pwsh", "-NoProfile", "-File", "scripts/check-ui-ux.ps1", "-Root", "."
         )
+        New-Step "ui-ux-scorecard-contract" "gui" "Software" @(
+            "pwsh", "-NoProfile", "-File", "tests/quality_ui_ux.ps1"
+        )
 
         New-Step "governance-contract" "governance" "Maintainability" @(
             "pwsh", "-NoProfile", "-File", "scripts/check-governance.ps1", "-StrictGitState"

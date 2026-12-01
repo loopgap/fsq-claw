@@ -99,7 +99,8 @@ Add-Check "State feedback" "projection-status-model" 10 (
     ($runCenter -match 'Run Center is unavailable' -or $runCenter -match 't\("panel\.runUnavailable"\)')
 ) "store/Run Center: loading, empty, error and unavailable states (including localized copy)" $true
 Add-Check "Runtime connection" "event-and-snapshot-regression-tests" 10 (
-    $store -match 'invoke<string>\("start_run"' -and $tauriMain -match 'commands::chat::start_run' -and
+    $store -match 'invoke<string>\(\s*request\.inputParts\.length\s*>\s*0\s*\?\s*"start_multimodal_run"\s*:\s*"start_run"\s*,' -and
+    $tauriMain -match 'commands::chat::start_run' -and $tauriMain -match 'commands::chat::start_multimodal_run' -and
     $storeTests -match 'runtime-event' -and $storeTests -match 'type: "snapshot"' -and
     $storeTests -match 'stale or identity-mismatched'
 ) "start_run bridge plus runtime-event snapshot compensation and stale-state coverage"

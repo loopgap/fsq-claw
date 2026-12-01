@@ -736,6 +736,10 @@ jobs:
         shell: pwsh
         working-directory: ${{ github.workspace }}
         run: ./scripts/check-ui-ux.ps1 -Root . -MinScore 90
+      - name: UI/UX scorecard contracts
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: ./tests/quality_ui_ux.ps1
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
