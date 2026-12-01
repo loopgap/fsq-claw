@@ -226,7 +226,8 @@ for target in $targets; do
         fi
         cargo rustc --locked -p claw --bin claw --target "$target" --profile embedded-release \
             --no-default-features --features linux-embedded -- -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/claw'
-        cargo build --locked -p claw-gateway --target "$target" --profile embedded-release
+        cargo rustc --locked -p claw-gateway --bin claw-gateway --target "$target" --profile embedded-release \
+            -- -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/claw'
     )
     install -m 755 "$CARGO_TARGET_DIR/$target/embedded-release/claw" "$package/bin/claw"
     install -m 755 "$CARGO_TARGET_DIR/$target/embedded-release/claw-gateway" "$package/bin/claw-gateway"
@@ -235,6 +236,7 @@ for target in $targets; do
     check_elf "$package/lib/claw/libsqlite3.so.0" "$machine"
     readelf -d "$package/bin/claw" | grep -F 'libsqlite3.so.0'
     readelf -d "$package/bin/claw" | grep -F 'Library runpath: [$ORIGIN/../lib/claw]'
+    readelf -d "$package/bin/claw-gateway" | grep -F 'Library runpath: [$ORIGIN/../lib/claw]'
     if [ "$target" = aarch64-unknown-linux-gnu ]; then
         # 8 MiB per the 2026-11-12 ruling diag-exp3-r1 (the historical 5 MiB
         # floor was unsatisfiable since the 2026-11-04 reference build at

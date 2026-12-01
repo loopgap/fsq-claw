@@ -119,6 +119,8 @@ class BuildCacheContracts(unittest.TestCase):
 
     def test_host_rust_compiler_is_fixed_for_both_deployment_targets(self):
         cargo_environment = self.root / "cargo-environment"
+        claw_arguments = self.root / "cargo-claw-arguments"
+        gateway_arguments = self.root / "cargo-gateway-arguments"
         compiler = '''#!/bin/sh
 output=
 while [ "$#" -gt 0 ]; do
@@ -137,11 +139,16 @@ case "$1" in
     --version) printf 'fixture cargo\n';;
     fetch) exit 0;;
     tree) printf 'libsqlite3-sys feature "unlock_notify"\n';;
-    rustc)
+    rustc|build)
+        if [ -f "$CLAW_TEST_CLAW_ARGS" ]; then
+            printf '%s\n' "$@" > "$CLAW_TEST_GATEWAY_ARGS"
+            exit 48
+        fi
         printf '%s\n' "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER-}" \
             "CC_x86_64_unknown_linux_gnu=${CC_x86_64_unknown_linux_gnu-}" \
             "AR_x86_64_unknown_linux_gnu=${AR_x86_64_unknown_linux_gnu-}" > "$CLAW_TEST_CARGO_ENV"
-        exit 48;;
+        printf '%s\n' "$@" > "$CLAW_TEST_CLAW_ARGS"
+        exit 0;;
     *) exit 49;;
 esac
 ''')
@@ -149,11 +156,15 @@ esac
         environment.update(MICRODUCK_X86_64_CC=str(self.bin / "fsq-deploy-x86_64-cc"),
                            MICRODUCK_X86_64_AR="fixture-host-ar", MICRODUCK_X86_64_LOADER="",
                            MICRODUCK_AARCH64_QEMU=str(self.bin / "qemu"),
-                           CLAW_TEST_CARGO_ENV=str(cargo_environment))
+                           CLAW_TEST_CARGO_ENV=str(cargo_environment),
+                           CLAW_TEST_CLAW_ARGS=str(claw_arguments),
+                           CLAW_TEST_GATEWAY_ARGS=str(gateway_arguments), ORIGIN="poison-origin")
         environment.pop("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", None)
         for target in ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"):
             with self.subTest(target=target):
                 cargo_environment.unlink(missing_ok=True)
+                claw_arguments.unlink(missing_ok=True)
+                gateway_arguments.unlink(missing_ok=True)
                 environment["MICRODUCK_BUILD_DIR"] = str(self.root / target)
                 result = subprocess.run(["sh", str(self.repo / "scripts/check-microduck-linux.sh"), target],
                                         env=environment, capture_output=True, text=True, timeout=10)
@@ -163,6 +174,17 @@ esac
                                  environment["MICRODUCK_X86_64_CC"])
                 self.assertEqual(values.get("CC_x86_64_unknown_linux_gnu"), environment["MICRODUCK_X86_64_CC"])
                 self.assertEqual(values.get("AR_x86_64_unknown_linux_gnu"), environment["MICRODUCK_X86_64_AR"])
+                claw_args = claw_arguments.read_text().splitlines()
+                gateway_args = gateway_arguments.read_text().splitlines()
+                self.assertEqual(claw_args[0], "rustc", claw_args)
+                self.assertEqual(claw_args[claw_args.index("-p") + 1], "claw")
+                self.assertEqual(gateway_args[0], "rustc", gateway_args)
+                self.assertEqual(gateway_args[gateway_args.index("-p") + 1], "claw-gateway")
+                self.assertEqual(gateway_args[gateway_args.index("--bin") + 1], "claw-gateway")
+                self.assertEqual(gateway_args[gateway_args.index("--target") + 1], target)
+                self.assertEqual(gateway_args[gateway_args.index("--profile") + 1], "embedded-release")
+                self.assertEqual(gateway_args[gateway_args.index("--") + 1:],
+                                 ["-C", "link-arg=-Wl,-rpath,$ORIGIN/../lib/claw"])
 
 
 class NativeVerificationCacheContracts(unittest.TestCase):
