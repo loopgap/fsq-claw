@@ -1,10 +1,10 @@
-import { beforeEach, describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { Profiler, StrictMode } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useAppStore, type ContextState, type GovernanceProposal, type WorktreeState } from "@/store/appStore";
+import { useAppStore, type ContextState, type EccCycleProjection, type GovernanceProposal, type WorktreeState } from "@/store/appStore";
 import { workspacePathLabel } from "@/components/workspace/WorkspacePath";
 import type { AgentToolProfile, MemorySearchResult, RunInput } from "@/types/api";
 import App from "@/App";
@@ -6458,6 +6458,226 @@ describe("Components", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Approve candidate" }));
     await waitFor(() => expect(reviewEccCycle).toHaveBeenCalledWith("ecc:run-1", "approve"));
+  });
+
+  describe("Run Center ECC decisions", () => {
+    const originalRunActions = {
+      resumeRun: useAppStore.getState().resumeRun,
+      acknowledgeRun: useAppStore.getState().acknowledgeRun,
+      cancelRun: useAppStore.getState().cancelRun,
+    };
+    const reviewEccCycle = vi.fn();
+    const adjudicateEccCycle = vi.fn();
+    const resumeRun = vi.fn();
+    const acknowledgeRun = vi.fn();
+    const cancelRun = vi.fn();
+    const decisions = ["Approve candidate", "Confirm action succeeded"] as const;
+    const runActions = [
+      { name: "confirmation", button: "Review and decide", action: resumeRun, dialog: true },
+      { name: "acknowledgement", button: "Acknowledge receipt", action: acknowledgeRun, dialog: false },
+      { name: "cancellation", button: "Cancel run run-decision", action: cancelRun, dialog: true },
+    ] as const;
+
+    beforeEach(() => {
+      const cycle: EccCycleProjection = {
+        cycle_id: "ecc:run-decision",
+        run_id: "run-decision",
+        request_id: "request-decision",
+        snapshot_fingerprint: "fp-decision",
+        stage: "corrected",
+        score: 82,
+        signals: [],
+        corrections: [],
+        candidate_reference: "candidate:decision",
+        audit_reference: null,
+        review_status: "pending",
+        observed_at: "2026-11-29T00:00:00Z",
+        corrected_at: null,
+        verified_at: null,
+        closed_at: null,
+        updated_at: "2026-11-29T00:00:00Z",
+        verdict: null,
+        verdict_source: null,
+        verdict_provenance: null,
+      };
+      reviewEccCycle.mockReset().mockResolvedValue(undefined);
+      adjudicateEccCycle.mockReset().mockResolvedValue(undefined);
+      resumeRun.mockReset().mockResolvedValue(undefined);
+      acknowledgeRun.mockReset().mockResolvedValue(undefined);
+      cancelRun.mockReset().mockResolvedValue(undefined);
+      vi.mocked(confirm).mockResolvedValue(true);
+      useAppStore.setState({
+        runs: {
+          "run-decision": {
+            thread_id: "thread-decision", request_id: "request-decision", run_id: "run-decision",
+            trace_id: "trace-decision", agent_id: "default-agent", snapshot_fingerprint: "fp-decision",
+            state: "waiting_confirmation", sequence: 4, messages: [],
+            pending_action: { run_id: "graph:decision", action_id: "action-decision", tool_name: "robot_control", reason: "Operator observation" },
+            error: null, recovery_required: false, ack_required: true, ecc: cycle,
+          },
+        },
+        eccCycles: { [cycle.cycle_id]: cycle },
+        runtimeLifecycleStatus: "ready",
+        eccStatus: "ready",
+        providerProjectionStatus: "unavailable",
+        loadRuntimeLifecycle: vi.fn().mockResolvedValue(undefined),
+        loadEccCycles: vi.fn().mockResolvedValue(undefined),
+        loadProviderProjection: vi.fn().mockResolvedValue(undefined),
+        reviewEccCycle,
+        adjudicateEccCycle,
+        resumeRun,
+        acknowledgeRun,
+        cancelRun,
+      });
+    });
+
+    afterEach(() => {
+      act(() => { useAppStore.setState(originalRunActions); });
+    });
+
+    it.each(runActions)("serializes run $name before ECC decisions in the same event batch", async ({ button, action, dialog }) => {
+      let resolveDialog!: (approved: boolean) => void;
+      let rejectAction!: (error: Error) => void;
+      action.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => { rejectAction = reject; }));
+      if (dialog) vi.mocked(confirm).mockImplementationOnce(() => new Promise<boolean>((resolve) => { resolveDialog = resolve; }));
+      const { RunCenterPanel } = await import("@/components/run-center/RunCenterPanel");
+      render(<RunCenterPanel />);
+      const row = within(screen.getByRole("article", { name: "Run run-decision" }));
+
+      act(() => {
+        fireEvent.click(row.getByRole("button", { name: button }));
+        for (const decision of decisions) fireEvent.click(row.getByRole("button", { name: decision }));
+      });
+      expect(confirm).toHaveBeenCalledTimes(dialog ? 1 : 0);
+      expect(reviewEccCycle).not.toHaveBeenCalled();
+      expect(adjudicateEccCycle).not.toHaveBeenCalled();
+      for (const decision of decisions) expect(row.getByRole("button", { name: decision })).toBeDisabled();
+
+      if (dialog) await act(async () => { resolveDialog(true); });
+      expect(action).toHaveBeenCalledOnce();
+      for (const decision of decisions) expect(row.getByRole("button", { name: decision })).toBeDisabled();
+      await act(async () => { rejectAction(new Error("run action rejected")); });
+      expect(row.getByRole("alert")).toHaveTextContent("run action rejected");
+      for (const decision of decisions) expect(row.getByRole("button", { name: decision })).toBeEnabled();
+      expect(action).toHaveBeenCalledOnce();
+
+      fireEvent.click(row.getByRole("button", { name: "Approve candidate" }));
+      await waitFor(() => expect(reviewEccCycle).toHaveBeenCalledOnce());
+    });
+
+    it.each(decisions)("serializes ECC %s before confirmation and restores controls after cancellation", async (decision) => {
+      let resolveDialog!: (approved: boolean) => void;
+      vi.mocked(confirm).mockImplementationOnce(() => new Promise<boolean>((resolve) => { resolveDialog = resolve; }));
+      const { RunCenterPanel } = await import("@/components/run-center/RunCenterPanel");
+      render(<RunCenterPanel />);
+      const row = within(screen.getByRole("article", { name: "Run run-decision" }));
+      const primary = row.getByRole("button", { name: decision });
+      const controls = decisions.map((name) => row.getByRole("button", { name }));
+
+      act(() => {
+        fireEvent.click(primary);
+        fireEvent.click(row.getByRole("button", { name: "Reject candidate" }));
+        fireEvent.click(row.getByRole("button", { name: "Confirm action had no effect" }));
+      });
+      expect(confirm).toHaveBeenCalledOnce();
+      for (const control of controls) {
+        expect(control).toBeDisabled();
+        expect(control).toHaveAttribute("aria-busy", "true");
+      }
+      expect(reviewEccCycle).not.toHaveBeenCalled();
+      expect(adjudicateEccCycle).not.toHaveBeenCalled();
+
+      await act(async () => { resolveDialog(false); });
+      for (const control of controls) expect(control).toBeEnabled();
+      expect(reviewEccCycle).not.toHaveBeenCalled();
+      expect(adjudicateEccCycle).not.toHaveBeenCalled();
+
+      fireEvent.click(primary);
+      const action = decision === "Approve candidate" ? reviewEccCycle : adjudicateEccCycle;
+      await waitFor(() => expect(action).toHaveBeenCalledOnce());
+      expect(confirm).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(decisions)("locks run confirmation, acknowledgement, and cancellation while ECC %s is settling", async (decision) => {
+      let resolveDialog!: (approved: boolean) => void;
+      vi.mocked(confirm).mockImplementationOnce(() => new Promise<boolean>((resolve) => { resolveDialog = resolve; }));
+      const { RunCenterPanel } = await import("@/components/run-center/RunCenterPanel");
+      render(<RunCenterPanel />);
+      const row = within(screen.getByRole("article", { name: "Run run-decision" }));
+
+      act(() => {
+        fireEvent.click(row.getByRole("button", { name: decision }));
+        for (const { button } of runActions) fireEvent.click(row.getByRole("button", { name: button }));
+      });
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(row.getByRole("button", { name: "Review and decide" })).toBeDisabled();
+      expect(row.getByRole("button", { name: "Acknowledge receipt" })).toBeDisabled();
+      expect(row.getByRole("button", { name: "Cancel run run-decision" })).toBeDisabled();
+      for (const { action } of runActions) expect(action).not.toHaveBeenCalled();
+      expect(reviewEccCycle).not.toHaveBeenCalled();
+      expect(adjudicateEccCycle).not.toHaveBeenCalled();
+
+      await act(async () => { resolveDialog(false); });
+      expect(row.getByRole("button", { name: "Review and decide" })).toBeEnabled();
+      expect(row.getByRole("button", { name: "Acknowledge receipt" })).toBeEnabled();
+      expect(row.getByRole("button", { name: "Cancel run run-decision" })).toBeEnabled();
+    });
+
+    it.each(decisions)("reports ECC %s dialog failure and permits an explicit retry", async (decision) => {
+      vi.mocked(confirm).mockRejectedValueOnce(new Error("confirmation unavailable"));
+      const { RunCenterPanel } = await import("@/components/run-center/RunCenterPanel");
+      render(<RunCenterPanel />);
+      const row = within(screen.getByRole("article", { name: "Run run-decision" }));
+      const primary = row.getByRole("button", { name: decision });
+
+      fireEvent.click(primary);
+      expect(await row.findByRole("alert")).toHaveTextContent("confirmation unavailable");
+      expect(primary).toBeEnabled();
+      expect(reviewEccCycle).not.toHaveBeenCalled();
+      expect(adjudicateEccCycle).not.toHaveBeenCalled();
+
+      fireEvent.click(primary);
+      const action = decision === "Approve candidate" ? reviewEccCycle : adjudicateEccCycle;
+      await waitFor(() => expect(action).toHaveBeenCalledOnce());
+      expect(row.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it.each(decisions)("holds ECC %s through backend settlement and releases a failed decision without automatic retry", async (decision) => {
+      let rejectAction!: (error: Error) => void;
+      const action = decision === "Approve candidate" ? reviewEccCycle : adjudicateEccCycle;
+      action.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => { rejectAction = reject; }));
+      const { RunCenterPanel } = await import("@/components/run-center/RunCenterPanel");
+      render(<RunCenterPanel />);
+      const row = within(screen.getByRole("article", { name: "Run run-decision" }));
+      const primary = row.getByRole("button", { name: decision });
+
+      fireEvent.click(primary);
+      await waitFor(() => expect(action).toHaveBeenCalledOnce());
+      for (const name of decisions) expect(row.getByRole("button", { name })).toBeDisabled();
+      for (const { button } of runActions) expect(row.getByRole("button", { name: button })).toBeDisabled();
+      fireEvent.click(row.getByRole("button", { name: "Reject candidate" }));
+      fireEvent.click(row.getByRole("button", { name: "Confirm action had no effect" }));
+      expect(confirm).toHaveBeenCalledOnce();
+      if (decision === "Approve candidate") {
+        expect(action).toHaveBeenCalledWith("ecc:run-decision", "approve");
+        expect(adjudicateEccCycle).not.toHaveBeenCalled();
+      } else {
+        expect(action).toHaveBeenCalledWith("ecc:run-decision", {
+          run_id: "graph:decision", action_id: "action-decision", tool_name: "robot_control", reason: "Operator observation",
+        }, true);
+        expect(reviewEccCycle).not.toHaveBeenCalled();
+      }
+
+      await act(async () => { rejectAction(new Error("decision rejected")); });
+      expect(row.getByRole("alert")).toHaveTextContent("decision rejected");
+      for (const name of decisions) expect(row.getByRole("button", { name })).toBeEnabled();
+      expect(action).toHaveBeenCalledOnce();
+
+      fireEvent.click(primary);
+      await waitFor(() => expect(action).toHaveBeenCalledTimes(2));
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(row.queryByRole("alert")).not.toBeInTheDocument();
+    });
   });
 
   it("keeps ACK-pending runs terminal and surfaces failed run controls", async () => {

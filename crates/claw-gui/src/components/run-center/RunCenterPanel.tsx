@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { CheckCircle2, ChevronRight, CircleStop, Clock3, RefreshCw } from "lucide-react";
 import { ProviderProjectionCard } from "@/components/provider/ProviderProjectionCard";
@@ -137,6 +137,7 @@ const RunRow = memo(function RunRow({ run, ecc }: { run: RunSnapshot; ecc: EccCy
   const reviewEccCycle = useAppStore((state) => state.reviewEccCycle);
   const adjudicateEccCycle = useAppStore((state) => state.adjudicateEccCycle);
   const [reviewing, setReviewing] = useState(false);
+  const actionPending = useRef(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState<RunAction | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -148,6 +149,8 @@ const RunRow = memo(function RunRow({ run, ecc }: { run: RunSnapshot; ecc: EccCy
     : [];
   const pendingAction = run.pending_action;
   const handleCancel = async () => {
+    if (actionPending.current) return;
+    actionPending.current = true;
     setActionError(null);
     setActionBusy("cancel");
     try {
@@ -159,11 +162,13 @@ const RunRow = memo(function RunRow({ run, ecc }: { run: RunSnapshot; ecc: EccCy
     } catch (error) {
       setActionError(String(error));
     } finally {
+      actionPending.current = false;
       setActionBusy(null);
     }
   };
   const handleConfirmation = async () => {
-    if (!run.pending_action) return;
+    if (!run.pending_action || actionPending.current) return;
+    actionPending.current = true;
     setActionError(null);
     setActionBusy("confirmation");
     try {
@@ -178,10 +183,13 @@ const RunRow = memo(function RunRow({ run, ecc }: { run: RunSnapshot; ecc: EccCy
     } catch (error) {
       setActionError(String(error));
     } finally {
+      actionPending.current = false;
       setActionBusy(null);
     }
   };
   const handleAcknowledge = async () => {
+    if (actionPending.current) return;
+    actionPending.current = true;
     setActionError(null);
     setActionBusy("acknowledge");
     try {
@@ -189,23 +197,26 @@ const RunRow = memo(function RunRow({ run, ecc }: { run: RunSnapshot; ecc: EccCy
     } catch (error) {
       setActionError(String(error));
     } finally {
+      actionPending.current = false;
       setActionBusy(null);
     }
   };
   const handleReview = async (decision: "approve" | "reject") => {
-    if (!ecc?.candidate_reference || ecc.review_status !== "pending") return;
-    const approved = await confirm(
-      decision === "approve" ? t("panel.eccApproveConfirm") : t("panel.eccRejectConfirm"),
-      { title: t(decision === "approve" ? "panel.eccApprove" : "panel.eccReject"), kind: "warning" },
-    );
-    if (!approved) return;
+    if (!ecc?.candidate_reference || ecc.review_status !== "pending" || actionPending.current) return;
+    actionPending.current = true;
     setReviewing(true);
     setReviewError(null);
     try {
+      const approved = await confirm(
+        decision === "approve" ? t("panel.eccApproveConfirm") : t("panel.eccRejectConfirm"),
+        { title: t(decision === "approve" ? "panel.eccApprove" : "panel.eccReject"), kind: "warning" },
+      );
+      if (!approved) return;
       await reviewEccCycle(ecc.cycle_id, decision);
     } catch (error) {
       setReviewError(String(error));
     } finally {
+      actionPending.current = false;
       setReviewing(false);
     }
   };
@@ -215,15 +226,16 @@ const RunRow = memo(function RunRow({ run, ecc }: { run: RunSnapshot; ecc: EccCy
     ecc && ecc.verdict === null && pendingAction && pendingAction.action_id.trim() !== "",
   );
   const handleAdjudicate = async (succeeded: boolean) => {
-    if (!ecc || !pendingAction || ecc.verdict !== null) return;
-    const confirmed = await confirm(
-      succeeded ? t("panel.eccAdjudicateSuccessConfirm") : t("panel.eccAdjudicateFailureConfirm"),
-      { title: t(succeeded ? "panel.eccAdjudicateSuccess" : "panel.eccAdjudicateFailure"), kind: "warning" },
-    );
-    if (!confirmed) return;
+    if (!ecc || !pendingAction || ecc.verdict !== null || actionPending.current) return;
+    actionPending.current = true;
     setReviewing(true);
     setReviewError(null);
     try {
+      const confirmed = await confirm(
+        succeeded ? t("panel.eccAdjudicateSuccessConfirm") : t("panel.eccAdjudicateFailureConfirm"),
+        { title: t(succeeded ? "panel.eccAdjudicateSuccess" : "panel.eccAdjudicateFailure"), kind: "warning" },
+      );
+      if (!confirmed) return;
       await adjudicateEccCycle(ecc.cycle_id, {
         run_id: pendingAction.run_id || run.run_id,
         action_id: pendingAction.action_id,
@@ -233,6 +245,7 @@ const RunRow = memo(function RunRow({ run, ecc }: { run: RunSnapshot; ecc: EccCy
     } catch (error) {
       setReviewError(String(error));
     } finally {
+      actionPending.current = false;
       setReviewing(false);
     }
   };
@@ -262,7 +275,7 @@ const RunRow = memo(function RunRow({ run, ecc }: { run: RunSnapshot; ecc: EccCy
           {run.pending_action && run.state === "waiting_confirmation" && (
             <button
               type="button"
-              disabled={actionBusy !== null}
+              disabled={actionBusy !== null || reviewing}
               className="ui-btn ui-btn-primary motion-press min-h-11 px-3 text-xs"
               onClick={() => void handleConfirmation()}
               aria-busy={actionBusy === "confirmation"}
@@ -273,7 +286,7 @@ const RunRow = memo(function RunRow({ run, ecc }: { run: RunSnapshot; ecc: EccCy
           {run.ack_required && (
             <button
               type="button"
-              disabled={actionBusy !== null}
+              disabled={actionBusy !== null || reviewing}
               className="ui-btn ui-btn-primary motion-press min-h-11 px-3 text-xs"
               onClick={() => void handleAcknowledge()}
               aria-busy={actionBusy === "acknowledge"}
@@ -284,7 +297,7 @@ const RunRow = memo(function RunRow({ run, ecc }: { run: RunSnapshot; ecc: EccCy
           {canCancel && (
             <button
               type="button"
-              disabled={actionBusy !== null}
+              disabled={actionBusy !== null || reviewing}
               className="ui-btn ui-btn-danger motion-press min-h-11 min-w-11 flex-none px-2"
               onClick={() => void handleCancel()}
               aria-label={t("panel.cancelRun", { run: run.run_id })}
@@ -383,10 +396,10 @@ const RunRow = memo(function RunRow({ run, ecc }: { run: RunSnapshot; ecc: EccCy
           <p className="mt-2 text-xs leading-5 text-text-muted">{t("panel.eccMetadataOnly")}</p>
           {ecc.review_status === "pending" && ecc.candidate_reference && (
             <div className="mt-2 flex flex-wrap gap-2">
-              <button type="button" disabled={reviewing} aria-busy={reviewing} onClick={() => void handleReview("approve")} className="ui-btn ui-btn-secondary motion-press min-h-11 px-3 text-xs font-medium text-success-500 disabled:cursor-wait disabled:opacity-50">
+              <button type="button" disabled={reviewing || actionBusy !== null} aria-busy={reviewing} onClick={() => void handleReview("approve")} className="ui-btn ui-btn-secondary motion-press min-h-11 px-3 text-xs font-medium text-success-500 disabled:cursor-wait disabled:opacity-50">
                 {t("panel.eccApprove")}
               </button>
-              <button type="button" disabled={reviewing} aria-busy={reviewing} onClick={() => void handleReview("reject")} className="ui-btn ui-btn-danger motion-press min-h-11 px-3 text-xs disabled:cursor-wait disabled:opacity-50">
+              <button type="button" disabled={reviewing || actionBusy !== null} aria-busy={reviewing} onClick={() => void handleReview("reject")} className="ui-btn ui-btn-danger motion-press min-h-11 px-3 text-xs disabled:cursor-wait disabled:opacity-50">
                 {t("panel.eccReject")}
               </button>
             </div>
@@ -394,10 +407,10 @@ const RunRow = memo(function RunRow({ run, ecc }: { run: RunSnapshot; ecc: EccCy
           {canAdjudicate && (
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <span className="ui-label">{t("panel.eccAdjudicate")}</span>
-              <button type="button" disabled={reviewing} aria-busy={reviewing} onClick={() => void handleAdjudicate(true)} className="ui-btn ui-btn-secondary motion-press min-h-11 px-3 text-xs font-medium text-success-500 disabled:cursor-wait disabled:opacity-50">
+              <button type="button" disabled={reviewing || actionBusy !== null} aria-busy={reviewing} onClick={() => void handleAdjudicate(true)} className="ui-btn ui-btn-secondary motion-press min-h-11 px-3 text-xs font-medium text-success-500 disabled:cursor-wait disabled:opacity-50">
                 {t("panel.eccAdjudicateSuccess")}
               </button>
-              <button type="button" disabled={reviewing} aria-busy={reviewing} onClick={() => void handleAdjudicate(false)} className="ui-btn ui-btn-danger motion-press min-h-11 px-3 text-xs disabled:cursor-wait disabled:opacity-50">
+              <button type="button" disabled={reviewing || actionBusy !== null} aria-busy={reviewing} onClick={() => void handleAdjudicate(false)} className="ui-btn ui-btn-danger motion-press min-h-11 px-3 text-xs disabled:cursor-wait disabled:opacity-50">
                 {t("panel.eccAdjudicateFailure")}
               </button>
             </div>

@@ -26,6 +26,8 @@ import {
   type ContextState,
   type EccCycleProjection,
   type RunSnapshot,
+  type TaskInfo,
+  type Thread,
   type WorktreeState,
 } from "@/store/appStore";
 import type { ChatHistoryMessage, ContextProjection, RunInput } from "@/types/api";
@@ -2184,6 +2186,329 @@ describe("AppStore", () => {
     }));
   });
 
+  it("rejects a duplicate agent dispatch before starting another admission", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const admission = deferred<string>();
+    vi.mocked(invoke).mockReturnValue(admission.promise);
+    const first = useAppStore.getState().dispatchToAgent("Inspect memory", "agent-planner");
+    const duplicate = useAppStore.getState().dispatchToAgent("Inspect again", "agent-planner")
+      .then(() => null, (error: unknown) => error);
+    expect(await useAppStore.getState().sendMessage("another request")).toBe(false);
+    admission.resolve("agent:run-1");
+    await first;
+    expect(await duplicate).toBeInstanceOf(Error);
+    expect(invoke).toHaveBeenCalledOnce();
+    expect(useAppStore.getState().messages.filter((message) => message.role === "user")).toHaveLength(1);
+  });
+
+  it("keeps an uncertain dispatch identity and agent for an explicit retry", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const lostReply = new Error("reply lost");
+    vi.mocked(invoke).mockRejectedValueOnce(lostReply).mockResolvedValue("agent:run-1");
+    await expect(useAppStore.getState().dispatchToAgent("Inspect memory", "agent-planner")).rejects.toBe(lostReply);
+    const original = vi.mocked(invoke).mock.calls[0]?.[1] as { requestId: string };
+    expect(useAppStore.getState().pendingChatRequest).toEqual(expect.objectContaining({
+      requestId: original.requestId, agentId: "agent-planner", mayExist: true,
+    }));
+
+    await expect(useAppStore.getState().dispatchToAgent("Inspect memory", "agent-reviewer")).rejects.toThrow();
+    await expect(useAppStore.getState().dispatchToAgent("Changed task", "agent-planner")).rejects.toThrow();
+    expect(await useAppStore.getState().sendMessage("Inspect memory")).toBe(false);
+    expect(invoke).toHaveBeenCalledOnce();
+
+    await useAppStore.getState().dispatchToAgent("Inspect memory", "agent-planner");
+    expect(vi.mocked(invoke).mock.calls[1]?.[1]).toEqual(expect.objectContaining({
+      requestId: original.requestId, agentId: "agent-planner",
+    }));
+    expect(useAppStore.getState().messages.filter((message) => message.role === "user")).toHaveLength(1);
+    expect(useAppStore.getState().pendingChatRequest).toBeNull();
+  });
+
+  it("releases a definitely rejected dispatch identity for an edited task", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const rejected = { code: "busy", message: "runtime busy", retryable: true,
+      recovery_required: false, request_not_admitted: true };
+    vi.mocked(invoke).mockRejectedValueOnce(rejected).mockResolvedValue("agent:run-2");
+
+    await expect(useAppStore.getState().dispatchToAgent("Inspect memory", "agent-planner")).rejects.toBe(rejected);
+    const original = vi.mocked(invoke).mock.calls[0]?.[1] as { requestId: string };
+    expect(useAppStore.getState().pendingChatRequest).toBeNull();
+    expect(useAppStore.getState().messages.filter((message) => message.role === "user")).toHaveLength(0);
+
+    await useAppStore.getState().dispatchToAgent("Edited task", "agent-reviewer");
+    expect((vi.mocked(invoke).mock.calls[1]?.[1] as { requestId: string }).requestId).not.toBe(original.requestId);
+  });
+
+  it("allows a new thread dispatch while an admitted run continues in another thread", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    vi.mocked(invoke).mockImplementation((command, args) => {
+      if (command === "start_run") return Promise.resolve((args as { threadId: string }).threadId === "thread-1" ? "run-1" : "run-2");
+      if (command === "get_history") return Promise.resolve([]);
+      if (command === "get_context") return Promise.resolve(contextProjection());
+      if (command === "get_latest_run_snapshot") return Promise.resolve(null);
+      throw new Error(`unexpected command: ${command}`);
+    });
+
+    await useAppStore.getState().dispatchToAgent("First task", "agent-planner");
+    expect(useAppStore.getState().isLoading).toBe(true);
+    await useAppStore.getState().setActiveThread("thread-other");
+    await useAppStore.getState().dispatchToAgent("Second task", "agent-reviewer");
+
+    expect(useAppStore.getState().activeRunId).toBe("run-2");
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "start_run")).toHaveLength(2);
+    expect(invoke).toHaveBeenCalledWith("start_run", expect.objectContaining({
+      threadId: "thread-other", agentId: "agent-reviewer", content: "Second task",
+    }));
+  });
+
+  it("retries a pending chat created before agent overrides were recorded", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    useAppStore.setState({ pendingChatRequest: { threadId: "thread-1", requestId: "legacy-request",
+      content: "Original task", inputParts: [], messageId: "legacy-user", mayExist: true } });
+    vi.mocked(invoke).mockResolvedValue("run-legacy");
+
+    expect(await useAppStore.getState().sendMessage("Original task")).toBe(true);
+    expect(invoke).toHaveBeenCalledWith("start_run", expect.objectContaining({
+      requestId: "legacy-request", agentId: null,
+    }));
+  });
+
+  it.each([false, true])("does not install a late created dispatch thread after navigation (return to empty: %s)", async (returnToEmpty) => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    useAppStore.setState({ activeThreadId: null });
+    const created = deferred<Thread>();
+    vi.mocked(invoke).mockImplementation((command) => {
+      if (command === "create_thread") return created.promise;
+      if (command === "get_history") return Promise.resolve([]);
+      if (command === "get_context") return Promise.resolve(contextProjection());
+      if (command === "get_latest_run_snapshot") return Promise.resolve(null);
+      if (command === "start_run") return Promise.resolve("late-run");
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const dispatched = useAppStore.getState().dispatchToAgent("Inspect memory", "agent-planner")
+      .then(() => null, (error: unknown) => error);
+    await useAppStore.getState().setActiveThread("thread-other");
+    if (returnToEmpty) await useAppStore.getState().setActiveThread(null);
+
+    created.resolve({ id: "late-created", title: "Inspect memory", messageCount: 0,
+      createdAt: "2026-11-29T00:00:00Z", lastMessageAt: "2026-11-29T00:00:00Z", pinned: false, tags: [] });
+    expect(await dispatched).toBeInstanceOf(Error);
+    expect(useAppStore.getState().activeThreadId).toBe(returnToEmpty ? null : "thread-other");
+    expect(useAppStore.getState().messages).toEqual([]);
+    expect(useAppStore.getState().isLoading).toBe(false);
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "start_run")).toHaveLength(0);
+  });
+
+  it.each([
+    [false, false], [false, true], [true, false], [true, true],
+  ])("does not project a late dispatch reply after navigation (return: %s, reject: %s)", async (returnToOrigin, reject) => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const admission = deferred<string>();
+    vi.mocked(invoke).mockImplementation((command) => {
+      if (command === "start_run") return admission.promise;
+      if (command === "get_history") return Promise.resolve([]);
+      if (command === "get_context") return Promise.resolve(contextProjection());
+      if (command === "get_latest_run_snapshot") return Promise.resolve(null);
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const dispatched = useAppStore.getState().dispatchToAgent("Inspect memory", "agent-planner")
+      .then(() => null, (error: unknown) => error);
+    await useAppStore.getState().setActiveThread(null);
+    if (returnToOrigin) await useAppStore.getState().setActiveThread("thread-1");
+    const before = useAppStore.getState();
+
+    if (reject) admission.reject(new Error("late failure"));
+    else admission.resolve("late-run");
+    await dispatched;
+
+    const after = useAppStore.getState();
+    expect(after.activeThreadId).toBe(before.activeThreadId);
+    expect(after.messages).toEqual(before.messages);
+    expect(after.activeRunId).toBeNull();
+    expect(after.isLoading).toBe(false);
+  });
+
+  it.each(["completed", "cancelled", "failed"] as const)("does not reattach a dispatch after its %s event precedes admission", async (state) => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      runtimeEventHandlers.set(event, handler as (runtimeEvent: RuntimeEvent) => void);
+      return () => {};
+    });
+    const admission = deferred<string>();
+    vi.mocked(invoke).mockReturnValue(admission.promise);
+    const stop = await useAppStore.getState().initializeRuntimeEvents();
+    try {
+      const dispatched = useAppStore.getState().dispatchToAgent("Inspect memory", "agent-planner");
+      const requestId = (vi.mocked(invoke).mock.calls[0]?.[1] as { requestId: string }).requestId;
+      runtimeEventHandlers.get("runtime-event")?.({ payload: {
+        ...runtimeSnapshot(1, { request_id: requestId, agent_id: "agent-planner", state }),
+        kind: { type: state, ...(state === "completed" ? { message: { role: "assistant", content: "done" } } : {}) },
+      } });
+      expect(useAppStore.getState().isLoading).toBe(false);
+
+      admission.resolve("run-1");
+      await dispatched;
+      expect(useAppStore.getState().activeRunId).toBeNull();
+      expect(useAppStore.getState().isLoading).toBe(false);
+    } finally { stop(); }
+  });
+
+  it("keeps a newer dispatch active when an earlier admission reply arrives last", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      runtimeEventHandlers.set(event, handler as (runtimeEvent: RuntimeEvent) => void);
+      return () => {};
+    });
+    const firstAdmission = deferred<string>();
+    const secondAdmission = deferred<string>();
+    vi.mocked(invoke).mockReturnValueOnce(firstAdmission.promise).mockReturnValueOnce(secondAdmission.promise);
+    const stop = await useAppStore.getState().initializeRuntimeEvents();
+    try {
+      const first = useAppStore.getState().dispatchToAgent("First task", "agent-planner");
+      const requestId = (vi.mocked(invoke).mock.calls[0]?.[1] as { requestId: string }).requestId;
+      runtimeEventHandlers.get("runtime-event")?.({ payload: {
+        ...runtimeSnapshot(1, { request_id: requestId, agent_id: "agent-planner", state: "completed" }),
+        kind: { type: "completed", message: { role: "assistant", content: "done" } },
+      } });
+      const second = useAppStore.getState().dispatchToAgent("Second task", "agent-reviewer");
+      secondAdmission.resolve("run-2");
+      await second;
+      firstAdmission.resolve("run-1");
+      await first;
+
+      expect(useAppStore.getState().activeRunId).toBe("run-2");
+      expect(useAppStore.getState().isLoading).toBe(true);
+    } finally { stop(); }
+  });
+
+  it.each((["accepted", "completed", "cancelled", "failed"] as const).flatMap((state) =>
+    [false, true].flatMap((agentOverride) => [false, true].map((snapshot) => ({ state, agentOverride, snapshot }))),
+  ))("accepts canonical $state evidence before a lost admission reply (agent: $agentOverride, snapshot: $snapshot)", async ({ state, agentOverride, snapshot }) => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      runtimeEventHandlers.set(event, handler as (runtimeEvent: RuntimeEvent) => void);
+      return () => {};
+    });
+    const admission = deferred<string>();
+    vi.mocked(invoke).mockReturnValue(admission.promise);
+    const stop = await useAppStore.getState().initializeRuntimeEvents();
+    try {
+      const started = agentOverride
+        ? useAppStore.getState().dispatchToAgent("Inspect memory", "agent-planner").then(() => true, () => false)
+        : useAppStore.getState().sendMessage("Inspect memory");
+      const requestId = (vi.mocked(invoke).mock.calls[0]?.[1] as { requestId: string }).requestId;
+      const observed = runtimeSnapshot(1, { request_id: requestId,
+        agent_id: agentOverride ? "agent-planner" : "default-agent", state });
+      runtimeEventHandlers.get("runtime-event")?.({ payload: {
+        ...observed,
+        kind: snapshot ? { type: "snapshot", snapshot: observed }
+          : { type: state, ...(state === "completed" ? { message: { role: "assistant", content: "done" } } : {}) },
+      } });
+      const projected = useAppStore.getState();
+      expect(projected.pendingChatRequest).toBeNull();
+
+      admission.reject(new Error("admission reply lost after event"));
+      expect(await started).toBe(true);
+      expect(useAppStore.getState().messages).toEqual(projected.messages);
+      expect(useAppStore.getState().activeRunId).toBe(projected.activeRunId);
+      expect(useAppStore.getState().isLoading).toBe(projected.isLoading);
+      expect(invoke).toHaveBeenCalledOnce();
+    } finally { stop(); }
+  });
+
+  it("does not infer admission from a missing pending draft without matching backend evidence", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const admission = deferred<string>();
+    vi.mocked(invoke).mockReturnValue(admission.promise);
+    const started = useAppStore.getState().dispatchToAgent("Inspect memory", "agent-planner")
+      .then(() => null, (error: unknown) => error);
+    useAppStore.setState({ pendingChatRequest: null, isLoading: false });
+    const failure = new Error("unknown admission");
+
+    admission.reject(failure);
+    expect(await started).toBe(failure);
+    expect(invoke).toHaveBeenCalledOnce();
+  });
+
+  it.each(["unrelated request", "run identity collision"])("does not settle admission from an ignored %s event", async (reason) => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      runtimeEventHandlers.set(event, handler as (runtimeEvent: RuntimeEvent) => void);
+      return () => {};
+    });
+    const admission = deferred<string>();
+    vi.mocked(invoke).mockReturnValue(admission.promise);
+    const stop = await useAppStore.getState().initializeRuntimeEvents();
+    try {
+      const started = useAppStore.getState().dispatchToAgent("Inspect memory", "agent-planner")
+        .then(() => null, (error: unknown) => error);
+      const pending = useAppStore.getState().pendingChatRequest;
+      const requestId = (vi.mocked(invoke).mock.calls[0]?.[1] as { requestId: string }).requestId;
+      if (reason === "run identity collision") {
+        useAppStore.setState({ runs: { "run-1": runtimeSnapshot(1, { request_id: "different-request" }) } });
+      }
+      runtimeEventHandlers.get("runtime-event")?.({ payload: {
+        ...runtimeSnapshot(2, { request_id: reason === "unrelated request" ? "different-request" : requestId,
+          state: "completed", agent_id: "agent-planner" }),
+        kind: { type: "completed", message: { role: "assistant", content: "another request" } },
+      } });
+      expect(useAppStore.getState().pendingChatRequest).toBe(pending);
+
+      const failure = new Error("unconfirmed admission");
+      admission.reject(failure);
+      expect(await started).toBe(failure);
+      expect(useAppStore.getState().pendingChatRequest?.requestId).toBe(requestId);
+    } finally { stop(); }
+  });
+
+  it.each(["event", "native reply"])("shares canonical admission evidence across an explicit retry and its earlier in-flight call (%s)", async (evidence) => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      runtimeEventHandlers.set(event, handler as (runtimeEvent: RuntimeEvent) => void);
+      return () => {};
+    });
+    const originalAdmission = deferred<string>();
+    const retryAdmission = deferred<string>();
+    let starts = 0;
+    vi.mocked(invoke).mockImplementation((command) => {
+      if (command === "start_run") return ++starts === 1 ? originalAdmission.promise : retryAdmission.promise;
+      if (command === "get_history") return Promise.resolve([]);
+      if (command === "get_context") return Promise.resolve(contextProjection());
+      if (command === "get_latest_run_snapshot") return Promise.resolve(null);
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const stop = await useAppStore.getState().initializeRuntimeEvents();
+    try {
+      const original = useAppStore.getState().dispatchToAgent("Inspect memory", "agent-planner")
+        .then(() => true, () => false);
+      const requestId = (vi.mocked(invoke).mock.calls[0]?.[1] as { requestId: string }).requestId;
+      await useAppStore.getState().setActiveThread(null);
+      await useAppStore.getState().setActiveThread("thread-1");
+      const retry = useAppStore.getState().dispatchToAgent("Inspect memory", "agent-planner")
+        .then(() => true, () => false);
+      if (evidence === "event") {
+        runtimeEventHandlers.get("runtime-event")?.({ payload: {
+          ...runtimeSnapshot(1, { request_id: requestId, state: "completed", agent_id: "agent-planner" }),
+          kind: { type: "completed", message: { role: "assistant", content: "done" } },
+        } });
+      } else {
+        retryAdmission.resolve("run-1");
+        expect(await retry).toBe(true);
+      }
+      const canonicalMessages = useAppStore.getState().messages;
+      originalAdmission.reject(new Error("original reply lost"));
+      if (evidence === "event") retryAdmission.reject(new Error("retry reply lost"));
+
+      expect(await original).toBe(true);
+      expect(await retry).toBe(true);
+      expect(useAppStore.getState().messages).toEqual(canonicalMessages);
+      expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "start_run")).toEqual([
+        ["start_run", expect.objectContaining({ requestId })],
+        ["start_run", expect.objectContaining({ requestId })],
+      ]);
+    } finally { stop(); }
+  });
+
   it("routes image input through the canonical multimodal start command", async () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
     vi.mocked(invoke).mockImplementation(async (command) => {
@@ -2618,6 +2943,27 @@ describe("AppStore", () => {
     );
     expect(useAppStore.getState().runtimeLifecycleStatus).toBe("ready");
     expect(useAppStore.getState().runtimeLifecycleError).toBeNull();
+  });
+
+  it.each([false, true])("keeps the latest task refresh when an older request settles last (reject: %s)", async (reject) => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const older = deferred<TaskInfo[]>();
+    const newer = deferred<TaskInfo[]>();
+    vi.mocked(invoke).mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
+    const olderRefresh = useAppStore.getState().loadTasks();
+    const newerRefresh = useAppStore.getState().loadTasks();
+    const currentTasks: TaskInfo[] = [{ id: "run-new", taskType: "agent_run", status: "running",
+      durationMs: null, agentId: "agent-reviewer", description: "Current task" }];
+    newer.resolve(currentTasks);
+    await newerRefresh;
+
+    if (reject) older.reject(new Error("old projection failure"));
+    else older.resolve([]);
+    await olderRefresh;
+
+    expect(useAppStore.getState().tasks).toEqual(currentTasks);
+    expect(useAppStore.getState().tasksStatus).toBe("ready");
+    expect(useAppStore.getState().tasksError).toBeNull();
   });
 
   it("ignores stale lifecycle errors after a newer refresh succeeds", async () => {
