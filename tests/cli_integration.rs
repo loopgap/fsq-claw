@@ -175,6 +175,77 @@ fn test_memory_help() {
     );
 }
 
+#[test]
+#[cfg(unix)]
+fn memory_list_displays_stored_entries_without_changing_empty_search() {
+    let root = tempfile::tempdir().unwrap();
+    for directory in ["home", "config", "temp"] {
+        std::fs::create_dir_all(root.path().join(directory)).unwrap();
+    }
+    let mut config = claw_config::Config::default();
+    config.workspace.root = root.path().to_path_buf();
+    config.workspace.managed_roots = vec![root.path().to_path_buf()];
+    config.workspace.memory_dir = root.path().join("runtime");
+    config.workspace.logs_dir = root.path().join("logs");
+    config.workspace.temp_dir = root.path().join("temp");
+    config.memory.path = root.path().join("memory.db");
+    config.save(&root.path().join("config.toml")).unwrap();
+
+    let invoke = |args: &[&str]| {
+        let mut child = CliChild(
+            Command::new(env!("CARGO_BIN_EXE_claw"))
+                .current_dir(root.path())
+                .env("HOME", root.path().join("home"))
+                .env("USERPROFILE", root.path().join("home"))
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("APPDATA", root.path().join("config"))
+                .env("LOCALAPPDATA", root.path().join("config"))
+                .env("TMPDIR", root.path().join("temp"))
+                .env("TEMP", root.path().join("temp"))
+                .env("TMP", root.path().join("temp"))
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let output = bounded_cli_output(&mut child);
+        assert!(
+            output.status.success(),
+            "{args:?} failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let mut stored = Vec::new();
+    for (content, tags) in [
+        ("first memory listing sentinel α", "first-tag,中文"),
+        ("second memory listing sentinel beta", "second-tag"),
+    ] {
+        let output = invoke(&["memory", "store", "--content", content, "--tags", tags]);
+        let id = output
+            .lines()
+            .find_map(|line| line.strip_prefix("Stored memory with ID: "))
+            .expect("store prints its persisted entry ID");
+        assert!(!id.is_empty());
+        stored.push((content, tags.replace(',', ", "), id.to_owned()));
+    }
+
+    let listing = invoke(&["memory", "list"]);
+    assert!(listing.contains("Total memories: 2"), "{listing}");
+    for (content, tags, id) in stored {
+        assert!(listing.contains(content), "{listing}");
+        assert!(listing.contains(&format!("ID: {id}")), "{listing}");
+        assert!(listing.contains(&format!("Tags: {tags}")), "{listing}");
+    }
+
+    let search = invoke(&["memory", "search", "--query", ""]);
+    assert_eq!(search.trim(), "No memories found.");
+}
+
 /// 测试 -V (version) 标志
 #[test]
 fn test_claw_version() {
@@ -215,18 +286,140 @@ fn test_tool_info() {
     );
 }
 
-/// 测试 tool info 对未知工具应输出错误
+fn isolated_tool_output(args: &[&str]) -> (Output, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    for directory in ["home", "config", "temp"] {
+        std::fs::create_dir_all(root.path().join(directory)).unwrap();
+    }
+    let mut config = claw_config::Config::default();
+    config.workspace.root = root.path().to_path_buf();
+    config.workspace.managed_roots = vec![root.path().to_path_buf()];
+    config.workspace.memory_dir = root.path().join("runtime");
+    config.workspace.logs_dir = root.path().join("logs");
+    config.workspace.temp_dir = root.path().join("temp");
+    config.memory.path = root.path().join("memory.db");
+    config.save(&root.path().join("config.toml")).unwrap();
+
+    let mut child = CliChild(
+        Command::new(env!("CARGO_BIN_EXE_claw"))
+            .current_dir(root.path())
+            .env("HOME", root.path().join("home"))
+            .env("USERPROFILE", root.path().join("home"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("APPDATA", root.path().join("config"))
+            .env("LOCALAPPDATA", root.path().join("config"))
+            .env("TMPDIR", root.path().join("temp"))
+            .env("TEMP", root.path().join("temp"))
+            .env("TMP", root.path().join("temp"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    (bounded_cli_output(&mut child), root)
+}
+
+/// 测试 tool info 对未知工具应输出错误并返回失败。
 #[test]
 fn test_tool_info_unknown() {
-    let output = claw_output(&["tool", "info", "nonexistent_tool"]);
+    let (output, _root) = isolated_tool_output(&["tool", "info", "nonexistent_tool"]);
 
-    // 未知工具应返回非零退出码或输出错误信息
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stderr.contains("not found") || stdout.contains("not found"),
-        "Unknown tool should show error message"
+        !output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
     );
+    assert!(
+        stderr.contains("Tool 'nonexistent_tool' not found"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Available tools:"), "{stderr}");
+    assert!(!stdout.contains("Result:"), "{stdout}");
+}
+
+#[test]
+fn test_tool_test_unknown_exits_unsuccessfully() {
+    let (output, _root) = isolated_tool_output(&["tool", "test", "nonexistent_tool"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Tool 'nonexistent_tool' not found"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Available tools:"), "{stderr}");
+    assert!(!stdout.contains("Result:"), "{stdout}");
+}
+
+#[test]
+fn test_tool_test_execution_failure_exits_unsuccessfully() {
+    let (output, root) = isolated_tool_output(&[
+        "tool",
+        "test",
+        "file",
+        "--args",
+        r#"{"action":"read","path":"u11-missing-file.txt"}"#,
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stderr.contains("Tool 'file' failed:"), "{stderr}");
+    assert!(
+        stderr.contains("Access denied while opening 'u11-missing-file.txt'"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("Result:"), "{stdout}");
+
+    let pairs: Vec<_> = std::fs::read_dir(root.path().join("runtime/backups"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                name.starts_with("state-pair-") && name.ends_with(".pair.json")
+            })
+        })
+        .collect();
+    // A direct error return would skip the second, shutdown-published pair.
+    assert_eq!(pairs.len(), 2, "startup and shutdown must publish a pair");
+    for path in pairs {
+        let pair: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(pair["schema_version"], 2);
+        for field in ["memory_manifest", "graph_manifest"] {
+            let manifest = std::path::Path::new(pair[field].as_str().unwrap());
+            assert!(manifest.is_file(), "{}", manifest.display());
+        }
+    }
+}
+
+#[test]
+fn test_tool_test_read_succeeds() {
+    let (output, root) = isolated_tool_output(&[
+        "tool",
+        "test",
+        "file",
+        "--args",
+        r#"{"action":"read","path":"config.toml"}"#,
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("Result:\n"), "{stdout}");
+    let expected = std::fs::read_to_string(root.path().join("config.toml")).unwrap();
+    assert!(stdout.contains(expected.trim_end()), "{stdout}");
 }
 
 fn configure_skill_runtime(root: &std::path::Path, skill_dir: std::path::PathBuf) {

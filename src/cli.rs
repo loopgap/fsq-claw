@@ -136,8 +136,8 @@ pub(crate) enum Commands {
 
 #[derive(Subcommand)]
 pub(crate) enum DeployAction {
-    /// 静态校验既有部署包（MANIFEST 自校验、FILE-COUNT、包内 claw ELF 身份、
-    /// NEEDED 包内自足、fail-closed 排除复查）。
+    /// 静态校验既有部署包或板端安装根（MANIFEST 自校验、FILE-COUNT、包内 claw
+    /// ELF 身份、NEEDED 自足（glibc 家族按目标机宿主 ABI）、fail-closed 排除复查）。
     #[command(
         after_help = "校验对象是部署包目录（deploy-bundle.sh 或 cargo xtask bundle 的输出）；\n包内文件与清单不一致、缺运行库或命中排除模式时退出 1。"
     )]

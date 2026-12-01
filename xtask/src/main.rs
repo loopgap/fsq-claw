@@ -399,9 +399,18 @@ fn cmd_deploy_verify(rest: &[String]) {
                 .iter()
                 .map(|soname| format!(" {soname}"))
                 .collect();
+            let host_provided_display: String = outcome
+                .host_provided
+                .iter()
+                .map(|soname| format!(" {soname}"))
+                .collect();
             println!(
-                "deploy-verify: PASS {}（MANIFEST 自校验 OK；file-count={}；shared-libs ({}):{}；包内 claw ELF 身份与 NEEDED 自足、fail-closed 复查过）",
-                bundle_dir, outcome.packed_count, outcome.lib_subdir, sonames_display
+                "deploy-verify: PASS {}（MANIFEST 自校验 OK；file-count={}；shared-libs ({}):{}；host-provided (glibc family):{}；包内 claw ELF 身份、NEEDED 自足（glibc 家族按宿主 ABI）、fail-closed 复查过）",
+                bundle_dir,
+                outcome.packed_count,
+                outcome.lib_subdir,
+                sonames_display,
+                host_provided_display
             );
         }
         Err(error) => {

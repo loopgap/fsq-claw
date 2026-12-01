@@ -254,112 +254,123 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
             let kernel = &services.kernel;
             let catalog = kernel.tool_catalog();
 
-            match action {
-                ToolAction::List => {
-                    println!("Available tools:");
-                    println!("{:<15} {:<40} CATEGORY", "NAME", "DESCRIPTION");
-                    println!("{:-<15} {:-<40} ", "", "");
-                    for tool in &catalog {
-                        println!(
-                            "{:<15} {:<40} {}",
-                            tool.name, tool.description, tool.category
-                        );
+            let operation_result: anyhow::Result<()> = async {
+                match action {
+                    ToolAction::List => {
+                        println!("Available tools:");
+                        println!("{:<15} {:<40} CATEGORY", "NAME", "DESCRIPTION");
+                        println!("{:-<15} {:-<40} ", "", "");
+                        for tool in &catalog {
+                            println!(
+                                "{:<15} {:<40} {}",
+                                tool.name, tool.description, tool.category
+                            );
+                        }
                     }
-                }
-                ToolAction::Info { name } => {
-                    if let Some(tool) = catalog.iter().find(|tool| tool.name == name) {
-                        println!("Tool: {}", tool.name);
-                        println!("Description: {}", tool.description);
-                        println!("Category: {}", tool.category);
-                        println!("Requires confirmation: {}", tool.requires_confirmation);
-                        println!("Parameters schema:");
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&tool.parameters).unwrap_or_default()
-                        );
-                    } else {
-                        eprintln!("Tool '{name}' not found");
-                        eprintln!(
-                            "Available tools: {}",
-                            catalog
-                                .iter()
-                                .map(|t| t.name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        );
-                    }
-                }
-                ToolAction::Test { name, .. } => {
-                    if catalog.iter().any(|tool| tool.name == name) {
-                        let arguments = parsed_tool_args.unwrap_or_else(|| serde_json::json!({}));
-                        let semantics = kernel
-                            .get_tool(&name)
-                            .map(|tool| tool.semantics_for(&arguments))
-                            .unwrap_or_default();
-                        if semantics.external_side_effect && !semantics.read_only {
+                    ToolAction::Info { name } => {
+                        if let Some(tool) = catalog.iter().find(|tool| tool.name == name) {
+                            println!("Tool: {}", tool.name);
+                            println!("Description: {}", tool.description);
+                            println!("Category: {}", tool.category);
+                            println!("Requires confirmation: {}", tool.requires_confirmation);
+                            println!("Parameters schema:");
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&tool.parameters).unwrap_or_default()
+                            );
+                        } else {
                             anyhow::bail!(
-                                "state-changing tool tests must use the durable RuntimeFacade execution path"
+                                "Tool '{name}' not found\nAvailable tools: {}",
+                                catalog
+                                    .iter()
+                                    .map(|t| t.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
                             );
                         }
-                        println!("Testing tool '{name}' with args: {arguments}");
-
-                        let requires_confirmation = matches!(
-                            kernel.policy_decision(&name, &arguments),
-                            PolicyDecision::Confirm { .. }
-                        );
-                        let action = Action::new(
-                            format!("cli-tool-{name}"),
-                            action_kind_for_tool(&name),
-                            name.clone(),
-                            arguments,
-                        );
-                        let request = ExecutionRequest::new("cli-tool", "cli tool test", action);
-                        if requires_confirmation {
-                            eprint!("⚠ Tool '{name}' requires confirmation. Execute? [y/N]: ");
-                            std::io::stderr().flush().ok();
-                            let mut confirm_input = String::new();
-                            std::io::stdin().read_line(&mut confirm_input).ok();
-                            if !confirm_input.trim().eq_ignore_ascii_case("y") {
-                                kernel
-                                    .confirmation_rejected(&request, "user cancelled CLI prompt")?;
-                                println!("Aborted.");
-                                services.shutdown().await?;
-                                return Ok(());
-                            }
-                        }
-
-                        let result = if requires_confirmation {
-                            kernel.dispatch_confirmed(request).await
-                        } else {
-                            kernel.dispatch(request).await
-                        };
-                        let success = result.state == ExecutionState::Succeeded;
-
-                        if success {
-                            println!("Result:\n{}", result.output);
-                        } else {
-                            eprintln!(
-                                "Error: {}",
-                                result
-                                    .error
-                                    .map(|error| error.message)
-                                    .unwrap_or(result.output_summary)
-                            );
-                        }
-                    } else {
-                        eprintln!("Tool '{name}' not found");
-                        eprintln!(
-                            "Available tools: {}",
-                            catalog
-                                .iter()
-                                .map(|t| t.name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        );
                     }
+                    ToolAction::Test { name, .. } => {
+                        if catalog.iter().any(|tool| tool.name == name) {
+                            let arguments = parsed_tool_args.unwrap_or_else(|| serde_json::json!({}));
+                            let semantics = kernel
+                                .get_tool(&name)
+                                .map(|tool| tool.semantics_for(&arguments))
+                                .unwrap_or_default();
+                            if semantics.external_side_effect && !semantics.read_only {
+                                anyhow::bail!(
+                                    "state-changing tool tests must use the durable RuntimeFacade execution path"
+                                );
+                            }
+                            println!("Testing tool '{name}' with args: {arguments}");
+
+                            let requires_confirmation = matches!(
+                                kernel.policy_decision(&name, &arguments),
+                                PolicyDecision::Confirm { .. }
+                            );
+                            let action = Action::new(
+                                format!("cli-tool-{name}"),
+                                action_kind_for_tool(&name),
+                                name.clone(),
+                                arguments,
+                            );
+                            let request = ExecutionRequest::new("cli-tool", "cli tool test", action);
+                            if requires_confirmation {
+                                eprint!("⚠ Tool '{name}' requires confirmation. Execute? [y/N]: ");
+                                std::io::stderr().flush().ok();
+                                let mut confirm_input = String::new();
+                                std::io::stdin().read_line(&mut confirm_input).ok();
+                                if !confirm_input.trim().eq_ignore_ascii_case("y") {
+                                    kernel
+                                        .confirmation_rejected(&request, "user cancelled CLI prompt")?;
+                                    println!("Aborted.");
+                                    return Ok(());
+                                }
+                            }
+
+                            let result = if requires_confirmation {
+                                kernel.dispatch_confirmed(request).await
+                            } else {
+                                kernel.dispatch(request).await
+                            };
+                            let success = result.state == ExecutionState::Succeeded;
+
+                            if success {
+                                println!("Result:\n{}", result.output);
+                            } else {
+                                anyhow::bail!(
+                                    "Tool '{name}' failed: {}",
+                                    result
+                                        .error
+                                        .map(|error| error.message)
+                                        .unwrap_or(result.output_summary)
+                                );
+                            }
+                        } else {
+                            anyhow::bail!(
+                                "Tool '{name}' not found\nAvailable tools: {}",
+                                catalog
+                                    .iter()
+                                    .map(|t| t.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            let shutdown_result = services.shutdown().await;
+            match (operation_result, shutdown_result) {
+                (Ok(()), Ok(())) => {}
+                (Err(error), Ok(())) => return Err(error),
+                (Ok(()), Err(error)) => return Err(error.into()),
+                (Err(operation_error), Err(shutdown_error)) => {
+                    anyhow::bail!(
+                        "tool command failed: {operation_error}; runtime shutdown also failed: {shutdown_error}"
+                    );
                 }
             }
-            services.shutdown().await?;
         }
         Commands::Memory { action } => {
             let config = load_config()?;
@@ -398,13 +409,13 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
                         }
                     }
                     MemoryAction::List => {
-                        let results = memory.search(String::new(), 100).await?;
+                        let results = services.list_memories(100).await?;
                         let count = memory.count().await?;
                         println!("Total memories: {count}\n");
-                        for (i, result) in results.iter().enumerate() {
-                            println!("{}. {}", i + 1, result.entry.content);
-                            println!("   ID: {}", result.entry.id);
-                            println!("   Tags: {}", result.entry.metadata.tags.join(", "));
+                        for (i, entry) in results.iter().enumerate() {
+                            println!("{}. {}", i + 1, entry.content);
+                            println!("   ID: {}", entry.id);
+                            println!("   Tags: {}", entry.metadata.tags.join(", "));
                         }
                     }
                     MemoryAction::Clear => {
@@ -439,12 +450,18 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
                     .iter()
                     .map(|soname| format!(" {soname}"))
                     .collect();
+                let host_provided: String = outcome
+                    .host_provided
+                    .iter()
+                    .map(|soname| format!(" {soname}"))
+                    .collect();
                 println!(
-                    "deploy-verify: PASS {}（MANIFEST 自校验 OK；file-count={}；shared-libs ({}):{}；包内 claw ELF 身份与 NEEDED 自足、fail-closed 复查过）",
+                    "deploy-verify: PASS {}（MANIFEST 自校验 OK；file-count={}；shared-libs ({}):{}；host-provided (glibc family):{}；包内 claw ELF 身份、NEEDED 自足（glibc 家族按宿主 ABI）、fail-closed 复查过）",
                     bundle_dir.display(),
                     outcome.packed_count,
                     outcome.lib_subdir,
-                    sonames
+                    sonames,
+                    host_provided
                 );
             }
         },

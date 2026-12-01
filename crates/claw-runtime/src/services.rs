@@ -1024,6 +1024,17 @@ impl RuntimeServices {
         &self.memory
     }
 
+    /// List persisted memories in newest-first order for presentation layers.
+    ///
+    /// # Errors
+    /// Returns a memory error if the durable listing query fails.
+    pub async fn list_memories(
+        &self,
+        limit: usize,
+    ) -> claw_api::Result<Vec<claw_api::MemoryEntry>> {
+        self.sqlite_memory.get_filtered(None, None, limit).await
+    }
+
     /// Access the durable session store shared by every presentation layer.
     #[must_use]
     pub fn session_manager(&self) -> &Arc<SessionManager> {
@@ -3241,6 +3252,47 @@ mod tests {
         assert!(!config.memory.path.exists());
         assert!(!config.workspace.memory_dir.exists());
         assert!(!config.workspace.logs_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn memory_listing_returns_entries_and_respects_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let config = isolated_config(root.path());
+        let services = RuntimeServices::start(&config, RuntimeProfile::EmbeddedAgent)
+            .await
+            .unwrap();
+        let metadata = |tag: &str| claw_api::MemoryMetadata {
+            source: "test".to_string(),
+            timestamp: chrono::Utc::now(),
+            tags: vec![tag.to_string()],
+            importance: 0.5,
+        };
+
+        let first_id = services
+            .memory()
+            .store("first listed memory".to_string(), metadata("first"))
+            .await
+            .unwrap();
+        let second_id = services
+            .memory()
+            .store("second listed memory".to_string(), metadata("second"))
+            .await
+            .unwrap();
+
+        let entries = services.list_memories(100).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        for (id, content, tag) in [
+            (&first_id, "first listed memory", "first"),
+            (&second_id, "second listed memory", "second"),
+        ] {
+            let entry = entries.iter().find(|entry| &entry.id == id).unwrap();
+            assert_eq!(entry.content.as_str(), content);
+            assert_eq!(entry.metadata.tags.first().map(String::as_str), Some(tag));
+        }
+        assert_eq!(services.list_memories(1).await.unwrap().len(), 1);
+        assert!(services.list_memories(0).await.unwrap().is_empty());
+
+        services.shutdown().await.unwrap();
     }
 
     #[tokio::test]
