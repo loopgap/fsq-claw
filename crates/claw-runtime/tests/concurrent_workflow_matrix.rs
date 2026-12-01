@@ -10,7 +10,7 @@
 //! Literal parent-child task hierarchy and private writer/handoff cases require
 //! separate core tests; this matrix does not add production scheduling rules.
 //!
-//! Each runnable scenario keeps two phases of fifty iterations. Fixed watches,
+//! Stress scenarios keep two phases of fifty iterations. Fixed watches,
 //! semaphores and admission counters establish race windows. Storage, execution
 //! and settle limits remain enforced; failures preserve their fixture and report
 //! maintenance counters instead of increasing capacity or hiding rejected work.
@@ -2139,4 +2139,284 @@ async fn reconnect_after_disconnect_reads_committed_terminal_state() {
         );
         harness.teardown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_agents_pause_resume_and_run_cancellation_are_isolated() {
+    let (held, calls, entered, finished) = held_answer_channel();
+    held.send_replace(true);
+    let provider: Arc<dyn Provider> = Arc::new(HeldAnswerProvider {
+        held: Arc::clone(&held),
+        counters: ProviderCounters {
+            calls: Arc::clone(&calls),
+            entered: Arc::clone(&entered),
+            finished: Arc::clone(&finished),
+        },
+    });
+    let harness = assemble(provider, Vec::new(), 4, 32).await;
+    let agent_a = harness
+        .facade
+        .create_agent(Some("matrix-agent-a".into()), Some("Agent A".into()), None)
+        .await
+        .expect("first named agent should be created");
+    let agent_b = harness
+        .facade
+        .create_agent(Some("matrix-agent-b".into()), Some("Agent B".into()), None)
+        .await
+        .expect("second named agent should be created");
+    for thread_id in ["named-a", "named-b", "named-paused", "named-peer"] {
+        harness.ensure_session(thread_id).await;
+    }
+    let mut request_a = command_request(&harness, "named-a", "named-request-a", "first A task");
+    request_a.agent_id = Some(agent_a.id.clone());
+    let mut request_b = command_request(&harness, "named-b", "named-request-b", "first B task");
+    request_b.agent_id = Some(agent_b.id.clone());
+    let (first_a, first_b) = tokio::join!(
+        harness.facade.start(request_a),
+        harness.facade.start(request_b)
+    );
+    let first_a = first_a.expect("first named agent should accept work");
+    let first_b = first_b.expect("second named agent should accept concurrent work");
+    assert_eq!(first_a.agent_id, agent_a.id);
+    assert_eq!(first_b.agent_id, agent_b.id);
+    assert_ne!(first_a.run_id, first_b.run_id);
+    assert_ne!(first_a.trace_id, first_b.trace_id);
+    tokio::time::timeout(SYNC_DEADLINE, async {
+        while entered.load(Ordering::Acquire) != 2 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("both named agents should park in their provider calls");
+    for run in [&first_a, &first_b] {
+        wait_for_state(&harness.facade, &run.run_id, &[RunLifecycleState::Running])
+            .await
+            .expect("each parked run should be running");
+    }
+
+    harness
+        .facade
+        .pause_agent(&agent_a.id)
+        .await
+        .expect("pausing an agent should preserve its active run");
+    assert_eq!(
+        harness
+            .facade
+            .get_run_snapshot(&first_a.run_id)
+            .await
+            .unwrap()
+            .state,
+        RunLifecycleState::Running,
+        "pausing must not cancel a request already inside the provider"
+    );
+    let agents = harness.facade.try_list_agents().await.unwrap();
+    for (id, status) in [
+        (&agent_a.id, claw_runtime::RuntimeAgentStatus::Paused),
+        (&agent_b.id, claw_runtime::RuntimeAgentStatus::Running),
+    ] {
+        let agent = agents.iter().find(|agent| &agent.id == id).unwrap();
+        assert_eq!(agent.status, status);
+        assert_eq!(agent.active_runs, 1);
+    }
+    let mut paused_request = command_request(
+        &harness,
+        "named-paused",
+        "named-request-paused",
+        "new task for paused agent",
+    );
+    paused_request.agent_id = Some(agent_a.id.clone());
+    let rejected = harness
+        .facade
+        .start(paused_request.clone())
+        .await
+        .expect_err("a paused agent must reject new requests");
+    assert!(matches!(
+        rejected,
+        RuntimeFacadeError::Claw(ClawError::Config(message))
+            if message.contains("is not accepting new requests")
+    ));
+    assert!(
+        harness
+            .services
+            .session_manager()
+            .get_request("runtime", "named-paused", "named-request-paused")
+            .await
+            .unwrap()
+            .is_none(),
+        "a paused-agent rejection must not create a durable claim"
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+    assert!(matches!(
+        harness.facade.archive_agent(&agent_a.id).await,
+        Err(RuntimeFacadeError::Claw(ClawError::Config(message)))
+            if message.contains("agent has active runs")
+    ));
+
+    let mut peer_request = command_request(
+        &harness,
+        "named-peer",
+        "named-request-peer",
+        "second B task while A is paused",
+    );
+    peer_request.agent_id = Some(agent_b.id.clone());
+    let second_b = harness
+        .facade
+        .start(peer_request)
+        .await
+        .expect("pausing A must not stop B from accepting work");
+    assert_eq!(second_b.agent_id, agent_b.id);
+    harness.facade.resume_agent(&agent_a.id).await.unwrap();
+    let resumed_a = harness
+        .facade
+        .start(paused_request)
+        .await
+        .expect("resuming A should admit the previously rejected identity");
+    assert!(!resumed_a.replay);
+    assert_eq!(resumed_a.agent_id, agent_a.id);
+    tokio::time::timeout(SYNC_DEADLINE, async {
+        while entered.load(Ordering::Acquire) != 4 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("peer and resumed runs should also park in the provider");
+    for run in [&first_a, &first_b, &second_b, &resumed_a] {
+        wait_for_state(&harness.facade, &run.run_id, &[RunLifecycleState::Running])
+            .await
+            .expect("pause/resume must preserve every parked run");
+    }
+    let active = harness.facade.try_lifecycle().await.unwrap();
+    assert_eq!(active.active_runs.len(), 4);
+    harness
+        .facade
+        .cancel(&first_a.run_id, "cancel one named-agent task")
+        .await
+        .expect("the original named-agent run should cancel");
+    let cancelled = wait_for_state(
+        &harness.facade,
+        &first_a.run_id,
+        &[RunLifecycleState::Cancelled],
+    )
+    .await
+    .expect("the original run must durably cancel");
+    assert_eq!(cancelled.agent_id, agent_a.id);
+    assert_eq!(cancelled.request_id, first_a.request_id);
+    assert_eq!(cancelled.thread_id, first_a.thread_id);
+    let cancelled_record = harness
+        .services
+        .session_manager()
+        .get_request_by_run("runtime", &first_a.run_id)
+        .await
+        .unwrap()
+        .expect("the cancelled request must remain durably addressable");
+    assert_eq!(
+        cancelled_record.lifecycle_state,
+        RunLifecycleState::Cancelled
+    );
+    for run in [&first_b, &second_b, &resumed_a] {
+        wait_for_state(&harness.facade, &run.run_id, &[RunLifecycleState::Running])
+            .await
+            .expect("cancelling one run must preserve peers, including the same agent");
+    }
+    assert_eq!(finished.load(Ordering::Acquire), 0);
+
+    held.send_replace(false);
+    for run in [&first_b, &second_b, &resumed_a] {
+        let snapshot = wait_for_state(
+            &harness.facade,
+            &run.run_id,
+            &[RunLifecycleState::CompletedPendingAck],
+        )
+        .await
+        .expect("each surviving run should complete with its original identity");
+        assert_eq!(snapshot.agent_id, run.agent_id);
+        assert_eq!(snapshot.thread_id, run.thread_id);
+        assert_eq!(snapshot.request_id, run.request_id);
+        assert_eq!(snapshot.trace_id, run.trace_id);
+        assert_eq!(snapshot.snapshot_fingerprint, run.snapshot_fingerprint);
+        assert!(snapshot.ack_required);
+    }
+    let lifecycle = harness.facade.try_lifecycle().await.unwrap();
+    assert!(lifecycle.active_runs.is_empty());
+    assert_eq!(lifecycle.ack_pending_runs.len(), 3);
+    harness
+        .facade
+        .archive_agent(&agent_a.id)
+        .await
+        .expect("ACK backlog is terminal and must not block archival");
+    let mut archived_request = command_request(
+        &harness,
+        "named-paused",
+        "named-request-archived",
+        "new task for archived agent",
+    );
+    archived_request.agent_id = Some(agent_a.id);
+    assert!(matches!(
+        harness.facade.start(archived_request).await,
+        Err(RuntimeFacadeError::Claw(ClawError::Config(message)))
+            if message.contains("is not accepting new requests")
+    ));
+    for run in [&first_b, &second_b, &resumed_a] {
+        harness.acknowledge(&run.run_id).await;
+    }
+    // Cancellation stops the waiter; owned provider work settles after release.
+    tokio::time::timeout(SETTLE_DEADLINE, async {
+        while finished.load(Ordering::Acquire) != 4
+            || harness.facade.controller().active_lease_count() != 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all original provider workers and their leases must settle");
+    assert_eq!(calls.load(Ordering::Acquire), 4);
+    let settled_cancelled = harness
+        .services
+        .session_manager()
+        .get_request_by_run("runtime", &first_a.run_id)
+        .await
+        .unwrap()
+        .expect("provider settlement must preserve the cancelled request");
+    assert_eq!(
+        settled_cancelled.lifecycle_state,
+        RunLifecycleState::Cancelled
+    );
+    assert_eq!(
+        settled_cancelled.last_sequence,
+        cancelled_record.last_sequence
+    );
+    assert_eq!(settled_cancelled.messages, cancelled_record.messages);
+    assert!(!settled_cancelled.ack_required);
+    let events = harness
+        .services
+        .session_manager()
+        .runtime_events_since("runtime", &first_a.thread_id, &first_a.request_id, 0)
+        .await
+        .unwrap();
+    let terminal = events
+        .iter()
+        .filter(|event| event.state.is_terminal())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        terminal.len(),
+        1,
+        "the cancelled run must have one terminal"
+    );
+    assert_eq!(terminal[0].state, RunLifecycleState::Cancelled);
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event.kind, RuntimeEventKind::Completed { .. })),
+        "the released provider must not deliver a result after cancellation"
+    );
+    assert!(
+        harness
+            .facade
+            .try_lifecycle()
+            .await
+            .unwrap()
+            .ack_pending_runs
+            .is_empty()
+    );
+    harness.teardown().await;
 }

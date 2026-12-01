@@ -233,25 +233,20 @@ async fn exercise_with_guidance(
     explicit: bool,
     guidance: claw_api::skill::SkillGuidance,
 ) -> (String, usize, usize) {
-    exercise_with_profile(
-        steps,
-        invocations,
-        confirmation,
-        single_lane,
-        explicit,
-        guidance,
-        false,
-    )
-    .await
+    let mut config = Config::default();
+    config.agent.skill_guidance = guidance;
+    if single_lane {
+        config.tools.max_concurrency = 1;
+    }
+    exercise_with_profile(steps, invocations, confirmation, explicit, config, false).await
 }
 
 async fn exercise_with_profile(
     steps: usize,
     invocations: Value,
     confirmation: Confirmation,
-    single_lane: bool,
     explicit: bool,
-    guidance: claw_api::skill::SkillGuidance,
+    mut config: Config,
     disabled_leaf: bool,
 ) -> (String, usize, usize) {
     let call_id = if explicit {
@@ -266,7 +261,6 @@ async fn exercise_with_profile(
     let definitions = "    - action: scope_echo\n      args: {}\n".repeat(steps);
     std::fs::write(skill.join("SKILL.md"), format!(
         "---\nname: scope\ndescription: echo trusted identity\nallowed_tools: [scope_echo]\ninput_schema:\n  type: object\n  properties:\n    speed:\n      type: number\n      minimum: -0.25\n      maximum: 0.25\n  additionalProperties: false\nexecution:\n  steps:\n{definitions}---\nRun the fixed steps.")).unwrap();
-    let mut config = Config::default();
     config.workspace.root = root.path().into();
     config.workspace.memory_dir = root.path().join("runtime");
     config.workspace.logs_dir = root.path().join("logs");
@@ -274,10 +268,6 @@ async fn exercise_with_profile(
     config.memory.path = root.path().join("memory.db");
     config.agent.stream = false;
     config.agent.max_tokens = 512;
-    config.agent.skill_guidance = guidance;
-    if single_lane {
-        config.tools.max_concurrency = 1;
-    }
     // Two ordinary tool claims plus the existing two recovery claims.
     config.runtime.resources.run.max_tool_calls = if confirm_leaf { 6 } else { 4 };
     config
@@ -648,13 +638,14 @@ async fn exercise_with_profile(
 
 #[tokio::test]
 async fn model_selected_skill_cannot_execute_a_leaf_disabled_in_the_original_profile() {
+    let mut config = Config::default();
+    config.agent.skill_guidance = claw_api::skill::SkillGuidance::Structured;
     let (output, calls, _) = exercise_with_profile(
         1,
         json!([{"skill":"scope","arguments":{}}]),
         Confirmation::NotRequired,
         false,
-        false,
-        claw_api::skill::SkillGuidance::Structured,
+        config,
         true,
     )
     .await;

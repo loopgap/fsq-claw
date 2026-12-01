@@ -3267,6 +3267,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_profile_mismatch_rejects_before_contacting_upstream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for host_profile in [ResourceProfile::Restricted, ResourceProfile::Full] {
+            let directory = std::env::temp_dir().join(format!(
+                "claw-model-profile-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&directory).unwrap();
+            let socket_path = directory.join("runtime.sock");
+            let control_path = control_socket_path(&socket_path).unwrap();
+            let mut tasks = JoinSet::<anyhow::Result<()>>::new();
+            let result = timeout(Duration::from_secs(5), async {
+                let backend = UnixListener::bind(&control_path)?;
+                let upstream = TcpListener::bind("127.0.0.1:0").await?;
+                let upstream_address = upstream.local_addr()?;
+                let host_queries = Arc::new(AtomicUsize::new(0));
+                let connections = Arc::new(AtomicUsize::new(0));
+                let requests = Arc::new(AtomicUsize::new(0));
+                let (stop, mut host_stop) = watch::channel(false);
+                let mut upstream_stop = host_stop.clone();
+                let queries = Arc::clone(&host_queries);
+                tasks.spawn(async move {
+                    loop {
+                        let (socket, _) = tokio::select! {
+                            _ = host_stop.changed() => return Ok(()),
+                            accepted = backend.accept() => accepted?,
+                        };
+                        let mut reader = BufReader::new(socket);
+                        let bytes = read_frame(&mut reader, HOST_REQUEST_BYTES).await?;
+                        let request: HostRequest = serde_json::from_slice(&bytes)?;
+                        anyhow::ensure!(request.op == HostOperation::Runtime);
+                        anyhow::ensure!(request.principal == "operator");
+                        anyhow::ensure!(request.body["resource_profile"] == "full");
+                        queries.fetch_add(1, Ordering::SeqCst);
+                        // Keep online_allowed true to exercise the separate profile check.
+                        let status = HostResourceStatus {
+                            profile: host_profile,
+                            online_allowed: true,
+                            memory_limit_bytes: Some(512 * 1024 * 1024),
+                            memory_available_bytes: Some(256 * 1024 * 1024),
+                            pids_limit: Some(64),
+                            daemon_isolated: Some(true),
+                            peer_shares_memory_group: Some(true),
+                            peer_profile_matches: Some(host_profile == ResourceProfile::Full),
+                            swap_disabled: Some(true),
+                            message: "profile contract fixture".into(),
+                        };
+                        let mut reply = serde_json::to_vec(&HostFrame {
+                            kind: HostFrameKind::Result,
+                            data: json!({"resource_status": status}),
+                        })?;
+                        reply.push(b'\n');
+                        reader.get_mut().write_all(&reply).await?;
+                    }
+                });
+                let upstream_connections = Arc::clone(&connections);
+                let upstream_requests = Arc::clone(&requests);
+                tasks.spawn(async move {
+                    loop {
+                        let (socket, _) = tokio::select! {
+                            _ = upstream_stop.changed() => return Ok(()),
+                            accepted = upstream.accept() => accepted?,
+                        };
+                        upstream_connections.fetch_add(1, Ordering::SeqCst);
+                        let requests = Arc::clone(&upstream_requests);
+                        http1::Builder::new()
+                            .keep_alive(false)
+                            .serve_connection(
+                                TokioIo::new(socket),
+                                service_fn(move |request: Request<Incoming>| {
+                                    let requests = Arc::clone(&requests);
+                                    async move {
+                                        requests.fetch_add(1, Ordering::SeqCst);
+                                        assert_eq!(request.method(), Method::POST);
+                                        assert_eq!(request.uri().path(), "/model");
+                                        let body = request.into_body().collect().await?.to_bytes();
+                                        assert_eq!(
+                                            serde_json::from_slice::<Value>(&body).unwrap(),
+                                            json!({"fixture": "model-profile"})
+                                        );
+                                        Ok::<_, hyper::Error>(response(
+                                            StatusCode::OK,
+                                            json!({"fixture": "forwarded"}),
+                                        ))
+                                    }
+                                }),
+                            )
+                            .await?;
+                    }
+                });
+                let gateway = Arc::new(Gateway {
+                    socket: socket_path,
+                    principal: "operator".into(),
+                    token: "secret".into(),
+                    profile: ResourceProfile::Full,
+                    starts: Arc::new(Semaphore::new(HTTP_START_CONNECTIONS)),
+                });
+                let (mut client, server) = UnixStream::pair()?;
+                let (finished, completion) = tokio::sync::oneshot::channel();
+                let client_http = reqwest::Client::builder().no_proxy().build()?;
+                tasks.spawn(async move {
+                    let result = model_request(
+                        server,
+                        client_http,
+                        validate_url(&format!("http://{upstream_address}/model"))?,
+                        String::new(),
+                        Some(gateway),
+                    )
+                    .await;
+                    let _ = finished.send(result);
+                    Ok(())
+                });
+                client
+                    .write_all(b"{\"version\":1,\"body\":{\"fixture\":\"model-profile\"}}\n")
+                    .await?;
+                let reply = read_frame(&mut BufReader::new(client), HOST_FRAME_BYTES).await?;
+                let reply: HostFrame<Value> = serde_json::from_slice(&reply)?;
+                anyhow::ensure!(!completion.await??, "model work must have finished");
+                let matching = host_profile == ResourceProfile::Full;
+                if matching {
+                    anyhow::ensure!(reply.kind == HostFrameKind::Result);
+                    anyhow::ensure!(reply.data == json!({"fixture": "forwarded"}));
+                } else {
+                    anyhow::ensure!(reply.kind == HostFrameKind::Error);
+                    anyhow::ensure!(reply.data["code"] == "unavailable");
+                    anyhow::ensure!(reply.data["retryable"] == false);
+                }
+                anyhow::ensure!(host_queries.load(Ordering::SeqCst) >= 1);
+                anyhow::ensure!(connections.load(Ordering::SeqCst) == usize::from(matching));
+                anyhow::ensure!(requests.load(Ordering::SeqCst) == usize::from(matching));
+                stop.send(true)?;
+                while let Some(joined) = tasks.join_next().await {
+                    joined??;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+            if control_path.exists() {
+                std::fs::remove_file(&control_path).unwrap();
+            }
+            std::fs::remove_dir(&directory).unwrap();
+            result
+                .expect("profile contract fixture timed out")
+                .expect("profile contract must hold");
+        }
+    }
+
+    #[tokio::test]
     async fn blocked_write_has_a_deadline() {
         struct Blocked;
         impl AsyncWrite for Blocked {
