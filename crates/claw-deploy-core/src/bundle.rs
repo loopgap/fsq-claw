@@ -188,6 +188,30 @@ pub enum BundleError {
         /// Machine 显示值。
         machine: String,
     },
+    /// 包内可执行文件的直接依赖不能通过其自身搜索路径到达。
+    #[error(
+        "deploy-bundle: FAIL 包内 {executable} 的 NEEDED 共享库不可达: {soname}（仅按该程序自身 RUNPATH/RPATH 的包内 $ORIGIN 路径校验），拒绝使用部署包"
+    )]
+    PackagedNeededUnreachable {
+        /// 包内可执行文件名。
+        executable: String,
+        /// 不能到达的 soname。
+        soname: String,
+    },
+    /// 包内可执行文件到达的直接依赖架构不符。
+    #[error(
+        "deploy-bundle: FAIL 包内 {executable} 的 NEEDED 共享库架构不符: {soname} ← {source_path} Machine='{machine}'，期望 AArch64，拒绝使用部署包"
+    )]
+    PackagedNeededMachineMismatch {
+        /// 包内可执行文件名。
+        executable: String,
+        /// soname。
+        soname: String,
+        /// 包内共享库路径。
+        source_path: String,
+        /// Machine 显示值。
+        machine: String,
+    },
     /// fail-closed 复查命中排除模式。
     #[error(
         "deploy-bundle: FAIL 部署包无效（fail-closed 复查未过）：包目录保留待人工检查，不得分发使用: {out_dir}；命中: {hits:?}"
@@ -645,65 +669,97 @@ pub fn write_manifests(inputs: &BundleInputs) -> Result<(u64, Vec<String>), Bund
 
 /// 既有部署包静态校验（`deploy-verify` / `claw deploy verify`）。
 ///
-/// 校验：MANIFEST 自校验 + FILE-COUNT 条数关系 + 包内 bin/claw ELF 身份 +
-/// NEEDED 在包内自足（运行布局三层 + RUNPATH 推导目录）+ fail-closed 复查。
+/// 校验：MANIFEST 自校验 + FILE-COUNT 条数关系 + 包内 claw、claw-gateway 与
+/// 可选 robotd 的 ELF 身份及各自直接 NEEDED + fail-closed 复查。私库仅接受
+/// 各程序自身 RUNPATH/RPATH 的包内 `$ORIGIN` / `${ORIGIN}` 路径；不读取环境、
+/// 不模拟系统 loader 或传递依赖。空 RUNPATH 仍覆盖 RPATH。
 ///
 /// # Errors
 /// 任一校验不通过时返回 [`BundleError`]。
-pub fn verify_bundle(bundle_dir: &Path, cross_gcc: &str) -> Result<BundleOutcome, BundleError> {
+pub fn verify_bundle(bundle_dir: &Path, _cross_gcc: &str) -> Result<BundleOutcome, BundleError> {
     let report = manifest::verify_bundle_manifest(bundle_dir)
         .map_err(|source| BundleError::ManifestSelfCheck { source })?;
-    let claw_path = bundle_dir.join("bin/claw");
-    let claw_bytes = fs::read(&claw_path).map_err(|source| BundleError::Io {
-        context: "读取包内 bin/claw 失败".to_string(),
+    let package_root = fs::canonicalize(bundle_dir).map_err(|source| BundleError::Io {
+        context: "解析部署包目录失败".to_string(),
         source,
     })?;
-    let header = elf::parse_header(&claw_bytes).map_err(|source| BundleError::Elf {
-        context: "包内 bin/claw ELF 头".to_string(),
-        source,
-    })?;
-    if header.machine != Machine::Aarch64 {
-        return Err(BundleError::MachineMismatch {
-            name: "claw".to_string(),
-            machine: header.machine.display_name(),
-        });
-    }
-    let dynamic = elf::parse_dynamic(&claw_bytes).map_err(|source| BundleError::Elf {
-        context: "包内 bin/claw 动态段".to_string(),
-        source,
-    })?;
-    let lib_subdir = derive_lib_subdir(elf::runpath_or_rpath(&dynamic));
-    let mut sonames = dynamic.needed.clone();
-    sonames.sort();
-    sonames.dedup();
-    let mut package_dirs = probe_dirs(&bundle_dir.join("bin"), &[]);
-    package_dirs.push(bundle_dir.join(&lib_subdir));
+    let mut lib_subdir = String::new();
     let mut bundled = Vec::new();
     let mut host_provided = Vec::new();
-    for soname in &sonames {
-        // 历史包可能显式携带 glibc；verify 对已存在文件按包内解析，保持向后兼容。
-        // 新包不得携带 glibc 由 assemble() 的 is_host_provided 排除与
-        // test-deploy-bundle 断言保证（D15）；若要让 verify 也拒绝旧式包，
-        // 需单独批次并重建二进制。
-        if let Some(library_path) = resolve::resolve_in_dirs(soname, &package_dirs) {
-            let machine = read_machine_display(&library_path);
-            if machine != "AArch64" {
-                return Err(BundleError::NeededMachineMismatch {
-                    soname: soname.clone(),
-                    source_path: library_path.display().to_string(),
+    for name in ["claw", "claw-gateway", "robotd"] {
+        let executable_path = bundle_dir.join("bin").join(name);
+        if name == "robotd"
+            && matches!(
+                fs::symlink_metadata(&executable_path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            continue;
+        }
+        let bytes = fs::read(&executable_path).map_err(|source| BundleError::Io {
+            context: format!("读取包内 bin/{name} 失败"),
+            source,
+        })?;
+        let header = elf::parse_header(&bytes).map_err(|source| BundleError::Elf {
+            context: format!("包内 bin/{name} ELF 头"),
+            source,
+        })?;
+        if header.machine != Machine::Aarch64 {
+            let machine = header.machine.display_name();
+            return Err(if name == "robotd" {
+                BundleError::RobotdMachineMismatch { machine }
+            } else {
+                BundleError::MachineMismatch {
+                    name: name.to_string(),
                     machine,
-                });
-            }
-            bundled.push(soname.clone());
-        } else if is_host_provided(soname) {
-            host_provided.push(soname.clone());
-        } else {
-            return Err(BundleError::NeededUnresolved {
-                soname: soname.clone(),
-                cross_gcc: cross_gcc.to_string(),
+                }
             });
         }
+        let dynamic = elf::parse_dynamic(&bytes).map_err(|source| BundleError::Elf {
+            context: format!("包内 bin/{name} 动态段"),
+            source,
+        })?;
+        let search_path = dynamic.runpath.as_deref().or(dynamic.rpath.as_deref());
+        if name == "claw" {
+            lib_subdir = derive_lib_subdir(search_path);
+        }
+        let package_dirs = executable_library_dirs(bundle_dir, search_path);
+        for soname in &dynamic.needed {
+            let library_path = if soname.contains('/') || soname.contains('\\') {
+                None
+            } else {
+                package_dirs
+                    .iter()
+                    .map(|dir| dir.join(soname))
+                    .filter_map(|candidate| candidate.canonicalize().ok())
+                    .find(|resolved| resolved.starts_with(&package_root) && resolved.is_file())
+            };
+            // 历史包可携带 glibc；只核验该程序自身路径实际可达的包内文件。
+            if let Some(library_path) = library_path {
+                let machine = read_machine_display(&library_path);
+                if machine != "AArch64" {
+                    return Err(BundleError::PackagedNeededMachineMismatch {
+                        executable: name.to_string(),
+                        soname: soname.clone(),
+                        source_path: library_path.display().to_string(),
+                        machine,
+                    });
+                }
+                bundled.push(soname.clone());
+            } else if is_host_provided(soname) {
+                host_provided.push(soname.clone());
+            } else {
+                return Err(BundleError::PackagedNeededUnreachable {
+                    executable: name.to_string(),
+                    soname: soname.clone(),
+                });
+            }
+        }
     }
+    bundled.sort();
+    bundled.dedup();
+    host_provided.sort();
+    host_provided.dedup();
     let hits = exclusion_scan(bundle_dir)?;
     if !hits.is_empty() {
         return Err(BundleError::ExclusionViolation {
@@ -720,6 +776,28 @@ pub fn verify_bundle(bundle_dir: &Path, cross_gcc: &str) -> Result<BundleOutcome
         packed_count: report.packed_count,
         manifest_lines: Vec::new(),
     })
+}
+
+fn executable_library_dirs(bundle_dir: &Path, search_path: Option<&str>) -> Vec<PathBuf> {
+    search_path
+        .into_iter()
+        .flat_map(|value| value.split(':'))
+        .filter_map(|token| {
+            let suffix = token
+                .strip_prefix("$ORIGIN")
+                .or_else(|| token.strip_prefix("${ORIGIN}"))?;
+            if (!suffix.is_empty() && !suffix.starts_with('/'))
+                || suffix.contains('$')
+                || suffix.contains('\\')
+            {
+                return None;
+            }
+            // 保留 missing/.. 和 symlink/..，由文件系统解析实际可达候选。
+            let mut dir = bundle_dir.join("bin").into_os_string();
+            dir.push(suffix);
+            Some(PathBuf::from(dir))
+        })
+        .collect()
 }
 
 /// 汇总输出行（脚本 :422-429 逐字节兼容；下游依赖这些行格式）。
@@ -1342,6 +1420,222 @@ mod tests {
     }
 
     #[test]
+    fn verify_bundle_rejects_gateway_without_private_library_search_path() {
+        let root = std::env::temp_dir().join("claw-deploy-core-bundle-verify-gateway-runpath");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create root");
+        let inputs = make_fixture(
+            &root,
+            build_elf64(
+                0xB7,
+                &["libgcc_s.so.1"],
+                &[Some("$ORIGIN/../lib/claw")],
+                None,
+            ),
+            Some(("libgcc_s.so.1", build_elf64(0xB7, &[], &[], None))),
+        );
+        assemble(&inputs).expect("assemble valid package");
+        write_manifests(&inputs).expect("valid package manifests");
+        let report = verify_bundle(&inputs.out_dir, FAKE_GCC).expect("valid gateway passes");
+        assert_eq!(report.sonames, vec!["libgcc_s.so.1"]);
+
+        fs::write(
+            inputs.out_dir.join("bin/claw-gateway"),
+            build_elf64(0xB7, &["libgcc_s.so.1"], &[], None),
+        )
+        .expect("remove gateway private-library search path");
+        write_manifests(&inputs).expect("replacement has a valid manifest");
+        let error = verify_bundle(&inputs.out_dir, FAKE_GCC)
+            .expect_err("gateway needs its own private-library search path");
+        let message = error.to_string();
+        assert!(message.contains("claw-gateway"), "got: {message}");
+        assert!(message.contains("libgcc_s.so.1"), "got: {message}");
+        fs::remove_dir_all(&root).expect("remove fixture");
+    }
+
+    #[test]
+    fn verify_bundle_checks_each_executable_identity() {
+        let root = std::env::temp_dir().join("claw-deploy-core-bundle-verify-identities");
+        let _ = fs::remove_dir_all(&root);
+        let valid = aarch64_claw_with_runpath();
+        let inputs = make_fixture(&root, valid.clone(), None);
+        assemble(&inputs).expect("assemble valid package");
+        fs::write(inputs.out_dir.join("bin/robotd"), &valid).expect("add valid robotd");
+        write_manifests(&inputs).expect("valid package manifests");
+        verify_bundle(&inputs.out_dir, FAKE_GCC).expect("all three identities pass");
+
+        for name in ["claw", "claw-gateway", "robotd"] {
+            for bytes in [
+                build_elf64(0x3E, &[], &[], None),
+                b"not an ELF executable".to_vec(),
+            ] {
+                fs::write(inputs.out_dir.join("bin").join(name), bytes)
+                    .expect("replace executable identity");
+                write_manifests(&inputs).expect("replacement has a valid manifest");
+                let error = verify_bundle(&inputs.out_dir, FAKE_GCC)
+                    .expect_err("each executable must be AArch64 ELF");
+                assert!(error.to_string().contains(name), "got: {error}");
+            }
+            fs::write(inputs.out_dir.join("bin").join(name), &valid).expect("restore executable");
+        }
+        fs::remove_dir_all(&root).expect("remove fixture");
+    }
+
+    #[test]
+    fn verify_bundle_uses_each_executables_own_private_library_paths() {
+        let root = std::env::temp_dir().join("claw-deploy-core-bundle-verify-private-paths");
+        let _ = fs::remove_dir_all(&root);
+        let inputs = make_fixture(&root, aarch64_claw_with_runpath(), None);
+        assemble(&inputs).expect("assemble valid package");
+        let executables = [
+            ("claw", "libsqlite3.so.0"),
+            ("claw-gateway", "libgateway.so.1"),
+            ("robotd", "librobot.so.1"),
+        ];
+        for (name, soname) in executables {
+            fs::write(
+                inputs.out_dir.join("bin").join(name),
+                build_elf64(0xB7, &[soname], &[Some("$ORIGIN/../lib/claw")], None),
+            )
+            .expect("write executable with its own dependency");
+            fs::write(
+                inputs.out_dir.join("lib/claw").join(soname),
+                build_elf64(0xB7, &[], &[], None),
+            )
+            .expect("write direct private library");
+        }
+        write_manifests(&inputs).expect("valid package manifests");
+        let report =
+            verify_bundle(&inputs.out_dir, FAKE_GCC).expect("all direct dependencies pass");
+        assert_eq!(
+            report.sonames,
+            vec!["libgateway.so.1", "librobot.so.1", "libsqlite3.so.0"]
+        );
+
+        for (name, soname) in executables {
+            for (case, runpath, rpath, passes) in [
+                ("runpath", Some("$ORIGIN/../lib/claw"), None, true),
+                ("rpath", None, Some("$ORIGIN/../lib/claw"), true),
+                ("braces", Some("${ORIGIN}/../lib/claw"), None, true),
+                (
+                    "later-origin",
+                    Some("/usr/lib:$ORIGIN/../missing:$ORIGIN/../lib/claw"),
+                    None,
+                    true,
+                ),
+                ("missing-path", None, None, false),
+                ("wrong-path", Some("$ORIGIN/../lib"), None, false),
+                (
+                    "empty-runpath-overrides-rpath",
+                    Some(""),
+                    Some("$ORIGIN/../lib/claw"),
+                    false,
+                ),
+                (
+                    "runpath-overrides-rpath",
+                    Some("$ORIGIN/../missing"),
+                    Some("$ORIGIN/../lib/claw"),
+                    false,
+                ),
+                ("relative-path", Some("../lib/claw"), None, false),
+                (
+                    "outside-package",
+                    Some("$ORIGIN/../../lib/claw"),
+                    None,
+                    false,
+                ),
+                (
+                    "missing-parent-component",
+                    Some("$ORIGIN/../missing/../lib/claw"),
+                    None,
+                    false,
+                ),
+                ("unknown-variable", Some("$ORIGIN/../$LIB"), None, false),
+            ] {
+                fs::write(
+                    inputs.out_dir.join("bin").join(name),
+                    build_elf64(0xB7, &[soname], &[runpath], rpath),
+                )
+                .expect("replace executable search path");
+                write_manifests(&inputs).expect("replacement has a valid manifest");
+                let result = verify_bundle(&inputs.out_dir, FAKE_GCC);
+                if passes {
+                    result.unwrap_or_else(|error| panic!("{name} {case}: {error}"));
+                } else {
+                    let error = result.expect_err("unreachable private dependency must fail");
+                    assert!(
+                        matches!(
+                            error,
+                            BundleError::PackagedNeededUnreachable {
+                                ref executable,
+                                soname: ref missing,
+                            } if executable == name && missing == soname
+                        ),
+                        "{name} {case}: {error}"
+                    );
+                }
+            }
+            fs::write(
+                inputs.out_dir.join("bin").join(name),
+                build_elf64(0xB7, &[soname], &[Some("$ORIGIN/../lib/claw")], None),
+            )
+            .expect("restore valid executable");
+            let library_path = inputs.out_dir.join("lib/claw").join(soname);
+            fs::remove_file(&library_path).expect("remove direct dependency");
+            write_manifests(&inputs).expect("missing-library package has valid manifest");
+            let error = verify_bundle(&inputs.out_dir, FAKE_GCC)
+                .expect_err("each direct dependency must be present");
+            assert!(error.to_string().contains(name), "got: {error}");
+            assert!(error.to_string().contains(soname), "got: {error}");
+            fs::write(&library_path, build_elf64(0xB7, &[], &[], None))
+                .expect("restore direct dependency");
+        }
+        fs::remove_dir_all(&root).expect("remove fixture");
+    }
+
+    #[test]
+    fn verify_bundle_accepts_host_libraries_without_search_paths() {
+        let root = std::env::temp_dir().join("claw-deploy-core-bundle-verify-host-libraries");
+        let _ = fs::remove_dir_all(&root);
+        let executable = build_elf64(0xB7, &["libc.so.6"], &[], None);
+        let inputs = make_fixture(&root, executable.clone(), None);
+        assemble(&inputs).expect("assemble host-library-only package");
+        fs::write(inputs.out_dir.join("bin/robotd"), executable).expect("add robotd");
+        write_manifests(&inputs).expect("valid package manifests");
+        let report = verify_bundle(&inputs.out_dir, FAKE_GCC).expect("host provides glibc");
+        assert!(report.sonames.is_empty());
+        assert_eq!(report.host_provided, vec!["libc.so.6"]);
+        fs::remove_dir_all(&root).expect("remove fixture");
+    }
+
+    #[test]
+    fn verify_bundle_rejects_needed_paths_outside_the_soname_contract() {
+        let root = std::env::temp_dir().join("claw-deploy-core-bundle-verify-needed-path");
+        let _ = fs::remove_dir_all(&root);
+        let inputs = make_fixture(&root, aarch64_claw_with_runpath(), None);
+        assemble(&inputs).expect("assemble valid package");
+        fs::write(
+            inputs.out_dir.join("bin/claw-gateway"),
+            build_elf64(
+                0xB7,
+                &["../lib/claw/libsqlite3.so.0"],
+                &[Some("$ORIGIN")],
+                None,
+            ),
+        )
+        .expect("replace gateway dependency with a path");
+        write_manifests(&inputs).expect("replacement has a valid manifest");
+        let error = verify_bundle(&inputs.out_dir, FAKE_GCC)
+            .expect_err("NEEDED paths are not private sonames");
+        assert!(error.to_string().contains("claw-gateway"), "got: {error}");
+        assert!(
+            error.to_string().contains("../lib/claw/libsqlite3.so.0"),
+            "got: {error}"
+        );
+        fs::remove_dir_all(&root).expect("remove fixture");
+    }
+
+    #[test]
     fn verify_bundle_rejects_invalid_private_library_identity() {
         let mut accepted = Vec::new();
         for (case, bytes, expected_machine) in [
@@ -1365,13 +1659,16 @@ mod tests {
             fs::write(&library_path, bytes).expect("replace private library");
             write_manifests(&inputs).expect("replacement has a valid manifest");
             match verify_bundle(&inputs.out_dir, FAKE_GCC) {
-                Err(BundleError::NeededMachineMismatch {
+                Err(BundleError::PackagedNeededMachineMismatch {
+                    executable,
                     soname,
                     source_path,
                     machine,
                 }) => {
+                    assert_eq!(executable, "claw", "case: {case}");
                     assert_eq!(soname, "libsqlite3.so.0", "case: {case}");
-                    assert_eq!(source_path, library_path.display().to_string());
+                    let expected_path = library_path.canonicalize().expect("canonical library");
+                    assert_eq!(source_path, expected_path.display().to_string());
                     assert_eq!(machine, expected_machine, "case: {case}");
                 }
                 Ok(_) => accepted.push(case),

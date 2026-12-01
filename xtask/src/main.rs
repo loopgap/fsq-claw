@@ -363,6 +363,7 @@ fn run_bundle(
     let (packed_count, manifest_lines) = claw_deploy_core::bundle::write_manifests(inputs)?;
     outcome.packed_count = packed_count;
     outcome.manifest_lines = manifest_lines;
+    claw_deploy_core::bundle::verify_bundle(&inputs.out_dir, &inputs.cross_gcc)?;
     for line in claw_deploy_core::bundle::format_summary(&outcome, &inputs.out_dir) {
         println!("{line}");
     }
