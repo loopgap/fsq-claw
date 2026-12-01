@@ -51,8 +51,8 @@ pub enum LedgerError {
     /// 顶层不是 JSON object（判 1；Python 探针此时同样以非 0 退出判 1）。
     #[error("LEDGER_NOT_OBJECT（顶层不是 JSON object）")]
     NotObject,
-    /// version != 2（判 1）。
-    #[error("LEDGER_VERSION {found}（运行时要求 version=2）")]
+    /// version 不是 2 或 3（判 1；v3 为当前运行时写出版本，v2 为迁移前兼容口径）。
+    #[error("LEDGER_VERSION {found}（运行时要求 version=2 或 3）")]
     VersionMismatch {
         /// 读到的 version 展示值（缺失/None 显示 "None"）。
         found: String,
@@ -202,10 +202,11 @@ pub fn sum_bytes(raw: &[u8], max_reserved: u64) -> Result<LedgerOutcome, LedgerE
         return Err(LedgerError::NotObject);
     };
 
-    // version != 2（Python 数值相等语义：整数 2 与浮点 2.0 都算通过，
+    // version ∉ {2,3}（Python 数值相等语义：整数/浮点数值相等都算通过，
     // 字符串/布尔/null/缺失都判错）。
     let version = ledger.get("version");
-    let version_ok = version.and_then(serde_json::Value::as_f64) == Some(2.0);
+    let version_value = version.and_then(serde_json::Value::as_f64);
+    let version_ok = matches!(version_value, Some(2.0 | 3.0));
     if !version_ok {
         return Err(LedgerError::VersionMismatch {
             found: display_json_value(version),
@@ -321,7 +322,7 @@ pub fn sum_bytes(raw: &[u8], max_reserved: u64) -> Result<LedgerOutcome, LedgerE
 #[must_use]
 pub fn probe_storage_ledger(ledger_path: &Path, max_reserved: u64) -> ProbeResult {
     let expected = format!(
-        "{ledger} 可解析、version=2 且 reserved_bytes 组成项（reservations demands、request_tails 的 remaining 与 in_flight tail/demands、pending_main_growth）均为非负整数",
+        "{ledger} 可解析、version=2 或 3（当前运行时写 3）且 reserved_bytes 组成项（reservations demands、request_tails 的 remaining 与 in_flight tail/demands、pending_main_growth）均为非负整数",
         ledger = ledger_path.display()
     );
     if !ledger_path.is_file() {
@@ -571,12 +572,16 @@ mod tests {
         let raw = format!("{{\"version\":2.0,\"layout\":{LAYOUT},\"reservations\":{{}}}}");
         let outcome = sum_bytes(raw.as_bytes(), 0).expect("passes");
         assert_eq!(outcome.total, 0);
+        // 运行时当前写 3：v3 正例必须通过（防止回退为只接受 2）。
+        let raw = format!("{{\"version\":3.0,\"layout\":{LAYOUT},\"reservations\":{{}}}}");
+        let outcome = sum_bytes(raw.as_bytes(), 0).expect("v3 passes");
+        assert_eq!(outcome.total, 0);
         // "2"（字符串）判错。
         let raw = format!("{{\"version\":\"2\",\"layout\":{LAYOUT},\"reservations\":{{}}}}");
         let error = sum_bytes(raw.as_bytes(), 0).expect_err("string version must fail");
         assert_eq!(
             error.to_string(),
-            "LEDGER_VERSION 2（运行时要求 version=2）"
+            "LEDGER_VERSION 2（运行时要求 version=2 或 3）"
         );
         // 缺失判错，found=None。
         let raw = format!("{{\"layout\":{LAYOUT},\"reservations\":{{}}}}");

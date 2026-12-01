@@ -21,8 +21,12 @@
 #                     （budget.rs:50-51，运行时合成于 storage_budget.rs:489-492）
 #
 # 运行方式：bash scripts/deploy/test-health-probe.sh（宿主 Git Bash 或 Linux）。
-# 依赖：bash、coreutils（mktemp/truncate/wc）、python3（health-probe.sh 的
-# storage_ledger 探测点需要）、同目录 health-probe.sh。
+# 另覆盖委托探针回归：S5b（version=3 通过）、P1/P2/P3（stderr 横幅不混入 NDJSON、
+# binary_alive 只取 stdout 版本值、空输出补一行）。
+#
+# 依赖：bash、coreutils（mktemp/truncate/wc/grep）、python3（agent_socket_observe/
+# log_tail 需要）、同目录 health-probe.sh。storage_ledger/wal_db_sizes 已委托
+# claw probe，不再需要 python3。
 # 夹具：在 <仓库根>/.tmp/test-health-probe.XXXXXXXX 下生成合成台账与稀疏 WAL
 # 文件（truncate -s），测试结束删除；除该临时目录外不写任何文件。
 # 退出语义：全部断言通过 → 0；任一断言失败 → 1。
@@ -54,6 +58,13 @@ probe_once() {
     RC=$?
 }
 
+# probe_stdout_once：只收 stdout，stderr 落到夹具目录；用于 NDJSON 纯度断言
+probe_stdout_once() {
+    local dir="$1" probe="$2"; shift 2
+    OUT="$(env "$@" bash "$HEALTH_PROBE" --json --only "$probe" --data-root "$dir" 2>"$FIXTURE_ROOT/stderr.log")"
+    RC=$?
+}
+
 pass() {
     PASS_COUNT=$((PASS_COUNT + 1))
     printf 'PASS %s\n' "$1"
@@ -77,6 +88,39 @@ assert_contains() { # $1=断言名 $2=期望包含的子串
         *"$2"*) pass "$1" ;;
         *) fail "$1（输出未包含: $2）" ;;
     esac
+}
+
+assert_not_contains() { # $1=断言名 $2=禁止出现的子串
+    case "$OUT" in
+        *"$2"*) fail "$1（输出不应包含: $2）" ;;
+        *) pass "$1" ;;
+    esac
+}
+
+# assert_json_probe：严格核对 --json 探针恰好输出一行完整 NDJSON。
+# 使用环境变量传递小型夹具输出，避免 Bash 管道与 heredoc 争用 stdin；
+# Python 只解析回归夹具，不承担生产判定。
+assert_json_probe() { # $1=断言名 $2=期望 probe $3=期望 status
+    local label="$1" expected_probe="$2" expected_status="$3"
+    if JSON_PROBE_OUTPUT="$OUT" python3 - "$expected_probe" "$expected_status" <<'PY'
+import json
+import os
+import sys
+
+lines = os.environ.get("JSON_PROBE_OUTPUT", "").splitlines()
+if len(lines) != 1:
+    raise SystemExit(1)
+record = json.loads(lines[0])
+if set(("probe", "status", "value", "expected")) - set(record):
+    raise SystemExit(1)
+if record["probe"] != sys.argv[1] or record["status"] != sys.argv[2]:
+    raise SystemExit(1)
+PY
+    then
+        pass "$label"
+    else
+        fail "$label（期望单行完整 JSON: probe=$expected_probe status=$expected_status）"
+    fi
 }
 
 # make_case：新建用例夹具目录，造出两个数据库主文件（探针要求存在，空文件即可）
@@ -130,12 +174,18 @@ S4="$(make_case)"
 probe_once "$S4" storage_ledger
 assert_rc "S4 台账缺失判不可用" 2
 
-# S5 version≠2 → 期望未满足(1)
+# S5 版本不在 {2,3} → 期望未满足(1)
 S5="$(make_case)"
 write_ledger "$S5" "{\"version\":1,\"layout\":$LEDGER_LAYOUT,\"reservations\":{}}"
 probe_once "$S5" storage_ledger
-assert_rc "S5 版本非2判未过阈值" 1
+assert_rc "S5 版本非2或3判未过阈值" 1
 assert_contains "S5 报出版本错误" "LEDGER_VERSION"
+
+# S5b version=3（当前运行时写出版本）→ 通过（D1 回归：修复前只接受 2）
+S5B="$(make_case)"
+write_ledger "$S5B" "{\"version\":3,\"layout\":$LEDGER_LAYOUT,\"reservations\":{}}"
+probe_once "$S5B" storage_ledger
+assert_rc "S5b 当前运行时版本3通过" 0
 
 # S6 request_tails 结构损坏（remaining 缺失）→ 运行时 serde 同样拒绝，判 1
 S6="$(make_case)"
@@ -143,6 +193,51 @@ write_ledger "$S6" "{\"version\":2,\"layout\":$LEDGER_LAYOUT,\"reservations\":{}
 probe_once "$S6" storage_ledger
 assert_rc "S6 请求尾缺remaining判未过阈值" 1
 assert_contains "S6 报出结构错误" "TAIL_NOT_OBJECT trace-1/remaining"
+
+# ============================================================================
+# 一b、输出纯度回归（stderr 启动横幅不得混入 --json 的 NDJSON 流/探测值）
+# ============================================================================
+cat > "$FIXTURE_ROOT/fake-claw-probe" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' '[embedded] tokio worker threads limited to 2' >&2
+printf '%s\n' '{"probe":"storage_ledger","status":"pass","value":"reserved_bytes=1 reservations=0 demands=0","expected":"fake"}'
+exit 0
+FAKE
+chmod 0755 "$FIXTURE_ROOT/fake-claw-probe"
+cat > "$FIXTURE_ROOT/fake-claw-bin" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' '[embedded] tokio worker threads limited to 2' >&2
+printf '%s\n' 'claw 9.9.9'
+exit 0
+FAKE
+chmod 0755 "$FIXTURE_ROOT/fake-claw-bin"
+P1="$(make_case)"
+probe_stdout_once "$P1" storage_ledger CLAW_PROBE_BIN="$FIXTURE_ROOT/fake-claw-probe"
+assert_rc "P1 假探针带stderr横幅仍退出0" 0
+assert_json_probe "P1 输出是单行完整 NDJSON" storage_ledger pass
+assert_not_contains "P1 NDJSON流不含stderr横幅" "embedded"
+if grep -q 'embedded' "$FIXTURE_ROOT/stderr.log" 2>/dev/null; then
+    pass "P1 stderr保留启动横幅（未吞诊断）"
+else
+    fail "P1 stderr保留启动横幅（未吞诊断）"
+fi
+assert_contains "P1 NDJSON流保留探测行" '{"probe":"storage_ledger"'
+P2="$(make_case)"
+probe_once "$P2" binary_alive CLAW_BIN="$FIXTURE_ROOT/fake-claw-bin"
+assert_rc "P2 binary_alive假claw退出0" 0
+assert_json_probe "P2 输出是单行完整 NDJSON" binary_alive pass
+assert_contains "P2 版本值取stdout" "claw 9.9.9"
+assert_not_contains "P2 版本值不含stderr横幅" "embedded"
+P3="$(make_case)"
+cat > "$FIXTURE_ROOT/fake-empty-probe" <<'FAKE'
+#!/usr/bin/env bash
+exit 0
+FAKE
+chmod 0755 "$FIXTURE_ROOT/fake-empty-probe"
+probe_stdout_once "$P3" storage_ledger CLAW_PROBE_BIN="$FIXTURE_ROOT/fake-empty-probe"
+assert_rc "P3 假探针空输出判不可用" 2
+assert_json_probe "P3 输出是单行不可用 NDJSON" storage_ledger unavailable
+assert_contains "P3 空输出仍补一行探测结果" '"probe":"storage_ledger"'
 
 # ============================================================================
 # 二、wal_db_sizes 回归（单库软/硬线 + 两库合计软/硬线，缺省阈值）

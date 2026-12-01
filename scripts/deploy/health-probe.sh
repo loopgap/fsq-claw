@@ -54,7 +54,8 @@ set -u
 # ---- 缺省值（阈值口径见 claw-probe-core 与 monitor-contract.md；旗标可覆盖）--
 CLAW_BIN="${CLAW_BIN:-claw}"
 CLAW_GATEWAY_ADDR="${CLAW_GATEWAY_ADDR:-127.0.0.1:8080}"
-CLAW_AGENT_SOCKET="${CLAW_AGENT_SOCKET:-/run/robotd.sock}"
+# 默认取 robotd 的 agent 通道；/run/robotd.sock 是操作员通道，agent.observe 会返回 -32601。
+CLAW_AGENT_SOCKET="${CLAW_AGENT_SOCKET:-/run/robotd-agent.sock}"
 CLAW_DATA_ROOT="${CLAW_DATA_ROOT:-memory}"
 CLAW_LOGS_DIR="${CLAW_LOGS_DIR:-}"
 CLAW_PROBE_MIN_FREE_MIB="${CLAW_PROBE_MIN_FREE_MIB:-512}"
@@ -171,7 +172,8 @@ probe_binary_alive() {
         finish 2 "command not found: $CLAW_BIN" "$CLAW_BIN --version 退出 0"
         return 2
     fi
-    ver="$("$CLAW_BIN" --version 2>&1)"
+    # 只看 stdout：stderr 的 `[embedded]` 启动横幅不属于版本值（NDJSON value 保持纯事实）。
+    ver="$("$CLAW_BIN" --version 2>/dev/null)"
     rc=$?
     if [ "$rc" -eq 0 ]; then
         finish 0 "$(printf '%s' "$ver" | head -n 1)" "$CLAW_BIN --version 退出 0"
@@ -323,22 +325,41 @@ probe_via_claw() { # $1=探测点名（storage_ledger | wal_db_sizes）
         finish 2 "claw probe 不可得（CLAW_PROBE_BIN 未设，包内相邻 bin/claw、PATH、target/debug/claw 均不存在）：台账解析与四条停止线无法判定" "$expected"
         return 2
     fi
-    local out rc
+    local out rc err_file=""
     local json_flag=()
     [ "$JSON_MODE" -eq 1 ] && json_flag+=(--json)
-    out="$("$CLAW_PROBE_CMD" probe "${json_flag[@]+"${json_flag[@]}"}" --only "$probe_name" --data-root "$CLAW_DATA_ROOT" 2>&1)"
+    # stdout 是探测结果（--json 时必须是纯 NDJSON）；stderr 只含启动横幅等诊断，
+    # 转发到父进程 stderr，绝不并入探测值或 NDJSON 流。
+    err_file="$(mktemp "${TMPDIR:-/tmp}/claw-probe-stderr.XXXXXX" 2>/dev/null || true)"
+    if [ -n "$err_file" ]; then
+        out="$("$CLAW_PROBE_CMD" probe "${json_flag[@]+"${json_flag[@]}"}" --only "$probe_name" --data-root "$CLAW_DATA_ROOT" 2>"$err_file")"
+    else
+        # mktemp 不可用时不能吞掉 stderr 诊断：让子进程 stderr 直接继承父进程。
+        out="$("$CLAW_PROBE_CMD" probe "${json_flag[@]+"${json_flag[@]}"}" --only "$probe_name" --data-root "$CLAW_DATA_ROOT")"
+    fi
     rc=$?
     case "$rc" in
         0 | 1 | 2)
-            # 行格式（NDJSON / 人读）由 claw probe 按 --json 产出，与旧实现逐字节一致：
-            # 原样透传，调度器不再 emit_result。
+            # 行格式（NDJSON / 人读）由 claw probe 按 --json 产出，原样透传；
+            # 必须恰好一行，否则下游 --json 合同被破坏。
+            if [ -z "$out" ]; then
+                [ -n "$err_file" ] && [ -s "$err_file" ] && cat "$err_file" >&2
+                [ -n "$err_file" ] && rm -f "$err_file"
+                finish 2 "claw probe 无输出（退出码 $rc）" "$expected"
+                return 2
+            fi
             CLAW_PROBE_LINE_EMITTED=1
             printf '%s\n' "$out"
+            [ -n "$err_file" ] && [ -s "$err_file" ] && cat "$err_file" >&2
+            [ -n "$err_file" ] && rm -f "$err_file"
             return "$rc"
             ;;
         *)
             # 用法错/执行体自身失败（退出码非 0/1/2）：显式判不可用，不静默降级
-            finish 2 "claw probe 执行异常（退出码 $rc）: $out" "$expected"
+            local err_text=""
+            [ -n "$err_file" ] && [ -s "$err_file" ] && err_text="$(cat "$err_file")"
+            [ -n "$err_file" ] && rm -f "$err_file"
+            finish 2 "claw probe 执行异常（退出码 $rc）: $out ${err_text:+stderr=$err_text}" "$expected"
             return 2
             ;;
     esac
