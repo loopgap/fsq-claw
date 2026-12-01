@@ -14,20 +14,21 @@
 # 不可用——见 claw-deploy-core resolve.rs normalize_sysroot）、FILE-COUNT 与
 # MANIFEST 生成及自校验、汇总输出。
 #
-# 与旧 shell 实现的逐字节对拍已定等（.tmp/three-step/equivalence/run2/evidence/
-# verdict.md，2026-11-19）：夹具 F1-F7 与真实 aarch64 产物 R1 五维比对（退出码/
-# MANIFEST/FILE-COUNT/布局树/stdout 汇总段）全部一致，F7a（-print-sysroot="/"）
-# 与 F7b（显式 --sysroot）分支一致；汇总各行由 xtask bundle 的 format_summary
-# 产出，与旧版逐字节一致。
+# 与旧 shell 实现的五维对拍基线见 .tmp/three-step/equivalence/run2/evidence/
+# verdict.md（2026-11-19）：退出码/MANIFEST/FILE-COUNT/布局树/stdout 汇总段一致。
+# 2026-11-30 D15 后汇总新增 host-provided 行（glibc 家族不再打包），布局树与
+# MANIFEST 仍按文件事实生成，因此与旧版汇总不再逐字节一致。
 #
-# 包内容（白名单不变）：bin/claw、bin/claw-gateway、bin/robotd（可选）、
-#   lib/<RUNPATH 推导子目录>/<soname>、config/config.example.toml、
+# 包内容（白名单不变量）：bin/claw、bin/claw-gateway、bin/robotd（可选）、
+#   lib/<RUNPATH 推导子目录>/<非 glibc 的 soname>、config/config.example.toml、
 #   docs/monitor-contract.md、FILE-COUNT.txt、MANIFEST-sha256.txt。
 #
-# 与旧版的两处显式差异（委托实现的既定语义，非静默变更）：
+# 与旧版的三处显式差异（委托实现的既定语义，非静默变更）：
 #   1. --readelf 被委托实现接受但忽略（ELF 解析为 Rust 内建，xtask bundle 用法
 #      文档同口径）；旧版 readelf 缺失即拒绝打包，新版不再依赖外部 readelf。
-#   2. 委托执行体不可用（CLAW_XTASK_BIN 指向不可执行文件、cargo 缺失、或
+#   2. glibc 家族按目标宿主提供（HOST_PROVIDED_SONAMES），不再收集/打包；
+#      汇总新增 host-provided 行（D15）。
+#   3. 委托执行体不可用（CLAW_XTASK_BIN 指向不可执行文件、cargo 缺失、或
 #      cargo 执行失败）时显式失败退出 1，不静默降级。
 #
 # 用法：

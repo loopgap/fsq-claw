@@ -41,13 +41,38 @@ pub struct BundleInputs {
     pub sysroot: Option<String>,
 }
 
+/// 目标机 glibc 家族 soname：部署包不打包，由目标机 glibc 提供（D15）。
+///
+/// 交叉 sysroot 的 glibc 2.31 与板端 2.36 的 ld.so 混用会触发
+/// `_dl_call_libc_early_init` 断言；C 运行库属于目标发行版 ABI，包只要求
+/// 目标机 glibc ≥ 二进制最高 GLIBC 需求（当前 2.30）。
+pub const HOST_PROVIDED_SONAMES: &[&str] = &[
+    "ld-linux-aarch64.so.1",
+    "libc.so.6",
+    "libdl.so.2",
+    "libm.so.6",
+    "libnsl.so.1",
+    "libpthread.so.0",
+    "libresolv.so.2",
+    "librt.so.1",
+    "libutil.so.1",
+];
+
+/// soname 是否由目标机 glibc 提供（不打包、不计入包内库）。
+#[must_use]
+pub fn is_host_provided(soname: &str) -> bool {
+    HOST_PROVIDED_SONAMES.contains(&soname)
+}
+
 /// 组装完成后的可打印结果。
 #[derive(Debug, Clone)]
 pub struct BundleOutcome {
     /// 包内库子目录（RUNPATH 推导结果）。
     pub lib_subdir: String,
-    /// 收集的 NEEDED soname（排序去重后的顺序）。
+    /// 包内实际携带的共享库 soname（排序去重；不含宿主 glibc 家族）。
     pub sonames: Vec<String>,
+    /// 由目标机 glibc 提供、包内不携带的 NEEDED soname。
+    pub host_provided: Vec<String>,
     /// 启动检查命令描述（汇总行用）。
     pub startup_cmd: String,
     /// 启动输出首行（汇总行用）。
@@ -442,7 +467,13 @@ pub fn assemble(inputs: &BundleInputs) -> Result<BundleOutcome, BundleError> {
     sonames.sort();
     sonames.dedup();
     let probe_dir_list = probe_dirs(&inputs.bin_dir, &inputs.lib_src_dirs);
+    let mut bundled = Vec::new();
+    let mut host_provided = Vec::new();
     for soname in &sonames {
+        if is_host_provided(soname) {
+            host_provided.push(soname.clone());
+            continue;
+        }
         let Some(resolved) = resolve::resolve_needed(soname, &probe_dir_list, &inputs.cross_gcc)
         else {
             return Err(BundleError::NeededUnresolved {
@@ -463,6 +494,7 @@ pub fn assemble(inputs: &BundleInputs) -> Result<BundleOutcome, BundleError> {
             what: "拷贝共享库失败",
             source,
         })?;
+        bundled.push(soname.clone());
     }
 
     // ---- fail-closed 复查（脚本 :322-345）----
@@ -476,7 +508,8 @@ pub fn assemble(inputs: &BundleInputs) -> Result<BundleOutcome, BundleError> {
 
     Ok(BundleOutcome {
         lib_subdir,
-        sonames,
+        sonames: bundled,
+        host_provided,
         startup_cmd: String::new(),
         startup_out: String::new(),
         packed_count: 0,
@@ -645,8 +678,26 @@ pub fn verify_bundle(bundle_dir: &Path, cross_gcc: &str) -> Result<BundleOutcome
     sonames.dedup();
     let mut package_dirs = probe_dirs(&bundle_dir.join("bin"), &[]);
     package_dirs.push(bundle_dir.join(&lib_subdir));
+    let mut bundled = Vec::new();
+    let mut host_provided = Vec::new();
     for soname in &sonames {
-        if resolve::resolve_in_dirs(soname, &package_dirs).is_none() {
+        // 历史包可能显式携带 glibc；verify 对已存在文件按包内解析，保持向后兼容。
+        // 新包不得携带 glibc 由 assemble() 的 is_host_provided 排除与
+        // test-deploy-bundle 断言保证（D15）；若要让 verify 也拒绝旧式包，
+        // 需单独批次并重建二进制。
+        if let Some(library_path) = resolve::resolve_in_dirs(soname, &package_dirs) {
+            let machine = read_machine_display(&library_path);
+            if machine != "AArch64" {
+                return Err(BundleError::NeededMachineMismatch {
+                    soname: soname.clone(),
+                    source_path: library_path.display().to_string(),
+                    machine,
+                });
+            }
+            bundled.push(soname.clone());
+        } else if is_host_provided(soname) {
+            host_provided.push(soname.clone());
+        } else {
             return Err(BundleError::NeededUnresolved {
                 soname: soname.clone(),
                 cross_gcc: cross_gcc.to_string(),
@@ -662,7 +713,8 @@ pub fn verify_bundle(bundle_dir: &Path, cross_gcc: &str) -> Result<BundleOutcome
     }
     Ok(BundleOutcome {
         lib_subdir,
-        sonames,
+        sonames: bundled,
+        host_provided,
         startup_cmd: String::new(),
         startup_out: String::new(),
         packed_count: report.packed_count,
@@ -692,6 +744,16 @@ pub fn format_summary(outcome: &BundleOutcome, out_dir: &Path) -> Vec<String> {
         "deploy-bundle: shared-libs ({}, per RUNPATH {}):{}",
         outcome.lib_subdir, outcome.lib_subdir, sonames_display
     ));
+    if !outcome.host_provided.is_empty() {
+        let host_display: String = outcome
+            .host_provided
+            .iter()
+            .map(|soname| format!(" {soname}"))
+            .collect();
+        lines.push(format!(
+            "deploy-bundle: host-provided (glibc family, target ABI >= 2.30):{host_display}"
+        ));
+    }
     lines.push(format!(
         "deploy-bundle: file-count={}",
         outcome.packed_count
@@ -934,19 +996,58 @@ mod tests {
         let root = std::env::temp_dir().join("claw-deploy-core-bundle-norunpath");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("create root");
-        // 无 RUNPATH 的旧式产物 + NEEDED=libc.so.6（假库在 bin/lib 运行布局二层）。
-        let mut inputs = make_fixture(&root, build_elf64(0xB7, &["libc.so.6"], &[], None), None);
+        // 无 RUNPATH 的旧式产物 + NEEDED=libfoo.so.1（私有库在 bin/lib 运行布局二层）。
+        let mut inputs = make_fixture(&root, build_elf64(0xB7, &["libfoo.so.1"], &[], None), None);
         inputs.lib_src_dirs.clear();
         fs::create_dir_all(root.join("bin").join("lib")).expect("create bin/lib");
         fs::write(
-            root.join("bin").join("lib").join("libc.so.6"),
+            root.join("bin").join("lib").join("libfoo.so.1"),
             build_elf64(0xB7, &[], &[], None),
         )
-        .expect("write libc");
+        .expect("write libfoo");
         let outcome = assemble(&inputs).expect("assemble succeeds");
         // 对拍 test-deploy-bundle.sh 断言 6：无 RUNPATH 产物回落到 lib/。
         assert_eq!(outcome.lib_subdir, "lib");
-        assert!(inputs.out_dir.join("lib").join("libc.so.6").is_file());
+        assert!(inputs.out_dir.join("lib").join("libfoo.so.1").is_file());
+        assert_eq!(outcome.sonames, vec!["libfoo.so.1"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn assemble_excludes_host_glibc_family() {
+        let root = std::env::temp_dir().join("claw-deploy-core-bundle-glibc");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create root");
+        let inputs = make_fixture(
+            &root,
+            build_elf64(
+                0xB7,
+                &["libc.so.6", "libsqlite3.so.0"],
+                &[Some("$ORIGIN/../lib/claw")],
+                None,
+            ),
+            None,
+        );
+        let outcome = assemble(&inputs).expect("assemble succeeds");
+        assert_eq!(outcome.sonames, vec!["libsqlite3.so.0"]);
+        assert_eq!(outcome.host_provided, vec!["libc.so.6"]);
+        assert!(
+            !inputs
+                .out_dir
+                .join("lib")
+                .join("claw")
+                .join("libc.so.6")
+                .exists(),
+            "glibc 家族不得进入部署包"
+        );
+        assert!(
+            inputs
+                .out_dir
+                .join("lib")
+                .join("claw")
+                .join("libsqlite3.so.0")
+                .is_file()
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1235,8 +1336,55 @@ mod tests {
         let report = verify_bundle(&inputs.out_dir, FAKE_GCC).expect("verify passes");
         assert_eq!(report.lib_subdir, "lib/claw");
         assert_eq!(report.sonames, vec!["libsqlite3.so.0"]);
+        assert!(report.host_provided.is_empty());
         assert_eq!(report.packed_count, 5);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_bundle_rejects_invalid_private_library_identity() {
+        let mut accepted = Vec::new();
+        for (case, bytes, expected_machine) in [
+            (
+                "x86-64",
+                build_elf64(0x3E, &[], &[], None),
+                "Advanced Micro Devices X86-64",
+            ),
+            ("non-elf", b"not an ELF library".to_vec(), ""),
+        ] {
+            let root =
+                std::env::temp_dir().join(format!("claw-deploy-core-bundle-verify-library-{case}"));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).expect("create root");
+            let inputs = make_fixture(&root, aarch64_claw_with_runpath(), None);
+            assemble(&inputs).expect("assemble valid package");
+            write_manifests(&inputs).expect("valid package manifests");
+            verify_bundle(&inputs.out_dir, FAKE_GCC).expect("valid private library passes");
+
+            let library_path = inputs.out_dir.join("lib/claw/libsqlite3.so.0");
+            fs::write(&library_path, bytes).expect("replace private library");
+            write_manifests(&inputs).expect("replacement has a valid manifest");
+            match verify_bundle(&inputs.out_dir, FAKE_GCC) {
+                Err(BundleError::NeededMachineMismatch {
+                    soname,
+                    source_path,
+                    machine,
+                }) => {
+                    assert_eq!(soname, "libsqlite3.so.0", "case: {case}");
+                    assert_eq!(source_path, library_path.display().to_string());
+                    assert_eq!(machine, expected_machine, "case: {case}");
+                }
+                Ok(_) => accepted.push(case),
+                Err(error) => {
+                    panic!("case {case}: expected private-library identity error, got {error}")
+                }
+            }
+            fs::remove_dir_all(&root).expect("remove fixture");
+        }
+        assert!(
+            accepted.is_empty(),
+            "invalid private libraries accepted: {accepted:?}"
+        );
     }
 
     #[test]

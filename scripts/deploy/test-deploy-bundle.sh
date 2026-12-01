@@ -90,16 +90,17 @@ out="$scratch/out"
 if [ "$runner" = direct ]; then
     bundle_rc=0
     bash "$bundle" --bin-dir "$pkg/bin" --lib-src "$pkg" --repo-root "$repo_root" \
-        --out "$out" >"$scratch/bundle.log" 2>&1 || bundle_rc=$?
+        --out "$out" --sysroot "$cross_sysroot" >"$scratch/bundle.log" 2>&1 || bundle_rc=$?
 else
     bundle_rc=0
     bash "$bundle" --bin-dir "$pkg/bin" --lib-src "$pkg" --repo-root "$repo_root" \
-        --out "$out" --qemu "$runner" >"$scratch/bundle.log" 2>&1 || bundle_rc=$?
+        --out "$out" --sysroot "$cross_sysroot" --qemu "$runner" >"$scratch/bundle.log" 2>&1 || bundle_rc=$?
 fi
 if [ "$bundle_rc" -eq 0 ]; then
     ok '打包退出 0（含启动检查）'
 else
-    no "打包失败（退出 $bundle_rc）：$(tail -n 1 "$scratch/bundle.log")"
+    no "打包失败（退出 $bundle_rc）"
+    cat "$scratch/bundle.log"
 fi
 
 # ---- 断言 2/3/4：布局跟随 RUNPATH ---------------------------------------------
@@ -139,6 +140,9 @@ fi
 # ---- 断言 6：无 RUNPATH 的旧式产物仍落到 lib/ ---------------------------------
 oldpkg="$scratch/oldpkg"
 mkdir -p "$oldpkg/bin"
+# 无 RUNPATH 的旧式产物：只 NEEDED glibc 家族。glibc 按目标机 ABI 提供、不打包
+# （D15）；lib_subdir=lib 的回落布局由 claw-deploy-core 的 Rust 单测覆盖
+# （assemble_without_runpath_falls_back_to_lib），这里验证打包不再携带 glibc。
 printf 'int main(void){return 0;}\n' > "$scratch/plain.c"
 "$cc" -o "$oldpkg/bin/claw" "$scratch/plain.c"
 cp "$oldpkg/bin/claw" "$oldpkg/bin/claw-gateway"
@@ -151,10 +155,10 @@ else
     bash "$bundle" --bin-dir "$oldpkg/bin" --repo-root "$repo_root" --out "$oldout" \
         --sysroot "$cross_sysroot" --qemu "$runner" >"$scratch/old.log" 2>&1 || old_rc=$?
 fi
-if [ "$old_rc" -eq 0 ] && [ -f "$oldout/lib/libc.so.6" ]; then
-    ok '无 RUNPATH 产物回落到 lib/'
+if [ "$old_rc" -eq 0 ] && [ ! -e "$oldout/lib/libc.so.6" ] && [ ! -e "$oldout/lib/claw/libc.so.6" ]; then
+    ok '无 RUNPATH 产物打包成功且不携带 glibc（回落布局由 Rust 单测覆盖）'
 else
-    no "无 RUNPATH 产物未回落到 lib/：$(tail -n 1 "$scratch/old.log")"
+    no "无 RUNPATH 产物打包/glibc 排除不符合预期：$(tail -n 1 "$scratch/old.log")"
 fi
 
 printf '\n== 汇总：通过 %s / 失败 %s ==\n' "$pass" "$fail"
