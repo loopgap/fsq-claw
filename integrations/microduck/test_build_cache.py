@@ -4,6 +4,7 @@ from pathlib import Path
 import hashlib
 import importlib.util
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -187,6 +188,327 @@ esac
                                  ["-C", "link-arg=-Wl,-rpath,$ORIGIN/../lib/claw"])
 
 
+class RobotdBuildContracts(unittest.TestCase):
+    commit = "d13be2c1a2f4b1e0b0e499b08b92f870518b1384"
+    tree = "6aedff9678815d7b9c5180c294cb8d8fa60acf63"
+    lock = b'version = 4\n\n[[package]]\nname = "robotd"\nversion = "0.0.0"\n'
+    executable = staticmethod(BuildCacheContracts.executable)
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="claw-robotd-builder-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.source = self.root / "source"
+        (self.source / ".git").mkdir(parents=True)
+        (self.source / "Cargo.lock").write_bytes(b"working-tree lock must not be used\n")
+        self.poison = self.source / "working-tree-only"
+        self.poison.write_text("do not archive the working tree\n")
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.capture = self.root / "cargo-capture.json"
+        self.cargo_calls = self.root / "cargo-calls.jsonl"
+        self.git_calls = self.root / "git-calls.jsonl"
+        self.archive_hash = self.root / "archive-sha256"
+        self.script = Path(__file__).resolve().parents[2] / "scripts/build-microduck-robotd.py"
+        self.patch = self.script.parent.parent / "integrations/microduck/robotd-agent.patch"
+        self.sdk = self.root / "sdk"
+        self.sdk.mkdir()
+        (self.root / "target").mkdir()
+        self.sysroot = self.root / "rust-sysroot"
+        (self.sysroot / "lib/rustlib/aarch64-unknown-linux-gnu/lib").mkdir(parents=True)
+        temporary_root = self.root / "temporary"
+        temporary_root.mkdir()
+        for name in ("fsq-deploy-aarch64-cc", "fsq-deploy-aarch64-ar",
+                     "fsq-deploy-x86_64-cc", "fsq-deploy-x86_64-ar"):
+            self.executable(self.bin / name, "#!/bin/sh\nexit 0\n")
+        self.environment = os.environ.copy()
+        self.environment.update(
+            PATH=str(self.bin) + ":/usr/bin:/bin", TMPDIR=str(temporary_root),
+            CARGO_TARGET_DIR=str(self.root / "target"), CARGO_HOME=str(self.root / "cargo"),
+            MICRODUCK_DEPLOY_SDK=str(self.sdk), MICRODUCK_AARCH64_SDK=str(self.sdk),
+            MICRODUCK_AARCH64_RUST_SYSROOT=str(self.sysroot),
+            MICRODUCK_X86_64_CC=str(self.bin / "fsq-deploy-x86_64-cc"),
+            MICRODUCK_X86_64_AR=str(self.bin / "fsq-deploy-x86_64-ar"),
+            RUSTFLAGS="-C debuginfo=1", ORIGIN="poison-origin",
+            CLAW_TEST_ROBOTD_COMMIT=self.commit, CLAW_TEST_ROBOTD_TREE=self.tree,
+            CLAW_TEST_ROBOTD_LOCK=self.lock.decode(), CLAW_TEST_ROBOTD_CAPTURE=str(self.capture),
+            CLAW_TEST_ROBOTD_CARGO_CALLS=str(self.cargo_calls),
+            CLAW_TEST_ROBOTD_GIT_CALLS=str(self.git_calls),
+            CLAW_TEST_ROBOTD_ARCHIVE_HASH=str(self.archive_hash))
+        self.environment.pop("CARGO_ENCODED_RUSTFLAGS", None)
+        python = f"#!{sys.executable}\n"
+        self.executable(self.bin / "git", python + '''import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+
+arguments = sys.argv[1:]
+with open(os.environ["CLAW_TEST_ROBOTD_GIT_CALLS"], "a") as stream:
+    stream.write(json.dumps({"arguments": arguments, "cwd": str(Path.cwd())}) + "\\n")
+args = [arg for arg in arguments if arg != "--no-optional-locks"]
+if args[:1] == ["-C"]:
+    args = args[2:]
+mode = os.environ.get("CLAW_TEST_ROBOTD_MODE", "")
+if args[0] == "rev-parse":
+    if args[-1].endswith("^{commit}"):
+        assert args[-1] == os.environ["CLAW_TEST_ROBOTD_COMMIT"] + "^{commit}", args
+        print("0" * 40 if mode == "wrong-commit" else os.environ["CLAW_TEST_ROBOTD_COMMIT"])
+    elif args[-1].endswith("^{tree}"):
+        assert args[-1] == os.environ["CLAW_TEST_ROBOTD_COMMIT"] + "^{tree}", args
+        print("0" * 40 if mode == "wrong-tree" else os.environ["CLAW_TEST_ROBOTD_TREE"])
+    else:
+        raise SystemExit(91)
+elif args[0] == "archive":
+    assert args[-1] == os.environ["CLAW_TEST_ROBOTD_COMMIT"], args
+    archive = Path(args[args.index("--output") + 1])
+    with tarfile.open(archive, "w") as stream:
+        files = {"Cargo.toml": b'[workspace]\\nmembers = ["robotd"]\\n',
+                 "Cargo.lock": os.environ["CLAW_TEST_ROBOTD_LOCK"].encode(),
+                 "robotd/Cargo.toml": b'[package]\\nname = "robotd"\\nversion = "0.0.0"\\n',
+                 "robotd/src/main.rs": b'fn main() {}\\n'}
+        for name, body in files.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(body)
+            stream.addfile(entry, io.BytesIO(body))
+    Path(os.environ["CLAW_TEST_ROBOTD_ARCHIVE_HASH"]).write_text(hashlib.sha256(archive.read_bytes()).hexdigest())
+elif args[0] == "apply":
+    assert args[-1].endswith("robotd-agent.patch"), args
+    if os.environ.get("CLAW_TEST_ROBOTD_REAL_GIT"):
+        subprocess.run([os.environ["CLAW_TEST_ROBOTD_REAL_GIT"], *args], check=True)
+    if "--check" not in args:
+        Path("agent-patch-applied").write_text("once")
+        if mode == "patch-lock-change":
+            with open("Cargo.lock", "ab") as stream:
+                stream.write(b"changed by patch\\n")
+else:
+    raise SystemExit(92)
+''')
+        self.executable(self.bin / "cargo", python + '''import json
+import os
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["CLAW_TEST_ROBOTD_CARGO_CALLS"], "a") as stream:
+    stream.write(json.dumps(args) + "\\n")
+if args == ["--version"]:
+    print("cargo 1.99.1 fixture")
+    raise SystemExit(0)
+environment = {key: value for key, value in os.environ.items()
+               if key.startswith(("CARGO_TARGET_", "CC_", "AR_")) or key in
+               ("RUSTUP_TOOLCHAIN", "CARGO_NET_OFFLINE", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
+capture = {"arguments": args, "cwd": str(Path.cwd()), "environment": environment,
+           "patchApplied": Path("agent-patch-applied").is_file(),
+           "sourceMain": Path("robotd/src/main.rs").read_text(),
+           "workingTreeUsed": Path("working-tree-only").exists()}
+Path(os.environ["CLAW_TEST_ROBOTD_CAPTURE"]).write_text(json.dumps(capture))
+mode = os.environ.get("CLAW_TEST_ROBOTD_MODE", "")
+if mode == "cargo-failure":
+    raise SystemExit(37)
+target = args[args.index("--target") + 1]
+artifact = Path(os.environ["CARGO_TARGET_DIR"]) / target / "release/robotd"
+artifact.parent.mkdir(parents=True, exist_ok=True)
+machine = 0xB7 if target.startswith("aarch64-") else 0x3E
+artifact.write_bytes(b"\\x7fELF" + bytes([2, 1, 1]) + b"\\0" * 11 + machine.to_bytes(2, "little") + b"\\0" * 44)
+if mode == "cargo-lock-change":
+    with open("Cargo.lock", "ab") as stream:
+        stream.write(b"changed by cargo\\n")
+''')
+        self.executable(self.bin / "rustc", "#!/bin/sh\nprintf 'rustc 1.99.1 fixture\\n'\n")
+        self.executable(self.bin / "readelf", python + '''import os
+import sys
+
+mode = os.environ.get("CLAW_TEST_ROBOTD_MODE", "")
+if sys.argv[1] == "-h":
+    machine = "AArch64" if os.environ["CLAW_TEST_ROBOTD_TARGET"].startswith("aarch64-") and mode != "wrong-machine" else "Advanced Micro Devices X86-64"
+    print("  Machine: " + machine)
+elif sys.argv[1] == "-d":
+    print("  (NEEDED) Shared library: [libgcc_s.so.1]")
+    print("  (NEEDED) Shared library: [libc.so.6]")
+    if mode != "missing-runpath":
+        print("  (RUNPATH) Library runpath: [$ORIGIN/../lib/claw]")
+elif sys.argv[1] == "--version-info":
+    print("  Name: GLIBC_2.17  Flags: none")
+    print("  Name: GLIBC_2.32  Flags: none" if mode == "high-glibc" else "  Name: GLIBC_2.30  Flags: none")
+else:
+    raise SystemExit(93)
+''')
+
+    def invoke(self, name, target="aarch64-unknown-linux-gnu", mode="", encoded=False):
+        for path in (self.capture, self.cargo_calls, self.git_calls, self.archive_hash):
+            path.unlink(missing_ok=True)
+        environment = self.environment.copy()
+        environment.update(CLAW_TEST_ROBOTD_TARGET=target, CLAW_TEST_ROBOTD_MODE=mode)
+        if encoded:
+            environment["CARGO_ENCODED_RUSTFLAGS"] = "-C\x1fdebuginfo=1"
+        output = self.root / name
+        result = subprocess.run([sys.executable, "-B", str(self.script), "--source", str(self.source),
+                                 "--out", str(output), "--target", target], env=environment,
+                                capture_output=True, text=True, timeout=10)
+        return result, output
+
+    def test_pinned_archive_and_private_runpath_for_both_targets(self):
+        for target, encoded in (("aarch64-unknown-linux-gnu", False),
+                                ("x86_64-unknown-linux-gnu", False),
+                                ("aarch64-unknown-linux-gnu", True)):
+            with self.subTest(target=target, encoded=encoded):
+                previous_cwd = None
+                for repeat in range(2):
+                    result, output = self.invoke(f"out-{target}-{encoded}-{repeat}", target, encoded=encoded)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    capture = json.loads(self.capture.read_text())
+                    expected = ["rustc", "--locked", "--offline", "--release", "-p", "robotd",
+                                "--bin", "robotd", "--target", target, "--", "-C",
+                                "link-arg=-Wl,-rpath,$ORIGIN/../lib/claw"]
+                    self.assertEqual(capture["arguments"], expected)
+                    self.assertTrue(capture["patchApplied"])
+                    self.assertFalse(capture["workingTreeUsed"])
+                    self.assertNotEqual(Path(capture["cwd"]), self.source)
+                    self.assertFalse(Path(capture["cwd"]).exists(), "private snapshot leaked")
+                    if previous_cwd is not None:
+                        self.assertEqual(capture["cwd"], previous_cwd)
+                    previous_cwd = capture["cwd"]
+                    environment = capture["environment"]
+                    for variable in ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "CC_x86_64_unknown_linux_gnu"):
+                        self.assertEqual(environment[variable], self.environment["MICRODUCK_X86_64_CC"])
+                    self.assertEqual(environment["AR_x86_64_unknown_linux_gnu"], self.environment["MICRODUCK_X86_64_AR"])
+                    self.assertEqual(environment["CARGO_TARGET_DIR"], self.environment["CARGO_TARGET_DIR"])
+                    self.assertEqual(environment["RUSTUP_TOOLCHAIN"], "1.99.1")
+                    self.assertEqual(environment["CARGO_NET_OFFLINE"], "true")
+                    if target.startswith("aarch64-"):
+                        for variable in ("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "CC_aarch64_unknown_linux_gnu"):
+                            self.assertEqual(environment[variable], str(self.bin / "fsq-deploy-aarch64-cc"))
+                        self.assertEqual(environment["AR_aarch64_unknown_linux_gnu"], str(self.bin / "fsq-deploy-aarch64-ar"))
+                        if encoded:
+                            self.assertEqual(environment["CARGO_ENCODED_RUSTFLAGS"],
+                                             "-C\x1fdebuginfo=1\x1f--sysroot\x1f" + str(self.sysroot))
+                            self.assertEqual(environment["RUSTFLAGS"], self.environment["RUSTFLAGS"])
+                        else:
+                            self.assertEqual(environment["RUSTFLAGS"],
+                                             self.environment["RUSTFLAGS"] + " --sysroot=" + str(self.sysroot))
+                    else:
+                        self.assertEqual(environment["RUSTFLAGS"], self.environment["RUSTFLAGS"])
+                    metadata = json.loads((output / "build.json").read_text())
+                    self.assertEqual(metadata["sourceCommit"], self.commit)
+                    self.assertEqual(metadata["sourceTree"], self.tree)
+                    self.assertEqual(metadata["archiveSha256"], self.archive_hash.read_text())
+                    self.assertEqual(metadata["originalCargoLockSha256"], hashlib.sha256(self.lock).hexdigest())
+                    self.assertEqual(metadata["agentPatchSha256"], hashlib.sha256(self.patch.read_bytes()).hexdigest())
+                    self.assertEqual(metadata["target"], target)
+                    self.assertEqual(metadata["profile"], "release")
+                    self.assertEqual(metadata["command"], ["cargo", *expected])
+                    binary = (output / "robotd").read_bytes()
+                    self.assertEqual(metadata["artifact"]["bytes"], len(binary))
+                    self.assertEqual(metadata["artifact"]["sha256"], hashlib.sha256(binary).hexdigest())
+                    self.assertCountEqual(metadata["artifact"]["needed"], ["libgcc_s.so.1", "libc.so.6"])
+                    self.assertEqual(metadata["artifact"]["runpath"], "$ORIGIN/../lib/claw")
+                    self.assertEqual(metadata["artifact"]["highestGlibcRequirement"], "2.30")
+                    calls = [json.loads(line) for line in self.git_calls.read_text().splitlines()]
+                    archive = next(call for call in calls if "archive" in call["arguments"])
+                    self.assertEqual(archive["arguments"][-1], self.commit)
+                    applies = [call for call in calls if "apply" in call["arguments"]]
+                    self.assertEqual(len(applies), 2)
+                    self.assertEqual(sum("--check" not in call["arguments"] for call in applies), 1)
+                    self.assertTrue(all(str(self.patch) == call["arguments"][-1] for call in applies))
+                    self.assertEqual((self.source / "Cargo.lock").read_bytes(), b"working-tree lock must not be used\n")
+                    self.assertEqual(self.poison.read_text(), "do not archive the working tree\n")
+                workspace = Path(previous_cwd)
+                self.assertTrue(workspace.is_relative_to(self.root / "temporary"))
+                workspace.mkdir(parents=True)
+                sentinel = workspace / "existing-owner"
+                sentinel.write_text("preserve existing workspace")
+                try:
+                    result, output = self.invoke(f"busy-{target}-{encoded}", target, encoded=encoded)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertFalse(self.capture.exists(), "cargo ran in an occupied workspace")
+                    self.assertEqual(sentinel.read_text(), "preserve existing workspace")
+                    self.assertFalse((output / "build.json").exists())
+                finally:
+                    sentinel.unlink()
+                    current = workspace
+                    while current != self.root / "temporary":
+                        current.rmdir()
+                        current = current.parent
+
+    def test_wrong_source_and_patch_lock_changes_reject_before_cargo(self):
+        for mode in ("wrong-commit", "wrong-tree", "patch-lock-change"):
+            with self.subTest(mode=mode):
+                result, output = self.invoke("out-" + mode, mode=mode)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(self.cargo_calls.exists(), "cargo ran before source/lock validation")
+                self.assertFalse((output / "build.json").exists())
+                self.assertFalse((output / "robotd").exists())
+                self.assertEqual(self.poison.read_text(), "do not archive the working tree\n")
+        for location in ("output", "target"):
+            with self.subTest(source_location=location):
+                overrides = {"CARGO_TARGET_DIR": str(self.source / "target")} if location == "target" else {}
+                with mock.patch.dict(self.environment, overrides):
+                    name = "source/refused-output" if location == "output" else "refused-target"
+                    result, output = self.invoke(name)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(self.capture.exists(), "cargo wrote inside the source repository")
+                self.assertFalse((self.source / "refused-output").exists())
+                self.assertFalse((self.source / "target").exists())
+        with mock.patch.dict(self.environment, {"TMPDIR": str(self.source)}):
+            result, output = self.invoke("refused-source-workspace")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.capture.exists(), "cargo used a workspace inside the source repository")
+        self.assertCountEqual([path.name for path in self.source.iterdir()],
+                              [".git", "Cargo.lock", "working-tree-only"])
+        for target_dir in ("relative-target", ""):
+            with self.subTest(invalid_target_dir=target_dir):
+                with mock.patch.dict(self.environment, {"CARGO_TARGET_DIR": target_dir}):
+                    result, output = self.invoke("refused-target-dir")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(self.capture.exists(), "cargo accepted an unconfigured absolute target")
+        occupied_output = self.root / "occupied-output"
+        occupied_output.mkdir()
+        sentinel = occupied_output / "existing-output"
+        sentinel.write_text("preserve original output")
+        result, output = self.invoke("occupied-output")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sentinel.read_text(), "preserve original output")
+        self.assertFalse(self.capture.exists(), "cargo ran before nonempty output was rejected")
+        self.assertFalse((output / "build.json").exists())
+
+    def test_cargo_failure_and_lock_changes_do_not_publish_outputs(self):
+        for mode, expected_code in (("cargo-failure", 37), ("cargo-lock-change", 1),
+                                    ("wrong-machine", 1), ("missing-runpath", 1), ("high-glibc", 1)):
+            with self.subTest(mode=mode):
+                result, output = self.invoke("out-" + mode, mode=mode)
+                self.assertEqual(result.returncode, expected_code, result.stdout + result.stderr)
+                self.assertTrue(self.capture.exists(), "fixture did not reach the cargo leaf")
+                self.assertFalse((output / "build.json").exists())
+                self.assertFalse((output / "robotd").exists())
+                self.assertFalse(Path(json.loads(self.capture.read_text())["cwd"]).exists())
+
+    def test_agent_patch_changes_snapshot_inside_an_outer_git_repository(self):
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git, "real Git is required for archive patch isolation")
+        subprocess.run([real_git, "init", "-q", str(self.root)], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        copied_root = self.root / "builder-copy"
+        (copied_root / "scripts").mkdir(parents=True)
+        copied_script = copied_root / "scripts/build-microduck-robotd.py"
+        copied_script.write_bytes(self.script.read_bytes())
+        patch = copied_root / "integrations/microduck/robotd-agent.patch"
+        patch.parent.mkdir(parents=True)
+        patch.write_text("diff --git a/robotd/src/main.rs b/robotd/src/main.rs\n"
+                         "--- a/robotd/src/main.rs\n+++ b/robotd/src/main.rs\n"
+                         "@@ -1 +1 @@\n-fn main() {}\n+fn main() { /* applied */ }\n")
+        self.script = copied_script
+        with mock.patch.dict(self.environment, {"CLAW_TEST_ROBOTD_REAL_GIT": real_git}):
+            result, output = self.invoke("outer-repository-output")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(self.capture.read_text())["sourceMain"],
+                         "fn main() { /* applied */ }\n")
+        self.assertTrue((output / "build.json").is_file())
+
+
 class NativeVerificationCacheContracts(unittest.TestCase):
     def setUp(self):
         module_path = Path(__file__).resolve().parents[2] / "scripts/verification-cache.py"
@@ -351,6 +673,6 @@ if __name__ == "__main__":
     if not sys.platform.startswith("linux"):
         raise SystemExit("Microduck build cache contracts require Linux")
     suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case)
-                               for case in (BuildCacheContracts, NativeVerificationCacheContracts))
+                               for case in (BuildCacheContracts, RobotdBuildContracts, NativeVerificationCacheContracts))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() and result.testsRun > 0 and not result.skipped else 1)

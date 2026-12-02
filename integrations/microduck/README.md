@@ -30,6 +30,24 @@ Agent socket 是每行一个 JSON-RPC 2.0 对象；请求 id 为非负整数，�
 
 写入领取与人工停止通过同一个原子状态确定先后。已经领取的 FakeIo 写入可以在停止被接受后完成并保留原动作的 `Applied`；交接完成后不会再提交旧周期。若同步 I/O 挂起，`pending` 会保持为真，不能承诺交接延迟、物理静止或停止距离。原有平滑和控制器历史保持上游语义。该补丁需独立审查、控制环性能评估、设备 ACL 验证和匹配设备、固件及校准的 HIL 才可考虑移除 `--fake` 限制。
 
+## 固定来源的离线发布构建
+
+在统一验证镜像的 Linux 环境中，从仓库根调用构建入口。`--source` 指向已经包含上述固定提交的本地 Git 仓库；脚本归档该提交，不读取或修改 checkout 的工作树。`--out` 必须不存在或为空，且输出和共享 target 都须在该源码仓库之外。
+
+```sh
+export CARGO_TARGET_DIR=/target
+export MICRODUCK_AARCH64_SDK=/opt/fsq-deploy-sdk
+export MICRODUCK_AARCH64_RUST_SYSROOT=/opt/fsq-deploy-rust
+python3 -B scripts/build-microduck-robotd.py \
+  --source /path/to/microduck \
+  --out /path/to/new-robotd-output \
+  --target aarch64-unknown-linux-gnu
+```
+
+另一目标是 `x86_64-unknown-linux-gnu`。脚本复用镜像中的 `fsq-deploy-*` 编译器，只应用本目录的 `robotd-agent.patch`，保留上游原始锁文件和 `release` 配置，通过 `cargo rustc --locked --offline` 构建叶二进制；不应用计时补丁，也不启动 robotd。临时源码路径由固定提交和补丁摘要确定，同一路径已占用时明确拒绝，结束时只清理本次创建的副本。
+
+构建、原锁和 ELF 检查全部通过后才输出 `robotd` 与 `build.json`，后者记录来源、归档、锁、补丁、命令、工具版本和产物身份。检查要求目标架构正确、RUNPATH 为字面量 `$ORIGIN/../lib/claw`、最高 GLIBC 需求不超过 2.31。离线依赖缺失或缓存预算不足仍须单独解决，不能用历史二进制替代本次产物；交叉构建也不证明原生 loader、设备时序或 HIL 通过。
+
 ## 离线计时诊断
 
 `robotd-timing.patch` 只用于诊断构建，须在本目录的接管补丁之后应用，并使用独立的 `CARGO_TARGET_DIR`。普通二进制不包含探针。诊断版设置 `MICRODUCK_TIMING=1` 后只允许 `--fake`；控制循环最多预分配 4096 条样本，累计统计和采样记录分别做大小检查，导出时报告缓冲、探针和导出预算的大小。此前 x86 构建的每条记录为 104 字节；实际大小以当前诊断构建的输出为准。记录写满后，累计计数和最大值仍继续更新；分位数只反映已保存的完整样本。
