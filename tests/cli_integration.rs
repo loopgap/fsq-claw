@@ -43,6 +43,296 @@ fn claw_output(args: &[&str]) -> Output {
     result.expect("execute claw command")
 }
 
+#[cfg(target_os = "linux")]
+fn probe_fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    for directory in ["home", "config", "temp", "project"] {
+        std::fs::create_dir_all(root.path().join(directory)).unwrap();
+    }
+    root
+}
+
+#[cfg(target_os = "linux")]
+fn probe_tree(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+    fn visit(
+        root: &std::path::Path,
+        directory: &std::path::Path,
+        files: &mut std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>,
+    ) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let is_directory = path.is_dir();
+            files.insert(
+                path.strip_prefix(root).unwrap().to_path_buf(),
+                if is_directory {
+                    None
+                } else {
+                    Some(std::fs::read(&path).unwrap())
+                },
+            );
+            if is_directory {
+                visit(root, &path, files);
+            }
+        }
+    }
+    let mut files = std::collections::BTreeMap::new();
+    visit(root, root, &mut files);
+    files
+}
+
+#[cfg(target_os = "linux")]
+fn probe_output(
+    root: &std::path::Path,
+    cwd: &std::path::Path,
+    args: &[&str],
+    environment: &[(&str, &std::path::Path)],
+) -> Output {
+    let before = probe_tree(root);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_claw"));
+    command
+        .current_dir(cwd)
+        .env("HOME", root.join("home"))
+        .env("USERPROFILE", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("APPDATA", root.join("config"))
+        .env("LOCALAPPDATA", root.join("config"))
+        .env("TMPDIR", root.join("temp"))
+        .env("TEMP", root.join("temp"))
+        .env("TMP", root.join("temp"))
+        .env("RUST_LOG", "warn");
+    for name in [
+        "CLAW_DATA_ROOT",
+        "CLAW_MEMORY_DB",
+        "CLAW_GRAPH_DB",
+        "CLAW_PROBE_MAX_DB_BYTES",
+        "CLAW_PROBE_WAL_PER_DB_SOFT_BYTES",
+        "CLAW_PROBE_MAX_WAL_BYTES",
+        "CLAW_PROBE_WAL_COMBINED_SOFT_BYTES",
+        "CLAW_PROBE_WAL_COMBINED_HARD_BYTES",
+        "CLAW_PROBE_LEDGER_MAX_RESERVED_BYTES",
+    ] {
+        command.env_remove(name);
+    }
+    for (name, path) in environment {
+        command.env(name, path);
+    }
+    let mut child = CliChild(
+        command
+            .args(["probe", "--json"])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let output = bounded_cli_output(&mut child);
+    assert_eq!(
+        probe_tree(root),
+        before,
+        "probe changed files or directories"
+    );
+    output
+}
+
+#[cfg(target_os = "linux")]
+fn probe_layout(memory_db: &std::path::Path, graph_root: &std::path::Path, sizes: (usize, usize)) {
+    std::fs::create_dir_all(memory_db.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(graph_root).unwrap();
+    std::fs::write(memory_db, vec![b'm'; sizes.0]).unwrap();
+    std::fs::write(graph_root.join("graph-checkpoints.db"), vec![b'g'; sizes.1]).unwrap();
+    std::fs::write(
+        graph_root.join(".claw-storage-ledger.json"),
+        r#"{"version":3,"reservations":{},"request_tails":{},"pending_main_growth":{}}"#,
+    )
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn assert_probe_sizes(output: &Output, sizes: (usize, usize)) {
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let results: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["probe"], "storage_ledger");
+    assert_eq!(results[1]["probe"], "wal_db_sizes");
+    for result in &results {
+        assert_eq!(result.as_object().unwrap().len(), 4);
+        assert_eq!(result["status"], "pass");
+    }
+    let value = results[1]["value"].as_str().unwrap();
+    assert!(
+        value.contains(&format!(" memory.db={}B", sizes.0)),
+        "{value}"
+    );
+    assert!(
+        value.contains(&format!(" graph-checkpoints.db={}B", sizes.1)),
+        "{value}"
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn probe_uses_default_runtime_storage_layout_read_only() {
+    let root = probe_fixture();
+    let cwd = root.path().join("project");
+    probe_layout(&cwd.join("memory.db"), &cwd.join("memory"), (11, 17));
+    std::fs::write(cwd.join("memory/memory.db"), [b'x'; 31]).unwrap();
+    assert_probe_sizes(&probe_output(root.path(), &cwd, &[], &[]), (11, 17));
+    assert_probe_sizes(
+        &probe_output(
+            root.path(),
+            &cwd,
+            &[],
+            &[("CLAW_DATA_ROOT", std::path::Path::new(""))],
+        ),
+        (11, 17),
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn probe_uses_layered_absolute_storage_paths_read_only() {
+    let root = probe_fixture();
+    let cwd = root.path().join("project");
+    let shared = root.path().join("shared-data");
+    let memory_db = shared.join("long-term.sqlite3");
+    probe_layout(&memory_db, &shared, (19, 23));
+    std::fs::create_dir_all(root.path().join("config/claw")).unwrap();
+    std::fs::write(
+        root.path().join("config/claw/config.toml"),
+        format!("[memory]\npath = {memory_db:?}\n"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(cwd.join(".claw")).unwrap();
+    std::fs::write(
+        cwd.join(".claw/config.toml"),
+        format!("[workspace]\nmemory_dir = {shared:?}\n"),
+    )
+    .unwrap();
+    assert_probe_sizes(&probe_output(root.path(), &cwd, &[], &[]), (19, 23));
+    let overrides = root.path().join("overrides");
+    let override_memory = overrides.join("memory.db");
+    probe_layout(&override_memory, &overrides, (53, 59));
+    std::fs::remove_file(overrides.join(".claw-storage-ledger.json")).unwrap();
+    let override_graph = overrides.join("graph-checkpoints.db");
+    assert_probe_sizes(
+        &probe_output(
+            root.path(),
+            &cwd,
+            &[],
+            &[
+                ("CLAW_MEMORY_DB", &override_memory),
+                ("CLAW_GRAPH_DB", &override_graph),
+            ],
+        ),
+        (53, 59),
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn probe_preserves_explicit_roots_and_database_overrides_read_only() {
+    let root = probe_fixture();
+    let cwd = root.path().join("project");
+    std::fs::write(cwd.join("config.toml"), "[broken").unwrap();
+    let environment_root = root.path().join("environment-root");
+    let cli_root = root.path().join("cli-root");
+    let override_root = root.path().join("database-overrides");
+    probe_layout(
+        &environment_root.join("memory.db"),
+        &environment_root,
+        (29, 31),
+    );
+    probe_layout(&cli_root.join("memory.db"), &cli_root, (37, 41));
+    let memory_db = override_root.join("memory.db");
+    probe_layout(&memory_db, &override_root, (43, 47));
+    std::fs::remove_file(override_root.join(".claw-storage-ledger.json")).unwrap();
+    let graph_db = override_root.join("graph-checkpoints.db");
+    let environment = [("CLAW_DATA_ROOT", environment_root.as_path())];
+    assert_probe_sizes(
+        &probe_output(root.path(), &cwd, &[], &environment),
+        (29, 31),
+    );
+    let args = ["--data-root", cli_root.to_str().unwrap()];
+    assert_probe_sizes(
+        &probe_output(root.path(), &cwd, &args, &environment),
+        (37, 41),
+    );
+    for (overrides, sizes) in [
+        (vec![("CLAW_MEMORY_DB", memory_db.as_path())], (43, 41)),
+        (vec![("CLAW_GRAPH_DB", graph_db.as_path())], (37, 47)),
+        (
+            vec![
+                ("CLAW_MEMORY_DB", memory_db.as_path()),
+                ("CLAW_GRAPH_DB", graph_db.as_path()),
+            ],
+            (43, 47),
+        ),
+    ] {
+        assert_probe_sizes(&probe_output(root.path(), &cwd, &args, &overrides), sizes);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn probe_reports_missing_configured_storage_and_rejects_bad_config_read_only() {
+    let root = probe_fixture();
+    let cwd = root.path().join("project");
+    let config_path = cwd.join("config.toml");
+    std::fs::write(
+        &config_path,
+        "[memory]\npath = 'absent-memory.db'\n[workspace]\nmemory_dir = 'absent-graph'\n",
+    )
+    .unwrap();
+    let output = probe_output(root.path(), &cwd, &["--only", "wal_db_sizes"], &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], "unavailable");
+    let value = result["value"].as_str().unwrap();
+    assert!(value.contains("absent-memory.db"), "{value}");
+    assert!(value.contains("absent-graph"), "{value}");
+    probe_layout(
+        &cwd.join("absent-memory.db"),
+        &cwd.join("absent-graph"),
+        (61, 67),
+    );
+    assert_probe_sizes(&probe_output(root.path(), &cwd, &[], &[]), (61, 67));
+    std::fs::write(&config_path, "[broken").unwrap();
+    let output = probe_output(root.path(), &cwd, &["--only", "wal_db_sizes"], &[]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("config.toml"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn probe_uses_verified_config_preimage_with_clean_ndjson_read_only() {
+    let root = probe_fixture();
+    let cwd = root.path().join("project");
+    let graph_root = root.path().join("recovered-data");
+    let mut config = claw_config::Config::default();
+    config.memory.path = graph_root.join("long-term.sqlite3");
+    config.workspace.memory_dir = graph_root.clone();
+    probe_layout(&config.memory.path, &graph_root, (71, 73));
+    let config_path = cwd.join("config.toml");
+    config.save(&config_path).unwrap();
+    config.save(&config_path).unwrap();
+    std::fs::write(&config_path, "[broken").unwrap();
+    let output = probe_output(root.path(), &cwd, &[], &[]);
+    assert_probe_sizes(&output, (71, 73));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("using verified preimage"));
+}
+
 /// 测试 --help 输出是否正确
 #[test]
 fn test_claw_help() {

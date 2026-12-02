@@ -515,8 +515,17 @@ fn run_file_probes(
             std::process::exit(64);
         }
     };
+    let explicit_root =
+        data_root.is_some() || std::env::var("CLAW_DATA_ROOT").is_ok_and(|value| !value.is_empty());
     if let Some(root) = data_root {
         defaults.data_root = root;
+    }
+    if !explicit_root {
+        let config = load_config()?;
+        defaults.data_root = config.workspace.memory_dir;
+        if defaults.memory_db.is_none() {
+            defaults.memory_db = Some(config.memory.path);
+        }
     }
     let ledger_path = defaults.derived_ledger_path();
     let memory_db = defaults.derived_memory_db();

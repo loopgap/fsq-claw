@@ -125,7 +125,7 @@ pub(crate) enum Commands {
         /// 只跑一个探测点。
         #[arg(long)]
         only: Option<String>,
-        /// 数据根目录（缺省 memory；相对当前目录）。
+        /// 数据根目录（未指定时按标准配置解析；相对当前目录）。
         #[arg(long)]
         data_root: Option<std::path::PathBuf>,
     },

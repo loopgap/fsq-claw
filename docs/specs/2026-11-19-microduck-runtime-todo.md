@@ -278,6 +278,12 @@ U1–U16 是既有清单的测试缺口映射，以下不另设完成勾选。�
 
 实际推进顺序：先收齐 D1、D15/D16 的同源回归及现有 U1 矩阵归档，依据新 stdout/stderr 原件补齐 D19 的精确命令与输入绑定、D18 的默认环境回执，以及安装根 verifier 的输入和退出回执；同时补 U7/U10/U11 的软件契约，将 D17 纳入 HTTP 既有契约补测，再按 U2/U3/U4 的现场条件执行。U5/U6 的硬件窗口、U12 的真实 provider、U13 的原生桌面及 U14 后续范围各自保留责任与前置条件。完整 required 门、当前 5 MiB/容量限制、干净树与同 HEAD 证据仍由原清单管理，整体保持 `UNVERIFIED`。
 
+2026-12-02 robotd 续建与 loader 后验：先前权限阻塞之后，r4 已真实执行；Cargo release 成功，临时 wrapper 因错误地将 Windows CRLF 归档锁哈希固定用于 Linux LF 输入而退出1，外层退出2，原失败收据保持。固定 Linux 环境只读核验持久 robotd 为10,029,456 B、AArch64、字面 RUNPATH `$ORIGIN/../lib/claw`、最高 GLIBC2.30，SHA 与原成功构建日志一致；原 build.json 未挂出而丢失，只登记为恢复检查，不伪造原元数据。新 robotd 搭配已有 gateway、历史 claw/SQLite 的混合包中，严格打包、复验与 QEMU 均通过，实际加载包内 libgcc；仅等长修改 robotd 副本 RUNPATH 后，打包与复验均退出1，QEMU仍可借 SDK 库回退启动。全 manifest、原失败链及独审见[本轮交付](../../.sisyphus/evidence/mainline-20261130-session/delivery-r5/delivery.md)。该结果不关闭完整同源包、原生 ABI/loader、正式体积或 HIL。
+
+2026-12-02 板端 D8 的直接 CLI 路径修复：未显式指定数据根时，`claw probe` 复用现有只读分层配置加载器，分别解析记忆数据库和图库/ledger 根；显式 CLI 根、环境根与逐库覆盖优先级保持。两种日志 feature 分支均将诊断写入 stderr，保留有效配置前像回退警告并保护 NDJSON stdout。历史钉值 ARM ELF 的默认分裂布局反例在 QEMU 下复现；当前冻结源码离线编译退出0，新增五项 Linux exact 回归各1 passed、零失败/忽略，覆盖分层配置、相对路径、显式覆盖、缺文件、坏配置及有效前像，查询前后夹具目录与原字节保持。全库 fmt、默认 CLI 与 linux-embedded CLI 严格 Clippy 均退出0；两种行为/平台证据不互换，Windows、板端重验与完整 required 门仍开放。
+
+本轮 probe 构建另立一次256 MiB临时局部额度，正式8 GiB与CI/required门未改。五项行为回归通过后，首次后验仍因缓存超额78,905,824 B失败，该收据不改判。经独审另立单叶生成缓存维护，精确退休本轮 Cargo 输出登记的102,320,272 B Rust静态归档；其余70,492文件元数据摘要及17项保护内容保持，不重放先前148 MB批准、不删除运行数据。后续静态检查在正式门限内通过，最终联合缓存8,589,148,244 B，仅余786,348 B；不继续追加编译。源码/锁输入可重建功能性产物，不承诺位级相同；本轮临时CLI可执行缓存已退休，重跑黑盒测试前须重新生成匹配产品。原暂存删除、deploy/与双锁保持，整体继续UNVERIFIED。
+
 ### 依赖、当前候选与统一执行清单
 
 此处是当前唯一推进清单；[设计第11节](2026-11-22-microduck-integrated-design.md#11-剩余实施批次与严谨-todo)给出每项接口、故障与退出条件，[第12节](2026-11-22-microduck-integrated-design.md#12-部署后的升级回退与迭代)给出升级/回退。后续日期条目保留历史，未勾选不等于当前源码全部缺失。状态分为已实现待验、候选待批、待实现、证据缺口、外部验收及明确暂缓；不增加第二张完成表。

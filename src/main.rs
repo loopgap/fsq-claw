@@ -76,13 +76,16 @@ fn init_tracing() {
     #[cfg(feature = "log-env-filter")]
     {
         tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
             .with_env_filter(EnvFilter::from_default_env())
             .init();
     }
 
     #[cfg(not(feature = "log-env-filter"))]
     {
-        tracing_subscriber::fmt().init();
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .init();
     }
 }
 
