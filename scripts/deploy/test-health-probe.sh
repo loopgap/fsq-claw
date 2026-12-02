@@ -22,9 +22,9 @@
 #
 # 运行方式：bash scripts/deploy/test-health-probe.sh（宿主 Git Bash 或 Linux）。
 # 另覆盖委托探针回归：S5b（version=3 通过）、P1/P2/P3（stderr 横幅不混入 NDJSON、
-# binary_alive 只取 stdout 版本值、空输出补一行）。
+# binary_alive 只取 stdout 版本值、空输出补一行），以及文件探针的路径 argv/env 透传。
 #
-# 依赖：bash、coreutils（mktemp/truncate/wc/grep）、python3（agent_socket_observe/
+# 依赖：bash、coreutils（mktemp/truncate/wc/grep/cmp）、python3（agent_socket_observe/
 # log_tail 需要）、同目录 health-probe.sh。storage_ledger/wal_db_sizes 已委托
 # claw probe，不再需要 python3。
 # 夹具：在 <仓库根>/.tmp/test-health-probe.XXXXXXXX 下生成合成台账与稀疏 WAL
@@ -238,6 +238,85 @@ probe_stdout_once "$P3" storage_ledger CLAW_PROBE_BIN="$FIXTURE_ROOT/fake-empty-
 assert_rc "P3 假探针空输出判不可用" 2
 assert_json_probe "P3 输出是单行不可用 NDJSON" storage_ledger unavailable
 assert_contains "P3 空输出仍补一行探测结果" '"probe":"storage_ledger"'
+
+# ============================================================================
+# 一c、路径委托：只验证 argv/env 原样传递，不代替真实 claw 的配置读取验收
+# ============================================================================
+cat > "$FIXTURE_ROOT/fake-forwarding-probe" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\0' "$@" > "$CLAW_PROBE_CAPTURE/argv"
+printf '%s\0' "${CLAW_DATA_ROOT+x}" "${CLAW_DATA_ROOT-}" \
+    "${CLAW_MEMORY_DB+x}" "${CLAW_MEMORY_DB-}" \
+    "${CLAW_GRAPH_DB+x}" "${CLAW_GRAPH_DB-}" > "$CLAW_PROBE_CAPTURE/environment"
+json=0
+probe=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --json) json=1 ;;
+        --only) probe="$2"; shift ;;
+    esac
+    shift
+done
+if [ "$json" -eq 1 ]; then
+    printf '{"probe":"%s","status":"pass","value":"forwarding-fixture","expected":"fake"}\n' "$probe"
+else
+    printf 'PASS %s: forwarding-fixture（期望: fake）\n' "$probe"
+fi
+FAKE
+chmod 0755 "$FIXTURE_ROOT/fake-forwarding-probe"
+
+for forwarding_case in unset empty environment cli-over-environment databases cli-without-environment cli-empty cli-spaces; do
+    for forwarding_probe in storage_ledger wal_db_sizes; do
+        for forwarding_mode in json human; do
+            capture="$FIXTURE_ROOT/forwarding-$forwarding_case-$forwarding_probe-$forwarding_mode"
+            mkdir "$capture"
+            mode_args=()
+            root_args=()
+            root_set="" root_value="" memory_set="" memory_value="" graph_set="" graph_value=""
+            case "$forwarding_case" in
+                empty) root_set=x ;;
+                environment | cli-over-environment)
+                    root_set=x; root_value="$FIXTURE_ROOT/environment data root" ;;
+                databases)
+                    memory_set=x; memory_value="$FIXTURE_ROOT/database overrides/long term.db"
+                    graph_set=x; graph_value="$FIXTURE_ROOT/database overrides/graph state.db" ;;
+            esac
+            case "$forwarding_case" in
+                cli-over-environment | cli-without-environment)
+                    root_args=(--data-root "$FIXTURE_ROOT/CLI data root") ;;
+                cli-empty) root_args=(--data-root "") ;;
+                cli-spaces) root_args=(--data-root "   ") ;;
+            esac
+            [ "$forwarding_mode" = json ] && mode_args=(--json)
+            printf '%s\0' probe "${mode_args[@]+"${mode_args[@]}"}" --only "$forwarding_probe" \
+                "${root_args[@]+"${root_args[@]}"}" > "$capture/expected-argv"
+            printf '%s\0' "$root_set" "$root_value" "$memory_set" "$memory_value" \
+                "$graph_set" "$graph_value" > "$capture/expected-environment"
+            OUT="$(
+                unset CLAW_DATA_ROOT CLAW_MEMORY_DB CLAW_GRAPH_DB
+                [ "$root_set" = x ] && export CLAW_DATA_ROOT="$root_value"
+                [ "$memory_set" = x ] && export CLAW_MEMORY_DB="$memory_value"
+                [ "$graph_set" = x ] && export CLAW_GRAPH_DB="$graph_value"
+                export CLAW_PROBE_BIN="$FIXTURE_ROOT/fake-forwarding-probe" CLAW_PROBE_CAPTURE="$capture"
+                bash "$HEALTH_PROBE" "${mode_args[@]+"${mode_args[@]}"}" --only "$forwarding_probe" \
+                    "${root_args[@]+"${root_args[@]}"}" 2>"$capture/stderr"
+            )"
+            RC=$?
+            if [ "$forwarding_mode" = json ]; then
+                expected_output="{\"probe\":\"$forwarding_probe\",\"status\":\"pass\",\"value\":\"forwarding-fixture\",\"expected\":\"fake\"}"
+            else
+                expected_output="PASS $forwarding_probe: forwarding-fixture（期望: fake）"
+            fi
+            if [ "$RC" -eq 0 ] && [ "$OUT" = "$expected_output" ] \
+                && cmp -s "$capture/argv" "$capture/expected-argv" \
+                && cmp -s "$capture/environment" "$capture/expected-environment"; then
+                pass "路径委托 $forwarding_case $forwarding_probe $forwarding_mode 保留argv/env"
+            else
+                fail "路径委托 $forwarding_case $forwarding_probe $forwarding_mode 保留argv/env"
+            fi
+        done
+    done
+done
 
 # ============================================================================
 # 二、wal_db_sizes 回归（单库软/硬线 + 两库合计软/硬线，缺省阈值）

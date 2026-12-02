@@ -39,9 +39,11 @@
 #   4. 仓库工作树 target/debug/claw（仅开发宿主存在）
 #
 # 阈值环境变量（CLAW_PROBE_*）与 CLAW_DATA_ROOT 原样透传给 claw probe（环境继承）；
-#   CLAW_MEMORY_DB / CLAW_GRAPH_DB 亦经环境继承，派生规则同旧版（显式变量优先于
-#   <数据根>/memory.db 与 graph-checkpoints.db）。Windows Git Bash 宿主上这两个
-#   变量若给 POSIX 形式路径，原生 claw 可执行文件无法解析（MSYS 只转换命令行
+#   只有显式 --data-root 才追加同名旗标；无显式根时由 claw probe 读取标准分层配置。
+#   CLAW_MEMORY_DB / CLAW_GRAPH_DB 亦经环境继承，优先覆盖各自数据库路径。
+#   log_tail / disk_free 仍用 shell 数据根（未设或为空时缺省 memory），不读取配置。
+#   Windows Git Bash 宿主上这两个数据库环境变量若给 POSIX 形式路径，原生 claw
+#   可执行文件无法解析（MSYS 只转换命令行
 #   参数不转换环境变量）——部署目标 Linux 不受影响；宿主验证走 --data-root 旗标。
 #
 # 覆盖状态（诚实登记）：文件与 TCP 类探测点可在宿主实测；agent_socket_observe
@@ -56,7 +58,7 @@ CLAW_BIN="${CLAW_BIN:-claw}"
 CLAW_GATEWAY_ADDR="${CLAW_GATEWAY_ADDR:-127.0.0.1:8080}"
 # 默认取 robotd 的 agent 通道；/run/robotd.sock 是操作员通道，agent.observe 会返回 -32601。
 CLAW_AGENT_SOCKET="${CLAW_AGENT_SOCKET:-/run/robotd-agent.sock}"
-CLAW_DATA_ROOT="${CLAW_DATA_ROOT:-memory}"
+DATA_ROOT="${CLAW_DATA_ROOT:-memory}"
 CLAW_LOGS_DIR="${CLAW_LOGS_DIR:-}"
 CLAW_PROBE_MIN_FREE_MIB="${CLAW_PROBE_MIN_FREE_MIB:-512}"
 CLAW_PROBE_TCP_TIMEOUT_SECS="${CLAW_PROBE_TCP_TIMEOUT_SECS:-5}"
@@ -64,6 +66,7 @@ CLAW_PROBE_AGENT_TIMEOUT_SECS="${CLAW_PROBE_AGENT_TIMEOUT_SECS:-5}"
 
 JSON_MODE=0
 ONLY_PROBE=""
+PROBE_DATA_ROOT_ARGS=()
 # 脚本自身目录与仓库根：纯 bash 参数展开推导，不调用外部 dirname——受限 PATH
 # 通道（如未经 /etc/profile 初始化的 Git Bash）里 coreutils 不可用，基线版本
 # 的 health-probe.sh 无 dirname 依赖，瘦身版不得新增外部命令依赖。
@@ -108,15 +111,15 @@ while [ $# -gt 0 ]; do
         --claw) [ $# -ge 2 ] && CLAW_BIN="$2" && shift ;;
         --gateway-addr) [ $# -ge 2 ] && CLAW_GATEWAY_ADDR="$2" && shift ;;
         --agent-socket) [ $# -ge 2 ] && CLAW_AGENT_SOCKET="$2" && shift ;;
-        --data-root) [ $# -ge 2 ] && CLAW_DATA_ROOT="$2" && shift ;;
+        --data-root) [ $# -ge 2 ] && DATA_ROOT="$2" && PROBE_DATA_ROOT_ARGS=(--data-root "$2") && shift ;;
         -h | --help) usage; exit 0 ;;
         *) printf '未知参数: %s\n' "$1" >&2; usage >&2; exit 64 ;;
     esac
     shift
 done
 
-# 派生路径（显式环境变量优先于数据根派生；memory/graph 两库路径由 claw probe 同规则派生）
-[ -n "$CLAW_LOGS_DIR" ] || CLAW_LOGS_DIR="$CLAW_DATA_ROOT/logs"
+# shell 探针的日志路径；文件探针的配置与数据库覆盖由 claw probe 解析。
+[ -n "$CLAW_LOGS_DIR" ] || CLAW_LOGS_DIR="$DATA_ROOT/logs"
 
 # ---- 统一出口与 NDJSON 输出 -------------------------------------------------
 RESULT_STATUS="" # pass | threshold | unavailable
@@ -332,10 +335,10 @@ probe_via_claw() { # $1=探测点名（storage_ledger | wal_db_sizes）
     # 转发到父进程 stderr，绝不并入探测值或 NDJSON 流。
     err_file="$(mktemp "${TMPDIR:-/tmp}/claw-probe-stderr.XXXXXX" 2>/dev/null || true)"
     if [ -n "$err_file" ]; then
-        out="$("$CLAW_PROBE_CMD" probe "${json_flag[@]+"${json_flag[@]}"}" --only "$probe_name" --data-root "$CLAW_DATA_ROOT" 2>"$err_file")"
+        out="$("$CLAW_PROBE_CMD" probe "${json_flag[@]+"${json_flag[@]}"}" --only "$probe_name" "${PROBE_DATA_ROOT_ARGS[@]+"${PROBE_DATA_ROOT_ARGS[@]}"}" 2>"$err_file")"
     else
         # mktemp 不可用时不能吞掉 stderr 诊断：让子进程 stderr 直接继承父进程。
-        out="$("$CLAW_PROBE_CMD" probe "${json_flag[@]+"${json_flag[@]}"}" --only "$probe_name" --data-root "$CLAW_DATA_ROOT")"
+        out="$("$CLAW_PROBE_CMD" probe "${json_flag[@]+"${json_flag[@]}"}" --only "$probe_name" "${PROBE_DATA_ROOT_ARGS[@]+"${PROBE_DATA_ROOT_ARGS[@]}"}")"
     fi
     rc=$?
     case "$rc" in
@@ -417,16 +420,16 @@ json.loads(lines[-1])
 # 探测点：磁盘水位（数据分区空闲 ≥ CLAW_PROBE_MIN_FREE_MIB，与 preflight.sh 同口径）
 # ============================================================================
 probe_disk_free() {
-    local expected="$CLAW_DATA_ROOT 所在分区空闲 ≥ ${CLAW_PROBE_MIN_FREE_MIB}MiB"
-    if [ ! -e "$CLAW_DATA_ROOT" ]; then
-        finish 2 "数据根不存在: $CLAW_DATA_ROOT" "$expected"
+    local expected="$DATA_ROOT 所在分区空闲 ≥ ${CLAW_PROBE_MIN_FREE_MIB}MiB"
+    if [ ! -e "$DATA_ROOT" ]; then
+        finish 2 "数据根不存在: $DATA_ROOT" "$expected"
         return 2
     fi
     local free_mib
-    free_mib="$(df -Pm -- "$CLAW_DATA_ROOT" 2>/dev/null | awk 'NR==2 {print $4}')"
+    free_mib="$(df -Pm -- "$DATA_ROOT" 2>/dev/null | awk 'NR==2 {print $4}')"
     case "$free_mib" in
         '' | *[!0-9]*)
-            finish 2 "df 输出不可解析（分区: $CLAW_DATA_ROOT，得到: '${free_mib:-空}'）" "$expected"
+            finish 2 "df 输出不可解析（分区: $DATA_ROOT，得到: '${free_mib:-空}'）" "$expected"
             return 2
             ;;
     esac
