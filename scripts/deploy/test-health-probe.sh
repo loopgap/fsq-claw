@@ -239,6 +239,56 @@ assert_rc "P3 假探针空输出判不可用" 2
 assert_json_probe "P3 输出是单行不可用 NDJSON" storage_ledger unavailable
 assert_contains "P3 空输出仍补一行探测结果" '"probe":"storage_ledger"'
 
+cat > "$FIXTURE_ROOT/fake-multiline-probe" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' 'multiline-stderr-sentinel' >&2
+json=0
+for argument in "$@"; do
+    [ "$argument" = --json ] && json=1
+done
+case "$CLAW_PROBE_FAKE_EXIT" in
+    0) status=pass; tag=PASS ;;
+    1) status=threshold; tag=THRESHOLD ;;
+    2) status=unavailable; tag=UNAVAILABLE ;;
+esac
+for value in first second; do
+    if [ "$json" -eq 1 ]; then
+        printf '{"probe":"storage_ledger","status":"%s","value":"%s","expected":"fake"}\n' "$status" "$value"
+    else
+        printf '%s storage_ledger: %s（期望: fake）\n' "$tag" "$value"
+    fi
+done
+exit "$CLAW_PROBE_FAKE_EXIT"
+FAKE
+chmod 0755 "$FIXTURE_ROOT/fake-multiline-probe"
+P4="$(make_case)"
+for multiline_mode in json human; do
+    for multiline_exit in 0 1 2; do
+        mode_args=()
+        [ "$multiline_mode" = json ] && mode_args=(--json)
+        OUT="$(CLAW_PROBE_BIN="$FIXTURE_ROOT/fake-multiline-probe" CLAW_PROBE_FAKE_EXIT="$multiline_exit" \
+            bash "$HEALTH_PROBE" "${mode_args[@]+"${mode_args[@]}"}" --only storage_ledger --data-root "$P4" \
+                2>"$FIXTURE_ROOT/stderr.log")"
+        RC=$?
+        assert_rc "P4 $multiline_mode 子退出$multiline_exit 的多行输出判不可用" 2
+        if [ "$multiline_mode" = json ]; then
+            assert_json_probe "P4 $multiline_mode 子退出$multiline_exit 仅输出一行不可用" storage_ledger unavailable
+        else
+            case "$OUT" in
+                *$'\n'*) fail "P4 $multiline_mode 子退出$multiline_exit 仅输出一行不可用" ;;
+                "UNAVAILABLE storage_ledger: "*) pass "P4 $multiline_mode 子退出$multiline_exit 仅输出一行不可用" ;;
+                *) fail "P4 $multiline_mode 子退出$multiline_exit 仅输出一行不可用" ;;
+            esac
+        fi
+        assert_contains "P4 $multiline_mode 子退出$multiline_exit 报告多行原因" "claw probe 输出多行"
+        if grep -Fxq 'multiline-stderr-sentinel' "$FIXTURE_ROOT/stderr.log"; then
+            pass "P4 $multiline_mode 子退出$multiline_exit 保留原stderr"
+        else
+            fail "P4 $multiline_mode 子退出$multiline_exit 保留原stderr"
+        fi
+    done
+done
+
 # ============================================================================
 # 一c、路径委托：只验证 argv/env 原样传递，不代替真实 claw 的配置读取验收
 # ============================================================================

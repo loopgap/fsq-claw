@@ -345,10 +345,14 @@ probe_via_claw() { # $1=探测点名（storage_ledger | wal_db_sizes）
         0 | 1 | 2)
             # 行格式（NDJSON / 人读）由 claw probe 按 --json 产出，原样透传；
             # 必须恰好一行，否则下游 --json 合同被破坏。
-            if [ -z "$out" ]; then
+            if [ -z "$out" ] || [[ "$out" == *$'\n'* ]]; then
                 [ -n "$err_file" ] && [ -s "$err_file" ] && cat "$err_file" >&2
                 [ -n "$err_file" ] && rm -f "$err_file"
-                finish 2 "claw probe 无输出（退出码 $rc）" "$expected"
+                if [ -z "$out" ]; then
+                    finish 2 "claw probe 无输出（退出码 $rc）" "$expected"
+                else
+                    finish 2 "claw probe 输出多行（退出码 $rc）" "$expected"
+                fi
                 return 2
             fi
             CLAW_PROBE_LINE_EMITTED=1
