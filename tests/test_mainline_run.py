@@ -86,6 +86,94 @@ class RunnerTests(unittest.TestCase):
         start.assert_not_called()
         self.assertFalse((self.out / (self.prefix + '-contract.json')).exists())
 
+    def register_new_baseline(self):
+        snapshot_path = self.out / 'source-snapshot.json'
+        runner.save(snapshot_path, self.snapshot)
+        history = self.out / 'history-board.json'
+        seed = self.out / 'seed.json'
+        runner.save(history, dict(head='old-head'))
+        runner.save(seed, {})
+        def reference(path):
+            return dict(path=path.relative_to(self.root).as_posix(), sha256=runner.sha(path))
+        coverage = dict(kind='mainline-baseline', schemaVersion=1, head='test-head',
+            rows=[dict(name='runtime-check', registeredCommand=self.command)],
+            sourceSnapshot=reference(snapshot_path), seed=reference(seed), history=reference(history),
+            executionEnvironment=dict(plan=reference(self.out / 'rust-plan.json'),
+                retirement=reference(self.out / 'retirement-completed.json')))
+        self.coverage.write_text(json.dumps(coverage), encoding='utf-8')
+        board = runner.load(self.board_path)
+        board['head'] = 'test-head'
+        board['activeBatch']['workflow'] = dict(config=dict(
+            evidenceDir=self.out.relative_to(self.root).as_posix(),
+            baseline=self.coverage.relative_to(self.root).as_posix(), baselineSha256=runner.sha(self.coverage)))
+        self.board_path.write_text(json.dumps(board), encoding='utf-8')
+        return coverage
+
+    def test_new_baseline_binds_references_and_keeps_same_source_snapshot(self):
+        environment = self.root / '.sisyphus/evidence/environment'
+        environment.mkdir()
+        argv = list(self.original_argv)
+        argv[argv.index(runner.IMAGE):argv.index(runner.IMAGE)] = [
+            '--mount', 'type=bind,src=old-evidence,dst=/evidence']
+        (environment / 'rust-plan.json').write_text(json.dumps(dict(minimal=dict(argv=argv))), encoding='utf-8')
+        (environment / 'retirement-completed.json').write_text('{}', encoding='utf-8')
+        coverage = self.register_new_baseline()
+        for key, name in (('plan', 'rust-plan.json'), ('retirement', 'retirement-completed.json')):
+            (self.out / name).unlink()
+            coverage['executionEnvironment'][key] = dict(path=(environment / name).relative_to(self.root).as_posix(),
+                sha256=runner.sha(environment / name))
+        self.coverage.write_text(json.dumps(coverage), encoding='utf-8')
+        board = runner.load(self.board_path)
+        board['activeBatch']['workflow']['config']['baselineSha256'] = runner.sha(self.coverage)
+        self.board_path.write_text(json.dumps(board), encoding='utf-8')
+        old_plan = (environment / 'rust-plan.json').read_bytes()
+        with mock.patch.object(runner, 'baseline', return_value=self.snapshot):
+            prepared = runner.prepare(self.root, self.board_path, self.prefix)[3]
+        self.assertIn('type=bind,src=' + self.out.as_posix() + ',dst=/evidence', prepared)
+        self.assertEqual(0, self.execute())
+        self.assertEqual(self.snapshot, self.receipt('-source-before.json'))
+        self.assertEqual(self.snapshot, self.receipt('-source-after.json'))
+        self.assertEqual(runner.sha(self.coverage), self.receipt('-contract.json')['baselineCoverageSha256'])
+        self.assertEqual(old_plan, (environment / 'rust-plan.json').read_bytes())
+
+    def test_new_baseline_rejects_reference_and_source_drift_before_attempt(self):
+        coverage = self.register_new_baseline()
+        for name in ('sourceSnapshot', 'seed', 'history', 'plan', 'retirement', 'source'):
+            with self.subTest(input=name):
+                path = None
+                if name != 'source':
+                    reference = (coverage['executionEnvironment'][name] if name in ('plan', 'retirement')
+                                 else coverage[name])
+                    path = self.root / reference['path']
+                    original = path.read_bytes()
+                    path.write_bytes(b'{"tampered":true}\n')
+                try:
+                    changed = dict(self.snapshot, status='changed') if name == 'source' else self.snapshot
+                    with mock.patch.object(runner, 'baseline', return_value=changed), \
+                            mock.patch.object(runner.subprocess, 'Popen') as start:
+                        with self.assertRaisesRegex(ValueError, 'reference changed|snapshot differs'):
+                            runner.run(self.root, self.board_path, self.prefix)
+                    start.assert_not_called()
+                    self.assertFalse((self.out / (self.prefix + '-source-before.json')).exists())
+                finally:
+                    if path is not None:
+                        path.write_bytes(original)
+
+    def test_new_baseline_rejects_wrong_config_hash_and_outside_reference(self):
+        self.register_new_baseline()
+        with self.coverage.open('a', encoding='utf-8') as stream:
+            stream.write('\n')
+        with self.assertRaisesRegex(ValueError, 'baseline hash'):
+            runner.prepare(self.root, self.board_path, self.prefix)
+        coverage = runner.load(self.coverage)
+        coverage['history']['path'] = '../outside.json'
+        self.coverage.write_text(json.dumps(coverage), encoding='utf-8')
+        board = runner.load(self.board_path)
+        board['activeBatch']['workflow']['config']['baselineSha256'] = runner.sha(self.coverage)
+        self.board_path.write_text(json.dumps(board), encoding='utf-8')
+        with self.assertRaises(ValueError):
+            runner.prepare(self.root, self.board_path, self.prefix)
+
     def test_forged_registration_does_not_authorize_unregistered_actual_command(self):
         self.spec['registration'] = dict(name='unknown', command=self.command)
         self.write_spec()

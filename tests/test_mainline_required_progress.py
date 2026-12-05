@@ -666,6 +666,187 @@ class RequiredProgressTests(unittest.TestCase):
                 self.helpers['main'](argv)
                 self.assertEqual(output.stat().st_mtime_ns, before)
 
+    def baseline_inputs(self, root):
+        def write(name, value):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(value), encoding='utf-8')
+            return path
+        seed = self.helpers['load'](self.helpers['ROOT'] / '.sisyphus/evidence/required-gates-20261204/required-coverage.json')
+        seed_path = write('seed.json', seed)
+        snapshot = dict(head='current-head', status='## branch\n M user.rs\n', indexEntriesSha256='index-sha',
+                        sources={'Cargo.lock': 'cargo-lock', 'crates/claw-gui/package-lock.json': 'gui-lock',
+                                 'scripts/quality-check.ps1': 'quality-sha',
+                                 'scripts/quality-contracts.psm1': 'module-sha'})
+        source = write('snapshot.json', snapshot)
+        refs = {name: dict(path=str(write(name + '.json', {})), sha256=self.helpers['sha'](root / (name + '.json')))
+                for name in ('plan', 'retirement')}
+        history = write('history.json', dict(head='historical-head', rows=[dict(status='Pass')]))
+        history_ref = dict(path=str(history), sha256=self.helpers['sha'](history))
+        compatibility = dict(seedModuleSha256='old-module', currentModuleSha256='module-sha',
+                             qualityRegistrySha256='quality-sha', functions={'first': 'proof'})
+        return seed_path, source, refs, history_ref, snapshot, compatibility
+
+    def test_create_baseline_discards_all_old_results_and_uses_registration_whitelist(self):
+        with tempfile.TemporaryDirectory(dir=self.helpers['ROOT'] / '.tmp') as name:
+            root = Path(name)
+            seed, source, refs, history, snapshot, compatibility = self.baseline_inputs(root)
+            original = seed.read_bytes()
+            with patch.dict(self.helpers['create_baseline'].__globals__, {'FROZEN_BASE_SHA': self.helpers['sha'](seed),
+                    'source_snapshot_matches': lambda value: self.assertEqual(value, snapshot),
+                    'registry_compatibility': lambda value: (compatibility, [])}):
+                baseline = self.helpers['create_baseline'](seed, source, refs, history)
+            self.assertEqual(baseline['head'], 'current-head')
+            self.assertEqual(baseline['counts']['requiredRows'], dict(Pass=0, Fail=0, NotRun=79))
+            self.assertEqual(baseline['history']['head'], 'historical-head')
+            self.assertEqual(seed.read_bytes(), original)
+            self.assertTrue(all(row['status'] == 'NotRun' and row['execution'] is None and
+                                row['previousAttempts'] == [] for row in baseline['rows']))
+            self.assertTrue(all('log' not in row and 'actualCommand' not in row for row in baseline['rows']))
+            self.assertIsNone(baseline['formalAttempt'])
+
+    def test_create_baseline_rejects_unfrozen_seed_before_reusing_rows(self):
+        with tempfile.TemporaryDirectory(dir=self.helpers['ROOT'] / '.tmp') as name:
+            seed, source, refs, history, _, _ = self.baseline_inputs(Path(name))
+            with self.assertRaisesRegex(AssertionError, 'frozen coverage'):
+                self.helpers['create_baseline'](seed, source, refs, history)
+
+    def test_create_baseline_rejects_environment_or_history_hash_drift(self):
+        for target in ('plan', 'retirement', 'history'):
+            with self.subTest(target=target), tempfile.TemporaryDirectory(dir=self.helpers['ROOT'] / '.tmp') as name:
+                root = Path(name)
+                seed, source, refs, history, _, compatibility = self.baseline_inputs(root)
+                (history if target == 'history' else refs[target])['sha256'] = 'wrong'
+                with patch.dict(self.helpers['create_baseline'].__globals__, {'FROZEN_BASE_SHA': self.helpers['sha'](seed),
+                        'source_snapshot_matches': lambda value: None,
+                        'registry_compatibility': lambda value: (compatibility, [])}):
+                    with self.assertRaisesRegex(AssertionError, 'bound input changed'):
+                        self.helpers['create_baseline'](seed, source, refs, history)
+
+    def test_new_receipt_requires_baseline_head_sources_status_index_and_locks(self):
+        snapshot = dict(head='new-head', status='dirty', indexEntriesSha256='index',
+                        sources={'src/a.rs': 'source', 'Cargo.lock': 'lock'})
+        contract = dict(baselineCoverageSha256='baseline-sha')
+        check = self.helpers['receipt_matches_baseline']
+        check(contract, snapshot, snapshot, snapshot, 'baseline-sha')
+        for field in ('head', 'status', 'indexEntriesSha256', 'sources'):
+            for position in ('before', 'after', 'both'):
+                with self.subTest(field=field, position=position):
+                    changed = copy.deepcopy(snapshot)
+                    changed[field] = {'src/a.rs': 'other', 'Cargo.lock': 'lock'} if field == 'sources' else 'other'
+                    with self.assertRaises(AssertionError):
+                        check(contract, changed if position in ('before', 'both') else snapshot,
+                              changed if position in ('after', 'both') else snapshot, snapshot, 'baseline-sha')
+        with self.assertRaises(AssertionError):
+            check(contract, snapshot, snapshot, snapshot, 'other-baseline')
+
+    def test_source_snapshot_check_uses_complete_runner_snapshot(self):
+        snapshot = dict(head='head', status='dirty', sources={'Cargo.lock': 'lock'})
+        with patch('runpy.run_path', return_value={'baseline': lambda root: snapshot}):
+            self.helpers['source_snapshot_matches'](snapshot)
+            with self.assertRaises(AssertionError):
+                self.helpers['source_snapshot_matches'](dict(snapshot, head='other'))
+
+    def test_registry_compatibility_rejects_quality_or_seed_module_drift(self):
+        seed = dict(head='seed-head', registryExtraction=dict(sourceSha256={
+            'scripts/quality-check.ps1': 'quality-sha', 'scripts/quality-contracts.psm1': 'seed-module'}))
+        with patch.dict(self.helpers['registry_compatibility'].__globals__, {'sha': lambda path: 'other'}):
+            with self.assertRaisesRegex(AssertionError, 'quality registry changed'):
+                self.helpers['registry_compatibility'](seed)
+        with patch.dict(self.helpers['registry_compatibility'].__globals__, {'sha': lambda path: 'quality-sha'}), \
+                patch.object(self.helpers['subprocess'], 'check_output', return_value=b'changed-module'):
+            with self.assertRaises(AssertionError):
+                self.helpers['registry_compatibility'](seed)
+
+    def test_registry_compatibility_ast_proof_checks_unique_complete_function_text(self):
+        module = b'historical module'
+        seed = dict(head='seed-head', registryExtraction=dict(sourceSha256={
+            'scripts/quality-check.ps1': 'quality-sha', 'scripts/quality-contracts.psm1': hashlib.sha256(module).hexdigest()}))
+        result = type('Result', (), {'stdout': json.dumps(dict(functions={'proof': 'sha'}, linuxGroups=[]))})()
+        with patch.dict(self.helpers['registry_compatibility'].__globals__, {'sha': lambda path: 'quality-sha'}), \
+                patch.object(self.helpers['subprocess'], 'check_output', return_value=module), \
+                patch.object(self.helpers['subprocess'], 'run', return_value=result) as invoke:
+            self.helpers['registry_compatibility'](seed)
+        script = invoke.call_args.args[0][-1]
+        self.assertIn('FunctionDefinitionAst', script)
+        self.assertIn('$nodes.Count -ne 1', script)
+        self.assertIn('$functions[$name] -cne $text', script)
+        self.assertIn('Get-RuntimeContractDefinitions', script)
+        self.assertIn('Get-RuntimeContractBatches', script)
+        self.assertNotIn('Invoke-ContractTest', script)
+
+    def test_new_kind_collect_starts_empty_then_accepts_only_exact_bound_receipt(self):
+        root = self.helpers['ROOT']
+        with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
+            directory = Path(name)
+            seed_path, source, refs, history, snapshot, compatibility = self.baseline_inputs(directory)
+            with patch.dict(self.helpers['create_baseline'].__globals__, {'FROZEN_BASE_SHA': self.helpers['sha'](seed_path),
+                    'source_snapshot_matches': lambda value: None,
+                    'registry_compatibility': lambda value: (compatibility, [])}):
+                baseline = self.helpers['create_baseline'](seed_path, source, refs, history)
+            baseline_path = directory / 'baseline.json'
+            baseline_path.write_text(json.dumps(baseline), encoding='utf-8')
+            baseline_sha = self.helpers['sha'](baseline_path)
+            args = argparse.Namespace(evidence_dir=directory, baseline=baseline_path,
+                baseline_sha256=baseline_sha, runtime_report=None, runtime_batch_dir=None, run_binding=None)
+            names = baseline['registryExtraction']['sourceSha256']
+            with patch.dict(self.helpers['collect_progress'].__globals__, {'validate_new_baseline': lambda value, bind: snapshot}), \
+                    patch.object(self.helpers['subprocess'], 'check_output', return_value='current-head\n'):
+                empty = self.helpers['collect_progress'](copy.copy(args))
+                self.assertEqual(empty['counts']['requiredRows'], dict(Pass=0, Fail=0, NotRun=79))
+                self.assertTrue(all(row['execution'] is None for row in empty['rows']))
+                target = next(row for row in baseline['rows'] if row['name'] == 'check-workspace')
+                command = target['registeredCommand']
+                prefix = 'new-check'
+                def write(suffix, value):
+                    path = directory / (prefix + suffix)
+                    path.write_text(json.dumps(value), encoding='utf-8')
+                    return path
+                before = write('-source-before.json', snapshot)
+                write('-source-after.json', snapshot)
+                contract = dict(registration=dict(command=command), argv=['container', *command],
+                                sourceBeforeSha256=self.helpers['sha'](before), baselineCoverageSha256=baseline_sha)
+                write('-contract.json', contract)
+                for stream in ('stdout', 'stderr'):
+                    (directory / (prefix + '.' + stream)).write_bytes(b'')
+                receipt = dict(registration=dict(name=target['name'], command=command),
+                    finishedUtc='2026-12-06T00:00:00Z', result='Pass', exitCode=0, stopReason=None,
+                    seconds=1, sourceStable=True, post=dict(withinBudget=True), registeredCommandActuallyStarted=True,
+                    stdoutSha256=self.helpers['sha'](directory / (prefix + '.stdout')),
+                    stderrSha256=self.helpers['sha'](directory / (prefix + '.stderr')))
+                write('-result.json', receipt)
+                current = self.helpers['collect_progress'](copy.copy(args))
+                self.assertEqual(current['counts']['requiredRows'], dict(Pass=1, Fail=0, NotRun=78))
+                self.assertEqual([row['name'] for row in current['rows'] if row['status'] == 'Pass'], [target['name']])
+                contract['baselineCoverageSha256'] = 'historical-baseline'
+                write('-contract.json', contract)
+                with self.assertRaisesRegex(AssertionError, 'different baseline'):
+                    self.helpers['collect_progress'](copy.copy(args))
+
+    def test_validate_new_baseline_rejects_inherited_pass_or_changed_registration(self):
+        with tempfile.TemporaryDirectory(dir=self.helpers['ROOT'] / '.tmp') as name:
+            root = Path(name)
+            seed, source, refs, history, snapshot, compatibility = self.baseline_inputs(root)
+            frozen = self.helpers['sha'](seed)
+            with patch.dict(self.helpers['create_baseline'].__globals__, {'FROZEN_BASE_SHA': frozen,
+                    'source_snapshot_matches': lambda value: None,
+                    'registry_compatibility': lambda value: (compatibility, [])}):
+                baseline = self.helpers['create_baseline'](seed, source, refs, history)
+                def bind(path, expected=None):
+                    if expected: self.assertEqual(self.helpers['sha'](path), expected)
+                self.helpers['validate_new_baseline'](baseline, bind)
+                for changed in ('status', 'execution', 'previousAttempts', 'command', 'counts', 'releaseEligible'):
+                    with self.subTest(changed=changed):
+                        candidate = copy.deepcopy(baseline)
+                        if changed == 'status': candidate['rows'][0]['status'] = 'Pass'
+                        elif changed == 'execution': candidate['rows'][0]['execution'] = {'status': 'Pass'}
+                        elif changed == 'previousAttempts': candidate['rows'][0]['previousAttempts'] = [{'status': 'Pass'}]
+                        elif changed == 'command': candidate['rows'][0]['registeredCommand'] = ['true']
+                        elif changed == 'counts': candidate['counts']['requiredRows']['Pass'] = 1
+                        else: candidate['releaseEligible'] = True
+                        with self.assertRaises(AssertionError):
+                            self.helpers['validate_new_baseline'](candidate, bind)
+
 
 if __name__ == '__main__':
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(RequiredProgressTests)

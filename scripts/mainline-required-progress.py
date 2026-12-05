@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = None
 FROZEN_BASE_SHA = '546f2972e37f0a0d2f9ee2c968e683d762d7b47a5dc3ffed50e4f221d14fab8f'
 PARSER_REPLAY_SHA = '4da19cd1877d3558e480cfa97f980fba615c4e21b90e351ae549409bdeecb269'
+BASELINE_KIND = 'mainline-baseline'
+REGISTRATION_FIELDS = ('name', 'stage', 'category', 'required', 'registeredCommand',
+                       'registryPlatform', 'registeredRequiresTestExecution', 'wouldAttributeTo')
 
 
 def sha(path):
@@ -43,6 +46,136 @@ def host_path(value):
         assert OUT is not None, 'evidence directory is not configured'
         return repo_path(OUT / value[10:])
     return repo_path(value)
+
+
+def bound_reference(reference):
+    path = repo_path(reference['path'])
+    assert sha(path) == reference['sha256'], f'bound input changed: {reference["path"]}'
+    return path
+
+
+def source_snapshot_matches(snapshot):
+    """Use the runner's complete Git/source snapshot, without starting a process."""
+    import runpy
+    runner = runpy.run_path(str(ROOT / 'scripts/mainline-run.py'), run_name='baseline_snapshot_reader')
+    assert snapshot == runner['baseline'](ROOT), 'registered source snapshot differs from current inputs'
+
+
+def registry_compatibility(seed):
+    quality, module = 'scripts/quality-check.ps1', 'scripts/quality-contracts.psm1'
+    assert sha(ROOT / quality) == seed['registryExtraction']['sourceSha256'][quality], 'quality registry changed'
+    historical = subprocess.check_output(['git', 'show', seed['head'] + ':' + module], cwd=ROOT)
+    assert hashlib.sha256(historical).hexdigest() == seed['registryExtraction']['sourceSha256'][module]
+    script = r'''
+$ErrorActionPreference='Stop'
+$inputData=[Console]::In.ReadToEnd() | ConvertFrom-Json
+$names=@('Get-RuntimeContractDefinitions','Get-RuntimeContractBatches')
+$functions=@{}
+$proof=[ordered]@{}
+foreach ($source in @($inputData.historical,$inputData.current)) {
+    $tokens=$null; $errors=$null
+    $ast=[Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors)
+    if($errors.Count){throw 'Registry module does not parse'}
+    foreach($name in $names){
+        $nodes=@($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name},$true))
+        if($nodes.Count -ne 1){throw "Registry function must be unique: $name"}
+        $text=$nodes[0].Extent.Text
+        if($functions.ContainsKey($name) -and $functions[$name] -cne $text){throw "Registry function changed: $name"}
+        $functions[$name]=$text
+        $proof[$name]=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text))).ToLowerInvariant()
+    }
+}
+# Only these proven metadata functions execute, with Linux platform expressions.
+foreach($name in $names){. ([scriptblock]::Create($functions[$name].Replace('$IsWindows','$false')))}
+$groups=@(foreach($group in @('execution','skills','media','storage','all')){
+    $definitions=@(Get-RuntimeContractDefinitions -Group $group)
+    [ordered]@{Group=$group;Commands=@(Get-RuntimeContractBatches -Contracts $definitions | ForEach-Object {
+        [ordered]@{Command=@($_.Command);Contracts=@($_.Sections.Name)}
+    })}
+})
+[ordered]@{functions=$proof;linuxGroups=$groups}|ConvertTo-Json -Depth 30 -Compress
+'''
+    result = subprocess.run(['pwsh', '-NoProfile', '-Command', script], cwd=ROOT,
+        input=json.dumps(dict(historical=historical.decode('utf-8'), current=(ROOT / module).read_text(encoding='utf-8'))),
+        text=True, capture_output=True, check=True)
+    metadata = json.loads(result.stdout)
+    return dict(seedModuleSha256=hashlib.sha256(historical).hexdigest(), currentModuleSha256=sha(ROOT / module),
+                qualityRegistrySha256=sha(ROOT / quality), functions=metadata['functions']), metadata['linuxGroups']
+
+
+def create_baseline(seed_path, source_snapshot, environment_refs, history_ref):
+    """Register unchanged gate definitions for current inputs, with no inherited results."""
+    seed_path, source_snapshot = repo_path(seed_path), repo_path(source_snapshot)
+    assert sha(seed_path) == FROZEN_BASE_SHA, 'baseline seed is not the frozen coverage input'
+    seed, snapshot = load(seed_path), load(source_snapshot)
+    source_snapshot_matches(snapshot)
+    compatibility, groups = registry_compatibility(seed)
+    assert set(environment_refs) == {'plan', 'retirement'}
+    for reference in environment_refs.values():
+        bound_reference(reference)
+    history_path = bound_reference(history_ref)
+    history = dict(history_ref, head=load(history_path)['head'])
+    rows = []
+    for original in seed['rows']:
+        row = {key: copy.deepcopy(original[key]) for key in REGISTRATION_FIELDS if key in original}
+        row.update(status='NotRun', execution=None, previousAttempts=[], certification='UNVERIFIED',
+                   fullGateExecution=False, matchingFinalGuiLock=None, linuxContainerExecution=False,
+                   reason='No execution registered for this batch source snapshot')
+        rows.append(row)
+    assert len(rows) == len({row['name'] for row in rows}) == 80 and sum(row['required'] for row in rows) == 79
+    locks = {name: snapshot['sources'][name] for name in ('Cargo.lock', 'crates/claw-gui/package-lock.json')}
+    source_snapshot_matches(snapshot)
+    return dict(schemaVersion=1, kind=BASELINE_KIND, head=snapshot['head'],
+        registeredUtc=dt.datetime.now(dt.timezone.utc).isoformat(), initialGitStatus=snapshot['status'],
+        indexEntriesSha256=snapshot['indexEntriesSha256'],
+        sourceSnapshot=dict(path=source_snapshot.relative_to(ROOT).as_posix(), sha256=sha(source_snapshot)),
+        seed=dict(path=seed_path.relative_to(ROOT).as_posix(), sha256=FROZEN_BASE_SHA, head=seed['head']),
+        history=history, executionEnvironment=copy.deepcopy(environment_refs), registryCompatibility=compatibility,
+        registryExtraction=dict(sourceSha256={name: snapshot['sources'][name] for name in seed['registryExtraction']['sourceSha256']},
+            method='Frozen registration fields with identical full quality registry and AST-proven runtime metadata functions',
+            selectedStage='all', strictGitState=True, rows=80, required=79, advisory=1, linuxGroups=groups),
+        cargoLockSha256=locks['Cargo.lock'], guiLockSha256=locks['crates/claw-gui/package-lock.json'],
+        counts=dict(allRows=dict(Pass=0, Fail=0, NotRun=80), requiredRows=dict(Pass=0, Fail=0, NotRun=79),
+                    advisoryRows=dict(Pass=0, Fail=0, NotRun=1)), rows=rows, formalAttempt=None,
+        fullGateCompleted=False, releaseEligible=False, certification='UNVERIFIED')
+
+
+def validate_new_baseline(baseline, bind):
+    assert baseline['schemaVersion'] == 1 and baseline['kind'] == BASELINE_KIND
+    seed_path = bound_reference(baseline['seed']); bind(seed_path, FROZEN_BASE_SHA)
+    assert baseline['seed']['sha256'] == FROZEN_BASE_SHA
+    seed = load(seed_path)
+    snapshot_path = bound_reference(baseline['sourceSnapshot']); bind(snapshot_path)
+    snapshot = load(snapshot_path)
+    assert snapshot['head'] == baseline['head'] and snapshot['status'] == baseline['initialGitStatus']
+    assert snapshot['indexEntriesSha256'] == baseline['indexEntriesSha256']
+    source_snapshot_matches(snapshot)
+    compatibility, groups = registry_compatibility(seed)
+    assert compatibility == baseline['registryCompatibility']
+    assert groups == baseline['registryExtraction']['linuxGroups']
+    assert baseline['registryExtraction']['sourceSha256'] == {
+        name: snapshot['sources'][name] for name in seed['registryExtraction']['sourceSha256']}
+    assert baseline['cargoLockSha256'] == snapshot['sources']['Cargo.lock']
+    assert baseline['guiLockSha256'] == snapshot['sources']['crates/claw-gui/package-lock.json']
+    assert [{key: row[key] for key in REGISTRATION_FIELDS if key in row} for row in baseline['rows']] == [
+        {key: row[key] for key in REGISTRATION_FIELDS if key in row} for row in seed['rows']]
+    assert all(row['status'] == 'NotRun' and row['execution'] is None and row['previousAttempts'] == []
+               for row in baseline['rows']), 'a new baseline cannot inherit execution evidence'
+    assert baseline['counts'] == dict(allRows=dict(Pass=0, Fail=0, NotRun=80),
+        requiredRows=dict(Pass=0, Fail=0, NotRun=79), advisoryRows=dict(Pass=0, Fail=0, NotRun=1))
+    assert baseline['formalAttempt'] is None and baseline['fullGateCompleted'] is False
+    assert baseline['releaseEligible'] is False and baseline['certification'] == 'UNVERIFIED'
+    assert set(baseline['executionEnvironment']) == {'plan', 'retirement'}
+    assert baseline['seed']['head'] == seed['head']
+    assert load(bound_reference(baseline['history']))['head'] == baseline['history']['head']
+    for reference in (*baseline['executionEnvironment'].values(), baseline['history']):
+        bind(bound_reference(reference), reference['sha256'])
+    return snapshot
+
+
+def receipt_matches_baseline(contract, before, after, snapshot, baseline_sha):
+    assert contract['baselineCoverageSha256'] == baseline_sha, 'receipt belongs to a different baseline'
+    assert before == snapshot and after == snapshot, 'receipt source differs from registered batch snapshot'
 
 
 def discover_runtime_report(attempts, pending_contracts, override=None):
@@ -285,6 +418,7 @@ def collect_progress(args):
     by_name = {row['name']: row for row in rows}
     assert len(rows) == len(by_name) == 80 and sum(row['required'] for row in rows) == 79
     evidence, excluded, pending = {}, [], []
+    new_baseline = original.get('kind') == BASELINE_KIND
 
     def bind(path, expected=None):
         observed = sha(path)
@@ -292,32 +426,38 @@ def collect_progress(args):
         evidence[str(path.relative_to(ROOT)).replace('\\', '/')] = observed
         return observed
 
-    plan_path = OUT / 'test-efficiency-plan.json'; plan = load(plan_path); bind(plan_path)
-    review_path = OUT / 'test-timing-review.json'; review = load(review_path); bind(review_path)
-    assert review['workerPlanSha256'] == sha(plan_path)
-    current_review_path = OUT / 'runtime-receipt-source-review.json'
-    bind(current_review_path, 'b4eec7194da4bd8761ddd08a45409188d3009660a4095f4152f3e6616aaf276d')
-    current_review = load(current_review_path)
-    assert current_review['decision'] == 'ACCEPT_MINIMAL_BATCH_RECEIPT_CHANGE_WITH_LINUX_BEHAVIOR_EVIDENCE'
-    fixture_path = OUT / 'runtime-batch-receipts-linux.process.json'; fixture = load(fixture_path); bind(fixture_path)
-    assert fixture['exitCode'] == 0 and fixture['sourceStable'] is True and fixture['realCargoRun'] is False and fixture['cacheMounted'] is False
-    for item in current_review['evidenceInputs']:
-        bind(ROOT / item['path'], item['sha256'])
-    for stream in ('stdout', 'stderr'):
-        bind(OUT / ('runtime-batch-receipts-linux.' + stream), fixture[stream + 'Sha256'])
-    marker = 'Completed-batch receipt self-checks passed: single completion and second-batch interruption; product tests=0.'
-    assert (OUT / 'runtime-batch-receipts-linux.stdout').read_text(encoding='utf-8').count(marker) == 1
     replay_path = OUT / 'runtime-parser-replay-r14.json'
-    replay_sources = parser_replay_sources(replay_path, bind, original['head']) if replay_path.exists() else None
-    compatible_sources(plan['sourceSha256'], fixture, current_review,
-                       {name: sha(ROOT / name) for name in plan['sourceSha256']}, replay_sources)
+    replay_sources = snapshot = None
+    if new_baseline:
+        snapshot = validate_new_baseline(original, bind)
+        plan = dict(metadataExtraction=dict(linuxGroups=original['registryExtraction']['linuxGroups']))
+        fixture = dict(sourceSha256=snapshot['sources'])
+    else:
+        plan_path = OUT / 'test-efficiency-plan.json'; plan = load(plan_path); bind(plan_path)
+        review_path = OUT / 'test-timing-review.json'; review = load(review_path); bind(review_path)
+        assert review['workerPlanSha256'] == sha(plan_path)
+        current_review_path = OUT / 'runtime-receipt-source-review.json'
+        bind(current_review_path, 'b4eec7194da4bd8761ddd08a45409188d3009660a4095f4152f3e6616aaf276d')
+        current_review = load(current_review_path)
+        assert current_review['decision'] == 'ACCEPT_MINIMAL_BATCH_RECEIPT_CHANGE_WITH_LINUX_BEHAVIOR_EVIDENCE'
+        fixture_path = OUT / 'runtime-batch-receipts-linux.process.json'; fixture = load(fixture_path); bind(fixture_path)
+        assert fixture['exitCode'] == 0 and fixture['sourceStable'] is True and fixture['realCargoRun'] is False and fixture['cacheMounted'] is False
+        for item in current_review['evidenceInputs']:
+            bind(ROOT / item['path'], item['sha256'])
+        for stream in ('stdout', 'stderr'):
+            bind(OUT / ('runtime-batch-receipts-linux.' + stream), fixture[stream + 'Sha256'])
+        marker = 'Completed-batch receipt self-checks passed: single completion and second-batch interruption; product tests=0.'
+        assert (OUT / 'runtime-batch-receipts-linux.stdout').read_text(encoding='utf-8').count(marker) == 1
+        replay_sources = parser_replay_sources(replay_path, bind, original['head']) if replay_path.exists() else None
+        compatible_sources(plan['sourceSha256'], fixture, current_review,
+                           {name: sha(ROOT / name) for name in plan['sourceSha256']}, replay_sources)
 
     host_commands = {tuple(by_name[name]['registeredCommand']): name for name in
                      ('root-hygiene', 'runtime-test-evidence-contract', 'test-execution-contract')}
     host_attempts = []
     for path in sorted(OUT.glob('*.process.json')):
         receipt = load(path)
-        if tuple(receipt.get('argv', [])) in host_commands:
+        if not new_baseline and tuple(receipt.get('argv', [])) in host_commands:
             host_attempts.append((receipt.get('finishedUtc', receipt.get('observedUtc')), path, receipt))
     for _, path, receipt in sorted(host_attempts):
         prefix = path.name.removesuffix('.process.json')
@@ -346,6 +486,9 @@ def collect_progress(args):
         if name not in by_name or registration.get('command') != by_name[name]['registeredCommand']:
             excluded.append(dict(path=path.name, reason='No exact registered name/command match'))
             continue
+        if new_baseline:
+            contract = load(OUT / (path.name.removesuffix('-result.json') + '-contract.json'))
+            assert contract['baselineCoverageSha256'] == BASE_SHA, 'receipt belongs to a different baseline'
         attempts.append((receipt['finishedUtc'], path, receipt))
     pending_contracts = [path for path in sorted(OUT.glob('*-contract.json'))
                          if not path.with_name(path.name.removesuffix('-contract.json') + '-result.json').exists()]
@@ -365,6 +508,8 @@ def collect_progress(args):
         for stream in ('stdout', 'stderr'):
             bind(OUT / (prefix + '.' + stream), receipt[stream + 'Sha256'])
         stable = receipt['sourceStable'] is True and before == after and before['head'] == original['head']
+        if new_baseline:
+            receipt_matches_baseline(contract, before, after, snapshot, BASE_SHA)
         state = outcome(receipt, stable)
         named_proof = cargo_proof = None
         if name != 'runtime-all-contracts' and by_name[name].get('registeredRequiresTestExecution'):
@@ -526,8 +671,8 @@ def collect_progress(args):
         head=original['head'], baselineCoveragePath=str(BASE.relative_to(ROOT)),
         baselineCoverageSha256=BASE_SHA, inheritedEvidenceRevalidated=False,
         baselineCounts=original['counts'], baselineRegistrySources=original['registryExtraction']['sourceSha256'],
-        currentRegistrySources=registry, timingCompatibilityEvidence='test-efficiency-plan.json and test-timing-review.json',
-        receiptCompatibilityEvidence='runtime-batch-receipts-linux.process.json and runtime-receipt-source-review.json',
+        currentRegistrySources=registry, timingCompatibilityEvidence=None if new_baseline else 'test-efficiency-plan.json and test-timing-review.json',
+        receiptCompatibilityEvidence=None if new_baseline else 'runtime-batch-receipts-linux.process.json and runtime-receipt-source-review.json',
         parserReplayCompatibilityEvidence=str(replay_path.relative_to(ROOT)) if replay_sources else None,
         currentLockSha256={name: sha(ROOT / name) for name in ('Cargo.lock', 'crates/claw-gui/package-lock.json')},
         counts=dict(allRows=counts(rows), requiredRows=counts([r for r in rows if r['required']]),
@@ -539,6 +684,12 @@ def collect_progress(args):
                'A bound parser replay only explains current parser/test source differences; original execution sections and Fail results remain historical and unchanged.',
                'Sampler stops are execution-infrastructure failures; previous attempts remain retained.',
                'New test Pass requires complete wrapper/batch/section evidence or bound direct Cargo parser proof; diagnostics are never required Pass.'])
+    if new_baseline:
+        output.update(kind='mainline-progress', schemaVersion=1, sourceSnapshot=original['sourceSnapshot'],
+            history=original['history'], executionEnvironment=original['executionEnvironment'],
+            notes=['Only this new batch directory and its exact registered source snapshot contribute results.',
+                   'Historical board and coverage references do not contribute Pass or previous attempts.',
+                   'Independent execution evidence does not certify complete or clean full-gate verification.'])
     return output
 
 
@@ -553,7 +704,8 @@ def main(argv=None):
     parser.add_argument('--runtime-batch-dir', type=Path)
     parser.add_argument('--run-binding', type=Path)
     args = parser.parse_args(argv)
-    assert args.baseline_sha256 == FROZEN_BASE_SHA, 'baseline SHA-256 is not the frozen coverage input'
+    if args.baseline_sha256 != FROZEN_BASE_SHA:
+        assert load(repo_path(args.baseline)).get('kind') == BASELINE_KIND, 'baseline SHA-256 is not the frozen coverage input'
     destination = repo_path(args.output)
     for field in ('runtime_report', 'runtime_batch_dir', 'run_binding'):
         value = getattr(args, field)

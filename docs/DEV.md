@@ -185,11 +185,18 @@ scripts/
 
 `scripts/mainline-workflow.py` 是主线批次的收口入口，复用原登记命令、required 解析器和现有 JSON 看板。执行交给版本控制内的 `mainline-run.py`，不执行 `.tmp` 中的驱动代码。每个批次使用唯一执行前缀；进程结束并取得后验收据后，入口生成哈希绑定的 required 快照，更新共享 board，并由同一快照渲染 Markdown 视图和 `CURRENT.md`。相同收据与输入不会增加 revision。`status` 只读取并显示失败项、未运行项、未终态收据及视图/证据漂移；`sync` 只归并终态，不会启动 Cargo。
 
-默认入口依赖当前本地登记的 board、baseline 和运行计划，这些证据位于被忽略的 `.sisyphus/evidence`，新 checkout 不自带它们。`status` 返回 `currentHead`、`baselineHead`、`headMatches`、`canSync` 和 `syncBlockedReason`；`canSync` 只说明 HEAD 条件匹配，不代表门禁已通过。提交改变 HEAD 后，旧批次继续保留原 HEAD 与原结果；`needsSync` 仅表示历史视图或收据漂移，不会把旧证据认证为新提交。`run` 与 `sync` 会先收尾已有哈希绑定的发布事务，再在新执行或采集前拒绝 HEAD 错配。继续验收须登记对应新 HEAD 的批次输入，不能改写旧 baseline SHA 或自动继承旧 Pass；当前入口不自动创建新批次。
+默认入口依赖当前本地登记的 board、baseline 和运行计划，这些证据位于被忽略的 `.sisyphus/evidence`，新 checkout 不自带它们。`status` 返回 `currentHead`、`baselineHead`、`headMatches`、`canSync` 和 `syncBlockedReason`；`canSync` 只说明 HEAD 条件匹配，不代表门禁已通过。提交改变 HEAD 后，旧批次继续保留原 HEAD 与原结果；`needsSync` 仅表示历史视图或收据漂移，不会把旧证据认证为新提交。`run` 与 `sync` 会先收尾已有哈希绑定的发布事务，再在新执行或采集前拒绝 HEAD 错配。继续验收时显式调用 `register`，不能改写旧 baseline SHA 或自动继承旧 Pass。
+
+`register` 要求 `.sisyphus/evidence/` 下尚不存在的唯一直接子目录，以及原运行计划和缓存退役收据的路径。它固定使用 `.sisyphus/evidence/required-gates-20261204/required-coverage.json` 作为登记规格种子，验证整个质量登记脚本和原 runtime 登记函数的完整 AST 文本兼容；登记发生实质变化时拒绝迁移。新 baseline 保存当前 HEAD、完整 Git/source 快照、锁文件摘要、环境路径及 SHA-256 和旧 board 历史引用。所有门均从 `NotRun` 开始，执行记录为空，不复用旧批次的 Pass、Fail 或尝试记录。已有 dirty 内容可以登记作诊断输入，但整体保持 `UNVERIFIED`；后续 `run` 和 `sync` 拒绝登记快照之后的源码、索引或锁文件漂移。
+
+新批次的 `board.md` 位于其 evidence 目录，canonical board 与 `CURRENT.md` 继续原位发布，生成视图不会反过来改变源码快照。登记先保存只写一次的 snapshot、baseline 和旧 board，再通过原有可恢复事务发布进度、视图与 CURRENT，最后写 board。发布前失败保留旧发布状态和新目录供追溯，重试需新唯一目录；存在 pending 发布时先恢复该事务。环境计划只作为执行配置引用，runner 保留原缓存、预算、资源和镜像约束，并把 `/evidence` 挂载指向新目录；历史环境引用本身不是新产品测试证据。
 
 ```powershell
 # 只读查看登记状态
 python -B scripts/mainline-workflow.py status
+
+# 为当前 HEAD 显式登记新批次；目录必须尚不存在
+python -B scripts/mainline-workflow.py register --evidence-dir .sisyphus/evidence/<unique-batch> --plan <original-rust-plan.json> --retirement <original-retirement-completed.json>
 
 # 执行精确注册的 spec，然后自动归并结果；prefix 必须唯一
 python -B scripts/mainline-workflow.py run <unique-prefix>

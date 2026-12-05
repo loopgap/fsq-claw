@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -176,6 +177,129 @@ class WorkflowTests(unittest.TestCase):
         historical = workflow.status(self.root, self.board_path)
         self.assertFalse(historical['canSync'])
         self.assertFalse(historical['needsSync'])
+
+    def registration_fixture(self):
+        runner_spec = importlib.util.spec_from_file_location('registration_runner', ROOT / 'scripts/mainline-run.py')
+        runner = importlib.util.module_from_spec(runner_spec)
+        runner_spec.loader.exec_module(runner)
+        subprocess.run(['git', 'init', '-q', str(self.root)], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(self.root), 'config', 'user.name', 'Workflow fixture'], check=True)
+        subprocess.run(['git', '-C', str(self.root), 'config', 'user.email', 'fixture@example.invalid'], check=True)
+        (self.root / '.gitignore').write_text('.sisyphus/\n.tmp/\n', encoding='utf-8')
+        self.view.write_text('# historical generated view\n', encoding='utf-8')
+        subprocess.run(['git', '-C', str(self.root), 'add', '.'], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(self.root), 'commit', '-qm', 'fixture'], check=True, capture_output=True)
+        (self.root / 'scripts/quality-contracts.psm1').write_text('# retained user change\n', encoding='utf-8')
+        self.current_head.return_value = runner.baseline(self.root)['head']
+        self.new_evidence = self.root / '.sisyphus/evidence/task-r2'
+        self.seed = self.root / workflow.BASELINE_SEED
+        self.seed.parent.mkdir(parents=True)
+        self.seed.write_bytes(workflow.encoded(dict(head='historical', rows=[dict(status='Pass')])))
+        for name in ('rust-plan.json', 'retirement-completed.json'):
+            (self.evidence / name).write_bytes(b'{}\n')
+        self.registration_runner = runner
+        def create(seed_path, source_path, environment, history):
+            self.assertEqual(self.seed, seed_path)
+            rows = [dict(name='runtime-all-contracts' if i == 0 else f'gate-{i}', required=i < 79,
+                         status='NotRun', execution=None, previousAttempts=[]) for i in range(80)]
+            return dict(kind='mainline-baseline', schemaVersion=1, head=workflow.read(source_path)['head'],
+                rows=rows, sourceSnapshot=dict(path=workflow.relative(self.root, source_path),
+                    sha256=workflow.file_hash(source_path)), history=dict(history, head='test-head'),
+                executionEnvironment=environment, seed=dict(path=workflow.relative(self.root, seed_path),
+                    sha256=workflow.file_hash(seed_path)), counts=dict(allRows=dict(Pass=0, Fail=0, NotRun=80),
+                    requiredRows=dict(Pass=0, Fail=0, NotRun=79)))
+        self.registration_mapper = mock.Mock(side_effect=create)
+        self.module_patch = mock.patch.object(workflow.runpy, 'run_path', side_effect=lambda path:
+            dict(baseline=runner.baseline) if path.endswith('mainline-run.py') else dict(create_baseline=self.registration_mapper))
+        self.module_patch.start()
+        self.addCleanup(self.module_patch.stop)
+
+    def collect_registered(self, root, config, destination):
+        coverage = workflow.read(root / config['baseline'])
+        snapshot = workflow.read(root / coverage['sourceSnapshot']['path'])
+        if snapshot != self.registration_runner.baseline(root):
+            raise ValueError('registered source snapshot differs from current inputs')
+        result = dict(rows=coverage['rows'], counts=coverage['counts'], verifiedNewEvidenceSha256={},
+                      unfinishedReceipts=[])
+        destination.write_bytes(workflow.encoded(result))
+        return result
+
+    def register(self):
+        with workflow.workflow_lock(self.root) as work:
+            return workflow.register(self.root, self.board_path, work, str(self.new_evidence),
+                str(self.evidence / 'rust-plan.json'), str(self.evidence / 'retirement-completed.json'),
+                collector=self.collect_registered)
+
+    def test_register_starts_all_notrun_preserves_history_and_snapshot_across_sync(self):
+        self.registration_fixture()
+        old_board, old_view, old_seed = self.board_path.read_bytes(), self.view.read_bytes(), self.seed.read_bytes()
+        before = self.registration_runner.baseline(self.root)
+        first = self.register()
+        baseline = workflow.read(self.new_evidence / 'baseline.json')
+        self.assertTrue(first['changed'])
+        self.assertEqual(dict(Pass=0, Fail=0, NotRun=79), first['required'])
+        self.assertEqual(80, len(baseline['rows']))
+        self.assertTrue(all(row['status'] == 'NotRun' and row['execution'] is None and row['previousAttempts'] == []
+                            for row in baseline['rows']))
+        self.assertEqual(old_board, (self.new_evidence / 'history-board.json').read_bytes())
+        self.assertEqual(old_view, self.view.read_bytes())
+        self.assertEqual(old_seed, self.seed.read_bytes())
+        self.assertTrue((self.new_evidence / 'board.md').is_file())
+        self.assertEqual(before, self.registration_runner.baseline(self.root))
+        for _ in range(2):
+            result = self.publish(self.collect_registered)
+            self.assertFalse(result['changed'])
+            self.assertEqual(first['revision'], result['revision'])
+            self.assertEqual(before, self.registration_runner.baseline(self.root))
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            self.register()
+
+    def test_register_failures_preserve_old_publication_and_never_reuse_directory(self):
+        self.registration_fixture()
+        before = {path: path.read_bytes() for path in (self.board_path, self.current, self.view)}
+        self.registration_mapper.side_effect = ValueError('quality registry changed')
+        with self.assertRaisesRegex(ValueError, 'quality registry changed'):
+            self.register()
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+        self.assertTrue(self.new_evidence.is_dir())
+        self.assertFalse((self.root / '.tmp/mainline-workflow/pending.json').exists())
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            self.register()
+
+    def test_register_recovery_and_source_drift_preserve_published_state(self):
+        self.registration_fixture()
+        recover = workflow.recover
+        calls = 0
+        def interrupt(root, work):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise OSError('register interrupted before board commit')
+            return recover(root, work)
+        with mock.patch.object(workflow, 'recover', side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, 'register interrupted'):
+                self.register()
+        self.assertEqual('test-head', workflow.read(self.board_path)['head'])
+        work = self.root / '.tmp/mainline-workflow'
+        self.assertTrue(recover(self.root, work))
+        self.assertFalse(workflow.status(self.root, self.board_path)['needsSync'])
+        before = {path: path.read_bytes() for path in (self.board_path, self.current, self.new_evidence / 'board.md')}
+        (self.root / 'scripts/quality-contracts.psm1').write_text('# later change\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'snapshot differs'):
+            self.publish(self.collect_registered)
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+
+    def test_register_rejects_concurrent_board_change_after_baseline_creation(self):
+        self.registration_fixture()
+        create = self.registration_mapper.side_effect
+        def edit(*args):
+            result = create(*args)
+            self.board_path.write_bytes(b'operator change\n')
+            return result
+        self.registration_mapper.side_effect = edit
+        with self.assertRaisesRegex(ValueError, 'Concurrent edit preserved'):
+            self.register()
+        self.assertEqual(b'operator change\n', self.board_path.read_bytes())
 
     def test_mapper_failure_keeps_published_files_untouched(self):
         self.publish()

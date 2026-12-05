@@ -22,6 +22,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BOARD = '.sisyphus/evidence/mainline-20261130-session/space-management-r3/board.json'
+BASELINE_SEED = '.sisyphus/evidence/required-gates-20261204/required-coverage.json'
 OWNER = 'scripts/mainline-workflow.py:v1'
 EXECUTION_ROWS = frozenset({
     '完整 required 门与跨平台资格',
@@ -154,22 +155,29 @@ def receipt_inventory(root, config):
     patterns = ('*-result.json', '*.process.json', '*-contract.json', '*-test-evidence.json',
                 '*-proof-failure.json', '*-source-*.json')
     files = {path for pattern in patterns for path in directory.glob(pattern)}
-    plan_path = checked_path(root, directory / 'test-efficiency-plan.json')
-    timing_path = checked_path(root, directory / 'test-timing-review.json')
-    source_review_path = checked_path(root, directory / 'runtime-receipt-source-review.json')
-    plan, timing, review = read(plan_path), read(timing_path), read(source_review_path)
     dependencies = {config['baseline'], 'Cargo.lock', 'crates/claw-gui/package-lock.json',
         'scripts/quality-check.ps1', 'scripts/quality-contracts.psm1', 'scripts/check-test-execution.ps1',
         'scripts/mainline-required-progress.py', 'scripts/mainline-workflow.py', 'scripts/mainline-run.py',
         'scripts/mainline-test-evidence.ps1', 'scripts/verification-cache-artifacts.py',
         'tests/quality_runtime_contracts.ps1', 'tests/test_mainline_required_progress.py',
         'tests/test_mainline_workflow.py', 'tests/test_mainline_run.py', 'tests/test_mainline_cache_artifacts.py',
-        'tools/embodied/tests/test_mainline_automation.py', relative(root, plan_path), relative(root, timing_path),
-        relative(root, source_review_path)}
-    dependencies.update(plan.get('sourceSha256', {}))
-    dependencies.update(timing.get('sourceSha256', {}))
-    dependencies.update(review.get('sourceSha256', {}))
-    dependencies.update(item['path'] for item in review.get('evidenceInputs', []))
+        'tools/embodied/tests/test_mainline_automation.py'}
+    coverage = read(checked_path(root, config['baseline']))
+    if coverage.get('kind') == 'mainline-baseline':
+        references = [coverage[name] for name in ('sourceSnapshot', 'seed', 'history')]
+        references.extend(coverage['executionEnvironment'].values())
+        dependencies.update(item['path'] for item in references)
+        dependencies.update(read(checked_path(root, coverage['sourceSnapshot']['path']))['sources'])
+    else:
+        plan_path = checked_path(root, directory / 'test-efficiency-plan.json')
+        timing_path = checked_path(root, directory / 'test-timing-review.json')
+        source_review_path = checked_path(root, directory / 'runtime-receipt-source-review.json')
+        plan, timing, review = read(plan_path), read(timing_path), read(source_review_path)
+        dependencies.update(relative(root, path) for path in (plan_path, timing_path, source_review_path))
+        dependencies.update(plan.get('sourceSha256', {}))
+        dependencies.update(timing.get('sourceSha256', {}))
+        dependencies.update(review.get('sourceSha256', {}))
+        dependencies.update(item['path'] for item in review.get('evidenceInputs', []))
     files.update(checked_path(root, name) for name in dependencies)
     return {relative(root, path): file_hash(checked_path(root, path)) for path in sorted(files)}
 
@@ -220,7 +228,7 @@ def summarize(root, progress):
     failures = [row['name'] for row in rows if row['required'] and row['status'] == 'Fail']
     pending = list(progress.get('unfinishedReceipts', []))
     runtime = next((row for row in rows if row['name'] == 'runtime-all-contracts'), {})
-    execution = runtime.get('execution', {})
+    execution = runtime.get('execution') or {}
     failed_tests, failed_batches, warnings, raw_executions, parsed_executions = [], [], [], 0, 0
     report_name = execution.get('wrapperReport')
     if report_name:
@@ -362,11 +370,14 @@ def recover(root, work):
     return True
 
 
-def sync(root, board_path, work, evidence_dir=None, baseline=None, collector=collect):
+def sync(root, board_path, work, evidence_dir=None, baseline=None, collector=collect,
+         registered_board=None, expected_board_sha=None):
     # Finish an already bound historical publication before considering new evidence.
     recover(root, work)
     board_bytes = board_path.read_bytes()
-    board = json.loads(board_bytes)
+    if expected_board_sha is not None and digest(board_bytes) != expected_board_sha:
+        raise ValueError('Concurrent edit preserved: registration board changed')
+    board = copy.deepcopy(registered_board) if registered_board is not None else json.loads(board_bytes)
     config = configuration(root, board_path, board, evidence_dir, baseline)
     head_state(root, board, config, require_match=True)
     validate_mapping(root, board)
@@ -490,6 +501,53 @@ def sync(root, board_path, work, evidence_dir=None, baseline=None, collector=col
         raise
 
 
+def register(root, board_path, work, evidence_dir, plan, retirement, collector=collect):
+    """Register current inputs in a new directory, then use the board-last publisher."""
+    recover(root, work)
+    directory = checked_path(root, evidence_dir)
+    if (directory.parent != checked_path(root, '.sisyphus/evidence') or
+            not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,100}', directory.name)):
+        raise ValueError('register requires a unique direct evidence subdirectory')
+    if directory.exists():
+        raise ValueError('Registration directory already exists; use a new unique directory')
+    board_bytes = board_path.read_bytes()
+    board = json.loads(board_bytes)
+    validate_mapping(root, board)
+    old_config = configuration(root, board_path, board)
+    references = {}
+    for key, value in (('plan', plan), ('retirement', retirement)):
+        path = checked_path(root, value)
+        if not path.is_file():
+            raise ValueError(f'Missing registration {key}: {path}')
+        references[key] = dict(path=relative(root, path), sha256=file_hash(path))
+    runner = runpy.run_path(str(root / 'scripts/mainline-run.py'))
+    mapper = runpy.run_path(str(root / 'scripts/mainline-required-progress.py'))
+    snapshot = runner['baseline'](root)
+    directory.mkdir()
+    snapshot_path, history_path = directory / 'source-snapshot.json', directory / 'history-board.json'
+    atomic_write(snapshot_path, encoded(snapshot))
+    atomic_write(history_path, board_bytes)
+    baseline_path = directory / 'baseline.json'
+    coverage = mapper['create_baseline'](checked_path(root, BASELINE_SEED), snapshot_path, references,
+        dict(path=relative(root, history_path), sha256=digest(board_bytes)))
+    atomic_write(baseline_path, encoded(coverage))
+    if board_path.read_bytes() != board_bytes:
+        raise ValueError('Concurrent edit preserved: registration board changed')
+    board['head'] = coverage['head']
+    active = board['activeBatch']
+    active.update(taskId=directory.name, requiredCoverage=relative(root, baseline_path),
+        renderedView=relative(root, directory / 'board.md'), execution=[])
+    active['workflow'] = dict(config=dict(evidenceDir=relative(root, directory),
+        baseline=relative(root, baseline_path), baselineSha256=file_hash(baseline_path),
+        view=active['renderedView'], current=old_config['current']),
+        currentHistory=relative(root, directory / 'CURRENT-before-registration.md'))
+    for row in active['rows']:
+        if is_execution_row(row):
+            row['evidence'] = []
+    return sync(root, board_path, work, collector=collector, registered_board=board,
+                expected_board_sha=digest(board_bytes))
+
+
 def status(root, board_path):
     board = read(board_path)
     workflow = board['activeBatch'].get('workflow', {})
@@ -520,11 +578,13 @@ def status(root, board_path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('sync', 'status', 'run', 'clean'))
+    parser.add_argument('action', choices=('sync', 'status', 'run', 'clean', 'register'))
     parser.add_argument('prefix', nargs='?')
     parser.add_argument('--board', default=DEFAULT_BOARD)
     parser.add_argument('--evidence-dir')
     parser.add_argument('--baseline')
+    parser.add_argument('--plan')
+    parser.add_argument('--retirement')
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
     board_path = checked_path(ROOT, args.board)
@@ -533,6 +593,10 @@ def main(argv=None):
             result = status(ROOT, board_path)
         elif args.action == 'clean':
             result = dict(applied=args.apply, eligible=clean_stages(ROOT, work, args.apply))
+        elif args.action == 'register':
+            if not args.evidence_dir or not args.plan or not args.retirement or args.baseline:
+                raise ValueError('register requires --evidence-dir, --plan and --retirement, using the fixed seed')
+            result = register(ROOT, board_path, work, args.evidence_dir, args.plan, args.retirement)
         else:
             code = 0
             if args.action == 'run':

@@ -152,7 +152,6 @@ def prepare(root, board_path, prefix):
         raise ValueError('Invalid mainline task directory')
     config = active.get('workflow', {}).get('config', {})
     out = repository_path(root, config.get('evidenceDir', '.sisyphus/evidence/' + task))
-    plan = load(out / 'rust-plan.json')
     spec_path = out / (prefix + '.spec.json')
     spec = load(spec_path)
     coverage_path = repository_path(root, config.get('baseline', active['requiredCoverage']))
@@ -162,6 +161,23 @@ def prepare(root, board_path, prefix):
         if sha(coverage_path) != coverage['baselineCoverageSha256']:
             raise ValueError('Baseline coverage hash changed')
         coverage = load(coverage_path)
+    if coverage.get('kind') == 'mainline-baseline':
+        if coverage['schemaVersion'] != 1 or sha(coverage_path) != config.get('baselineSha256'):
+            raise ValueError('Registered baseline hash or schema changed')
+        references = [coverage[name] for name in ('sourceSnapshot', 'seed', 'history')]
+        if set(coverage['executionEnvironment']) != {'plan', 'retirement'}:
+            raise ValueError('Registered execution environment changed')
+        references.extend(coverage['executionEnvironment'].values())
+        for reference in references:
+            path = repository_path(root, reference['path'])
+            if sha(path) != reference['sha256']:
+                raise ValueError('Registered baseline reference changed: ' + reference['path'])
+        snapshot = load(repository_path(root, coverage['sourceSnapshot']['path']))
+        if snapshot['head'] != coverage['head'] or snapshot != baseline(root):
+            raise ValueError('Registered source snapshot differs from current inputs')
+        plan = load(repository_path(root, coverage['executionEnvironment']['plan']['path']))
+    else:
+        plan = load(out / 'rust-plan.json')
     registration = spec['registration']
     if (spec['command'] != registration['command'] or not any(
             row['name'] == registration['name'] and row['registeredCommand'] == spec['command']
@@ -172,6 +188,10 @@ def prepare(root, board_path, prefix):
     if any((out / (prefix + suffix)).exists() for suffix in suffixes):
         raise ValueError('Receipt prefix already has an execution attempt')
     argv = list(plan['minimal']['argv'])
+    if coverage.get('kind') == 'mainline-baseline':
+        for index, value in enumerate(argv):
+            if value.startswith('type=bind,src=') and value.endswith(',dst=/evidence'):
+                argv[index] = 'type=bind,src=' + out.as_posix() + ',dst=/evidence'
     argv[argv.index('--') + 1:] = spec['command']
     argv[argv.index('--name') + 1] = 'fsq-claw-' + prefix + '-r10'
     owner = uuid.uuid4().hex
@@ -210,8 +230,15 @@ def run(root, board_path, prefix):
     out, spec_path, spec, argv, owner = prepare(root, board_path, prefix)
     docker, name = argv[:argv.index('run')], argv[argv.index('--name') + 1]
     before = baseline(root)
+    active = load(board_path)['activeBatch']
+    config = active.get('workflow', {}).get('config', {})
+    coverage_path = repository_path(root, config.get('baseline', active['requiredCoverage']))
+    coverage = load(coverage_path)
+    new_baseline = coverage.get('kind') == 'mainline-baseline'
+    if new_baseline and before != load(repository_path(root, coverage['sourceSnapshot']['path'])):
+        raise ValueError('Registered source snapshot differs from current inputs')
     save(out / (prefix + '-source-before.json'), before)
-    if not (out / 'retirement-completed.json').is_file():
+    if not new_baseline and not (out / 'retirement-completed.json').is_file():
         raise ValueError('Original cache retirement precondition is missing')
     consumers = invoke(docker + ['ps', '-a', '--filter', 'volume=fsq-claw-verify-cache',
         '--format', '{{.ID}} {{.Names}}'])
@@ -222,14 +249,17 @@ def run(root, board_path, prefix):
         raise ValueError('Cache has no measured space below the existing stop threshold')
     contract_path = out / (prefix + '-contract.json')
     direct_test = spec['command'][:2] == ['cargo', 'test']
-    save(contract_path, dict(argv=argv, registration=spec['registration'], image=IMAGE,
+    contract = dict(argv=argv, registration=spec['registration'], image=IMAGE,
         driverSha256=sha(Path(__file__)), specSha256=sha(spec_path), samplerSha256=sha(Path(__file__)),
         samplerSource='scripts/mainline-run.py:sample_cache', containerOwner=owner,
         formalBudgetBytes=BUDGET, observationStopThresholdBytes=STOP, sampleIntervalSeconds=3,
         samplingMode='independent-read-only-container',
         captureMode='merged-at-process' if direct_test else 'separate-streams',
         timeLimitSeconds=900, pre=pre, sourceBeforeSha256=sha(out / (prefix + '-source-before.json')),
-        limitation='Periodic observations are not an instantaneous peak guarantee. No allowance or alternate target.'))
+        limitation='Periodic observations are not an instantaneous peak guarantee. No allowance or alternate target.')
+    if new_baseline:
+        contract['baselineCoverageSha256'] = sha(coverage_path)
+    save(contract_path, contract)
     stdout, stderr = out / (prefix + '.stdout'), out / (prefix + '.stderr')
     samples, failures, stop_reason, stop_receipt, runner_error = [], [], None, None, None
     process, code, terminated = None, None, False
