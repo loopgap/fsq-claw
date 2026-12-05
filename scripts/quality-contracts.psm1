@@ -202,6 +202,7 @@ function Get-TestSectionEvidence {
     $wantedBin = $SectionBin.Replace('-', '_')
     $sectionLines = $null
     $sectionHeader = $null
+    $afterNextSectionHeader = $false
     $reader = [IO.File]::OpenText($LogPath)
     try {
     while ($null -ne ($rawLine = $reader.ReadLine())) {
@@ -219,12 +220,16 @@ function Get-TestSectionEvidence {
                 $sectionHeader = $line.Trim()
             }
             else {
-                # A new section begins: stop collecting a previously matched one.
-                if ($null -ne $sectionLines) { break }
+                # PowerShell can merge the next target's stderr header before
+                # the prior target's stdout summary. Accept only the text up
+                # to the next harness start; a repeated artifact header follows
+                # the same rule and cannot lend its own test result backwards.
+                if ($null -ne $sectionLines) { $afterNextSectionHeader = $true }
             }
             continue
         }
         if ($null -ne $sectionLines) {
+            if ($afterNextSectionHeader -and $line -match '^\s*running\s+[0-9]+\s+tests?$') { break }
             $sectionLines.Add($line)
         }
     }
@@ -473,6 +478,8 @@ function Invoke-ContractTest {
     $exe = $actualCommand[0]
     $commandArgs = @($actualCommand | Select-Object -Skip 1)
     $global:LASTEXITCODE = $null
+    $started = [DateTimeOffset]::UtcNow
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         & $exe @commandArgs 2>&1 | ForEach-Object {
             $line = [string]$_
@@ -487,7 +494,11 @@ function Invoke-ContractTest {
         }
         $exitCode = $LASTEXITCODE
     }
-    finally { $stream.Dispose() }
+    finally {
+        $timer.Stop()
+        $completed = [DateTimeOffset]::UtcNow
+        $stream.Dispose()
+    }
     $requiredSections = if ($SectionKind) {
         @([pscustomobject]@{ SectionKind=$SectionKind; SectionBin=$SectionBin; RequiredTests=$RequiredTests })
     } else { @($Sections) }
@@ -529,6 +540,9 @@ function Invoke-ContractTest {
     [pscustomobject]@{
         Passed = $passed
         ExitCode = $exitCode
+        DurationMs = $timer.ElapsedMilliseconds
+        StartedUtc = $started.ToString('o')
+        CompletedUtc = $completed.ToString('o')
         RunningTests = $running
         ExecutedTests = $executed
         Sections = $evidence

@@ -1,0 +1,331 @@
+"""Execute one registered mainline command with the existing cache and bounds.
+
+The owning workflow holds the writer lock. Receipts are append-only; cancellation
+stops only the container carrying this attempt's ownership label.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+from pathlib import Path
+import re
+import runpy
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_BOARD = '.sisyphus/evidence/mainline-20261130-session/space-management-r3/board.json'
+BUDGET = 8 * 1024**3
+STOP = BUDGET - 64 * 1024**2
+IMAGE = 'sha256:50db031416dd304408002449861fb518f4b7b79560c8f8d7e6342849e0b261a8'
+OWNER_LABEL = 'fsq-claw.mainline-run'
+SAMPLE_CODE = "import runpy; runpy.run_path('/repo/scripts/mainline-run.py')['sample_cache']()"
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load(path):
+    return json.loads(path.read_bytes())
+
+
+def repository_path(root, value):
+    path = Path(value)
+    path = (path if path.is_absolute() else root / path).resolve()
+    path.relative_to(root.resolve())
+    return path
+
+
+def save(path, value):
+    with path.open('x', encoding='utf-8', newline='\n') as stream:
+        json.dump(value, stream, ensure_ascii=False, indent=2)
+        stream.write('\n')
+
+
+def baseline(root):
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=root)
+    names = git('ls-files', '--cached', '--others', '--exclude-standard', '-z').decode().split('\0')
+    sources = {name: sha(root / name) for name in names if name and (root / name).is_file()}
+    return dict(head=git('rev-parse', 'HEAD').decode().strip(),
+        status=git('status', '--short', '--branch').decode(),
+        indexEntriesSha256=hashlib.sha256(git('ls-files', '--stage', '-z')).hexdigest(), sources=sources)
+
+
+def sample_cache():
+    """Reuse the cache guard, retrying only leaves removed during measurement."""
+    guard = runpy.run_path('/repo/scripts/verification-cache.py')
+    control, native = Path('/control'), Path('/native')
+    guard['validate_native'](control, native)
+    missing = []
+    for attempt in range(1, 4):
+        try:
+            amount = guard['size'](control, native)
+        except FileNotFoundError as error:
+            missing.append(dict(attempt=attempt, type=type(error).__name__, path=error.filename))
+            if attempt == 3:
+                raise
+        else:
+            result = dict(combinedBytes=amount, budgetBytes=guard['BUDGET'],
+                withinBudget=amount <= guard['BUDGET'], attempts=attempt, transientMissing=missing)
+            print(json.dumps(result), flush=True)
+            return result
+
+
+def invoke(argv, timeout=30):
+    try:
+        child = subprocess.run(argv, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)
+        return dict(argv=argv, exitCode=child.returncode, stdout=child.stdout, stderr=child.stderr)
+    except subprocess.TimeoutExpired as error:
+        streams = [value.decode(errors='replace') if isinstance(value, bytes) else value or ''
+                   for value in (error.stdout, error.stderr)]
+        return dict(argv=argv, exitCode=124, stdout=streams[0], stderr=streams[1], timedOut=True)
+    except OSError as error:
+        return dict(argv=argv, exitCode=127, stdout='', stderr=f'{type(error).__name__}: {error}')
+
+
+def outside_measure(root, docker):
+    owner = uuid.uuid4().hex
+    name = 'fsq-claw-mainline-measure-' + owner
+    argv = docker + ['run', '--rm', '--name', name, '--label', OWNER_LABEL + '=' + owner,
+        '--network', 'none', '--read-only',
+        '--mount', f'type=bind,src={root.as_posix()},dst=/repo,readonly',
+        '--mount', 'type=bind,src=D:/Destop/test/fsq-claw-build-cache,dst=/control,readonly',
+        '--mount', 'type=volume,src=fsq-claw-verify-cache,dst=/native,readonly,volume-nocopy',
+        '--workdir', '/repo', IMAGE, 'python', '-B', '-c', SAMPLE_CODE]
+    try:
+        result = invoke(argv, timeout=60)
+    except KeyboardInterrupt:
+        previous_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            cleanup = stop_owned(docker, name, owner, immediate=True)
+            print(json.dumps(dict(measurementInterrupted=True, cleanup=cleanup)), file=sys.stderr)
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
+        raise
+    if result['exitCode']:
+        result['cleanup'] = stop_owned(docker, name, owner, immediate=True)
+        raise RuntimeError('Cache measurement failed: ' + json.dumps(result))
+    return json.loads(result['stdout'])
+
+
+def stop_owned(docker, name, owner, immediate=False):
+    """Resolve the exact owner label before stopping by container ID."""
+    query = docker + ['ps', '-a', '--filter', 'name=^/' + name + '$', '--format',
+        '{{.ID}} {{.Label "' + OWNER_LABEL + '"}} {{.State}}']
+    observed = invoke(query)
+    receipt = dict(observation=observed, containerStopped=False)
+    if observed['exitCode']:
+        return receipt
+    rows = [line.split() for line in observed['stdout'].splitlines() if line.strip()]
+    if not rows:
+        receipt['containerStopped'] = True
+        return receipt
+    if len(rows) != 1 or len(rows[0]) != 3 or rows[0][1] != owner:
+        receipt['error'] = 'Container identity does not match this attempt; no stop issued'
+        return receipt
+    identity, _, state = rows[0]
+    if state in ('exited', 'dead'):
+        receipt['containerStopped'] = True
+        return receipt
+    receipt['stop'] = invoke(docker + ['stop', '--time', '0' if immediate else '10', identity])
+    receipt['verification'] = invoke(docker + ['ps', '-a', '--filter', 'id=' + identity,
+        '--format', '{{.State}}'])
+    verification = receipt['verification']
+    receipt['containerStopped'] = (verification['exitCode'] == 0 and
+        verification['stdout'].strip() in ('', 'exited', 'dead'))
+    return receipt
+
+
+def prepare(root, board_path, prefix):
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,100}', prefix):
+        raise ValueError('A safe, unique receipt prefix is required')
+    active = load(board_path)['activeBatch']
+    task = active['taskId']
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,100}', task):
+        raise ValueError('Invalid mainline task directory')
+    config = active.get('workflow', {}).get('config', {})
+    out = repository_path(root, config.get('evidenceDir', '.sisyphus/evidence/' + task))
+    plan = load(out / 'rust-plan.json')
+    spec_path = out / (prefix + '.spec.json')
+    spec = load(spec_path)
+    coverage_path = repository_path(root, config.get('baseline', active['requiredCoverage']))
+    coverage = load(coverage_path)
+    if 'baselineCoveragePath' in coverage:
+        coverage_path = repository_path(root, coverage['baselineCoveragePath'])
+        if sha(coverage_path) != coverage['baselineCoverageSha256']:
+            raise ValueError('Baseline coverage hash changed')
+        coverage = load(coverage_path)
+    registration = spec['registration']
+    if (spec['command'] != registration['command'] or not any(
+            row['name'] == registration['name'] and row['registeredCommand'] == spec['command']
+            for row in coverage['rows'])):
+        raise ValueError('Actual command is not the exact registered command')
+    suffixes = ('-result.json', '-contract.json', '-process.json', '.stdout', '.stderr',
+        '-source-before.json', '-source-after.json', '-test-evidence.json', '-proof-failure.json')
+    if any((out / (prefix + suffix)).exists() for suffix in suffixes):
+        raise ValueError('Receipt prefix already has an execution attempt')
+    argv = list(plan['minimal']['argv'])
+    argv[argv.index('--') + 1:] = spec['command']
+    argv[argv.index('--name') + 1] = 'fsq-claw-' + prefix + '-r10'
+    owner = uuid.uuid4().hex
+    extra = ['--label', OWNER_LABEL + '=' + owner]
+    for mount in spec.get('extraMounts', []):
+        extra.extend(['--mount', mount])
+    for setting in spec.get('extraEnvironment', []):
+        extra.extend(['-e', setting])
+    argv[argv.index(IMAGE):argv.index(IMAGE)] = extra
+    return out, spec_path, spec, argv, owner
+
+
+def publish_test_evidence(root, out, prefix):
+    """Delegate proof to the original PowerShell parsers; never rerun Cargo."""
+    helper = repository_path(root, 'scripts/mainline-test-evidence.ps1')
+    command = ['pwsh', '-NoProfile', '-File', str(helper), '-Root', str(root),
+        '-EvidenceDirectory', str(out), '-Prefix', prefix]
+    parsed = invoke(command, timeout=60)
+    try:
+        if parsed['exitCode']:
+            raise ValueError('Original-parser proof helper failed')
+        proof = json.loads(parsed['stdout'])
+        outer_path = out / (prefix + '-result.json')
+        if proof['outerResultSha256'] != sha(outer_path):
+            raise ValueError('Proof helper returned an unrelated outer result')
+        save(out / (prefix + '-test-evidence.json'), proof)
+        return proof['passed'] is True
+    except (ValueError, KeyError) as error:
+        save(out / (prefix + '-proof-failure.json'), dict(error=str(error), helper=command,
+            helperSha256=sha(helper), outerResultSha256=sha(out / (prefix + '-result.json')),
+            invocation=parsed, certification='UNVERIFIED; product result retained; proof unavailable'))
+        return False
+
+
+def run(root, board_path, prefix):
+    out, spec_path, spec, argv, owner = prepare(root, board_path, prefix)
+    docker, name = argv[:argv.index('run')], argv[argv.index('--name') + 1]
+    before = baseline(root)
+    save(out / (prefix + '-source-before.json'), before)
+    if not (out / 'retirement-completed.json').is_file():
+        raise ValueError('Original cache retirement precondition is missing')
+    consumers = invoke(docker + ['ps', '-a', '--filter', 'volume=fsq-claw-verify-cache',
+        '--format', '{{.ID}} {{.Names}}'])
+    if consumers['exitCode'] or consumers['stdout'].strip():
+        raise ValueError('Cache consumer check failed: ' + json.dumps(consumers))
+    pre = outside_measure(root, docker)
+    if not pre['withinBudget'] or pre['combinedBytes'] >= STOP:
+        raise ValueError('Cache has no measured space below the existing stop threshold')
+    contract_path = out / (prefix + '-contract.json')
+    direct_test = spec['command'][:2] == ['cargo', 'test']
+    save(contract_path, dict(argv=argv, registration=spec['registration'], image=IMAGE,
+        driverSha256=sha(Path(__file__)), specSha256=sha(spec_path), samplerSha256=sha(Path(__file__)),
+        samplerSource='scripts/mainline-run.py:sample_cache', containerOwner=owner,
+        formalBudgetBytes=BUDGET, observationStopThresholdBytes=STOP, sampleIntervalSeconds=3,
+        samplingMode='independent-read-only-container',
+        captureMode='merged-at-process' if direct_test else 'separate-streams',
+        timeLimitSeconds=900, pre=pre, sourceBeforeSha256=sha(out / (prefix + '-source-before.json')),
+        limitation='Periodic observations are not an instantaneous peak guarantee. No allowance or alternate target.'))
+    stdout, stderr = out / (prefix + '.stdout'), out / (prefix + '.stderr')
+    samples, failures, stop_reason, stop_receipt, runner_error = [], [], None, None, None
+    process, code, terminated = None, None, False
+    clock, started = time.monotonic(), dt.datetime.now(dt.timezone.utc).isoformat()
+    with stdout.open('xb') as output, stderr.open('xb') as error_output:
+        try:
+            process = subprocess.Popen(argv, cwd=root, stdout=output,
+                stderr=subprocess.STDOUT if direct_test else error_output)
+            while process.poll() is None:
+                time.sleep(3)
+                if process.poll() is not None:
+                    break
+                try:
+                    # Cache observation must outlive the tested container's exit.
+                    observed = outside_measure(root, docker)
+                except Exception as error:
+                    failures.append(dict(type=type(error).__name__, error=str(error),
+                        seconds=time.monotonic() - clock))
+                    stop_reason = 'SamplerFailed'
+                else:
+                    observed['seconds'] = time.monotonic() - clock
+                    samples.append(observed)
+                    print(json.dumps(observed), flush=True)
+                    if observed['combinedBytes'] >= STOP:
+                        stop_reason = 'StoppedByBudgetObservation'
+                if time.monotonic() - clock >= 900:
+                    stop_reason = 'StoppedByTimeBound'
+                if stop_reason:
+                    break
+        except KeyboardInterrupt:
+            stop_reason = 'Interrupted'
+        except Exception as error:
+            stop_reason, runner_error = 'RunnerFailed', f'{type(error).__name__}: {error}'
+        finally:
+            # A second Ctrl-C must not abandon error, budget or interrupt cleanup.
+            previous_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            try:
+                if process is not None:
+                    if stop_reason:
+                        stop_receipt = stop_owned(docker, name, owner,
+                            immediate=stop_reason == 'StoppedByBudgetObservation')
+                    try:
+                        code = process.wait(timeout=60)
+                        terminated = True
+                    except subprocess.TimeoutExpired:
+                        stop_reason = stop_reason or 'DockerClientWaitTimedOut'
+                        if stop_receipt is None:
+                            stop_receipt = stop_owned(docker, name, owner)
+                        process.kill()
+                        try:
+                            code = process.wait(timeout=10)
+                            terminated = True
+                        except subprocess.TimeoutExpired:
+                            runner_error = 'Docker client did not terminate after its exact process was killed'
+                    if code != 0 and stop_receipt is None:
+                        stop_receipt = stop_owned(docker, name, owner)
+                        if not stop_receipt['containerStopped'] or 'stop' in stop_receipt:
+                            stop_reason = stop_reason or 'DockerClientFailed'
+            finally:
+                signal.signal(signal.SIGINT, previous_handler)
+    process_path = out / (prefix + '-process.json')
+    save(process_path, dict(registration=spec['registration'], dockerClientPid=process.pid if process else None,
+        containerName=name, argv=argv, startedUtc=started, finishedUtc=dt.datetime.now(dt.timezone.utc).isoformat(),
+        seconds=time.monotonic() - clock, exitCode=code, stopReason=stop_reason, stopReceipt=stop_receipt,
+        runnerError=runner_error, clientTerminated=terminated, samples=samples, sampleFailures=failures,
+        stdoutSha256=sha(stdout), stderrSha256=sha(stderr), contractSha256=sha(contract_path),
+        postflightPending=True, certification='UNVERIFIED; process termination evidence only'))
+    if not terminated or (stop_receipt and not stop_receipt['containerStopped']):
+        return 130 if stop_reason == 'Interrupted' else 1
+    # Failure here leaves only a process receipt; incomplete postflight is never Pass.
+    post = outside_measure(root, docker)
+    after = baseline(root)
+    save(out / (prefix + '-source-after.json'), after)
+    stable = before == after
+    status = 'Pass' if code == 0 and stop_reason is None and post['withinBudget'] and stable else 'Fail'
+    save(out / (prefix + '-result.json'), dict(registration=spec['registration'], startedUtc=started,
+        finishedUtc=dt.datetime.now(dt.timezone.utc).isoformat(), seconds=time.monotonic() - clock,
+        exitCode=code, result=status, stopReason=stop_reason, stopReceipt=stop_receipt, pre=pre, post=post,
+        samples=samples, sampleFailures=failures,
+        observedPeakBytes=max([pre['combinedBytes'], post['combinedBytes']] + [s['combinedBytes'] for s in samples]),
+        sourceStable=stable, stdoutSha256=sha(stdout), stderrSha256=sha(stderr),
+        registeredCommandActuallyStarted=True,
+        certification='UNVERIFIED; one bounded command; see registration for exact evidence scope'))
+    if direct_test and stable and stop_reason is None:
+        if not publish_test_evidence(root, out, prefix):
+            return 1
+    return 130 if stop_reason == 'Interrupted' else 0 if status == 'Pass' else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--board', default=DEFAULT_BOARD)
+    parser.add_argument('prefix')
+    args = parser.parse_args(argv)
+    return run(ROOT, repository_path(ROOT, args.board), args.prefix)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

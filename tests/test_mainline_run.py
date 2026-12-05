@@ -1,0 +1,369 @@
+"""Exercise bounded-runner lifecycles without launching Docker or Cargo."""
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location('mainline_run', ROOT / 'scripts/mainline-run.py')
+runner = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(runner)
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.out = self.root / '.sisyphus/evidence/task-r1'
+        self.out.mkdir(parents=True)
+        self.prefix = 'example'
+        self.command = ['cargo', 'test', '--locked', '-p', 'claw-runtime', '--lib']
+        self.coverage = self.out / 'baseline.json'
+        runner.save(self.coverage, dict(rows=[dict(name='runtime-check', registeredCommand=self.command)]))
+        self.board_path = self.root / 'board.json'
+        runner.save(self.board_path, dict(activeBatch=dict(taskId='task-r1',
+            requiredCoverage=self.coverage.relative_to(self.root).as_posix())))
+        self.spec_path = self.out / (self.prefix + '.spec.json')
+        self.spec = dict(command=self.command, registration=dict(name='runtime-check', command=self.command),
+            extraMounts=['type=bind,src=fixture,dst=/fixture,readonly'], extraEnvironment=['HOME=/tmp'])
+        self.write_spec()
+        self.original_argv = ['docker', '--config', 'fixture-config', 'run', '--rm', '--name', 'old-name',
+            '--network', 'none', '--cpus', '2', '--memory', '4g', '--pids-limit', '256', '--read-only',
+            runner.IMAGE, 'python', '-B', '/repo/scripts/verification-cache.py', 'run', '--control', '/control',
+            '--native', '/native', '--', 'cargo', 'check', '--locked']
+        runner.save(self.out / 'rust-plan.json', dict(minimal=dict(argv=self.original_argv)))
+        runner.save(self.out / 'retirement-completed.json', {})
+        self.snapshot = dict(head='test-head', status='dirty', sources={}, indexEntriesSha256='test-index')
+        self.measurement = dict(withinBudget=True, combinedBytes=runner.STOP - 1)
+        self.client = mock.Mock(pid=111)
+        self.client.poll.return_value = 0
+        self.client.wait.return_value = 0
+
+    def write_spec(self):
+        self.spec_path.write_text(json.dumps(self.spec), encoding='utf-8')
+
+    def execute(self, **patches):
+        arguments = dict(baseline=mock.Mock(return_value=self.snapshot),
+            outside_measure=mock.Mock(return_value=self.measurement),
+            invoke=mock.Mock(return_value=dict(exitCode=0, stdout='', stderr='')),
+            publish_test_evidence=mock.Mock(return_value=True))
+        arguments.update(patches)
+        with mock.patch.multiple(runner, **arguments), mock.patch.object(runner.subprocess, 'Popen',
+                return_value=self.client) as start:
+            code = runner.run(self.root, self.board_path, self.prefix)
+            self.start_call = start.call_args
+            return code
+
+    def receipt(self, suffix='-result.json'):
+        return runner.load(self.out / (self.prefix + suffix))
+
+    def test_prepare_preserves_registered_argv_resources_and_cache(self):
+        out, _, spec, argv, owner = runner.prepare(self.root, self.board_path, self.prefix)
+        self.assertEqual(self.out, out)
+        self.assertEqual(self.command, argv[-len(self.command):])
+        for option in ('--network', '--cpus', '--memory', '--pids-limit'):
+            self.assertEqual(self.original_argv[self.original_argv.index(option) + 1], argv[argv.index(option) + 1])
+        self.assertIn('--read-only', argv)
+        self.assertIn(runner.OWNER_LABEL + '=' + owner, argv)
+        self.assertEqual(self.spec, spec)
+        self.assertEqual(8_589_934_592, runner.BUDGET)
+        self.assertEqual(8_522_825_728, runner.STOP)
+
+    def test_command_mismatch_is_rejected_before_any_process_or_snapshot(self):
+        self.spec['command'] = ['cargo', 'clean']
+        self.write_spec()
+        with mock.patch.object(runner, 'baseline') as snapshot, mock.patch.object(runner.subprocess, 'Popen') as start:
+            with self.assertRaisesRegex(ValueError, 'exact registered command'):
+                runner.run(self.root, self.board_path, self.prefix)
+        snapshot.assert_not_called()
+        start.assert_not_called()
+        self.assertFalse((self.out / (self.prefix + '-contract.json')).exists())
+
+    def test_forged_registration_does_not_authorize_unregistered_actual_command(self):
+        self.spec['registration'] = dict(name='unknown', command=self.command)
+        self.write_spec()
+        with self.assertRaisesRegex(ValueError, 'exact registered command'):
+            runner.prepare(self.root, self.board_path, self.prefix)
+
+    def test_normal_terminal_receipts_keep_original_schema(self):
+        self.assertEqual(0, self.execute())
+        process, result, contract = self.receipt('-process.json'), self.receipt(), self.receipt('-contract.json')
+        self.assertTrue(process['clientTerminated'])
+        self.assertTrue(result['sourceStable'])
+        self.assertEqual(('Pass', 0, None), (result['result'], result['exitCode'], result['stopReason']))
+        self.assertTrue(result['registeredCommandActuallyStarted'])
+        self.assertEqual(runner.sha(self.out / (self.prefix + '-source-before.json')), contract['sourceBeforeSha256'])
+        self.assertEqual(900, contract['timeLimitSeconds'])
+        self.assertEqual(3, contract['sampleIntervalSeconds'])
+        self.assertEqual('independent-read-only-container', contract['samplingMode'])
+        with self.assertRaisesRegex(ValueError, 'already has an execution attempt'):
+            runner.prepare(self.root, self.board_path, self.prefix)
+
+    def test_natural_container_exit_does_not_invalidate_independent_sample(self):
+        self.client.poll.side_effect = [None, None, 0]
+        measure = mock.Mock(side_effect=[dict(self.measurement), dict(self.measurement), dict(self.measurement)])
+        commands = mock.Mock(return_value=dict(exitCode=0, stdout='', stderr=''))
+        with mock.patch.object(runner.time, 'sleep'), mock.patch.object(runner, 'print'), \
+                mock.patch.object(runner, 'stop_owned') as stop:
+            self.assertEqual(0, self.execute(outside_measure=measure, invoke=commands))
+        stop.assert_not_called()
+        self.assertEqual([mock.call(self.root, self.original_argv[:3])] * 3, measure.call_args_list)
+        self.assertTrue(all('exec' not in call.args[0] for call in commands.call_args_list))
+        self.assertEqual(1, len(self.receipt()['samples']))
+        self.assertEqual([], self.receipt()['sampleFailures'])
+        self.assertEqual(('Pass', 0, None), (self.receipt()['result'], self.receipt()['exitCode'], self.receipt()['stopReason']))
+
+    def test_independent_sampler_fault_still_stops_main_task_and_fails(self):
+        self.client.poll.return_value = None
+        measure = mock.Mock(side_effect=[dict(self.measurement), RuntimeError('measurement exit 137'), dict(self.measurement)])
+        with mock.patch.object(runner.time, 'sleep'), \
+                mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)) as stop:
+            self.assertEqual(1, self.execute(outside_measure=measure))
+        contract = self.receipt('-contract.json')
+        stop.assert_called_once_with(self.original_argv[:3], 'fsq-claw-example-r10',
+            contract['containerOwner'], immediate=False)
+        result = self.receipt()
+        self.assertEqual(('Fail', 0, 'SamplerFailed'), (result['result'], result['exitCode'], result['stopReason']))
+        self.assertEqual('measurement exit 137', result['sampleFailures'][0]['error'])
+
+    def test_independent_sample_budget_stop_remains_immediate(self):
+        self.client.poll.return_value = None
+        reached = dict(self.measurement, combinedBytes=runner.STOP)
+        measure = mock.Mock(side_effect=[dict(self.measurement), reached, dict(self.measurement)])
+        with mock.patch.object(runner.time, 'sleep'), mock.patch.object(runner, 'print'), \
+                mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)) as stop:
+            self.assertEqual(1, self.execute(outside_measure=measure))
+        self.assertTrue(stop.call_args.kwargs['immediate'])
+        self.assertEqual('StoppedByBudgetObservation', self.receipt()['stopReason'])
+        self.assertEqual(runner.STOP, self.receipt()['observedPeakBytes'])
+
+    def test_direct_cargo_merges_at_process_boundary_and_proof_failure_keeps_outer(self):
+        producer = mock.Mock(return_value=False)
+        self.assertEqual(1, self.execute(publish_test_evidence=producer))
+        self.assertEqual(subprocess.STDOUT, self.start_call.kwargs['stderr'])
+        self.assertEqual('merged-at-process', self.receipt('-contract.json')['captureMode'])
+        producer.assert_called_once_with(self.root, self.out, self.prefix)
+        self.assertEqual(('Pass', 0), (self.receipt()['result'], self.receipt()['exitCode']))
+
+    def make_proof_fixture(self, failed=False, missing=False):
+        source_names = ('scripts/mainline-run.py', 'scripts/mainline-test-evidence.ps1',
+            'scripts/quality-contracts.psm1', 'scripts/quality-check.ps1')
+        for name in source_names:
+            target = self.root / name
+            target.parent.mkdir(exist_ok=True)
+            shutil.copyfile(ROOT / name, target)
+        self.snapshot['sources'] = {name: runner.sha(self.root / name) for name in source_names}
+        runner.save(self.out / (self.prefix + '-source-before.json'), self.snapshot)
+        runner.save(self.out / (self.prefix + '-source-after.json'), self.snapshot)
+        sections = [
+            ('tests/runtime_services.rs', 'runtime_services', ['a']),
+            ('unittests src/lib.rs', 'claw_runtime', ['graph::tests::a', 'backup::tests::b']),
+            ('unittests src/lib.rs', 'claw_config', ['preimage_a']),
+            ('unittests src/lib.rs', 'claw_tools', ['overwrite_retains_exact_preimage_backup', 'audit::a']),
+            ('tests/anti_regression_test.rs', 'anti_regression_test', ['security_a']),
+            ('unittests src/lib.rs', 'claw_sandbox', ['a']),
+        ]
+        lines = []
+        for kind, binary, names in sections:
+            if missing and binary == 'claw_sandbox':
+                continue
+            lines.extend([f'Running {kind} (/target/debug/deps/{binary}-abcd)', f'running {len(names)} tests'])
+            lines.extend(f'test {name} ... ok' for name in names)
+            lines.append(f'test result: ok. {len(names)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s')
+        # A next target's stderr header may arrive before the previous stdout tally.
+        index = next(i for i, line in enumerate(lines) if 'claw_config-abcd' in line)
+        lines[index - 1], lines[index] = lines[index], lines[index - 1]
+        (self.out / (self.prefix + '.stdout')).write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        (self.out / (self.prefix + '.stderr')).write_bytes(b'')
+        outer = dict(registration=dict(name='test-workspace', command=['cargo', 'test', '--locked', '--workspace', '--no-fail-fast']),
+            sourceStable=True, stopReason=None, post=dict(withinBudget=True), registeredCommandActuallyStarted=True,
+            result='Fail' if failed else 'Pass', exitCode=101 if failed else 0,
+            stdoutSha256=runner.sha(self.out / (self.prefix + '.stdout')),
+            stderrSha256=runner.sha(self.out / (self.prefix + '.stderr')))
+        runner.save(self.out / (self.prefix + '-result.json'), outer)
+        runner.save(self.out / (self.prefix + '-contract.json'), dict(captureMode='merged-at-process',
+            sourceBeforeSha256=runner.sha(self.out / (self.prefix + '-source-before.json'))))
+
+    def run_original_parser(self):
+        return subprocess.run(['pwsh', '-NoProfile', '-File', str(ROOT / 'scripts/mainline-test-evidence.ps1'),
+            '-Root', str(self.root), '-EvidenceDirectory', str(self.out), '-Prefix', self.prefix],
+            capture_output=True, text=True, encoding='utf-8', timeout=30)
+
+    def test_original_helper_binds_workspace_specs_and_interleaved_sections(self):
+        self.make_proof_fixture()
+        parsed = self.run_original_parser()
+        self.assertEqual(0, parsed.returncode, parsed.stderr)
+        proof = json.loads(parsed.stdout)
+        self.assertTrue(proof['passed'])
+        self.assertEqual(8, proof['executedTests'])
+        self.assertEqual(6, proof['completeParentSummaries'])
+        self.assertEqual('merged-at-process', proof['captureMode'])
+        attribution = proof['workspaceAttribution']
+        self.assertEqual(8, len(attribution['rows']))
+        self.assertEqual(runner.sha(self.out / (self.prefix + '-result.json')), attribution['runIdentity'])
+        self.assertEqual(proof['stdoutSha256'], attribution['logSha256'])
+        rows = {row['name']: row for row in attribution['rows']}
+        self.assertEqual('graph::tests', rows['graph-recovery-contract']['spec']['Filter'])
+        self.assertEqual(2, rows['graph-recovery-contract']['section']['ExecutedTests'])
+        self.assertEqual(1, rows['graph-recovery-contract']['section']['FilterMatches'])
+
+    def test_original_helper_preserves_parent_fail_and_missing_section(self):
+        self.make_proof_fixture(failed=True, missing=True)
+        parsed = self.run_original_parser()
+        self.assertEqual(0, parsed.returncode, parsed.stderr)
+        proof = json.loads(parsed.stdout)
+        self.assertFalse(proof['passed'])
+        rows = {row['name']: row for row in proof['workspaceAttribution']['rows']}
+        self.assertIsNone(rows['sandbox-boundary-contract']['section'])
+        self.assertEqual('Fail', self.receipt()['result'])
+
+    def test_original_helper_rejects_log_tamper_and_unstable_terminal(self):
+        self.make_proof_fixture()
+        (self.out / (self.prefix + '.stdout')).write_text('changed', encoding='utf-8')
+        parsed = self.run_original_parser()
+        self.assertNotEqual(0, parsed.returncode)
+        self.assertIn('input hash changed', parsed.stderr)
+
+    def test_zero_test_proof_is_retained_without_helper_failure(self):
+        self.make_proof_fixture()
+        proof = dict(outerResultSha256=runner.sha(self.out / (self.prefix + '-result.json')), passed=False)
+        with mock.patch.object(runner, 'invoke', return_value=dict(exitCode=0, stdout=json.dumps(proof), stderr='')):
+            self.assertFalse(runner.publish_test_evidence(self.root, self.out, self.prefix))
+        self.assertEqual(proof, self.receipt('-test-evidence.json'))
+        self.assertFalse((self.out / (self.prefix + '-proof-failure.json')).exists())
+        self.assertEqual(('Pass', 0), (self.receipt()['result'], self.receipt()['exitCode']))
+
+    def test_source_drift_skips_consumable_proof(self):
+        producer = mock.Mock(return_value=True)
+        snapshots = mock.Mock(side_effect=[self.snapshot, dict(self.snapshot, head='changed')])
+        self.assertEqual(1, self.execute(baseline=snapshots, publish_test_evidence=producer))
+        producer.assert_not_called()
+        self.assertFalse(self.receipt()['sourceStable'])
+
+    def test_proof_failure_has_own_receipt_and_does_not_rewrite_product_result(self):
+        self.make_proof_fixture()
+        original = (self.out / (self.prefix + '-result.json')).read_bytes()
+        with mock.patch.object(runner, 'invoke', return_value=dict(exitCode=1, stdout='', stderr='parser failed')):
+            self.assertFalse(runner.publish_test_evidence(self.root, self.out, self.prefix))
+        self.assertEqual(original, (self.out / (self.prefix + '-result.json')).read_bytes())
+        self.assertEqual(1, self.receipt('-proof-failure.json')['invocation']['exitCode'])
+        self.assertFalse((self.out / (self.prefix + '-test-evidence.json')).exists())
+
+    def test_ctrl_c_stops_only_owned_container_and_waits_for_client(self):
+        self.client.poll.return_value = None
+        self.client.wait.return_value = 137
+        previous = signal.getsignal(signal.SIGINT)
+        with mock.patch.object(runner.time, 'sleep', side_effect=KeyboardInterrupt), \
+                mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)) as stop:
+            self.assertEqual(130, self.execute())
+        contract = self.receipt('-contract.json')
+        stop.assert_called_once_with(self.original_argv[:3], 'fsq-claw-example-r10',
+            contract['containerOwner'], immediate=False)
+        self.client.wait.assert_called_once_with(timeout=60)
+        self.assertEqual(previous, signal.getsignal(signal.SIGINT))
+        self.assertEqual(('Fail', 'Interrupted'), (self.receipt()['result'], self.receipt()['stopReason']))
+
+    def test_unconfirmed_container_stop_never_produces_final_result(self):
+        self.client.poll.return_value = None
+        with mock.patch.object(runner.time, 'sleep', side_effect=KeyboardInterrupt), \
+                mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=False)):
+            self.assertEqual(130, self.execute())
+        self.assertTrue(self.receipt('-process.json')['postflightPending'])
+        self.assertFalse((self.out / (self.prefix + '-result.json')).exists())
+        self.client.wait.assert_called_once_with(timeout=60)
+
+    def test_failed_docker_client_is_not_proof_that_container_exited(self):
+        self.client.poll.return_value = 1
+        self.client.wait.return_value = 1
+        real_signal = signal.signal
+        with mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=False)) as stop, \
+                mock.patch.object(runner.signal, 'signal', wraps=real_signal) as handlers:
+            self.assertEqual(1, self.execute())
+        stop.assert_called_once()
+        self.assertEqual(signal.SIG_IGN, handlers.call_args_list[0].args[1])
+        self.assertTrue(self.receipt('-process.json')['clientTerminated'])
+        self.assertEqual('DockerClientFailed', self.receipt('-process.json')['stopReason'])
+        self.assertFalse((self.out / (self.prefix + '-result.json')).exists())
+
+    def test_ordinary_test_failure_keeps_actual_exit_without_stop_reason(self):
+        self.client.poll.return_value = 101
+        self.client.wait.return_value = 101
+        with mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)):
+            self.assertEqual(1, self.execute())
+        result = self.receipt()
+        self.assertEqual(('Fail', 101, None), (result['result'], result['exitCode'], result['stopReason']))
+
+    def test_docker_client_wait_timeout_kills_only_exact_client_and_keeps_fail(self):
+        self.client.wait.side_effect = [subprocess.TimeoutExpired('docker run', 60), -9]
+        with mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)) as stop:
+            self.assertEqual(1, self.execute())
+        stop.assert_called_once()
+        self.client.kill.assert_called_once_with()
+        self.assertEqual([mock.call(timeout=60), mock.call(timeout=10)], self.client.wait.call_args_list)
+        self.assertEqual('DockerClientWaitTimedOut', self.receipt()['stopReason'])
+        self.assertEqual(-9, self.receipt()['exitCode'])
+        self.assertEqual('Fail', self.receipt()['result'])
+
+    def test_client_still_unterminated_never_gets_final_result(self):
+        self.client.wait.side_effect = subprocess.TimeoutExpired('docker run', 60)
+        with mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)):
+            self.assertEqual(1, self.execute())
+        self.assertFalse(self.receipt('-process.json')['clientTerminated'])
+        self.assertIsNone(self.receipt('-process.json')['exitCode'])
+        self.assertFalse((self.out / (self.prefix + '-result.json')).exists())
+
+    def test_postflight_failure_leaves_only_process_receipt(self):
+        measure = mock.Mock(side_effect=[self.measurement, RuntimeError('postflight unavailable')])
+        with self.assertRaisesRegex(RuntimeError, 'postflight unavailable'):
+            self.execute(outside_measure=measure)
+        self.assertTrue(self.receipt('-process.json')['postflightPending'])
+        self.assertFalse((self.out / (self.prefix + '-result.json')).exists())
+
+    def test_stop_checks_owner_and_uses_container_id(self):
+        responses = [dict(exitCode=0, stdout='abc123 owned running\n'),
+            dict(exitCode=0, stdout='abc123\n'), dict(exitCode=0, stdout='')]
+        with mock.patch.object(runner, 'invoke', side_effect=responses) as execute:
+            self.assertTrue(runner.stop_owned(['docker'], 'test-name', 'owned')['containerStopped'])
+        self.assertEqual(['docker', 'stop', '--time', '10', 'abc123'], execute.call_args_list[1].args[0])
+        with mock.patch.object(runner, 'invoke', return_value=dict(exitCode=0, stdout='abc123 foreign running')) as execute:
+            stopped = runner.stop_owned(['docker'], 'test-name', 'owned')
+        self.assertFalse(stopped['containerStopped'])
+        self.assertEqual(1, execute.call_count)
+
+    def test_stop_failure_or_query_timeout_does_not_claim_termination(self):
+        responses = [dict(exitCode=0, stdout='abc123 owned running'),
+            dict(exitCode=1, stdout=''), dict(exitCode=0, stdout='running')]
+        with mock.patch.object(runner, 'invoke', side_effect=responses):
+            self.assertFalse(runner.stop_owned(['docker'], 'test-name', 'owned')['containerStopped'])
+        with mock.patch.object(runner.subprocess, 'run', side_effect=subprocess.TimeoutExpired('docker ps', 30)):
+            receipt = runner.stop_owned(['docker'], 'test-name', 'owned')
+        self.assertFalse(receipt['containerStopped'])
+        self.assertEqual(124, receipt['observation']['exitCode'])
+
+    def test_measurement_timeout_and_interrupt_clean_only_the_owned_helper(self):
+        with mock.patch.object(runner, 'invoke', return_value=dict(exitCode=124, stdout='', stderr='timeout')), \
+                mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)) as stop:
+            with self.assertRaisesRegex(RuntimeError, 'Cache measurement failed'):
+                runner.outside_measure(self.root, ['docker'])
+        self.assertEqual(['docker'], stop.call_args.args[0])
+        self.assertEqual('fsq-claw-mainline-measure-' + stop.call_args.args[2], stop.call_args.args[1])
+        self.assertTrue(stop.call_args.kwargs['immediate'])
+        previous = signal.getsignal(signal.SIGINT)
+        with mock.patch.object(runner, 'invoke', side_effect=KeyboardInterrupt), \
+                mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)) as stop, \
+                mock.patch.object(runner, 'print'):
+            with self.assertRaises(KeyboardInterrupt):
+                runner.outside_measure(self.root, ['docker'])
+        stop.assert_called_once()
+        self.assertEqual(previous, signal.getsignal(signal.SIGINT))
+
+
+if __name__ == '__main__':
+    unittest.main()

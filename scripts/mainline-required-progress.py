@@ -1,0 +1,583 @@
+"""Overlay completed independent receipts; never execute a gate or certify release."""
+from pathlib import Path
+import argparse
+import copy
+import datetime as dt
+import hashlib
+import json
+import os
+import tempfile
+import re
+import subprocess
+from collections import Counter
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = None
+FROZEN_BASE_SHA = '546f2972e37f0a0d2f9ee2c968e683d762d7b47a5dc3ffed50e4f221d14fab8f'
+PARSER_REPLAY_SHA = '4da19cd1877d3558e480cfa97f980fba615c4e21b90e351ae549409bdeecb269'
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load(path):
+    return json.loads(path.read_bytes())
+
+
+def array(value):
+    return value if isinstance(value, list) else [value]
+
+
+def repo_path(value):
+    path = Path(value)
+    path = (path if path.is_absolute() else ROOT / path).resolve()
+    assert path.is_relative_to(ROOT), f'path outside repository: {value}'
+    return path
+
+
+def host_path(value):
+    if value.startswith('/repo/'):
+        return repo_path(value[6:])
+    if value.startswith('/evidence/'):
+        assert OUT is not None, 'evidence directory is not configured'
+        return repo_path(OUT / value[10:])
+    return repo_path(value)
+
+
+def discover_runtime_report(attempts, pending_contracts, override=None):
+    """Use only the latest terminal outer's hash-bound publication, never an old run."""
+    for path in pending_contracts:
+        if load(path).get('registration', {}).get('name') == 'runtime-all-contracts':
+            raise AssertionError('runtime-all command is not terminal; previous result is not current')
+    runtime = [item for item in attempts if item[2]['registration']['name'] == 'runtime-all-contracts']
+    if not runtime:
+        assert override is None, 'runtime report has no corresponding outer result'
+        return None
+    _, outer_path, outer = max(runtime, key=lambda item: (item[0], str(item[1])))
+    stdout = outer_path.with_name(outer_path.name.removesuffix('-result.json') + '.stdout')
+    assert sha(stdout) == outer['stdoutSha256'], 'runtime stdout SHA differs'
+    published = re.findall(r'^Targeted contract evidence: (.+)$', stdout.read_text(encoding='utf-8'), re.M)
+    assert len(published) <= 1, 'runtime outer published multiple reports'
+    report = host_path(published[0].strip()) / 'result.json' if published else None
+    if report is not None:
+        assert report.is_file(), f'published runtime report is missing: {report}'
+    if override is not None:
+        assert repo_path(override) == report, 'runtime report does not belong to latest outer result'
+    return report
+
+
+def outcome(receipt, stable):
+    return 'Pass' if (receipt.get('result') == 'Pass' and receipt.get('exitCode') == 0
+                      and not receipt.get('stopReason') and stable
+                      and receipt.get('post', {}).get('withinBudget') is True) else 'Fail'
+
+
+def section_complete(section):
+    return bool(section and section['RunningTests'] > 0 and section['ExecutedTests'] > 0
+                and not section['MissingTests'] and section['SectionHeader'])
+
+
+def input_matches(inputs, before):
+    assert inputs['head'] == before['head'] and array(inputs['dirty']) == before['status'].splitlines()[1:]
+    assert {str(host_path(item['Path']).relative_to(ROOT)).replace('\\', '/'): item['Hash'].lower()
+            for item in inputs['locks']} == {name: before['sources'][name] for name in ('Cargo.lock', 'crates/claw-gui/package-lock.json')}
+
+
+def named_batch(report, name, before):
+    assert report['scope'] == 'targeted' and report['name'] == name and report['group'] in (None, '')
+    assert report['inputStable'] is True and report['input'] == report['finalInput']
+    input_matches(report['input'], before)
+    batches = array(report['results']); assert len(batches) == 1
+    batch = batches[0]; assert array(batch['Targets']) == [name]
+    result = batch['Result']; sections = array(result['Sections'])
+    assert result['Passed'] is True and result['ExitCode'] == 0 and result['LogTruncated'] is False
+    assert result['RunningTests'] > 0 and result['ExecutedTests'] > 0
+    assert len(sections) == 1 and section_complete(sections[0])
+    return batch
+
+
+def direct_cargo_proof(proof, name, command, before, receipt, outer_sha, contract=None):
+    assert command[:2] == ['cargo', 'test']
+    assert proof['schemaVersion'] == 1 and proof['name'] == name and proof['command'] == command
+    assert proof['parser'] == 'scripts/quality-contracts.psm1:Update-TestExecutionEvidence'
+    assert proof['parserSha256'] == before['sources']['scripts/quality-contracts.psm1']
+    assert proof['outerResultSha256'] == outer_sha
+    for stream in ('stdout', 'stderr'):
+        assert proof[stream + 'Sha256'] == receipt[stream + 'Sha256']
+    if name == 'test-workspace':
+        assert proof['helperSha256'] == before['sources']['scripts/mainline-test-evidence.ps1']
+        assert contract is not None and contract['captureMode'] == proof['captureMode'] == 'merged-at-process'
+        assert type(proof['passed']) is bool
+        assert all(type(proof[key]) is int and proof[key] >= 0
+                   for key in ('runningTests', 'executedTests', 'completeParentSummaries'))
+        if proof['passed']:
+            assert receipt['result'] == 'Pass' and receipt['exitCode'] == 0
+    else:
+        assert proof['passed'] is True
+    if proof['passed']:
+        assert proof['runningTests'] > 0 and proof['executedTests'] > 0
+        assert proof['completeParentSummaries'] > 0
+    return proof
+
+
+def workspace_registry():
+    """Read only the original attribution assignment through PowerShell's AST."""
+    script = r'''
+$tokens=$null; $errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path (Get-Location) 'scripts/quality-check.ps1'), [ref]$tokens, [ref]$errors)
+$assignment=@($ast.FindAll({param($node)
+    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+    $node.Left.VariablePath.UserPath -ceq 'script:AttributionSources'
+}, $true))
+if ($errors.Count -or $assignment.Count -ne 1) { throw 'Invalid workspace attribution registry' }
+. ([scriptblock]::Create($assignment[0].Extent.Text))
+$script:AttributionSources | ConvertTo-Json -Depth 8 -Compress
+'''
+    result = subprocess.check_output(['pwsh', '-NoProfile', '-Command', script], cwd=ROOT, text=True)
+    return json.loads(result)
+
+
+def workspace_attributions(proof, before, outer_sha, registry, expected_names, source_state):
+    """Validate shared-parser results against the original same-run specifications."""
+    assert source_state in ('Pass', 'Fail')
+    if proof is None:
+        return {name: 'Fail' if source_state == 'Fail' else 'NotRun' for name in expected_names}
+    assert proof['captureMode'] == 'merged-at-process'
+    attribution = proof['workspaceAttribution']
+    assert attribution['sourceGate'] == 'test-workspace' and attribution['runIdentity'] == outer_sha
+    assert attribution['registrySource'] == 'scripts/quality-check.ps1'
+    assert attribution['registrySha256'] == before['sources']['scripts/quality-check.ps1']
+    assert attribution['logPath'] == proof['logPath'] and attribution['logSha256'] == proof['logSha256']
+    assert proof['logSha256'] == proof['stdoutSha256'], 'workspace section log differs from captured execution'
+    assert set(registry) == set(expected_names), 'workspace attribution registry differs from frozen coverage'
+    rows = attribution['rows']
+    assert len(rows) == len(registry) and {row['name'] for row in rows} == set(registry)
+    states = {}
+    for row in rows:
+        spec, section = row['spec'], row['section']
+        assert spec == registry[row['name']] and spec['SourceGate'] == 'test-workspace'
+        state = 'NotRun'
+        if source_state == 'Fail':
+            state = 'Fail'
+        elif section_complete(section):
+            # These are New-AttributionGateResult's exact section/filter conditions.
+            matches = section.get('FilterMatches')
+            if (not spec['Filter'] and matches is None) or (type(matches) is int and matches > 0):
+                state = 'Pass'
+        states[row['name']] = state
+    return states
+
+
+def parser_replay_sources(path, bind, head):
+    """Bind the historical log replay without replacing its original execution."""
+    bind(path, PARSER_REPLAY_SHA)
+    replay = load(path)
+    assert replay['schemaVersion'] == 1 and replay['head'] == head
+    assert replay['selfCheck']['exitCode'] == replay['parserReplayInvocation']['exitCode'] == 0
+    assert replay['selfCheck']['productTests'] == 0
+    sources = {}
+    for key, name in (('parserSource', 'scripts/quality-contracts.psm1'),
+                      ('selfCheckTestSource', 'tests/quality_runtime_contracts.ps1')):
+        source = replay[key]
+        assert source['path'] == name, 'unexpected parser replay source'
+        bind(ROOT / name, source['sha256'])
+        sources[name] = source['sha256']
+    historical = replay['historicalExecution']
+    for key in ('outerResult', 'wrapperReport', 'runtimeBatchLog'):
+        item = historical[key]
+        bind(host_path(item['path']), item['sha256'])
+    outer = load(host_path(historical['outerResult']['path']))
+    report = load(host_path(historical['wrapperReport']['path']))
+    assert outer['result'] == historical['outerResult']['result'] == 'Fail'
+    assert outer['exitCode'] == historical['outerResult']['exitCode'] != 0
+    assert outer['registration']['name'] == 'runtime-all-contracts'
+    assert report['group'] == 'all' and report['input']['head'] == head
+    log = historical['runtimeBatchLog']
+    batches = [batch['Result'] for batch in array(report['results'])
+               if host_path(batch['Result']['LogPath']) == host_path(log['path'])]
+    assert len(batches) == 1 and batches[0]['LogSha256'] == log['sha256']
+    assert batches[0]['Passed'] is log['batchPassed'] is False
+    assert batches[0]['ExitCode'] == log['batchExitCode'] != 0
+    assert historical['failure']['stillFailing'] is True
+    return sources
+
+
+def compatible_sources(legacy, fixture, review, observed, replay_sources=None):
+    changed = {'scripts/check-test-execution.ps1', 'tests/quality_runtime_contracts.ps1'}
+    replay_sources = replay_sources or {}
+    assert set(replay_sources) <= {'scripts/quality-contracts.psm1', 'tests/quality_runtime_contracts.ps1'}
+    for name, expected in legacy.items():
+        if name in changed:
+            expected = fixture['sourceSha256'][name]
+            assert review['sourceSha256'][name] == expected, name
+        expected = replay_sources.get(name, expected)
+        assert observed[name] == expected, f'current contract input differs: {name}'
+
+
+def checked_batch(receipt, index, run_id, input_sha, actual_log_sha):
+    assert receipt['runId'] == run_id and receipt['batchIndex'] == index
+    assert receipt['scope'] == 'targeted-batch' and receipt['group'] == 'all'
+    assert receipt['inputStable'] is None and receipt['fullGroupCompleted'] is False
+    assert receipt['inputSha256'] == input_sha and receipt['batch']['Result']['LogSha256'] == actual_log_sha
+    return receipt['batch']
+
+
+def batch_names(binding, observed):
+    assert set(binding['batchReceiptSha256']) == set(observed), 'root-bound completed receipt set differs'
+    return sorted(binding['batchReceiptSha256'])
+
+
+def compatible_batch(batch, expected):
+    names, planned = array(batch['Targets']), array(expected['Contracts'])
+    assert len(names) == len(set(names)) and len(planned) == len(set(planned))
+    assert set(names) == set(planned)
+    if batch['Command'] == expected['Command']:
+        return
+
+    def selector_tail(command):
+        start = next((index for index, value in enumerate(command) if value in ('--bin', '--test')), len(command))
+        tail = command[start:]
+        assert tail and len(tail) % 2 == 0
+        pairs = list(zip(tail[::2], tail[1::2]))
+        assert all(flag in ('--bin', '--test') and value and not value.startswith('-') for flag, value in pairs)
+        assert len(pairs) == len(set(pairs))
+        return command[:start], Counter(pairs)
+
+    assert selector_tail(batch['Command']) == selector_tail(expected['Command'])
+
+
+def bound_directory(binding, before, after, identity):
+    assert re.fullmatch(r'contracts-\d{8}-\d{9}-[0-9a-f]{32}', binding['runId'])
+    assert set(after['directories']) - set(before['directories']) == {binding['runId']}
+    assert binding['runId'] not in before['directories'] and identity['singleWrapper'] is True
+    for field in ('containerId', 'wrapperPid', 'wrapperStartTicks'):
+        assert identity[field] == binding[field], field
+    assert re.fullmatch(r'[0-9a-f]{64}', binding['containerId']) and binding['wrapperPid'] > 0 and binding['wrapperStartTicks']
+
+
+def overlay(by_name, name, execution):
+    row = by_name[name]
+    assert execution['actualCommand'] == row['registeredCommand'], name
+    previous = row.setdefault('previousAttempts', [])
+    if row.get('execution'):
+        previous.append(copy.deepcopy(row['execution']))
+    row.update(status=execution['status'], execution=execution,
+               fullGateExecution=False, certification='UNVERIFIED',
+               linuxContainerExecution=execution['platform'].startswith('Linux'),
+               matchingFinalGuiLock=None,
+               reason='Latest independent execution; platforms and source snapshots differ across this inventory')
+
+
+def collect_progress(args):
+    global OUT
+    OUT = repo_path(args.evidence_dir)
+    BASE = repo_path(args.baseline)
+    BASE_SHA = args.baseline_sha256
+    assert not (args.runtime_report and args.runtime_batch_dir)
+    assert bool(args.runtime_batch_dir) == bool(args.run_binding), 'partial batches require an exact root binding'
+    assert sha(BASE) == BASE_SHA, 'frozen baseline coverage changed'
+    original = load(BASE)
+    assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip() == original['head']
+    rows = copy.deepcopy(original['rows'])
+    by_name = {row['name']: row for row in rows}
+    assert len(rows) == len(by_name) == 80 and sum(row['required'] for row in rows) == 79
+    evidence, excluded, pending = {}, [], []
+
+    def bind(path, expected=None):
+        observed = sha(path)
+        assert expected is None or observed == expected, f'evidence SHA differs: {path}'
+        evidence[str(path.relative_to(ROOT)).replace('\\', '/')] = observed
+        return observed
+
+    plan_path = OUT / 'test-efficiency-plan.json'; plan = load(plan_path); bind(plan_path)
+    review_path = OUT / 'test-timing-review.json'; review = load(review_path); bind(review_path)
+    assert review['workerPlanSha256'] == sha(plan_path)
+    current_review_path = OUT / 'runtime-receipt-source-review.json'
+    bind(current_review_path, 'b4eec7194da4bd8761ddd08a45409188d3009660a4095f4152f3e6616aaf276d')
+    current_review = load(current_review_path)
+    assert current_review['decision'] == 'ACCEPT_MINIMAL_BATCH_RECEIPT_CHANGE_WITH_LINUX_BEHAVIOR_EVIDENCE'
+    fixture_path = OUT / 'runtime-batch-receipts-linux.process.json'; fixture = load(fixture_path); bind(fixture_path)
+    assert fixture['exitCode'] == 0 and fixture['sourceStable'] is True and fixture['realCargoRun'] is False and fixture['cacheMounted'] is False
+    for item in current_review['evidenceInputs']:
+        bind(ROOT / item['path'], item['sha256'])
+    for stream in ('stdout', 'stderr'):
+        bind(OUT / ('runtime-batch-receipts-linux.' + stream), fixture[stream + 'Sha256'])
+    marker = 'Completed-batch receipt self-checks passed: single completion and second-batch interruption; product tests=0.'
+    assert (OUT / 'runtime-batch-receipts-linux.stdout').read_text(encoding='utf-8').count(marker) == 1
+    replay_path = OUT / 'runtime-parser-replay-r14.json'
+    replay_sources = parser_replay_sources(replay_path, bind, original['head']) if replay_path.exists() else None
+    compatible_sources(plan['sourceSha256'], fixture, current_review,
+                       {name: sha(ROOT / name) for name in plan['sourceSha256']}, replay_sources)
+
+    host_commands = {tuple(by_name[name]['registeredCommand']): name for name in
+                     ('root-hygiene', 'runtime-test-evidence-contract', 'test-execution-contract')}
+    host_attempts = []
+    for path in sorted(OUT.glob('*.process.json')):
+        receipt = load(path)
+        if tuple(receipt.get('argv', [])) in host_commands:
+            host_attempts.append((receipt.get('finishedUtc', receipt.get('observedUtc')), path, receipt))
+    for _, path, receipt in sorted(host_attempts):
+        prefix = path.name.removesuffix('.process.json')
+        name = host_commands[tuple(receipt['argv'])]
+        bind(path)
+        for stream in ('stdout', 'stderr'):
+            stream_path = OUT / (prefix + '.' + stream)
+            info = receipt.get(stream)
+            bind(stream_path, info['sha256'] if isinstance(info, dict) else receipt[stream + 'Sha256'])
+        overlay(by_name, name, dict(status='Pass' if receipt['exitCode'] == 0 else 'Fail',
+            exitCode=receipt['exitCode'], actualCommand=receipt['argv'], evidence=str(path.relative_to(ROOT)),
+            platform='Windows host pwsh', seconds=receipt['seconds'],
+            finishedUtc=receipt.get('finishedUtc', receipt.get('observedUtc')),
+            sourceSha256=receipt.get('sourceSha256'),
+            sourceBinding=('Worker source SHA plan and fixture receipt' if prefix.startswith('test-efficiency-')
+                           else 'Host receipt; no command-local before/after source snapshot recorded'),
+            log=str((OUT / (prefix + '.stdout')).relative_to(ROOT)),
+            logSha256=sha(OUT / (prefix + '.stdout'))))
+
+    # A diagnostic registration or a modified argv cannot replace a registered gate.
+    attempts = []
+    for path in sorted(OUT.glob('*-result.json')):
+        receipt = load(path)
+        registration = receipt.get('registration', {})
+        name = registration.get('name')
+        if name not in by_name or registration.get('command') != by_name[name]['registeredCommand']:
+            excluded.append(dict(path=path.name, reason='No exact registered name/command match'))
+            continue
+        attempts.append((receipt['finishedUtc'], path, receipt))
+    pending_contracts = [path for path in sorted(OUT.glob('*-contract.json'))
+                         if not path.with_name(path.name.removesuffix('-contract.json') + '-result.json').exists()]
+    if not args.runtime_batch_dir:
+        args.runtime_report = discover_runtime_report(attempts, pending_contracts, args.runtime_report)
+    for _, path, receipt in sorted(attempts):
+        prefix = path.name.removesuffix('-result.json')
+        contract_path = OUT / (prefix + '-contract.json')
+        before_path = OUT / (prefix + '-source-before.json')
+        after_path = OUT / (prefix + '-source-after.json')
+        contract, before, after = load(contract_path), load(before_path), load(after_path)
+        name = receipt['registration']['name']
+        command = by_name[name]['registeredCommand']
+        assert contract['registration']['command'] == command and contract['argv'][-len(command):] == command
+        assert receipt['registeredCommandActuallyStarted'] is True
+        bind(path); bind(contract_path); bind(before_path, contract['sourceBeforeSha256']); bind(after_path)
+        for stream in ('stdout', 'stderr'):
+            bind(OUT / (prefix + '.' + stream), receipt[stream + 'Sha256'])
+        stable = receipt['sourceStable'] is True and before == after and before['head'] == original['head']
+        state = outcome(receipt, stable)
+        named_proof = cargo_proof = None
+        if name != 'runtime-all-contracts' and by_name[name].get('registeredRequiresTestExecution'):
+            state = 'Fail'
+            if (outcome(receipt, stable) == 'Pass' and command ==
+                    ['pwsh', '-NoProfile', '-File', 'scripts/check-test-execution.ps1', '-Name', name]):
+                assert before['sources']['scripts/check-test-execution.ps1'] == fixture['sourceSha256']['scripts/check-test-execution.ps1']
+                lines = (OUT / (prefix + '.stdout')).read_text(encoding='utf-8').splitlines()
+                published = [line.split('Targeted contract evidence: ', 1)[1].strip()
+                             for line in lines if 'Targeted contract evidence: ' in line]
+                if len(published) == 1:
+                    report_path = host_path(published[0]) / 'result.json'
+                    if report_path.exists():
+                        report = load(report_path); bind(report_path)
+                        batch = named_batch(report, name, before); result = batch['Result']
+                        log = host_path(result['LogPath']); assert log.parent == report_path.parent
+                        bind(log, result['LogSha256']); state = 'Pass'
+                        named_proof = dict(report=str(report_path.relative_to(ROOT)), batch=batch,
+                                           reportSha256=sha(report_path))
+            elif command[:2] == ['cargo', 'test'] and (outcome(receipt, stable) == 'Pass' or
+                    (name == 'test-workspace' and stable and not receipt.get('stopReason')
+                     and receipt['post']['withinBudget'] is True)):
+                proof_path = OUT / (prefix + '-test-evidence.json')
+                if proof_path.exists():
+                    proof = direct_cargo_proof(load(proof_path), name, command, before, receipt, sha(path), contract)
+                    bind(proof_path); state = 'Pass' if proof['passed'] else 'Fail'
+                    cargo_proof = dict(report=str(proof_path.relative_to(ROOT)),
+                                       reportSha256=sha(proof_path), testEvidence=proof)
+        if name == 'runtime-all-contracts' and state == 'Pass':
+            assert args.runtime_report, 'successful runtime wrapper requires its actual result.json'
+        overlay(by_name, name, dict(status=state, recordedResult=receipt['result'], exitCode=receipt['exitCode'],
+            actualCommand=command, evidence=str(path.relative_to(ROOT)), platform='Linux unified candidate container',
+            seconds=receipt['seconds'], finishedUtc=receipt['finishedUtc'], stopReason=receipt.get('stopReason'),
+            failureClass='ExecutionInfrastructureStopped' if receipt.get('stopReason') else None,
+            sourceStable=stable, sourceBefore=str(before_path.relative_to(ROOT)),
+            sourceAfter=str(after_path.relative_to(ROOT)), sourceBeforeSha256=sha(before_path),
+            sourceAfterSha256=sha(after_path), postBudget=receipt['post'],
+            namedWrapperProof=named_proof,
+            directCargoProof=cargo_proof,
+            stdout=str((OUT / (prefix + '.stdout')).relative_to(ROOT)),
+            stderr=str((OUT / (prefix + '.stderr')).relative_to(ROOT)),
+        ))
+        if name == 'test-workspace':
+            expected_names = {row['name'] for row in rows if row.get('wouldAttributeTo') == 'test-workspace'}
+            # Every newer source invalidates old references, even if its proof is absent.
+            states = workspace_attributions(None, before, sha(path), None, expected_names, state)
+            items, attribution_path = {}, path
+            log_path = OUT / (prefix + '.stdout')
+            if cargo_proof and 'workspaceAttribution' in proof:
+                assert host_path(proof['logPath']) == log_path, 'workspace proof must use its real merged stdout'
+                assert proof['logSha256'] == receipt['stdoutSha256']
+                bind(log_path, proof['logSha256'])
+                registry_path = ROOT / 'scripts/quality-check.ps1'
+                bind(registry_path, before['sources']['scripts/quality-check.ps1'])
+                states = workspace_attributions(proof, before, sha(path), workspace_registry(), expected_names, state)
+                items = {item['name']: item for item in proof['workspaceAttribution']['rows']}
+                attribution_path = proof_path
+            for target in sorted(expected_names):
+                item = items.get(target, {})
+                overlay(by_name, target, dict(status=states[target], exitCode=receipt['exitCode'],
+                    actualCommand=by_name[target]['registeredCommand'], evidence=str(attribution_path.relative_to(ROOT)),
+                    platform='Linux unified candidate container', sourceGate='test-workspace',
+                    attribution=('Original workspace same-run section specification; own command not re-executed'
+                                 if items else 'Latest workspace source has no bound section proof; old references invalidated'),
+                    actualBatchCommand=command, sourceExecution=str(path.relative_to(ROOT)),
+                    sourceExecutionSha256=sha(path), sourceStable=stable,
+                    sourceBefore=str(before_path.relative_to(ROOT)), sourceAfter=str(after_path.relative_to(ROOT)),
+                    spec=item.get('spec'), section=item.get('section'), log=str(log_path.relative_to(ROOT)),
+                    logSha256=receipt['stdoutSha256'], finishedUtc=receipt['finishedUtc']))
+    pending.extend(sorted(path.name for path in pending_contracts))
+
+    if args.runtime_report or args.runtime_batch_dir:
+        runtime = by_name['runtime-all-contracts']['execution']
+        assert runtime['actualCommand'] == by_name['runtime-all-contracts']['registeredCommand']
+        expected_batches = next(g for g in plan['metadataExtraction']['linuxGroups'] if g['Group'] == 'all')['Commands']
+        outer = load(ROOT / runtime['evidence'])
+        before = load(ROOT / runtime['sourceBefore'])
+        observed_stdout = (ROOT / runtime['stdout']).read_text(encoding='utf-8')
+        if args.runtime_report:
+            report_path = args.runtime_report.resolve(); report = load(report_path); bind(report_path)
+            published = [line.split('Targeted contract evidence: ', 1)[1].strip()
+                         for line in observed_stdout.splitlines() if 'Targeted contract evidence: ' in line]
+            assert any(host_path(value) / 'result.json' == report_path for value in published), 'wrapper report not bound to stdout'
+            batches = list(enumerate(array(report['results'])))
+            assert len(batches) == len(expected_batches) and report['group'] == 'all'
+            stable = (runtime.get('sourceStable') is True and report['inputStable'] is True
+                      and report['input'] == report['finalInput'] and report['input']['head'] == original['head'])
+        else:
+            directory = args.runtime_batch_dir.resolve(); binding_path = args.run_binding.resolve()
+            binding = load(binding_path); bind(binding_path)
+            assert binding['schemaVersion'] == 1 and host_path(binding['directory']).resolve() == directory
+            assert directory.parent == ROOT / '.tmp/quality' and directory.name == binding['runId']
+            assert host_path(binding['outerResult']) == ROOT / runtime['evidence']
+            bind(ROOT / runtime['evidence'], binding['outerResultSha256'])
+            bind(OUT / (Path(runtime['evidence']).name.removesuffix('-result.json') + '-contract.json'), binding['outerContractSha256'])
+            observations = []
+            for field in ('directoriesBefore', 'directoriesAfter', 'processEvidence'):
+                path = host_path(binding[field]['path']); bind(path, binding[field]['sha256']); observations.append(load(path))
+            bound_directory(binding, *observations)
+            assert before['sources']['scripts/check-test-execution.ps1'] == fixture['sourceSha256']['scripts/check-test-execution.ps1']
+            stable = runtime.get('sourceStable') is True
+            assert stable and runtime['postBudget']['withinBudget'] is True
+            input_path = directory / 'input.json'; bind(input_path, binding['inputSha256']); inputs = load(input_path)
+            input_matches(inputs, before)
+            run_time = dt.datetime.strptime(binding['runId'][10:28], '%Y%m%d-%H%M%S%f').replace(tzinfo=dt.timezone.utc)
+            start, finish = (dt.datetime.fromisoformat(outer[key]) for key in ('startedUtc', 'finishedUtc'))
+            assert start - dt.timedelta(milliseconds=1) <= run_time <= finish
+            batches = []
+            for name in batch_names(binding, [p.name for p in directory.glob('batch-*.json')]):
+                assert re.fullmatch(r'batch-\d{4}\.json', name)
+                path = directory / name; bind(path, binding['batchReceiptSha256'][name]); receipt = load(path); index = int(name[6:10])
+                assert 0 <= index < len(expected_batches) and host_path(receipt['inputPath']) == input_path
+                result = receipt['batch']['Result']; log = host_path(result['LogPath'])
+                assert log.parent == directory
+                assert start <= dt.datetime.fromisoformat(result['StartedUtc']) <= dt.datetime.fromisoformat(result['CompletedUtc']) <= finish
+                batches.append((index, checked_batch(receipt, index, binding['runId'], binding['inputSha256'], sha(log))))
+            report_path = binding_path
+            runtime['partialBatchBinding'] = str(binding_path.relative_to(ROOT))
+        covered = set()
+        console = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', observed_stdout + (ROOT / runtime['stderr']).read_text(encoding='utf-8'))
+        for index, batch in batches:
+            expected = expected_batches[index]
+            names = array(batch['Targets']); sections = array(batch['Result']['Sections']); result = batch['Result']
+            compatible_batch(batch, expected)
+            assert len(names) == len(sections) and not (covered & set(names)); covered.update(names)
+            log = host_path(result['LogPath']); bind(log, result['LogSha256'])
+            batch_ok = (stable and (bool(args.runtime_batch_dir) or not runtime.get('stopReason')) and runtime['postBudget']['withinBudget'] is True
+                        and result['Passed'] is True and result['ExitCode'] == 0
+                        and result['LogTruncated'] is False and result['RunningTests'] > 0 and result['ExecutedTests'] > 0)
+            for name, section in zip(names, sections):
+                if args.runtime_batch_dir and section:
+                    assert section['SectionHeader'] in console, 'section not observed in this outer execution'
+                execution = dict(status='Pass' if batch_ok and section_complete(section) else 'Fail',
+                    exitCode=result['ExitCode'], actualCommand=by_name[name]['registeredCommand'],
+                    evidence=str(report_path.relative_to(ROOT)), platform='Linux unified candidate container',
+                    attribution='Independent same-wrapper batch/section evidence; not an official full-gate attribution',
+                    actualBatchCommand=batch['Command'], batchIndex=index, section=section, sourceStable=stable,
+                    sourceBefore=runtime['sourceBefore'], sourceAfter=runtime['sourceAfter'],
+                    log=str(log.relative_to(ROOT)), logSha256=result['LogSha256'],
+                    finishedUtc=runtime['finishedUtc'])
+                overlay(by_name, name, execution)
+        if args.runtime_report:
+            assert len(covered) == 36
+        if runtime['status'] == 'Pass':
+            assert stable and all(by_name[n]['status'] == 'Pass' for n in covered), 'wrapper success contradicts test proof'
+        if args.runtime_report:
+            runtime['wrapperReport'] = str(report_path.relative_to(ROOT))
+
+    required = Counter(row['status'] for row in rows if row['required'])
+    assert sum(required.values()) == 79 and set(required) <= {'Pass', 'Fail', 'NotRun'}
+    registry = {name: sha(ROOT / name) for name in original['registryExtraction']['sourceSha256']}
+    def counts(selected):
+        actual = Counter(row['status'] for row in selected)
+        return {state: actual[state] for state in ('Pass', 'Fail', 'NotRun')}
+    source_times = [item[0] for item in host_attempts + attempts]
+    output = dict(task='required-progress-r10', sourceUpdatedUtc=max(source_times) if source_times else None,
+        scope='Mixed independent latest executions; not current same-input full-gate evidence',
+        certification='UNVERIFIED', fullGateCompleted=False, releaseEligible=False,
+        head=original['head'], baselineCoveragePath=str(BASE.relative_to(ROOT)),
+        baselineCoverageSha256=BASE_SHA, inheritedEvidenceRevalidated=False,
+        baselineCounts=original['counts'], baselineRegistrySources=original['registryExtraction']['sourceSha256'],
+        currentRegistrySources=registry, timingCompatibilityEvidence='test-efficiency-plan.json and test-timing-review.json',
+        receiptCompatibilityEvidence='runtime-batch-receipts-linux.process.json and runtime-receipt-source-review.json',
+        parserReplayCompatibilityEvidence=str(replay_path.relative_to(ROOT)) if replay_sources else None,
+        currentLockSha256={name: sha(ROOT / name) for name in ('Cargo.lock', 'crates/claw-gui/package-lock.json')},
+        counts=dict(allRows=counts(rows), requiredRows=counts([r for r in rows if r['required']]),
+                    advisoryRows=counts([r for r in rows if not r['required']])),
+        formalAttempt=original['formalAttempt'], rows=rows, verifiedNewEvidenceSha256=evidence,
+        excludedDiagnostics=excluded, unfinishedReceipts=pending,
+        notes=['Inherited independent evidence retains its original platform and source limitations.',
+               'The timing module changed; wrapper fixture evidence does not make all old results current.',
+               'A bound parser replay only explains current parser/test source differences; original execution sections and Fail results remain historical and unchanged.',
+               'Sampler stops are execution-infrastructure failures; previous attempts remain retained.',
+               'New test Pass requires complete wrapper/batch/section evidence or bound direct Cargo parser proof; diagnostics are never required Pass.'])
+    return output
+
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--evidence-dir', required=True, type=Path)
+    parser.add_argument('--baseline', required=True, type=Path)
+    parser.add_argument('--baseline-sha256', required=True)
+    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--runtime-report', type=Path)
+    parser.add_argument('--runtime-batch-dir', type=Path)
+    parser.add_argument('--run-binding', type=Path)
+    args = parser.parse_args(argv)
+    assert args.baseline_sha256 == FROZEN_BASE_SHA, 'baseline SHA-256 is not the frozen coverage input'
+    destination = repo_path(args.output)
+    for field in ('runtime_report', 'runtime_batch_dir', 'run_binding'):
+        value = getattr(args, field)
+        if value is not None:
+            setattr(args, field, repo_path(value))
+    output = collect_progress(args)
+    payload = (json.dumps(output, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    if not destination.exists() or destination.read_bytes() != payload:
+        # Build and validate everything first; an interrupted write leaves the old inventory intact.
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=destination.name + '.',
+                                             suffix='.pending', delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, destination)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    print(json.dumps(output['counts']))
+    return output
+
+
+if __name__ == '__main__':
+    main()

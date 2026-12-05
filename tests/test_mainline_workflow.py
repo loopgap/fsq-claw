@@ -1,0 +1,417 @@
+"""Fast publication, recovery and cleanup checks; never invokes Docker/Cargo."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location('mainline_workflow', ROOT / 'scripts/mainline-workflow.py')
+workflow = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(workflow)
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.head_probe = mock.patch.object(workflow, 'current_head', return_value='test-head')
+        self.current_head = self.head_probe.start()
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.board_path = self.root / workflow.DEFAULT_BOARD
+        self.board_path.parent.mkdir(parents=True)
+        self.evidence = self.root / '.sisyphus/evidence/task-r1'
+        self.evidence.mkdir(parents=True)
+        self.baseline = self.evidence / 'baseline.json'
+        self.baseline.write_bytes(workflow.encoded(dict(head='test-head')))
+        (self.root / 'crates/claw-gui').mkdir(parents=True)
+        for name in ('Cargo.lock', 'crates/claw-gui/package-lock.json'):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{}', encoding='utf-8')
+        (self.root / 'scripts').mkdir()
+        sources = ('quality-check.ps1', 'quality-contracts.psm1', 'check-test-execution.ps1',
+            'mainline-required-progress.py', 'mainline-workflow.py', 'mainline-run.py',
+            'mainline-test-evidence.ps1', 'verification-cache-artifacts.py')
+        for name in sources:
+            (self.root / 'scripts' / name).write_text('# fixture\n', encoding='utf-8')
+        tests_dir = self.root / 'tests'
+        tests_dir.mkdir()
+        for name in ('quality_runtime_contracts.ps1', 'test_mainline_required_progress.py',
+                     'test_mainline_workflow.py', 'test_mainline_run.py', 'test_mainline_cache_artifacts.py'):
+            (tests_dir / name).write_text('# fixture\n', encoding='utf-8')
+        bridge = self.root / 'tools/embodied/tests/test_mainline_automation.py'
+        bridge.parent.mkdir(parents=True)
+        bridge.write_text('# fixture\n', encoding='utf-8')
+        receipt_inputs = []
+        for name in ('runtime-batch-receipts-linux.process.json', 'runtime-batch-receipts-linux.stdout',
+                     'runtime-batch-receipts-linux.stderr'):
+            path = self.evidence / name
+            path.write_text('{}', encoding='utf-8')
+            receipt_inputs.append(dict(path=workflow.relative(self.root, path)))
+        plan_sources = {f'scripts/{name}': workflow.file_hash(self.root / 'scripts' / name) for name in sources[:3]}
+        plan_sources.update({name: workflow.file_hash(self.root / name) for name in ('Cargo.lock', 'crates/claw-gui/package-lock.json')})
+        (self.evidence / 'test-efficiency-plan.json').write_bytes(workflow.encoded(dict(sourceSha256=plan_sources)))
+        (self.evidence / 'test-timing-review.json').write_bytes(workflow.encoded(dict(sourceSha256=plan_sources)))
+        (self.evidence / 'runtime-receipt-source-review.json').write_bytes(workflow.encoded(
+            dict(sourceSha256=plan_sources, evidenceInputs=receipt_inputs)))
+        self.todo = self.root / 'requirements.md'
+        self.todo.write_text('- [ ] first\n- [ ] second\n', encoding='utf-8')
+        self.view = self.root / 'docs/board.md'
+        self.current = self.board_path.parent.parent / 'CURRENT.md'
+        self.view.parent.mkdir(parents=True)
+        self.current.write_text('# old current\n', encoding='utf-8')
+        names = tuple(workflow.EXECUTION_ROWS) + ('approval-candidate', 'unsafe-boundary', 'deferred-item', 'device-acceptance')
+        protected = ('NEEDS_APPROVAL', 'FAILED', 'DEFERRED_BY_USER', 'NEEDS_DEVICE_AUTHORIZATION')
+        rows = [dict(name=name, owner='root', status='PARTIAL' if i < 3 else protected[i-3], currentScope='old', evidence=[],
+            sourceLines=[i+1] if i < 2 else [], sourceRequirementCount=1 if i < 2 else 0,
+            dependencies=[], acceptance=[])
+            for i, name in enumerate(names)]
+        requirements = [dict(line=i, text=f'- [ ] {name}', sha256=workflow.digest(f'- [ ] {name}'.encode()),
+            boardRows=[names[i - 1]]) for i, name in enumerate(('first', 'second'), 1)]
+        self.board = dict(revision=4, head='test-head', sourceTodo='requirements.md', activeBatch=dict(
+            taskId='task-r1', requiredCoverage='.sisyphus/evidence/task-r1/baseline.json',
+            renderedView='docs/board.md', sourceTodoSha256=workflow.file_hash(self.todo),
+            rows=rows, requirements=requirements, execution=[], validationSummary='old', nextSequence='old'))
+        self.write_board()
+
+    def tearDown(self):
+        self.temp.cleanup()
+        self.head_probe.stop()
+
+    def write_board(self):
+        workflow.atomic_write(self.board_path, workflow.encoded(self.board))
+
+    def collect(self, root, config, destination, state='Fail'):
+        rows = [dict(name='required-mainline', required=True, status='Pass'),
+            dict(name='runtime-all-contracts', required=True, status=state,
+                 execution=dict(status=state, wrapperReport=None))]
+        result = dict(createdUtc='volatile', rows=rows, unfinishedReceipts=[],
+            counts=dict(requiredRows=dict(Pass=1, Fail=int(state == 'Fail'), NotRun=int(state == 'NotRun'))),
+            verifiedNewEvidenceSha256={})
+        destination.write_bytes(workflow.encoded(result))
+        return result
+
+    def publish(self, collector=None):
+        with workflow.workflow_lock(self.root) as work:
+            return workflow.sync(self.root, self.board_path, work, collector=collector or self.collect)
+
+    def test_sync_is_idempotent_and_status_only_tracks_new_inputs(self):
+        first = self.publish()
+        first_bytes = self.board_path.read_bytes()
+        first_view = self.view.read_bytes()
+        self.assertTrue(first['changed'])
+        self.assertTrue(first['headMatches'])
+        self.assertTrue(first['canSync'])
+        self.assertIsNone(first['syncBlockedReason'])
+        published_rows = workflow.read(self.board_path)['activeBatch']['rows']
+        self.assertEqual(['NEEDS_APPROVAL', 'FAILED', 'DEFERRED_BY_USER', 'NEEDS_DEVICE_AUTHORIZATION'],
+            [row['status'] for row in published_rows[3:]])
+        self.assertEqual(['old'] * 4, [row['currentScope'] for row in published_rows[3:]])
+        self.assertFalse(self.publish()['changed'])
+        (self.root / 'scripts/quality-contracts.psm1').write_text('# updated parser source\n', encoding='utf-8')
+        self.assertTrue(workflow.status(self.root, self.board_path)['needsSync'])
+        self.assertTrue(self.publish()['changed'])
+        self.assertFalse(workflow.status(self.root, self.board_path)['needsSync'])
+        (self.evidence / 'new-terminal-result.json').write_text('{}', encoding='utf-8')
+        self.assertTrue(workflow.status(self.root, self.board_path)['needsSync'])
+
+    def test_head_mismatch_reports_history_without_changing_published_evidence(self):
+        self.publish()
+        before = {path: path.read_bytes() for path in (self.board_path, self.view, self.current)}
+        original = workflow.status(self.root, self.board_path)
+        self.current_head.return_value = 'new-head'
+        historical = workflow.status(self.root, self.board_path)
+        self.assertEqual(('new-head', 'test-head'), (historical['currentHead'], historical['baselineHead']))
+        self.assertFalse(historical['headMatches'])
+        self.assertFalse(historical['canSync'])
+        self.assertFalse(historical['needsSync'])
+        self.assertIn('Historical batch HEAD', historical['syncBlockedReason'])
+        self.assertEqual('UNVERIFIED', historical['certification'])
+        self.assertEqual(original['required'], historical['required'])
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+
+    def test_head_mismatch_rejects_before_collector_runner_or_attempt_files(self):
+        self.current_head.return_value = 'new-head'
+        collector = mock.Mock()
+        before = {path: path.read_bytes() for path in (self.board_path, self.current)}
+        with self.assertRaisesRegex(ValueError, 'register inputs for the current HEAD'):
+            self.publish(collector)
+        collector.assert_not_called()
+        with mock.patch.object(workflow, 'ROOT', self.root), \
+             mock.patch.object(workflow.subprocess, 'Popen') as runner, \
+             mock.patch.object(workflow, 'sync') as sync:
+            with self.assertRaisesRegex(ValueError, 'Historical batch HEAD'):
+                workflow.main(['run', 'new-attempt', '--board', str(self.board_path)])
+        runner.assert_not_called()
+        sync.assert_not_called()
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+        self.assertEqual([], list((self.root / '.tmp/mainline-workflow').glob('stage-*')))
+        self.assertEqual([], list(self.evidence.glob('new-attempt*')))
+
+    def test_head_mismatch_allows_only_preexisting_publication_recovery(self):
+        recover = workflow.recover
+        calls = 0
+        def interrupt(root, work):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError('interrupted before publication')
+            return recover(root, work)
+        with mock.patch.object(workflow, 'recover', side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                self.publish()
+        work = self.root / '.tmp/mainline-workflow'
+        self.assertTrue((work / 'pending.json').exists())
+        self.current_head.return_value = 'new-head'
+        collector = mock.Mock()
+        with self.assertRaisesRegex(ValueError, 'Historical batch HEAD'):
+            self.publish(collector)
+        collector.assert_not_called()
+        self.assertFalse((work / 'pending.json').exists())
+        self.assertEqual([], list(work.glob('stage-*')))
+        self.assertEqual('test-head', workflow.read(self.board_path)['head'])
+        historical = workflow.status(self.root, self.board_path)
+        self.assertFalse(historical['canSync'])
+        self.assertFalse(historical['needsSync'])
+
+    def test_mapper_failure_keeps_published_files_untouched(self):
+        self.publish()
+        before = {path: path.read_bytes() for path in (self.board_path, self.view, self.current)}
+        def fail(*_):
+            raise ValueError('latest execution is not terminal')
+        with self.assertRaisesRegex(ValueError, 'not terminal'):
+            self.publish(fail)
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+        self.assertTrue(list((self.root / '.tmp/mainline-workflow').glob('stage-*')))
+
+    def test_many_required_fail_rows_collapse_to_one_failed_batch(self):
+        rows = [dict(required=True, status='Fail') for _ in range(20)]
+        command = ('cargo', 'test', '--test', 'shared')
+        batches = [dict(index=3, command=command, tests=['one_case'])]
+        result = workflow.failure_summary(rows, batches, ['one_case'])
+        self.assertEqual(dict(requiredFailRows=20, failedBatchCount=1, failedTestEvents=1), result)
+
+    def test_manual_board_edit_marks_generated_view_stale(self):
+        self.publish()
+        board = workflow.read(self.board_path)
+        board['activeBatch']['rows'][0]['currentScope'] = 'operator amendment'
+        workflow.atomic_write(self.board_path, workflow.encoded(board))
+        state = workflow.status(self.root, self.board_path)
+        self.assertTrue(state['needsSync'])
+        self.assertIn('view', state['viewMismatches'])
+
+    def test_tampered_content_addressed_snapshot_requires_sync(self):
+        self.publish()
+        snapshot = self.root / workflow.read(self.board_path)['activeBatch']['requiredCoverage']
+        snapshot.write_text('{}\n', encoding='utf-8')
+        state = workflow.status(self.root, self.board_path)
+        self.assertTrue(state['needsSync'])
+        self.assertIn('requiredCoverage', state['viewMismatches'])
+        with self.assertRaisesRegex(ValueError, 'Immutable progress snapshot changed'):
+            self.publish()
+        self.assertEqual('{}\n', snapshot.read_text(encoding='utf-8'))
+        self.assertTrue(workflow.status(self.root, self.board_path)['needsSync'])
+
+    def test_generated_row_evidence_keeps_only_current_snapshot_and_original_evidence(self):
+        original = self.evidence / 'original-proof.json'
+        original.write_text('{}', encoding='utf-8')
+        original_name = workflow.relative(self.root, original)
+        for row in self.board['activeBatch']['rows'][:3]:
+            row['evidence'] = [original_name]
+        self.write_board()
+        self.publish()
+        old_snapshot = workflow.read(self.board_path)['activeBatch']['requiredCoverage']
+        self.publish(lambda root, config, output: self.collect(root, config, output, state='NotRun'))
+        active = workflow.read(self.board_path)['activeBatch']
+        self.assertNotEqual(old_snapshot, active['requiredCoverage'])
+        for row in active['rows'][:3]:
+            self.assertEqual([active['requiredCoverage'], original_name], row['evidence'])
+        self.assertTrue((self.root / old_snapshot).is_file())
+
+    def test_external_output_edit_during_collection_is_preserved(self):
+        for name in ('board', 'view', 'current'):
+            with self.subTest(output=name):
+                fixture = WorkflowTests()
+                fixture.setUp()
+                try:
+                    target = {'board': fixture.board_path, 'view': fixture.view,
+                              'current': fixture.current}[name]
+                    def edited_collect(root, config, output):
+                        target.write_text('operator edit', encoding='utf-8')
+                        return fixture.collect(root, config, output)
+                    with self.assertRaisesRegex(ValueError, 'Concurrent edit preserved'):
+                        fixture.publish(edited_collect)
+                    self.assertEqual('operator edit', target.read_text(encoding='utf-8'))
+                    self.assertFalse((fixture.root / '.tmp/mainline-workflow/pending.json').exists())
+                finally:
+                    fixture.tearDown()
+
+    def test_recovery_after_each_published_output_and_terminal_marker(self):
+        # First publication writes view, CURRENT, history, snapshot, board, then the terminal marker.
+        for interrupted_write in range(1, 7):
+            with self.subTest(write=interrupted_write):
+                fixture = WorkflowTests()
+                fixture.setUp()
+                try:
+                    original_write = workflow.atomic_write
+                    writes = 0
+                    work = fixture.root / '.tmp/mainline-workflow'
+                    def interrupt(path, payload):
+                        nonlocal writes
+                        original_write(path, payload)
+                        if not (work / 'pending.json').exists() or path == work / 'pending.json':
+                            return
+                        writes += 1
+                        if writes == interrupted_write:
+                            raise OSError('simulated post-write interruption')
+                    with mock.patch.object(workflow, 'atomic_write', side_effect=interrupt):
+                        with self.assertRaisesRegex(OSError, 'post-write interruption'):
+                            fixture.publish()
+                    self.assertTrue((work / 'pending.json').exists())
+                    self.assertTrue(workflow.recover(fixture.root, work))
+                    self.assertFalse((work / 'pending.json').exists())
+                    self.assertFalse(workflow.status(fixture.root, fixture.board_path)['needsSync'])
+                    self.assertEqual([], list(work.glob('stage-*')))
+                finally:
+                    fixture.tearDown()
+
+    def test_interrupted_publish_recovers_only_old_or_new_hashes(self):
+        work = self.root / '.tmp/mainline-workflow'
+        original = workflow.recover
+        calls = 0
+        def interrupt(root, directory):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError('simulated process interruption')
+            return original(root, directory)
+        with mock.patch.object(workflow, 'recover', side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, 'interruption'):
+                self.publish()
+        self.assertTrue((work / 'pending.json').exists())
+        self.assertTrue(workflow.status(self.root, self.board_path)['pendingPublication'])
+        self.assertTrue(original(self.root, work))
+        self.assertFalse((work / 'pending.json').exists())
+        self.assertFalse(workflow.status(self.root, self.board_path)['needsSync'])
+
+    def test_external_edit_during_recovery_is_preserved(self):
+        work = self.root / '.tmp/mainline-workflow'
+        stage = work / 'stage-fixture'
+        stage.mkdir(parents=True)
+        target = self.view
+        candidate = stage / 'view.md'
+        candidate.write_text('candidate', encoding='utf-8')
+        board_candidate = stage / 'board.json'
+        staged_board = workflow.read(self.board_path)
+        staged_board['activeBatch']['workflow'] = dict(config=dict(view='docs/board.md', current='CURRENT.md',
+            evidenceDir='.sisyphus/evidence/task-r1'), currentHistory='.sisyphus/evidence/task-r1/history.md')
+        board_candidate.write_bytes(workflow.encoded(staged_board))
+        files = [dict(target=workflow.relative(self.root, target), candidate='view.md', old='0' * 64,
+            new=workflow.file_hash(candidate)), dict(target='.sisyphus/evidence/task-r1/history.md',
+            candidate='history.md', old=None, new=workflow.digest(b'history')),
+            dict(target=workflow.relative(self.root, self.board_path), candidate='board.json',
+            old=workflow.file_hash(self.board_path), new=workflow.file_hash(board_candidate))]
+        (stage / 'history.md').write_bytes(b'history')
+        owner = dict(owner=workflow.OWNER, terminal=False,
+            files={item['candidate']: item['new'] for item in files})
+        (stage / 'owner.json').write_bytes(workflow.encoded(owner))
+        transaction = dict(stage=workflow.relative(self.root, stage),
+            board=workflow.relative(self.root, self.board_path), files=files)
+        workflow.atomic_write(work / 'pending.json', workflow.encoded(transaction))
+        target.write_text('operator edit', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'Concurrent edit preserved'):
+            workflow.recover(self.root, work)
+        self.assertEqual('operator edit', target.read_text(encoding='utf-8'))
+
+    def test_writer_lock_rejects_second_writer(self):
+        with workflow.workflow_lock(self.root):
+            with self.assertRaises((BlockingIOError, OSError)):
+                with workflow.workflow_lock(self.root):
+                    pass
+
+    def test_clean_only_removes_hash_bound_owned_terminal_stage(self):
+        with workflow.workflow_lock(self.root) as work:
+            owned = work / 'stage-owned'
+            owned.mkdir()
+            payload = owned / 'candidate.json'
+            payload.write_text('{}', encoding='utf-8')
+            owner = dict(owner=workflow.OWNER, terminal=True, files={'candidate.json': workflow.file_hash(payload)})
+            (owned / 'owner.json').write_bytes(workflow.encoded(owner))
+            foreign = work / 'stage-foreign'
+            foreign.mkdir()
+            (foreign / 'user.txt').write_text('keep', encoding='utf-8')
+            self.assertEqual(['.tmp/mainline-workflow/stage-owned'], workflow.clean_stages(self.root, work))
+            self.assertTrue(payload.exists())
+            workflow.clean_stages(self.root, work, apply=True)
+            self.assertFalse(owned.exists())
+            self.assertTrue((foreign / 'user.txt').exists())
+
+    def test_run_rejects_unpublished_configuration_override(self):
+        with mock.patch.object(workflow, 'ROOT', self.root), \
+             mock.patch.object(workflow.subprocess, 'Popen') as start, \
+             mock.patch.object(workflow, 'sync') as publish:
+            with self.assertRaisesRegex(ValueError, 'board-configured'):
+                workflow.main(['run', 'run-one', '--board', str(self.board_path),
+                    '--evidence-dir', '.sisyphus/evidence/different-attempt'])
+        start.assert_not_called()
+        publish.assert_not_called()
+
+    def test_run_preserves_test_exit_and_always_syncs(self):
+        spec = dict(command=['cargo', 'test'],
+                    registration=dict(name='runtime-all-contracts', command=['cargo', 'test']))
+        (self.evidence / 'run-one.spec.json').write_bytes(workflow.encoded(spec))
+        (self.evidence / 'baseline.json').write_bytes(workflow.encoded(dict(head='test-head', rows=[dict(
+            name='runtime-all-contracts', registeredCommand=['cargo', 'test'])])))
+        runner = self.root / 'scripts/mainline-run.py'
+        runner.write_text('# fixture\n', encoding='utf-8')
+        child = mock.Mock()
+        child.wait.return_value = 7
+        with mock.patch.object(workflow, 'ROOT', self.root), \
+             mock.patch.object(workflow.subprocess, 'Popen', return_value=child) as run, \
+             mock.patch.object(workflow, 'sync', return_value={'changed': True}) as sync:
+            code = workflow.main(['run', 'run-one', '--board', str(self.board_path),
+                '--evidence-dir', str(self.evidence), '--baseline', str(self.evidence / 'baseline.json')])
+        self.assertEqual(7, code)
+        run.assert_called_once()
+        self.assertEqual(['--board', str(self.board_path), 'run-one'], run.call_args.args[0][-3:])
+        sync.assert_called_once()
+        spec['command'] = ['cargo', 'test', '--ignored']
+        (self.evidence / 'wrong-command.spec.json').write_bytes(workflow.encoded(spec))
+        with mock.patch.object(workflow, 'ROOT', self.root), \
+             mock.patch.object(workflow.subprocess, 'Popen') as rejected:
+            with self.assertRaisesRegex(ValueError, 'not an exact registered command'):
+                workflow.main(['run', 'wrong-command', '--board', str(self.board_path),
+                    '--evidence-dir', str(self.evidence), '--baseline', str(self.evidence / 'baseline.json')])
+        rejected.assert_not_called()
+        child.wait.side_effect = [KeyboardInterrupt(), 130]
+        def after_terminal(*_):
+            self.assertEqual(3, child.wait.call_count)
+            return dict(changed=True)
+        with mock.patch.object(workflow, 'ROOT', self.root), \
+             mock.patch.object(workflow.subprocess, 'Popen', return_value=child), \
+             mock.patch.object(workflow, 'sync', side_effect=after_terminal) as sync:
+            self.assertEqual(130, workflow.main(['run', 'run-one', '--board', str(self.board_path),
+                '--evidence-dir', str(self.evidence), '--baseline', str(self.evidence / 'baseline.json')]))
+        sync.assert_called_once()
+        child.wait.side_effect = OSError('wait failed')
+        child.poll.return_value = None
+        with mock.patch.object(workflow, 'ROOT', self.root), \
+             mock.patch.object(workflow.subprocess, 'Popen', return_value=child), \
+             mock.patch.object(workflow, 'sync') as withheld:
+            self.assertEqual(1, workflow.main(['run', 'run-one', '--board', str(self.board_path),
+                '--evidence-dir', str(self.evidence), '--baseline', str(self.evidence / 'baseline.json')]))
+        withheld.assert_not_called()
+        (self.evidence / 'run-one-result.json').write_text('{}', encoding='utf-8')
+        with mock.patch.object(workflow, 'ROOT', self.root), \
+             mock.patch.object(workflow.subprocess, 'Popen') as repeated:
+            with self.assertRaisesRegex(ValueError, 'already has an execution attempt'):
+                workflow.main(['run', 'run-one', '--board', str(self.board_path),
+                    '--evidence-dir', str(self.evidence), '--baseline', str(self.evidence / 'baseline.json')])
+        repeated.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

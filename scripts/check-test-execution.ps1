@@ -25,6 +25,15 @@ if ($PSCmdlet.ParameterSetName -eq 'Command') {
     exit 0
 }
 if (-not $IsLinux) { Write-Host 'NotRun: runtime contract groups require Linux'; exit 2 }
+function Write-ContractReceipt {
+    param([string]$Path, [object]$Value)
+    $temporaryPath = $Path + '.pending'
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($Value | ConvertTo-Json -Depth 12))
+    $stream = [IO.FileStream]::new($temporaryPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) }
+    finally { $stream.Dispose() }
+    [IO.File]::Move($temporaryPath, $Path)
+}
 $contracts = @()
 if ($PSCmdlet.ParameterSetName -eq 'Named') {
     $contracts = @(Get-RuntimeContractDefinitions | Where-Object { $_.Name -eq $Name })
@@ -39,12 +48,21 @@ if ($PSCmdlet.ParameterSetName -eq 'Named') {
 }
 $results = @()
 $before = Get-ContractInput -Root $repoRoot
+$inputPath = Join-Path $logRoot 'input.json'
+Write-ContractReceipt -Path $inputPath -Value $before
+$inputSha256 = (Get-FileHash -LiteralPath $inputPath -Algorithm SHA256).Hash.ToLowerInvariant()
 Push-Location $repoRoot
 try {
     $index = 0
     foreach ($batch in @(Get-RuntimeContractBatches -Contracts $contracts)) {
         $result = Invoke-ContractTest -Command $batch.Command -Format Cargo -Sections $batch.Sections -LogPath (Join-Path $logRoot ("$($batch.Package)-$index.log"))
-        $results += [pscustomobject]@{ Package=$batch.Package; Targets=$batch.Sections.Name; Command=$batch.Command; Result=$result }
+        $batchResult = [pscustomobject]@{ Package=$batch.Package; Targets=$batch.Sections.Name; Command=$batch.Command; Result=$result }
+        Write-ContractReceipt -Path (Join-Path $logRoot ('batch-{0:D4}.json' -f $index)) -Value ([ordered]@{
+            runId=$runId; scope='targeted-batch'; group=$Group; name=$Name; batchIndex=$index
+            inputPath=$inputPath; inputSha256=$inputSha256; inputStable=$null; fullGroupCompleted=$false
+            batch=$batchResult
+        })
+        $results += $batchResult
         $index++
     }
 }

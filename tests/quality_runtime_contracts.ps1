@@ -566,6 +566,10 @@ throw 'Emitted progress was not readable while its process was still running.'
         if (-not $progress.Passed -or $progress.ExitCode -ne 0 -or $progress.ExecutedTests -ne 1) {
             throw "Live $format section visibility must not wait for process exit."
         }
+        if ($progress.DurationMs -isnot [long] -or $progress.DurationMs -lt 0 -or
+            ([DateTimeOffset]$progress.CompletedUtc) -lt ([DateTimeOffset]$progress.StartedUtc)) {
+            throw "Live $format command must retain monotonic duration and ordered UTC timestamps."
+        }
     }
     Write-Output 'Live section visibility self-checks passed: Cargo, unittest and Vitest; product tests=0.'
     $cases = @(
@@ -626,6 +630,18 @@ throw 'Emitted progress was not readable while its process was still running.'
             [pscustomobject]@{ SectionKind='tests/unrelated.rs'; SectionBin='unrelated'; RequiredTests=@('unrelated_case') }
         ) -LogPath (Join-Path $fixtureRoot ($case.Name + '.log'))
         if ($combined.Passed -ne ($case.Expected -eq 0)) { throw "Combined targets masked $($case.Name)" }
+        if ($combined.DurationMs -isnot [long] -or $combined.DurationMs -lt 0 -or
+            ([DateTimeOffset]$combined.CompletedUtc) -lt ([DateTimeOffset]$combined.StartedUtc) -or
+            $combined.ExitCode -ne $case.Exit -or $combined.LogTruncated -or
+            (Get-FileHash -LiteralPath $combined.LogPath).Hash.ToLowerInvariant() -cne $combined.LogSha256) {
+            throw "Command timing must preserve exit and log evidence for $($case.Name)."
+        }
+        $timedRoundtrip = $combined | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+        if ($timedRoundtrip.DurationMs -ne $combined.DurationMs -or
+            $timedRoundtrip.StartedUtc -cne $combined.StartedUtc -or
+            $timedRoundtrip.CompletedUtc -cne $combined.CompletedUtc) {
+            throw "Command timing fields were lost during serialization for $($case.Name)."
+        }
         if ($case.Expected -eq 0 -and ($combined.Sections[0].RunningTests -ne $case.Count -or
             $combined.Sections[0].ExecutedTests -ne $case.Result -or
             $combined.RunningTests -ne $case.Count + 1 -or $combined.ExecutedTests -ne $case.Result + 1)) {
@@ -649,6 +665,41 @@ throw 'Emitted progress was not readable while its process was still running.'
         $source.LogTruncated = $true
         if ($null -ne (New-AttributionGateResult -Step $step -Spec $spec -Results $rows -RunId fixture)) { throw 'Truncated logs cannot be attributed' }
     }
+    Write-Output 'Per-command timing self-checks passed for passing, zero-execution and child-failure fixtures; product tests=0.'
+    $delayedSummaryLog = Join-Path $fixtureRoot 'delayed-parent-summary.log'
+    [IO.File]::WriteAllLines($delayedSummaryLog, @(
+        '    Running tests/wanted.rs (target/debug/deps/wanted-123)',
+        'running 2 tests',
+        'test required_case ... ok',
+        'test sibling_case ... ok',
+        '    Running tests/wanted.rs (target/debug/deps/wanted-123)',
+        'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out',
+        'running 1 test',
+        'test later_target_case ... ok',
+        'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+    ))
+    $delayedSummary = Get-TestSectionEvidence -LogPath $delayedSummaryLog -SectionKind tests/wanted.rs `
+        -SectionBin wanted -RequiredTests @('required_case')
+    if ($delayedSummary.RunningTests -ne 2 -or $delayedSummary.ExecutedTests -ne 2 -or
+        $delayedSummary.MissingTests.Count -ne 0) {
+        throw "A prior target summary reordered behind a duplicate artifact header must remain attributable: $($delayedSummary | ConvertTo-Json -Compress)"
+    }
+    $missingDelayedSummaryLog = Join-Path $fixtureRoot 'missing-delayed-parent-summary.log'
+    [IO.File]::WriteAllLines($missingDelayedSummaryLog, @(
+        '    Running tests/wanted.rs (target/debug/deps/wanted-123)',
+        'running 1 test',
+        'test required_case ... ok',
+        '    Running tests/wanted.rs (target/debug/deps/wanted-123)',
+        'running 1 test',
+        'test later_target_case ... ok',
+        'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+    ))
+    $missingDelayedSummary = Get-TestSectionEvidence -LogPath $missingDelayedSummaryLog -SectionKind tests/wanted.rs `
+        -SectionBin wanted -RequiredTests @('required_case')
+    if ($missingDelayedSummary.RunningTests -ne 1 -or $missingDelayedSummary.ExecutedTests -ne 0) {
+        throw "A later duplicate artifact result must not close a prior incomplete target: $($missingDelayedSummary | ConvertTo-Json -Compress)"
+    }
+    Write-Output 'Reordered Cargo summary and duplicate artifact boundary fixtures passed; product tests=0.'
     foreach ($case in @(
         @{Name='filtered-parent-pass'; Result='ok'; Child=$false; Matches=1; Required=@('safety::required_case'); Missing=0; Attributed=$true},
         @{Name='filtered-parent-ignored'; Result='ignored'; Child=$false; Matches=0; Required=@(); Missing=0; Attributed=$false},
@@ -678,6 +729,90 @@ throw 'Emitted progress was not readable while its process was still running.'
         }
     }
     if ($IsLinux) {
+        foreach ($receiptCase in @(
+            @{ Name='single'; Contracts=@($settlement[0]); Arguments='-Name budget-work-settlement-contract'; Interrupted=$false },
+            @{ Name='interrupted'; Contracts=$contracts; Arguments='-Group all'; Interrupted=$true }
+        )) {
+            $receiptRoot = Join-Path $fixtureRoot ('receipts-' + $receiptCase.Name)
+            New-Item -ItemType Directory -Path $receiptRoot | Out-Null
+            $firstBatch = @(Get-RuntimeContractBatches -Contracts $receiptCase.Contracts)[0]
+            $lines = @()
+            foreach ($section in @($firstBatch.Sections | Group-Object SectionKind,SectionBin)) {
+                $target = $section.Group[0]
+                $names = @($section.Group.RequiredTests | Sort-Object -Unique)
+                $lines += "    Running $($target.SectionKind) (target/debug/deps/$($target.SectionBin)-123)"
+                $lines += "running $($names.Count) tests"
+                $lines += @($names | ForEach-Object { "test $_ ... ok" })
+                $lines += "test result: ok. $($names.Count) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+            }
+            $fakeOutput = Join-Path $receiptRoot 'cargo-output.txt'
+            [IO.File]::WriteAllLines($fakeOutput, $lines)
+            $fakeCargo = Join-Path $receiptRoot 'cargo'
+            [IO.File]::WriteAllText($fakeCargo, @'
+#!/bin/sh
+set -eu
+test "$PPID" = "$FSQ_RECEIPT_WRAPPER_PID" || exit 72
+count=0
+if test -f "$FSQ_RECEIPT_COUNT"; then count=$(cat "$FSQ_RECEIPT_COUNT"); fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$FSQ_RECEIPT_COUNT"
+if test "$FSQ_RECEIPT_INTERRUPT" = true && test "$count" -eq 2; then
+    kill -KILL "$FSQ_RECEIPT_WRAPPER_PID"
+    exit 73
+fi
+cat "$FSQ_RECEIPT_OUTPUT"
+'@)
+            & chmod +x -- $fakeCargo
+            if ($LASTEXITCODE -ne 0) { throw 'Could not make isolated fake Cargo executable' }
+            $receiptInvoke = Join-Path $receiptRoot 'invoke.ps1'
+            $countPath = Join-Path $receiptRoot 'cargo-count.txt'
+            $logDir = Join-Path $receiptRoot 'logs'
+            [IO.File]::WriteAllLines($receiptInvoke, @(
+                '$ErrorActionPreference = "Stop"',
+                ('$env:PATH = ''' + $receiptRoot.Replace("'", "''") + ''' + [IO.Path]::PathSeparator + $env:PATH'),
+                ('$env:FSQ_RECEIPT_COUNT = ''' + $countPath.Replace("'", "''") + ''''),
+                ('$env:FSQ_RECEIPT_OUTPUT = ''' + $fakeOutput.Replace("'", "''") + ''''),
+                ('$env:FSQ_RECEIPT_INTERRUPT = ''' + $receiptCase.Interrupted.ToString().ToLowerInvariant() + ''''),
+                '$env:FSQ_RECEIPT_WRAPPER_PID = [string]$PID',
+                '$env:CLAW_VERIFY_OBSERVE_CARGO = $null',
+                ("& '" + $wrapper.Replace("'", "''") + "' -LogDir '" + $logDir.Replace("'", "''") + "' " + $receiptCase.Arguments),
+                'exit $LASTEXITCODE'
+            ))
+            $receiptOutput = @(& pwsh -NoProfile -File $receiptInvoke 2>&1)
+            $receiptExit = $LASTEXITCODE
+            if (($receiptExit -eq 0) -eq $receiptCase.Interrupted) {
+                throw "Batch receipt $($receiptCase.Name) returned unexpected exit ${receiptExit}: $($receiptOutput -join ' ')"
+            }
+            $runRoot = @(Get-ChildItem -LiteralPath $logDir -Directory)
+            if ($runRoot.Count -ne 1) { throw 'Batch receipt fixture must produce exactly one run' }
+            $receiptPath = Join-Path $runRoot[0].FullName 'batch-0000.json'
+            $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+            if ($receipt.scope -ne 'targeted-batch' -or $receipt.fullGroupCompleted -ne $false -or
+                $null -ne $receipt.inputStable -or $receipt.batchIndex -ne 0 -or
+                $receipt.inputSha256 -cne (Get-FileHash -LiteralPath $receipt.inputPath).Hash.ToLowerInvariant() -or
+                -not $receipt.batch.Result.Passed -or $receipt.batch.Result.ExitCode -ne 0 -or
+                $receipt.batch.Result.DurationMs -lt 0 -or
+                $receipt.batch.Result.LogSha256 -cne (Get-FileHash -LiteralPath $receipt.batch.Result.LogPath).Hash.ToLowerInvariant() -or
+                @(Get-ChildItem -LiteralPath $runRoot[0].FullName -Filter '*.pending').Count) {
+                throw 'Completed batch receipt lost its result, timing, input binding or atomic publication'
+            }
+            $finalPath = Join-Path $runRoot[0].FullName 'result.json'
+            if ($receiptCase.Interrupted) {
+                if ((Get-Content -LiteralPath $countPath -Raw).Trim() -ne '2' -or
+                    (Test-Path -LiteralPath $finalPath) -or
+                    (Test-Path -LiteralPath (Join-Path $runRoot[0].FullName 'batch-0001.json'))) {
+                    throw 'Interrupted group must preserve only completed batches without a final success report'
+                }
+            } else {
+                $final = Get-Content -LiteralPath $finalPath -Raw | ConvertFrom-Json
+                if (-not $final.inputStable -or $final.runId -cne $receipt.runId -or
+                    ($receipt.batch | ConvertTo-Json -Depth 10 -Compress) -cne
+                    ($final.results[0] | ConvertTo-Json -Depth 10 -Compress)) {
+                    throw 'Single completed batch must match the unchanged final group report'
+                }
+            }
+        }
+        Write-Output 'Completed-batch receipt self-checks passed: single completion and second-batch interruption; product tests=0.'
         $captureCheck = @(& python3 -B (Join-Path $repoRoot 'scripts/capture-test-failure.py') --self-test 2>&1)
         if ($LASTEXITCODE -ne 0) { throw "Failure fixture self-check failed: $captureCheck" }
         $captureProof = ($captureCheck -join [Environment]::NewLine) | ConvertFrom-Json
@@ -717,6 +852,8 @@ throw 'Emitted progress was not readable while its process was still running.'
                 $nativeInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe fixture cleanup refused' }
             Remove-Item -LiteralPath $nativeFixture -Recurse -Force
         }
+    } else {
+        Write-Output 'NotRun: completed-batch receipt self-checks require Linux; product tests=0.'
     }
     Write-Output 'Runtime test section contracts passed.'
 }

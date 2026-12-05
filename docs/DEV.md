@@ -148,6 +148,11 @@ quality_report.md
 ```
 scripts/
 ├── quality-check.ps1                  # 统一质量门禁入口（按 Stage 分阶段）
+├── mainline-workflow.py               # 主线证据归并、单源状态发布与受限暂存清理
+├── mainline-run.py                    # 登记命令的有界执行、取消回收和终态收据
+├── mainline-required-progress.py       # 从原始登记和哈希绑定回执生成独立 required 清单
+├── mainline-test-evidence.ps1          # 委托共享 Cargo 解析器生成同次测试与契约归属证据
+├── verification-cache-artifacts.py    # 精确测试 ELF 的压缩保全与按计划回收
 ├── gate.ps1 / gate.sh                # 统一镜像入口，转交同一质量门禁
 ├── check-test-execution.ps1           # CI 复用 unittest/Vitest 执行计数，拒绝零测试或全部跳过
 ├── capture-test-failure.py            # Linux Cargo 契约门失败后有界留存首份急停夹具
@@ -175,6 +180,56 @@ scripts/
 `check-deploy-contracts.ps1` 委托 `xtask shell-static` 检查 `scripts/deploy/` 与板卡目录：批量 `bash -n`、并行 shellcheck（warning 级，缺席如实登记）、`test-health-probe.sh` 回归自证及 `test-deploy-bundle.sh` 布局回归。本地 `hardware` 阶段以 advisory 运行（宿主无 bash 时记 advisory NotRun），CI `hardware-contracts` job 以 required 运行同一入口；探测协议口径见 [`docs/deploy/monitor-contract.md`](deploy/monitor-contract.md)。
 
 `gui-audit.ps1` 的覆盖面只到 npm advisory 解析，不覆盖许可证、install scripts、锁文件漂移或 GUI 源码审查；详见 `docs/QUALITY_GATES.md`。
+
+### 主线执行、登记与发布
+
+`scripts/mainline-workflow.py` 是主线批次的收口入口，复用原登记命令、required 解析器和现有 JSON 看板。执行交给版本控制内的 `mainline-run.py`，不执行 `.tmp` 中的驱动代码。每个批次使用唯一执行前缀；进程结束并取得后验收据后，入口生成哈希绑定的 required 快照，更新共享 board，并由同一快照渲染 Markdown 视图和 `CURRENT.md`。相同收据与输入不会增加 revision。`status` 只读取并显示失败项、未运行项、未终态收据及视图/证据漂移；`sync` 只归并终态，不会启动 Cargo。
+
+默认入口依赖当前本地登记的 board、baseline 和运行计划，这些证据位于被忽略的 `.sisyphus/evidence`，新 checkout 不自带它们。`status` 返回 `currentHead`、`baselineHead`、`headMatches`、`canSync` 和 `syncBlockedReason`；`canSync` 只说明 HEAD 条件匹配，不代表门禁已通过。提交改变 HEAD 后，旧批次继续保留原 HEAD 与原结果；`needsSync` 仅表示历史视图或收据漂移，不会把旧证据认证为新提交。`run` 与 `sync` 会先收尾已有哈希绑定的发布事务，再在新执行或采集前拒绝 HEAD 错配。继续验收须登记对应新 HEAD 的批次输入，不能改写旧 baseline SHA 或自动继承旧 Pass；当前入口不自动创建新批次。
+
+```powershell
+# 只读查看登记状态
+python -B scripts/mainline-workflow.py status
+
+# 执行精确注册的 spec，然后自动归并结果；prefix 必须唯一
+python -B scripts/mainline-workflow.py run <unique-prefix>
+
+# 归并已有终态，不执行产品测试
+python -B scripts/mainline-workflow.py sync
+
+# 预览并回收本工具独有的已完成暂存文件
+python -B scripts/mainline-workflow.py clean
+python -B scripts/mainline-workflow.py clean --apply
+```
+
+`tests/test_mainline_*.py` 是快速自动化回归，不运行产品 Cargo/Docker；`tools/embodied/tests/test_mainline_automation.py` 把它们纳入现有 `python-embodied-test` 的 unittest 发现范围，不增加 required 门或放宽通过条件。单独验证自动化可运行：
+
+```powershell
+uv --cache-dir .tmp/uv-workflow-probe run --no-project --offline --no-python-downloads --python 3.15.0b1 python -B -m unittest discover -s tools/embodied/tests -p test_mainline_automation.py
+```
+
+这些回归通过只说明执行与登记逻辑在夹具中符合契约。真实功能仍须运行对应原登记测试，完整验收仍由 `quality-check.ps1 -Stage all -StrictGitState` 和适用原生证据裁决。历史结果保留当时的源码和平台绑定；解析旧日志不会变成一次新的产品测试。未终态或证据缺失不能记 Pass；required 的失败行数、实际失败批次和失败测试事件分别呈现，不能当成独立缺陷总数。
+
+直接执行 Cargo 测试时，runner 在进程边界合并 stdout/stderr，并自动委托 `mainline-test-evidence.ps1` 生成绑定外层收据、日志和源码的测试证据。workspace 的八条恢复/安全归属读取原 `quality-check.ps1` 登记表并使用共享分段解析器；父测试失败不会因个别段通过而变绿。证据生成失败单独报告，不自动重跑产品测试。缓存采样复用独立的只读测量容器，避免被测容器自然退出时终止采样；真实测量失败仍终止本次验收。
+
+缓存空间不足时，先确认没有消费者，再用 `verification-cache-artifacts.py --control <登记控制根> --native <登记原生缓存根> --plan <精确计划>` 保全已通过的测试 ELF。计划逐项绑定路径、字节数、SHA-256、mode 和纳秒 mtime，且限制临时压缩包上限。压缩包与控制根共同计入原 8 GiB 预算；独立读回、恢复映射持久化及源文件复核通过后才移除生成文件。该入口不选择目标，也不处理源码、库文件、链接或用户运行数据；恢复时按映射拒绝覆盖后续新文件。
+
+发布前固定 board 和两个视图的原哈希，采集期间出现人工修改就拒绝覆盖。暂存事务先写快照与视图、最后写 board；中断后仅在目标仍为原值或候选新值时恢复。`status` 会发现未收口事务，下一次 `sync` 恢复。它不提供跨文件原子读取；程序读取以 board 提交点及其绑定哈希为准，视图不一致时先同步。
+
+发布成功后自动回收本入口的已完成暂存。`clean` 可预览遗留暂存，`clean --apply` 只处理 owner 清单及哈希均匹配的 `.tmp/mainline-workflow/stage-*`。采用执行结束和状态同步时的清理，避免为了轮询暂存另开模型定时任务。证据、Cargo 缓存、故障数据库和来源不明内容继续按各自保留规则处理；本入口不会自动删除它们。
+
+常规推进只在出现新信息时扩大范围：
+
+| 情况 | 执行动作 | 避免的重复工作 |
+| --- | --- | --- |
+| 开始或接续任务 | 读取一次 `status`，从绑定回执定位当前失败和未运行门 | 不重新阅读整段对话或手写累计统计 |
+| 同一断言已经精确复现 | 定位失败阶段、形成最小修复，再运行会识别该回归的测试 | 无源码变化或新诊断假设时不重复全组 |
+| 定向回归通过 | 验证受影响调用者及跨层契约；最后执行原 required 门 | 不用局部通过覆盖原失败，也不提前全量重编译 |
+| 同一运行已覆盖多个契约 | 复用原有 same-run attribution，保留源日志和失败传播 | 不把归属行重复执行或重复累计时长、测试数 |
+| 容量不足或消费者仍存在 | 执行前拒绝启动；核对精确所有权和可恢复产物 | 不换缓存、不加预算、不反复构建后再清理 |
+| 进程取消或执行异常 | runner 回收自己启动的容器和客户端，保留实际退出与收据缺口 | 不把无终态视为通过，不留下后台 Cargo 消费者 |
+
+主代理持工作流锁，独占 Docker/Cargo/缓存与最终发布。子代理按文件所有权并行处理实现、快测和只读审阅；任务契约只携带必要的基线、接口、文件引用和验收命令。代理交付以可复用代码、测试和证据为准，过程消息只报告新失败、接口决策或可验证结果。机械同步和普通通过结果交给脚本，模型集中处理根因、设计取舍和需要审批的具体候选。
 
 ### 规范
 
