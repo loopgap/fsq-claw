@@ -153,6 +153,30 @@ pub struct RuntimeServices {
 }
 
 impl RuntimeServices {
+    /// Describe configured static tools without starting runtime services or opening stores.
+    ///
+    /// Configured device tools need a live runtime and are explicitly unavailable here.
+    /// Builtins and validated skills use the same assembly as normal startup.
+    pub fn tool_catalog_read_only(
+        config: &Config,
+        profile: RuntimeProfile,
+    ) -> Result<Vec<claw_tools::ToolDescriptor>, RuntimeServiceError> {
+        if config.robot.is_some() {
+            return Err(RuntimeServiceError::State(
+                "configured robot tool catalog is unavailable without a live runtime".to_string(),
+            ));
+        }
+        let (mut registry, _) = assemble_workspace_registry(config, profile)?;
+        let registered_tools = registry.names();
+        register_runtime_skills(
+            config,
+            &mut registry,
+            registered_tools,
+            profile.tool_profile().capabilities(),
+        )?;
+        Ok(registry.descriptors())
+    }
+
     /// Inspect existing storage files without opening a database or creating files.
     pub fn inspect_storage_read_only(
         config: &Config,
@@ -224,6 +248,34 @@ impl RuntimeServices {
             graph_backup_manifests,
             errors,
         })
+    }
+
+    /// List existing offline memories without starting or mutating the runtime.
+    ///
+    /// Missing stores, active hosts, sidecars and unreconciled recovery are errors.
+    pub async fn list_memories_read_only(
+        config: &Config,
+        limit: usize,
+    ) -> Result<(usize, Vec<claw_api::MemoryEntry>), RuntimeServiceError> {
+        let mut reader = offline_memory_reader(config).await?;
+        let result = async {
+            let count = reader.count().await?;
+            let entries = reader.list(limit).await?;
+            Ok((count, entries))
+        }
+        .await;
+        finish_offline_query(reader, result).await
+    }
+
+    /// Search existing offline memories using the shared literal FTS query.
+    pub async fn search_memories_read_only(
+        config: &Config,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<claw_api::SearchResult>, RuntimeServiceError> {
+        let mut reader = offline_memory_reader(config).await?;
+        let result = reader.search(query, limit).await;
+        finish_offline_query(reader, result).await
     }
 
     /// Load the standard global/project configuration and assemble the runtime.
@@ -421,24 +473,7 @@ impl RuntimeServices {
         };
         let policy = PolicyGate::from_config(config).with_capabilities(capabilities.clone());
 
-        let configured_workspace_root = resolve_runtime_path(&config.workspace.root)?;
-        let workspace_root = if configured_workspace_root.is_dir() {
-            configured_workspace_root
-        } else {
-            // Preserve the legacy default for programmatic hosts that provide
-            // a not-yet-created root while keeping the durable path visible in
-            // config. A GUI-selected root is validated before activation and
-            // never takes this fallback.
-            std::env::current_dir()?
-        };
-        if !workspace_root.is_dir() {
-            return Err(RuntimeServiceError::State(format!(
-                "workspace root is not a directory: {}",
-                workspace_root.display()
-            )));
-        }
-        let (registry, workspace_root_handle) =
-            default_registry_for_workspace(profile.tool_profile(), workspace_root);
+        let (registry, workspace_root_handle) = assemble_workspace_registry(config, profile)?;
         let mut registry = registry;
         for tool in host_tools {
             registry.register_arc_with_source(tool, "host")?;
@@ -490,137 +525,10 @@ impl RuntimeServices {
         };
         #[cfg(not(feature = "robot"))]
         let registered_tools = registry.names();
-        let granted_capabilities = capabilities.clone();
-        let mut skills = Vec::new();
-        let mut extension_diagnostics = Vec::new();
-        for source in &config.extensions.skills {
-            let mut report = if source
-                .path
-                .extension()
-                .is_some_and(|extension| extension == "toml")
-            {
-                crate::sop::load_sop_templates(&source.path)
-            } else {
-                load_skill_templates_from_dir(&source.path)
-            };
-            for template in &report.templates {
-                for tool in &template.allowed_tools {
-                    if !registered_tools.iter().any(|registered| registered == tool) {
-                        report.diagnostics.push(SkillDiagnostic {
-                            source: template.source.clone(),
-                            message: format!(
-                                "skill '{}' references missing tool '{tool}'",
-                                template.id
-                            ),
-                        });
-                    }
-                }
-                for capability in &template.required_capabilities {
-                    if !granted_capabilities
-                        .iter()
-                        .any(|granted| granted == capability)
-                    {
-                        report.diagnostics.push(SkillDiagnostic {
-                            source: template.source.clone(),
-                            message: format!(
-                                "skill '{}' requires ungranted capability '{capability}'",
-                                template.id
-                            ),
-                        });
-                    }
-                }
-                // A present contract is host-verifiable data: cross-check its
-                // preconditions against the same assembly facts instead of
-                // trusting the declaration.
-                if let Some(contract) = &template.contract {
-                    for tool in &contract.preconditions.required_tools {
-                        if !registered_tools.iter().any(|registered| registered == tool) {
-                            report.diagnostics.push(SkillDiagnostic {
-                                source: template.source.clone(),
-                                message: format!(
-                                    "skill '{}' references missing tool '{tool}'",
-                                    template.id
-                                ),
-                            });
-                        }
-                    }
-                    for capability in &contract.preconditions.required_capabilities {
-                        if !granted_capabilities
-                            .iter()
-                            .any(|granted| granted == capability)
-                        {
-                            report.diagnostics.push(SkillDiagnostic {
-                                source: template.source.clone(),
-                                message: format!(
-                                    "skill '{}' requires ungranted capability '{capability}'",
-                                    template.id
-                                ),
-                            });
-                        }
-                    }
-                    if contract.preconditions.motion_available
-                        && !registered_tools
-                            .iter()
-                            .any(|registered| registered == claw_api::microduck::MOTION_TOOL)
-                    {
-                        report.diagnostics.push(SkillDiagnostic {
-                            source: template.source.clone(),
-                            message: format!(
-                                "skill '{}' references missing tool '{}'",
-                                template.id,
-                                claw_api::microduck::MOTION_TOOL
-                            ),
-                        });
-                    }
-                }
-            }
-            if source.required && !report.diagnostics.is_empty() {
-                return Err(RuntimeServiceError::Extension(
-                    report
-                        .diagnostics
-                        .iter()
-                        .map(|diagnostic| {
-                            format!("{}: {}", diagnostic.source.display(), diagnostic.message)
-                        })
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                ));
-            }
-            let invalid_sources: std::collections::HashSet<_> = report
-                .diagnostics
-                .iter()
-                .map(|diagnostic| diagnostic.source.clone())
-                .collect();
-            skills.extend(
-                report
-                    .templates
-                    .into_iter()
-                    .filter(|template| !invalid_sources.contains(&template.source)),
-            );
-            extension_diagnostics.extend(report.diagnostics);
-        }
-        let mut skill_ids = std::collections::HashSet::new();
-        skills.retain(|template| {
-            if skill_ids.insert(template.id.clone()) {
-                true
-            } else {
-                extension_diagnostics.push(SkillDiagnostic {
-                    source: template.source.clone(),
-                    message: format!("duplicate skill id '{}'", template.id),
-                });
-                false
-            }
-        });
-        // Provider-visible skill selection: the final, cross-checked skill set
-        // becomes one registered tool. The kernel and graph runner are wired
-        // right after they are built below.
         let mut registry = registry;
-        let skill_templates = Arc::new(skills.clone());
-        let skill_run_wiring = crate::skill_run::register_skill_run_tool(
-            &mut registry,
-            Arc::clone(&skill_templates),
-            Arc::new(extension_diagnostics.clone()),
-        )?;
+        let (skill_templates, extension_diagnostics, skill_run_wiring) =
+            register_runtime_skills(config, &mut registry, registered_tools, &capabilities)?;
+        let skills = skill_templates.as_ref().clone();
         #[cfg(all(feature = "robot", unix))]
         if let Some(motion) = motion {
             motion.bind_scope_resolver(skill_run_wiring.clone())?;
@@ -1579,6 +1487,175 @@ impl RuntimeServices {
     }
 }
 
+fn assemble_workspace_registry(
+    config: &Config,
+    profile: RuntimeProfile,
+) -> Result<(claw_tools::ToolRegistry, Arc<RwLock<PathBuf>>), RuntimeServiceError> {
+    let configured_workspace_root = resolve_runtime_path(&config.workspace.root)?;
+    let workspace_root = if configured_workspace_root.is_dir() {
+        configured_workspace_root
+    } else {
+        // Preserve the legacy default for programmatic hosts that provide
+        // a not-yet-created root while keeping the durable path visible in
+        // config. A GUI-selected root is validated before activation and
+        // never takes this fallback.
+        std::env::current_dir()?
+    };
+    if !workspace_root.is_dir() {
+        return Err(RuntimeServiceError::State(format!(
+            "workspace root is not a directory: {}",
+            workspace_root.display()
+        )));
+    }
+    let (registry, workspace_root_handle) =
+        default_registry_for_workspace(profile.tool_profile(), workspace_root);
+    Ok((registry, workspace_root_handle))
+}
+
+type RegisteredRuntimeSkills = (
+    Arc<Vec<SkillTemplate>>,
+    Vec<SkillDiagnostic>,
+    Arc<crate::skill_run::Wiring>,
+);
+
+fn register_runtime_skills(
+    config: &Config,
+    registry: &mut claw_tools::ToolRegistry,
+    registered_tools: Vec<String>,
+    granted_capabilities: &[&str],
+) -> Result<RegisteredRuntimeSkills, RuntimeServiceError> {
+    let mut skills = Vec::new();
+    let mut extension_diagnostics = Vec::new();
+    for source in &config.extensions.skills {
+        let mut report = if source
+            .path
+            .extension()
+            .is_some_and(|extension| extension == "toml")
+        {
+            crate::sop::load_sop_templates(&source.path)
+        } else {
+            load_skill_templates_from_dir(&source.path)
+        };
+        for template in &report.templates {
+            for tool in &template.allowed_tools {
+                if !registered_tools.iter().any(|registered| registered == tool) {
+                    report.diagnostics.push(SkillDiagnostic {
+                        source: template.source.clone(),
+                        message: format!(
+                            "skill '{}' references missing tool '{tool}'",
+                            template.id
+                        ),
+                    });
+                }
+            }
+            for capability in &template.required_capabilities {
+                if !granted_capabilities
+                    .iter()
+                    .any(|granted| granted == capability)
+                {
+                    report.diagnostics.push(SkillDiagnostic {
+                        source: template.source.clone(),
+                        message: format!(
+                            "skill '{}' requires ungranted capability '{capability}'",
+                            template.id
+                        ),
+                    });
+                }
+            }
+            // A present contract is host-verifiable data: cross-check its
+            // preconditions against the same assembly facts instead of
+            // trusting the declaration.
+            if let Some(contract) = &template.contract {
+                for tool in &contract.preconditions.required_tools {
+                    if !registered_tools.iter().any(|registered| registered == tool) {
+                        report.diagnostics.push(SkillDiagnostic {
+                            source: template.source.clone(),
+                            message: format!(
+                                "skill '{}' references missing tool '{tool}'",
+                                template.id
+                            ),
+                        });
+                    }
+                }
+                for capability in &contract.preconditions.required_capabilities {
+                    if !granted_capabilities
+                        .iter()
+                        .any(|granted| granted == capability)
+                    {
+                        report.diagnostics.push(SkillDiagnostic {
+                            source: template.source.clone(),
+                            message: format!(
+                                "skill '{}' requires ungranted capability '{capability}'",
+                                template.id
+                            ),
+                        });
+                    }
+                }
+                if contract.preconditions.motion_available
+                    && !registered_tools
+                        .iter()
+                        .any(|registered| registered == claw_api::microduck::MOTION_TOOL)
+                {
+                    report.diagnostics.push(SkillDiagnostic {
+                        source: template.source.clone(),
+                        message: format!(
+                            "skill '{}' references missing tool '{}'",
+                            template.id,
+                            claw_api::microduck::MOTION_TOOL
+                        ),
+                    });
+                }
+            }
+        }
+        if source.required && !report.diagnostics.is_empty() {
+            return Err(RuntimeServiceError::Extension(
+                report
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| {
+                        format!("{}: {}", diagnostic.source.display(), diagnostic.message)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ));
+        }
+        let invalid_sources: std::collections::HashSet<_> = report
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.source.clone())
+            .collect();
+        skills.extend(
+            report
+                .templates
+                .into_iter()
+                .filter(|template| !invalid_sources.contains(&template.source)),
+        );
+        extension_diagnostics.extend(report.diagnostics);
+    }
+    let mut skill_ids = std::collections::HashSet::new();
+    skills.retain(|template| {
+        if skill_ids.insert(template.id.clone()) {
+            true
+        } else {
+            extension_diagnostics.push(SkillDiagnostic {
+                source: template.source.clone(),
+                message: format!("duplicate skill id '{}'", template.id),
+            });
+            false
+        }
+    });
+    // Provider-visible skill selection: the final, cross-checked skill set
+    // becomes one registered tool. The kernel and graph runner are wired
+    // right after they are built below.
+    let skill_templates = Arc::new(skills.clone());
+    let skill_run_wiring = crate::skill_run::register_skill_run_tool(
+        registry,
+        Arc::clone(&skill_templates),
+        Arc::new(extension_diagnostics.clone()),
+    )?;
+    Ok((skill_templates, extension_diagnostics, skill_run_wiring))
+}
+
 async fn close_startup_databases(
     checkpoint_manager: Arc<CheckpointManager>,
     checkpoint_store: Option<Arc<SqliteCheckpointStore>>,
@@ -1816,6 +1893,280 @@ async fn inspect_live_database(
     }
 }
 
+async fn finish_offline_query<T>(
+    reader: claw_memory::sqlite::OfflineMemoryReader,
+    result: claw_api::Result<T>,
+) -> Result<T, RuntimeServiceError> {
+    match (result, reader.close().await) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(RuntimeServiceError::Memory(error)),
+        (Err(error), Err(close)) => Err(RuntimeServiceError::State(format!(
+            "read-only memory query failed: {error}; close failed: {close}"
+        ))),
+    }
+}
+
+async fn persisted_memory_layout(
+    connection: &mut sqlx::SqliteConnection,
+) -> Result<(bool, Option<(String, String)>), RuntimeServiceError> {
+    let exists: Result<(i64,), _> = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_storage_layout')",
+    )
+    .fetch_one(&mut *connection)
+    .await;
+    let (exists,) = match exists {
+        Ok(value) => value,
+        Err(error) if sqlite_damage(&error) => return Ok((false, None)),
+        Err(error) => {
+            return Err(RuntimeServiceError::State(format!(
+                "inspect memory layout: {error}"
+            )));
+        }
+    };
+    if exists == 0 {
+        return Ok((false, None));
+    }
+    let layout = sqlx::query_as(
+        "SELECT graph_database, memory_backups FROM runtime_storage_layout WHERE id=1",
+    )
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+    Ok((true, layout))
+}
+
+/// Cooperative runtime writers hold shared lifecycle locks. Only this offline
+/// projection takes both existing locks exclusively; direct external SQL writers
+/// that ignore those locks are outside this contract.
+async fn offline_memory_reader(
+    config: &Config,
+) -> Result<claw_memory::sqlite::OfflineMemoryReader, RuntimeServiceError> {
+    use sqlx::Connection;
+    if !config.memory.backend.eq_ignore_ascii_case("sqlite")
+        || config.memory.path.as_os_str().is_empty()
+    {
+        return Err(RuntimeServiceError::State(
+            "read-only memory requires an existing sqlite store".into(),
+        ));
+    }
+    let configured_memory = resolve_runtime_path(&config.memory.path)?;
+    if !configured_memory.try_exists()? {
+        return Err(RuntimeServiceError::Memory(claw_api::ClawError::NotFound(
+            format!(
+                "memory store is not initialized: {}",
+                configured_memory.display()
+            ),
+        )));
+    }
+    let root = std::fs::canonicalize(resolve_runtime_path(&config.workspace.memory_dir)?)?;
+    let memory_path = std::fs::canonicalize(resolve_runtime_path(&config.memory.path)?)?;
+    let graph_path = std::fs::canonicalize(root.join("graph-checkpoints.db"))?;
+    let memory_backups = std::fs::canonicalize(root.join("memory-backups"))?;
+    let graph_backups = std::fs::canonicalize(root.join("backups"))?;
+    if memory_path == graph_path
+        || memory_path.starts_with(&memory_backups)
+        || memory_path.starts_with(&graph_backups)
+    {
+        return Err(RuntimeServiceError::State(
+            "invalid read-only memory/graph layout".into(),
+        ));
+    }
+    let memory_lock = FileLock::for_database(&memory_path, LockKind::Lifecycle)
+        .map_err(RuntimeServiceError::Memory)?;
+    let graph_lock = FileLock::for_database(&graph_path, LockKind::Lifecycle)
+        .map_err(RuntimeServiceError::Checkpoint)?;
+    let memory_lock = memory_lock
+        .try_exclusive_existing()
+        .await
+        .map_err(RuntimeServiceError::Memory)?
+        .ok_or_else(|| {
+            RuntimeServiceError::Memory(claw_api::ClawError::Busy {
+                scope: "offline_memory".into(),
+                limit: 1,
+                active: 1,
+            })
+        })?;
+    let graph_lock = graph_lock
+        .try_exclusive_existing()
+        .await
+        .map_err(RuntimeServiceError::Checkpoint)?
+        .ok_or_else(|| {
+            RuntimeServiceError::Memory(claw_api::ClawError::Busy {
+                scope: "offline_memory".into(),
+                limit: 1,
+                active: 1,
+            })
+        })?;
+    if std::fs::canonicalize(resolve_runtime_path(&config.workspace.memory_dir)?)? != root
+        || std::fs::canonicalize(resolve_runtime_path(&config.memory.path)?)? != memory_path
+        || std::fs::canonicalize(root.join("graph-checkpoints.db"))? != graph_path
+        || std::fs::canonicalize(root.join("memory-backups"))? != memory_backups
+        || std::fs::canonicalize(root.join("backups"))? != graph_backups
+    {
+        return Err(RuntimeServiceError::State(
+            "read-only storage paths changed while locking".into(),
+        ));
+    }
+    if root.join(".claw-migration-pending").try_exists()? {
+        return Err(RuntimeServiceError::RecoveryRequired(
+            "offline migration candidate is incomplete".into(),
+        ));
+    }
+    for (database, backups) in [
+        (&memory_path, &memory_backups),
+        (&graph_path, &graph_backups),
+    ] {
+        StateBackupManager::new(database.clone(), backups.clone(), 3)
+            .check_recovery_reviews()
+            .map_err(|error| RuntimeServiceError::RecoveryRequired(error.to_string()))?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            if sqlite_sidecar_path(database, suffix).try_exists()? {
+                return Err(RuntimeServiceError::State(format!(
+                    "read-only offline store unavailable while {} exists",
+                    sqlite_sidecar_path(database, suffix).display()
+                )));
+            }
+        }
+    }
+    let memory_file = offline_database_file(&memory_path)?;
+    let graph_file = offline_database_file(&graph_path)?;
+    let guards = Arc::new((memory_lock, graph_lock, memory_file, graph_file));
+    let options = |path: &Path| {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .immutable(true)
+            .busy_timeout(std::time::Duration::ZERO);
+        claw_memory::sqlite::with_sqlite_lifetime_guard(
+            options,
+            "__claw_offline_reader_lifetime",
+            Arc::clone(&guards),
+        )
+    };
+    let mut graph = sqlx::SqliteConnection::connect_with(&options(&graph_path))
+        .await
+        .map_err(|error| RuntimeServiceError::State(format!("open offline graph: {error}")))?;
+    let graph_result = async {
+        offline_quick_check(&mut graph).await?;
+        sqlx::query(
+            "SELECT trace_id, data, phase, user_message_hash, updated_at FROM checkpoints LIMIT 0",
+        )
+        .fetch_all(&mut graph)
+        .await
+        .map_err(|error| RuntimeServiceError::State(format!("offline graph schema: {error}")))?;
+        Ok::<_, RuntimeServiceError>(())
+    }
+    .await;
+    let graph_close = graph.close().await;
+    graph_result?;
+    graph_close
+        .map_err(|error| RuntimeServiceError::State(format!("close offline graph: {error}")))?;
+    let mut connection = sqlx::SqliteConnection::connect_with(&options(&memory_path))
+        .await
+        .map_err(|error| RuntimeServiceError::State(format!("open offline memory: {error}")))?;
+    let verified = async {
+        sqlx::query("BEGIN")
+            .execute(&mut connection)
+            .await
+            .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+        offline_quick_check(&mut connection).await?;
+        let (_, layout) = persisted_memory_layout(&mut connection).await?;
+        let expected = (
+            graph_path.to_string_lossy().into_owned(),
+            memory_backups.to_string_lossy().into_owned(),
+        );
+        if layout.as_ref() != Some(&expected) {
+            return Err(RuntimeServiceError::State(
+                "offline memory layout is missing or bound to another workspace".into(),
+            ));
+        }
+        for query in [
+            "SELECT id, content, metadata, timestamp FROM memories LIMIT 0",
+            "SELECT rowid, content FROM memories_fts LIMIT 0",
+        ] {
+            sqlx::query(query)
+                .fetch_all(&mut connection)
+                .await
+                .map_err(|error| {
+                    RuntimeServiceError::State(format!("offline memory schema: {error}"))
+                })?;
+        }
+        verify_offline_file(&memory_path, &guards.2)?;
+        verify_offline_file(&graph_path, &guards.3)?;
+        Ok::<_, RuntimeServiceError>(())
+    }
+    .await;
+    match verified {
+        Ok(()) => Ok(claw_memory::sqlite::OfflineMemoryReader::from_connection(
+            connection,
+        )),
+        Err(error) => {
+            let closed = connection.close().await;
+            match closed {
+                Ok(()) => Err(error),
+                Err(close) => Err(RuntimeServiceError::State(format!(
+                    "{error}; close offline memory: {close}"
+                ))),
+            }
+        }
+    }
+}
+
+fn offline_database_file(path: &Path) -> Result<File, RuntimeServiceError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Keep the verified file identity stable on Windows without opening for writes.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // FILE_SHARE_READ; deny write/delete while held.
+    }
+    let file = options.open(path)?;
+    verify_offline_file(path, &file)?;
+    Ok(file)
+}
+
+fn verify_offline_file(path: &Path, file: &File) -> Result<(), RuntimeServiceError> {
+    let handle = file.metadata()?;
+    let current = std::fs::symlink_metadata(path)?;
+    if !handle.is_file()
+        || !current.is_file()
+        || handle.len() != current.len()
+        || handle.modified()? != current.modified()?
+    {
+        return Err(RuntimeServiceError::State(
+            "offline database identity changed".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if handle.dev() != current.dev() || handle.ino() != current.ino() {
+            return Err(RuntimeServiceError::State(
+                "offline database identity changed".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn offline_quick_check(
+    connection: &mut sqlx::SqliteConnection,
+) -> Result<(), RuntimeServiceError> {
+    let rows: Vec<(String,)> = sqlx::query_as("PRAGMA quick_check")
+        .fetch_all(connection)
+        .await
+        .map_err(|error| {
+            RuntimeServiceError::State(format!("offline database integrity: {error}"))
+        })?;
+    if rows.len() != 1 || !rows[0].0.eq_ignore_ascii_case("ok") {
+        return Err(RuntimeServiceError::State(
+            "offline database integrity check failed".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn verify_existing_memory_layout(
     memory_path: &Path,
     graph_path: &Path,
@@ -1842,24 +2193,8 @@ async fn verify_existing_memory_layout(
         }
     };
     let result = async {
-        let exists: Result<(i64,), _> = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_storage_layout')")
-            .fetch_one(&mut connection).await;
-        let (exists,) = match exists {
-            Ok(value) => value,
-            Err(error) if sqlite_damage(&error) => return Ok(()),
-            Err(error) => {
-                return Err(RuntimeServiceError::State(format!(
-                    "inspect memory layout: {error}"
-                )));
-            }
-        };
-        if exists != 0 {
-            let layout: Option<(String, String)> = sqlx::query_as(
-                "SELECT graph_database, memory_backups FROM runtime_storage_layout WHERE id=1",
-            )
-            .fetch_optional(&mut connection)
-            .await
-            .map_err(|error| RuntimeServiceError::State(error.to_string()))?;
+        let (table_exists, layout) = persisted_memory_layout(&mut connection).await?;
+        if table_exists {
             let graph = graph_path
                 .to_str()
                 .ok_or_else(|| RuntimeServiceError::State("graph path is not UTF-8".to_string()))?;
@@ -2295,6 +2630,54 @@ mod checkpoint_space_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_tool_catalog_preserves_builtins_and_skill_run_without_files() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.workspace.root = root.path().to_path_buf();
+        config.workspace.memory_dir = root.path().join("missing-state");
+        config.workspace.logs_dir = root.path().join("missing-logs");
+        config.memory.path = root.path().join("missing.db");
+        for profile in [RuntimeProfile::PcAgent, RuntimeProfile::EmbeddedAgent] {
+            let (registry, _) =
+                default_registry_for_workspace(profile.tool_profile(), root.path().to_path_buf());
+            let builtins = registry.descriptors();
+            let catalog = RuntimeServices::tool_catalog_read_only(&config, profile).unwrap();
+            assert_eq!(catalog.len(), builtins.len() + 1);
+            for expected in builtins {
+                let actual = catalog
+                    .iter()
+                    .find(|tool| tool.name == expected.name)
+                    .unwrap();
+                assert_eq!(actual.description, expected.description);
+                assert_eq!(actual.parameters, expected.parameters);
+                assert_eq!(actual.category, expected.category);
+                assert_eq!(actual.requires_confirmation, expected.requires_confirmation);
+                assert_eq!(actual.source, expected.source);
+                assert_eq!(actual.required_capabilities, expected.required_capabilities);
+                assert_eq!(actual.semantics, expected.semantics);
+            }
+            assert!(catalog.iter().any(|tool| tool.name == "skill_run"));
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn read_only_tool_catalog_rejects_missing_required_skill_without_files() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.workspace.root = root.path().to_path_buf();
+        config.extensions.skills = vec![claw_config::SkillSourceConfig {
+            path: root.path().join("missing-skill"),
+            required: true,
+            timeout_ms: None,
+        }];
+        let error =
+            RuntimeServices::tool_catalog_read_only(&config, RuntimeProfile::PcAgent).unwrap_err();
+        assert!(matches!(error, RuntimeServiceError::Extension(_)));
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
 
     #[cfg(all(feature = "robot", unix))]
     async fn microduck_test_facade(
@@ -3252,6 +3635,83 @@ mod tests {
         assert!(!config.memory.path.exists());
         assert!(!config.workspace.memory_dir.exists());
         assert!(!config.workspace.logs_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn offline_memory_projection_preserves_rows_and_rejects_sidecars_and_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let config = isolated_config(root.path());
+        let services = RuntimeServices::start(&config, RuntimeProfile::EmbeddedAgent)
+            .await
+            .unwrap();
+        let metadata = claw_api::MemoryMetadata {
+            source: "offline-test".into(),
+            timestamp: chrono::Utc::now(),
+            tags: vec!["retained".into()],
+            importance: 0.5,
+        };
+        let id = services
+            .memory()
+            .store("offline sentinel".into(), metadata)
+            .await
+            .unwrap();
+        assert!(
+            RuntimeServices::list_memories_read_only(&config, 100)
+                .await
+                .is_err()
+        );
+        services.shutdown().await.unwrap();
+        drop(services);
+        let before = std::fs::read(&config.memory.path).unwrap();
+        let (count, entries) = RuntimeServices::list_memories_read_only(&config, 1)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(entries[0].id, id);
+        assert_eq!(entries[0].metadata.tags, ["retained"]);
+        let results = RuntimeServices::search_memories_read_only(&config, "sentinel", 1)
+            .await
+            .unwrap();
+        assert_eq!(results[0].entry.id, id);
+        assert!(
+            RuntimeServices::search_memories_read_only(&config, "", 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(std::fs::read(&config.memory.path).unwrap(), before);
+        for path in [
+            sqlite_sidecar_path(&config.memory.path, "-wal"),
+            config.workspace.memory_dir.join(".claw-migration-pending"),
+            config
+                .workspace
+                .memory_dir
+                .join("memory-backups/recovery-required-invalid.json"),
+        ] {
+            std::fs::write(&path, b"unresolved sentinel").unwrap();
+            assert!(
+                RuntimeServices::list_memories_read_only(&config, 100)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                RuntimeServices::search_memories_read_only(&config, "", 0)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"unresolved sentinel");
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::write(&config.memory.path, b"not a database").unwrap();
+        assert!(
+            RuntimeServices::list_memories_read_only(&config, 100)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(&config.memory.path).unwrap(),
+            b"not a database"
+        );
     }
 
     #[tokio::test]

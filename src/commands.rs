@@ -250,9 +250,15 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
                 ToolAction::Test { args: None, .. } => Some(serde_json::json!({})),
                 _ => None,
             };
-            let services = RuntimeServices::load(runtime_profile()).await?;
-            let kernel = &services.kernel;
-            let catalog = kernel.tool_catalog();
+            let services = match &action {
+                ToolAction::Test { .. } => Some(RuntimeServices::load(runtime_profile()).await?),
+                _ => None,
+            };
+            let catalog = if let Some(services) = &services {
+                services.kernel.tool_catalog()
+            } else {
+                RuntimeServices::tool_catalog_read_only(&load_config()?, runtime_profile())?
+            };
 
             let operation_result: anyhow::Result<()> = async {
                 match action {
@@ -290,6 +296,10 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
                         }
                     }
                     ToolAction::Test { name, .. } => {
+                        let services = services.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("tool test requires runtime services")
+                        })?;
+                        let kernel = &services.kernel;
                         if catalog.iter().any(|tool| tool.name == name) {
                             let arguments = parsed_tool_args.unwrap_or_else(|| serde_json::json!({}));
                             let semantics = kernel
@@ -360,7 +370,11 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
                 Ok(())
             }
             .await;
-            let shutdown_result = services.shutdown().await;
+            let shutdown_result = if let Some(services) = &services {
+                services.shutdown().await
+            } else {
+                Ok(())
+            };
             match (operation_result, shutdown_result) {
                 (Ok(()), Ok(())) => {}
                 (Err(error), Ok(())) => return Err(error),
@@ -374,6 +388,41 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
         }
         Commands::Memory { action } => {
             let config = load_config()?;
+            let action = match action {
+                MemoryAction::Search { query, limit } => {
+                    let results =
+                        RuntimeServices::search_memories_read_only(&config, &query, limit).await?;
+                    if results.is_empty() {
+                        println!("No memories found.");
+                    } else {
+                        println!("Found {} result(s):\n", results.len());
+                        for (i, result) in results.iter().enumerate() {
+                            println!(
+                                "{}. [score: {:.2}] {}",
+                                i + 1,
+                                result.score,
+                                result.entry.content
+                            );
+                            println!("   ID: {}", result.entry.id);
+                            println!("   Tags: {}", result.entry.metadata.tags.join(", "));
+                            println!("   Source: {}", result.entry.metadata.source);
+                        }
+                    }
+                    return Ok(());
+                }
+                MemoryAction::List => {
+                    let (count, results) =
+                        RuntimeServices::list_memories_read_only(&config, 100).await?;
+                    println!("Total memories: {count}\n");
+                    for (i, entry) in results.iter().enumerate() {
+                        println!("{}. {}", i + 1, entry.content);
+                        println!("   ID: {}", entry.id);
+                        println!("   Tags: {}", entry.metadata.tags.join(", "));
+                    }
+                    return Ok(());
+                }
+                action => action,
+            };
             let services = RuntimeServices::start(&config, runtime_profile()).await?;
             let memory = services.memory();
 
@@ -389,34 +438,8 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
                         let id = memory.store(content, metadata).await?;
                         println!("Stored memory with ID: {id}");
                     }
-                    MemoryAction::Search { query, limit } => {
-                        let results = memory.search(query, limit).await?;
-                        if results.is_empty() {
-                            println!("No memories found.");
-                        } else {
-                            println!("Found {} result(s):\n", results.len());
-                            for (i, result) in results.iter().enumerate() {
-                                println!(
-                                    "{}. [score: {:.2}] {}",
-                                    i + 1,
-                                    result.score,
-                                    result.entry.content
-                                );
-                                println!("   ID: {}", result.entry.id);
-                                println!("   Tags: {}", result.entry.metadata.tags.join(", "));
-                                println!("   Source: {}", result.entry.metadata.source);
-                            }
-                        }
-                    }
-                    MemoryAction::List => {
-                        let results = services.list_memories(100).await?;
-                        let count = memory.count().await?;
-                        println!("Total memories: {count}\n");
-                        for (i, entry) in results.iter().enumerate() {
-                            println!("{}. {}", i + 1, entry.content);
-                            println!("   ID: {}", entry.id);
-                            println!("   Tags: {}", entry.metadata.tags.join(", "));
-                        }
+                    MemoryAction::Search { .. } | MemoryAction::List => {
+                        anyhow::bail!("read-only memory action reached the writer path");
                     }
                     MemoryAction::Clear => {
                         memory.clear().await?;

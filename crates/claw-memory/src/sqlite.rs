@@ -818,6 +818,169 @@ pub fn with_sqlite_lifetime_guard<T: Send + Sync + 'static + ?Sized>(
     })
 }
 
+/// Query-only projection of a connection validated and owned by the runtime.
+///
+/// This type does not establish offline stability or OS read-only guarantees.
+/// Its caller must open the existing database read-only, validate recovery and
+/// layout under the existing lifecycle locks, and bind those locks to the real
+/// connection lifetime before transferring ownership here.
+#[doc(hidden)]
+pub struct OfflineMemoryReader {
+    connection: SqliteConnection,
+}
+
+impl OfflineMemoryReader {
+    /// Transfer an already validated read-only connection without initializing it.
+    #[must_use]
+    pub fn from_connection(connection: SqliteConnection) -> Self {
+        Self { connection }
+    }
+
+    /// Count persisted rows using the same query as the writable store.
+    pub async fn count(&mut self) -> Result<usize> {
+        memory_count_query(&mut self.connection).await
+    }
+
+    /// List persisted rows with the original ordering and metadata decoder.
+    pub async fn list(&mut self, limit: usize) -> Result<Vec<MemoryEntry>> {
+        filtered_memory_query(&mut self.connection, None, None, limit).await
+    }
+
+    /// Search persisted rows with the original literal FTS and score semantics.
+    pub async fn search(&mut self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
+        search_literal_query(&mut self.connection, query, limit, false).await
+    }
+
+    /// Close the actual SQLite connection before releasing its lifetime guards.
+    pub async fn close(self) -> Result<()> {
+        use sqlx::Connection;
+        self.connection
+            .close()
+            .await
+            .map_err(|error| claw_api::ClawError::Memory(error.to_string()))
+    }
+}
+
+async fn memory_count_query<'e, E>(executor: E) -> Result<usize>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM memories")
+        .fetch_one(executor)
+        .await
+        .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+    usize::try_from(row.0).map_err(|_| claw_api::ClawError::Memory("invalid count".to_string()))
+}
+
+async fn search_literal_query<'e, E>(
+    executor: E,
+    query: &str,
+    limit: usize,
+    reviewed_only: bool,
+) -> Result<Vec<SearchResult>>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let query = query
+        .split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    if query.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(String, String, String, f64)> = sqlx::query_as(
+        r"
+        SELECT m.id, m.content, m.metadata, bm25(memories_fts) as rank
+        FROM memories_fts
+        JOIN memories m ON m.rowid = memories_fts.rowid
+        WHERE memories_fts MATCH ?
+          AND (? = 0 OR CASE WHEN json_valid(m.metadata) THEN
+            json_type(m.metadata, '$.tags') = 'array'
+            AND NOT EXISTS (
+              SELECT 1 FROM json_each(m.metadata, '$.tags') AS tag
+              WHERE tag.type != 'text'
+                 OR lower(tag.value) IN ('review_required', 'rejected_candidate')
+            )
+          ELSE 0 END)
+        ORDER BY rank
+        LIMIT ?
+        ",
+    )
+    .bind(&query)
+    .bind(reviewed_only)
+    .bind(i64::try_from(limit.min(MAX_SEARCH_RESULTS)).unwrap_or(i64::MAX))
+    .fetch_all(executor)
+    .await
+    .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
+
+    let mut results = Vec::with_capacity(rows.len());
+    for (id, content, metadata_json, rank) in rows {
+        let metadata = match serde_json::from_str::<MemoryMetadata>(&metadata_json) {
+            Ok(metadata) => metadata,
+            Err(_) if reviewed_only => {
+                return Err(claw_api::ClawError::Memory(format!(
+                    "stored memory metadata is invalid: {id}"
+                )));
+            }
+            Err(_) => continue,
+        };
+        // SQLite bm25 is negative; retain relevance before routing clamps the score.
+        let relevance = -rank;
+        #[allow(clippy::cast_possible_truncation)]
+        let score = (relevance / (1.0 + relevance)) as f32;
+        results.push(SearchResult {
+            entry: MemoryEntry {
+                id,
+                content,
+                metadata,
+                embedding: None,
+            },
+            score,
+        });
+    }
+    Ok(results)
+}
+
+async fn filtered_memory_query<'e, E>(
+    executor: E,
+    source: Option<&str>,
+    min_importance: Option<f32>,
+    limit: usize,
+) -> Result<Vec<MemoryEntry>>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let mut query = String::from("SELECT id, content, metadata FROM memories WHERE 1=1");
+
+    if source.is_some() {
+        query.push_str(" AND source = ?");
+    }
+    if min_importance.is_some() {
+        query.push_str(" AND importance >= ?");
+    }
+
+    query.push_str(" ORDER BY timestamp DESC LIMIT ?");
+
+    let mut q = sqlx::query_as(AssertSqlSafe(query));
+
+    if let Some(src) = source {
+        q = q.bind(src);
+    }
+    if let Some(imp) = min_importance {
+        q = q.bind(f64::from(imp));
+    }
+    q = q.bind(i64::try_from(limit).unwrap_or(i64::MAX));
+
+    let rows: Vec<(String, String, String)> = q
+        .fetch_all(executor)
+        .await
+        .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
+
+    SqliteMemory::rows_to_entries(rows)
+}
+
 /// `SQLite`-backed memory store with full-text search and batch operations.
 ///
 /// Uses FTS5 for full-text search and supports batch inserts/deletes via
@@ -1397,66 +1560,7 @@ impl SqliteMemory {
         reviewed_only: bool,
     ) -> Result<Vec<SearchResult>> {
         let pool = self.active_pool().await?;
-        let query = query
-            .split_whitespace()
-            .filter(|word| word.chars().any(char::is_alphanumeric))
-            .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        if query.is_empty() || limit == 0 {
-            return Ok(Vec::new());
-        }
-        let rows: Vec<(String, String, String, f64)> = sqlx::query_as(
-            r"
-            SELECT m.id, m.content, m.metadata, bm25(memories_fts) as rank
-            FROM memories_fts
-            JOIN memories m ON m.rowid = memories_fts.rowid
-            WHERE memories_fts MATCH ?
-              AND (? = 0 OR CASE WHEN json_valid(m.metadata) THEN
-                json_type(m.metadata, '$.tags') = 'array'
-                AND NOT EXISTS (
-                  SELECT 1 FROM json_each(m.metadata, '$.tags') AS tag
-                  WHERE tag.type != 'text'
-                     OR lower(tag.value) IN ('review_required', 'rejected_candidate')
-                )
-              ELSE 0 END)
-            ORDER BY rank
-            LIMIT ?
-            ",
-        )
-        .bind(&query)
-        .bind(reviewed_only)
-        .bind(i64::try_from(limit.min(MAX_SEARCH_RESULTS)).unwrap_or(i64::MAX))
-        .fetch_all(&pool)
-        .await
-        .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
-
-        let mut results = Vec::with_capacity(rows.len());
-        for (id, content, metadata_json, rank) in rows {
-            let metadata = match serde_json::from_str::<MemoryMetadata>(&metadata_json) {
-                Ok(metadata) => metadata,
-                Err(_) if reviewed_only => {
-                    return Err(claw_api::ClawError::Memory(format!(
-                        "stored memory metadata is invalid: {id}"
-                    )));
-                }
-                Err(_) => continue,
-            };
-            // SQLite bm25 is negative; retain relevance before routing clamps the score.
-            let relevance = -rank;
-            #[allow(clippy::cast_possible_truncation)]
-            let score = (relevance / (1.0 + relevance)) as f32;
-            results.push(SearchResult {
-                entry: MemoryEntry {
-                    id,
-                    content,
-                    metadata,
-                    embedding: None,
-                },
-                score,
-            });
-        }
-        Ok(results)
+        search_literal_query(&pool, query, limit, reviewed_only).await
     }
 
     /// Close all pooled connections so the database can be replaced on Windows.
@@ -2389,12 +2493,7 @@ impl Memory for SqliteMemory {
 
     async fn count(&self) -> Result<usize> {
         let pool = self.active_pool().await?;
-        let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM memories")
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
-        Ok(usize::try_from(row.0)
-            .map_err(|_| claw_api::ClawError::Memory("invalid count".to_string()))?)
+        memory_count_query(&pool).await
     }
 
     async fn clear(&self) -> Result<()> {
@@ -2571,33 +2670,7 @@ impl SqliteMemory {
         limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
         let pool = self.active_pool().await?;
-        let mut query = String::from("SELECT id, content, metadata FROM memories WHERE 1=1");
-
-        if source.is_some() {
-            query.push_str(" AND source = ?");
-        }
-        if min_importance.is_some() {
-            query.push_str(" AND importance >= ?");
-        }
-
-        query.push_str(" ORDER BY timestamp DESC LIMIT ?");
-
-        let mut q = sqlx::query_as(AssertSqlSafe(query));
-
-        if let Some(src) = source {
-            q = q.bind(src);
-        }
-        if let Some(imp) = min_importance {
-            q = q.bind(f64::from(imp));
-        }
-        q = q.bind(i64::try_from(limit).unwrap_or(i64::MAX));
-
-        let rows: Vec<(String, String, String)> = q
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| claw_api::ClawError::Memory(e.to_string()))?;
-
-        Self::rows_to_entries(rows)
+        filtered_memory_query(&pool, source, min_importance, limit).await
     }
 
     /// 辅助函数：将数据库行转换为 `MemoryEntry`

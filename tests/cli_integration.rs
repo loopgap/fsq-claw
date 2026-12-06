@@ -482,6 +482,11 @@ fn memory_list_displays_stored_entries_without_changing_empty_search() {
     config.save(&root.path().join("config.toml")).unwrap();
 
     let invoke = |args: &[&str]| {
+        let before = matches!(
+            args,
+            ["memory", "list"] | ["memory", "search", ..] | ["tool", ..]
+        )
+        .then(|| d14_tree(root.path()));
         let mut child = CliChild(
             Command::new(env!("CARGO_BIN_EXE_claw"))
                 .current_dir(root.path())
@@ -501,6 +506,9 @@ fn memory_list_displays_stored_entries_without_changing_empty_search() {
                 .unwrap(),
         );
         let output = bounded_cli_output(&mut child);
+        if let Some(before) = before {
+            assert_d14_unchanged(root.path(), &before, args);
+        }
         assert!(
             output.status.success(),
             "{args:?} failed\nstdout: {}\nstderr: {}",
@@ -526,14 +534,20 @@ fn memory_list_displays_stored_entries_without_changing_empty_search() {
 
     let listing = invoke(&["memory", "list"]);
     assert!(listing.contains("Total memories: 2"), "{listing}");
-    for (content, tags, id) in stored {
-        assert!(listing.contains(content), "{listing}");
+    for (content, tags, id) in &stored {
+        assert!(listing.contains(*content), "{listing}");
         assert!(listing.contains(&format!("ID: {id}")), "{listing}");
         assert!(listing.contains(&format!("Tags: {tags}")), "{listing}");
     }
 
     let search = invoke(&["memory", "search", "--query", ""]);
     assert_eq!(search.trim(), "No memories found.");
+    let search = invoke(&["memory", "search", "--query", "beta", "--limit", "1"]);
+    assert!(search.contains("Found 1 result(s):"), "{search}");
+    assert!(search.contains(&stored[1].2), "{search}");
+    assert!(!search.contains(&stored[0].2), "{search}");
+    assert!(invoke(&["tool", "list"]).contains("Available tools:"));
+    assert!(invoke(&["tool", "info", "file"]).contains("Tool: file"));
 }
 
 /// 测试 -V (version) 标志
@@ -590,17 +604,21 @@ fn isolated_tool_output(args: &[&str]) -> (Output, tempfile::TempDir) {
     config.memory.path = root.path().join("memory.db");
     config.save(&root.path().join("config.toml")).unwrap();
 
+    (isolated_cli_output(root.path(), args), root)
+}
+
+fn isolated_cli_output(root: &std::path::Path, args: &[&str]) -> Output {
     let mut child = CliChild(
         Command::new(env!("CARGO_BIN_EXE_claw"))
-            .current_dir(root.path())
-            .env("HOME", root.path().join("home"))
-            .env("USERPROFILE", root.path().join("home"))
-            .env("XDG_CONFIG_HOME", root.path().join("config"))
-            .env("APPDATA", root.path().join("config"))
-            .env("LOCALAPPDATA", root.path().join("config"))
-            .env("TMPDIR", root.path().join("temp"))
-            .env("TEMP", root.path().join("temp"))
-            .env("TMP", root.path().join("temp"))
+            .current_dir(root)
+            .env("HOME", root.join("home"))
+            .env("USERPROFILE", root.join("home"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("APPDATA", root.join("config"))
+            .env("LOCALAPPDATA", root.join("config"))
+            .env("TMPDIR", root.join("temp"))
+            .env("TEMP", root.join("temp"))
+            .env("TMP", root.join("temp"))
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -608,7 +626,112 @@ fn isolated_tool_output(args: &[&str]) -> (Output, tempfile::TempDir) {
             .spawn()
             .unwrap(),
     );
-    (bounded_cli_output(&mut child), root)
+    bounded_cli_output(&mut child)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct D14File {
+    bytes: Option<Vec<u8>>,
+    modified: std::time::SystemTime,
+    readonly: bool,
+    #[cfg(unix)]
+    mode: u32,
+}
+
+// Include directories and mtimes: identical database bytes alone miss backup/log writes.
+fn d14_tree(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, D14File> {
+    fn visit(
+        root: &std::path::Path,
+        path: &std::path::Path,
+        files: &mut std::collections::BTreeMap<std::path::PathBuf, D14File>,
+    ) {
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        assert!(
+            !metadata.is_symlink(),
+            "unexpected fixture link: {}",
+            path.display()
+        );
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        files.insert(
+            path.strip_prefix(root).unwrap().to_path_buf(),
+            D14File {
+                bytes: metadata.is_file().then(|| std::fs::read(path).unwrap()),
+                modified: metadata.modified().unwrap(),
+                readonly: metadata.permissions().readonly(),
+                #[cfg(unix)]
+                mode: metadata.permissions().mode(),
+            },
+        );
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                visit(root, &entry.unwrap().path(), files);
+            }
+        }
+    }
+    let mut files = std::collections::BTreeMap::new();
+    visit(root, root, &mut files);
+    files
+}
+
+fn assert_d14_unchanged(
+    root: &std::path::Path,
+    before: &std::collections::BTreeMap<std::path::PathBuf, D14File>,
+    args: &[&str],
+) {
+    let after = d14_tree(root);
+    for path in before.keys().chain(after.keys()) {
+        assert!(
+            before.get(path) == after.get(path),
+            "{args:?} changed {} (path, bytes, mtime or permissions)",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn d14_tool_queries_do_not_initialize_storage() {
+    for (args, success, text) in [
+        (vec!["tool", "list"], true, "Available tools:"),
+        (vec!["tool", "info", "file"], true, "Tool: file"),
+        (
+            vec!["tool", "info", "nonexistent_tool"],
+            false,
+            "Tool 'nonexistent_tool' not found",
+        ),
+    ] {
+        let (_, root) = isolated_tool_output(&["--version"]);
+        let before = d14_tree(root.path());
+        let output = isolated_cli_output(root.path(), &args);
+        assert_d14_unchanged(root.path(), &before, &args);
+        assert_eq!(output.status.success(), success, "{output:?}");
+        let bytes = if success {
+            output.stdout
+        } else {
+            output.stderr
+        };
+        assert!(String::from_utf8_lossy(&bytes).contains(text), "{bytes:?}");
+    }
+}
+
+#[test]
+fn d14_missing_memory_queries_fail_without_initializing_storage() {
+    for args in [
+        vec!["memory", "list"],
+        vec!["memory", "search", "--query", "sentinel"],
+    ] {
+        let (_, root) = isolated_tool_output(&["--version"]);
+        let before = d14_tree(root.path());
+        let output = isolated_cli_output(root.path(), &args);
+        assert_d14_unchanged(root.path(), &before, &args);
+        assert!(
+            !output.status.success(),
+            "missing store must fail: {output:?}"
+        );
+        assert!(!output.stderr.is_empty(), "missing store must be explicit");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("Total memories: 0"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("No memories found."));
+    }
 }
 
 /// 测试 tool info 对未知工具应输出错误并返回失败。

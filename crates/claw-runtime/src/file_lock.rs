@@ -107,6 +107,42 @@ impl FileLock {
         result
     }
 
+    /// Lock an existing file without creating or changing its contents.
+    pub(crate) async fn try_exclusive_existing(&self) -> Result<Option<File>, ClawError> {
+        #[cfg(not(any(unix, windows)))]
+        return Err(ClawError::Io(
+            "offline lifecycle locks are unavailable on this platform".into(),
+        ));
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut options = OpenOptions::new();
+            options.read(true);
+            // Preserve the existing Windows lock-handle access mode only;
+            // no create, truncate or write is performed.
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.write(true).share_mode(3); // Read/write sharing, no delete sharing.
+            }
+            let file = options.open(&path).map_err(|error| {
+                ClawError::Io(format!(
+                    "open existing lock file {}: {error}",
+                    path.display()
+                ))
+            })?;
+            match file.try_lock() {
+                Ok(()) => Ok(Some(file)),
+                Err(TryLockError::WouldBlock) => Ok(None),
+                Err(TryLockError::Error(error)) => Err(ClawError::Io(format!(
+                    "acquire existing exclusive lock {}: {error}",
+                    path.display()
+                ))),
+            }
+        })
+        .await
+        .map_err(|error| ClawError::Io(format!("existing lock task failed: {error}")))?
+    }
+
     pub(crate) async fn try_exclusive(&self) -> Result<Option<File>, ClawError> {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
@@ -306,6 +342,31 @@ mod tests {
             *diagnostics.paths.lock().unwrap(),
             [(true, lock.path.display().to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn existing_exclusive_lock_never_creates_and_respects_shared_owner() {
+        #[cfg(unix)]
+        if isolate_lock_test(
+            "file_lock::tests::existing_exclusive_lock_never_creates_and_respects_shared_owner",
+        ) {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let lock =
+            FileLock::for_database(&root.path().join("memory.db"), LockKind::Lifecycle).unwrap();
+        assert!(lock.try_exclusive_existing().await.is_err());
+        assert!(!lock.path.exists());
+        let shared = lock.shared().await.unwrap();
+        let before = std::fs::metadata(&lock.path).unwrap();
+        assert!(lock.try_exclusive_existing().await.unwrap().is_none());
+        drop(shared);
+        let exclusive = lock.try_exclusive_existing().await.unwrap().unwrap();
+        assert!(lock.try_exclusive().await.unwrap().is_none());
+        drop(exclusive);
+        let after = std::fs::metadata(&lock.path).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
     }
 
     #[tokio::test]
