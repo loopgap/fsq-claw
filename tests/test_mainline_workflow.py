@@ -454,6 +454,81 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('基础设施停止', active['nextSequence'])
         self.assertNotIn('StoppedByBudgetObservation', self.current.read_text(encoding='utf-8'))
 
+    def collect_workspace_failure(self, root, config, destination, text=None):
+        result = self.collect_workspace(root, config, destination)
+        log = self.evidence / 'workspace.stdout'
+        log.write_text(text if text is not None else
+            'test graph::tests::preserves_original_run ... FAILED\n'
+            'test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;\n',
+            encoding='utf-8')
+        proof = dict(logPath=workflow.relative(root, log), logSha256=workflow.file_hash(log), passed=False)
+        report = self.evidence / 'workspace-test-evidence.json'
+        report.write_bytes(workflow.encoded(proof))
+        execution = result['rows'][2]['execution']
+        execution.update(exitCode=101, failureClass=None, stopReason=None,
+            actualCommand=['cargo', 'test', '--locked', '--workspace', '--no-fail-fast'],
+            stdout=workflow.relative(root, log), directCargoProof=dict(
+                report=workflow.relative(root, report), reportSha256=workflow.file_hash(report),
+                testEvidence=proof))
+        result['verifiedNewEvidenceSha256'] = {workflow.relative(root, path): workflow.file_hash(path)
+            for path in (report, log)}
+        destination.write_bytes(workflow.encoded(result))
+        return result
+
+    def test_workspace_failure_names_the_exact_test_without_counting_attributions_twice(self):
+        progress = self.collect_workspace_failure(self.root, {}, self.evidence / 'fixture.json')
+        result = self.publish(lambda *_: progress)
+        self.assertEqual(9, result['required']['Fail'])
+        self.assertEqual(['graph::tests::preserves_original_run'], result['failedTests'])
+        self.assertEqual(1, result['failedTestEvents'])
+        self.assertEqual(1, result['failedBatchCount'])
+        self.assertEqual(0, result['infrastructureStopCount'])
+        self.assertEqual('UNVERIFIED', result['certification'])
+        self.assertIn('定向复现并定位：graph::tests::preserves_original_run',
+            workflow.read(self.board_path)['activeBatch']['nextSequence'])
+
+    def test_workspace_compilation_failure_keeps_fail_without_inventing_a_test(self):
+        progress = self.collect_workspace_failure(self.root, {}, self.evidence / 'fixture.json',
+            text='error[E0308]: mismatched types\nerror: could not compile claw-runtime\n')
+        result = self.publish(lambda *_: progress)
+        self.assertEqual(9, result['required']['Fail'])
+        self.assertEqual([], result['failedTests'])
+        self.assertEqual(0, result['failedTestEvents'])
+        self.assertEqual(1, result['failedBatchCount'])
+        self.assertIn('先定位原 required 失败：test-workspace',
+            workflow.read(self.board_path)['activeBatch']['nextSequence'])
+
+    def test_workspace_failure_without_proof_does_not_parse_unbound_stdout(self):
+        progress = self.collect_workspace_failure(self.root, {}, self.evidence / 'fixture.json')
+        progress['rows'][2]['execution']['directCargoProof'] = None
+        result = self.publish(lambda *_: progress)
+        self.assertEqual(9, result['required']['Fail'])
+        self.assertEqual([], result['failedTests'])
+        self.assertEqual(0, result['failedBatchCount'])
+
+    def test_workspace_failure_rejects_unbound_or_changed_proof_and_log_before_publication(self):
+        for changed in ('report-unbound', 'report-hash', 'proof-content', 'log-unbound', 'log-hash', 'log-path'):
+            with self.subTest(changed=changed):
+                progress = self.collect_workspace_failure(self.root, {}, self.evidence / 'fixture.json')
+                direct = progress['rows'][2]['execution']['directCargoProof']
+                proof = direct['testEvidence']
+                if changed == 'report-unbound':
+                    progress['verifiedNewEvidenceSha256'].pop(direct['report'])
+                elif changed == 'report-hash':
+                    (self.root / direct['report']).write_bytes(b'{}\n')
+                elif changed == 'proof-content':
+                    proof['logSha256'] = 'other-log'
+                elif changed == 'log-unbound':
+                    progress['verifiedNewEvidenceSha256'].pop(proof['logPath'])
+                elif changed == 'log-hash':
+                    (self.root / proof['logPath']).write_text('replacement\n', encoding='utf-8')
+                else:
+                    progress['rows'][2]['execution']['stdout'] = 'other.stdout'
+                before = {path: path.read_bytes() for path in (self.board_path, self.current)}
+                with self.assertRaisesRegex(ValueError, 'Direct Cargo'):
+                    self.publish(lambda *_: progress)
+                self.assertEqual(before, {path: path.read_bytes() for path in before})
+
     def test_manual_board_edit_marks_generated_view_stale(self):
         self.publish()
         board = workflow.read(self.board_path)

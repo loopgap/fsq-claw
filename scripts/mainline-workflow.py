@@ -274,6 +274,31 @@ def summarize(root, progress):
                     warnings.append('Missing section summary: ' + section['SectionHeader'])
     if report_name and raw_executions != parsed_executions:
         warnings.append(f'Raw parent summaries={raw_executions}; wrapper evidence={parsed_executions}; retain original verdict.')
+    direct_logs = set()
+    for row in rows:
+        execution = row.get('execution') or {}
+        direct = execution.get('directCargoProof')
+        if row['status'] != 'Fail' or execution.get('sourceGate') or not direct:
+            continue
+        report = checked_path(root, direct['report'])
+        expected = progress['verifiedNewEvidenceSha256'].get(relative(root, report))
+        if not expected or expected != direct['reportSha256'] or file_hash(report) != expected:
+            raise ValueError('Direct Cargo proof is not hash-bound')
+        proof = read(report)
+        if proof != direct['testEvidence']:
+            raise ValueError('Direct Cargo proof content differs from collected evidence')
+        log = checked_path(root, proof['logPath'].removeprefix('/repo/'))
+        expected = progress['verifiedNewEvidenceSha256'].get(relative(root, log))
+        if (log != checked_path(root, execution['stdout']) or not expected or
+                expected != proof['logSha256'] or file_hash(log) != expected):
+            raise ValueError('Direct Cargo log is not the hash-bound execution stdout')
+        if log in direct_logs:
+            continue
+        direct_logs.add(log)
+        tests = re.findall(r'^test (.+?) \.\.\. FAILED$', log.read_text(encoding='utf-8'), re.M)
+        failed_tests.extend(tests)
+        failed_batches.append(dict(index=None, package=None, contracts=[row['name']],
+            command=execution['actualCommand'], tests=tests, log=relative(root, log)))
     unique_failed_tests = sorted(set(failed_tests))
     rollup = failure_summary(rows, failed_batches, failed_tests)
     return dict(required=progress['counts']['requiredRows'], **rollup,
@@ -452,7 +477,7 @@ def sync(root, board_path, work, evidence_dir=None, baseline=None, collector=col
         text += '原 runtime-all：' + summary['runtimeStatus'] + '。'
         if summary['requiredFailRows'] or summary['failedBatchCount']:
             text += (f"{summary['requiredFailRows']} 个 required 行标记 Fail；"
-                     f"原 runtime wrapper 中失败 Cargo 批次 {summary['failedBatchCount']} 个、失败测试事件 {summary['failedTestEvents']} 个。")
+                     f"已绑定日志中失败 Cargo 批次 {summary['failedBatchCount']} 个、失败测试事件 {summary['failedTestEvents']} 个。")
         if summary['infrastructureStops']:
             text += f"基础设施停止执行 {summary['infrastructureStopCount']} 个：" + '；'.join(
                 f"{item['gate']}（{item['stopReason']}，关联 {len(item['requiredRows'])} 个 required 行；证据 {item['evidence']}）"
