@@ -14,6 +14,10 @@
 //! semaphores and admission counters establish race windows. Storage, execution
 //! and settle limits remain enforced; failures preserve their fixture and report
 //! maintenance counters instead of increasing capacity or hiding rejected work.
+//!
+//! Set `FSQ_WORKFLOW_SQL_TRACE=1` only when running
+//! `contended_executor_permit_never_double_occupied -- --exact --nocapture`;
+//! its SQL subscriber applies to the whole test process.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -61,6 +65,34 @@ const BRANCHES: usize = 3;
 /// 跑全绿），30s 三倍裕量；期限是测试基础设施预算，断言语义不变。
 const SETTLE_DEADLINE: Duration = Duration::from_secs(30);
 const SYNC_DEADLINE: Duration = Duration::from_secs(5);
+
+fn trace_sql_if_requested() {
+    if std::env::var("FSQ_WORKFLOW_SQL_TRACE").as_deref() != Ok("1") {
+        return;
+    }
+    struct SqlTrace;
+    impl tracing::Subscriber for SqlTrace {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "sqlx::query"
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            eprintln!("workflow SQL {:?}: {event:?}", std::thread::current().id());
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    tracing::subscriber::set_global_default(SqlTrace)
+        .expect("requested workflow SQL diagnostics must install their subscriber");
+    assert!(
+        tracing::enabled!(target: "sqlx::query", tracing::Level::DEBUG),
+        "SQL trace preflight must be enabled"
+    );
+}
 
 /// Fixed-seed xorshift64*: every interleaving choice in the tests is
 /// reproducible from these constants, never from wall-clock time.
@@ -1417,6 +1449,7 @@ async fn retry_racing_old_run_completion_never_creates_second_result() {
 // facade_estop_under_load.rs:147-211 相同。
 #[tokio::test]
 async fn contended_executor_permit_never_double_occupied() {
+    trace_sql_if_requested();
     for phase in 0..PHASES {
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
