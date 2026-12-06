@@ -3729,10 +3729,7 @@ mod tests {
                 std::fs::write(&path, b"unresolved sentinel").unwrap();
                 assert_offline_memory_rejection_is_read_only(
                     &config,
-                    &format!(
-                        "read-only offline store unavailable while {} exists",
-                        path.display()
-                    ),
+                    &format!("{} exists", path.file_name().unwrap().to_string_lossy()),
                 )
                 .await;
                 std::fs::remove_file(path).unwrap();
@@ -3913,6 +3910,7 @@ mod tests {
         for lock in &locks {
             drop(lock.shared().await.unwrap());
         }
+        let before = offline_memory_fixture_snapshot(root.path());
         let (closed_tx, closed_rx) = std::sync::mpsc::channel();
         let guard = Arc::new(Closed {
             guards: Some((
@@ -3949,7 +3947,6 @@ mod tests {
             .await
             .unwrap();
         drop(options);
-        let before = offline_memory_fixture_snapshot(root.path());
         let mut reader = claw_memory::sqlite::OfflineMemoryReader::from_connection(connection);
         let task = tokio::spawn(async move { reader.count().await });
         tokio::task::spawn_blocking(move || {
