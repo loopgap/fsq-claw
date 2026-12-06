@@ -4767,7 +4767,7 @@ impl SessionManager {
         expected_trace: Option<&str>,
     ) -> Result<(), MemoryWriteFailure> {
         let mut tx = connection
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|error| MemoryWriteFailure::Unknown(ClawError::Database(error.to_string())))?;
         let result: Result<(), ClawError> = async {
@@ -8760,6 +8760,214 @@ mod tests {
             collision,
             Err(ClawError::IdempotencyConflict { .. })
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ack_event_compaction_reserves_writer_before_reading() {
+        use std::sync::atomic::AtomicBool;
+
+        const THREAD: &str = "compaction-race-thread";
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        let manager = SessionManager::open(&path).await.unwrap();
+        let journal: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
+            .fetch_one(&manager.pool)
+            .await
+            .unwrap();
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+        manager.ensure_session("peer", "before").await.unwrap();
+        let identity = || RequestIdentity {
+            namespace: "runtime",
+            thread_id: THREAD,
+            request_id: "compaction-race-request",
+            trace_id: "compaction-race-trace",
+            snapshot_fingerprint: "sha256:compaction-race",
+        };
+        let RequestStart::Created(original) = manager
+            .begin_request(identity(), "original payload")
+            .await
+            .unwrap()
+        else {
+            panic!("the fixture must create its original request");
+        };
+        let event = RuntimeEvent {
+            thread_id: THREAD.into(),
+            request_id: original.request_id.clone(),
+            trace_id: original.trace_id.clone(),
+            run_id: Some(original.run_id.clone()),
+            agent_id: Some(original.agent_id.clone()),
+            sequence: 1,
+            snapshot_fingerprint: original.snapshot_fingerprint.clone(),
+            state: RunLifecycleState::CompletedPendingAck,
+            kind: RuntimeEventKind::AckRequired,
+        };
+        manager
+            .persist_runtime_event(
+                "runtime",
+                RuntimeEventPersistence {
+                    event: &event,
+                    messages: &[],
+                    recovery_action: None,
+                    ack_required: true,
+                    ecc: None,
+                },
+            )
+            .await
+            .unwrap();
+        manager
+            .update_request_lifecycle(RequestLifecycleUpdate {
+                namespace: "runtime",
+                thread_id: THREAD,
+                request_id: &original.request_id,
+                lifecycle_state: RunLifecycleState::Completed,
+                sequence: 1,
+                messages: &[],
+                ack_required: false,
+                recovery_action: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            manager
+                .runtime_events_since("runtime", THREAD, &original.request_id, 0)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut peer = sqlx::SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(&path)
+                .busy_timeout(Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        let (start, started) = tokio::sync::oneshot::channel();
+        let (settled, settlement) = std::sync::mpsc::channel();
+        let peer_worker = tokio::spawn(async move {
+            let first = if matches!(
+                tokio::time::timeout(Duration::from_secs(3), started).await,
+                Ok(Ok(()))
+            ) {
+                match tokio::time::timeout(
+                    Duration::from_secs(1),
+                    sqlx::query("UPDATE sessions SET name = 'during' WHERE id = 'peer'")
+                        .execute(&mut peer),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(sqlx::Error::Protocol("peer write timed out".into())),
+                }
+            } else {
+                Err(sqlx::Error::Protocol(
+                    "compaction read was not observed".into(),
+                ))
+            };
+            let _ = settled.send(());
+            (peer, first)
+        });
+        let reached = Arc::new(AtomicBool::new(false));
+        let replied = Arc::new(AtomicBool::new(false));
+        let mut connection = manager.pool.acquire().await.unwrap();
+        {
+            let reached = Arc::clone(&reached);
+            let replied = Arc::clone(&replied);
+            let mut start = Some(start);
+            let mut steps = 0;
+            connection
+                .lock_handle()
+                .await
+                .unwrap()
+                .set_progress_handler(1, move || {
+                    steps += 1;
+                    // With the pinned SQLite and compaction SQL, step 20 is in
+                    // the first SELECT, after it has acquired its read snapshot.
+                    if steps == 20 {
+                        reached.store(true, Ordering::SeqCst);
+                        if let Some(start) = start.take() {
+                            let _ = start.send(());
+                        }
+                        replied.store(
+                            settlement.recv_timeout(Duration::from_secs(2)).is_ok(),
+                            Ordering::SeqCst,
+                        );
+                    }
+                    true
+                });
+        }
+        let cleanup = tokio::time::timeout(Duration::from_secs(5), async {
+            SessionManager::delete_runtime_event_details_on_connection(
+                &mut connection,
+                "runtime",
+                THREAD,
+                &original.request_id,
+                Some(&original.trace_id),
+            )
+            .await
+            .map_err(MemoryWriteFailure::into_error)
+        })
+        .await;
+        let peer_outcome = peer_worker.await;
+        let (mut peer, first) = peer_outcome.expect("the peer must settle before assertions");
+        assert!(
+            matches!(&cleanup, Ok(Ok(()))),
+            "compaction must remain bounded without a stale snapshot: {cleanup:?}; peer={first:?}"
+        );
+        connection
+            .lock_handle()
+            .await
+            .unwrap()
+            .remove_progress_handler();
+        assert!(
+            reached.load(Ordering::SeqCst),
+            "the read boundary must be observed"
+        );
+        assert!(
+            replied.load(Ordering::SeqCst),
+            "the peer receipt must be bounded"
+        );
+        assert!(
+            matches!(&first, Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("5")),
+            "the competing writer must observe SQLite BUSY: {first:?}"
+        );
+        assert_eq!(manager.get("peer").await.unwrap().unwrap().name, "before");
+        assert_eq!(
+            sqlx::query("UPDATE sessions SET name = 'after' WHERE id = 'peer'")
+                .execute(&mut peer)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert_eq!(manager.get("peer").await.unwrap().unwrap().name, "after");
+        let page = manager
+            .runtime_events_page("runtime", THREAD, &original.request_id, 0, (64, 512 * 1024))
+            .await
+            .unwrap();
+        assert!(page.events.is_empty());
+        assert!(page.resync_required);
+        let RequestStart::Existing(replay) = manager
+            .begin_request(identity(), "original payload")
+            .await
+            .unwrap()
+        else {
+            panic!("compaction must preserve the original replay identity");
+        };
+        assert_eq!(replay.run_id, original.run_id);
+        assert_eq!(replay.trace_id, original.trace_id);
+        assert_eq!(replay.snapshot_fingerprint, original.snapshot_fingerprint);
+        assert_eq!(replay.lifecycle_state, RunLifecycleState::Completed);
+        assert!(!replay.ack_required);
+        assert!(acknowledged_payload_digest(&replay.user_message).is_some());
+        assert!(matches!(
+            manager.begin_request(identity(), "different payload").await,
+            Err(ClawError::IdempotencyConflict { .. })
+        ));
+        peer.close().await.unwrap();
+        drop(connection);
+        manager.close().await;
     }
 
     #[tokio::test]
