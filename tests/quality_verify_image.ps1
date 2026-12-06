@@ -8,10 +8,8 @@
 #   2. 构建时自证链在 Dockerfile 中可解析：uv + /opt/fsq-mujoco4 venv
 #      （python 3.12.16 + mujoco-core 4.0.0 + numpy 2.5.5）+
 #      COPY integrations/microduck/test_mujoco4.py + RUN 自证。
-#   3. 本地 fsq-claw-verify:20261119 的镜像 ID 等于 Dockerfile 的
-#      IMAGE-ID-PIN 钉值：tag 被重指或镜像被替换时这里变红。重建会产生
-#      新 ID（BuildKit config 含构建时间戳，实测复现），重建后必须同步
-#      更新 Dockerfile 钉值，不允许静默漂移。
+#   3. 默认模式下，本地 fsq-claw-verify:20261207 的镜像 ID 等于 Dockerfile 的
+#      IMAGE-ID-PIN 钉值；候选模式复用相同的自包含性与能力检查，不改正式 pin。
 #   4. 能力自证：一次 --network none 容器运行探测全部工具（pwsh、
 #      shellcheck 0.10.0、qemu-aarch64、aarch64-linux-gnu-gcc、rustc/cargo
 #      1.99.1、git、bash、python3、patch、uv、mujoco venv）——能力缺口
@@ -19,6 +17,11 @@
 #
 # 退出码：0 = 全部通过；1 = 任一校验失败；2 = docker 命令不可用或 daemon
 # 不可达（执行能力缺失，显式 NotRun，不伪造通过，也不回退宿主判定）。
+
+param(
+    [string]$ImageTag = "fsq-claw-verify:20261207",
+    [switch]$Candidate
+)
 
 $ErrorActionPreference = "Stop"
 if (Get-Variable PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
@@ -28,8 +31,21 @@ if (Get-Variable PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyCo
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 $dockerfilePath = Join-Path $repoRoot "docker/verify.Dockerfile"
 # 统一镜像 tag 单源：与 scripts/quality-check.ps1 的 $script:VerifyImageRef
-# 同一登记；默认门禁入口不再依赖旧别名。
-$verifyImageTag = "fsq-claw-verify:20261119"
+# 同一登记；默认门禁入口不再依赖旧别名。候选值必须显式标注。
+$canonicalImageTag = "fsq-claw-verify:20261207"
+$verifyImageTag = $ImageTag.Trim()
+if ([string]::IsNullOrWhiteSpace($verifyImageTag)) {
+    Write-Host "[FAIL] 镜像引用不能为空"
+    exit 1
+}
+if (-not $Candidate -and $verifyImageTag -ne $canonicalImageTag) {
+    Write-Host ("[FAIL] 非正式镜像 {0} 必须显式使用 -Candidate；默认门禁只接受 {1}" -f $verifyImageTag, $canonicalImageTag)
+    exit 1
+}
+if ($Candidate -and $verifyImageTag -eq $canonicalImageTag) {
+    Write-Host ("[FAIL] 候选模式不能跳过正式 pin 检查：{0} 是正式镜像" -f $canonicalImageTag)
+    exit 1
+}
 
 function Get-DockerfileReferences {
     param([string[]]$Lines)
@@ -114,14 +130,17 @@ else {
     $failed++
 }
 
-# ---- 2. 统一镜像存在且 tag→ID 等于钉值 ------------------------------------------
+# ---- 2. 镜像存在且正式 tag→ID 等于钉值 --------------------------------------------
 $verifyInspect = & $dockerExe image inspect --format "{{.Id}}" $verifyImageTag 2>&1
 if ($null -eq $LASTEXITCODE -or $LASTEXITCODE -ne 0) {
-    Write-Check "FAIL" ("统一镜像不存在：{0}（按 docker/verify.Dockerfile 头部登记的命令构建）" -f $verifyImageTag)
+    Write-Check "FAIL" ("验证镜像不存在：{0}（按 docker/verify.Dockerfile 头部登记的命令构建）" -f $verifyImageTag)
     exit 1
 }
 $verifyImageId = ([string]($verifyInspect | Select-Object -First 1)).Trim().ToLowerInvariant()
-if ($verifyImageId -eq $pinnedImageId.ToLowerInvariant()) {
+if ($Candidate) {
+    Write-Check "PASS" ("候选镜像已解析：{0} -> {1}（正式 IMAGE-ID-PIN 保持不变）" -f $verifyImageTag, $verifyImageId)
+}
+elseif ($verifyImageId -eq $pinnedImageId.ToLowerInvariant()) {
     Write-Check "PASS" ("统一镜像 ID 与钉值一致：{0}" -f $verifyImageId)
 }
 else {
@@ -167,8 +186,16 @@ else {
 
 # ---- verdict --------------------------------------------------------------------
 if ($failed -gt 0) {
-    Write-Check "FAIL" ("统一镜像契约校验：{0} 项未过" -f $failed)
+    $scope = if ($Candidate) { "候选镜像能力契约校验" } else { "统一镜像契约校验" }
+    Write-Check "FAIL" ("{0}：{1} 项未过" -f $scope, $failed)
     exit 1
 }
-Write-Check "PASS" "统一镜像契约校验：Dockerfile 自包含、IMAGE-ID-PIN 钉值与能力自证全部一致"
+$scope = if ($Candidate) { "候选镜像能力契约校验" } else { "统一镜像契约校验" }
+$detail = if ($Candidate) {
+    "Dockerfile 自包含、候选能力自证全部一致；正式 IMAGE-ID-PIN 未修改"
+}
+else {
+    "Dockerfile 自包含、IMAGE-ID-PIN 钉值与能力自证全部一致"
+}
+Write-Check "PASS" ("{0}：{1}" -f $scope, $detail)
 exit 0

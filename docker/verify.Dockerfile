@@ -1,6 +1,6 @@
 # One verification image: modern native checks and isolated GLIBC <= 2.31 deployment SDK.
 # Build from the repository root; use an isolated DOCKER_CONFIG if the host credential helper is unavailable.
-# IMAGE-ID-PIN: sha256:f3044990bbc364c3472ac25b14e2eba5d52b8890d39ac26c3574a7ddbccfd779
+# IMAGE-ID-PIN: sha256:50db031416dd304408002449861fb518f4b7b79560c8f8d7e6342849e0b261a8
 # The pin is updated only after the candidate image passes its real capability and deployment checks.
 FROM rust@sha256:c9155318d07341301a78b45ecdd81af2e43b8b297d64e8fd4c5e80d7735607c3 AS rust
 FROM node@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS node

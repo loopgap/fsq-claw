@@ -1509,7 +1509,7 @@ function Initialize-ContainerCargoTargetMount {
 # 见该文件头注释）；基座镜像 ID 钉值登记在该 Dockerfile 的 IMAGE-ID-PIN 注释
 # 行，由 tests/quality_verify_image.ps1 fail-closed 强制；挂载/环境/网络/身份
 # 契约见 docs/QUALITY_GATES.md「容器化门禁」。
-$script:VerifyImageRef = "fsq-claw-verify:20261119"
+$script:VerifyImageRef = "fsq-claw-verify:20261207"
 
 function Invoke-ContainerizedQualityRun {
     # 宿主侧容器化包装：把本次 -Stage 请求整体包成一次 docker run。宿主侧只

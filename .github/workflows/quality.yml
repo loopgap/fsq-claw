@@ -372,14 +372,14 @@ jobs:
           scratch="$RUNNER_TEMP/microduck-linux-build"
           mkdir -p "$scratch/cargo" "$scratch/build" "$CARGO_TARGET_DIR"
           docker build --platform linux/amd64 -f docker/verify.Dockerfile \
-            -t fsq-claw-verify:20261119 .
+            -t fsq-claw-verify:20261207 .
           docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/work,readonly" \
             --mount "type=bind,source=$PWD/$CARGO_TARGET_DIR,target=/target" \
             --mount "type=bind,source=$scratch/cargo,target=/cargo" \
             --mount "type=bind,source=$scratch/build,target=/build" \
             -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e MICRODUCK_BUILD_DIR=/build \
-            -w /work fsq-claw-verify:20261119 sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu \
+            -w /work fsq-claw-verify:20261207 sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu \
             | tee "$REPORT_DIR/embedded-builder.txt"
       - name: Verify binary architecture and size
         run: |

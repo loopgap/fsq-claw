@@ -69,18 +69,18 @@ python3 -B /path/to/integrations/microduck/test_timing_binary.py /tmp/robotd-tim
 
 ## MuJoCo 4 无界面物理验证
 
-统一镜像 `fsq-claw-verify:20261119` 已包含独立的 Python 3.12.16 环境，固定 `mujoco-core==4.0.0` 和 `numpy==2.5.5`，可直接执行以下无头自检。MuJoCo 4 官方要求 Python 至少 3.11；核心包提供原生物理引擎，无界面验证无需 Studio。
+统一镜像 `fsq-claw-verify:20261207` 已包含独立的 Python 3.12.16 环境，固定 `mujoco-core==4.0.0` 和 `numpy==2.5.5`，可直接执行以下无头自检。MuJoCo 4 官方要求 Python 至少 3.11；核心包提供原生物理引擎，无界面验证无需 Studio。
 
 从仓库根运行，挂载源码只读，容器退出即删除：
 
 ```sh
-docker run --rm --network none -v "$PWD:/repo:ro" fsq-claw-verify:20261119 /opt/fsq-mujoco4/venv/bin/python /repo/integrations/microduck/test_mujoco4.py
+docker run --rm --network none -v "$PWD:/repo:ro" fsq-claw-verify:20261207 /opt/fsq-mujoco4/venv/bin/python /repo/integrations/microduck/test_mujoco4.py
 ```
 
 统一镜像的唯一构建入口为 `docker/verify.Dockerfile`，同时提供 MuJoCo、原生门禁与双架构部署 SDK：
 
 ```sh
-docker build --platform linux/amd64 -f docker/verify.Dockerfile -t fsq-claw-verify:20261119 .
+docker build --platform linux/amd64 -f docker/verify.Dockerfile -t fsq-claw-verify:20261207 .
 ```
 
 自检同时核对 Python、Python 包和原生引擎版本，实际执行稀疏 Newton 接触求解；可传一个 MJCF 路径验证机器人模型装载。它不证明 `robotd` 与外部 `body_server` 已接通，也不替代机器人接触场景回归或 HIL。旧 `sim-compat.sh` 的当前入口固定使用此环境，并拒绝其他 MuJoCo 版本；验证过程中不安装或降级依赖。

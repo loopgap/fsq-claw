@@ -56,7 +56,7 @@ if ($references.Count -ne 2 -or $references[0].Ref -ne "fsq-claw-old:tag" -or $r
     throw "Dockerfile FROM or COPY --from reference was omitted"
 }
 $qualitySource = [IO.File]::ReadAllText((Join-Path $repoRoot "scripts/quality-check.ps1"))
-if ($qualitySource -notmatch '(?m)^\$script:VerifyImageRef = "fsq-claw-verify:20261119"\s*$') {
+if ($qualitySource -notmatch '(?m)^\$script:VerifyImageRef = "fsq-claw-verify:20261207"\s*$') {
     throw "Default gate image still requires the retired alias"
 }
 Write-Output "PASS Dockerfile references and default image contract"
