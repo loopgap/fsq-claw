@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "comment": "Canonical single test network. The hotspot must use SSID=radxa-test and PSK=00000000. Copy to ~/radxa/secrets/networks.json with mode 0600; change values there if the hotspot uses different credentials.",
+  "networks": [
+    {
+      "name": "radxa-test",
+      "ssid": "radxa-test",
+      "security": "wpa-psk",
+      "psk": "00000000",
+      "autoconnect": true,
+      "priority": 100,
+      "ipv4": {
+        "method": "auto"
+      },
+      "ipv6": {
+        "method": "auto"
+      },
+      "default_route": true
+    }
+  ]
+}

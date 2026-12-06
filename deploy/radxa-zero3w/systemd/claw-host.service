@@ -1,0 +1,23 @@
+[Unit]
+Description=Claw runtime host (Radxa Zero 3W)
+After=network.target
+
+[Service]
+Type=exec
+User=claw
+Group=claw
+Slice=claw-agent.slice
+StateDirectory=claw-agent
+StateDirectoryMode=0700
+RuntimeDirectory=claw-agent
+RuntimeDirectoryMode=0700
+WorkingDirectory=/opt/fsq-claw
+LimitNOFILE=256:256
+OOMPolicy=kill
+# 首次部署：先人工确认并停止所有未登记的旧宿主，正常启动本服务一次以完成登记，
+# 再停止服务，取消下一行注释并执行 systemctl daemon-reload。未登记或记录损坏时不得重置记录。
+# ExecStartPre=/opt/fsq-claw/bin/claw restart-permit
+ExecStart=/opt/fsq-claw/bin/claw serve --socket /run/claw-agent/runtime.sock --principal operator
+
+[Install]
+WantedBy=multi-user.target

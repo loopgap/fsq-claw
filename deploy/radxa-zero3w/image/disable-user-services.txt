@@ -1,0 +1,6 @@
+# Headless user-session audio stack; camera capture does not need it.
+pipewire.socket
+pipewire.service
+pipewire-pulse.socket
+pipewire-pulse.service
+wireplumber.service

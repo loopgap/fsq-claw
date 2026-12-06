@@ -1,0 +1,12 @@
+[Unit]
+Description=fsq-test Avahi host-name collision check
+After=avahi-daemon.service
+Wants=avahi-daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fsq-avahi-conflict-check
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

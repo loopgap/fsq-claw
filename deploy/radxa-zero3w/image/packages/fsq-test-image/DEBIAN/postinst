@@ -1,0 +1,239 @@
+#!/bin/sh
+# shellcheck disable=SC3028,SC2317
+set -eu
+
+PROVISION=/usr/lib/fsq-test-image/provision.env
+if [ ! -r "$PROVISION" ]; then
+    echo "fsq-test-image: missing $PROVISION" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$PROVISION"
+BOARD_HOSTNAME=${BOARD_HOSTNAME:-${HOSTNAME:-fsq-test}}
+ROBOTD_REQUIRED=${ROBOTD_REQUIRED:-0}
+cleanup() { rm -f "$PROVISION"; }
+trap cleanup EXIT
+
+if ! getent passwd "$SSH_USER" >/dev/null; then
+    useradd --create-home --user-group --shell /bin/bash "$SSH_USER"
+fi
+for group in sudo audio video plugdev render gpio spidev pwm i2c; do
+    if getent group "$group" >/dev/null; then
+        usermod -aG "$group" "$SSH_USER"
+    fi
+done
+echo "$SSH_USER:$SSH_PASSWORD" | chpasswd
+chage -I -1 -m 0 -M 99999 -E -1 "$SSH_USER"
+
+install -d -m 0755 /etc/sudoers.d
+printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$SSH_USER" > /etc/sudoers.d/90-fsq-test
+chmod 0440 /etc/sudoers.d/90-fsq-test
+
+if ! getent group claw >/dev/null; then
+    groupadd --system claw
+fi
+if ! getent passwd claw >/dev/null; then
+    useradd --system --gid claw --home-dir /var/lib/claw-agent --shell /usr/sbin/nologin claw
+fi
+if ! getent group robot >/dev/null; then
+    groupadd --system robot
+fi
+usermod -aG robot claw
+
+install -d -m 0755 /opt/fsq-claw
+install -d -m 0700 -o claw -g claw /var/lib/claw-agent \
+    /var/lib/claw-agent/memory /var/lib/claw-agent/logs /var/lib/claw-agent/tmp
+chown -R claw:claw /var/lib/claw-agent
+
+if [ -f /opt/fsq-claw/config/config.toml ]; then
+    chown root:claw /opt/fsq-claw/config/config.toml
+    chmod 0640 /opt/fsq-claw/config/config.toml
+fi
+if [ -f /etc/fsq-claw/gateway.env ]; then
+    chown root:claw /etc/fsq-claw/gateway.env
+    chmod 0640 /etc/fsq-claw/gateway.env
+fi
+
+if [ "$ROBOTD_REQUIRED" = 1 ] && [ ! -x /opt/fsq-claw/bin/robotd ]; then
+    echo "fsq-test-image: /opt/fsq-claw/bin/robotd is missing (ROBOTD_REQUIRED=1)" >&2
+    exit 1
+fi
+if [ ! -x /opt/fsq-claw/bin/claw ]; then
+    echo "fsq-test-image: /opt/fsq-claw/bin/claw is missing" >&2
+    exit 1
+fi
+if [ ! -x /opt/fsq-claw/bin/claw-gateway ]; then
+    echo "fsq-test-image: /opt/fsq-claw/bin/claw-gateway is missing" >&2
+    exit 1
+fi
+
+printf '%s\n' "$BOARD_HOSTNAME" > /etc/hostname
+# Replace B1's generic 127.0.1.1 alias rather than accumulating stale names.
+sed -i '/^127\.0\.1\.1[[:space:]]/d' /etc/hosts
+printf '127.0.1.1 %s %s.local\n' "$BOARD_HOSTNAME" "$BOARD_HOSTNAME" >> /etc/hosts
+
+tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id
+chmod 0444 /etc/machine-id
+
+ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+printf 'Asia/Shanghai\n' > /etc/timezone
+
+ssh-keygen -A
+
+# avahi-daemon is already in B1.  The build extracts avahi-utils from the
+# offline .deb into the overlay, so this postinst never invokes a nested dpkg
+# (the outer dpkg lock is held while this script runs).
+command -v avahi-resolve >/dev/null 2>&1 || {
+    echo "fsq-test-image: avahi-resolve is missing; the offline avahi-utils payload was not extracted" >&2
+    exit 1
+}
+[ -x /usr/sbin/avahi-daemon ] || {
+    echo "fsq-test-image: avahi-daemon is not installed in the base image" >&2
+    exit 1
+}
+install -d -m 0755 /etc/avahi/services
+[ -f /usr/lib/fsq-test-image/avahi-daemon.conf ] || {
+    echo "fsq-test-image: staged Avahi config is missing" >&2
+    exit 1
+}
+install -m 0644 /usr/lib/fsq-test-image/avahi-daemon.conf /etc/avahi/avahi-daemon.conf
+find /etc/NetworkManager/system-connections -maxdepth 1 -type f -name '*.nmconnection' -exec chown root:root {} + -exec chmod 0600 {} +
+[ -n "$(find /etc/NetworkManager/system-connections -maxdepth 1 -type f -name '*.nmconnection' -print -quit)" ] || {
+    echo "fsq-test-image: no NetworkManager profile was staged" >&2
+    exit 1
+}
+chmod 0755 /usr/local/sbin/fsq-avahi-conflict-check
+
+if [ -d /config ]; then
+    install -m 0644 /usr/lib/fsq-test-image/before.txt /config/before.txt
+    rm -f /config/after.txt
+fi
+
+# Password-only SSH policy: never install or retain authorized_keys.
+if home=$(getent passwd "$SSH_USER" | cut -d: -f6) && [ -n "$home" ]; then
+    rm -f "$home/.ssh/authorized_keys"
+fi
+
+# Offline unit state only; never start services from this postinst.
+systemctl --root=/ set-default multi-user.target
+
+for unit in sddm.service lightdm.service gdm3.service; do
+    if [ -e "/lib/systemd/system/$unit" ] || [ -e "/usr/lib/systemd/system/$unit" ]; then
+        systemctl --root=/ unmask "$unit" 2>/dev/null || true
+        systemctl --root=/ disable "$unit" 2>/dev/null || true
+    fi
+done
+rm -f /etc/systemd/system/display-manager.service
+
+# The B1 AIC8800 reset oneshot races the hciattach unit on this board and
+# leaves a failed unit on cold boot.  hciattach is the unit that actually
+# brings hci0 up; disable only the failing reset instance, not the template.
+if [ -e /lib/systemd/system/rsetup-aic8800-reset@.service ] ||
+   [ -e /usr/lib/systemd/system/rsetup-aic8800-reset@.service ]; then
+    systemctl --root=/ disable 'rsetup-aic8800-reset@ttyS1.service' 2>/dev/null || true
+    rm -f /etc/systemd/system/multi-user.target.wants/rsetup-aic8800-reset@ttyS1.service
+fi
+
+for timer in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
+    if [ -e "/lib/systemd/system/$timer" ] || [ -e "/usr/lib/systemd/system/$timer" ]; then
+        systemctl --root=/ unmask "$timer" 2>/dev/null || true
+        systemctl --root=/ disable "$timer" 2>/dev/null || true
+    fi
+done
+
+# Repair an older aggressive mask set before applying the strict policy.
+UNMASK_UNITS=/usr/lib/fsq-test-image/unmask-units.txt
+if [ -r "$UNMASK_UNITS" ]; then
+    while IFS= read -r unit || [ -n "$unit" ]; do
+        case "$unit" in
+            ''|'#'*) continue ;;
+        esac
+        if [ -e "/lib/systemd/system/$unit" ] || [ -e "/usr/lib/systemd/system/$unit" ] ||
+           [ -L "/etc/systemd/system/$unit" ]; then
+            systemctl --root=/ unmask "$unit" 2>/dev/null || true
+        fi
+    done < "$UNMASK_UNITS"
+fi
+
+# Headless-service policy is data-driven so the package and apply-image.sh
+# cannot drift. Do not add network/Claw/Microduck units to this list.
+DISABLE_UNITS=/usr/lib/fsq-test-image/disable-units.txt
+if [ -r "$DISABLE_UNITS" ]; then
+    while IFS= read -r unit || [ -n "$unit" ]; do
+        case "$unit" in
+            ''|'#'*) continue ;;
+        esac
+        if [ -e "/lib/systemd/system/$unit" ] || [ -e "/usr/lib/systemd/system/$unit" ] ||
+           [ -L "/etc/systemd/system/$unit" ]; then
+            systemctl --root=/ mask "$unit" 2>/dev/null || true
+        fi
+    done < "$DISABLE_UNITS"
+fi
+
+systemctl --root=/ enable ssh.service NetworkManager.service systemd-timesyncd.service
+# Do not let a missing/blocked Wi-Fi network hold boot at network-online.
+systemctl --root=/ unmask NetworkManager-wait-online.service 2>/dev/null || true
+systemctl --root=/ disable NetworkManager-wait-online.service 2>/dev/null || true
+systemctl --root=/ enable avahi-daemon.service avahi-conflict-check.service
+systemctl --root=/ enable wifi-country.service
+# hciattach owns hci0; reset is tolerated separately and its instance is
+# removed after first boot, so hciattach must also be enabled on its own.
+if [ -e /lib/systemd/system/rsetup-hciattach@.service ] || [ -e /usr/lib/systemd/system/rsetup-hciattach@.service ]; then
+    systemctl --root=/ enable rsetup-hciattach@ttyS1.service 2>/dev/null || true
+fi
+systemctl --root=/ enable claw-host.service claw-gateway.service
+if [ "$ROBOTD_REQUIRED" = 1 ]; then
+    systemctl --root=/ enable robotd.service
+fi
+if [ -e /lib/systemd/system/serial-getty@.service ] || [ -e /usr/lib/systemd/system/serial-getty@.service ]; then
+    systemctl --root=/ enable serial-getty@ttyFIQ0.service
+fi
+
+# Non-core services are disabled, never masked: the strict /dev/null mask
+# policy remains limited to disable-units.txt.
+DISABLE_SERVICES=/usr/lib/fsq-test-image/disable-services.txt
+if [ -r "$DISABLE_SERVICES" ]; then
+    while IFS= read -r unit || [ -n "$unit" ]; do
+        case "$unit" in
+            ''|'#'*) continue ;;
+        esac
+        systemctl --root=/ disable "$unit" 2>/dev/null || true
+    done < "$DISABLE_SERVICES"
+fi
+
+# User-session audio is not needed for headless camera/Claw work.
+DISABLE_USER_SERVICES=/usr/lib/fsq-test-image/disable-user-services.txt
+if [ -r "$DISABLE_USER_SERVICES" ]; then
+    while IFS= read -r unit || [ -n "$unit" ]; do
+        case "$unit" in
+            ''|'#'*) continue ;;
+        esac
+        systemctl --root=/ --global disable "$unit" 2>/dev/null || true
+        for base in /etc/systemd/user /usr/lib/systemd/user; do
+            [ -d "$base" ] || continue
+            find "$base" -path "*.wants/$unit" -type l -delete 2>/dev/null || true
+        done
+    done < "$DISABLE_USER_SERVICES"
+fi
+
+# Enable the Radxa 8M 219 (IMX219) CSI camera overlay.  The B1 image ships
+# it as .dtbo.disabled; camera capture needs both the overlay in the U-Boot
+# config and the IMX219/RKISP stack that is already built into the kernel.
+CAMERA_OVERLAY=/boot/dtbo/radxa-zero3-radxa-camera-8m.dtbo
+if [ -f "$CAMERA_OVERLAY.disabled" ]; then
+    mv -- "$CAMERA_OVERLAY.disabled" "$CAMERA_OVERLAY"
+fi
+if [ -f "$CAMERA_OVERLAY" ] && [ -f /boot/extlinux/extlinux.conf ]; then
+    if ! grep -q "fdtoverlays.*radxa-zero3-radxa-camera-8m.dtbo" /boot/extlinux/extlinux.conf; then
+        tmp=/boot/extlinux/extlinux.conf.fsq.$$
+        awk 'BEGIN { done=0 }
+             { print }
+             !done && /^[[:space:]]*fdtdir / { printf "\tfdtoverlays  /boot/dtbo/radxa-zero3-radxa-camera-8m.dtbo\n"; done=1 }
+        ' /boot/extlinux/extlinux.conf > "$tmp"
+        mv -- "$tmp" /boot/extlinux/extlinux.conf
+    fi
+fi
+
+rm -f /fsq-test-image_*.deb
+
+exit 0

@@ -1,0 +1,13 @@
+[Unit]
+Description=Set Wi-Fi regulatory domain for the test image
+After=network-pre.target
+Before=NetworkManager.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/iw reg set ${WIFI_COUNTRY}
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,34 @@
+# Radxa Zero 3W SSH 别名模板
+#
+# 用法：把需要的 Host 段追加到 Windows 的 %USERPROFILE%\.ssh\config。
+# 不要提交真实私钥或密码到仓库；OpenSSH 配置不支持把登录密码直接写在这里。
+#
+# 默认走密码认证：ssh zero3 会提示输入 radxa 的密码。
+# mDNS 名称：fsq-test.local。客户端必须能解析 mDNS；解析失败时用实际 IP，
+# 不要把名称解析失败误判成 SSH 服务没起来。
+
+Host zero3
+    HostName fsq-test.local
+    User radxa
+    Port 22
+    PreferredAuthentications password,keyboard-interactive
+    PubkeyAuthentication no
+    PasswordAuthentication yes
+    KbdInteractiveAuthentication yes
+    ServerAliveInterval 15
+    ServerAliveCountMax 3
+    # 首次连接用 accept-new；确认指纹后建议改为 strict
+    StrictHostKeyChecking accept-new
+
+# 可选：mDNS 不工作时，把 HostName 改成当前 DHCP 地址。
+Host radxa-ip
+    HostName 192.168.137.10
+    User radxa
+    Port 22
+    PreferredAuthentications password,keyboard-interactive
+    PubkeyAuthentication no
+    PasswordAuthentication yes
+    KbdInteractiveAuthentication yes
+    ServerAliveInterval 15
+    ServerAliveCountMax 3
+    StrictHostKeyChecking accept-new

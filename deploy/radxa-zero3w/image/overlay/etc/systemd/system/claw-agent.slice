@@ -1,0 +1,12 @@
+[Unit]
+Description=Claw host and gateway resource limits (Radxa Zero 3W test image)
+
+[Slice]
+MemoryAccounting=yes
+MemoryMax=512M
+MemorySwapMax=0
+CPUAccounting=yes
+CPUQuota=100%
+CPUQuotaPeriodSec=100ms
+TasksAccounting=yes
+TasksMax=128

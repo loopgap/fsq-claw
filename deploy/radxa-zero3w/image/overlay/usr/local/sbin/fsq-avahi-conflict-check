@@ -1,0 +1,35 @@
+#!/bin/sh
+# One-shot collision check.  Avahi will rename itself on a duplicate host name;
+# this check makes that visible and stops publishing rather than serving an
+# ambiguous fsq-test.local name.  It never blocks Linux boot.
+set -eu
+
+name="${BOARD_HOSTNAME:-$(hostname)}.local"
+resolved=""
+i=0
+while [ "$i" -lt 10 ]; do
+    if resolved=$(avahi-resolve -n "$name" 2>/dev/null); then
+        break
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+
+actual=$(printf '%s\n' "$resolved" | awk 'NR == 1 { print $2 }')
+if [ -z "$actual" ]; then
+    logger -t fsq-avahi "could not resolve $name; collision check inconclusive" || true
+    exit 0
+fi
+
+local_ips=$(hostname -I 2>/dev/null || true)
+local_ips="$local_ips $(ip -o addr show 2>/dev/null | awk '{ split($4, a, "/"); print a[1] }' | tr "\n" " ")"
+for local_ip in $local_ips; do
+    if [ "$local_ip" = "$actual" ]; then
+        exit 0
+    fi
+done
+
+logger -t fsq-avahi "host-name collision: $name resolves to $actual, not this board; stopping Avahi" || true
+systemctl stop avahi-daemon.service avahi-daemon.socket || true
+systemctl mask --runtime avahi-daemon.socket >/dev/null 2>&1 || true
+exit 1

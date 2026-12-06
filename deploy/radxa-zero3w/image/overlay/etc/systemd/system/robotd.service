@@ -1,0 +1,31 @@
+[Unit]
+Description=Microduck robotd (fake test image)
+After=local-fs.target
+Before=claw-host.service
+
+[Service]
+Type=exec
+User=root
+Group=robot
+RuntimeDirectory=robotd
+RuntimeDirectoryMode=0750
+StateDirectory=robotd
+StateDirectoryMode=0750
+UMask=0007
+MemoryAccounting=yes
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=64
+LimitNOFILE=1024:4096
+Environment=RUST_LOG=info
+# The Python onnxruntime wheel carries the real aarch64 CPU runtime.  Point
+# ort at it explicitly; the fake/no-policy image does not load a policy, but a
+# real policy or detector path must not depend on a distro package.
+Environment=ORT_DYLIB_PATH=/usr/local/lib/python3.11/dist-packages/onnxruntime/capi/libonnxruntime.so.1.32.0
+Restart=always
+RestartSec=2s
+# Test image only: --fake --no-policy. Do not remove these flags without HIL evidence.
+ExecStart=/opt/fsq-claw/bin/robotd --fake --no-policy --socket /run/robotd.sock --agent-socket /run/robotd-agent.sock
+
+[Install]
+WantedBy=multi-user.target

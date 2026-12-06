@@ -1,0 +1,12 @@
+Package: fsq-test-image
+Version: 0.1.0
+Section: misc
+Priority: optional
+Architecture: arm64
+Maintainer: fsq-claw test image <test@example.invalid>
+Depends: openssh-server, network-manager, avahi-daemon, ca-certificates, adduser, passwd, sudo, systemd
+Description: Test-only Radxa Zero 3W image configuration
+ Bakes multi-network Wi-Fi profiles, Avahi/mDNS SSH discovery, SSH,
+ debug channels, Claw host/gateway, Microduck fake robotd, and
+ test-only credentials into a Radxa Zero 3W Bookworm image.
+ Not a production security baseline.

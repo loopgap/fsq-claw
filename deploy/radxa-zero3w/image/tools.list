@@ -1,0 +1,38 @@
+# Runtime/debug/test toolset for the Radxa Zero 3W test image.
+# Installed at image-build time on the host; the board never downloads packages.
+# No compiler, Rust toolchain, build-essential, Cargo, or Python package manager
+# belongs here: target code is cross-built and staged as a prebuilt payload.
+#
+# Already provided by the official B1 rootfs and not repeated:
+#   curl, file, htop, i2c-tools, iw, jq, less, lsof, nano, psmisc,
+#   tmux, usbutils, v4l-utils
+#
+# Debugger / tracing
+gdb
+gdbserver
+strace
+#
+# Network / mDNS / DNS / throughput
+bind9-dnsutils
+ethtool
+iperf3
+net-tools
+netcat-openbsd
+socat
+tcpdump
+#
+# Storage / agent / service inspection
+rsync
+sqlite3
+sysstat
+#
+# Serial / CAN / robot bring-up
+can-utils
+minicom
+python3-serial
+#
+# Terminal / file / archive convenience
+screen
+unzip
+vim-tiny
+zip

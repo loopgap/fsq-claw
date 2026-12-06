@@ -1,0 +1,11 @@
+# Test-image SSH policy: password-only by design.
+# Public-key authentication is intentionally disabled; do not add authorized_keys.
+PermitRootLogin no
+PasswordAuthentication yes
+KbdInteractiveAuthentication yes
+PubkeyAuthentication no
+UsePAM yes
+AllowUsers ${SSH_USER}
+ClientAliveInterval 30
+ClientAliveCountMax 3
+MaxAuthTries 6

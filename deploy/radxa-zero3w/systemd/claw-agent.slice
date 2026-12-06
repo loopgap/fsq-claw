@@ -1,0 +1,12 @@
+[Unit]
+Description=Shared resource limit for Claw host and gateway (Radxa Zero 3W)
+
+[Slice]
+MemoryAccounting=yes
+MemoryMax=256M
+MemorySwapMax=0
+CPUAccounting=yes
+CPUQuota=100%
+CPUQuotaPeriodSec=100ms
+TasksAccounting=yes
+TasksMax=64

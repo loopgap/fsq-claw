@@ -1,0 +1,13 @@
+# Non-core services disabled (not masked) for the headless test image.
+# Strict /dev/null mask policy remains limited to disable-units.txt.
+fwupd.service
+fwupd-refresh.timer
+smbd.service
+nmbd.service
+cups.service
+cups.socket
+cups.path
+cups-browsed.service
+dnsmasq.service
+upower.service
+rknpu2.service

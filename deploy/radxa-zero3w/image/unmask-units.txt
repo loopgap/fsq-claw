@@ -1,0 +1,19 @@
+# Units that are conditionally useful but must NOT be masked by the
+# strict-safe policy. postinst/provision_image.py unmask these before applying
+# disable-units.txt, so an older aggressive image is repaired on reinstall.
+#
+# These remain enabled unless a real-board test proves a narrower policy.
+cups.service
+cups.socket
+cups.path
+smbd.service
+nmbd.service
+samba-ad-dc.service
+bluetooth.service
+udisks2.service
+dnsmasq.service
+rkaiq_3A.service
+rknpu2.service
+fwupd-refresh.timer
+man-db.timer
+e2scrub_all.timer

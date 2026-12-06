@@ -1,0 +1,28 @@
+[agent]
+name = "Claw"
+model = "${AGENT_MODEL}"
+temperature = 0.7
+max_tokens = 4096
+system_prompt = ""
+stream = true
+
+[providers.deepseek]
+api_key = "${AGENT_API_KEY}"
+model = "${AGENT_MODEL}"
+base_url = "${AGENT_BASE_URL}"
+api_format = "openai"
+enabled = true
+
+[workspace]
+root = "/var/lib/claw-agent"
+managed_roots = ["/var/lib/claw-agent"]
+memory_dir = "memory"
+logs_dir = "logs"
+temp_dir = "tmp"
+
+[memory]
+path = "/var/lib/claw-agent/memory.db"
+
+[[extensions.skills]]
+path = "/opt/fsq-claw/skills"
+required = false

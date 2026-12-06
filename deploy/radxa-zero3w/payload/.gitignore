@@ -1,0 +1,4 @@
+# payload 是生成物：只保留本说明，其余全部不入库
+*
+!.gitignore
+!README.md

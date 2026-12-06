@@ -1,0 +1,39 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+	metadata {
+		title = "Enable NPU (test)";
+		compatible = "radxa,zero3";
+		category = "misc";
+		exclusive = "rknpu";
+		description = "Enable NPU with corrected reg/interrupt names.";
+	};
+};
+
+&bus_npu {
+	bus-supply = <&vdd_logic>;
+	pvtm-supply = <&vdd_cpu>;
+	status = "okay";
+};
+
+&rknpu {
+	reg = <0x0 0xfde40000 0x0 0xb000>;
+	interrupt-names = "npu_irq";
+	memory-region = <&rknpu_reserved>;
+	status = "okay";
+};
+
+&rknpu_mmu {
+	status = "okay";
+};
+
+&reserved_memory {
+	rknpu_reserved: rknpu {
+		compatible = "shared-dma-pool";
+		inactive;
+		reusable;
+		size = <0x0 0x8000000>;
+		alignment = <0x0 0x1000>;
+	};
+};

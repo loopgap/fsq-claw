@@ -1,0 +1,32 @@
+# ==============================
+# fsq-test first boot configuration
+# ==============================
+# Keep the official Radxa account, rootfs resize, SSH host-key, and headless
+# SSH steps.  The postinst has already created the accounts and keys; add_user
+# is retained as a no-fail fallback and does not reset an existing account.
+#
+# Do NOT add connect_wi-fi here: the image ships one canonical
+# NetworkManager profile, and rsetup's connect_wi-fi would create a duplicate.
+
+no_fail
+log "fsq-test: official account/resize/SSH steps plus one-time cleanup"
+
+add_user radxa radxa
+user_append_group radxa sudo
+user_append_group radxa audio
+user_append_group radxa video
+user_append_group radxa plugdev
+user_append_group radxa render
+user_append_group radxa gpio
+user_append_group radxa i2c
+user_append_group radxa spidev
+user_append_group radxa pwm
+
+resize_root
+regenerate_ssh_hostkey
+
+disable_service systemd-networkd
+disable_service rsetup
+if headless enable_service ssh
+
+remove_packages rsetup-config-first-boot

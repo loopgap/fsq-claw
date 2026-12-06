@@ -1,0 +1,2 @@
+# Local-only Windows flashing tools. Never commit binaries.
+*.exe

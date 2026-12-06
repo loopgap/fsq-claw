@@ -1,0 +1,30 @@
+{
+  "base_image": {
+    "name": "radxa-zero3_bookworm_kde_b1.output_512.img.xz",
+    "sha256": "REPLACE_WITH_B1_SHA256"
+  },
+  "rsdk": {
+    "commit": "REPLACE_WITH_RSDK_COMMIT"
+  },
+  "payload": {
+    "manifest_sha256": "REPLACE_WITH_PAYLOAD_MANIFEST_SHA256"
+  },
+  "robotd": {
+    "commit": "d13be2c1a2f4b1e0b0e499b08b92f870518b1384",
+    "patches": [
+      "integrations/microduck/robotd-agent.patch"
+    ],
+    "onnxruntime": "1.32.0",
+    "rknn_runtime": "2.3.2",
+    "policy": "v8",
+    "duck_detector": "duck-v1"
+  },
+  "vision": {
+    "mode": "remote",
+    "wheels_sha256": [],
+    "model_sha256": []
+  },
+  "final_image": {
+    "sha256": "REPLACE_WITH_FINAL_IMAGE_SHA256"
+  }
+}

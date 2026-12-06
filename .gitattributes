@@ -19,4 +19,10 @@
 *.jpeg binary
 *.gif binary
 *.db binary
+*.onnx binary
+*.whl binary
+*.deb binary
+*.dtbo binary
+deploy/radxa-zero3w/SHA256SUMS text eol=lf
+deploy/radxa-zero3w/assets/LICENSE.microduck text eol=lf
 crates/claw-gui/src-tauri/gen/schemas/* linguist-generated

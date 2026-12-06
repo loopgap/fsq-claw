@@ -1,0 +1,25 @@
+[Unit]
+Description=Claw runtime host (Radxa Zero 3W test image)
+After=network.target
+
+[Service]
+Type=exec
+User=claw
+Group=claw
+SupplementaryGroups=robot
+Slice=claw-agent.slice
+StateDirectory=claw-agent
+StateDirectoryMode=0700
+RuntimeDirectory=claw-agent
+RuntimeDirectoryMode=0700
+WorkingDirectory=/var/lib/claw-agent
+LimitNOFILE=1024:4096
+OOMPolicy=kill
+Restart=no
+Environment=RUST_LOG=info
+# The host registers itself on first start. Do not pre-seed restart-permit in the image.
+# ExecStartPre=/opt/fsq-claw/bin/claw restart-permit
+ExecStart=/opt/fsq-claw/bin/claw serve --socket /run/claw-agent/runtime.sock --principal operator
+
+[Install]
+WantedBy=multi-user.target

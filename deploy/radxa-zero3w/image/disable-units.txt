@@ -1,0 +1,11 @@
+# Strictly safe headless mask set.
+#
+# Only units with no current functional dependency are masked:
+# - no GDM/Plasma/AccountsService client;
+# - no KDE UI needed for coredump processing (systemd-coredump still records).
+#
+# Do NOT add connectivity, Claw, Microduck, Bluetooth, storage, AP, camera,
+# NPU, printing, SMB, firmware, man-db, or filesystem-scrub units here.
+# Conditional services remain enabled until a real board proves them unused.
+accounts-daemon.service
+drkonqi-coredump-processor@.service
