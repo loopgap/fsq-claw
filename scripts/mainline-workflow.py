@@ -188,8 +188,14 @@ def receipt_inventory(root, config, source_hashes=None):
 
 
 def failure_summary(rows, failed_batches, failed_tests):
-    batches = {('log', item['log'].replace('\\', '/')) if item.get('log') else
-               ('command', item['index'], tuple(item['command'])) for item in failed_batches}
+    def batch_key(item):
+        source = item.get('source') or item.get('log')
+        if source:
+            normalized = str(source).replace('\\', '/').removeprefix('/repo/')
+            return ('source', normalized)
+        return ('command', item['index'], tuple(item['command']))
+
+    batches = {batch_key(item) for item in failed_batches}
     return dict(requiredFailRows=sum(bool(row['required'] and row['status'] == 'Fail') for row in rows),
         failedBatchCount=len(batches), failedTestEvents=len(failed_tests))
 

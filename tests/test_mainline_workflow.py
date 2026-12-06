@@ -401,10 +401,17 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(dict(requiredFailRows=20, failedBatchCount=1, failedTestEvents=1), result)
 
     def test_failure_batch_uses_one_normalized_log_across_aliases(self):
-        batches = [dict(index=0, command=['cargo', 'test'], log='run\\output.log'),
+        batches = [dict(index=0, command=['cargo', 'test'], log='/repo/run\\output.log'),
                    dict(index=None, command=['cargo', 'test', '--lib'], log='run/output.log')]
         result = workflow.failure_summary([], batches, ['same_case'])
         self.assertEqual(1, result['failedBatchCount'])
+
+    def test_failure_batch_keeps_distinct_sources_with_the_same_command(self):
+        command = ['cargo', 'test', '--workspace']
+        batches = [dict(index=None, command=command, log='run/first.log'),
+                   dict(index=None, command=command, log='run/second.log')]
+        result = workflow.failure_summary([], batches, ['first_case', 'second_case'])
+        self.assertEqual(2, result['failedBatchCount'])
 
     def collect_workspace(self, root, config, destination, state='Fail'):
         result = self.collect(root, config, destination, state='Pass')
