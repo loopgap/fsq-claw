@@ -487,25 +487,7 @@ fn memory_list_displays_stored_entries_without_changing_empty_search() {
             ["memory", "list"] | ["memory", "search", ..] | ["tool", ..]
         )
         .then(|| d14_tree(root.path()));
-        let mut child = CliChild(
-            Command::new(env!("CARGO_BIN_EXE_claw"))
-                .current_dir(root.path())
-                .env("HOME", root.path().join("home"))
-                .env("USERPROFILE", root.path().join("home"))
-                .env("XDG_CONFIG_HOME", root.path().join("config"))
-                .env("APPDATA", root.path().join("config"))
-                .env("LOCALAPPDATA", root.path().join("config"))
-                .env("TMPDIR", root.path().join("temp"))
-                .env("TEMP", root.path().join("temp"))
-                .env("TMP", root.path().join("temp"))
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let output = bounded_cli_output(&mut child);
+        let output = isolated_cli_output(root.path(), args);
         if let Some(before) = before {
             assert_d14_unchanged(root.path(), &before, args);
         }
@@ -548,6 +530,13 @@ fn memory_list_displays_stored_entries_without_changing_empty_search() {
     assert!(!search.contains(&stored[0].2), "{search}");
     assert!(invoke(&["tool", "list"]).contains("Available tools:"));
     assert!(invoke(&["tool", "info", "file"]).contains("Tool: file"));
+
+    assert!(invoke(&["memory", "clear"]).contains("All memories cleared."));
+    let listing = invoke(&["memory", "list"]);
+    assert!(listing.contains("Total memories: 0"), "{listing}");
+    assert!(!listing.contains("ID:"), "{listing}");
+    let search = invoke(&["memory", "search", "--query", "sentinel"]);
+    assert_eq!(search.trim(), "No memories found.");
 }
 
 /// 测试 -V (version) 标志

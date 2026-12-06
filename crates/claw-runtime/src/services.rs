@@ -3548,6 +3548,48 @@ mod tests {
         config
     }
 
+    fn offline_memory_fixture_snapshot(
+        root: &Path,
+    ) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut snapshot = std::collections::BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                if entry.file_type().unwrap().is_dir() {
+                    snapshot.insert(relative, None);
+                    pending.push(path);
+                } else {
+                    snapshot.insert(relative, Some(std::fs::read(path).unwrap()));
+                }
+            }
+        }
+        snapshot
+    }
+
+    async fn assert_offline_memory_rejection_is_read_only(config: &Config, expected: &str) {
+        let before = offline_memory_fixture_snapshot(&config.workspace.root);
+        for error in [
+            RuntimeServices::list_memories_read_only(config, 100)
+                .await
+                .unwrap_err(),
+            RuntimeServices::search_memories_read_only(config, "", 0)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                error.to_string().contains(expected),
+                "expected {expected:?}, got {error}"
+            );
+        }
+        assert_eq!(
+            offline_memory_fixture_snapshot(&config.workspace.root),
+            before
+        );
+    }
+
     #[tokio::test]
     async fn timed_out_probe_keeps_maintenance_locked_until_work_finishes() {
         let root = tempfile::tempdir().unwrap();
@@ -3662,7 +3704,7 @@ mod tests {
         );
         services.shutdown().await.unwrap();
         drop(services);
-        let before = std::fs::read(&config.memory.path).unwrap();
+        let before = offline_memory_fixture_snapshot(root.path());
         let (count, entries) = RuntimeServices::list_memories_read_only(&config, 1)
             .await
             .unwrap();
@@ -3679,27 +3721,40 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(std::fs::read(&config.memory.path).unwrap(), before);
+        assert_eq!(offline_memory_fixture_snapshot(root.path()), before);
+        let graph_path = config.workspace.memory_dir.join("graph-checkpoints.db");
+        for database in [&config.memory.path, &graph_path] {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let path = sqlite_sidecar_path(database, suffix);
+                std::fs::write(&path, b"unresolved sentinel").unwrap();
+                assert_offline_memory_rejection_is_read_only(
+                    &config,
+                    &format!(
+                        "read-only offline store unavailable while {} exists",
+                        path.display()
+                    ),
+                )
+                .await;
+                std::fs::remove_file(path).unwrap();
+            }
+        }
         for path in [
-            sqlite_sidecar_path(&config.memory.path, "-wal"),
             config.workspace.memory_dir.join(".claw-migration-pending"),
             config
                 .workspace
                 .memory_dir
                 .join("memory-backups/recovery-required-invalid.json"),
+            config
+                .workspace
+                .memory_dir
+                .join("backups/recovery-required-invalid.json"),
         ] {
             std::fs::write(&path, b"unresolved sentinel").unwrap();
-            assert!(
-                RuntimeServices::list_memories_read_only(&config, 100)
-                    .await
-                    .is_err()
-            );
-            assert!(
-                RuntimeServices::search_memories_read_only(&config, "", 0)
-                    .await
-                    .is_err()
-            );
-            assert_eq!(std::fs::read(&path).unwrap(), b"unresolved sentinel");
+            assert_offline_memory_rejection_is_read_only(
+                &config,
+                "storage recovery requires attention:",
+            )
+            .await;
             std::fs::remove_file(path).unwrap();
         }
         std::fs::write(&config.memory.path, b"not a database").unwrap();
@@ -3712,6 +3767,216 @@ mod tests {
             std::fs::read(&config.memory.path).unwrap(),
             b"not a database"
         );
+    }
+
+    #[tokio::test]
+    async fn offline_memory_reader_holds_both_lifecycle_locks_and_rejects_either_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let config = isolated_config(root.path());
+        let services = RuntimeServices::start(&config, RuntimeProfile::EmbeddedAgent)
+            .await
+            .unwrap();
+        services.shutdown().await.unwrap();
+        drop(services);
+        let graph_path = config.workspace.memory_dir.join("graph-checkpoints.db");
+        let locks = [&config.memory.path, &graph_path]
+            .map(|path| FileLock::for_database(path, LockKind::Lifecycle).unwrap());
+        let before = offline_memory_fixture_snapshot(root.path());
+        for lock in &locks {
+            let owner = lock.shared().await.unwrap();
+            for error in [
+                RuntimeServices::list_memories_read_only(&config, 100)
+                    .await
+                    .unwrap_err(),
+                RuntimeServices::search_memories_read_only(&config, "", 0)
+                    .await
+                    .unwrap_err(),
+            ] {
+                assert!(matches!(
+                    error,
+                    RuntimeServiceError::Memory(claw_api::ClawError::Busy { scope, .. })
+                        if scope == "offline_memory"
+                ));
+            }
+            drop(owner);
+            assert_eq!(offline_memory_fixture_snapshot(root.path()), before);
+        }
+
+        let mut reader = offline_memory_reader(&config).await.unwrap();
+        assert_eq!(reader.count().await.unwrap(), 0);
+        for lock in &locks {
+            assert!(matches!(
+                lock.shared().await,
+                Err(claw_api::ClawError::Busy { scope, .. }) if scope == "database_lock"
+            ));
+        }
+        reader.close().await.unwrap();
+        for lock in &locks {
+            drop(lock.try_exclusive_existing().await.unwrap().unwrap());
+        }
+        assert_eq!(offline_memory_fixture_snapshot(root.path()), before);
+    }
+
+    #[tokio::test]
+    async fn offline_memory_projection_rejects_graph_schema_and_memory_layout_without_writes() {
+        use sqlx::Connection;
+
+        let root = tempfile::tempdir().unwrap();
+        let config = isolated_config(root.path());
+        let services = RuntimeServices::start(&config, RuntimeProfile::EmbeddedAgent)
+            .await
+            .unwrap();
+        services.shutdown().await.unwrap();
+        drop(services);
+        let graph_path = config.workspace.memory_dir.join("graph-checkpoints.db");
+        let graph_before = std::fs::read(&graph_path).unwrap();
+        let memory_before = std::fs::read(&config.memory.path).unwrap();
+        for (path, mutation, expected) in [
+            (
+                &graph_path,
+                "DROP TABLE checkpoints",
+                "offline graph schema:",
+            ),
+            (
+                &config.memory.path,
+                "UPDATE runtime_storage_layout SET graph_database = 'another workspace' WHERE id=1",
+                "offline memory layout is missing or bound to another workspace",
+            ),
+            (
+                &config.memory.path,
+                "DROP TABLE runtime_storage_layout",
+                "offline memory layout is missing or bound to another workspace",
+            ),
+        ] {
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete);
+            let mut connection = sqlx::SqliteConnection::connect_with(&options)
+                .await
+                .unwrap();
+            sqlx::query(mutation)
+                .execute(&mut connection)
+                .await
+                .unwrap();
+            connection.close().await.unwrap();
+            assert_offline_memory_rejection_is_read_only(&config, expected).await;
+            std::fs::write(&graph_path, &graph_before).unwrap();
+            std::fs::write(&config.memory.path, &memory_before).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_memory_cancelled_reader_keeps_both_locks_until_sqlite_worker_closes() {
+        use sqlx::Connection;
+
+        struct Closed {
+            guards: Option<(File, File, File, File)>,
+            closed: std::sync::mpsc::Sender<()>,
+        }
+        impl Drop for Closed {
+            fn drop(&mut self) {
+                drop(self.guards.take());
+                let _ = self.closed.send(());
+            }
+        }
+        struct ReleaseWorker(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseWorker {
+            fn drop(&mut self) {
+                if let Some(release) = self.0.take() {
+                    let _ = release.send(());
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let memory_path = root.path().join("memory.sqlite3");
+        let graph_path = root.path().join("graph-checkpoints.db");
+        for (path, schema) in [
+            (
+                &memory_path,
+                "CREATE VIEW memories AS SELECT 1 WHERE 'a' COLLATE __claw_test_offline_block < 'b'",
+            ),
+            (&graph_path, "CREATE TABLE checkpoints (trace_id TEXT)"),
+        ] {
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .collation("__claw_test_offline_block", str::cmp);
+            let mut connection = sqlx::SqliteConnection::connect_with(&options)
+                .await
+                .unwrap();
+            sqlx::query(schema).execute(&mut connection).await.unwrap();
+            connection.close().await.unwrap();
+        }
+        let locks = [&memory_path, &graph_path]
+            .map(|path| FileLock::for_database(path, LockKind::Lifecycle).unwrap());
+        for lock in &locks {
+            drop(lock.shared().await.unwrap());
+        }
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let guard = Arc::new(Closed {
+            guards: Some((
+                locks[0].try_exclusive_existing().await.unwrap().unwrap(),
+                locks[1].try_exclusive_existing().await.unwrap().unwrap(),
+                offline_database_file(&memory_path).unwrap(),
+                offline_database_file(&graph_path).unwrap(),
+            )),
+            closed: closed_tx,
+        });
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release = ReleaseWorker(Some(release_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let entered = std::sync::atomic::AtomicBool::new(false);
+        let options = claw_memory::sqlite::with_sqlite_lifetime_guard(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&memory_path)
+                .read_only(true)
+                .immutable(true),
+            "__claw_offline_reader_lifetime",
+            guard,
+        )
+        .collation("__claw_test_offline_block", move |left, right| {
+            if !entered.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let _ = entered_tx.send(());
+                if let Ok(receiver) = release_rx.lock() {
+                    let _ = receiver.recv_timeout(std::time::Duration::from_secs(20));
+                }
+            }
+            left.cmp(right)
+        });
+        let connection = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        drop(options);
+        let before = offline_memory_fixture_snapshot(root.path());
+        let mut reader = claw_memory::sqlite::OfflineMemoryReader::from_connection(connection);
+        let task = tokio::spawn(async move { reader.count().await });
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        for lock in &locks {
+            assert!(matches!(
+                lock.shared().await,
+                Err(claw_api::ClawError::Busy { scope, .. }) if scope == "database_lock"
+            ));
+        }
+        drop(release);
+        tokio::task::spawn_blocking(move || {
+            closed_rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        for lock in &locks {
+            drop(lock.try_exclusive_existing().await.unwrap().unwrap());
+        }
+        assert_eq!(offline_memory_fixture_snapshot(root.path()), before);
     }
 
     #[tokio::test]

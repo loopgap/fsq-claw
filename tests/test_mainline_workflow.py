@@ -400,6 +400,12 @@ class WorkflowTests(unittest.TestCase):
         result = workflow.failure_summary(rows, batches, ['one_case'])
         self.assertEqual(dict(requiredFailRows=20, failedBatchCount=1, failedTestEvents=1), result)
 
+    def test_failure_batch_uses_one_normalized_log_across_aliases(self):
+        batches = [dict(index=0, command=['cargo', 'test'], log='run\\output.log'),
+                   dict(index=None, command=['cargo', 'test', '--lib'], log='run/output.log')]
+        result = workflow.failure_summary([], batches, ['same_case'])
+        self.assertEqual(1, result['failedBatchCount'])
+
     def collect_workspace(self, root, config, destination, state='Fail'):
         result = self.collect(root, config, destination, state='Pass')
         source = '.sisyphus/evidence/task-r1/workspace-result.json'
@@ -486,6 +492,32 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual('UNVERIFIED', result['certification'])
         self.assertIn('定向复现并定位：graph::tests::preserves_original_run',
             workflow.read(self.board_path)['activeBatch']['nextSequence'])
+
+    def test_direct_cargo_failure_counts_sources_instead_of_repeated_commands(self):
+        for shared_log in (False, True):
+            with self.subTest(shared_log=shared_log):
+                progress = self.collect_workspace_failure(self.root, {}, self.evidence / 'fixture.json')
+                execution = dict(progress['rows'][2]['execution'])
+                if not shared_log:
+                    log = self.evidence / 'second.stdout'
+                    log.write_bytes((self.root / execution['stdout']).read_bytes())
+                    proof = dict(execution['directCargoProof']['testEvidence'],
+                        logPath=workflow.relative(self.root, log), logSha256=workflow.file_hash(log))
+                    report = self.evidence / 'second-test-evidence.json'
+                    report.write_bytes(workflow.encoded(proof))
+                    execution.update(stdout=workflow.relative(self.root, log), directCargoProof=dict(
+                        report=workflow.relative(self.root, report), reportSha256=workflow.file_hash(report),
+                        testEvidence=proof))
+                    progress['verifiedNewEvidenceSha256'].update(
+                        (workflow.relative(self.root, path), workflow.file_hash(path)) for path in (report, log))
+                progress['rows'].append(dict(name='second-cargo-gate', required=True, status='Fail',
+                    execution=execution))
+                progress['counts']['requiredRows']['Fail'] += 1
+                result = self.publish(lambda *_: progress)
+                expected = 1 if shared_log else 2
+                self.assertEqual(expected, result['failedBatchCount'])
+                self.assertEqual(expected, result['failedTestEvents'])
+                self.assertEqual(['graph::tests::preserves_original_run'], result['failedTests'])
 
     def test_workspace_compilation_failure_keeps_fail_without_inventing_a_test(self):
         progress = self.collect_workspace_failure(self.root, {}, self.evidence / 'fixture.json',
