@@ -16,7 +16,7 @@ COPY --from=rust /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificat
 RUN printf 'deb https://mirrors.aliyun.com/debian bullseye main\n' > /etc/apt/sources.list \
  && printf 'Acquire::Retries "2"; Acquire::http::Timeout "20"; Acquire::https::Timeout "20"; Acquire::http::Pipeline-Depth "0";\n' > /etc/apt/apt.conf.d/80-fsq-downloads \
  && apt-get update \
- && apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends \
+ && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
       gcc libc6-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils \
  && dpkg-query -W > /sdk-packages.txt \
  && rm -rf /var/lib/apt/lists/*
@@ -31,7 +31,7 @@ COPY --from=rust /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificat
 RUN sed -i 's|http://deb.debian.org|https://mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
  && printf 'Acquire::Retries "2"; Acquire::http::Timeout "20"; Acquire::https::Timeout "20"; Acquire::http::Pipeline-Depth "0";\n' > /etc/apt/apt.conf.d/80-fsq-downloads \
  && apt-get update \
- && apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends \
+ && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
       ca-certificates gcc g++ libc6-dev make pkg-config binutils file python3 \
       patch wget xz-utils git qemu-user libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
       libayatana-appindicator3-dev librsvg2-dev patchelf \
