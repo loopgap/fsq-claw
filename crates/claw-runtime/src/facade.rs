@@ -15146,8 +15146,8 @@ mod configured_model_tests {
     {
         use claw_api::storage_budget::{StorageClass, StorageDemand, commit_storage_reservation};
 
-        // This follows test_facade's assembly, but initializes only after the
-        // real files are published, so no timer can race fixture construction.
+        // Construct the facade only after publishing the fixture: construction
+        // starts the periodic worker, so its timer must share the test's origin.
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_path_buf();
         let mut config = Config::default();
@@ -15180,7 +15180,6 @@ mod configured_model_tests {
             )
             .unwrap(),
         );
-        let facade = RuntimeFacade::new(controller, services.clone());
         let protected = "ffffffffffffffffffffffffffffffff";
         services
             .session_manager()
@@ -15231,8 +15230,9 @@ mod configured_model_tests {
                 .await
                 .unwrap()
         );
-        assert_eq!(facade.maintenance_status().attempts, 0);
         let started = std::time::Instant::now();
+        let facade = RuntimeFacade::new(controller, services.clone());
+        assert_eq!(facade.maintenance_status().attempts, 0);
         facade.initialize().await.unwrap();
 
         for tick in 1_u64..=2 {
