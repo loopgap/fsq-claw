@@ -400,6 +400,60 @@ class WorkflowTests(unittest.TestCase):
         result = workflow.failure_summary(rows, batches, ['one_case'])
         self.assertEqual(dict(requiredFailRows=20, failedBatchCount=1, failedTestEvents=1), result)
 
+    def collect_workspace(self, root, config, destination, state='Fail'):
+        result = self.collect(root, config, destination, state='Pass')
+        source = '.sisyphus/evidence/task-r1/workspace-result.json'
+        stopped = dict(status='Fail', evidence=source.replace('/', '\\'), exitCode=137,
+            failureClass='ExecutionInfrastructureStopped', stopReason='StoppedByBudgetObservation')
+        execution = stopped if state == 'Fail' else dict(status=state, evidence=source, exitCode=0,
+            failureClass=None, stopReason=None)
+        result['rows'].append(dict(name='test-workspace', required=True, status=state,
+            execution=execution, previousAttempts=[stopped]))
+        result['rows'].extend(dict(name=f'workspace-contract-{index}', required=True, status=state,
+            execution=dict(status=state, sourceGate='test-workspace', sourceExecution=source,
+                evidence=source.replace('-result', '-test-evidence')))
+            for index in range(8))
+        result['counts']['requiredRows'] = {status: sum(row['status'] == status for row in result['rows'])
+            for status in ('Pass', 'Fail', 'NotRun')}
+        destination.write_bytes(workflow.encoded(result))
+        return result
+
+    def test_workspace_stop_groups_nine_fail_rows_as_one_execution(self):
+        result = self.publish(self.collect_workspace)
+        self.assertEqual(9, result['required']['Fail'])
+        self.assertEqual(0, result['failedBatchCount'])
+        self.assertEqual([], result['failedTests'])
+        self.assertEqual(1, result['infrastructureStopCount'])
+        stopped = result['infrastructureStops'][0]
+        self.assertEqual('test-workspace', stopped['gate'])
+        self.assertEqual('StoppedByBudgetObservation', stopped['stopReason'])
+        self.assertEqual(137, stopped['exitCode'])
+        self.assertEqual('.sisyphus/evidence/task-r1/workspace-result.json', stopped['evidence'])
+        self.assertEqual(['test-workspace'] + [f'workspace-contract-{index}' for index in range(8)],
+            stopped['requiredRows'])
+        active = workflow.read(self.board_path)['activeBatch']
+        self.assertIn('基础设施停止执行 1 个', active['validationSummary'])
+        self.assertIn('先处理基础设施停止：test-workspace', active['nextSequence'])
+        self.assertIn(stopped['evidence'], active['nextSequence'])
+        self.assertIn(stopped['stopReason'], self.current.read_text(encoding='utf-8'))
+
+    def test_non_stopped_failure_still_precedes_unrun_work(self):
+        result = self.publish()
+        self.assertEqual(0, result['infrastructureStopCount'])
+        self.assertEqual([], result['infrastructureStops'])
+        active = workflow.read(self.board_path)['activeBatch']
+        self.assertIn('先定位原 required 失败：runtime-all-contracts', active['nextSequence'])
+
+    def test_workspace_success_drops_historical_infrastructure_stop(self):
+        self.publish(self.collect_workspace)
+        result = self.publish(lambda *args: self.collect_workspace(*args, state='Pass'))
+        self.assertEqual(0, result['required']['Fail'])
+        self.assertEqual(0, result['infrastructureStopCount'])
+        self.assertEqual([], result['infrastructureStops'])
+        active = workflow.read(self.board_path)['activeBatch']
+        self.assertNotIn('基础设施停止', active['nextSequence'])
+        self.assertNotIn('StoppedByBudgetObservation', self.current.read_text(encoding='utf-8'))
+
     def test_manual_board_edit_marks_generated_view_stale(self):
         self.publish()
         board = workflow.read(self.board_path)

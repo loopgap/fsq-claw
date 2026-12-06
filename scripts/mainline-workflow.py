@@ -231,6 +231,20 @@ def collect(root, config, destination):
 def summarize(root, progress):
     rows = progress['rows']
     failures = [row['name'] for row in rows if row['required'] and row['status'] == 'Fail']
+    stopped = {}
+    for row in rows:
+        execution = row.get('execution') or {}
+        if (row['status'] == 'Fail' and execution.get('failureClass') == 'ExecutionInfrastructureStopped'
+                and execution.get('stopReason') and execution.get('evidence')):
+            source = execution['evidence'].replace('\\', '/')
+            stopped[source] = dict(gate=row['name'], evidence=source, stopReason=execution['stopReason'],
+                exitCode=execution.get('exitCode'), requiredRows=[])
+    for row in rows:
+        execution = row.get('execution') or {}
+        source = (execution.get('sourceExecution') or execution.get('evidence') or '').replace('\\', '/')
+        if row['required'] and row['status'] == 'Fail' and source in stopped:
+            stopped[source]['requiredRows'].append(row['name'])
+    infrastructure_stops = [item for item in stopped.values() if item['requiredRows']]
     pending = list(progress.get('unfinishedReceipts', []))
     runtime = next((row for row in rows if row['name'] == 'runtime-all-contracts'), {})
     execution = runtime.get('execution') or {}
@@ -264,6 +278,7 @@ def summarize(root, progress):
     rollup = failure_summary(rows, failed_batches, failed_tests)
     return dict(required=progress['counts']['requiredRows'], **rollup,
         failedRows=failures, failedBatches=failed_batches, failedTests=unique_failed_tests,
+        infrastructureStops=infrastructure_stops, infrastructureStopCount=len(infrastructure_stops),
         notRun=[row['name'] for row in rows if row['required'] and row['status'] == 'NotRun'],
         pending=pending, runtimeStatus=runtime.get('status', 'NotRun'), rawExecutions=raw_executions,
         wrapperExecutions=parsed_executions, evidenceWarnings=warnings, certification='UNVERIFIED')
@@ -437,16 +452,28 @@ def sync(root, board_path, work, evidence_dir=None, baseline=None, collector=col
         text += '原 runtime-all：' + summary['runtimeStatus'] + '。'
         if summary['requiredFailRows'] or summary['failedBatchCount']:
             text += (f"{summary['requiredFailRows']} 个 required 行标记 Fail；"
-                     f"实际失败 Cargo 批次 {summary['failedBatchCount']} 个、失败测试事件 {summary['failedTestEvents']} 个。")
+                     f"原 runtime wrapper 中失败 Cargo 批次 {summary['failedBatchCount']} 个、失败测试事件 {summary['failedTestEvents']} 个。")
+        if summary['infrastructureStops']:
+            text += f"基础设施停止执行 {summary['infrastructureStopCount']} 个：" + '；'.join(
+                f"{item['gate']}（{item['stopReason']}，关联 {len(item['requiredRows'])} 个 required 行；证据 {item['evidence']}）"
+                for item in summary['infrastructureStops']) + '。'
         if summary['failedTests']:
             text += '失败用例：' + '；'.join(summary['failedTests']) + '。'
         if summary['evidenceWarnings']:
             text += '测试执行摘要与section证据有差异，原始判定保留；详见自动化状态。'
         text += '各执行范围和输入可能重叠，不能累计为唯一测试总数或完整门禁通过；整体 UNVERIFIED。'
         active['validationSummary'] = text
-        if summary['failedTests']:
+        if summary['infrastructureStops']:
+            stopped = summary['infrastructureStops'][0]
+            active['nextSequence'] = (f"先处理基础设施停止：{stopped['gate']}（{stopped['stopReason']}；证据：{stopped['evidence']}）；"
+                '解除停止条件并核实执行前提后，再以新唯一前缀运行原门；关联 required Fail 保留。'
+                '单 Cargo、原缓存预算与门禁不变；整体 UNVERIFIED。')
+        elif summary['failedTests']:
             active['nextSequence'] = ('定向复现并定位：' + summary['failedTests'][0] +
                 '；根因确认后只运行受影响范围，再推进未运行的原 required。单 Cargo、原缓存预算与门禁不变；整体 UNVERIFIED。')
+        elif summary['failedRows']:
+            active['nextSequence'] = ('先定位原 required 失败：' + summary['failedRows'][0] +
+                '；读取其绑定回执并确认根因后，只运行受影响范围。单 Cargo、原缓存预算与门禁不变；整体 UNVERIFIED。')
         else:
             active['nextSequence'] = ('按原 required 清单从最小尚未运行范围继续；复用输入和源码哈希匹配的既有回执。'
                 '单 Cargo、原缓存预算与门禁不变；D14/WaitingInput、原生/设备资格仍独立。')
@@ -603,6 +630,8 @@ def status(root, board_path):
         revision=board['revision'], required=summary['required'], failedTests=summary['failedTests'],
         requiredFailRows=summary['requiredFailRows'], failedBatchCount=summary['failedBatchCount'],
         failedTestEvents=summary['failedTestEvents'],
+        infrastructureStops=summary.get('infrastructureStops', []),
+        infrastructureStopCount=summary.get('infrastructureStopCount', 0),
         notRun=summary['notRun'], pending=summary['pending'], evidenceWarnings=summary['evidenceWarnings'],
         viewMismatches=mismatches, proofDrift=proof_drift, pendingPublication=pending_publication,
         certification='UNVERIFIED', **heads, **source_state)
