@@ -185,11 +185,13 @@ scripts/
 
 `scripts/mainline-workflow.py` 是主线批次的收口入口，复用原登记命令、required 解析器和现有 JSON 看板。执行交给版本控制内的 `mainline-run.py`，不执行 `.tmp` 中的驱动代码。每个批次使用唯一执行前缀；进程结束并取得后验收据后，入口生成哈希绑定的 required 快照，更新共享 board，并由同一快照渲染 Markdown 视图和 `CURRENT.md`。相同收据与输入不会增加 revision。`status` 只读取并显示失败项、未运行项、未终态收据及视图/证据漂移；`sync` 只归并终态，不会启动 Cargo。
 
-默认入口依赖当前本地登记的 board、baseline 和运行计划，这些证据位于被忽略的 `.sisyphus/evidence`，新 checkout 不自带它们。`status` 返回 `currentHead`、`baselineHead`、`headMatches`、`canSync` 和 `syncBlockedReason`；`canSync` 只说明 HEAD 条件匹配，不代表门禁已通过。提交改变 HEAD 后，旧批次继续保留原 HEAD 与原结果；`needsSync` 仅表示历史视图或收据漂移，不会把旧证据认证为新提交。`run` 与 `sync` 会先收尾已有哈希绑定的发布事务，再在新执行或采集前拒绝 HEAD 错配。继续验收时显式调用 `register`，不能改写旧 baseline SHA 或自动继承旧 Pass。
+默认入口依赖当前本地登记的 board、baseline 和运行计划，这些证据位于被忽略的 `.sisyphus/evidence`，新 checkout 不自带它们。`status` 返回 `currentHead`、`baselineHead`、`headMatches`、`canSync` 和 `syncBlockedReason`；新 baseline 还返回 `sourceMatches`、`sourceDrift` 和 `registrationRequired`，区分 HEAD、Git 状态、index 及文件新增、删除、内容变化。`canSync` 表示登记输入允许归并，不代表门禁已通过。输入漂移需要重新登记，不能用 `sync` 修复；ignored evidence 的增加不改变源码快照。提交改变 HEAD 后，旧批次继续保留原 HEAD 与原结果；`needsSync` 仅表示历史视图或收据漂移，不会把旧证据认证为新提交。`run` 与 `sync` 会先收尾已有哈希绑定的发布事务，再在新执行或采集前拒绝 HEAD 错配。继续验收时显式调用 `register`，不能改写旧 baseline SHA 或自动继承旧 Pass。
 
 `register` 要求 `.sisyphus/evidence/` 下尚不存在的唯一直接子目录，以及原运行计划和缓存退役收据的路径。它固定使用 `.sisyphus/evidence/required-gates-20261204/required-coverage.json` 作为登记规格种子，验证整个质量登记脚本和原 runtime 登记函数的完整 AST 文本兼容；登记发生实质变化时拒绝迁移。新 baseline 保存当前 HEAD、完整 Git/source 快照、锁文件摘要、环境路径及 SHA-256 和旧 board 历史引用。所有门均从 `NotRun` 开始，执行记录为空，不复用旧批次的 Pass、Fail 或尝试记录。已有 dirty 内容可以登记作诊断输入，但整体保持 `UNVERIFIED`；后续 `run` 和 `sync` 拒绝登记快照之后的源码、索引或锁文件漂移。
 
 新批次的 `board.md` 位于其 evidence 目录，canonical board 与 `CURRENT.md` 继续原位发布，生成视图不会反过来改变源码快照。登记先保存只写一次的 snapshot、baseline 和旧 board，再通过原有可恢复事务发布进度、视图与 CURRENT，最后写 board。发布前失败保留旧发布状态和新目录供追溯，重试需新唯一目录；存在 pending 发布时先恢复该事务。环境计划只作为执行配置引用，runner 保留原缓存、预算、资源和镜像约束，并把 `/evidence` 挂载指向新目录；历史环境引用本身不是新产品测试证据。
+
+新 baseline 的 spec 附加挂载只允许仓库内既有的 `.tmp`、evidence、GUI 的 node_modules、dist 和 src-tauri/gen 五个精确输出路径，附加环境只允许一次 `HOME=/tmp`。执行前拒绝源码覆盖挂载、重复项和其他环境覆盖；归并时用同一构造函数重建完整容器 argv，并核对 spec 摘要、登记计划与 owner，不能只检查命令末尾。合法输出挂载不构成 GUI 构建或原生运行证据。
 
 ```powershell
 # 只读查看登记状态
@@ -219,7 +221,11 @@ uv --cache-dir .tmp/uv-workflow-probe run --no-project --offline --no-python-dow
 
 直接执行 Cargo 测试时，runner 在进程边界合并 stdout/stderr，并自动委托 `mainline-test-evidence.ps1` 生成绑定外层收据、日志和源码的测试证据。workspace 的八条恢复/安全归属读取原 `quality-check.ps1` 登记表并使用共享分段解析器；父测试失败不会因个别段通过而变绿。证据生成失败单独报告，不自动重跑产品测试。缓存采样复用独立的只读测量容器，避免被测容器自然退出时终止采样；真实测量失败仍终止本次验收。
 
-缓存空间不足时，先确认没有消费者，再用 `verification-cache-artifacts.py --control <登记控制根> --native <登记原生缓存根> --plan <精确计划>` 保全已通过的测试 ELF。计划逐项绑定路径、字节数、SHA-256、mode 和纳秒 mtime，且限制临时压缩包上限。压缩包与控制根共同计入原 8 GiB 预算；独立读回、恢复映射持久化及源文件复核通过后才移除生成文件。该入口不选择目标，也不处理源码、库文件、链接或用户运行数据；恢复时按映射拒绝覆盖后续新文件。
+缓存空间不足时，先确认没有消费者，按 Cargo 的 profile/target 目录核对占用及后续使用范围。保留即将复用的 debug 测试产物；已结束任务的生成中间缓存可用 Cargo 官方 `clean --profile <name> --dry-run --verbose` 预览，显式 target 另加 `--target <triple>`。先将实际列出的路径与单一规范化 profile 目录、文件身份及恢复方式绑定，再去掉 `--dry-run` 清理同一范围；不得使用无参数 clean、扩大预算或新建 target 规避限制。最终二进制、归档和失败数据库必须先核对各自证据与恢复用途，不能因目录名称直接清除。保留离线 registry、锁文件和当前 profile；其他 profile 之后需要时由固定工具链重新生成，不能承诺零成本恢复。Cargo 可能更新 target 根的 `.rustc_info.json`，复核时应单独记录该工具元数据变化，不将它误报为源码变化或忽略其他范围外差异。
+
+只有缺口确实来自已完成的测试 ELF 时，才使用现有 `verification-cache-artifacts.py --control <登记控制根> --native <登记原生缓存根> --plan <精确计划>` 保全。计划逐项绑定路径、字节数、SHA-256、mode 和纳秒 mtime，且限制临时压缩包上限。压缩包与控制根共同计入原 8 GiB 预算；独立读回、恢复映射持久化及源文件复核通过后才移除生成文件。该入口不选择目标，也不处理源码、库文件、链接或用户运行数据；恢复时按映射拒绝覆盖后续新文件。
+
+Python 使用标准库 `unittest`、`subprocess`、`hashlib` 和现有工作流锁处理快测、进程退出与文件证据；同次只读观察可以复用，产品命令前后的完整快照必须独立取得。Rust 的依赖新鲜度和重编译由 Cargo 决定，JSON `compiler-artifact`/`fresh` 只作构建观测，不替代测试执行证明或授权缓存清理。CI 继续复用现有 Actions 的 job 依赖、平台矩阵、缓存和 artifact，不再添加调度器、常驻清理服务或第二套门禁清单。Cargo 选项以固定工具链随附的 `cargo help clean`、`cargo help test` 和官方手册为准；引入额外工具前，先证明现有工具不能解决实际阻塞。
 
 发布前固定 board 和两个视图的原哈希，采集期间出现人工修改就拒绝覆盖。暂存事务先写快照与视图、最后写 board；中断后仅在目标仍为原值或候选新值时恢复。`status` 会发现未收口事务，下一次 `sync` 恢复。它不提供跨文件原子读取；程序读取以 board 提交点及其绑定哈希为准，视图不一致时先同步。
 

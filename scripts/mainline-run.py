@@ -143,6 +143,38 @@ def stop_owned(docker, name, owner, immediate=False):
     return receipt
 
 
+def execution_argv(root, out, prefix, plan, spec, owner, new_baseline=False):
+    """Build the exact process argv, restricting unbound overlays for new batches."""
+    mounts, environment = spec.get('extraMounts', []), spec.get('extraEnvironment', [])
+    if new_baseline:
+        allowed_mounts = {'type=bind,src=' + (root / source).as_posix() + ',dst=' + destination
+            for source, destination in (
+                ('.tmp', '/repo/.tmp'),
+                ('.sisyphus/evidence', '/repo/.sisyphus/evidence'),
+                ('.tmp/container-gui/node_modules', '/repo/crates/claw-gui/node_modules'),
+                ('.tmp/container-gui/dist', '/repo/crates/claw-gui/dist'),
+                ('.tmp/container-gui/gen', '/repo/crates/claw-gui/src-tauri/gen'))}
+        if (not isinstance(mounts, list) or any(mount not in allowed_mounts for mount in mounts)
+                or len(mounts) != len(set(mounts))):
+            raise ValueError('Extra mounts must be unique registered output overlays')
+        if environment not in ([], ['HOME=/tmp']):
+            raise ValueError('Extra environment permits only one HOME=/tmp setting')
+    argv = list(plan['minimal']['argv'])
+    if new_baseline:
+        for index, value in enumerate(argv):
+            if value.startswith('type=bind,src=') and value.endswith(',dst=/evidence'):
+                argv[index] = 'type=bind,src=' + out.as_posix() + ',dst=/evidence'
+    argv[argv.index('--') + 1:] = spec['command']
+    argv[argv.index('--name') + 1] = 'fsq-claw-' + prefix + '-r10'
+    extra = ['--label', OWNER_LABEL + '=' + owner]
+    for mount in mounts:
+        extra.extend(['--mount', mount])
+    for setting in environment:
+        extra.extend(['-e', setting])
+    argv[argv.index(IMAGE):argv.index(IMAGE)] = extra
+    return argv
+
+
 def prepare(root, board_path, prefix):
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,100}', prefix):
         raise ValueError('A safe, unique receipt prefix is required')
@@ -187,20 +219,9 @@ def prepare(root, board_path, prefix):
         '-source-before.json', '-source-after.json', '-test-evidence.json', '-proof-failure.json')
     if any((out / (prefix + suffix)).exists() for suffix in suffixes):
         raise ValueError('Receipt prefix already has an execution attempt')
-    argv = list(plan['minimal']['argv'])
-    if coverage.get('kind') == 'mainline-baseline':
-        for index, value in enumerate(argv):
-            if value.startswith('type=bind,src=') and value.endswith(',dst=/evidence'):
-                argv[index] = 'type=bind,src=' + out.as_posix() + ',dst=/evidence'
-    argv[argv.index('--') + 1:] = spec['command']
-    argv[argv.index('--name') + 1] = 'fsq-claw-' + prefix + '-r10'
     owner = uuid.uuid4().hex
-    extra = ['--label', OWNER_LABEL + '=' + owner]
-    for mount in spec.get('extraMounts', []):
-        extra.extend(['--mount', mount])
-    for setting in spec.get('extraEnvironment', []):
-        extra.extend(['-e', setting])
-    argv[argv.index(IMAGE):argv.index(IMAGE)] = extra
+    argv = execution_argv(root, out, prefix, plan, spec, owner,
+        new_baseline=coverage.get('kind') == 'mainline-baseline')
     return out, spec_path, spec, argv, owner
 
 

@@ -87,6 +87,14 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse((self.out / (self.prefix + '-contract.json')).exists())
 
     def register_new_baseline(self):
+        self.spec['extraMounts'] = ['type=bind,src=' + (self.root / source).as_posix() + ',dst=' + destination
+            for source, destination in (
+                ('.tmp', '/repo/.tmp'),
+                ('.sisyphus/evidence', '/repo/.sisyphus/evidence'),
+                ('.tmp/container-gui/node_modules', '/repo/crates/claw-gui/node_modules'),
+                ('.tmp/container-gui/dist', '/repo/crates/claw-gui/dist'),
+                ('.tmp/container-gui/gen', '/repo/crates/claw-gui/src-tauri/gen'))]
+        self.write_spec()
         snapshot_path = self.out / 'source-snapshot.json'
         runner.save(snapshot_path, self.snapshot)
         history = self.out / 'history-board.json'
@@ -135,6 +143,43 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.snapshot, self.receipt('-source-after.json'))
         self.assertEqual(runner.sha(self.coverage), self.receipt('-contract.json')['baselineCoverageSha256'])
         self.assertEqual(old_plan, (environment / 'rust-plan.json').read_bytes())
+        for mount in self.spec['extraMounts']:
+            self.assertIn(mount, prepared)
+        self.assertIn('HOME=/tmp', prepared)
+
+    def test_new_baseline_rejects_source_cache_and_foreign_mount_overrides(self):
+        self.register_new_baseline()
+        invalid = ['type=bind,src=foreign,dst=' + destination
+                   for destination in ('/repo', '/repo/crates', '/repo/scripts', '/cargo', '/target')]
+        invalid.extend([self.spec['extraMounts'][0] + ',readonly',
+                        self.spec['extraMounts'][0].replace(self.root.as_posix(), '/foreign')])
+        for mount in invalid:
+            with self.subTest(mount=mount):
+                self.spec['extraMounts'] = [mount]
+                self.write_spec()
+                with self.assertRaisesRegex(ValueError, 'unique registered output overlays'):
+                    self.execute()
+                self.assertFalse((self.out / (self.prefix + '-source-before.json')).exists())
+
+    def test_new_baseline_rejects_environment_overrides_and_duplicate_overlays(self):
+        self.register_new_baseline()
+        original_mounts = list(self.spec['extraMounts'])
+        cases = [('extraMounts', [original_mounts[0], original_mounts[0]])]
+        cases.extend(('extraEnvironment', environment) for environment in (
+            ['HOME=/tmp', 'HOME=/tmp'], ['HOME=/other'], ['RUSTFLAGS=--cfg changed'],
+            ['RUSTC_WRAPPER=/tmp/wrapper'], ['CARGO_HOME=/other'], ['CARGO_TARGET_DIR=/other'],
+            ['PATH=/tmp'], ['LD_PRELOAD=/tmp/library.so']))
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                self.spec.update(extraMounts=original_mounts, extraEnvironment=['HOME=/tmp'])
+                self.spec[field] = value
+                self.write_spec()
+                with mock.patch.object(runner, 'baseline', return_value=self.snapshot), \
+                        mock.patch.object(runner.subprocess, 'Popen') as start:
+                    with self.assertRaisesRegex(ValueError, 'Extra mounts|Extra environment'):
+                        runner.run(self.root, self.board_path, self.prefix)
+                start.assert_not_called()
+                self.assertFalse((self.out / (self.prefix + '-source-before.json')).exists())
 
     def test_new_baseline_rejects_reference_and_source_drift_before_attempt(self):
         coverage = self.register_new_baseline()

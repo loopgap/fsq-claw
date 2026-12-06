@@ -20,6 +20,7 @@ class RequiredProgressTests(unittest.TestCase):
         # Importing helpers must never parse CLI arguments or invoke mapper main.
         with patch.object(argparse.ArgumentParser, 'parse_args', side_effect=AssertionError('main invoked')):
             cls.helpers = runpy.run_path(str(UPDATER), run_name='required_progress_fixture')
+            cls.runner = runpy.run_path(str(UPDATER.with_name('mainline-run.py')), run_name='runner_fixture')
 
     @staticmethod
     def successful_receipt():
@@ -679,7 +680,13 @@ class RequiredProgressTests(unittest.TestCase):
                                  'scripts/quality-check.ps1': 'quality-sha',
                                  'scripts/quality-contracts.psm1': 'module-sha'})
         source = write('snapshot.json', snapshot)
-        refs = {name: dict(path=str(write(name + '.json', {})), sha256=self.helpers['sha'](root / (name + '.json')))
+        plan = dict(minimal=dict(argv=['docker', 'run', '--rm', '--name', 'old-name',
+            '--network', 'none', '--cpus', '2', '--memory', '4g', '--read-only',
+            '--mount', 'type=bind,src=registered-source,dst=/repo,readonly',
+            '--mount', 'type=bind,src=old-evidence,dst=/evidence', self.runner['IMAGE'],
+            'python', '-B', '/repo/scripts/verification-cache.py', 'run', '--', 'cargo', 'check']))
+        refs = {name: dict(path=str(write(name + '.json', plan if name == 'plan' else {})),
+                           sha256=self.helpers['sha'](root / (name + '.json')))
                 for name in ('plan', 'retirement')}
         history = write('history.json', dict(head='historical-head', rows=[dict(status='Pass')]))
         history_ref = dict(path=str(history), sha256=self.helpers['sha'](history))
@@ -747,6 +754,66 @@ class RequiredProgressTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 self.helpers['source_snapshot_matches'](dict(snapshot, head='other'))
 
+    def test_new_execution_contract_binds_entire_argv_spec_and_plan(self):
+        root = self.helpers['ROOT']
+        with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
+            directory = Path(name)
+            _, _, refs, _, _, _ = self.baseline_inputs(directory)
+            baseline = dict(executionEnvironment=refs)
+            prefix, owner = 'new-check', 'current-owner'
+            command = ['cargo', 'check', '--locked', '--workspace']
+            spec_path = directory / (prefix + '.spec.json')
+            spec = dict(command=command, registration=dict(name='check-workspace', command=command),
+                        extraEnvironment=['HOME=/tmp'])
+            def write_spec(value):
+                spec_path.write_text(json.dumps(value), encoding='utf-8')
+            write_spec(spec)
+            plan_path = Path(refs['plan']['path'])
+            plan = self.helpers['load'](plan_path)
+            contract = dict(registration=spec['registration'], specSha256=self.helpers['sha'](spec_path),
+                containerOwner=owner, argv=self.runner['execution_argv'](
+                    root, directory, prefix, plan, spec, owner, new_baseline=True))
+            bound = {}
+            def bind(path, expected):
+                observed = self.helpers['sha'](path)
+                self.assertEqual(observed, expected, 'spec SHA differs')
+                bound[path] = observed
+            with patch.dict(self.helpers['execution_matches_baseline'].__globals__, {'OUT': directory}):
+                check = self.helpers['execution_matches_baseline']
+                check(contract, baseline, prefix, bind)
+                self.assertIn(spec_path, bound)
+                for option, value in (('--network', 'host'), ('--cpus', '8'), ('--memory', '8g'),
+                                      ('--name', 'another-container'), ('--mount',
+                                       'type=bind,src=other-source,dst=/repo,readonly')):
+                    with self.subTest(option=option):
+                        changed = copy.deepcopy(contract)
+                        changed['argv'][changed['argv'].index(option) + 1] = value
+                        self.assertEqual(changed['argv'][-len(command):], command)
+                        with self.assertRaisesRegex(AssertionError, 'container argv differs'):
+                            check(changed, baseline, prefix, bind)
+                changed = copy.deepcopy(contract)
+                changed['containerOwner'] = 'another-owner'
+                with self.assertRaisesRegex(AssertionError, 'container argv differs'):
+                    check(changed, baseline, prefix, bind)
+                changed = copy.deepcopy(contract)
+                changed['specSha256'] = 'other-spec'
+                with self.assertRaisesRegex(AssertionError, 'spec SHA differs'):
+                    check(changed, baseline, prefix, bind)
+                write_spec(dict(spec, extraEnvironment=['RUSTFLAGS=--cfg changed']))
+                with self.assertRaisesRegex(AssertionError, 'spec SHA differs'):
+                    check(contract, baseline, prefix, bind)
+                for field, value in (('extraEnvironment', ['RUSTFLAGS=--cfg changed']),
+                                     ('extraMounts', ['type=bind,src=other-source,dst=/repo'])):
+                    with self.subTest(field=field):
+                        write_spec(dict(spec, **{field: value}))
+                        changed = dict(contract, specSha256=self.helpers['sha'](spec_path))
+                        with self.assertRaisesRegex(ValueError, 'Extra mounts|Extra environment'):
+                            check(changed, baseline, prefix, bind)
+                write_spec(spec)
+                plan_path.write_text('{}', encoding='utf-8')
+                with self.assertRaisesRegex(AssertionError, 'bound input changed'):
+                    check(contract, baseline, prefix, bind)
+
     def test_registry_compatibility_rejects_quality_or_seed_module_drift(self):
         seed = dict(head='seed-head', registryExtraction=dict(sourceSha256={
             'scripts/quality-check.ps1': 'quality-sha', 'scripts/quality-contracts.psm1': 'seed-module'}))
@@ -804,8 +871,14 @@ class RequiredProgressTests(unittest.TestCase):
                     return path
                 before = write('-source-before.json', snapshot)
                 write('-source-after.json', snapshot)
-                contract = dict(registration=dict(command=command), argv=['container', *command],
-                                sourceBeforeSha256=self.helpers['sha'](before), baselineCoverageSha256=baseline_sha)
+                spec = dict(command=command, registration=dict(name=target['name'], command=command),
+                            extraEnvironment=['HOME=/tmp'])
+                spec_path = write('.spec.json', spec)
+                contract = dict(registration=spec['registration'], containerOwner='current-owner',
+                    specSha256=self.helpers['sha'](spec_path), argv=self.runner['execution_argv'](
+                        root, directory, prefix, self.helpers['load'](Path(refs['plan']['path'])), spec,
+                        'current-owner', new_baseline=True),
+                    sourceBeforeSha256=self.helpers['sha'](before), baselineCoverageSha256=baseline_sha)
                 write('-contract.json', contract)
                 for stream in ('stdout', 'stderr'):
                     (directory / (prefix + '.' + stream)).write_bytes(b'')

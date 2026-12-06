@@ -178,6 +178,21 @@ def receipt_matches_baseline(contract, before, after, snapshot, baseline_sha):
     assert before == snapshot and after == snapshot, 'receipt source differs from registered batch snapshot'
 
 
+def execution_matches_baseline(contract, baseline, prefix, bind):
+    """Bind the spec and reconstruct all container inputs from the registered plan."""
+    import runpy
+    spec_path = OUT / (prefix + '.spec.json')
+    bind(spec_path, contract['specSha256'])
+    spec = load(spec_path)
+    assert spec['registration'] == contract['registration'], 'receipt registration differs from spec'
+    assert spec['command'] == contract['registration']['command'], 'receipt command differs from spec'
+    plan_path = bound_reference(baseline['executionEnvironment']['plan'])
+    runner = runpy.run_path(str(ROOT / 'scripts/mainline-run.py'), run_name='execution_contract_reader')
+    expected = runner['execution_argv'](ROOT, OUT, prefix, load(plan_path), spec,
+        contract['containerOwner'], new_baseline=True)
+    assert contract['argv'] == expected, 'receipt container argv differs from registered execution inputs'
+
+
 def discover_runtime_report(attempts, pending_contracts, override=None):
     """Use only the latest terminal outer's hash-bound publication, never an old run."""
     for path in pending_contracts:
@@ -510,6 +525,7 @@ def collect_progress(args):
         stable = receipt['sourceStable'] is True and before == after and before['head'] == original['head']
         if new_baseline:
             receipt_matches_baseline(contract, before, after, snapshot, BASE_SHA)
+            execution_matches_baseline(contract, original, prefix, bind)
         state = outcome(receipt, stable)
         named_proof = cargo_proof = None
         if name != 'runtime-all-contracts' and by_name[name].get('registeredRequiresTestExecution'):

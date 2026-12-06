@@ -135,11 +135,11 @@ def current_head(root):
     return subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
 
 
-def head_state(root, board, config, require_match=False):
+def head_state(root, board, config, require_match=False, current=None):
     baseline_head = read(checked_path(root, config['baseline']))['head']
     if baseline_head != board['head']:
         raise ValueError('Board HEAD differs from the bound baseline HEAD')
-    current = current_head(root)
+    current = current_head(root) if current is None else current
     matches = current == baseline_head
     reason = None if matches else (
         f'Historical batch HEAD {baseline_head} differs from current HEAD {current}; '
@@ -150,7 +150,7 @@ def head_state(root, board, config, require_match=False):
                 canSync=matches, syncBlockedReason=reason)
 
 
-def receipt_inventory(root, config):
+def receipt_inventory(root, config, source_hashes=None):
     directory = checked_path(root, config['evidenceDir'])
     patterns = ('*-result.json', '*.process.json', '*-contract.json', '*-test-evidence.json',
                 '*-proof-failure.json', '*-source-*.json')
@@ -179,7 +179,12 @@ def receipt_inventory(root, config):
         dependencies.update(review.get('sourceSha256', {}))
         dependencies.update(item['path'] for item in review.get('evidenceInputs', []))
     files.update(checked_path(root, name) for name in dependencies)
-    return {relative(root, path): file_hash(checked_path(root, path)) for path in sorted(files)}
+    inventory = {}
+    for path in sorted(files):
+        path = checked_path(root, path)
+        name = relative(root, path)
+        inventory[name] = source_hashes[name] if source_hashes is not None and name in source_hashes else file_hash(path)
+    return inventory
 
 
 def failure_summary(rows, failed_batches, failed_tests):
@@ -405,13 +410,14 @@ def sync(root, board_path, work, evidence_dir=None, baseline=None, collector=col
                 raise ValueError(f'Mapper evidence hash changed: {name}')
         if receipt_inventory(root, config) != inventory:
             raise ValueError('Receipt inputs changed during collection')
-        if (previous.get('fingerprint') == fingerprint and previous.get('inventory') == inventory
-                and previous.get('proofFiles') == proof_files
-                and not status(root, board_path).get('needsSync')):
+        unchanged = (previous.get('fingerprint') == fingerprint and previous.get('inventory') == inventory
+                     and previous.get('proofFiles') == proof_files)
+        previous_status = status(root, board_path) if unchanged else None
+        if previous_status is not None and not previous_status['needsSync']:
             owner.update(terminal=True, files={p.name: file_hash(p) for p in stage.iterdir() if p.name != 'owner.json'})
             atomic_write(stage / 'owner.json', encoded(owner))
             clean_stages(root, work, apply=True)
-            result = status(root, board_path)
+            result = previous_status
             result.update(changed=False, revision=board['revision'])
             return result
         snapshot = checked_path(root, Path(config['evidenceDir']) / 'progress' / (fingerprint + '.json'))
@@ -551,29 +557,55 @@ def register(root, board_path, work, evidence_dir, plan, retirement, collector=c
 def status(root, board_path):
     board = read(board_path)
     workflow = board['activeBatch'].get('workflow', {})
-    heads = head_state(root, board, configuration(root, board_path, board))
+    config = configuration(root, board_path, board)
+    coverage = read(checked_path(root, config['baseline']))
+    source_state, source_hashes, observed_head = {}, None, None
+    if coverage.get('kind') == 'mainline-baseline':
+        registered = read(checked_path(root, coverage['sourceSnapshot']['path']))
+        runner = runpy.run_path(str(root / 'scripts/mainline-run.py'))
+        observed = runner['baseline'](root)
+        source_hashes, observed_head = observed['sources'], observed['head']
+        drift = {field: dict(registered=registered[field], current=observed[field])
+                 for field in ('head', 'status', 'indexEntriesSha256') if registered[field] != observed[field]}
+        expected = registered['sources']
+        if expected != source_hashes:
+            drift['sources'] = dict(added=sorted(source_hashes.keys() - expected.keys()),
+                removed=sorted(expected.keys() - source_hashes.keys()),
+                changed={name: dict(registered=expected[name], current=source_hashes[name])
+                         for name in sorted(expected.keys() & source_hashes.keys())
+                         if expected[name] != source_hashes[name]})
+        source_state = dict(sourceMatches=not drift, sourceDrift=drift, registrationRequired=bool(drift))
+    heads = head_state(root, board, config, current=observed_head)
+    if source_state.get('registrationRequired'):
+        heads.update(canSync=False, syncBlockedReason='Registered source snapshot differs from current inputs; '
+            're-register the current inputs before run/sync; sync cannot update the bound baseline')
     pending_publication = checked_path(root, '.tmp/mainline-workflow/pending.json').exists()
     if not workflow:
         return dict(needsSync=True, pendingPublication=pending_publication,
-                    certification='UNVERIFIED', reason='No automated publication', **heads)
+                    certification='UNVERIFIED', reason='No automated publication', **heads, **source_state)
     config = workflow['config']
     rendered = render(root, board, board_path, config)
     mismatches = [name for name, field in (('view', 'viewSha256'), ('current', 'currentSha256'))
         if file_hash(checked_path(root, config[name])) != workflow[field]
         or digest(rendered[0 if name == 'view' else 1]) != workflow[field]]
     summary = workflow['summary']
-    proof_drift = [name for name, expected in workflow.get('proofFiles', {}).items()
-                   if file_hash(checked_path(root, name)) != expected]
+    proof_drift = []
+    for name, expected in workflow.get('proofFiles', {}).items():
+        path = checked_path(root, name)
+        actual = source_hashes[name] if source_hashes is not None and name in source_hashes else file_hash(path)
+        if actual != expected:
+            proof_drift.append(name)
     snapshot = checked_path(root, board['activeBatch']['requiredCoverage'])
     if not snapshot.is_file() or snapshot.stem != file_hash(snapshot):
         mismatches.append('requiredCoverage')
-    return dict(needsSync=receipt_inventory(root, config) != workflow['inventory'] or bool(mismatches) or bool(proof_drift) or pending_publication,
+    return dict(needsSync=receipt_inventory(root, config, source_hashes) != workflow['inventory']
+        or bool(mismatches) or bool(proof_drift) or pending_publication,
         revision=board['revision'], required=summary['required'], failedTests=summary['failedTests'],
         requiredFailRows=summary['requiredFailRows'], failedBatchCount=summary['failedBatchCount'],
         failedTestEvents=summary['failedTestEvents'],
         notRun=summary['notRun'], pending=summary['pending'], evidenceWarnings=summary['evidenceWarnings'],
         viewMismatches=mismatches, proofDrift=proof_drift, pendingPublication=pending_publication,
-        certification='UNVERIFIED', **heads)
+        certification='UNVERIFIED', **heads, **source_state)
 
 
 def main(argv=None):

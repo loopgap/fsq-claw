@@ -301,6 +301,88 @@ class WorkflowTests(unittest.TestCase):
             self.register()
         self.assertEqual(b'operator change\n', self.board_path.read_bytes())
 
+    def test_status_reports_new_untracked_source_and_requires_registration(self):
+        self.registration_fixture()
+        self.register()
+        before = {path: path.read_bytes() for path in (self.board_path, self.current, self.new_evidence / 'board.md')}
+        path = self.root / 'new-source.py'
+        path.write_text('value = 1\n', encoding='utf-8')
+        state = workflow.status(self.root, self.board_path)
+        self.assertTrue(state['headMatches'])
+        self.assertFalse(state['sourceMatches'])
+        self.assertFalse(state['canSync'])
+        self.assertTrue(state['registrationRequired'])
+        self.assertIn('re-register', state['syncBlockedReason'])
+        self.assertEqual(['new-source.py'], state['sourceDrift']['sources']['added'])
+        self.assertIn('status', state['sourceDrift'])
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+        path.unlink()
+        restored = workflow.status(self.root, self.board_path)
+        self.assertTrue(restored['sourceMatches'])
+        self.assertTrue(restored['canSync'])
+        self.assertFalse(restored['registrationRequired'])
+
+    def test_status_reports_index_only_change_with_identical_sources(self):
+        self.registration_fixture()
+        self.register()
+        before = self.registration_runner.baseline(self.root)
+        subprocess.run(['git', '-C', str(self.root), 'add', 'scripts/quality-contracts.psm1'], check=True)
+        after = self.registration_runner.baseline(self.root)
+        self.assertEqual(before['head'], after['head'])
+        self.assertEqual(before['sources'], after['sources'])
+        self.assertNotEqual(before['indexEntriesSha256'], after['indexEntriesSha256'])
+        state = workflow.status(self.root, self.board_path)
+        self.assertFalse(state['sourceMatches'])
+        self.assertFalse(state['canSync'])
+        self.assertTrue(state['registrationRequired'])
+        self.assertEqual(dict(registered=before['indexEntriesSha256'], current=after['indexEntriesSha256']),
+                         state['sourceDrift']['indexEntriesSha256'])
+        self.assertNotIn('sources', state['sourceDrift'])
+        self.assertIn('sync cannot update', state['syncBlockedReason'])
+
+    def test_status_reports_source_hash_change_and_head_from_one_observation(self):
+        self.registration_fixture()
+        self.register()
+        name = 'scripts/quality-contracts.psm1'
+        before = self.registration_runner.baseline(self.root)
+        (self.root / name).write_text('# later source\n', encoding='utf-8')
+        state = workflow.status(self.root, self.board_path)
+        self.assertFalse(state['sourceMatches'])
+        self.assertFalse(state['canSync'])
+        self.assertEqual(before['sources'][name], state['sourceDrift']['sources']['changed'][name]['registered'])
+        self.assertEqual(workflow.file_hash(self.root / name), state['sourceDrift']['sources']['changed'][name]['current'])
+        self.assertTrue(state['needsSync'])
+        subprocess.run(['git', '-C', str(self.root), 'commit', '--allow-empty', '-qm', 'new head'], check=True)
+        state = workflow.status(self.root, self.board_path)
+        self.assertFalse(state['headMatches'])
+        self.assertEqual(before['head'], state['sourceDrift']['head']['registered'])
+        self.assertEqual(state['currentHead'], state['sourceDrift']['head']['current'])
+
+    def test_status_reuses_single_snapshot_and_ignored_evidence_does_not_drift(self):
+        self.registration_fixture()
+        self.register()
+        (self.new_evidence / 'audit.md').write_text('# ignored evidence\n', encoding='utf-8')
+        original = self.registration_runner.baseline
+        observed = mock.Mock(side_effect=original)
+        self.current_head.reset_mock()
+        with mock.patch.object(workflow.runpy, 'run_path', return_value=dict(baseline=observed)), \
+                mock.patch.object(workflow, 'file_hash', wraps=workflow.file_hash) as hashed:
+            state = workflow.status(self.root, self.board_path)
+        observed.assert_called_once_with(self.root)
+        self.current_head.assert_not_called()
+        self.assertTrue(state['sourceMatches'])
+        self.assertEqual({}, state['sourceDrift'])
+        self.assertFalse(state['registrationRequired'])
+        self.assertTrue(state['canSync'])
+        self.assertFalse(state['needsSync'])
+        source_names = set(original(self.root)['sources'])
+        hashed_sources = {workflow.relative(self.root, call.args[0]) for call in hashed.call_args_list
+                          if workflow.relative(self.root, call.args[0]) in source_names}
+        self.assertEqual(set(), hashed_sources)
+        with mock.patch.object(workflow, 'status', wraps=workflow.status) as inspect:
+            self.assertFalse(self.publish(self.collect_registered)['changed'])
+        inspect.assert_called_once_with(self.root, self.board_path)
+
     def test_mapper_failure_keeps_published_files_untouched(self):
         self.publish()
         before = {path: path.read_bytes() for path in (self.board_path, self.view, self.current)}
