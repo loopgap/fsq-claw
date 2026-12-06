@@ -23,7 +23,7 @@
 | 记忆 | 现有 SQLite/FTS5、MemoryRouter 和 ECC；字面查询、候选过滤、来源及预算修复已接通 | 不把词面召回当中文语义检索；事件摘要、时间/设备精确查询及跨会话效果仍开放 |
 | GUI 与治理 | GUI 使用后端事件/快照投影，错误、附件、ACK、导航和诊断已有分项验证；核心和 Tauri 已注册模型/profile 应用方法 | 前端只审批提案；实际应用至 `Applied` 持久化的失败窗口尚未收口，原生窗口证据未收齐 |
 
-上下文诊断提交为 `39f957a`；[本批证据](../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/context-budget-closure-20261127.json)绑定精确源码、锁文件、两平台原回归和日志摘要。查询先读活跃预算，再读持久记录，不重建 prompt 或刷新时钟；旧记录缺值保持未知。公开 HTTP 契约目前没有 run-diagnostics endpoint。
+上下文诊断提交为 `39f957a`；原引用的历史验收 JSON 当前缺失，不能作为当前候选的源码、锁文件、两平台回归或日志摘要证据。查询先读活跃预算，再读持久记录，不重建 prompt 或刷新时钟；旧记录缺值保持未知。公开 HTTP 契约目前没有 run-diagnostics endpoint。
 
 GUI 分项改动保存在 `8ef03d0`，取消和相机夹具校准保存在 `f9b6ee6`。这些提交及更早局部成功不构成当前完整验收。
 
