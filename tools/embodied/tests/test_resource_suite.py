@@ -851,27 +851,35 @@ class AsyncDriverTests(unittest.IsolatedAsyncioTestCase):
     async def test_open_loop_does_not_wait_for_previous_completion(self):
         active = 0
         maximum = 0
-        arrivals = []
+        all_arrived = asyncio.Event()
 
         async def stub(_client, request_id, scheduled, _deadline, ledger):
             nonlocal active, maximum
-            arrivals.append(time.monotonic())
-            ledger.dispatch(request_id, arrivals[-1])
-            ledger.sent(request_id, arrivals[-1])
+            arrived = time.monotonic()
+            ledger.dispatch(request_id, arrived)
+            ledger.sent(request_id, arrived)
             ledger.admission(request_id, "accepted", request_id)
             active += 1
             maximum = max(maximum, active)
-            await asyncio.sleep(.06)
-            active -= 1
-            ledger.terminal(request_id, "completed", time.monotonic())
+            if active == 4:
+                all_arrived.set()
+            try:
+                await all_arrived.wait()
+            finally:
+                active -= 1
+            completed = time.monotonic()
+            ledger.terminal(request_id, "completed", completed)
             return {"accepted": True, "request_id": request_id,
-                    "latency_seconds": .06, "schedule_lag_seconds": arrivals[-1] - scheduled}
+                    "latency_seconds": completed - arrived,
+                    "schedule_lag_seconds": arrived - scheduled}
 
         with patch.object(suite, "one_request", side_effect=stub):
-            results, elapsed, _ledger = await suite.open_loop(None, 4, .01, lambda _event: None)
+            results, elapsed, _ledger = await asyncio.wait_for(
+                suite.open_loop(None, 4, .01, lambda _event: None), timeout=10,
+            )
         self.assertEqual(len(results), 4)
-        self.assertGreater(maximum, 1)
-        self.assertLess(arrivals[-1] - arrivals[0], .06)
+        self.assertEqual(maximum, 4)
+        self.assertEqual(active, 0)
         self.assertGreaterEqual(elapsed, .04)
 
     async def test_failure_keeps_first_error_and_stops_new_arrivals(self):
