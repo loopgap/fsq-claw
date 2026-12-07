@@ -21,6 +21,8 @@ class RequiredProgressTests(unittest.TestCase):
         with patch.object(argparse.ArgumentParser, 'parse_args', side_effect=AssertionError('main invoked')):
             cls.helpers = runpy.run_path(str(UPDATER), run_name='required_progress_fixture')
             cls.runner = runpy.run_path(str(UPDATER.with_name('mainline-run.py')), run_name='runner_fixture')
+            cls.workflow = runpy.run_path(str(UPDATER.with_name('mainline-workflow.py')),
+                                          run_name='mainline_workflow_fixture')
 
     @staticmethod
     def successful_receipt():
@@ -673,7 +675,7 @@ class RequiredProgressTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(value), encoding='utf-8')
             return path
-        seed = self.helpers['load'](self.helpers['ROOT'] / '.sisyphus/evidence/required-gates-20261204/required-coverage.json')
+        seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
         seed_path = write('seed.json', seed)
         snapshot = dict(head='current-head', status='## branch\n M user.rs\n', indexEntriesSha256='index-sha',
                         sources={'Cargo.lock': 'cargo-lock', 'crates/claw-gui/package-lock.json': 'gui-lock',

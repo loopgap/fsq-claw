@@ -22,7 +22,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BOARD = '.sisyphus/evidence/mainline-20261130-session/space-management-r3/board.json'
-BASELINE_SEED = '.sisyphus/evidence/required-gates-20261204/required-coverage.json'
+BASELINE_SEED = '.sisyphus/evidence/required-gates-20261207-v2/required-coverage.json'
 OWNER = 'scripts/mainline-workflow.py:v1'
 EXECUTION_ROWS = frozenset({
     '完整 required 门与跨平台资格',

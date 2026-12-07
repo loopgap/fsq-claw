@@ -21,6 +21,9 @@
 # (baseline-20261107) is version-controlled with the closeout.
 /.sisyphus/evidence/*
 !/.sisyphus/evidence/baseline-20261107/
+!/.sisyphus/evidence/required-gates-20261207-v2/
+/.sisyphus/evidence/required-gates-20261207-v2/*
+!/.sisyphus/evidence/required-gates-20261207-v2/required-coverage.json
 /.sisyphus/drafts/
 /.sisyphus/notepads/
 /.sisyphus/plans/

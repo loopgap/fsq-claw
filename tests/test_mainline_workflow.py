@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -16,6 +17,13 @@ SPEC.loader.exec_module(workflow)
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_frozen_seed_path_matches_progress_hash_pin(self):
+        mapper = runpy.run_path(str(ROOT / 'scripts/mainline-required-progress.py'),
+                                run_name='required_progress_seed_contract')
+        seed_path = ROOT / workflow.BASELINE_SEED
+        self.assertTrue(seed_path.is_file())
+        self.assertEqual(mapper['FROZEN_BASE_SHA'], workflow.file_hash(seed_path))
+
     def setUp(self):
         self.head_probe = mock.patch.object(workflow, 'current_head', return_value='test-head')
         self.current_head = self.head_probe.start()

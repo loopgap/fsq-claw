@@ -13,7 +13,7 @@ from collections import Counter
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = None
-FROZEN_BASE_SHA = '546f2972e37f0a0d2f9ee2c968e683d762d7b47a5dc3ffed50e4f221d14fab8f'
+FROZEN_BASE_SHA = 'e3e69d2dffc0c1029a190a5893b491355a408480ef91f60005956b8113e90dfd'
 PARSER_REPLAY_SHA = '4da19cd1877d3558e480cfa97f980fba615c4e21b90e351ae549409bdeecb269'
 BASELINE_KIND = 'mainline-baseline'
 REGISTRATION_FIELDS = ('name', 'stage', 'category', 'required', 'registeredCommand',
