@@ -157,6 +157,7 @@ def receipt_inventory(root, config, source_hashes=None):
     files = {path for pattern in patterns for path in directory.glob(pattern)}
     dependencies = {config['baseline'], 'Cargo.lock', 'crates/claw-gui/package-lock.json',
         'scripts/quality-check.ps1', 'scripts/quality-contracts.psm1', 'scripts/check-test-execution.ps1',
+        'scripts/runtime-contracts.json',
         'scripts/mainline-required-progress.py', 'scripts/mainline-workflow.py', 'scripts/mainline-run.py',
         'scripts/mainline-test-evidence.ps1', 'scripts/verification-cache-artifacts.py',
         'tests/quality_runtime_contracts.ps1', 'tests/test_mainline_required_progress.py',

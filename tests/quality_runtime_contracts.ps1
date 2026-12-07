@@ -8,6 +8,48 @@ try {
     $wrapper = Join-Path $repoRoot 'scripts/check-test-execution.ps1'
     Import-Module (Join-Path $repoRoot 'scripts/quality-contracts.psm1') -Force
     $contracts = @(Get-RuntimeContractDefinitions)
+    $manifest = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts/runtime-contracts.json') -Raw | ConvertFrom-Json -AsHashtable
+    $windowsContracts = @(Get-RuntimeContractDefinitions -Platform windows)
+    $nonWindowsContracts = @(Get-RuntimeContractDefinitions -Platform nonWindows)
+    $manifestPlatform = if ($IsWindows) { 'windows' } else { 'nonWindows' }
+    $manifestCurrentContracts = @($manifest.contracts | Where-Object {
+        -not $_.ContainsKey('platforms') -or $_.platforms -contains $manifestPlatform
+    })
+    if ($manifest.schemaVersion -ne 1 -or $contracts.Count -ne $manifestCurrentContracts.Count -or
+        @($contracts.Name | Sort-Object -Unique).Count -ne $contracts.Count -or
+        @($windowsContracts | Where-Object { $_.Name -in @('http-payload-contract','model-socket-admission-contract','headless-inspection-contract') }).Count -or
+        @($nonWindowsContracts | Where-Object { $_.Name -in @('http-payload-contract','model-socket-admission-contract','headless-inspection-contract') }).Count -ne 3) {
+        throw 'The shared runtime contract manifest must be valid and preserve platform-specific entries'
+    }
+    $windowsTool = @($windowsContracts | Where-Object Name -eq 'direct-tool-request-contract')[0]
+    $nonWindowsTool = @($nonWindowsContracts | Where-Object Name -eq 'direct-tool-request-contract')[0]
+    $windowsCli = @($windowsContracts | Where-Object Name -eq 'explicit-skill-cli-contract')[0]
+    $nonWindowsCli = @($nonWindowsContracts | Where-Object Name -eq 'explicit-skill-cli-contract')[0]
+    if ($windowsTool.RequiredTests -contains 'stop_admission_exhaustion_does_not_release_live_worker' -or
+        $nonWindowsTool.RequiredTests -notcontains 'stop_admission_exhaustion_does_not_release_live_worker' -or
+        @($nonWindowsCli.RequiredTests | Where-Object { $windowsCli.RequiredTests -notcontains $_ }).Count -ne 2) {
+        throw 'Unix-only runtime tests must remain scoped to their supported platform'
+    }
+    $nonWindowsModelSocket = @($nonWindowsContracts | Where-Object Name -eq 'model-socket-admission-contract')[0]
+    $nonWindowsCliBatch = @(Get-RuntimeContractBatches -Contracts @($nonWindowsModelSocket, $nonWindowsCli))
+    if ($nonWindowsCliBatch.Count -ne 1 -or $nonWindowsCliBatch[0].Sections.Count -ne 2 -or
+        @($nonWindowsCliBatch[0].Command | Where-Object { $_ -eq '--bin' }).Count -ne 1 -or
+        @($nonWindowsCliBatch[0].Command | Where-Object { $_ -eq '--test' }).Count -ne 1 -or
+        $nonWindowsCliBatch[0].Command -contains '--exact') {
+        throw 'Non-Windows model socket and CLI contracts must share one batch with separate evidence sections'
+    }
+    $fixtureModule = Join-Path $fixtureRoot 'quality-contract-fixture.psm1'
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/quality-contracts.psm1') -Destination $fixtureModule
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/runtime-contracts.json') -Destination (Join-Path $fixtureRoot 'runtime-contracts.json')
+    $invalidManifest = Get-Content -LiteralPath (Join-Path $fixtureRoot 'runtime-contracts.json') -Raw | ConvertFrom-Json -AsHashtable
+    $invalidManifest.schemaVersion = 99
+    $invalidManifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $fixtureRoot 'runtime-contracts.json') -Encoding utf8
+    Import-Module $fixtureModule -Force
+    $invalidManifestRejected = $false
+    try { $null = Get-RuntimeContractDefinitions } catch { $invalidManifestRejected = $true }
+    Remove-Module quality-contract-fixture -ErrorAction SilentlyContinue
+    Import-Module (Join-Path $repoRoot 'scripts/quality-contracts.psm1') -Force
+    if (-not $invalidManifestRejected) { throw 'Unsupported runtime contract manifests must fail closed' }
     $settlement = @($contracts | Where-Object Name -eq 'budget-work-settlement-contract')
     $settlementCases = @('budget::tests::work_settlement_waits_for_all_owners_and_wakes_every_waiter','budget::tests::work_settlement_survives_an_abandoned_wait_and_a_new_work_generation','budget::tests::work_settlement_handles_release_before_subscription_without_new_admission','budget::tests::context_budget_roundtrip_keeps_original_counters_and_deadline','budget::tests::context_budget_rejects_invalid_and_overflowing_metadata')
     if ($settlement.Count -ne 1 -or $settlement[0].Package -ne 'claw-api' -or $settlement[0].Command -notcontains '--lib' -or
