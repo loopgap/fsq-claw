@@ -42,21 +42,12 @@ Assert-Counts Vitest @("$([char]27)[32mTests$([char]27)[39m 2 passed (2)") 2 2
 Assert-Counts Cargo @("Ran 3 tests in 0.010s", "OK", "Tests 2 passed (2)") 0 0
 Assert-Counts Unittest @("running 3 tests", "test result: ok. 3 passed; 0 failed;") 0 0
 
-# Read the registrations through PowerShell's parser; do not run the quality script.
+# Check the shared registration without running the quality script.
+$catalog = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts/quality-gates.json') -Raw | ConvertFrom-Json -AsHashtable
 foreach ($registration in @(@{ Name="python-embodied-test"; Format="Unittest" }, @{ Name="gui-test"; Format="Vitest" })) {
-    $command = $ast.Find({ param($node)
-        $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq "New-Step" -and
-        $node.CommandElements[1] -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
-        $node.CommandElements[1].Value -eq $registration.Name
-    }, $true)
-    if ($null -eq $command) { throw "Missing test gate: $($registration.Name)" }
-    foreach ($parameter in @(@{ Name="RequireTestExecution"; Value=$true }, @{ Name="TestFramework"; Value=$registration.Format })) {
-        $element = @($command.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq $parameter.Name })
-        if ($element.Count -ne 1) { throw "$($registration.Name) must set $($parameter.Name)" }
-        $index = [Array]::IndexOf([object[]]$command.CommandElements, $element[0])
-        if ($command.CommandElements[$index + 1].SafeGetValue() -ne $parameter.Value) {
-            throw "$($registration.Name) has the wrong $($parameter.Name)"
-        }
+    $entries = @($catalog.steps | Where-Object { $_.ContainsKey('name') -and $_.name -ceq $registration.Name })
+    if ($entries.Count -ne 1 -or $entries[0].testFramework -cne $registration.Format) {
+        throw "Missing or incorrect test-evidence registration: $($registration.Name)"
     }
 }
 

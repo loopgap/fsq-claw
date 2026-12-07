@@ -223,31 +223,71 @@ try {
     . ([scriptblock]::Create($attributionDefinition.Extent.Text))
     function Format-Command { param([string[]]$Command) $Command -join ' ' }
     function Get-AttributionPostRepository { [pscustomobject]@{ Root=$repoRoot; Commit='fixture'; Dirty=$true } }
-    $workspaceAttributionDefinition = $qualityAst.Find({ param($node)
-        $node -is [Management.Automation.Language.AssignmentStatementAst] -and
-        $node.Left -is [Management.Automation.Language.VariableExpressionAst] -and
-        $node.Left.VariablePath.UserPath -ceq 'script:AttributionSources'
+    $uv = Get-Command uv -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $pythonVersion = if ($env:CI -eq 'true') { '3.15.2' } else { '3.15.0b1' }
+    $planContext = @{
+        platform = if ($IsWindows) { 'windows' } elseif ($IsLinux) { 'linux' } else { 'macos' }
+        npm = 'npm'
+        embodiedPython = $pythonVersion
+        windowsGnu = $false
+        advisoryFormat = $false
+        strictGitState = $false
+        inventoryUntrackedFileLimit = 25
+        inVerificationContainer = $false
+    } | ConvertTo-Json -Compress
+    $planJson = & $uv.Source run --no-project --offline --no-python-downloads --python $pythonVersion `
+        python -B (Join-Path $repoRoot 'scripts/quality-plan.py') --stage all --json --context-json $planContext
+    if ($LASTEXITCODE -ne 0) { throw 'Shared quality plan failed' }
+    $registeredPlan = $planJson | ConvertFrom-Json -AsHashtable
+
+    $qualityPlanFunction = $qualityAst.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-QualityPlan'
     }, $true)
-    if ($null -eq $workspaceAttributionDefinition) { throw 'Missing workspace test attribution definitions' }
-    $workspaceSources = & ([scriptblock]::Create($workspaceAttributionDefinition.Right.Extent.Text))
+    $qualityPlanSource = if ($null -eq $qualityPlanFunction) { '' } else { $qualityPlanFunction.Extent.Text }
+    if ($qualityPlanSource -match 'Get-Command\s+\$pythonName' -or
+        $qualityPlanSource -notmatch '\$uv\.Source\s+run\s+--no-project\s+--offline\s+--no-python-downloads') {
+        throw 'Quality planning must use the offline uv-managed Python entry'
+    }
+
+    # Prove that the exact uv invocation works with PATH containing no Python.
+    $oldPath = $env:PATH
+    $oldUvCache = $env:UV_CACHE_DIR
+    try {
+        $env:PATH = if ($IsWindows) { [Environment]::GetFolderPath([Environment+SpecialFolder]::System) } else { Join-Path $fixtureRoot 'empty-path' }
+        if (-not $IsWindows) { New-Item -ItemType Directory -Path $env:PATH | Out-Null }
+        if (Get-Command python,python3 -ErrorAction SilentlyContinue) { throw 'Python is unexpectedly visible on the isolated PATH' }
+        $env:UV_CACHE_DIR = Join-Path $fixtureRoot 'uv-cache'
+        $isolatedPlan = & $uv.Source run --no-project --offline --no-python-downloads --python $pythonVersion `
+            python -B (Join-Path $repoRoot 'scripts/quality-plan.py') --stage quick --json --context-json $planContext
+        if ($LASTEXITCODE -ne 0) { throw 'uv-managed plan failed with Python absent from PATH' }
+        $isolatedPlanData = $isolatedPlan | ConvertFrom-Json -AsHashtable
+        if (@($isolatedPlanData.selectedSteps | Where-Object Stage -eq 'quick').Count -ne 2) {
+            throw 'The isolated uv plan did not preserve the quick-stage gates'
+        }
+    }
+    finally {
+        $env:PATH = $oldPath
+        if ($null -eq $oldUvCache) { Remove-Item Env:UV_CACHE_DIR -ErrorAction SilentlyContinue }
+        else { $env:UV_CACHE_DIR = $oldUvCache }
+    }
     $ciChecks = @([regex]::Matches($workflow, '(?m)^\s+run: (./scripts/check-test-execution\.ps1 -Format Cargo .+)$'))
     $expectedChecks = @('graph-recovery-contract','state-backup-contract','runtime-services-recovery-contract','config-preimage-contract','file-preimage-contract','security-boundary-contract','sandbox-boundary-contract','audit-chain-contract')
     if ($ciChecks.Count -ne $expectedChecks.Count) { throw 'CI lost a recovery or security test entry' }
     for ($checkIndex = 0; $checkIndex -lt $expectedChecks.Count; $checkIndex++) {
         $entry = $expectedChecks[$checkIndex]
-        $localCommand = $qualityAst.Find({ param($node)
-            $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'New-Step' -and
-            $node.CommandElements[1] -is [Management.Automation.Language.StringConstantExpressionAst] -and
-            $node.CommandElements[1].Value -eq $entry
-        }, $true)
-        if ($null -eq $localCommand) { throw "Missing local entry '$entry'" }
+        $localEntries = @($registeredPlan.steps | Where-Object { $_.Name -ceq $entry })
+        if ($localEntries.Count -ne 1 -or -not $localEntries[0].Required -or
+            -not $localEntries[0].RequireTestExecution -or $localEntries[0].TestFramework -cne 'Cargo') {
+            throw "Expected one required Cargo test gate '$entry'"
+        }
+        $localEntry = $localEntries[0]
         $ciAst = [Management.Automation.Language.Parser]::ParseInput($ciChecks[$checkIndex].Groups[1].Value, [ref]$qualityTokens, [ref]$qualityErrors)
         if ($qualityErrors.Count) { throw "CI command does not parse for '$entry'" }
         $ciCommand = $ciAst.Find({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true)
         $commandParameter = @($ciCommand.CommandElements | Where-Object { $_ -is [Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'Command' })
         $commandIndex = [Array]::IndexOf([object[]]$ciCommand.CommandElements, $commandParameter[0])
         $ciArgs = @($ciCommand.CommandElements[$commandIndex + 1].SafeGetValue())
-        $localArgs = @($localCommand.CommandElements[4].SafeGetValue())
+        $localArgs = @($localEntry.Command)
         $testSelector = [Array]::IndexOf($localArgs, '--test')
         $packageSelector = [Array]::IndexOf($localArgs, '-p')
         $expectedKind = if ($testSelector -ge 0) { 'tests/' + $localArgs[$testSelector + 1] + '.rs' } else { 'unittests src/lib.rs' }
@@ -263,12 +303,15 @@ try {
         if (($ciArgs | ConvertTo-Json -Compress) -cne ($localArgs | ConvertTo-Json -Compress)) {
             throw "CI and local Cargo command or section proof differs for '$entry'"
         }
-        $workspaceSpec = $workspaceSources[$entry]
-        if ($null -eq $workspaceSpec -or $workspaceSpec.SourceGate -cne 'test-workspace') {
-            throw "Workspace attribution lost the original source for '$entry'"
-        }
         $filterIndex = if ($testSelector -ge 0) { $testSelector + 2 } else { [Array]::IndexOf($localArgs, '--lib') + 1 }
-        $testName = if ($filterIndex -lt $localArgs.Count) { $localArgs[$filterIndex] + '::workspace_case' } else { 'workspace_case' }
+        $expectedFilter = if ($filterIndex -lt $localArgs.Count) { $localArgs[$filterIndex] } else { $null }
+        $workspaceSpec = $registeredPlan.attributions[$entry]
+        if ($null -eq $workspaceSpec -or $workspaceSpec.SourceGate -cne 'test-workspace' -or
+            $workspaceSpec.SectionKind -cne $expectedKind -or $workspaceSpec.SectionBin -cne $expectedBin -or
+            $workspaceSpec.Filter -cne $expectedFilter -or $workspaceSpec.RequiredTests.Count -ne 0) {
+            throw "Workspace attribution drifted from the registered Cargo target for '$entry'"
+        }
+        $testName = if ($expectedFilter) { $expectedFilter + '::workspace_case' } else { 'workspace_case' }
         $workspaceLog = Join-Path $fixtureRoot 'workspace-attribution.log'
         [IO.File]::WriteAllLines($workspaceLog, @(
             "    Running $expectedKind (target/debug/deps/$expectedBin-0123)", 'running 1 test',
@@ -281,8 +324,7 @@ try {
         }
         $workspaceRows = [System.Collections.Generic.List[object]]::new()
         $workspaceRows.Add($workspaceSource)
-        $workspaceStep = [pscustomobject]@{Name=$entry;Stage='recovery';Category='Recovery';Required=$true;Command=$localArgs}
-        $workspaceResult = New-AttributionGateResult -Step $workspaceStep -Spec $workspaceSpec -Results $workspaceRows -RunId fixture
+        $workspaceResult = New-AttributionGateResult -Step $localEntry -Spec $workspaceSpec -Results $workspaceRows -RunId fixture
         if ($null -eq $workspaceResult -or $workspaceResult.Status -ne 'Pass' -or $workspaceResult.LogSha256 -cne $workspaceSource.LogSha256) {
             throw "Workspace attribution cannot reuse the exact Cargo target for '$entry'"
         }

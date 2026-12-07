@@ -287,7 +287,7 @@ class RunnerTests(unittest.TestCase):
 
     def make_proof_fixture(self, failed=False, missing=False):
         source_names = ('scripts/mainline-run.py', 'scripts/mainline-test-evidence.ps1',
-            'scripts/quality-contracts.psm1', 'scripts/quality-check.ps1')
+            'scripts/quality-contracts.psm1', 'scripts/quality-gates.json', 'scripts/quality-plan.py')
         for name in source_names:
             target = self.root / name
             target.parent.mkdir(exist_ok=True)
@@ -339,6 +339,9 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(6, proof['completeParentSummaries'])
         self.assertEqual('merged-at-process', proof['captureMode'])
         attribution = proof['workspaceAttribution']
+        self.assertEqual('scripts/quality-gates.json', attribution['registrySource'])
+        self.assertEqual(self.snapshot['sources']['scripts/quality-gates.json'], attribution['registrySha256'])
+        self.assertEqual(self.snapshot['sources']['scripts/quality-plan.py'], attribution['plannerSha256'])
         self.assertEqual(8, len(attribution['rows']))
         self.assertEqual(runner.sha(self.out / (self.prefix + '-result.json')), attribution['runIdentity'])
         self.assertEqual(proof['stdoutSha256'], attribution['logSha256'])
@@ -363,6 +366,22 @@ class RunnerTests(unittest.TestCase):
         parsed = self.run_original_parser()
         self.assertNotEqual(0, parsed.returncode)
         self.assertIn('input hash changed', parsed.stderr)
+
+    def test_workspace_helper_rejects_catalog_source_drift(self):
+        self.make_proof_fixture()
+        with (self.root / 'scripts/quality-gates.json').open('a', encoding='utf-8') as stream:
+            stream.write('\n')
+        parsed = self.run_original_parser()
+        self.assertNotEqual(0, parsed.returncode)
+        self.assertIn('Proof source changed: scripts/quality-gates.json', parsed.stderr)
+
+    def test_workspace_helper_rejects_planner_source_drift(self):
+        self.make_proof_fixture()
+        with (self.root / 'scripts/quality-plan.py').open('a', encoding='utf-8') as stream:
+            stream.write('\n')
+        parsed = self.run_original_parser()
+        self.assertNotEqual(0, parsed.returncode)
+        self.assertIn('Proof source changed: scripts/quality-plan.py', parsed.stderr)
 
     def test_zero_test_proof_is_retained_without_helper_failure(self):
         self.make_proof_fixture()

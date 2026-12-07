@@ -1,0 +1,793 @@
+{
+  "schemaVersion": 1,
+  "stages": {
+    "quick": {
+      "select": [
+        "quick"
+      ],
+      "description": "Fast runtime and TUI compile checks."
+    },
+    "core": {
+      "select": [
+        "quick",
+        "core"
+      ],
+      "description": "Quick checks plus core package tests."
+    },
+    "workspace": {
+      "select": [
+        "workspace"
+      ],
+      "description": "Whole-workspace check, strict clippy, Rust tests, and locked Python tests. Run the gateway tests on Linux for Unix socket coverage."
+    },
+    "recovery": {
+      "select": [
+        "recovery"
+      ],
+      "description": "Idempotency, uncertain-effect, checkpoint, backup, and configuration recovery contracts."
+    },
+    "security": {
+      "select": [
+        "security"
+      ],
+      "description": "Path, SSRF, policy, audit-chain, and sandbox boundary contracts."
+    },
+    "profiles": {
+      "select": [
+        "profiles"
+      ],
+      "description": "Minimal and linux-embedded profile checks."
+    },
+    "hardware": {
+      "select": [
+        "hardware"
+      ],
+      "description": "Simulated device, watchdog, lease, robot policy contracts, and deploy script contracts."
+    },
+    "gui": {
+      "select": [
+        "gui"
+      ],
+      "description": "Locked install, typecheck, lint, tests, build, and dependency audit."
+    },
+    "governance": {
+      "select": [
+        "governance"
+      ],
+      "description": "Repository governance and architecture boundary checks."
+    },
+    "hygiene": {
+      "select": [
+        "hygiene"
+      ],
+      "description": "Whitespace, inventory, formatting, and Rust dependency audit."
+    },
+    "all": {
+      "select": [
+        "workspace",
+        "recovery",
+        "security",
+        "profiles",
+        "hardware",
+        "gui",
+        "governance",
+        "hygiene"
+      ],
+      "description": "Every hard gate; the only stage eligible for VERIFIED status."
+    }
+  },
+  "steps": [
+    {
+      "name": "check-runtime",
+      "stage": "quick",
+      "category": "Software",
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "-p",
+        "claw-runtime",
+        "--all-targets"
+      ]
+    },
+    {
+      "name": "check-tui",
+      "stage": "quick",
+      "category": "Software",
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "-p",
+        "claw-tui",
+        "--all-targets"
+      ]
+    },
+    {
+      "name": "test-runtime",
+      "stage": "core",
+      "category": "Software",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw-runtime"
+      ],
+      "testFramework": "Cargo"
+    },
+    {
+      "name": "test-tui",
+      "stage": "core",
+      "category": "Software",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw-tui"
+      ],
+      "testFramework": "Cargo"
+    },
+    {
+      "name": "test-providers",
+      "stage": "core",
+      "category": "Software",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw-providers"
+      ],
+      "testFramework": "Cargo"
+    },
+    {
+      "name": "test-root",
+      "stage": "core",
+      "category": "Software",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw"
+      ],
+      "testFramework": "Cargo"
+    },
+    {
+      "name": "gui-install",
+      "stage": "gui",
+      "category": "Software",
+      "command": [
+        "{npm}",
+        "--prefix",
+        "crates/claw-gui",
+        "ci",
+        "--ignore-scripts"
+      ]
+    },
+    {
+      "name": "gui-build",
+      "stage": "gui",
+      "category": "Software",
+      "command": [
+        "{npm}",
+        "--prefix",
+        "crates/claw-gui",
+        "run",
+        "build"
+      ]
+    },
+    {
+      "name": "check-workspace",
+      "stage": "workspace",
+      "category": "Software",
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "--workspace",
+        "--all-targets"
+      ]
+    },
+    {
+      "name": "clippy-workspace-strict",
+      "stage": "workspace",
+      "category": "Maintainability",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "variant": "windowsGnu"
+    },
+    {
+      "name": "test-workspace",
+      "stage": "workspace",
+      "category": "Software",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--workspace",
+        "--no-fail-fast"
+      ],
+      "testFramework": "Cargo"
+    },
+    {
+      "name": "python-embodied-lock",
+      "stage": "workspace",
+      "category": "Software",
+      "command": [
+        "uv",
+        "lock",
+        "--locked",
+        "--offline",
+        "--no-python-downloads",
+        "--project",
+        "tools/embodied",
+        "--python",
+        "{embodiedPython}"
+      ]
+    },
+    {
+      "name": "python-embodied-test",
+      "stage": "workspace",
+      "category": "Software",
+      "command": [
+        "uv",
+        "run",
+        "--no-project",
+        "--offline",
+        "--no-python-downloads",
+        "--python",
+        "{embodiedPython}",
+        "python",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tools/embodied/tests"
+      ],
+      "testFramework": "Unittest"
+    },
+    {
+      "name": "graph-recovery-contract",
+      "stage": "recovery",
+      "category": "Recovery",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw-runtime",
+        "--lib",
+        "graph::tests"
+      ],
+      "testFramework": "Cargo",
+      "attribution": {
+        "SourceGate": "test-workspace",
+        "SectionKind": "unittests src/lib.rs",
+        "SectionBin": "claw_runtime",
+        "Filter": "graph::tests",
+        "RequiredTests": []
+      }
+    },
+    {
+      "name": "state-backup-contract",
+      "stage": "recovery",
+      "category": "Recovery",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw-runtime",
+        "--lib",
+        "backup::tests"
+      ],
+      "testFramework": "Cargo",
+      "attribution": {
+        "SourceGate": "test-workspace",
+        "SectionKind": "unittests src/lib.rs",
+        "SectionBin": "claw_runtime",
+        "Filter": "backup::tests",
+        "RequiredTests": []
+      }
+    },
+    {
+      "name": "runtime-services-recovery-contract",
+      "stage": "recovery",
+      "category": "Recovery",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw-runtime",
+        "--test",
+        "runtime_services"
+      ],
+      "testFramework": "Cargo",
+      "attribution": {
+        "SourceGate": "test-workspace",
+        "SectionKind": "tests/runtime_services.rs",
+        "SectionBin": "runtime_services",
+        "Filter": null,
+        "RequiredTests": []
+      }
+    },
+    {
+      "name": "config-preimage-contract",
+      "stage": "recovery",
+      "category": "Recovery",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw-config",
+        "--lib",
+        "preimage"
+      ],
+      "testFramework": "Cargo",
+      "attribution": {
+        "SourceGate": "test-workspace",
+        "SectionKind": "unittests src/lib.rs",
+        "SectionBin": "claw_config",
+        "Filter": "preimage",
+        "RequiredTests": []
+      }
+    },
+    {
+      "name": "file-preimage-contract",
+      "stage": "recovery",
+      "category": "Recovery",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw-tools",
+        "--lib",
+        "overwrite_retains_exact_preimage_backup"
+      ],
+      "testFramework": "Cargo",
+      "attribution": {
+        "SourceGate": "test-workspace",
+        "SectionKind": "unittests src/lib.rs",
+        "SectionBin": "claw_tools",
+        "Filter": "overwrite_retains_exact_preimage_backup",
+        "RequiredTests": []
+      }
+    },
+    {
+      "name": "security-boundary-contract",
+      "stage": "security",
+      "category": "Security",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw",
+        "--test",
+        "anti_regression_test",
+        "security"
+      ],
+      "testFramework": "Cargo",
+      "attribution": {
+        "SourceGate": "test-workspace",
+        "SectionKind": "tests/anti_regression_test.rs",
+        "SectionBin": "anti_regression_test",
+        "Filter": "security",
+        "RequiredTests": []
+      }
+    },
+    {
+      "name": "sandbox-boundary-contract",
+      "stage": "security",
+      "category": "Security",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw-sandbox",
+        "--lib"
+      ],
+      "testFramework": "Cargo",
+      "attribution": {
+        "SourceGate": "test-workspace",
+        "SectionKind": "unittests src/lib.rs",
+        "SectionBin": "claw_sandbox",
+        "Filter": null,
+        "RequiredTests": []
+      }
+    },
+    {
+      "name": "audit-chain-contract",
+      "stage": "security",
+      "category": "Security",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw-tools",
+        "--lib",
+        "audit"
+      ],
+      "testFramework": "Cargo",
+      "attribution": {
+        "SourceGate": "test-workspace",
+        "SectionKind": "unittests src/lib.rs",
+        "SectionBin": "claw_tools",
+        "Filter": "audit",
+        "RequiredTests": []
+      }
+    },
+    {
+      "name": "check-minimal-profile",
+      "stage": "profiles",
+      "category": "PortabilitySize",
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "-p",
+        "claw",
+        "--all-targets",
+        "--no-default-features",
+        "--features",
+        "minimal"
+      ]
+    },
+    {
+      "name": "test-minimal-profile",
+      "stage": "profiles",
+      "category": "PortabilitySize",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw",
+        "--bins",
+        "--tests",
+        "--no-default-features",
+        "--features",
+        "minimal"
+      ],
+      "testFramework": "Cargo"
+    },
+    {
+      "name": "check-linux-embedded-profile",
+      "stage": "profiles",
+      "category": "PortabilitySize",
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "-p",
+        "claw",
+        "--all-targets",
+        "--profile",
+        "embedded-release",
+        "--no-default-features",
+        "--features",
+        "linux-embedded"
+      ]
+    },
+    {
+      "name": "test-linux-embedded-profile",
+      "stage": "profiles",
+      "category": "PortabilitySize",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw",
+        "--bins",
+        "--tests",
+        "--no-default-features",
+        "--features",
+        "linux-embedded"
+      ],
+      "testFramework": "Cargo"
+    },
+    {
+      "name": "minimal-dependency-boundary",
+      "stage": "profiles",
+      "category": "PortabilitySize",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-Command",
+        "& {\n    $tree = & cargo tree --locked -p claw --no-default-features --features 'minimal' -e features,no-dev 2>&1\n    $tree | ForEach-Object { Write-Output $_ }\n    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n    if ($tree | Select-String -Pattern 'claw-providers|claw-tui|claw-telegram|claw-channels|claw-sandbox|claw-device-bridge|claw-platform|reqwest v|keyring v|claw-tools feature \"shell\"') {\n        Write-Error 'minimal contains a forbidden dependency or feature'\n        exit 1\n    }\n}"
+      ]
+    },
+    {
+      "name": "embedded-dependency-boundary",
+      "stage": "profiles",
+      "category": "PortabilitySize",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-Command",
+        "& {\n    $tree = & cargo tree --locked -p claw --no-default-features --features 'linux-embedded' -e features,no-dev 2>&1\n    $tree | ForEach-Object { Write-Output $_ }\n    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n    if ($tree | Select-String -Pattern 'claw-providers|claw-tui|claw-telegram|claw-channels|claw-sandbox|reqwest v|keyring v|claw-tools feature \"shell\"') {\n        Write-Error 'linux-embedded contains a forbidden dependency or feature'\n        exit 1\n    }\n}"
+      ]
+    },
+    {
+      "runtimeContracts": true
+    },
+    {
+      "name": "deploy-script-contracts",
+      "stage": "hardware",
+      "category": "HardwareContract",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        "scripts/check-deploy-contracts.ps1"
+      ],
+      "required": false,
+      "note": "shared with CI hardware-contracts job; bash missing -> advisory NotRun"
+    },
+    {
+      "name": "microduck-build-cache-contracts",
+      "stage": "hardware",
+      "category": "HardwareContract",
+      "command": [
+        "python3",
+        "-B",
+        "integrations/microduck/test_build_cache.py"
+      ],
+      "requiredPlatform": "Linux",
+      "note": "compiler/cache path contracts; no Rust compilation or physical device"
+    },
+    {
+      "name": "gui-typecheck",
+      "stage": "gui",
+      "category": "Software",
+      "command": [
+        "{npm}",
+        "--prefix",
+        "crates/claw-gui",
+        "run",
+        "typecheck"
+      ]
+    },
+    {
+      "name": "gui-lint",
+      "stage": "gui",
+      "category": "Software",
+      "command": [
+        "{npm}",
+        "--prefix",
+        "crates/claw-gui",
+        "run",
+        "lint"
+      ]
+    },
+    {
+      "name": "gui-test",
+      "stage": "gui",
+      "category": "Software",
+      "command": [
+        "{npm}",
+        "--prefix",
+        "crates/claw-gui",
+        "test",
+        "--",
+        "--run"
+      ],
+      "testFramework": "Vitest"
+    },
+    {
+      "name": "gui-audit",
+      "stage": "gui",
+      "category": "Security",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        "scripts/gui-audit.ps1"
+      ],
+      "note": "Full development audit is checked against the tracked, expiring advisory exceptions."
+    },
+    {
+      "name": "gui-audit-production",
+      "stage": "gui",
+      "category": "Security",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        "scripts/gui-audit.ps1",
+        "-Production"
+      ]
+    },
+    {
+      "name": "ui-ux-score",
+      "stage": "gui",
+      "category": "Software",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        "scripts/check-ui-ux.ps1",
+        "-Root",
+        "."
+      ]
+    },
+    {
+      "name": "ui-ux-scorecard-contract",
+      "stage": "gui",
+      "category": "Software",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        "tests/quality_ui_ux.ps1"
+      ]
+    },
+    {
+      "name": "governance-contract",
+      "stage": "governance",
+      "category": "Maintainability",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        "scripts/check-governance.ps1",
+        "-StrictGitState"
+      ]
+    },
+    {
+      "name": "diff-whitespace",
+      "stage": "hygiene",
+      "category": "Maintainability",
+      "command": [
+        "git",
+        "diff",
+        "--check"
+      ]
+    },
+    {
+      "name": "diff-staged-whitespace",
+      "stage": "hygiene",
+      "category": "Maintainability",
+      "command": [
+        "git",
+        "diff",
+        "--cached",
+        "--check"
+      ]
+    },
+    {
+      "name": "cargo-target-reuse-contract",
+      "stage": "hygiene",
+      "category": "Maintainability",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        "tests/quality_target_reuse.ps1"
+      ]
+    },
+    {
+      "name": "runtime-test-evidence-contract",
+      "stage": "hygiene",
+      "category": "Maintainability",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        "tests/quality_runtime_contracts.ps1"
+      ]
+    },
+    {
+      "name": "test-execution-contract",
+      "stage": "hygiene",
+      "category": "Maintainability",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        "tests/quality_test_execution.ps1"
+      ]
+    },
+    {
+      "name": "deploy-entrypoints-contract",
+      "stage": "hygiene",
+      "category": "Maintainability",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        "tests/quality_deploy_entrypoints.ps1"
+      ]
+    },
+    {
+      "name": "root-hygiene",
+      "stage": "hygiene",
+      "category": "Maintainability",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        "scripts/check-root-hygiene.ps1"
+      ]
+    },
+    {
+      "name": "verify-image-pin",
+      "stage": "hygiene",
+      "category": "Maintainability",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        "tests/quality_verify_image.ps1"
+      ],
+      "note": "CI runners have no local base image; the local gate host is the enforcement point"
+    },
+    {
+      "name": "workspace-inventory",
+      "stage": "hygiene",
+      "category": "Maintainability",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        "scripts/check-workspace-inventory.ps1"
+      ],
+      "variant": "strictInventory"
+    },
+    {
+      "name": "fmt-check",
+      "stage": "hygiene",
+      "category": "Maintainability",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "note": "required format gate",
+      "variant": "format"
+    },
+    {
+      "name": "rustdoc-workspace",
+      "stage": "hygiene",
+      "category": "Maintainability",
+      "command": [
+        "pwsh",
+        "-NoProfile",
+        "-Command",
+        "& { $env:RUSTDOCFLAGS = '-D warnings'; cargo doc --locked --workspace --no-deps; exit $LASTEXITCODE }"
+      ]
+    },
+    {
+      "name": "rust-audit-offline",
+      "stage": "hygiene",
+      "category": "Security",
+      "command": [
+        "cargo",
+        "audit",
+        "--no-fetch"
+      ],
+      "note": "cargo-audit reads Cargo.lock directly and has no --locked option",
+      "variant": "offlineAudit"
+    }
+  ]
+}

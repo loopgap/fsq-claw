@@ -5,7 +5,6 @@
 # release because omitted gates are recorded as NotRun.
 
 param(
-    [ValidateSet("quick", "core", "workspace", "recovery", "security", "profiles", "hardware", "gui", "governance", "hygiene", "all")]
     [string]$Stage = "all",
 
     [switch]$ListStages,
@@ -56,94 +55,17 @@ $script:EmbodiedPythonVersionCi = "3.15.2"
 $script:EmbodiedPythonVersionLocal = "3.15.0b1"
 $script:EmbodiedPythonVersion = if ($env:CI -eq "true") { $script:EmbodiedPythonVersionCi } else { $script:EmbodiedPythonVersionLocal }
 
-# Same-run test attribution: the gates below re-execute test binaries that
-# `test-workspace` (cargo test --locked --workspace --no-fail-fast, default
-# features, same registered Cargo cache) already ran earlier in the SAME run —
-# the run loop processes steps in definition order and Get-StageOrder "all"
-# puts the workspace stage first. Instead of executing the same binary a
-# second time, the row references the source gate's execution from this run:
-# it inherits the source log/hash/exit code, verifies from that log that the
-# exact section (and, where the gate used a filter, the filtered test lines)
-# actually executed, and records in its Note that it is a reference row, not
-# an independent run. Fallback: if the source gate did not run in this run
-# (partial stage), or its log cannot prove the section executed, the
-# gate executes its own command as before - attribution never fabricates a
-# pass and never silently widens what was verified.
-# A failed source gate propagates its failure without executing it again.
-#   SectionKind : cargo's "Running <kind>" token, matched slash-normalized
-#                 (cargo prints src\lib.rs on Windows, src/lib.rs on Linux)
-#   SectionBin  : exact Cargo target name before its artifact hash; hyphens
-#                 and underscores are normalized by the shared parser
-#   Filter      : the gate's cargo test-name filter, if any; matched with the
-#                 same substring semantics cargo applies to test names
-$script:AttributionSources = [ordered]@{
-    "runtime-services-recovery-contract" = @{
-        SourceGate = "test-workspace"
-        SectionKind = "tests/runtime_services.rs"
-        SectionBin = "runtime_services"
-        Filter = $null
-        RequiredTests = @()
-    }
-    "graph-recovery-contract" = @{
-        SourceGate = "test-workspace"
-        SectionKind = "unittests src/lib.rs"
-        SectionBin = "claw_runtime"
-        Filter = "graph::tests"
-        RequiredTests = @()
-    }
-    "state-backup-contract" = @{
-        SourceGate = "test-workspace"
-        SectionKind = "unittests src/lib.rs"
-        SectionBin = "claw_runtime"
-        Filter = "backup::tests"
-        RequiredTests = @()
-    }
-    "config-preimage-contract" = @{
-        SourceGate = "test-workspace"
-        SectionKind = "unittests src/lib.rs"
-        SectionBin = "claw_config"
-        Filter = "preimage"
-        RequiredTests = @()
-    }
-    "file-preimage-contract" = @{
-        SourceGate = "test-workspace"
-        SectionKind = "unittests src/lib.rs"
-        SectionBin = "claw_tools"
-        Filter = "overwrite_retains_exact_preimage_backup"
-        RequiredTests = @()
-    }
-    "security-boundary-contract" = @{
-        SourceGate = "test-workspace"
-        SectionKind = "tests/anti_regression_test.rs"
-        SectionBin = "anti_regression_test"
-        Filter = "security"
-        RequiredTests = @()
-    }
-    "sandbox-boundary-contract" = @{
-        SourceGate = "test-workspace"
-        SectionKind = "unittests src/lib.rs"
-        SectionBin = "claw_sandbox"
-        Filter = $null
-        RequiredTests = @()
-    }
-    "audit-chain-contract" = @{
-        SourceGate = "test-workspace"
-        SectionKind = "unittests src/lib.rs"
-        SectionBin = "claw_tools"
-        Filter = "audit"
-        RequiredTests = @()
-    }
+# The shared catalog owns stage selection, ordered registrations and same-run
+# attribution. Metadata planning executes no gates and publishes no evidence.
+$script:GateCatalog = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'quality-gates.json') -Raw |
+    ConvertFrom-Json -AsHashtable
+$Stage = $Stage.ToLowerInvariant()
+if ($script:GateCatalog.schemaVersion -ne 1 -or -not $script:GateCatalog.stages.Contains($Stage)) {
+    throw "Unsupported quality stage or gate catalog: $Stage"
 }
-# Only artifacts this script publishes are eligible for evidence retention.
-foreach ($contract in @(Get-RuntimeContractDefinitions)) {
-    $script:AttributionSources[$contract.Name] = @{
-        SourceGate = if ($Stage -eq 'all') { 'runtime-all-contracts' } else { "runtime-$($contract.Group)-contracts" }
-        SectionKind = $contract.SectionKind
-        SectionBin = $contract.SectionBin
-        Filter = $null
-        RequiredTests = $contract.RequiredTests
-    }
-}
+$script:GatePlan = $null
+$script:GatePlanStage = $null
+
 # `aborted-` records are the exception-path receipts (see Write-AbortedRunRecord);
 # they are named so a consumer globbing `quality-check-*.json` cannot mistake an
 # aborted run for a completed report.
@@ -219,40 +141,14 @@ function New-Step {
     }
 }
 
-function Get-StrictClippyCommand {
-    $base = @("cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings")
+function Test-WindowsGnuToolchain {
     $isWindowsHost = ($PSVersionTable.PSEdition -eq "Desktop") -or
         ($PSVersionTable.Platform -eq "Win32NT") -or $IsWindows
-
     if ((Get-Command rustup -ErrorAction SilentlyContinue) -and $isWindowsHost) {
         $toolchains = & rustup toolchain list 2>$null
-        if ($toolchains -match "(?:^|\s)1\.99\.1-x86_64-pc-windows-gnu(?:\s|\(|$)") {
-            return @(
-                "rustup", "run", "1.99.1-x86_64-pc-windows-gnu",
-                "cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"
-            )
-        }
+        return [bool]($toolchains -match "(?:^|\s)1\.99\.1-x86_64-pc-windows-gnu(?:\s|\(|$)")
     }
-
-    return $base
-}
-
-function Get-CargoFmtCommand {
-    $base = @("cargo", "fmt", "--all", "--", "--check")
-    $isWindowsHost = ($PSVersionTable.PSEdition -eq "Desktop") -or
-        ($PSVersionTable.Platform -eq "Win32NT") -or $IsWindows
-
-    if ((Get-Command rustup -ErrorAction SilentlyContinue) -and $isWindowsHost) {
-        $toolchains = & rustup toolchain list 2>$null
-        if ($toolchains -match "(?:^|\s)1\.99\.1-x86_64-pc-windows-gnu(?:\s|\(|$)") {
-            return @(
-                "rustup", "run", "1.99.1-x86_64-pc-windows-gnu",
-                "cargo", "fmt", "--all", "--", "--check"
-            )
-        }
-    }
-
-    return $base
+    return $false
 }
 
 function Get-NpmCommand {
@@ -268,251 +164,53 @@ function Get-NpmCommand {
     return "npm"
 }
 
-function Get-DependencyBoundaryCommand {
-    param(
-        [Parameter(Mandatory = $true)][string]$Profile,
-        [Parameter(Mandatory = $true)][string]$ForbiddenPattern
-    )
+function Get-QualityPlan {
+    param([string]$RequestedStage = $Stage)
 
-    $command = @"
-& {
-    `$tree = & cargo tree --locked -p claw --no-default-features --features '$Profile' -e features,no-dev 2>&1
-    `$tree | ForEach-Object { Write-Output `$_ }
-    if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }
-    if (`$tree | Select-String -Pattern '$ForbiddenPattern') {
-        Write-Error '$Profile contains a forbidden dependency or feature'
-        exit 1
+    if ($null -ne $script:GatePlan -and $script:GatePlanStage -ceq $RequestedStage) {
+        return $script:GatePlan
     }
-}
-"@
-    return @("pwsh", "-NoProfile", "-Command", $command)
+    $uv = Get-Command uv -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $context = [ordered]@{
+        platform = if ($IsWindows) { 'windows' } elseif ($IsLinux) { 'linux' } else { 'macos' }
+        npm = Get-NpmCommand
+        embodiedPython = $script:EmbodiedPythonVersion
+        windowsGnu = [bool](Test-WindowsGnuToolchain)
+        advisoryFormat = [bool]$AdvisoryFormat
+        strictGitState = [bool]$StrictGitState
+        inventoryUntrackedFileLimit = $InventoryUntrackedFileLimit
+        inVerificationContainer = ($env:CLAW_VERIFY -eq '1')
+    }
+    $planner = Join-Path $PSScriptRoot 'quality-plan.py'
+    $savedInputEncoding = [Console]::InputEncoding
+    $savedOutputEncoding = [Console]::OutputEncoding
+    $savedPipeEncoding = $OutputEncoding
+    try {
+        $utf8 = [Text.UTF8Encoding]::new($false, $true)
+        [Console]::InputEncoding = $utf8
+        [Console]::OutputEncoding = $utf8
+        $OutputEncoding = $utf8
+        $json = @(& $uv.Source run --no-project --offline --no-python-downloads `
+            --python $script:EmbodiedPythonVersion python -B $planner --stage $RequestedStage --json `
+            --context-json ($context | ConvertTo-Json -Compress))
+        if ($LASTEXITCODE -ne 0) { throw "Quality metadata planner failed with exit code $LASTEXITCODE" }
+        $script:GatePlan = ($json -join "`n") | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        $script:GatePlanStage = $RequestedStage
+    } finally {
+        [Console]::InputEncoding = $savedInputEncoding
+        [Console]::OutputEncoding = $savedOutputEncoding
+        $OutputEncoding = $savedPipeEncoding
+    }
+    return $script:GatePlan
 }
 
 function Get-StepDefinitions {
-    $fmtRequired = -not [bool]$AdvisoryFormat
-    $fmtNote = if ($fmtRequired) {
-        "required format gate"
-    } else {
-        "format was explicitly downgraded; release status will be UNVERIFIED"
-    }
-
-    $workspaceInventoryCommand = @("pwsh", "-NoProfile", "-File", "scripts/check-workspace-inventory.ps1")
-    if ($StrictGitState) {
-        $workspaceInventoryCommand += @(
-            "-StrictGitState",
-            "-ListUntrackedFiles",
-            "-MaxUntrackedFiles",
-            "$InventoryUntrackedFileLimit"
-        )
-    }
-
-    $npm = Get-NpmCommand
-
-    $rustAuditCommand = @("cargo", "audit", "--no-fetch")
-    if ($env:CLAW_VERIFY -eq "1") {
-        $rustAuditCommand += @("--db", "/opt/fsq-verification/advisory-db")
-    }
-
-    return @(
-        New-Step "check-runtime" "quick" "Software" @(
-            "cargo", "check", "--locked", "-p", "claw-runtime", "--all-targets"
-        )
-        New-Step "check-tui" "quick" "Software" @(
-            "cargo", "check", "--locked", "-p", "claw-tui", "--all-targets"
-        )
-
-        New-Step "test-runtime" "core" "Software" @("cargo", "test", "--locked", "-p", "claw-runtime") -RequireTestExecution $true
-        New-Step "test-tui" "core" "Software" @("cargo", "test", "--locked", "-p", "claw-tui") -RequireTestExecution $true
-        New-Step "test-providers" "core" "Software" @("cargo", "test", "--locked", "-p", "claw-providers") -RequireTestExecution $true
-        New-Step "test-root" "core" "Software" @("cargo", "test", "--locked", "-p", "claw") -RequireTestExecution $true
-
-        # Native workspace tests embed the frontend through tauri::generate_context!.
-        New-Step "gui-install" "gui" "Software" @(
-            $npm, "--prefix", "crates/claw-gui", "ci", "--ignore-scripts"
-        )
-        New-Step "gui-build" "gui" "Software" @(
-            $npm, "--prefix", "crates/claw-gui", "run", "build"
-        )
-
-        New-Step "check-workspace" "workspace" "Software" @(
-            "cargo", "check", "--locked", "--workspace", "--all-targets"
-        )
-        New-Step "clippy-workspace-strict" "workspace" "Maintainability" (Get-StrictClippyCommand)
-        New-Step "test-workspace" "workspace" "Software" @("cargo", "test", "--locked", "--workspace", "--no-fail-fast") -RequireTestExecution $true
-        New-Step "python-embodied-lock" "workspace" "Software" @(
-            "uv", "lock", "--locked", "--offline", "--no-python-downloads", "--project", "tools/embodied", "--python", $script:EmbodiedPythonVersion
-        )
-        New-Step "python-embodied-test" "workspace" "Software" @(
-            "uv", "run", "--no-project", "--offline", "--no-python-downloads", "--python", $script:EmbodiedPythonVersion,
-            "python", "-B", "-m", "unittest", "discover", "-s", "tools/embodied/tests"
-        ) -RequireTestExecution $true -TestFramework Unittest
-
-        New-Step "graph-recovery-contract" "recovery" "Recovery" @(
-            "cargo", "test", "--locked", "-p", "claw-runtime", "--lib", "graph::tests"
-        ) -RequireTestExecution $true
-        New-Step "state-backup-contract" "recovery" "Recovery" @(
-            "cargo", "test", "--locked", "-p", "claw-runtime", "--lib", "backup::tests"
-        ) -RequireTestExecution $true
-        New-Step "runtime-services-recovery-contract" "recovery" "Recovery" @(
-            "cargo", "test", "--locked", "-p", "claw-runtime", "--test", "runtime_services"
-        ) -RequireTestExecution $true
-        New-Step "config-preimage-contract" "recovery" "Recovery" @(
-            "cargo", "test", "--locked", "-p", "claw-config", "--lib", "preimage"
-        ) -RequireTestExecution $true
-        New-Step "file-preimage-contract" "recovery" "Recovery" @(
-            "cargo", "test", "--locked", "-p", "claw-tools", "--lib", "overwrite_retains_exact_preimage_backup"
-        ) -RequireTestExecution $true
-
-        New-Step "security-boundary-contract" "security" "Security" @(
-            "cargo", "test", "--locked", "-p", "claw", "--test", "anti_regression_test", "security"
-        ) -RequireTestExecution $true
-        New-Step "sandbox-boundary-contract" "security" "Security" @(
-            "cargo", "test", "--locked", "-p", "claw-sandbox", "--lib"
-        ) -RequireTestExecution $true
-        New-Step "audit-chain-contract" "security" "Security" @(
-            "cargo", "test", "--locked", "-p", "claw-tools", "--lib", "audit"
-        ) -RequireTestExecution $true
-
-        New-Step "check-minimal-profile" "profiles" "PortabilitySize" @(
-            "cargo", "check", "--locked", "-p", "claw", "--all-targets",
-            "--no-default-features", "--features", "minimal"
-        )
-        New-Step "test-minimal-profile" "profiles" "PortabilitySize" @(
-            "cargo", "test", "--locked", "-p", "claw", "--bins", "--tests",
-            "--no-default-features", "--features", "minimal"
-        ) -RequireTestExecution $true
-        New-Step "check-linux-embedded-profile" "profiles" "PortabilitySize" @(
-            "cargo", "check", "--locked", "-p", "claw", "--all-targets",
-            "--profile", "embedded-release", "--no-default-features", "--features", "linux-embedded"
-        )
-        New-Step "test-linux-embedded-profile" "profiles" "PortabilitySize" @(
-            "cargo", "test", "--locked", "-p", "claw", "--bins", "--tests",
-            "--no-default-features", "--features", "linux-embedded"
-        ) -RequireTestExecution $true
-        New-Step "minimal-dependency-boundary" "profiles" "PortabilitySize" (
-            Get-DependencyBoundaryCommand "minimal" (
-                'claw-providers|claw-tui|claw-telegram|claw-channels|claw-sandbox|' +
-                'claw-device-bridge|claw-platform|reqwest v|keyring v|claw-tools feature "shell"'
-            )
-        )
-        New-Step "embedded-dependency-boundary" "profiles" "PortabilitySize" (
-            Get-DependencyBoundaryCommand "linux-embedded" (
-                'claw-providers|claw-tui|claw-telegram|claw-channels|claw-sandbox|' +
-                'reqwest v|keyring v|claw-tools feature "shell"'
-            )
-        )
-
-        # One command/feature/platform definition shared with the required Linux CI job.
-        $runtimeGroups = if ($Stage -eq 'all') { @('all') } else { @('execution','skills','media','storage') }
-        foreach ($group in $runtimeGroups) {
-            $stage = if ($group -in @('media','storage')) { 'recovery' } else { 'hardware' }
-            $category = if ($group -in @('media','storage')) { 'Recovery' } else { 'HardwareContract' }
-            New-Step "runtime-$group-contracts" $stage $category @(
-                "pwsh", "-NoProfile", "-File", "scripts/check-test-execution.ps1", "-Group", $group
-            ) -Required $IsLinux -RequireTestExecution $true -RequiredPlatform Linux
-        }
-        foreach ($contract in @(Get-RuntimeContractDefinitions)) {
-            New-Step $contract.Name $contract.Stage $contract.Category @(
-                "pwsh", "-NoProfile", "-File", "scripts/check-test-execution.ps1", "-Name", $contract.Name
-            ) -Required $IsLinux -RequireTestExecution $true -TestFramework Cargo -RequiredPlatform Linux -Note "required on Linux; other hosts record explicit NotRun"
-        }
-        # Deploy-script contracts share one definition (scripts/check-deploy-
-        # contracts.ps1) with the CI hardware-contracts job: bash -n on the four
-        # scripts/deploy/*.sh scripts, shellcheck at warning severity when a
-        # shellcheck binary exists (registered honestly when it does not), and
-        # the test-health-probe.sh regression self-test. Advisory here (microduck
-        # precedent above) so a host without bash records a NotRun row instead of
-        # poisoning the hardware stage; the run loop below turns that case into
-        # NotRun explicitly, and CI runs the same definition as a required step.
-        New-Step "deploy-script-contracts" "hardware" "HardwareContract" @(
-            "pwsh", "-NoProfile", "-File", "scripts/check-deploy-contracts.ps1"
-        ) $false "shared with CI hardware-contracts job; bash missing -> advisory NotRun"
-        New-Step "microduck-build-cache-contracts" "hardware" "HardwareContract" @(
-            "python3", "-B", "integrations/microduck/test_build_cache.py"
-        ) -Required $IsLinux -RequiredPlatform Linux -Note "compiler/cache path contracts; no Rust compilation or physical device"
-
-        New-Step "gui-typecheck" "gui" "Software" @(
-            $npm, "--prefix", "crates/claw-gui", "run", "typecheck"
-        )
-        New-Step "gui-lint" "gui" "Software" @(
-            $npm, "--prefix", "crates/claw-gui", "run", "lint"
-        )
-        New-Step "gui-test" "gui" "Software" @(
-            $npm, "--prefix", "crates/claw-gui", "test", "--", "--run"
-        ) -RequireTestExecution $true -TestFramework Vitest
-        New-Step "gui-audit" "gui" "Security" @(
-            "pwsh", "-NoProfile", "-File", "scripts/gui-audit.ps1"
-        ) $true "Full development audit is checked against the tracked, expiring advisory exceptions."
-        New-Step "gui-audit-production" "gui" "Security" @(
-            "pwsh", "-NoProfile", "-File", "scripts/gui-audit.ps1", "-Production"
-        )
-        New-Step "ui-ux-score" "gui" "Software" @(
-            "pwsh", "-NoProfile", "-File", "scripts/check-ui-ux.ps1", "-Root", "."
-        )
-        New-Step "ui-ux-scorecard-contract" "gui" "Software" @(
-            "pwsh", "-NoProfile", "-File", "tests/quality_ui_ux.ps1"
-        )
-
-        New-Step "governance-contract" "governance" "Maintainability" @(
-            "pwsh", "-NoProfile", "-File", "scripts/check-governance.ps1", "-StrictGitState"
-        )
-
-        New-Step "diff-whitespace" "hygiene" "Maintainability" @("git", "diff", "--check")
-        New-Step "diff-staged-whitespace" "hygiene" "Maintainability" @("git", "diff", "--cached", "--check")
-        New-Step "cargo-target-reuse-contract" "hygiene" "Maintainability" @(
-            "pwsh", "-NoProfile", "-File", "tests/quality_target_reuse.ps1"
-        )
-        New-Step "runtime-test-evidence-contract" "hygiene" "Maintainability" @(
-            "pwsh", "-NoProfile", "-File", "tests/quality_runtime_contracts.ps1"
-        )
-        New-Step "test-execution-contract" "hygiene" "Maintainability" @(
-            "pwsh", "-NoProfile", "-File", "tests/quality_test_execution.ps1"
-        )
-        New-Step "deploy-entrypoints-contract" "hygiene" "Maintainability" @(
-            "pwsh", "-NoProfile", "-File", "tests/quality_deploy_entrypoints.ps1"
-        )
-        New-Step "root-hygiene" "hygiene" "Maintainability" @(
-            "pwsh", "-NoProfile", "-File", "scripts/check-root-hygiene.ps1"
-        )
-        # 容器化门禁镜像钉值校验（本地门禁宿主是唯一执行点）：本地基座镜像 ID
-        # 必须等于 docker/verify.Dockerfile 的 IMAGE-ID-PIN，且 verify 镜像层链
-        # 以基座层为严格前缀——基座被重建或 tag 被重指在此 fail-closed 变红。
-        # docker 命令或 daemon 不可用的宿主在 run loop 中显式 NotRun（与
-        # deploy-script-contracts 的 bash 分支同款纪律），NotRun 不是通过。
-        # CI 不接入：hosted runner 没有本地基座镜像，接入必红。
-        New-Step "verify-image-pin" "hygiene" "Maintainability" @(
-            "pwsh", "-NoProfile", "-File", "tests/quality_verify_image.ps1"
-        ) $true "CI runners have no local base image; the local gate host is the enforcement point"
-        New-Step "workspace-inventory" "hygiene" "Maintainability" $workspaceInventoryCommand
-        New-Step "fmt-check" "hygiene" "Maintainability" (Get-CargoFmtCommand) $fmtRequired $fmtNote
-        # `pwsh -Command` does not inherit the exit code of the last native
-        # command inside the script block, so this step used to report Pass no
-        # matter what `cargo doc` did and the RUSTDOCFLAGS gate never fired.
-        # The trailing `exit $LASTEXITCODE` is required, not decorative.
-        New-Step "rustdoc-workspace" "hygiene" "Maintainability" @(
-            "pwsh", "-NoProfile", "-Command",
-            '& { $env:RUSTDOCFLAGS = ''-D warnings''; cargo doc --locked --workspace --no-deps; exit $LASTEXITCODE }'
-        )
-        New-Step "rust-audit-offline" "hygiene" "Security" $rustAuditCommand $true "cargo-audit reads Cargo.lock directly and has no --locked option"
-    )
+    foreach ($step in (Get-QualityPlan).steps) { [pscustomobject]$step }
 }
 
 function Get-StageOrder {
     param([string]$RequestedStage)
-
-    switch ($RequestedStage) {
-        "quick" { return @("quick") }
-        "core" { return @("quick", "core") }
-        "workspace" { return @("workspace") }
-        "recovery" { return @("recovery") }
-        "security" { return @("security") }
-        "profiles" { return @("profiles") }
-        "hardware" { return @("hardware") }
-        "gui" { return @("gui") }
-        "governance" { return @("governance") }
-        "hygiene" { return @("hygiene") }
-        "all" { return @("workspace", "recovery", "security", "profiles", "hardware", "gui", "governance", "hygiene") }
-    }
+    return @((Get-QualityPlan -RequestedStage $RequestedStage).selectedStages)
 }
 
 function Format-Command {
@@ -1433,21 +1131,8 @@ function Invoke-Step {
 }
 
 function Show-Stages {
-    $descriptions = [ordered]@{
-        quick     = "Fast runtime and TUI compile checks."
-        core      = "Quick checks plus core package tests."
-        workspace = "Whole-workspace check, strict clippy, Rust tests, and locked Python tests. Run the gateway tests on Linux for Unix socket coverage."
-        recovery  = "Idempotency, uncertain-effect, checkpoint, backup, and configuration recovery contracts."
-        security  = "Path, SSRF, policy, audit-chain, and sandbox boundary contracts."
-        profiles  = "Minimal and linux-embedded profile checks."
-        hardware  = "Simulated device, watchdog, lease, robot policy contracts, and deploy script contracts."
-        gui       = "Locked install, typecheck, lint, tests, build, and dependency audit."
-        hygiene   = "Whitespace, inventory, formatting, and Rust dependency audit."
-        all       = "Every hard gate; the only stage eligible for VERIFIED status."
-    }
-
-    foreach ($entry in $descriptions.GetEnumerator()) {
-        Write-Output ("{0}: {1}" -f $entry.Key, $entry.Value)
+    foreach ($entry in $script:GateCatalog.stages.GetEnumerator()) {
+        Write-Output ("{0}: {1}" -f $entry.Key, $entry.Value.description)
     }
 }
 
@@ -1665,6 +1350,7 @@ if ($ListStages) {
 
 $allSteps = @(Get-StepDefinitions)
 $selectedStages = @(Get-StageOrder $Stage)
+$script:AttributionSources = (Get-QualityPlan).attributions
 
 if ($PlanOnly) {
     foreach ($step in $allSteps | Where-Object { $selectedStages -contains $_.Stage }) {

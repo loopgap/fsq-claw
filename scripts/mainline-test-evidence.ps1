@@ -37,9 +37,10 @@ if ((Get-Sha $beforePath) -cne $contract.sourceBeforeSha256 -or
     (Get-Sha $stdout) -cne $outer.stdoutSha256 -or (Get-Sha $stderr) -cne $outer.stderrSha256 -or
     (Get-Item -LiteralPath $stderr).Length -ne 0) { throw 'Direct Cargo proof input hash changed' }
 $parserName = 'scripts/quality-contracts.psm1'
-$registryName = 'scripts/quality-check.ps1'
+$registryName = 'scripts/quality-gates.json'
+$plannerName = 'scripts/quality-plan.py'
 $helperName = 'scripts/mainline-test-evidence.ps1'
-foreach ($name in @($parserName, $registryName, $helperName, 'scripts/mainline-run.py')) {
+foreach ($name in @($parserName, $helperName, 'scripts/mainline-run.py')) {
     if ((Get-Sha (Resolve-Input $name)) -cne $before.sources.$name) { throw "Proof source changed: $name" }
 }
 Import-Module (Resolve-Input $parserName) -Force -DisableNameChecking
@@ -73,26 +74,31 @@ $proof = [ordered]@{
     scope = 'Original Cargo global nonzero-execution parser on a terminal merged FD log. Global tallies may include child summaries; workspace attribution uses the original section parser. No product command rerun.'
 }
 if ($outer.registration.name -ceq 'test-workspace') {
-    $tokens = $null
-    $parseErrors = $null
-    $ast = [Management.Automation.Language.Parser]::ParseFile((Resolve-Input $registryName), [ref]$tokens, [ref]$parseErrors)
-    if ($parseErrors.Count) { throw 'Quality registry does not parse' }
-    $tables = @($ast.FindAll({ param($node)
-        $node -is [Management.Automation.Language.AssignmentStatementAst] -and
-        $node.Left -is [Management.Automation.Language.VariableExpressionAst] -and
-        $node.Left.VariablePath.UserPath -ceq 'script:AttributionSources'
-    }, $true))
-    if ($tables.Count -ne 1) { throw 'Expected one original attribution table' }
-    $sources = & ([scriptblock]::Create($tables[0].Right.Extent.Text))
-    $rows = @($sources.GetEnumerator() | Where-Object { $_.Value.SourceGate -ceq 'test-workspace' } | ForEach-Object {
-        $spec = $_.Value
+    foreach ($name in @($registryName, $plannerName)) {
+        if ((Get-Sha (Resolve-Input $name)) -cne $before.sources.$name) {
+            throw "Proof source changed: $name"
+        }
+    }
+    $catalog = Read-Json (Resolve-Input $registryName)
+    if ($catalog.schemaVersion -ne 1 -or -not @($catalog.steps).Count) { throw 'Invalid quality catalog' }
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $rows = @(foreach ($entry in $catalog.steps) {
+        if (-not $entry.PSObject.Properties['attribution']) { continue }
+        $spec = $entry.attribution
+        if ($spec.SourceGate -cne 'test-workspace') { continue }
+        if ([string]::IsNullOrWhiteSpace($entry.name) -or -not $names.Add($entry.name)) {
+            throw 'Workspace attribution names must be nonempty and unique'
+        }
         $section = Get-TestSectionEvidence -LogPath $stdout -SectionKind $spec.SectionKind `
             -SectionBin $spec.SectionBin -Filter $spec.Filter -RequiredTests $spec.RequiredTests
-        [ordered]@{ name = $_.Key; spec = $spec; section = $section }
+        [ordered]@{ name = $entry.name; spec = $spec; section = $section }
     })
+    if (-not $rows.Count) { throw 'Quality catalog has no workspace attribution' }
     $proof.workspaceAttribution = [ordered]@{
         sourceGate = 'test-workspace'; registrySource = $registryName
-        registrySha256 = $before.sources.$registryName; runIdentity = $outerSha
+        registrySha256 = $before.sources.$registryName
+        plannerSource = $plannerName; plannerSha256 = $before.sources.$plannerName
+        runIdentity = $outerSha
         logPath = $logName; logSha256 = $outer.stdoutSha256; rows = $rows
     }
 }

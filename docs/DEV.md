@@ -147,7 +147,9 @@ quality_report.md
 
 ```
 scripts/
-├── quality-check.ps1                  # 统一质量门禁入口（按 Stage 分阶段）
+├── quality-check.ps1                  # 当前阶段执行与证据入口；定义来自 quality-gates.json
+├── quality-gates.json                # 阶段与非-runtime门禁定义；runtime 委托共享 runtime-contracts.json
+├── quality-plan.py                   # 只读投影门禁计划；不执行检查或发布证据
 ├── mainline-workflow.py               # 主线证据归并、单源状态发布与受限暂存清理
 ├── mainline-run.py                    # 登记命令的有界执行、取消回收和终态收据
 ├── mainline-required-progress.py       # 从原始登记和哈希绑定回执生成独立 required 清单
@@ -257,7 +259,7 @@ uv --cache-dir .tmp/uv-workflow-probe run --no-project --offline --no-python-dow
 
 这些回归通过只说明执行与登记逻辑在夹具中符合契约。真实功能仍须运行对应原登记测试，完整验收仍由 `quality-check.ps1 -Stage all -StrictGitState` 和适用原生证据裁决。历史结果保留当时的源码和平台绑定；解析旧日志不会变成一次新的产品测试。未终态或证据缺失不能记 Pass；required 的失败行数、实际失败批次和失败测试事件分别呈现，不能当成独立缺陷总数。
 
-直接执行 Cargo 测试时，runner 在进程边界合并 stdout/stderr，并自动委托 `mainline-test-evidence.ps1` 生成绑定外层收据、日志和源码的测试证据。workspace 的八条恢复/安全归属读取原 `quality-check.ps1` 登记表并使用共享分段解析器；父测试失败不会因个别段通过而变绿。工作流从已绑定的 runtime wrapper 或直接 Cargo 失败日志提取用例名，workspace 归属行不重复计数。失败批次优先按规范化的源日志路径归并；相同命令的两次不同来源执行分别保留。`failedTestEvents` 是失败事件数，`failedTests` 是去重后的名称检索清单，具体来源与命令查 `failedBatches`，都不能当作独立缺陷总数。编译失败或缺证明时不合成失败用例，也不改变 Fail。证据生成失败单独报告，不自动重跑产品测试。缓存采样复用独立的只读测量容器，避免被测容器自然退出时终止采样；真实测量失败仍终止本次验收。
+直接执行 Cargo 测试时，runner 在进程边界合并 stdout/stderr，并自动委托 `mainline-test-evidence.ps1` 生成绑定外层收据、日志和源码的测试证据。workspace 的八条恢复/安全归属读取 `quality-gates.json` 并使用共享分段解析器；父测试失败不会因个别段通过而变绿。工作流从已绑定的 runtime wrapper 或直接 Cargo 失败日志提取用例名，workspace 归属行不重复计数。失败批次优先按规范化的源日志路径归并；相同命令的两次不同来源执行分别保留。`failedTestEvents` 是失败事件数，`failedTests` 是去重后的名称检索清单，具体来源与命令查 `failedBatches`，都不能当作独立缺陷总数。编译失败或缺证明时不合成失败用例，也不改变 Fail。证据生成失败单独报告，不自动重跑产品测试。缓存采样复用独立的只读测量容器，避免被测容器自然退出时终止采样；真实测量失败仍终止本次验收。
 
 每次执行的验收必须同时具备：实际进程退出码、停止原因及必要的容器回收证明、前后独立源码快照、预算后验和适用的原测试解析证明。只有退出 0、无停止原因、输入匹配、预算通过且原测试证明完整时，才可登记该执行为 Pass。只有进程收据、运行中采样或空的失败用例列表均不足以通过；后验或解析失败保留原日志和终态，不自动重跑。
 
@@ -297,7 +299,7 @@ Python 使用标准库 `unittest`、`subprocess`、`hashlib` 和现有工作流�
 
 ### 分阶段验证入口
 
-`scripts/quality-check.ps1` 是当前统一质量门禁入口，按阶段执行，避免把不同范围的失败混在一起：
+当前 `scripts/quality-check.ps1` 仍负责运行进程、日志、缓存与证据；门禁登记统一来自 `scripts/quality-gates.json`，只读计划由 `scripts/quality-plan.py` 投影。执行与 Docker 编排尚在迁移中，不能把计划迁移表述为完整执行器替换。按阶段执行可避免把不同范围的失败混在一起：
 
 ```powershell
 # 查看可用阶段，不触发 Cargo
@@ -328,7 +330,7 @@ pwsh -NoProfile -File scripts/quality-check.ps1 -Stage hygiene -StrictGitState -
 pwsh -NoProfile -File scripts/quality-check.ps1 -Stage hygiene -AdvisoryFormat
 ```
 
-阶段取自 `scripts/quality-check.ps1` 的 `-Stage` ValidateSet，覆盖范围取自 `Get-StepDefinitions`；下表不固定命令清单，请以 `-Stage <name> -PlanOnly` 的实际输出为准。
+阶段、命令顺序、required/platform 规则和同轮归因以 `scripts/quality-gates.json` 为唯一登记，`quality-plan.py` 根据当前宿主与选项生成计划；下表不固定命令清单，请以 `-Stage <name> -PlanOnly` 的实际输出为准。
 
 **退出码不再代表「通过」。** 上面除 `-Stage all` 外的示例都是 partial 调用，而 partial 调用会让本次未选中的 Required 门禁走 `NotRun`；`NotRun` 现在同样让退出码变红，避免把 UNVERIFIED 当绿灯。所以 `-Stage quick|gui|hygiene` 基本总是 `exit 1` —— 这是正确行为，不是失败。要判断通过与否，请读证据 JSON 的 `status` 字段（`Pass` / `Unverified` / `Fail`）与各 step 的 `Status`，不要只看退出码。`-Stage all` 是唯一覆盖全部 Required 门禁的调用。
 

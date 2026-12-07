@@ -18,7 +18,7 @@ This choice avoids requiring Cargo to build the coordinator before it can test C
 ## Migration sequence
 
 1. **Freeze shared runtime contracts.** Move target commands, platform scope, stage/group, and required test names into `scripts/runtime-contracts.json`. Keep the existing parser and execution flow. Check Windows and non-Windows projections and ensure the mainline receipt inventory hashes the manifest.
-2. **Build a read-only Python planner.** Read the current gate catalog and compare every stage, ID, command, order, required flag, and platform rule with the PowerShell plan. Do not execute gates in this phase.
+2. **Build a read-only Python planner.** Read the current gate catalog and compare every stage, ID, command, order, required flag, and platform rule with the PowerShell plan. Bootstrap through the registered offline uv/Python pin; system Python on `PATH` is not a prerequisite. Do not execute gates in this phase.
 3. **Move process and evidence handling.** Port one low-cost gate family at a time. For each, compare exit code, logs, test counts, same-run references, input hashes, and schema-2 report fields. Keep the old path available until platform-specific parity passes.
 4. **Move Docker and cache launch ownership once.** Have all containerized local entry points call the Python host wrapper. Test bind and native-volume paths, argument filtering, ownership rejection, budget enforcement, daemon failure, and evidence write-back. Do not alter or delete caches during this migration.
 5. **Align CI callers, then retire the old coordinator.** CI Actions keeps its matrix/artifact jobs but invokes the same gate IDs. Remove the PowerShell coordinator and redundant wrappers only after every repository caller is migrated and required Windows, Linux, Docker, and evidence-compatibility checks pass.
@@ -27,7 +27,7 @@ This choice avoids requiring Cargo to build the coordinator before it can test C
 
 A migration step is accepted only when old and new plans or results match on the same inputs and the required contract tests pass. Full replacement is complete only when repository search finds no old coordinator callers, the full required gate set runs on supported hosts, local and CI gate IDs agree, cache ownership and budget tests pass, historical schema-2 reports remain readable, and a current clean-HEAD registration confirms the result. HIL remains separate from host/container gate evidence.
 
-The first step is implemented with this refactor: the PowerShell runtime-contract adapter now reads the shared JSON list; the broader coordinator, Docker wrapper, and CI migration remain pending.
+The runtime-contract manifest and read-only quality catalog/planner are implemented in the current working-tree migration. A frozen parity replay compared the old registrations with the planner across Windows, Linux and macOS stages and option sets; rerun that check after any catalog, planner or adapter edit before accepting the plan layer. `quality-check.ps1` still owns execution, evidence, cache and Docker behavior, and existing PowerShell callers remain; process/evidence migration, Docker consolidation, CI alignment and retirement are pending. Plan parity is not gate execution or full acceptance evidence.
 
 ## Image-check migration
 
@@ -46,8 +46,8 @@ PowerShell JSON exchange uses one Python helper with strict UTF-8 on both ends. 
 | Concern | Current owner | Migration acceptance and retirement |
 | --- | --- | --- |
 | Runtime commands and required tests | `runtime-contracts.json` | Both platform projections and all group batches match the frozen definitions before changing a caller. |
-| Remaining gate definitions and stage selection | `quality-check.ps1` | Extract one catalog without copying runtime definitions. Compare read-only plans before moving execution; remove the old registration table in the same accepted migration. |
-| Process, logs, test attribution, and schema-2 verdict | PowerShell coordinator and shared parser | Move a complete gate family with failure fixtures and real execution parity; reuse the existing Python workflow publication transaction. Do not add a second board or result store. |
+| Stage selection and non-runtime gate definitions | `quality-gates.json` + `quality-plan.py` | Compare the catalog projection against the frozen historical registrations on Windows, Linux and macOS. Keep runtime command/test metadata in `runtime-contracts.json`; do not duplicate it in the gate catalog. |
+| Process, logs, test attribution, and schema-2 verdict | `quality-check.ps1` and shared parser | Move a complete gate family with failure fixtures and real execution parity; reuse the existing Python workflow publication transaction. Do not add a second board or result store. |
 | Docker and cache launch | Existing host wrappers and `xtask` | Consolidate argv construction once and migrate every caller. Keep domain checks in `xtask`; preserve ownership, isolation, budget and evidence paths. |
 | CI matrix and artifact qualification | GitHub Actions | Keep matrix scheduling and native artifact validation; check shared gate IDs against the catalog. |
 

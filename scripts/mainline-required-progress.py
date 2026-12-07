@@ -14,8 +14,12 @@ from collections import Counter
 ROOT = Path(__file__).resolve().parents[1]
 OUT = None
 FROZEN_BASE_SHA = 'e3e69d2dffc0c1029a190a5893b491355a408480ef91f60005956b8113e90dfd'
+# The frozen seed's image-only transition binds this complete registry source.
+FROZEN_QUALITY_HEAD = '6f9180a5f58b9991d1934c21e6ab9330961066e8'
 PARSER_REPLAY_SHA = '4da19cd1877d3558e480cfa97f980fba615c4e21b90e351ae549409bdeecb269'
 BASELINE_KIND = 'mainline-baseline'
+REGISTRY_SOURCES = ('scripts/quality-check.ps1', 'scripts/quality-contracts.psm1',
+                    'scripts/runtime-contracts.json', 'scripts/quality-gates.json', 'scripts/quality-plan.py')
 REGISTRATION_FIELDS = ('name', 'stage', 'category', 'required', 'registeredCommand',
                        'registryPlatform', 'registeredRequiresTestExecution', 'wouldAttributeTo')
 
@@ -76,6 +80,33 @@ $OutputEncoding=$utf8
     return json.loads(result.stdout)
 
 
+def current_quality_plan(stage='all', platform='linux'):
+    """Project the shared catalog without running tools or publishing evidence."""
+    import runpy
+    planner = runpy.run_path(str(ROOT / 'scripts/quality-plan.py'), run_name='quality_plan')
+    return planner['plan'](ROOT, stage, dict(platform=platform, npm='npm.cmd' if platform == 'windows' else 'npm',
+        embodiedPython='3.15.0b1', windowsGnu=False, advisoryFormat=False, strictGitState=True,
+        inventoryUntrackedFileLimit=25, inVerificationContainer=True))
+
+
+def compare_quality_metadata(historical, current):
+    """Keep gate, argument, stage and source order; test names alone form sets."""
+    values = copy.deepcopy([historical, current])
+    for plans in values:
+        assert set(plans) == {'windows', 'linux', 'macos'}, 'quality platform set changed'
+        for stages in plans.values():
+            for projection in stages.values():
+                for spec in projection['attributions'].values():
+                    tests = spec['RequiredTests']
+                    assert len(tests) == len(set(tests)), 'duplicate attribution required test'
+                    spec['RequiredTests'] = sorted(tests)
+    for platform, stages in values[0].items():
+        assert set(stages) == set(values[1][platform]), f'quality stage set changed: {platform}'
+        for stage, expected in stages.items():
+            assert expected == values[1][platform][stage], f'quality metadata changed: {platform}/{stage}'
+    return values[1]
+
+
 def compare_runtime_metadata(historical, current):
     """Compare execution order exactly, treating required test names as a set."""
     values = copy.deepcopy([historical, current])
@@ -98,7 +129,8 @@ def compare_runtime_metadata(historical, current):
 
 def registry_compatibility(seed):
     quality, module = 'scripts/quality-check.ps1', 'scripts/quality-contracts.psm1'
-    assert sha(ROOT / quality) == seed['registryExtraction']['sourceSha256'][quality], 'quality registry changed'
+    quality_source = subprocess.check_output(['git', 'show', FROZEN_QUALITY_HEAD + ':' + quality], cwd=ROOT)
+    assert hashlib.sha256(quality_source).hexdigest() == seed['registryExtraction']['sourceSha256'][quality], 'frozen quality registry changed'
     historical = subprocess.check_output(['git', 'show', seed['head'] + ':' + module], cwd=ROOT)
     assert hashlib.sha256(historical).hexdigest() == seed['registryExtraction']['sourceSha256'][module]
     script = r'''
@@ -140,15 +172,74 @@ foreach ($version in @('historical','current')) {
         })
     }
 }
-[ordered]@{functions=$proof;historical=$metadata.historical;current=$metadata.current}|ConvertTo-Json -Depth 30 -Compress
+$qualityTokens=$null; $qualityErrors=$null
+$qualityAst=[Management.Automation.Language.Parser]::ParseInput($inputData.quality,[ref]$qualityTokens,[ref]$qualityErrors)
+if($qualityErrors.Count){throw 'Frozen quality registry does not parse'}
+$qualityFunctions=[ordered]@{}
+foreach($name in @('New-Step','Get-DependencyBoundaryCommand','Get-StepDefinitions','Get-StageOrder')){
+    $nodes=@($qualityAst.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name},$true))
+    if($nodes.Count -ne 1){throw "Quality metadata function must be unique: $name"}
+    $qualityFunctions[$name]=$nodes[0].Extent.Text
+}
+$assignments=@($qualityAst.FindAll({param($node)
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+    $node.Left -is [Management.Automation.Language.VariableExpressionAst] -and
+    $node.Left.VariablePath.UserPath -ceq 'script:AttributionSources'
+},$true))
+if($assignments.Count -ne 1){throw 'Frozen workspace attribution registry must be unique'}
+$historicalAst=[Management.Automation.Language.Parser]::ParseInput($inputData.historical,[ref]$tokens,[ref]$errors)
+$qualityPlans=[ordered]@{}
+foreach($platform in @('windows','linux','macos')){
+    $qualityPlans[$platform]=[ordered]@{}
+    foreach($requestedStage in @('quick','core','workspace','recovery','security','profiles','hardware','gui','governance','hygiene','all')){
+        $qualityPlans[$platform][$requestedStage]=& {
+            $windows=if($platform -eq 'windows'){'$true'}else{'$false'}
+            $linux=if($platform -eq 'linux'){'$true'}else{'$false'}
+            foreach($name in $names){
+                $node=$historicalAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name},$true)
+                . ([scriptblock]::Create($node.Extent.Text.Replace('$IsWindows',$windows)))
+            }
+            foreach($body in $qualityFunctions.Values){
+                . ([scriptblock]::Create($body.Replace('$IsWindows',$windows).Replace('$IsLinux',$linux)))
+            }
+            function Get-NpmCommand { if($platform -eq 'windows'){'npm.cmd'}else{'npm'} }
+            function Get-StrictClippyCommand { @('cargo','clippy','--locked','--workspace','--all-targets','--','-D','warnings') }
+            function Get-CargoFmtCommand { @('cargo','fmt','--all','--','--check') }
+            $Stage=$requestedStage; $AdvisoryFormat=$false; $StrictGitState=$true
+            $InventoryUntrackedFileLimit=25; $script:EmbodiedPythonVersion='3.15.0b1'
+            $savedVerify=$env:CLAW_VERIFY; $env:CLAW_VERIFY='1'
+            try {
+                $steps=@(Get-StepDefinitions)
+                $attributions=& ([scriptblock]::Create($assignments[0].Right.Extent.Text))
+                foreach($contract in @(Get-RuntimeContractDefinitions)){
+                    $attributions[$contract.Name]=@{
+                        SourceGate=if($Stage -eq 'all'){'runtime-all-contracts'}else{"runtime-$($contract.Group)-contracts"}
+                        SectionKind=$contract.SectionKind; SectionBin=$contract.SectionBin
+                        Filter=$null; RequiredTests=@($contract.RequiredTests)
+                    }
+                }
+                [ordered]@{steps=$steps;attributions=$attributions;selectedStages=@(Get-StageOrder $requestedStage)}
+            } finally { $env:CLAW_VERIFY=$savedVerify }
+        }
+    }
+}
+[ordered]@{functions=$proof;historical=$metadata.historical;current=$metadata.current;quality=$qualityPlans}|ConvertTo-Json -Depth 40 -Compress
 '''
     metadata = powershell_json(script, dict(historical=historical.decode('utf-8'),
-        current=(ROOT / module).read_text(encoding='utf-8')))
+        current=(ROOT / module).read_text(encoding='utf-8'), quality=quality_source.decode('utf-8')))
     equivalent = compare_runtime_metadata(metadata['historical'], metadata['current'])
+    current = {platform: {stage: {key: value[key] for key in ('steps', 'attributions', 'selectedStages')}
+        for stage in stages for value in [current_quality_plan(stage, platform)]}
+        for platform, stages in metadata['quality'].items()}
+    quality_equivalent = compare_quality_metadata(metadata['quality'], current)
     groups = [dict(Group=group['Group'], Commands=[dict(Command=batch['Command'], Contracts=batch['Contracts'])
               for batch in group['Commands']]) for group in equivalent['nonWindows']]
     return dict(seedModuleSha256=hashlib.sha256(historical).hexdigest(), currentModuleSha256=sha(ROOT / module),
+                seedQualityHead=FROZEN_QUALITY_HEAD, seedQualitySha256=hashlib.sha256(quality_source).hexdigest(),
                 qualityRegistrySha256=sha(ROOT / quality), runtimeManifestSha256=sha(ROOT / 'scripts/runtime-contracts.json'),
+                catalogSha256=sha(ROOT / 'scripts/quality-gates.json'), plannerSha256=sha(ROOT / 'scripts/quality-plan.py'),
+                qualityMetadataSha256=hashlib.sha256(json.dumps(quality_equivalent,
+                    sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest(),
                 functions=metadata['functions'], metadataSha256=hashlib.sha256(
                     json.dumps(equivalent, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()), groups
 
@@ -181,8 +272,8 @@ def create_baseline(seed_path, source_snapshot, environment_refs, history_ref):
         sourceSnapshot=dict(path=source_snapshot.relative_to(ROOT).as_posix(), sha256=sha(source_snapshot)),
         seed=dict(path=seed_path.relative_to(ROOT).as_posix(), sha256=FROZEN_BASE_SHA, head=seed['head']),
         history=history, executionEnvironment=copy.deepcopy(environment_refs), registryCompatibility=compatibility,
-        registryExtraction=dict(sourceSha256={name: snapshot['sources'][name] for name in seed['registryExtraction']['sourceSha256']},
-            method='Frozen registration fields with identical full quality registry and equivalent Windows/Linux runtime definitions and batches',
+        registryExtraction=dict(sourceSha256={name: snapshot['sources'][name] for name in REGISTRY_SOURCES},
+            method='Frozen registration fields with hash-bound historical quality metadata and equivalent catalog plans and runtime batches',
             selectedStage='all', strictGitState=True, rows=80, required=79, advisory=1, linuxGroups=groups),
         cargoLockSha256=locks['Cargo.lock'], guiLockSha256=locks['crates/claw-gui/package-lock.json'],
         counts=dict(allRows=dict(Pass=0, Fail=0, NotRun=80), requiredRows=dict(Pass=0, Fail=0, NotRun=79),
@@ -204,7 +295,7 @@ def validate_new_baseline(baseline, bind):
     assert compatibility == baseline['registryCompatibility']
     assert groups == baseline['registryExtraction']['linuxGroups']
     assert baseline['registryExtraction']['sourceSha256'] == {
-        name: snapshot['sources'][name] for name in seed['registryExtraction']['sourceSha256']}
+        name: snapshot['sources'][name] for name in REGISTRY_SOURCES}
     assert baseline['cargoLockSha256'] == snapshot['sources']['Cargo.lock']
     assert baseline['guiLockSha256'] == snapshot['sources']['crates/claw-gui/package-lock.json']
     assert [{key: row[key] for key in REGISTRATION_FIELDS if key in row} for row in baseline['rows']] == [
@@ -320,21 +411,9 @@ def direct_cargo_proof(proof, name, command, before, receipt, outer_sha, contrac
 
 
 def workspace_registry():
-    """Read only the original attribution assignment through PowerShell's AST."""
-    script = r'''
-$tokens=$null; $errors=$null
-$ast=[System.Management.Automation.Language.Parser]::ParseFile(
-    (Join-Path (Get-Location) 'scripts/quality-check.ps1'), [ref]$tokens, [ref]$errors)
-$assignment=@($ast.FindAll({param($node)
-    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-    $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-    $node.Left.VariablePath.UserPath -ceq 'script:AttributionSources'
-}, $true))
-if ($errors.Count -or $assignment.Count -ne 1) { throw 'Invalid workspace attribution registry' }
-. ([scriptblock]::Create($assignment[0].Extent.Text))
-$script:AttributionSources | ConvertTo-Json -Depth 8 -Compress
-'''
-    return powershell_json(script)
+    """Use the same catalog projection as the gate coordinator."""
+    return {name: spec for name, spec in current_quality_plan()['attributions'].items()
+            if spec['SourceGate'] == 'test-workspace'}
 
 
 def workspace_attributions(proof, before, outer_sha, registry, expected_names, source_state):
@@ -345,8 +424,12 @@ def workspace_attributions(proof, before, outer_sha, registry, expected_names, s
     assert proof['captureMode'] == 'merged-at-process'
     attribution = proof['workspaceAttribution']
     assert attribution['sourceGate'] == 'test-workspace' and attribution['runIdentity'] == outer_sha
-    assert attribution['registrySource'] == 'scripts/quality-check.ps1'
-    assert attribution['registrySha256'] == before['sources']['scripts/quality-check.ps1']
+    registry_source = attribution['registrySource']
+    assert registry_source in ('scripts/quality-gates.json', 'scripts/quality-check.ps1')
+    assert attribution['registrySha256'] == before['sources'][registry_source]
+    if registry_source == 'scripts/quality-gates.json':
+        assert attribution['plannerSource'] == 'scripts/quality-plan.py'
+        assert attribution['plannerSha256'] == before['sources']['scripts/quality-plan.py']
     assert attribution['logPath'] == proof['logPath'] and attribution['logSha256'] == proof['logSha256']
     assert proof['logSha256'] == proof['stdoutSha256'], 'workspace section log differs from captured execution'
     assert set(registry) == set(expected_names), 'workspace attribution registry differs from frozen coverage'
@@ -627,8 +710,11 @@ def collect_progress(args):
                 assert host_path(proof['logPath']) == log_path, 'workspace proof must use its real merged stdout'
                 assert proof['logSha256'] == receipt['stdoutSha256']
                 bind(log_path, proof['logSha256'])
-                registry_path = ROOT / 'scripts/quality-check.ps1'
-                bind(registry_path, before['sources']['scripts/quality-check.ps1'])
+                registry_source = proof['workspaceAttribution']['registrySource']
+                assert registry_source in ('scripts/quality-gates.json', 'scripts/quality-check.ps1')
+                bind(ROOT / registry_source, before['sources'][registry_source])
+                if registry_source == 'scripts/quality-gates.json':
+                    bind(ROOT / 'scripts/quality-plan.py', before['sources']['scripts/quality-plan.py'])
                 states = workspace_attributions(proof, before, sha(path), workspace_registry(), expected_names, state)
                 items = {item['name']: item for item in proof['workspaceAttribution']['rows']}
                 attribution_path = proof_path

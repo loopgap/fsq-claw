@@ -19,7 +19,7 @@ For **required** gates (`Required=true`; the runner computes `releaseRequired = 
 
 ## Current local evidence boundary
 
-全库软件检查由 `scripts/quality-check.ps1 -Stage all -StrictGitState` 组织，包含 Rust workspace、明确的 feature/profile、Python unittest、GUI Vitest、恢复及安全契约。`quick`/`core` 是独立开发入口，不在 `all` 中重复运行。不同平台或 feature 的证据不能互相替代。
+全库软件检查目前由 `scripts/quality-check.ps1 -Stage all -StrictGitState` 执行，包含 Rust workspace、明确的 feature/profile、Python unittest、GUI Vitest、恢复及安全契约。[`scripts/quality-gates.json`](../scripts/quality-gates.json) 登记阶段和非-runtime 门禁；runtime Cargo 命令与 required tests 继续以 [`scripts/runtime-contracts.json`](../scripts/runtime-contracts.json) 为唯一来源。两者共同组成计划输入，[`scripts/quality-plan.py`](../scripts/quality-plan.py) 只生成计划。PowerShell 仍拥有进程执行、日志、报告、缓存和 Docker 编排，因此执行器迁移尚未完成。`quick`/`core` 是独立开发入口，不在 `all` 中重复运行。不同平台或 feature 的证据不能互相替代。
 
 Linux CI 和本地完整门共用 `scripts/check-test-execution.ps1 -Group all`，合并 execution、skills、media、storage 的兼容 Cargo 目标；独立 hardware/recovery 阶段仍可单跑对应分组。目标明细行从同次分组日志核对实际 section 和必需用例，记录共享来源，不能算成第二次执行。批量使用 `--no-fail-fast` 收齐目标失败。恢复与安全专项、Python 和 GUI 共用 `quality-contracts.psm1` 的执行证据解析；零测试、全跳过、缺少父测试汇总、截断日志和子进程非零退出不能判为通过。测试框架自身的反例及 Cargo 缓存归属/清理检查均接入 hygiene 和 CI。
 
@@ -75,7 +75,7 @@ The Rust no-stub test reads the root Cargo workspace member list and scans each 
 
 ### Same-run test attribution
 
-`test-workspace`（`cargo test --locked --workspace --no-fail-fast`，默认特性、同一登记 Cargo 缓存）已经执行了 recovery 与 security 两个类别里 8 个契约门各自单独重跑的同一批测试二进制。这些门使用同运行归属（same-run attribution，定义表 `$script:AttributionSources` 在 `scripts/quality-check.ps1`）：运行循环按定义顺序执行、workspace 阶段先跑，归属门不再重复执行自己的命令，改为引用同一 runId 里 `test-workspace` 的那次执行。证据模型规则：
+`test-workspace`（`cargo test --locked --workspace --no-fail-fast`，默认特性、同一登记 Cargo 缓存）已经执行了 recovery 与 security 两个类别里 8 个契约门各自单独重跑的同一批测试二进制。这些门使用同运行归属（same-run attribution，登记于 `scripts/quality-gates.json`）：运行循环按定义顺序执行、workspace 阶段先跑，归属门不再重复执行自己的命令，改为引用同一 runId 里 `test-workspace` 的那次执行。证据模型规则：
 
 - 归属行与独立运行行可区分：归属行的 `Note` 以 `attributed to test-workspace in the same run (runId <id>)` 开头并写明 `own command not re-executed`，其 `LogPath`/`LogSha256`/`LogBytes`/退出码/时长继承自源门、指向同一日志文件——这是对同一次运行的引用，不是复制的第二条运行记录。
 - 三条硬保证：同 runId 绑定（源门只在本次运行已记录的结果里查找，归属行写明 runId，跨运行引用在结构上不可能）；源门失败时归属行显式连带失败（`Note` 注明 contract fails with it，绝不静默通过）；已执行计数从源日志继承——只有当源日志能证明对应测试段真实执行过（重计规则与 `RequireTestExecution` 相同），且声明了过滤器的门能在该段中找到自己的过滤测试结果行，归属才成立；否则该门回退为执行自己的命令，记录普通的执行行。
@@ -161,7 +161,7 @@ The GUI dependency gate runs both the full audit and `npm audit --omit=dev --aud
 
 ## 容器化门禁
 
-本节描述把门禁整体包进容器的执行口径。它改变的是"在哪里执行"，不改变任何门禁判定：容器内运行的是同一份 `scripts/quality-check.ps1` 与同一棵仓库树，证据经挂载落盘为宿主同一份文件。默认无网（`--network none`），构建镜像时的网络只发生在 `docker build` 阶段。
+本节描述当前 PowerShell runner 把门禁整体包进容器的执行口径。它改变的是"在哪里执行"，不改变任何门禁判定：容器内运行同一份 `scripts/quality-check.ps1` 与同一棵仓库树，证据经挂载落盘为宿主同一份文件。Python 计划层已接入，但进程/证据与 Docker 编排尚未迁移。默认无网（`--network none`），构建镜像时的网络只发生在 `docker build` 阶段。
 
 ### 分层（L0-L3）
 

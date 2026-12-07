@@ -544,17 +544,29 @@ class RequiredProgressTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self.helpers['workspace_attributions'](*values)
 
-    def test_workspace_registry_uses_only_original_assignment_ast(self):
+    def test_workspace_registry_projects_shared_catalog_without_powershell(self):
         values = self.workspace_proof()
-        result = type('Result', (), {'stdout': json.dumps(values[3])})()
-        with patch.object(self.helpers['subprocess'], 'run', return_value=result) as invoke:
+        entries = dict(values[3], runtime=dict(SourceGate='runtime-all-contracts'))
+        with patch.dict(self.helpers['workspace_registry'].__globals__,
+                        {'current_quality_plan': lambda: dict(attributions=entries)}), \
+                patch.object(self.helpers['subprocess'], 'run', side_effect=AssertionError('process started')):
             self.assertEqual(self.helpers['workspace_registry'](), values[3])
-        command = invoke.call_args.args[0]
-        self.assertEqual(command[:3], ['pwsh', '-NoProfile', '-Command'])
-        self.assertIn('AssignmentStatementAst', command[3])
-        self.assertIn("'script:AttributionSources'", command[3])
-        self.assertNotIn('Invoke-Step', command[3])
-        self.assertEqual(invoke.call_args.kwargs['encoding'], 'utf-8')
+
+    def test_workspace_attribution_binds_shared_catalog_source(self):
+        values = self.workspace_proof()
+        attribution = values[0]['workspaceAttribution']
+        attribution.update(registrySource='scripts/quality-gates.json', registrySha256='catalog-sha')
+        values[1]['sources']['scripts/quality-gates.json'] = 'catalog-sha'
+        attribution.update(plannerSource='scripts/quality-plan.py', plannerSha256='planner-sha')
+        values[1]['sources']['scripts/quality-plan.py'] = 'planner-sha'
+        self.assertTrue(all(state == 'Pass' for state in self.helpers['workspace_attributions'](*values).values()))
+        values[1]['sources']['scripts/quality-gates.json'] = 'changed'
+        with self.assertRaises(AssertionError):
+            self.helpers['workspace_attributions'](*values)
+        values[1]['sources']['scripts/quality-gates.json'] = 'catalog-sha'
+        values[1]['sources']['scripts/quality-plan.py'] = 'changed'
+        with self.assertRaises(AssertionError):
+            self.helpers['workspace_attributions'](*values)
 
     @staticmethod
     def selector_batch():
@@ -684,6 +696,8 @@ class RequiredProgressTests(unittest.TestCase):
                         sources={'Cargo.lock': 'cargo-lock', 'crates/claw-gui/package-lock.json': 'gui-lock',
                                  'scripts/quality-check.ps1': 'quality-sha',
                                  'scripts/quality-contracts.psm1': 'module-sha'})
+        snapshot['sources'].update({name: 'catalog-input-sha' for name in self.helpers['REGISTRY_SOURCES']
+                                    if name not in snapshot['sources']})
         source = write('snapshot.json', snapshot)
         plan = dict(minimal=dict(argv=['docker', 'run', '--rm', '--name', 'old-name',
             '--network', 'none', '--cpus', '2', '--memory', '4g', '--read-only',
@@ -820,15 +834,51 @@ class RequiredProgressTests(unittest.TestCase):
                     check(contract, baseline, prefix, bind)
 
     def test_registry_compatibility_rejects_quality_or_seed_module_drift(self):
+        quality = b'frozen quality'
         seed = dict(head='seed-head', registryExtraction=dict(sourceSha256={
-            'scripts/quality-check.ps1': 'quality-sha', 'scripts/quality-contracts.psm1': 'seed-module'}))
-        with patch.dict(self.helpers['registry_compatibility'].__globals__, {'sha': lambda path: 'other'}):
+            'scripts/quality-check.ps1': hashlib.sha256(quality).hexdigest(),
+            'scripts/quality-contracts.psm1': 'seed-module'}))
+        with patch.object(self.helpers['subprocess'], 'check_output', return_value=b'changed-quality'):
             with self.assertRaisesRegex(AssertionError, 'quality registry changed'):
                 self.helpers['registry_compatibility'](seed)
-        with patch.dict(self.helpers['registry_compatibility'].__globals__, {'sha': lambda path: 'quality-sha'}), \
-                patch.object(self.helpers['subprocess'], 'check_output', return_value=b'changed-module'):
+        with patch.object(self.helpers['subprocess'], 'check_output', side_effect=[quality, b'changed-module']):
             with self.assertRaises(AssertionError):
                 self.helpers['registry_compatibility'](seed)
+
+    @staticmethod
+    def quality_metadata():
+        projection = dict(steps=[dict(Name='contract', Command=['cargo', 'test'], Required=True,
+            RequiredPlatform='Linux', RequireTestExecution=True)], selectedStages=['hardware'],
+            attributions={'contract': dict(SourceGate='runtime-all-contracts', SectionKind='tests/contract.rs',
+                SectionBin='contract', Filter=None, RequiredTests=['first', 'second'])})
+        return {platform: {'all': copy.deepcopy(projection)} for platform in ('windows', 'linux', 'macos')}
+
+    def test_quality_metadata_requires_exact_command_platform_coverage_and_attribution(self):
+        original = self.quality_metadata()
+        for field, value in (('Command', ['cargo', 'test', '--ignored']), ('Required', False),
+                             ('RequiredPlatform', 'Any'), ('RequireTestExecution', False), ('Name', 'other')):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(original)
+                changed['linux']['all']['steps'][0][field] = value
+                with self.assertRaisesRegex(AssertionError, 'quality metadata changed'):
+                    self.helpers['compare_quality_metadata'](original, changed)
+        for field, value in (('SourceGate', 'test-workspace'), ('SectionKind', 'tests/other.rs'),
+                             ('SectionBin', 'other'), ('Filter', 'easier'), ('RequiredTests', ['first'])):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(original)
+                changed['linux']['all']['attributions']['contract'][field] = value
+                with self.assertRaises(AssertionError):
+                    self.helpers['compare_quality_metadata'](original, changed)
+        changed = copy.deepcopy(original)
+        changed['linux']['all']['attributions']['contract']['RequiredTests'].reverse()
+        self.assertEqual(self.helpers['compare_quality_metadata'](original, changed), original)
+        changed['linux']['all']['attributions']['contract']['RequiredTests'].append('first')
+        with self.assertRaisesRegex(AssertionError, 'duplicate'):
+            self.helpers['compare_quality_metadata'](original, changed)
+        for platform in ('windows', 'linux', 'macos'):
+            changed = copy.deepcopy(original); changed.pop(platform)
+            with self.assertRaisesRegex(AssertionError, 'platform set changed'):
+                self.helpers['compare_quality_metadata'](original, changed)
 
     @staticmethod
     def runtime_metadata():
@@ -905,17 +955,25 @@ class RequiredProgressTests(unittest.TestCase):
 
     def test_registry_compatibility_ast_selects_only_metadata_and_binds_manifest(self):
         module = b'historical module'
+        quality = b'historical quality'
         seed = dict(head='seed-head', registryExtraction=dict(sourceSha256={
-            'scripts/quality-check.ps1': 'quality-sha', 'scripts/quality-contracts.psm1': hashlib.sha256(module).hexdigest()}))
+            'scripts/quality-check.ps1': hashlib.sha256(quality).hexdigest(),
+            'scripts/quality-contracts.psm1': hashlib.sha256(module).hexdigest()}))
         metadata = self.runtime_metadata()
+        quality_metadata = self.quality_metadata()
         result = type('Result', (), {'stdout': json.dumps(dict(functions={'proof': 'sha'},
-            historical=metadata, current=metadata))})()
-        with patch.dict(self.helpers['registry_compatibility'].__globals__, {'sha': lambda path: 'quality-sha'}), \
-                patch.object(self.helpers['subprocess'], 'check_output', return_value=module), \
+            historical=metadata, current=metadata, quality=quality_metadata))})()
+        with patch.dict(self.helpers['registry_compatibility'].__globals__, {'sha': lambda path: 'quality-sha',
+                'current_quality_plan': lambda stage, platform: quality_metadata[platform][stage]}), \
+                patch.object(self.helpers['subprocess'], 'check_output', side_effect=[quality, module]), \
                 patch.object(self.helpers['subprocess'], 'run', return_value=result) as invoke:
             proof, groups = self.helpers['registry_compatibility'](seed)
         self.assertEqual(proof['runtimeManifestSha256'], 'quality-sha')
+        self.assertEqual(proof['catalogSha256'], 'quality-sha')
+        self.assertEqual(proof['plannerSha256'], 'quality-sha')
+        self.assertEqual(proof['seedQualitySha256'], hashlib.sha256(quality).hexdigest())
         self.assertEqual(len(proof['metadataSha256']), 64)
+        self.assertEqual(len(proof['qualityMetadataSha256']), 64)
         self.assertEqual(groups[0], dict(Group='execution', Commands=[dict(
             Command=metadata['nonWindows'][0]['Commands'][0]['Command'], Contracts=['contract'])]))
         script = invoke.call_args.args[0][-1]

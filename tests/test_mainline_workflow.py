@@ -42,7 +42,7 @@ class WorkflowTests(unittest.TestCase):
             path.write_text('{}', encoding='utf-8')
         (self.root / 'scripts').mkdir()
         sources = ('quality-check.ps1', 'quality-contracts.psm1', 'check-test-execution.ps1',
-            'runtime-contracts.json',
+            'runtime-contracts.json', 'quality-gates.json', 'quality-plan.py',
             'mainline-required-progress.py', 'mainline-workflow.py', 'mainline-run.py',
             'mainline-test-evidence.ps1', 'verification-cache-artifacts.py')
         for name in sources:
