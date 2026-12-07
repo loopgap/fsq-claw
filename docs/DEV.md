@@ -155,6 +155,7 @@ scripts/
 ├── verification-cache-artifacts.py    # 精确测试 ELF 的压缩保全与按计划回收
 ├── gate.ps1 / gate.sh                # 统一镜像入口，转交同一质量门禁
 ├── runtime-contracts.json            # 本地与 Linux CI 共用的 runtime 测试契约清单
+├── verification-image.py             # 跨平台只读镜像门禁；正式验收要求仅保留一个项目镜像标签
 ├── check-test-execution.ps1           # CI 复用 unittest/Vitest 执行计数，拒绝零测试或全部跳过
 ├── capture-test-failure.py            # Linux Cargo 契约门失败后有界留存首份急停夹具
 ├── check-governance.ps1               # 协作与治理检查

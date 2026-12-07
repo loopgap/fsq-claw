@@ -1,0 +1,194 @@
+"""Image-gate regressions run in the existing cross-platform unittest discovery."""
+import contextlib
+import copy
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[3]
+SPEC = importlib.util.spec_from_file_location('verification_image', ROOT / 'scripts/verification-image.py')
+gate = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(gate)
+
+
+class VerificationImageTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix='image gate ', dir=ROOT / '.tmp')
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        for name in ('scripts/quality-check.ps1', 'docker/verify.Dockerfile', '.github/workflows/quality.yml'):
+            target = self.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((ROOT / name).read_bytes())
+        self.tag, self.pin = gate.image_contract(self.root)
+        repository, tag = self.tag.rsplit(':', 1)
+        self.row = dict(Repository=repository, Tag=tag, ID=self.pin)
+
+    def edit(self, name, transform):
+        path = self.root / name
+        path.write_text(transform(path.read_text(encoding='utf-8')), encoding='utf-8')
+
+    def test_existing_tag_and_pin_have_one_owner(self):
+        self.assertEqual(gate.image_contract(ROOT), (self.tag, self.pin))
+        self.edit('scripts/quality-check.ps1', lambda text: text + f'\n$script:VerifyImageRef = "{self.tag}"\n')
+        with self.assertRaisesRegex(ValueError, 'one registered'):
+            gate.image_contract(self.root)
+
+    def test_duplicate_or_missing_pin_is_rejected(self):
+        for replacement in ('', f'# IMAGE-ID-PIN: {self.pin}\n# IMAGE-ID-PIN: {self.pin}'):
+            with self.subTest(replacement=replacement):
+                source = (ROOT / 'docker/verify.Dockerfile').read_text(encoding='utf-8')
+                lines = [line for line in source.splitlines() if 'IMAGE-ID-PIN:' not in line]
+                (self.root / 'docker/verify.Dockerfile').write_text('\n'.join(lines) + '\n' + replacement,
+                                                                  encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, 'one Dockerfile'):
+                    gate.image_contract(self.root)
+
+    def test_from_and_copy_cannot_depend_on_retired_local_images(self):
+        for line in ('FROM fsq-claw-old:tag AS old', ' COPY --from=fsq-claw-old:tag /bin/tool /bin/tool'):
+            with self.subTest(line=line):
+                source = (ROOT / 'docker/verify.Dockerfile').read_text(encoding='utf-8')
+                (self.root / 'docker/verify.Dockerfile').write_text(source + '\n' + line, encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, 'self-contained'):
+                    gate.image_contract(self.root)
+
+    def test_missing_build_selfcheck_and_duplicate_recipe_are_rejected(self):
+        self.edit('docker/verify.Dockerfile', lambda text: text.replace(
+            'RUN python /opt/fsq-mujoco4/test_mujoco4.py', 'RUN true'))
+        with self.assertRaisesRegex(ValueError, 'self-check'):
+            gate.image_contract(self.root)
+        (self.root / 'docker/verify.Dockerfile').write_bytes((ROOT / 'docker/verify.Dockerfile').read_bytes())
+        target = self.root / 'integrations/microduck/embedded-builder.Dockerfile'
+        target.parent.mkdir(parents=True)
+        target.write_text('FROM retired', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'redundant Dockerfile'):
+            gate.image_contract(self.root)
+
+    def test_ci_cannot_keep_a_second_recipe(self):
+        self.edit('.github/workflows/quality.yml', lambda text: text + '\n# embedded-builder.Dockerfile\n')
+        with self.assertRaisesRegex(ValueError, 'CI must use'):
+            gate.image_contract(self.root)
+
+    def test_inventory_accepts_only_the_single_full_canonical_identity(self):
+        gate.single_image_inventory(json.dumps(self.row), self.tag, self.pin)
+        invalid = ['', '{}', 'not-json', '[]', json.dumps(self.row) + '\n' + json.dumps(self.row)]
+        for field, value in (('Repository', 'unrelated'), ('Tag', 'candidate'), ('ID', self.pin[7:19])):
+            invalid.append(json.dumps(dict(self.row, **{field: value})))
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                gate.single_image_inventory(value, self.tag, self.pin)
+
+    def test_both_aliases_and_distinct_old_images_block_official_acceptance(self):
+        for old_id in (self.pin, 'sha256:' + 'a' * 64):
+            with self.subTest(old_id=old_id):
+                old = dict(self.row, Tag='retired', ID=old_id)
+                with self.assertRaisesRegex(ValueError, 'keep only'):
+                    gate.single_image_inventory(json.dumps(self.row) + '\n' + json.dumps(old), self.tag, self.pin)
+
+    def test_legacy_project_repositories_and_external_aliases_are_rejected(self):
+        for repository, image_id in (
+                ('fsq-claw-builder', 'sha256:' + 'a' * 64),
+                ('fsq-claw-stage3', 'sha256:' + 'a' * 64),
+                ('fsq-microduck-builder', 'sha256:' + 'a' * 64),
+                ('registry.example/team/fsq-claw-builder', 'sha256:' + 'a' * 64),
+                ('another-name', self.pin)):
+            with self.subTest(repository=repository):
+                old = dict(self.row, Repository=repository, Tag='retired', ID=image_id)
+                with self.assertRaisesRegex(ValueError, 'keep only'):
+                    gate.single_image_inventory(json.dumps(self.row) + '\n' + json.dumps(old), self.tag, self.pin)
+
+    def test_unrelated_images_do_not_affect_project_retirement(self):
+        unrelated = [dict(Repository=name, Tag='unrelated', ID='sha256:' + 'c' * 64)
+                     for name in ('node', 'deepseek-pp', '<none>')]
+        gate.single_image_inventory('\n'.join(json.dumps(row) for row in [*unrelated, self.row]),
+                                    self.tag, self.pin)
+
+    def test_malformed_inventory_rows_cannot_be_filtered_away(self):
+        for invalid in ([], None, {}, {'Repository': 'node', 'Tag': 'latest', 'ID': None}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'invalid Docker inventory'):
+                gate.single_image_inventory(json.dumps(self.row) + '\n' + json.dumps(invalid), self.tag, self.pin)
+
+    def execute(self, argv=(), results=None):
+        defaults = [subprocess.CompletedProcess([], 0, '', ''),
+                    subprocess.CompletedProcess([], 0, self.pin + '\n', ''),
+                    subprocess.CompletedProcess([], 0, json.dumps(self.row) + '\n', ''),
+                    subprocess.CompletedProcess([], 0, 'capabilities', '')]
+        with mock.patch.object(gate, 'ROOT', self.root), \
+                mock.patch.object(gate.shutil, 'which', return_value='path with spaces/docker') as which, \
+                mock.patch.object(gate.subprocess, 'run', side_effect=results or defaults) as run, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            code = gate.main(list(argv))
+        return code, output.getvalue(), run.call_args_list, which.call_count
+
+    def test_official_gate_uses_one_offline_container_and_never_mutates_images(self):
+        code, output, calls, _ = self.execute()
+        self.assertEqual(code, 0, output)
+        arguments = [call.args[0] for call in calls]
+        self.assertEqual(arguments[-1], ['path with spaces/docker', 'run', '--rm', '--network', 'none',
+                         '--entrypoint', 'sh', self.tag, '-c', gate.CAPABILITY_PROBE])
+        self.assertEqual(sum(argv[1] == 'run' for argv in arguments), 1)
+        self.assertEqual([argv[1:3] for argv in arguments[:-1]], [['version'], ['image', 'inspect'], ['image', 'ls']])
+        self.assertEqual(arguments[2][3:], ['--all', '--no-trunc', '--format', '{{json .}}'])
+        for call in calls:
+            self.assertEqual(call.kwargs, dict(capture_output=True, encoding='utf-8', check=False))
+
+    def test_extra_tag_stops_before_capability_container(self):
+        rows = json.dumps(self.row) + '\n' + json.dumps(dict(self.row, Tag='candidate'))
+        results = [subprocess.CompletedProcess([], 0, '', ''),
+                   subprocess.CompletedProcess([], 0, self.pin, ''),
+                   subprocess.CompletedProcess([], 0, rows, '')]
+        code, output, calls, _ = self.execute(results=results)
+        self.assertEqual(code, 1)
+        self.assertIn('keep only', output)
+        self.assertEqual(len(calls), 3)
+
+    def test_explicit_candidate_checks_capabilities_without_claiming_retirement(self):
+        results = [subprocess.CompletedProcess([], 0, '', ''),
+                   subprocess.CompletedProcess([], 0, 'sha256:' + 'b' * 64, ''),
+                   subprocess.CompletedProcess([], 0, '', '')]
+        code, output, calls, _ = self.execute(('--candidate', '--image', 'fsq-claw-verify:candidate'), results)
+        self.assertEqual(code, 0, output)
+        self.assertIn('candidate image', output)
+        self.assertNotIn('single official', output)
+        self.assertEqual(len(calls), 3)
+
+    def test_reference_misuse_fails_before_docker(self):
+        for argv in (('--candidate', '--image', self.tag), ('--candidate',), ('--image', 'other'), ('--image', ' ')):
+            with self.subTest(argv=argv):
+                code, _, calls, which_calls = self.execute(argv)
+                self.assertEqual((code, len(calls), which_calls), (1, 0, 0))
+
+    def test_missing_docker_and_unavailable_daemon_are_not_run(self):
+        with mock.patch.object(gate.shutil, 'which', return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gate.check(self.root), 2)
+        for response in (OSError('pipe unavailable'), subprocess.CompletedProcess([], 1, '', 'denied')):
+            code, output, calls, _ = self.execute(results=[response])
+            self.assertEqual(code, 2)
+            self.assertIn('[NotRun]', output)
+            self.assertEqual(len(calls), 1)
+
+    def test_command_errors_and_malformed_ids_never_pass(self):
+        success = [subprocess.CompletedProcess([], 0, '', ''),
+                   subprocess.CompletedProcess([], 0, self.pin, ''),
+                   subprocess.CompletedProcess([], 0, json.dumps(self.row), ''),
+                   subprocess.CompletedProcess([], 0, '', '')]
+        for index in (1, 2, 3):
+            with self.subTest(index=index):
+                results = copy.deepcopy(success)
+                results[index] = subprocess.CompletedProcess([], 9, '', '故障 ✓')
+                code, output, _, _ = self.execute(results=results)
+                self.assertEqual(code, 1)
+                self.assertIn('故障 ✓', output)
+        for inspected in ('', self.pin[7:19], 'sha256:' + 'f' * 64):
+            results = [success[0], subprocess.CompletedProcess([], 0, inspected, '')]
+            self.assertEqual(self.execute(results=results)[0], 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

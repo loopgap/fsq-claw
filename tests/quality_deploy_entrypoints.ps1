@@ -50,16 +50,11 @@ try {
     if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
 }
 
-Import-TestedFunction (Join-Path $repoRoot "tests/quality_verify_image.ps1") "Get-DockerfileReferences"
-$references = @(Get-DockerfileReferences @("FROM fsq-claw-old:tag AS old", " COPY --from=old /bin/tool /bin/tool", "RUN true"))
-if ($references.Count -ne 2 -or $references[0].Ref -ne "fsq-claw-old:tag" -or $references[1].Ref -ne "old") {
-    throw "Dockerfile FROM or COPY --from reference was omitted"
-}
 $qualitySource = [IO.File]::ReadAllText((Join-Path $repoRoot "scripts/quality-check.ps1"))
 if ($qualitySource -notmatch '(?m)^\$script:VerifyImageRef = "fsq-claw-verify:20261207"\s*$') {
     throw "Default gate image still requires the retired alias"
 }
-Write-Output "PASS Dockerfile references and default image contract"
+Write-Output "PASS default image contract; Dockerfile checks use the shared Python image gate"
 
 $originalVerify = $env:CLAW_VERIFY
 try {

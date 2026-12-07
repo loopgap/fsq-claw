@@ -29,6 +29,14 @@ A migration step is accepted only when old and new plans or results match on the
 
 The first step is implemented with this refactor: the PowerShell runtime-contract adapter now reads the shared JSON list; the broader coordinator, Docker wrapper, and CI migration remain pending.
 
+## Image-check migration
+
+`scripts/verification-image.py` owns the image gate using Python's standard library. The existing `tests/quality_verify_image.ps1` entry only selects the registered offline Python version, forwards parameters, and returns its exit code. The quality runner still owns the gate ID, logs and evidence; this checker does not create another report store. `tools/embodied/tests/test_verification_image.py` is discovered by the existing Python gate.
+
+The registered tag remains in `quality-check.ps1` and the immutable ID in `docker/verify.Dockerfile`; the Python checker reads both owners. Official acceptance reads the full image inventory and requires exactly that single tag and ID across `fsq-claw-*` and legacy `fsq-microduck-*` repository names, including namespaced repositories, alongside the existing build-recipe, CI and offline capability checks. An alias to the same ID under any repository name also fails retirement acceptance. Unrelated image IDs are outside this check. Explicit candidate mode permits temporary coexistence for pre-promotion capability tests and never satisfies official retirement acceptance.
+
+Promotion is complete only after capability/deployment validation, canonical tag/pin alignment, consumer inspection, removal of the precise obsolete project references, and a passing default image gate. Do not retain a second rollback image or candidate alias after promotion. Preserve historical receipts and the reproducible Dockerfile; rebuilding an old image has a cost. Unrelated repositories, build cache, volumes and containers are outside this image-retirement operation. The checker is read-only and never prunes or removes images itself.
+
 ## Compatibility and migration boundaries
 
 Registration checks behavior rather than function spelling. The frozen seed and historical Git module stay hash-bound and read-only. AST extraction executes only the two runtime metadata functions for both supported platform projections. Compare every definition field and batch command, package, and section membership; preserve definition, argument, group, and batch order. Required test names form a set: reject duplicates and compare sorted names. Bind the current manifest, adapter, and normalized metadata hashes to the new baseline. Do not inherit historical execution results.
