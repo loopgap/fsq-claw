@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import runpy
+import shutil
 import sys
 import tempfile
 import unittest
@@ -545,13 +546,15 @@ class RequiredProgressTests(unittest.TestCase):
 
     def test_workspace_registry_uses_only_original_assignment_ast(self):
         values = self.workspace_proof()
-        with patch.object(self.helpers['subprocess'], 'check_output', return_value=json.dumps(values[3])) as invoke:
+        result = type('Result', (), {'stdout': json.dumps(values[3])})()
+        with patch.object(self.helpers['subprocess'], 'run', return_value=result) as invoke:
             self.assertEqual(self.helpers['workspace_registry'](), values[3])
         command = invoke.call_args.args[0]
         self.assertEqual(command[:3], ['pwsh', '-NoProfile', '-Command'])
         self.assertIn('AssignmentStatementAst', command[3])
         self.assertIn("'script:AttributionSources'", command[3])
         self.assertNotIn('Invoke-Step', command[3])
+        self.assertEqual(invoke.call_args.kwargs['encoding'], 'utf-8')
 
     @staticmethod
     def selector_batch():
@@ -827,19 +830,99 @@ class RequiredProgressTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 self.helpers['registry_compatibility'](seed)
 
-    def test_registry_compatibility_ast_proof_checks_unique_complete_function_text(self):
+    @staticmethod
+    def runtime_metadata():
+        definition = dict(Name='contract', Group='execution', Package='claw-api',
+            Command=['cargo', 'test', '--locked', '-p', 'claw-api', '--lib'],
+            Stage='recovery', Category='Recovery', SectionKind='unittests src/lib.rs',
+            SectionBin='claw_api', RequiredTests=['first', 'second'])
+        groups = [dict(Group=group, Definitions=[copy.deepcopy(definition)], Commands=[dict(
+            Package='claw-api', Command=definition['Command'] + ['--', '--exact', 'first', 'second'],
+            Contracts=['contract'])]) for group in ('execution', 'skills', 'media', 'storage', 'all')]
+        return dict(windows=copy.deepcopy(groups), nonWindows=copy.deepcopy(groups))
+
+    def test_runtime_compatibility_allows_required_test_order_without_mutating_inputs(self):
+        historical = self.runtime_metadata()
+        current = copy.deepcopy(historical)
+        current['nonWindows'][0]['Definitions'][0]['RequiredTests'].reverse()
+        before = copy.deepcopy(current)
+        compared = self.helpers['compare_runtime_metadata'](historical, current)
+        self.assertEqual(compared, historical)
+        self.assertEqual(current, before)
+
+    def test_runtime_compatibility_rejects_definition_and_batch_drift(self):
+        historical = self.runtime_metadata()
+        for platform in ('windows', 'nonWindows'):
+            for field, value in (
+                ('Name', 'other'), ('Group', 'storage'), ('Package', 'claw-runtime'),
+                ('Command', ['cargo', 'test', '-p', 'claw-api', '--locked', '--lib']),
+                ('Stage', 'hardware'), ('Category', 'HardwareContract'),
+                ('SectionKind', 'tests/other.rs'), ('SectionBin', 'other'),
+                ('RequiredTests', ['first']), ('RequiredTests', ['first', 'second', 'second'])):
+                with self.subTest(platform=platform, field=field, value=value):
+                    current = copy.deepcopy(historical)
+                    current[platform][0]['Definitions'][0][field] = value
+                    with self.assertRaises(AssertionError):
+                        self.helpers['compare_runtime_metadata'](historical, current)
+            for change in ('platform', 'group-order', 'definition', 'batch', 'command', 'sections', 'package'):
+                with self.subTest(platform=platform, change=change):
+                    current = copy.deepcopy(historical)
+                    groups = current[platform]
+                    if change == 'platform': current.pop(platform)
+                    elif change == 'group-order': groups.reverse()
+                    elif change == 'definition': groups[0]['Definitions'].append(copy.deepcopy(groups[0]['Definitions'][0]))
+                    elif change == 'batch': groups[0]['Commands'].clear()
+                    elif change == 'command': groups[0]['Commands'][0]['Command'].reverse()
+                    elif change == 'sections': groups[0]['Commands'][0]['Contracts'].append('other')
+                    else: groups[0]['Commands'][0]['Package'] = 'other'
+                    with self.assertRaises(AssertionError):
+                        self.helpers['compare_runtime_metadata'](historical, current)
+
+    def test_powershell_json_uses_strict_utf8_and_preserves_process_failures(self):
+        payload = {'value': '\u4e2d\u6587 \u2713'}
+        result = type('Result', (), {'stdout': json.dumps(payload, ensure_ascii=False)})()
+        with patch.object(self.helpers['subprocess'], 'run', return_value=result) as invoke:
+            self.assertEqual(self.helpers['powershell_json']('script', payload), payload)
+        options = invoke.call_args.kwargs
+        self.assertEqual(options['input'], json.dumps(payload, ensure_ascii=False))
+        self.assertEqual(options['encoding'], 'utf-8')
+        self.assertNotIn('errors', options)
+        self.assertTrue(options['check'])
+        script = invoke.call_args.args[0][-1]
+        self.assertIn('[Console]::InputEncoding=$utf8', script)
+        self.assertIn('[Console]::OutputEncoding=$utf8', script)
+        self.assertIn('$OutputEncoding=$utf8', script)
+        error = self.helpers['subprocess'].CalledProcessError(1, ['pwsh'], stderr='failure')
+        with patch.object(self.helpers['subprocess'], 'run', side_effect=error):
+            with self.assertRaises(self.helpers['subprocess'].CalledProcessError):
+                self.helpers['powershell_json']('script')
+
+    @unittest.skipUnless(shutil.which('pwsh'), 'PowerShell JSON boundary requires pwsh')
+    def test_powershell_json_roundtrips_non_ascii_through_real_pipes(self):
+        payload = {'value': '\u4e2d\u6587 \u2713'}
+        self.assertEqual(self.helpers['powershell_json'](
+            '[Console]::In.ReadToEnd() | ConvertFrom-Json | ConvertTo-Json -Compress', payload), payload)
+
+    def test_registry_compatibility_ast_selects_only_metadata_and_binds_manifest(self):
         module = b'historical module'
         seed = dict(head='seed-head', registryExtraction=dict(sourceSha256={
             'scripts/quality-check.ps1': 'quality-sha', 'scripts/quality-contracts.psm1': hashlib.sha256(module).hexdigest()}))
-        result = type('Result', (), {'stdout': json.dumps(dict(functions={'proof': 'sha'}, linuxGroups=[]))})()
+        metadata = self.runtime_metadata()
+        result = type('Result', (), {'stdout': json.dumps(dict(functions={'proof': 'sha'},
+            historical=metadata, current=metadata))})()
         with patch.dict(self.helpers['registry_compatibility'].__globals__, {'sha': lambda path: 'quality-sha'}), \
                 patch.object(self.helpers['subprocess'], 'check_output', return_value=module), \
                 patch.object(self.helpers['subprocess'], 'run', return_value=result) as invoke:
-            self.helpers['registry_compatibility'](seed)
+            proof, groups = self.helpers['registry_compatibility'](seed)
+        self.assertEqual(proof['runtimeManifestSha256'], 'quality-sha')
+        self.assertEqual(len(proof['metadataSha256']), 64)
+        self.assertEqual(groups[0], dict(Group='execution', Commands=[dict(
+            Command=metadata['nonWindows'][0]['Commands'][0]['Command'], Contracts=['contract'])]))
         script = invoke.call_args.args[0][-1]
         self.assertIn('FunctionDefinitionAst', script)
         self.assertIn('$nodes.Count -ne 1', script)
-        self.assertIn('$functions[$name] -cne $text', script)
+        self.assertNotIn('$functions[$name] -cne $text', script)
+        self.assertIn("@('windows','nonWindows')", script)
         self.assertIn('Get-RuntimeContractDefinitions', script)
         self.assertIn('Get-RuntimeContractBatches', script)
         self.assertNotIn('Invoke-ContractTest', script)

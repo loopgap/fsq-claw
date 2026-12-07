@@ -61,46 +61,96 @@ def source_snapshot_matches(snapshot):
     assert snapshot == runner['baseline'](ROOT), 'registered source snapshot differs from current inputs'
 
 
+def powershell_json(script, payload=None):
+    """Use strict UTF-8 for both directions of a PowerShell JSON exchange."""
+    prelude = r'''
+$ErrorActionPreference='Stop'
+$utf8=[Text.UTF8Encoding]::new($false)
+[Console]::InputEncoding=$utf8
+[Console]::OutputEncoding=$utf8
+$OutputEncoding=$utf8
+'''
+    result = subprocess.run(['pwsh', '-NoProfile', '-Command', prelude + script], cwd=ROOT,
+        input=None if payload is None else json.dumps(payload, ensure_ascii=False),
+        encoding='utf-8', capture_output=True, check=True)
+    return json.loads(result.stdout)
+
+
+def compare_runtime_metadata(historical, current):
+    """Compare execution order exactly, treating required test names as a set."""
+    values = copy.deepcopy([historical, current])
+    for platforms in values:
+        assert set(platforms) == {'windows', 'nonWindows'}, 'runtime platform set changed'
+        for groups in platforms.values():
+            assert [group['Group'] for group in groups] == ['execution', 'skills', 'media', 'storage', 'all']
+            for group in groups:
+                for definition in group['Definitions']:
+                    tests = definition['RequiredTests']
+                    assert len(tests) == len(set(tests)), 'duplicate runtime required test'
+                    definition['RequiredTests'] = sorted(tests)
+    for platform in ('windows', 'nonWindows'):
+        for expected, observed in zip(values[0][platform], values[1][platform], strict=True):
+            location = platform + '/' + expected['Group']
+            assert expected['Definitions'] == observed['Definitions'], f'runtime definitions changed: {location}'
+            assert expected['Commands'] == observed['Commands'], f'runtime batches changed: {location}'
+    return values[1]
+
+
 def registry_compatibility(seed):
     quality, module = 'scripts/quality-check.ps1', 'scripts/quality-contracts.psm1'
     assert sha(ROOT / quality) == seed['registryExtraction']['sourceSha256'][quality], 'quality registry changed'
     historical = subprocess.check_output(['git', 'show', seed['head'] + ':' + module], cwd=ROOT)
     assert hashlib.sha256(historical).hexdigest() == seed['registryExtraction']['sourceSha256'][module]
     script = r'''
-$ErrorActionPreference='Stop'
 $inputData=[Console]::In.ReadToEnd() | ConvertFrom-Json
 $names=@('Get-RuntimeContractDefinitions','Get-RuntimeContractBatches')
-$functions=@{}
 $proof=[ordered]@{}
-foreach ($source in @($inputData.historical,$inputData.current)) {
+$metadata=[ordered]@{}
+foreach ($version in @('historical','current')) {
+    $source=$inputData.$version
     $tokens=$null; $errors=$null
     $ast=[Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors)
     if($errors.Count){throw 'Registry module does not parse'}
+    $functions=@{}
+    $proof[$version]=[ordered]@{}
     foreach($name in $names){
         $nodes=@($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name},$true))
         if($nodes.Count -ne 1){throw "Registry function must be unique: $name"}
         $text=$nodes[0].Extent.Text
-        if($functions.ContainsKey($name) -and $functions[$name] -cne $text){throw "Registry function changed: $name"}
         $functions[$name]=$text
-        $proof[$name]=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text))).ToLowerInvariant()
+        $proof[$version][$name]=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text))).ToLowerInvariant()
+    }
+    $metadata[$version]=[ordered]@{}
+    foreach($platform in @('windows','nonWindows')){
+        # Only the two selected metadata functions execute; never the gate runner.
+        $metadata[$version][$platform]=@(& {
+            $flag=if($platform -eq 'windows'){'$true'}else{'$false'}
+            foreach($name in $names){
+                $body=$functions[$name].Replace('$IsWindows',$flag).Replace('$PSScriptRoot',"(Join-Path (Get-Location) 'scripts')")
+                . ([scriptblock]::Create($body))
+            }
+            foreach($group in @('execution','skills','media','storage','all')){
+                $definitions=@(Get-RuntimeContractDefinitions -Group $group)
+                [ordered]@{Group=$group;Definitions=$definitions;Commands=@(
+                    Get-RuntimeContractBatches -Contracts $definitions | ForEach-Object {
+                        [ordered]@{Package=$_.Package;Command=@($_.Command);Contracts=@($_.Sections.Name)}
+                    }
+                )}
+            }
+        })
     }
 }
-# Only these proven metadata functions execute, with Linux platform expressions.
-foreach($name in $names){. ([scriptblock]::Create($functions[$name].Replace('$IsWindows','$false')))}
-$groups=@(foreach($group in @('execution','skills','media','storage','all')){
-    $definitions=@(Get-RuntimeContractDefinitions -Group $group)
-    [ordered]@{Group=$group;Commands=@(Get-RuntimeContractBatches -Contracts $definitions | ForEach-Object {
-        [ordered]@{Command=@($_.Command);Contracts=@($_.Sections.Name)}
-    })}
-})
-[ordered]@{functions=$proof;linuxGroups=$groups}|ConvertTo-Json -Depth 30 -Compress
+[ordered]@{functions=$proof;historical=$metadata.historical;current=$metadata.current}|ConvertTo-Json -Depth 30 -Compress
 '''
-    result = subprocess.run(['pwsh', '-NoProfile', '-Command', script], cwd=ROOT,
-        input=json.dumps(dict(historical=historical.decode('utf-8'), current=(ROOT / module).read_text(encoding='utf-8'))),
-        text=True, capture_output=True, check=True)
-    metadata = json.loads(result.stdout)
+    metadata = powershell_json(script, dict(historical=historical.decode('utf-8'),
+        current=(ROOT / module).read_text(encoding='utf-8')))
+    equivalent = compare_runtime_metadata(metadata['historical'], metadata['current'])
+    groups = [dict(Group=group['Group'], Commands=[dict(Command=batch['Command'], Contracts=batch['Contracts'])
+              for batch in group['Commands']]) for group in equivalent['nonWindows']]
     return dict(seedModuleSha256=hashlib.sha256(historical).hexdigest(), currentModuleSha256=sha(ROOT / module),
-                qualityRegistrySha256=sha(ROOT / quality), functions=metadata['functions']), metadata['linuxGroups']
+                qualityRegistrySha256=sha(ROOT / quality), runtimeManifestSha256=sha(ROOT / 'scripts/runtime-contracts.json'),
+                functions=metadata['functions'], metadataSha256=hashlib.sha256(
+                    json.dumps(equivalent, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()), groups
 
 
 def create_baseline(seed_path, source_snapshot, environment_refs, history_ref):
@@ -132,7 +182,7 @@ def create_baseline(seed_path, source_snapshot, environment_refs, history_ref):
         seed=dict(path=seed_path.relative_to(ROOT).as_posix(), sha256=FROZEN_BASE_SHA, head=seed['head']),
         history=history, executionEnvironment=copy.deepcopy(environment_refs), registryCompatibility=compatibility,
         registryExtraction=dict(sourceSha256={name: snapshot['sources'][name] for name in seed['registryExtraction']['sourceSha256']},
-            method='Frozen registration fields with identical full quality registry and AST-proven runtime metadata functions',
+            method='Frozen registration fields with identical full quality registry and equivalent Windows/Linux runtime definitions and batches',
             selectedStage='all', strictGitState=True, rows=80, required=79, advisory=1, linuxGroups=groups),
         cargoLockSha256=locks['Cargo.lock'], guiLockSha256=locks['crates/claw-gui/package-lock.json'],
         counts=dict(allRows=dict(Pass=0, Fail=0, NotRun=80), requiredRows=dict(Pass=0, Fail=0, NotRun=79),
@@ -284,8 +334,7 @@ if ($errors.Count -or $assignment.Count -ne 1) { throw 'Invalid workspace attrib
 . ([scriptblock]::Create($assignment[0].Extent.Text))
 $script:AttributionSources | ConvertTo-Json -Depth 8 -Compress
 '''
-    result = subprocess.check_output(['pwsh', '-NoProfile', '-Command', script], cwd=ROOT, text=True)
-    return json.loads(result)
+    return powershell_json(script)
 
 
 def workspace_attributions(proof, before, outer_sha, registry, expected_names, source_state):

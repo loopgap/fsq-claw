@@ -28,3 +28,19 @@ This choice avoids requiring Cargo to build the coordinator before it can test C
 A migration step is accepted only when old and new plans or results match on the same inputs and the required contract tests pass. Full replacement is complete only when repository search finds no old coordinator callers, the full required gate set runs on supported hosts, local and CI gate IDs agree, cache ownership and budget tests pass, historical schema-2 reports remain readable, and a current clean-HEAD registration confirms the result. HIL remains separate from host/container gate evidence.
 
 The first step is implemented with this refactor: the PowerShell runtime-contract adapter now reads the shared JSON list; the broader coordinator, Docker wrapper, and CI migration remain pending.
+
+## Compatibility and migration boundaries
+
+Registration checks behavior rather than function spelling. The frozen seed and historical Git module stay hash-bound and read-only. AST extraction executes only the two runtime metadata functions for both supported platform projections. Compare every definition field and batch command, package, and section membership; preserve definition, argument, group, and batch order. Required test names form a set: reject duplicates and compare sorted names. Bind the current manifest, adapter, and normalized metadata hashes to the new baseline. Do not inherit historical execution results.
+
+PowerShell JSON exchange uses one Python helper with strict UTF-8 on both ends. Nonzero process exits and malformed output remain failures. The semantic regression suite covers command/coverage/platform drift, while one real non-ASCII pipe round trip tests the encoding boundary. Registration and board publication reuse `mainline-workflow.py`; a failed registration directory is retained, and retry uses a new directory.
+
+| Concern | Current owner | Migration acceptance and retirement |
+| --- | --- | --- |
+| Runtime commands and required tests | `runtime-contracts.json` | Both platform projections and all group batches match the frozen definitions before changing a caller. |
+| Remaining gate definitions and stage selection | `quality-check.ps1` | Extract one catalog without copying runtime definitions. Compare read-only plans before moving execution; remove the old registration table in the same accepted migration. |
+| Process, logs, test attribution, and schema-2 verdict | PowerShell coordinator and shared parser | Move a complete gate family with failure fixtures and real execution parity; reuse the existing Python workflow publication transaction. Do not add a second board or result store. |
+| Docker and cache launch | Existing host wrappers and `xtask` | Consolidate argv construction once and migrate every caller. Keep domain checks in `xtask`; preserve ownership, isolation, budget and evidence paths. |
+| CI matrix and artifact qualification | GitHub Actions | Keep matrix scheduling and native artifact validation; check shared gate IDs against the catalog. |
+
+For each migration, record one frozen input snapshot, its parity check, and one focused integration result through existing evidence paths. Parallel reviewers read separate concerns; only one writer owns each changed file family. Run the full required suite after the integrated candidate is stable, rather than after every metadata edit. Reuse same-run test evidence only under the existing feature/platform and section-proof rules. Cleanup remains an explicit owned-cache operation; migration does not create per-run cache copies or another cleanup service.
