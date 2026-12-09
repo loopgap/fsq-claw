@@ -111,9 +111,95 @@ class WorkflowTests(unittest.TestCase):
         destination.write_bytes(workflow.encoded(result))
         return result
 
-    def publish(self, collector=None):
+    def publish(self, collector=None, quality_report=None):
         with workflow.workflow_lock(self.root) as work:
-            return workflow.sync(self.root, self.board_path, work, collector=collector or self.collect)
+            return workflow.sync(self.root, self.board_path, work, collector=collector or self.collect,
+                quality_report=quality_report)
+
+    def quality_report(self, name='quality-all.json', stage='all'):
+        path = self.evidence / name
+        path.write_bytes(workflow.encoded(dict(schemaVersion=2, completed=True, stage=stage)))
+        return path
+
+    def test_quality_report_collect_forwards_only_the_hash_bound_selection(self):
+        report = self.quality_report()
+        config = workflow.configuration(self.root, self.board_path, self.board, quality_report=str(report))
+        destination = self.evidence / 'collected.json'
+        mapper = mock.Mock(return_value=dict(collected=True))
+        with mock.patch.object(workflow.runpy, 'run_path', return_value=dict(main=mapper)):
+            self.assertEqual(dict(collected=True), workflow.collect(self.root, config, destination))
+            argv = mapper.call_args.args[0]
+            self.assertEqual(str(report), argv[argv.index('--quality-report') + 1])
+            mapper.reset_mock()
+            config.pop('qualityReport')
+            workflow.collect(self.root, config, destination)
+            self.assertNotIn('--quality-report', mapper.call_args.args[0])
+
+    def test_quality_report_selection_persists_and_reuses_without_republishing(self):
+        report = self.quality_report()
+        first = self.publish(quality_report=str(report))
+        active = workflow.read(self.board_path)['activeBatch']
+        selection = dict(path=workflow.relative(self.root, report), sha256=workflow.file_hash(report))
+        self.assertEqual(selection, active['workflow']['config']['qualityReport'])
+        self.assertEqual(selection['sha256'], active['workflow']['inventory'][selection['path']])
+        self.assertFalse(workflow.status(self.root, self.board_path)['needsSync'])
+        self.assertFalse(self.publish()['changed'])
+        self.assertEqual(first['revision'], workflow.read(self.board_path)['revision'])
+
+    def test_changed_quality_report_rejects_sync_status_and_same_path_rebinding(self):
+        report = self.quality_report()
+        self.publish(quality_report=str(report))
+        before = {path: path.read_bytes() for path in (self.board_path, self.view, self.current)}
+        report.write_bytes(b'{"replaced":true}\n')
+        actions = [lambda: self.publish(), lambda: self.publish(quality_report=str(report)),
+                   lambda: workflow.status(self.root, self.board_path)]
+        if os.name == 'nt':
+            actions.append(lambda: self.publish(quality_report=str(report).upper()))
+        for action in actions:
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, 'Quality report hash changed'):
+                action()
+            self.assertEqual(before, {path: path.read_bytes() for path in before})
+        replacement = self.quality_report('quality-replacement.json')
+        self.assertTrue(self.publish(quality_report=str(replacement))['changed'])
+        selected = workflow.read(self.board_path)['activeBatch']['workflow']['config']['qualityReport']
+        self.assertEqual(workflow.relative(self.root, replacement), selected['path'])
+
+    def test_quality_report_change_during_collection_keeps_publication_unchanged(self):
+        self.publish()
+        report = self.quality_report()
+        before = {path: path.read_bytes() for path in (self.board_path, self.view, self.current)}
+        def mutate(root, config, destination):
+            progress = self.collect(root, config, destination)
+            report.write_bytes(b'{"changedDuringCollection":true}\n')
+            return progress
+        with self.assertRaisesRegex(ValueError, 'Quality report hash changed|Receipt inputs changed'):
+            self.publish(mutate, quality_report=str(report))
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+        self.assertFalse((self.root / '.tmp/mainline-workflow/pending.json').exists())
+
+    def test_partial_quality_report_is_rejected_by_existing_mapper_before_publication(self):
+        self.publish()
+        report = self.quality_report(stage='hardware')
+        before = {path: path.read_bytes() for path in (self.board_path, self.view, self.current)}
+        mapper = runpy.run_path(str(ROOT / 'scripts/mainline-required-progress.py'))
+        def collect(argv):
+            selected = Path(argv[argv.index('--quality-report') + 1])
+            with mock.patch.dict(mapper['quality_report_overlay'].__globals__, {'ROOT': self.root}):
+                return mapper['quality_report_overlay'](selected, {}, lambda path: workflow.file_hash(path))
+        with mock.patch.object(workflow.runpy, 'run_path', return_value=dict(main=collect)), \
+                self.assertRaisesRegex(AssertionError, 'all-stage'):
+            self.publish(workflow.collect, quality_report=str(report))
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+
+    def test_quality_report_cli_is_sync_only_and_forwards_the_path(self):
+        report = self.quality_report()
+        with mock.patch.object(workflow, 'ROOT', self.root), \
+                mock.patch.object(workflow, 'sync', return_value={}) as sync:
+            self.assertEqual(0, workflow.main(['sync', '--quality-report', str(report)]))
+            self.assertEqual(str(report), sync.call_args.kwargs['quality_report'])
+            for action in ('status', 'clean', 'run', 'register'):
+                with self.subTest(action=action), self.assertRaisesRegex(ValueError, 'only.*sync'):
+                    workflow.main([action, '--quality-report', str(report)])
 
     def test_sync_is_idempotent_and_status_only_tracks_new_inputs(self):
         first = self.publish()
@@ -302,6 +388,17 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(before, self.registration_runner.baseline(self.root))
         with self.assertRaisesRegex(ValueError, 'already exists'):
             self.register()
+
+    def test_register_clears_quality_report_selection_and_keeps_its_history(self):
+        report = self.quality_report()
+        self.publish(quality_report=str(report))
+        self.registration_fixture()
+        report.write_bytes(b'{"changedAfterPreviousBatch":true}\n')
+        self.register()
+        active = workflow.read(self.board_path)['activeBatch']
+        self.assertNotIn('qualityReport', active['workflow']['config'])
+        historical = workflow.read(self.new_evidence / 'history-board.json')
+        self.assertIn('qualityReport', historical['activeBatch']['workflow']['config'])
 
     def test_register_rejects_plan_only_placeholder_before_creating_registration(self):
         self.registration_fixture()

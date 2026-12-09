@@ -148,6 +148,23 @@ class QualityContainerTests(unittest.TestCase):
         self.assertNotIn("-ReportDir", argv)
         self.assertIn(f"{self.root.as_posix()}:/repo:ro", argv)
 
+    def test_build_argv_preserves_fixed_execution_conditions_on_both_hosts(self):
+        module.prepare_cache(self.root, self.cache)
+        for windows_host in (True, False):
+            with self.subTest(windows_host=windows_host), \
+                 mock.patch.object(os, "getuid", return_value=1000, create=True), \
+                 mock.patch.object(os, "getgid", return_value=1001, create=True):
+                argv = module.build_docker_argv(self.root, self.tag, ["--stage", "quick"],
+                                                self.cache, windows_host=windows_host)
+                for option, value in (("--cpus", "2"), ("--memory", "4g"),
+                                      ("--pids-limit", "256"),
+                                      ("--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=256m")):
+                    self.assertEqual(argv.count(option), 1)
+                    self.assertEqual(argv[argv.index(option) + 1], value)
+                    self.assertLess(argv.index(option), argv.index(self.tag))
+                self.assertEqual(argv.count("CARGO_BUILD_JOBS=2"), 1)
+                self.assertEqual(argv[argv.index("CARGO_BUILD_JOBS=2") - 1], "-e")
+
     def test_container_python_pin_comes_from_quality_coordinator(self):
         module.prepare_cache(self.root, self.cache)
         with mock.patch.object(module, "_load_sibling", return_value=SimpleNamespace(LOCAL_PYTHON_VERSION="3.15.99")) as source:

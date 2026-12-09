@@ -346,6 +346,8 @@ def build_docker_argv(repo_root: Path, image: str, quality_args: Sequence[str], 
         raise ValueError("invalid container ownership token")
     argv = [docker, "run", "--rm", "--init", "--name", f"fsq-claw-quality-{run_token}",
             "--label", f"{OWNER_LABEL}={run_token}", "--network", "none", "-w", "/repo",
+            "--cpus", "2", "--memory", "4g", "--pids-limit", "256",
+            "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=256m",
             "-v", f"{repo}:/repo:ro",
             "-v", f"{repo}/.tmp:/repo/.tmp",
             "-v", f"{repo}/.sisyphus/evidence:/repo/.sisyphus/evidence",
@@ -357,6 +359,7 @@ def build_docker_argv(repo_root: Path, image: str, quality_args: Sequence[str], 
             "-e", f"CLAW_VERIFY_REPOSITORY_ID={owner_path(repo_root)}",
             "-e", f"CLAW_VERIFY_CACHE_ID={owner_path(cache_root)}",
             "-e", "CARGO_HOME=/cargo", "-e", "CARGO_TARGET_DIR=/target", "-e", "CARGO_NET_OFFLINE=true",
+            "-e", "CARGO_BUILD_JOBS=2",
             "-e", "npm_config_fetch_retries=0"]
     if image_proof is not None:
         proof_path, proof_sha = image_proof

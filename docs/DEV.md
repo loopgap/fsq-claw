@@ -207,6 +207,8 @@ D14 的连接与双锁寿命由共享 lifetime guard 约束；用真实 SQLite w
 
 `scripts/mainline-workflow.py` 是主线批次的收口入口，复用原登记命令、required 解析器和现有 JSON 看板。执行交给版本控制内的 `mainline-run.py`，不执行 `.tmp` 中的驱动代码。每个批次使用唯一执行前缀；进程结束并取得后验收据后，入口生成哈希绑定的 required 快照，更新共享 board，并由同一快照渲染 Markdown 视图和 `CURRENT.md`。相同收据与输入不会增加 revision。`status` 只读取并显示失败项、未运行项、未终态收据及视图/证据漂移；`sync` 只归并终态，不会启动 Cargo。
 
+独立容器完整门报告通过 `sync --quality-report <quality-check-*.json>` 接入同一解析器。解析器仍须验证已终态的 schema-2 `all` 报告、源码、双锁、完整计划和日志；部分阶段不能进入 required 清单。发布成功后，workflow 保存报告路径与 SHA-256，后续 `sync` 和 `status` 复用该绑定；原路径内容改变会拒绝，选择新报告须显式提供新路径。采集期间输入漂移不发布看板或视图；`register` 为新批次清空报告选择，旧选择保留在历史 board 中。
+
 默认入口依赖当前本地登记的 board、baseline 和运行计划，这些证据位于被忽略的 `.sisyphus/evidence`，新 checkout 不自带它们。`status` 返回 `currentHead`、`baselineHead`、`headMatches`、`canSync` 和 `syncBlockedReason`；新 baseline 还返回 `sourceMatches`、`sourceDrift` 和 `registrationRequired`，区分 HEAD、Git 状态、index 及文件新增、删除、内容变化。`canSync` 表示登记输入允许归并，不代表门禁已通过。输入漂移需要重新登记，不能用 `sync` 修复；ignored evidence 的增加不改变源码快照。提交改变 HEAD 后，旧批次继续保留原 HEAD 与原结果；`needsSync` 仅表示历史视图或收据漂移，不会把旧证据认证为新提交。`run` 与 `sync` 会先收尾已有哈希绑定的发布事务，再在新执行或采集前拒绝 HEAD 错配。继续验收时显式调用 `register`，不能改写旧 baseline SHA 或自动继承旧 Pass。
 
 `register` 要求 `.sisyphus/evidence/` 下尚不存在的唯一直接子目录，以及原运行计划和缓存退役收据的路径。它固定使用 `.sisyphus/evidence/required-gates-20261207-v2/required-coverage.json` 作为冻结登记规格种子，验证整个质量登记脚本及历史模块的哈希，并核对冻结历史元数据的摘要。兼容检查比较 Windows 与非 Windows 五个分组的实际定义和合批结果：命令参数、契约和批次顺序必须相同；必需测试名按集合比较且拒绝重复。实现文本可以重构，覆盖、平台和执行语义变化仍拒绝迁移。兼容证明绑定当前模块、runtime JSON 清单及规范化元数据的 SHA-256；旧 launcher 仅通过明确的 argv 迁移表反投影比对，不执行历史代码。新 baseline 保存当前 HEAD、完整 Git/source 快照、锁文件摘要、环境路径及 SHA-256 和旧 board 历史引用。所有门均从 `NotRun` 开始，执行记录为空，不复用旧批次的 Pass、Fail 或尝试记录。已有 dirty 内容可以登记作诊断输入，但整体保持 `UNVERIFIED`；后续 `run` 和 `sync` 拒绝登记快照之后的源码、索引或锁文件漂移。

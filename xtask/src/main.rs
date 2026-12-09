@@ -16,10 +16,8 @@
 //!   contracts 的旧委托层已退休），工具调用全部经 Runner 层（src/runner.rs）
 //!   执行，见 src/shell_static.rs。
 //!
-//! 全局旗标：`--in-container` 选择 ContainerRunner——把整个步骤组包进一次
-//! docker run 在容器内重执行（镜像引用读 CLAW_VERIFY_IMAGE 或 `--image`，
-//! 缺省显式报错不猜；挂载/环境契约与 scripts/quality-container.py
-//! 同源）。容器内检测到防递归标记 CLAW_VERIFY=1 时不再包一层，直接执行。
+//! 容器生命周期、镜像和缓存由 scripts/quality-container.py 统一管理；
+//! xtask 在调用者所在环境执行原生子命令。
 //!
 //! 运行：`cargo run -p xtask -- <子命令> [旗标...]`。
 //! 退出码：0 成功；1 校验失败；2 执行能力缺失（NotRun）；64 用法错误。
@@ -29,8 +27,6 @@ use std::process::exit;
 
 mod runner;
 mod shell_static;
-
-use crate::runner::Runner as _;
 
 /// 步骤执行方式：库函数直调（分发层 0 spawn）或经 Runner 的工具 spawn。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,51 +76,16 @@ pub const STEP_REGISTRY: [StepDef; 4] = [
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-
-    // 全局旗标提取：--in-container（布尔）与 --image <镜像引用>（值）可出现在
-    // 任意位置；其余全部按子命令位置参数分发。
-    let mut in_container = false;
-    let mut image: Option<String> = None;
-    let mut positional: Vec<String> = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--in-container" => {
-                in_container = true;
-                index += 1;
-            }
-            "--image" => match args.get(index + 1) {
-                Some(value) => {
-                    image = Some(value.clone());
-                    index += 2;
-                }
-                None => {
-                    eprintln!("xtask: 旗标 --image 缺少值");
-                    usage(64);
-                }
-            },
-            other => {
-                positional.push(other.to_string());
-                index += 1;
-            }
-        }
-    }
-
-    match positional.first().map(String::as_str) {
+    match args.first().map(String::as_str) {
         // 子命令先经步骤注册表解析（注册表是分发的唯一入口，未登记即未知）。
         Some(name) if STEP_REGISTRY.iter().any(|step| step.name == name) => {
             let step_name = name.to_string();
-            let rest: Vec<String> = positional[1..].to_vec();
-            // 容器包装：--in-container 且尚未处于容器内（CLAW_VERIFY=1 为
-            // 防递归标记，与 quality-container.py 同一约定）。
-            if in_container && std::env::var("CLAW_VERIFY").unwrap_or_default() != "1" {
-                exit(container_wrap(&step_name, &rest, image));
-            }
+            let rest = &args[1..];
             match step_name.as_str() {
-                "shell-static" => shell_static::cmd_shell_static(&rest, &runner::SystemRunner),
-                "bundle" => cmd_bundle(&rest),
-                "deploy-verify" => cmd_deploy_verify(&rest),
-                "probe" => cmd_probe(&rest),
+                "shell-static" => shell_static::cmd_shell_static(rest, &runner::SystemRunner),
+                "bundle" => cmd_bundle(rest),
+                "deploy-verify" => cmd_deploy_verify(rest),
+                "probe" => cmd_probe(rest),
                 _ => usage(64),
             }
         }
@@ -136,76 +97,10 @@ fn main() {
     }
 }
 
-/// 容器化执行需要显式镜像引用：--image 优先，其次环境变量 CLAW_VERIFY_IMAGE；
-/// 两者皆缺省时拒绝猜测（返回显式错误文本，调用方按执行能力缺失退出 2）。
-fn resolve_image(explicit: Option<String>) -> Result<String, String> {
-    if let Some(value) = explicit
-        && !value.is_empty()
-    {
-        return Ok(value);
-    }
-    match std::env::var("CLAW_VERIFY_IMAGE") {
-        Ok(value) if !value.is_empty() => Ok(value),
-        _ => Err(
-            "容器化执行需要镜像引用：--image 未提供且环境变量 CLAW_VERIFY_IMAGE 未设置；拒绝猜测默认镜像"
-                .to_string(),
-        ),
-    }
-}
-
-/// --in-container 的步骤组包装：一次 docker run 在容器内重执行本二进制
-/// （同一子命令，不含全局旗标）。载荷按统一顺序解析：CLAW_XTASK_BIN（容器内
-/// 有效路径，调用方负责）→ /target/release/xtask → /target/debug/xtask →
-/// cargo run 兜底。退出码：容器内进程退出码原样透传（被信号终止 → 1）；
-/// docker 基础设施失败（无法启动/超时）→ 显式 NotRun 退出 2，绝不静默回退
-/// 宿主执行。
-fn container_wrap(step_name: &str, rest: &[String], image: Option<String>) -> i32 {
-    let image = match resolve_image(image) {
-        Ok(value) => value,
-        Err(message) => {
-            eprintln!("xtask --in-container: {message}");
-            return 2;
-        }
-    };
-    let container_runner = runner::ContainerRunner::with_image(image);
-    let payload = runner::ContainerRunner::resolve_step_payload(&runner::repo_root());
-    let mut step_args = vec![step_name.to_string()];
-    step_args.extend(rest.iter().cloned());
-    let spec = payload.to_command_spec(&step_args);
-    match container_runner.run(&spec) {
-        Ok(result) => {
-            // 容器内输出原样回放（Runner 捕获后必须上屏，否则容器内失败时
-            // 调用方拿不到任何诊断，违背门禁输出可读契约）。
-            if !result.stdout.is_empty() {
-                print!("{}", result.stdout);
-            }
-            if !result.stderr.is_empty() {
-                eprint!("{}", result.stderr);
-            }
-            match result.exit_code {
-                Some(code) => code,
-                None => {
-                    eprintln!("xtask --in-container: 容器内进程被信号终止，按失败处理");
-                    1
-                }
-            }
-        }
-        Err(error) => {
-            eprintln!("xtask --in-container: {error}");
-            2
-        }
-    }
-}
-
 fn usage(code: i32) -> ! {
-    let text = r#"用法: xtask [--in-container] [--image <镜像>] <子命令> [旗标...]
+    let text = r#"用法: xtask <子命令> [旗标...]
 
-全局旗标:
-  --in-container          整个步骤组包进一次 docker run 在容器内执行（挂载/环境契约
-                          与 scripts/quality-container.py 同源；容器内
-                          检测到 CLAW_VERIFY=1 时不再包一层）
-  --image <镜像>          容器镜像引用；缺省读环境变量 CLAW_VERIFY_IMAGE，
-                          两者皆缺省时显式报错，不猜默认镜像
+容器运行请使用 scripts/quality-container.py；本入口只执行原生子命令。
 
 子命令:
   shell-static  部署脚本契约门禁（唯一事实源；quality-native-gates.py 为委托层）

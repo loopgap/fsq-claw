@@ -166,7 +166,7 @@ The GUI dependency gate runs both the full audit and `npm audit --omit=dev --aud
 | 唯一镜像 | `docker/verify.Dockerfile` 的 `IMAGE-REF` 和 `IMAGE-ID-PIN`；`verification-image.py` 校验本地唯一项目 tag/ID，候选模式不构成正式资格 |
 | 镜像证明 | 宿主冻结真实 inspect ID、inventory、随机 run token 和源码哈希，以只读收据传入；按不可变 ID 启动。容器门禁校验收据后在当前容器实际探测工具能力；缺全部证明为 NotRun，部分或不符为 Fail |
 | 固定输入 | 保留 Rust/uv/Python/Node/原生 SDK 与数据库 pin。配方不再安装 PowerShell；已安装镜像是否重建必须单独以实际镜像证据说明 |
-| 挂载 | `/repo:ro`，只开放既有 `.tmp`、evidence、GUI 生成目录、`/cargo`、`/target`；默认 `--network none`，非 Windows 使用调用者 UID/GID |
+| 挂载与执行资源 | `/repo:ro`，只开放既有 `.tmp`、evidence、GUI 生成目录、`/cargo`、`/target`；默认 `--network none`，非 Windows 使用调用者 UID/GID；固定 2 CPU、4 GiB 内存、256 PID、`/tmp` 256 MiB tmpfs（rw/exec/nosuid/nodev）与 `CARGO_BUILD_JOBS=2` |
 | 缓存 | 继续使用仓库外原有 owned cache 或已登记的原生卷，验证全部父路径、owner、卷标签与迁移状态，不新建第二缓存 |
 | target | `quality-target.py` 统一 schema-1 marker、HEAD/lock 绑定、显式复用/清理；空挂载仅在合法容器上下文认领，未归属数据拒绝 |
 | 预算 | `verification-cache.py` 一次遍历统计 bind/native 联合逻辑字节，coordinator 在前后记录 8 GiB 预算；超额保留证据和缓存 |

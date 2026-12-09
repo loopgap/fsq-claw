@@ -144,7 +144,14 @@ def workflow_lock(root):
                 fcntl.flock(stream, fcntl.LOCK_UN)
 
 
-def configuration(root, board_path, board, evidence_dir=None, baseline=None):
+def quality_report_path(root, selection):
+    path = checked_path(root, selection['path'])
+    if not selection.get('sha256') or file_hash(path) != selection['sha256']:
+        raise ValueError('Quality report hash changed; select a new report path or register a new batch')
+    return path
+
+
+def configuration(root, board_path, board, evidence_dir=None, baseline=None, quality_report=None):
     active = board['activeBatch']
     config = dict(active.get('workflow', {}).get('config', {}))
     coverage_path = checked_path(root, baseline or config.get('baseline') or active['requiredCoverage'])
@@ -157,10 +164,19 @@ def configuration(root, board_path, board, evidence_dir=None, baseline=None):
     expected = config.get('baselineSha256')
     if expected and file_hash(coverage_path) != expected:
         raise ValueError('Configured baseline coverage hash changed')
-    return dict(evidenceDir=relative(root, checked_path(root, evidence_dir or config.get('evidenceDir') or
+    result = dict(evidenceDir=relative(root, checked_path(root, evidence_dir or config.get('evidenceDir') or
                 '.sisyphus/evidence/' + active['taskId'])), baseline=relative(root, coverage_path),
         baselineSha256=file_hash(coverage_path), view=active['renderedView'],
         current=relative(root, checked_path(root, config.get('current') or board_path.parent.parent / 'CURRENT.md')))
+    selected = config.get('qualityReport')
+    if quality_report is not None:
+        path = checked_path(root, quality_report)
+        if selected is None or path != checked_path(root, selected['path']):
+            selected = dict(path=relative(root, path), sha256=file_hash(path))
+    if selected is not None:
+        quality_report_path(root, selected)
+        result['qualityReport'] = selected
+    return result
 
 
 def current_head(root):
@@ -188,6 +204,8 @@ def receipt_inventory(root, config, source_hashes=None):
                 '*-proof-failure.json', '*-source-*.json')
     files = {path for pattern in patterns for path in directory.glob(pattern)}
     dependencies = {config['baseline'], 'Cargo.lock', 'crates/claw-gui/package-lock.json', *RECEIPT_SOURCE_FILES}
+    if config.get('qualityReport') is not None:
+        dependencies.add(relative(root, quality_report_path(root, config['qualityReport'])))
     coverage = read(checked_path(root, config['baseline']))
     if coverage.get('kind') == 'mainline-baseline':
         references = [coverage[name] for name in ('sourceSnapshot', 'seed', 'history')]
@@ -254,10 +272,13 @@ def validate_mapping(root, board, allowed_missing=()):
 
 def collect(root, config, destination):
     module = runpy.run_path(str(root / 'scripts/mainline-required-progress.py'))
+    argv = ['--evidence-dir', str(root / config['evidenceDir']),
+        '--baseline', str(root / config['baseline']), '--baseline-sha256', config['baselineSha256'],
+        '--output', str(destination)]
+    if config.get('qualityReport') is not None:
+        argv += ['--quality-report', str(quality_report_path(root, config['qualityReport']))]
     with contextlib.redirect_stdout(io.StringIO()):
-        result = module['main'](['--evidence-dir', str(root / config['evidenceDir']),
-            '--baseline', str(root / config['baseline']), '--baseline-sha256', config['baselineSha256'],
-            '--output', str(destination)])
+        result = module['main'](argv)
     return result if isinstance(result, dict) else read(destination)
 
 
@@ -451,14 +472,14 @@ def recover(root, work):
 
 
 def sync(root, board_path, work, evidence_dir=None, baseline=None, collector=collect,
-         registered_board=None, expected_board_sha=None):
+         registered_board=None, expected_board_sha=None, quality_report=None):
     # Finish an already bound historical publication before considering new evidence.
     recover(root, work)
     board_bytes = board_path.read_bytes()
     if expected_board_sha is not None and digest(board_bytes) != expected_board_sha:
         raise ValueError('Concurrent edit preserved: registration board changed')
     board = copy.deepcopy(registered_board) if registered_board is not None else json.loads(board_bytes)
-    config = configuration(root, board_path, board, evidence_dir, baseline)
+    config = configuration(root, board_path, board, evidence_dir, baseline, quality_report)
     head_state(root, board, config, require_match=True)
     validate_mapping(root, board)
     publication_before = {board_path: digest(board_bytes)}
@@ -615,6 +636,7 @@ def register(root, board_path, work, evidence_dir, plan, retirement, collector=c
     board_bytes = board_path.read_bytes()
     board = json.loads(board_bytes)
     validate_mapping(root, board)
+    board['activeBatch'].get('workflow', {}).get('config', {}).pop('qualityReport', None)
     old_config = configuration(root, board_path, board)
     references = {}
     for key, value in (('plan', plan), ('retirement', retirement)):
@@ -722,8 +744,11 @@ def main(argv=None):
     parser.add_argument('--baseline')
     parser.add_argument('--plan')
     parser.add_argument('--retirement')
+    parser.add_argument('--quality-report')
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
+    if args.quality_report is not None and args.action != 'sync':
+        raise ValueError('--quality-report is only accepted by sync')
     board_path = checked_path(ROOT, args.board)
     with workflow_lock(ROOT) as work:
         if args.action == 'status':
@@ -785,7 +810,9 @@ def main(argv=None):
                             ensure_ascii=False), file=sys.stderr)
                         return code
             try:
-                result = sync(ROOT, board_path, work, args.evidence_dir, args.baseline)
+                selection = dict(quality_report=args.quality_report) if args.quality_report is not None else {}
+                result = sync(ROOT, board_path, work, args.evidence_dir, args.baseline,
+                    **selection)
             except Exception as error:
                 print(json.dumps(dict(testExitCode=code, runError=locals().get('run_error'),
                     publicationError=str(error)), ensure_ascii=False), file=sys.stderr)
