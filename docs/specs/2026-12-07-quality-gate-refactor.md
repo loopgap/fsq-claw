@@ -1,54 +1,51 @@
-# Quality gate refactor
+# Quality gate Python migration
 
-## Decision
+Date: 2026-12-07. Scope: engineering orchestration and its callers. Product runtime, policy, persistence/recovery semantics and hardware deployment remain unchanged.
 
-Use a Python standard-library coordinator for the eventual cross-platform quality gate. Keep GitHub Actions responsible for its OS/feature matrices and artifact validation. Keep Rust `xtask` focused on deployment, probe, and shell-static operations. Retain PowerShell checkers only while a migrated caller still needs them; do not create a Python launcher that merely starts the old PowerShell coordinator.
+## Ownership and source of truth
 
-This choice avoids requiring Cargo to build the coordinator before it can test Cargo, and uses the repository's existing Python workflow/cache tooling. It is an architectural choice, not a performance claim. Compare same-commit, same-image, same-cache measurements before claiming a speedup.
+| Concern | Owner |
+| --- | --- |
+| Stages, gate IDs, required/platform and same-run attribution | `scripts/quality-gates.json` |
+| Runtime commands and required test names | `scripts/runtime-contracts.json` |
+| Read-only projections | `scripts/quality-plan.py` |
+| Execution, repository/lock snapshots and schema-2 publication | `scripts/quality-check.py` |
+| Process tree/cancellation and bounded UTF-8 logs | `scripts/quality-process.py` |
+| Cargo sections, unittest/Vitest and required tests | `scripts/quality-test-evidence.py` |
+| Deterministic verdict | `scripts/quality-verdict.py` |
+| Native gate implementations | `scripts/quality-native-gates.py` |
+| Target owner/reuse/cleanup and budget | `scripts/quality-target.py` |
+| One container per stage and existing cache mounts | `scripts/quality-container.py` |
+| Image tag/ID | `docker/verify.Dockerfile`; checked by `verification-image.py` |
+| Existing bind/native cache format and migration journal | `verification-cache.py`, called by `migrate-verification-cache.py` |
+| CI scheduling/OS matrices/artifact transport | GitHub Actions |
+| CI test and Windows artifact adapters | `scripts/quality-ci.py` |
+| Compliance and local unpublished candidates | `generate-release-compliance.py`, `promote-release-candidate.py` |
+| Mainline execution and ledger/view publication | Existing `mainline-*.py` modules |
 
-## Target ownership
+Python uses the standard library and already installed Rust/Node/domain tools. The retired PowerShell coordinator, module, forwarders and duplicate test entry points are removed. `quality-process.py` rejects their execution. There is no Python launcher wrapping a retired shell coordinator. Linux deployment and SDK native shell checks retain their domain implementation; Rust `xtask` remains the deployment/static-check tool rather than another quality coordinator.
 
-- Python owns gate selection, stable gate IDs, process lifetime and cancellation, log capture, same-run attribution, evidence publication, repository/lockfile snapshots, final verdict, and the single Docker host wrapper.
-- A machine-readable gate catalog is the only source for local stage selection and gate metadata. CI keeps its matrix but names the shared gate IDs and is contract-tested against the catalog.
-- JSON evidence remains schema version 2 during migration. `VERIFIED`, `FAILED`, and `UNVERIFIED`, required/advisory distinctions, real test-execution proof, and `NotRun` behavior retain their current meanings.
-- `scripts/runtime-contracts.json` owns runtime Cargo target metadata and required test names. PowerShell and Python adapters consume it; neither keeps a parallel copy.
-- Rust `xtask` remains a domain tool. It may execute its registered deploy checks, but it does not become a second full quality coordinator or a second authority for the gate verdict.
-- Docker stays one `docker run` per requested stage. Cache ownership, marker formats, mounted paths, the 8 GiB combined limit, network isolation, read-only source, and host evidence paths are frozen interfaces; cleanup and migration stay separate operations.
+## Preserved contracts
 
-## Migration sequence
+- Required/advisory selection, command order and platform projections are bound to frozen historical metadata. Explicit argv migration maps are verified; no historical code executes and no old Pass is inherited.
+- New registrations retain the complete frozen inventory, start at NotRun, and bind current HEAD, locks, sources and environment. Schema-2 consumers remain supported through committed, hash-attributed fixtures.
+- The coordinator captures the complete Git/index/source snapshot at the execution boundaries only. Both canonical JSON content hashes and their equality are recorded in the report; mainline registration reuses the same snapshot implementation. Import checks the complete current Linux plan, including row order, before projecting registered rows. Missing source binding or a dirty checkout leaves successful rows Unverified while preserving actual failures.
+- A source gate must pass with complete logs and the relevant Cargo parent section/required tests before attribution. Missing proof executes the target; it does not guess Pass.
+- Runtime writes input, batch, log and result receipts; failure captures stay separate, cancellation stops further scheduling, and nonzero exits remain failures.
+- Report publication uses exclusive temporary/final paths and paired rollback. Path traversal, linked/reparse ancestors and paths outside managed roots are rejected before execution or writes.
+- The original schema-1 Cargo owner, explicit handoff/cleanup, mounted target root, 8 GiB combined cache budget and failure preservation remain. Cache migration is an explicit maintenance operation, not an implicit test side effect.
+- Docker retains one official image and the existing cache. The host invokes a single Python container entry per stage; no additional probe container is used for each capacity sample.
+- The host freezes the inspected image ID, single-image inventory, run token and verifier source hashes in an exclusive receipt mounted read-only at `/run/fsq-claw-image-proof.json`. Docker launches that immutable ID. The image gate verifies this receipt and actually probes capabilities in the current container. Missing proof is NotRun; partial, changed or invalid proof fails. This is local execution provenance, not remote attestation.
+- CI retains its matrices, artifact names, raw audit reports, binary identity/size/PE checks and API provenance. Promotion remains local and unpublished. Compliance freezes all actual workspace manifests and tool binaries, then verifies unchanged inputs.
 
-1. **Freeze shared runtime contracts.** Move target commands, platform scope, stage/group, and required test names into `scripts/runtime-contracts.json`. Keep the existing parser and execution flow. Check Windows and non-Windows projections and ensure the mainline receipt inventory hashes the manifest.
-2. **Build a read-only Python planner.** Read the current gate catalog and compare every stage, ID, command, order, required flag, and platform rule with the PowerShell plan. Bootstrap through the registered offline uv/Python pin; system Python on `PATH` is not a prerequisite. Do not execute gates in this phase.
-3. **Move process and evidence handling.** Port one low-cost gate family at a time. For each, compare exit code, logs, test counts, same-run references, input hashes, and schema-2 report fields. Keep the old path available until platform-specific parity passes.
-4. **Move Docker and cache launch ownership once.** Have all containerized local entry points call the Python host wrapper. Test bind and native-volume paths, argument filtering, ownership rejection, budget enforcement, daemon failure, and evidence write-back. Do not alter or delete caches during this migration.
-5. **Align CI callers, then retire the old coordinator.** CI Actions keeps its matrix/artifact jobs but invokes the same gate IDs. Remove the PowerShell coordinator and redundant wrappers only after every repository caller is migrated and required Windows, Linux, Docker, and evidence-compatibility checks pass.
+Runtime batching uses the named library tests with exact filters, while integration targets retain their complete test inventory. The frozen historical projection is checked separately from the current execution projection; both retain the same definitions, features and required test names. A receipt must match the registered command, complete execution, test section, input hashes and actual log hash before the mainline collector accepts it. Governance discovers tracked and unignored source paths once through Git rather than traversing GUI dependencies and generated output.
 
-## Exit criteria
+## Validation and qualification
 
-A migration step is accepted only when old and new plans or results match on the same inputs and the required contract tests pass. Full replacement is complete only when repository search finds no old coordinator callers, the full required gate set runs on supported hosts, local and CI gate IDs agree, cache ownership and budget tests pass, historical schema-2 reports remain readable, and a current clean-HEAD registration confirms the result. HIL remains separate from host/container gate evidence.
+Fast changes run focused unittest contracts first. Once the integrated source is stable, run the shared discovery suite once per applicable host, followed by affected real gates. Evidence stays in `.sisyphus/evidence/quality-executor-20261207/`; receipts bind command, exit code, source and lock hashes. Tests exercise actual parsers/launchers and malformed, missing, tampered, canceled and out-of-budget inputs.
 
-The runtime-contract manifest and read-only quality catalog/planner are implemented in the current working-tree migration. A frozen parity replay compared the old registrations with the planner across Windows, Linux and macOS stages and option sets; rerun that check after any catalog, planner or adapter edit before accepting the plan layer. `quality-check.ps1` still owns execution, evidence, cache and Docker behavior, and existing PowerShell callers remain; process/evidence migration, Docker consolidation, CI alignment and retirement are pending. Plan parity is not gate execution or full acceptance evidence.
+The coordinator requires exactly one terminal result for each planned gate, in plan order, with unchanged identity, category and required status. The verdict separately requires a nonempty required inventory, a required witness for each weighted category, known terminal states, the complete `all` stage and the existing repository/toolchain prerequisites. Empty evidence, missing rows, unknown states and partial execution cannot establish `VERIFIED`.
 
-## Image-check migration
+The existing verdict regression suite exhausts a finite state model against an independent qualification predicate using only the Python standard library. This checks the modeled result states and qualification premises, including adverse combinations; it is not a proof of arbitrary inputs, process behavior, floating-point algorithms or product correctness. Runtime algorithms need their own explicit specification and appropriately scoped proof before any formal correctness claim. The complete framework suite runs through the same test/evidence adapter on Linux and Windows CI; only these jobs fetch the historical Git objects needed for frozen registration compatibility.
 
-`scripts/verification-image.py` owns the image gate using Python's standard library. The existing `tests/quality_verify_image.ps1` entry only selects the registered offline Python version, forwards parameters, and returns its exit code. The quality runner still owns the gate ID, logs and evidence; this checker does not create another report store. `tools/embodied/tests/test_verification_image.py` is discovered by the existing Python gate.
-
-The registered tag remains in `quality-check.ps1` and the immutable ID in `docker/verify.Dockerfile`; the Python checker reads both owners. Official acceptance reads the full image inventory and requires exactly that single tag and ID across `fsq-claw-*` and legacy `fsq-microduck-*` repository names, including namespaced repositories, alongside the existing build-recipe, CI and offline capability checks. An alias to the same ID under any repository name also fails retirement acceptance. Unrelated image IDs are outside this check. Explicit candidate mode permits temporary coexistence for pre-promotion capability tests and never satisfies official retirement acceptance.
-
-Promotion is complete only after capability/deployment validation, canonical tag/pin alignment, consumer inspection, removal of the precise obsolete project references, and a passing default image gate. Do not retain a second rollback image or candidate alias after promotion. Preserve historical receipts and the reproducible Dockerfile; rebuilding an old image has a cost. Unrelated repositories, build cache, volumes and containers are outside this image-retirement operation. The checker is read-only and never prunes or removes images itself.
-
-## Compatibility and migration boundaries
-
-Registration checks behavior rather than function spelling. The frozen seed and historical Git module stay hash-bound and read-only. AST extraction executes only the two runtime metadata functions for both supported platform projections. Compare every definition field and batch command, package, and section membership; preserve definition, argument, group, and batch order. Required test names form a set: reject duplicates and compare sorted names. Bind the current manifest, adapter, and normalized metadata hashes to the new baseline. Do not inherit historical execution results.
-
-PowerShell JSON exchange uses one Python helper with strict UTF-8 on both ends. Nonzero process exits and malformed output remain failures. The semantic regression suite covers command/coverage/platform drift, while one real non-ASCII pipe round trip tests the encoding boundary. Registration and board publication reuse `mainline-workflow.py`; a failed registration directory is retained, and retry uses a new directory.
-
-| Concern | Current owner | Migration acceptance and retirement |
-| --- | --- | --- |
-| Runtime commands and required tests | `runtime-contracts.json` | Both platform projections and all group batches match the frozen definitions before changing a caller. |
-| Stage selection and non-runtime gate definitions | `quality-gates.json` + `quality-plan.py` | Compare the catalog projection against the frozen historical registrations on Windows, Linux and macOS. Keep runtime command/test metadata in `runtime-contracts.json`; do not duplicate it in the gate catalog. |
-| Process, logs, test attribution, and schema-2 verdict | `quality-check.ps1` and shared parser | Move a complete gate family with failure fixtures and real execution parity; reuse the existing Python workflow publication transaction. Do not add a second board or result store. |
-| Docker and cache launch | Existing host wrappers and `xtask` | Consolidate argv construction once and migrate every caller. Keep domain checks in `xtask`; preserve ownership, isolation, budget and evidence paths. |
-| CI matrix and artifact qualification | GitHub Actions | Keep matrix scheduling and native artifact validation; check shared gate IDs against the catalog. |
-
-For each migration, record one frozen input snapshot, its parity check, and one focused integration result through existing evidence paths. Parallel reviewers read separate concerns; only one writer owns each changed file family. Run the full required suite after the integrated candidate is stable, rather than after every metadata edit. Reuse same-run test evidence only under the existing feature/platform and section-proof rules. Cleanup remains an explicit owned-cache operation; migration does not create per-run cache copies or another cleanup service.
+Migration tests, plan projections and a container plan-only success do not prove complete Rust workspace/runtime/profile/rustdoc/GUI/audit/CI qualification. A changed Dockerfile does not prove that the installed image was rebuilt. The existing immutable image remains registered until an explicit rebuild and single-image replacement is actually accepted. HIL remains deferred to the later board deployment. Full VERIFIED still requires the same clean HEAD, all required executed passes and applicable native evidence.

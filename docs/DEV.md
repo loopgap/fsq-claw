@@ -25,14 +25,14 @@ Claw 采用 Windows-first、profile-driven 的开发方式。实现细节必须�
 
 Windows x64 的 `claw` 主程序由根 `build.rs` 设置 2 MiB 主线程栈预留，以容纳调试构建的异步调用；只给该可执行文件传递链接参数，不增加运行线程。MSVC 构建已检查 PE 预留和实际聊天，GNU 分支仍需对应工具链验证。Linux 和 AArch64 构建不输出该参数，板端资源与性能另按冻结的 Linux 产物验收。
 
-```powershell
+```text
 rustup show active-toolchain
 rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
 ```
 
 Claw 自有验证脚本用 uv 0.13.7。Windows 本地门禁固定 Python 3.15.0b1，CI 固定 Python 3.15.2；两端各自严格探测和记录实际版本，不把不同解释器的结果视为等价。虚拟环境放在 `.tmp`，用其中的解释器运行本仓脚本。MuJoCo 使用独立的 Python 3.12.16 环境。
 
-```powershell
+```text
 uv --version
 uv python install 3.15.0b1 3.12.16 --no-bin
 uv venv --managed-python --python 3.15.0b1 .tmp/venv-claw-dev
@@ -83,7 +83,7 @@ python3 -B integrations/microduck/test_api47_seeded.py /absolute/path/to/robotd
 python3 -B tools/embodied/smoke_gateway.py /absolute/path/to/claw /absolute/path/to/claw-gateway /absolute/path/to/robotd
 ```
 
-无绑定的 `GET /v1/runtime` 省略 `microduck`，有绑定时返回固定参考版本、健康查询限值和分层证据。调试时先保存首个失败的种子、动作 ID、daemon 会话、序号、阶段、退出码和对应日志，再用同一输入复现。记录应区分请求接受、FakeIo 周期写入、后续观测及 `Uncertain`。长程验证从两套实例均就绪后计时，保存采样量、进程资源和延迟分位数。完整质量门禁用 `-Stage all -StrictGitState`，报告需要标明受测候选的提交、工作树、锁文件和产物哈希。[离线实验方案](specs/2026-11-05-rust-backend-python-validation.md#长程离线实验)
+无绑定的 `GET /v1/runtime` 省略 `microduck`，有绑定时返回固定参考版本、健康查询限值和分层证据。调试时先保存首个失败的种子、动作 ID、daemon 会话、序号、阶段、退出码和对应日志，再用同一输入复现。记录应区分请求接受、FakeIo 周期写入、后续观测及 `Uncertain`。长程验证从两套实例均就绪后计时，保存采样量、进程资源和延迟分位数。完整质量门禁用 `--stage all --strict-git-state`，报告需要标明受测候选的提交、工作树、锁文件和产物哈希。[离线实验方案](specs/2026-11-05-rust-backend-python-validation.md#长程离线实验)
 
 ## 临时文件管理
 
@@ -99,7 +99,7 @@ python3 -B tools/embodied/smoke_gateway.py /absolute/path/to/claw /absolute/path
 
 ### 空间预算
 
-当前预算以 `scripts/check-root-hygiene.ps1` 为准；`.tmp` 为 1 GiB，其他范围和合计上限见下文“当前门禁与证据边界”。这替代历史的 300 MB 约定，不改变运行时数据保护规则。
+当前预算以 `scripts/quality-native-gates.py --gate root-hygiene` 为准；`.tmp` 为 1 GiB，其他范围和合计上限见下文“当前门禁与证据边界”。这替代历史的 300 MB 约定，不改变运行时数据保护规则。
 
 - npm 缓存使用用户目录的默认位置；Rust 检查复用已登记的仓库外 Cargo 缓存。
 - 清理前逐项核对精确路径、来源、消费者和恢复方式；独有失败证据先移入 `.sisyphus/evidence/`，不得静默删除。
@@ -143,47 +143,29 @@ quality_report.md
 
 ## 脚本管理
 
-所有脚本必须放在 `scripts/` 目录下（下面是目录的实际内容，新增脚本必须同步登记）：
+工程编排使用 Python 标准库和既有 Rust/Node 工具。门禁不启动 PowerShell；旧协调器、委托入口及重复测试脚本已退出当前源码，历史契约通过冻结 Git 对象和测试夹具追溯。
 
-```
-scripts/
-├── quality-check.ps1                  # 当前阶段执行与证据入口；定义来自 quality-gates.json
-├── quality-gates.json                # 阶段与非-runtime门禁定义；runtime 委托共享 runtime-contracts.json
-├── quality-plan.py                   # 只读投影门禁计划；不执行检查或发布证据
-├── mainline-workflow.py               # 主线证据归并、单源状态发布与受限暂存清理
-├── mainline-run.py                    # 登记命令的有界执行、取消回收和终态收据
-├── mainline-required-progress.py       # 从原始登记和哈希绑定回执生成独立 required 清单
-├── mainline-test-evidence.ps1          # 委托共享 Cargo 解析器生成同次测试与契约归属证据
-├── verification-cache-artifacts.py    # 精确测试 ELF 的压缩保全与按计划回收
-├── gate.ps1 / gate.sh                # 统一镜像入口，转交同一质量门禁
-├── runtime-contracts.json            # 本地与 Linux CI 共用的 runtime 测试契约清单
-├── verification-image.py             # 跨平台只读镜像门禁；正式验收要求仅保留一个项目镜像标签
-├── check-test-execution.ps1           # CI 复用 unittest/Vitest 执行计数，拒绝零测试或全部跳过
-├── capture-test-failure.py            # Linux Cargo 契约门失败后有界留存首份急停夹具
-├── check-governance.ps1               # 协作与治理检查
-├── check-workspace-inventory.ps1      # Cargo workspace 包归属/忽略检查
-├── export-workspace-inventory.ps1     # 导出 workspace 清单
-├── check-root-hygiene.ps1             # 根目录卫生与生成/临时 scope 体积守卫
-├── check-release-metadata.ps1         # 发布元数据一致性（governance 阶段调用）
-├── check-ui-ux.ps1                    # GUI UI/UX 加权 scorecard（gui 阶段）
-├── gui-audit.ps1                     # GUI 依赖 npm audit 的 fail-closed 包装
-├── gui-audit-exceptions.json         # gui-audit.ps1 的已审阅、带过期日的 advisory 例外
-├── stress-test.ps1                   # 有界压力入口，-RobotSimulation 为硬件无关子集
-├── generate-release-compliance.ps1    # 本地 SBOM/许可证材料生成入口
-├── generate-gui-icons.ps1            # 从母图生成 Tauri ICO/PNG/ICNS 等图标
-├── promote-release-candidate.ps1      # release-candidate workflow 调用的候选提升/校验脚本
-├── git-preflight.ps1                 # 提交前只读 Git 预检
-├── check-deploy-contracts.ps1        # 部署脚本契约单一共享定义（hardware 阶段与 CI hardware-contracts job 共用）
-│
-└── 手工辅助脚本（不被任何门禁阶段或 CI workflow 调用，其结论不是门禁证据）：
-    ├── complexity_check.sh
-    ├── ast_dedup_check.sh
-    └── ast_duplicate_scan.py
-```
+| 职责 | 唯一实现 |
+| --- | --- |
+| 阶段、顺序、required/platform、同轮归因 | `quality-gates.json`、`runtime-contracts.json` 与 `quality-plan.py` |
+| 完整阶段执行、快照、schema-2 报告 | `quality-check.py` |
+| 原生进程、取消、有界日志 | `quality-process.py` |
+| Cargo/unittest/Vitest 与目标分段证明 | `quality-test-evidence.py` |
+| 固定类别与最终判定 | `quality-verdict.py` |
+| 外置 target marker、复用、预算与精确清理 | `quality-target.py` |
+| 单次 Docker stage 与缓存挂载 | `quality-container.py`，复用 `verification-cache.py` |
+| runtime、卫生、治理、profile、UI/audit 门禁 | `quality-native-gates.py --gate <登记名称>` |
+| CI 测试执行证明、Windows artifact、候选烟测 | `quality-ci.py`；矩阵与 artifact 传输仍由 Actions 管理 |
+| 主线执行、归并和看板发布 | `mainline-run.py`、`mainline-test-evidence.py`、`mainline-required-progress.py`、`mainline-workflow.py` |
+| 镜像身份、唯一性与能力检查 | `verification-image.py`；tag/ID 均从 `docker/verify.Dockerfile` 读取 |
+| 缓存迁移 | `migrate-verification-cache.py`，仅显式调用；复用原 journal 与 owner |
+| 本地合规材料与未发布候选组装 | `generate-release-compliance.py`、`promote-release-candidate.py` |
+| Git 预检、工作树清单、硬件标识隔离 | `workspace.py preflight|inventory|hardware-isolation` |
+| 压力与图标生成 | `stress-test.py`、`generate-gui-icons.py` |
 
-`check-deploy-contracts.ps1` 委托 `xtask shell-static` 检查 `scripts/deploy/` 与板卡目录：批量 `bash -n`、并行 shellcheck（warning 级，缺席如实登记）、`test-health-probe.sh` 回归自证及 `test-deploy-bundle.sh` 布局回归。本地 `hardware` 阶段以 advisory 运行（宿主无 bash 时记 advisory NotRun），CI `hardware-contracts` job 以 required 运行同一入口；探测协议口径见 [`docs/deploy/monitor-contract.md`](deploy/monitor-contract.md)。
+这些入口均位于 `scripts/`。没有系统 Python 时，先用既有 uv 选择固定解释器，例如 `uv run --no-project --offline --no-python-downloads --python 3.15.0b1 python -B scripts/quality-check.py --list-stages`。后续命令中的 `python` 指该解释器。
 
-`gui-audit.ps1` 的覆盖面只到 npm advisory 解析，不覆盖许可证、install scripts、锁文件漂移或 GUI 源码审查；详见 `docs/QUALITY_GATES.md`。
+部署脚本静态检查继续复用 `xtask shell-static`：批量 `bash -n`、并行 shellcheck、健康探测自证和包布局回归仍由其唯一实现负责。板端需要的原生 shell 操作与 SDK 自证不属于门禁编排迁移。GUI audit 只验证 npm advisory；不替代许可证、install scripts 或 GUI 源码审查。
 
 ### 主线修复、证伪、测试与验收
 
@@ -227,13 +209,13 @@ D14 的连接与双锁寿命由共享 lifetime guard 约束；用真实 SQLite w
 
 默认入口依赖当前本地登记的 board、baseline 和运行计划，这些证据位于被忽略的 `.sisyphus/evidence`，新 checkout 不自带它们。`status` 返回 `currentHead`、`baselineHead`、`headMatches`、`canSync` 和 `syncBlockedReason`；新 baseline 还返回 `sourceMatches`、`sourceDrift` 和 `registrationRequired`，区分 HEAD、Git 状态、index 及文件新增、删除、内容变化。`canSync` 表示登记输入允许归并，不代表门禁已通过。输入漂移需要重新登记，不能用 `sync` 修复；ignored evidence 的增加不改变源码快照。提交改变 HEAD 后，旧批次继续保留原 HEAD 与原结果；`needsSync` 仅表示历史视图或收据漂移，不会把旧证据认证为新提交。`run` 与 `sync` 会先收尾已有哈希绑定的发布事务，再在新执行或采集前拒绝 HEAD 错配。继续验收时显式调用 `register`，不能改写旧 baseline SHA 或自动继承旧 Pass。
 
-`register` 要求 `.sisyphus/evidence/` 下尚不存在的唯一直接子目录，以及原运行计划和缓存退役收据的路径。它固定使用 `.sisyphus/evidence/required-gates-20261207-v2/required-coverage.json` 作为冻结登记规格种子，验证整个质量登记脚本及历史模块的哈希，并通过 AST 只提取 runtime 元数据函数。兼容检查比较 Windows 与非 Windows 五个分组的实际定义和合批结果：命令参数、契约和批次顺序必须相同；必需测试名按集合比较且拒绝重复。实现文本可以重构，覆盖、平台和执行语义变化仍拒绝迁移。兼容证明绑定当前模块、runtime JSON 清单及规范化元数据的 SHA-256；PowerShell JSON 管道双向使用严格 UTF-8。新 baseline 保存当前 HEAD、完整 Git/source 快照、锁文件摘要、环境路径及 SHA-256 和旧 board 历史引用。所有门均从 `NotRun` 开始，执行记录为空，不复用旧批次的 Pass、Fail 或尝试记录。已有 dirty 内容可以登记作诊断输入，但整体保持 `UNVERIFIED`；后续 `run` 和 `sync` 拒绝登记快照之后的源码、索引或锁文件漂移。
+`register` 要求 `.sisyphus/evidence/` 下尚不存在的唯一直接子目录，以及原运行计划和缓存退役收据的路径。它固定使用 `.sisyphus/evidence/required-gates-20261207-v2/required-coverage.json` 作为冻结登记规格种子，验证整个质量登记脚本及历史模块的哈希，并核对冻结历史元数据的摘要。兼容检查比较 Windows 与非 Windows 五个分组的实际定义和合批结果：命令参数、契约和批次顺序必须相同；必需测试名按集合比较且拒绝重复。实现文本可以重构，覆盖、平台和执行语义变化仍拒绝迁移。兼容证明绑定当前模块、runtime JSON 清单及规范化元数据的 SHA-256；旧 launcher 仅通过明确的 argv 迁移表反投影比对，不执行历史代码。新 baseline 保存当前 HEAD、完整 Git/source 快照、锁文件摘要、环境路径及 SHA-256 和旧 board 历史引用。所有门均从 `NotRun` 开始，执行记录为空，不复用旧批次的 Pass、Fail 或尝试记录。已有 dirty 内容可以登记作诊断输入，但整体保持 `UNVERIFIED`；后续 `run` 和 `sync` 拒绝登记快照之后的源码、索引或锁文件漂移。
 
 新批次的 `board.md` 位于其 evidence 目录，canonical board 与 `CURRENT.md` 继续原位发布，生成视图不会反过来改变源码快照。登记先保存只写一次的 snapshot、baseline 和旧 board，再通过原有可恢复事务发布进度、视图与 CURRENT，最后写 board。发布前失败保留旧发布状态和新目录供追溯，重试需新唯一目录；存在 pending 发布时先恢复该事务。环境计划只作为执行配置引用，runner 保留原缓存、预算、资源和镜像约束，并把 `/evidence` 挂载指向新目录；历史环境引用本身不是新产品测试证据。
 
 新 baseline 的 spec 附加挂载只允许仓库内既有的 `.tmp`、evidence、GUI 的 node_modules、dist 和 src-tauri/gen 五个精确输出路径，附加环境只允许一次 `HOME=/tmp`。执行前拒绝源码覆盖挂载、重复项和其他环境覆盖；归并时用同一构造函数重建完整容器 argv，并核对 spec 摘要、登记计划与 owner，不能只检查命令末尾。合法输出挂载不构成 GUI 构建或原生运行证据。
 
-```powershell
+```text
 # 只读查看登记状态
 python -B scripts/mainline-workflow.py status
 
@@ -253,13 +235,13 @@ python -B scripts/mainline-workflow.py clean --apply
 
 `tests/test_mainline_*.py` 是快速自动化回归，不运行产品 Cargo/Docker；`tools/embodied/tests/test_mainline_automation.py` 把它们纳入现有 `python-embodied-test` 的 unittest 发现范围，不增加 required 门或放宽通过条件。单独验证自动化可运行：
 
-```powershell
+```text
 uv --cache-dir .tmp/uv-workflow-probe run --no-project --offline --no-python-downloads --python 3.15.0b1 python -B -m unittest discover -s tools/embodied/tests -p test_mainline_automation.py
 ```
 
-这些回归通过只说明执行与登记逻辑在夹具中符合契约。真实功能仍须运行对应原登记测试，完整验收仍由 `quality-check.ps1 -Stage all -StrictGitState` 和适用原生证据裁决。历史结果保留当时的源码和平台绑定；解析旧日志不会变成一次新的产品测试。未终态或证据缺失不能记 Pass；required 的失败行数、实际失败批次和失败测试事件分别呈现，不能当成独立缺陷总数。
+这些回归通过只说明执行与登记逻辑在夹具中符合契约。真实功能仍须运行对应原登记测试，完整验收仍由 `quality-check.py --stage all --strict-git-state` 和适用原生证据裁决。历史结果保留当时的源码和平台绑定；解析旧日志不会变成一次新的产品测试。未终态或证据缺失不能记 Pass；required 的失败行数、实际失败批次和失败测试事件分别呈现，不能当成独立缺陷总数。
 
-直接执行 Cargo 测试时，runner 在进程边界合并 stdout/stderr，并自动委托 `mainline-test-evidence.ps1` 生成绑定外层收据、日志和源码的测试证据。workspace 的八条恢复/安全归属读取 `quality-gates.json` 并使用共享分段解析器；父测试失败不会因个别段通过而变绿。工作流从已绑定的 runtime wrapper 或直接 Cargo 失败日志提取用例名，workspace 归属行不重复计数。失败批次优先按规范化的源日志路径归并；相同命令的两次不同来源执行分别保留。`failedTestEvents` 是失败事件数，`failedTests` 是去重后的名称检索清单，具体来源与命令查 `failedBatches`，都不能当作独立缺陷总数。编译失败或缺证明时不合成失败用例，也不改变 Fail。证据生成失败单独报告，不自动重跑产品测试。缓存采样复用独立的只读测量容器，避免被测容器自然退出时终止采样；真实测量失败仍终止本次验收。
+直接执行 Cargo 测试时，runner 在进程边界合并 stdout/stderr，并自动委托 `mainline-test-evidence.py` 生成绑定外层收据、日志和源码的测试证据。workspace 的八条恢复/安全归属读取 `quality-gates.json` 并使用共享分段解析器；父测试失败不会因个别段通过而变绿。工作流从已绑定的 runtime wrapper 或直接 Cargo 失败日志提取用例名，workspace 归属行不重复计数。失败批次优先按规范化的源日志路径归并；相同命令的两次不同来源执行分别保留。`failedTestEvents` 是失败事件数，`failedTests` 是去重后的名称检索清单，具体来源与命令查 `failedBatches`，都不能当作独立缺陷总数。编译失败或缺证明时不合成失败用例，也不改变 Fail。证据生成失败单独报告，不自动重跑产品测试。缓存采样复用独立的只读测量容器，避免被测容器自然退出时终止采样；真实测量失败仍终止本次验收。
 
 每次执行的验收必须同时具备：实际进程退出码、停止原因及必要的容器回收证明、前后独立源码快照、预算后验和适用的原测试解析证明。只有退出 0、无停止原因、输入匹配、预算通过且原测试证明完整时，才可登记该执行为 Pass。只有进程收据、运行中采样或空的失败用例列表均不足以通过；后验或解析失败保留原日志和终态，不自动重跑。
 
@@ -292,95 +274,53 @@ Python 使用标准库 `unittest`、`subprocess`、`hashlib` 和现有工作流�
 
 ### 规范
 
-- **禁止**在根目录放置脚本文件
-- PowerShell 脚本：`*.ps1`
-- Shell 脚本：`*.sh`
-- 批处理脚本：`*.bat` 或 `*.cmd`
+- 工程入口放在 `scripts/`，测试放在既有 unittest discovery 中，证据和临时文件仍使用既有受管目录。
+- 调度、状态、日志和跨平台工具适配使用共享 Python 实现，不增加 PowerShell/Shell 协调器或一层转发脚本。
+- Linux 部署操作保留其原生 shell 实现；不要把原生平台验证当成跨平台结果。
 
 ### 分阶段验证入口
 
-当前 `scripts/quality-check.ps1` 仍负责运行进程、日志、缓存与证据；门禁登记统一来自 `scripts/quality-gates.json`，只读计划由 `scripts/quality-plan.py` 投影。执行与 Docker 编排尚在迁移中，不能把计划迁移表述为完整执行器替换。按阶段执行可避免把不同范围的失败混在一起：
-
-```powershell
-# 查看可用阶段，不触发 Cargo
-pwsh -NoProfile -File scripts/quality-check.ps1 -ListStages
-
-# 只打印将要执行的命令
-pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all -PlanOnly
-
-# 快速编译检查：runtime + TUI
-pwsh -NoProfile -File scripts/quality-check.ps1 -Stage quick
-
-# 完整本地门禁：workspace、recovery、security、profiles、hardware、gui、governance、hygiene
-pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all
-
-# GUI 前端门禁：锁定安装、lint、typecheck、Vitest、npm audit
-pwsh -NoProfile -File scripts/quality-check.ps1 -Stage gui
-
-# advisory/audit 输出较大时归档到 .tmp/quality，仅显示摘要
-pwsh -NoProfile -File scripts/quality-check.ps1 -Stage hygiene -QuietAdvisory -QuietAudit
-
-# 最终归属收口：未跟踪 workspace 源码会阻断
-pwsh -NoProfile -File scripts/quality-check.ps1 -Stage hygiene -StrictGitState
-
-# strict 输出未归属文件清单时限制展示数量
-pwsh -NoProfile -File scripts/quality-check.ps1 -Stage hygiene -StrictGitState -InventoryUntrackedFileLimit 50
-
-# 临时把 rustfmt 降级为 advisory；日常门禁不要使用
-pwsh -NoProfile -File scripts/quality-check.ps1 -Stage hygiene -AdvisoryFormat
+```text
+python -B scripts/quality-check.py --list-stages
+python -B scripts/quality-check.py --stage all --plan-only
+python -B scripts/quality-check.py --stage quick
+python -B scripts/quality-check.py --stage all --strict-git-state
+python -B scripts/quality-check.py --stage gui
+python -B scripts/quality-check.py --stage hygiene --strict-git-state --inventory-untracked-file-limit 50
+python -B scripts/quality-container.py -- --stage all --strict-git-state --reuse-cargo-target
 ```
 
-阶段、命令顺序、required/platform 规则和同轮归因以 `scripts/quality-gates.json` 为唯一登记，`quality-plan.py` 根据当前宿主与选项生成计划；下表不固定命令清单，请以 `-Stage <name> -PlanOnly` 的实际输出为准。
+阶段与命令以 catalog 和实际 `--plan-only` 输出为准。`all` 不重复运行 `quick/core`；GUI 锁定安装和构建先于需要嵌入前端产物的 workspace 检查。runtime 兼容 Cargo 目标合批，目标行只在同次成功且完整的日志中核对 section/required tests 后归因。整仓测试仍用 `--no-fail-fast` 收集各目标失败，不放宽原测试范围。
 
-**退出码不再代表「通过」。** 上面除 `-Stage all` 外的示例都是 partial 调用，而 partial 调用会让本次未选中的 Required 门禁走 `NotRun`；`NotRun` 现在同样让退出码变红，避免把 UNVERIFIED 当绿灯。所以 `-Stage quick|gui|hygiene` 基本总是 `exit 1` —— 这是正确行为，不是失败。要判断通过与否，请读证据 JSON 的 `status` 字段（`Pass` / `Unverified` / `Fail`）与各 step 的 `Status`，不要只看退出码。`-Stage all` 是唯一覆盖全部 Required 门禁的调用。
+局部阶段保留未选中 required 门的 `NotRun`，因此不能仅凭进程退出码宣称整体通过。完整同 HEAD、干净树、锁文件与工具链一致，且 required 和适用原生证据齐全时才有 `VERIFIED`；迁移契约自测通过不代表产品全门禁已经通过。
 
-| 阶段 | 覆盖范围 |
-|------|----------|
-| `quick` | `claw-runtime` 与 `claw-tui` 的快速编译检查 |
-| `core` | runtime/TUI/providers/root 的包级测试；执行顺序为 `quick` + `core` |
-| `workspace` | 全 workspace 编译、strict clippy、全 workspace 测试 |
-| `recovery` | graph recovery、状态备份、runtime services recovery、config 与 file preimage 契约 |
-| `security` | 安全边界、sandbox 边界与哈希链审计契约 |
-| `profiles` | `minimal` 与 `linux-embedded` 各自的 check/test，以及两者的依赖边界检查（见下） |
-| `hardware` | device controller、device transport fault、robot brain 与 robot tool 契约测试，以及 deploy script contracts（advisory，宿主无 bash 时记 NotRun） |
-| `gui` | `claw-gui` 前端 `npm ci`、ESLint、TypeScript、Vitest、npm audit、UI/UX scorecard |
-| `governance` | AI 入口、规范文件、伪实现模式、GUI 越界路径、严格 workspace 归属和发布元数据一致性 |
-| `hygiene` | unstaged/staged whitespace diff、根目录临时产物检查、workspace inventory、rustfmt、rustdoc、离线依赖审计 |
-| `all` | `workspace`、`recovery`、`security`、`profiles`、`hardware`、`gui`、`governance`、`hygiene` |
-
-`all` **不含** `quick`/`core`：脚本把这两个 stage 的步骤排除在 release-required 之外（`New-Step` 中 `$releaseRequired = $Required -and $Stage -ne "quick" -and $Stage -ne "core"`），所以 `-Stage all` 不执行它们，它们报告为 `NotRun`。需要它们的快速反馈时显式加 `-Stage quick` 或 `-Stage core`。
-
-`-Stage all` 先锁定安装并构建 GUI 前端，供 Tauri 的 workspace 测试嵌入 `dist`。单独运行 `-Stage workspace` 时，先生成 `crates/claw-gui/dist`。
-
-整仓测试使用 Cargo 的 `--no-fail-fast`：某个测试目标失败后，其他目标继续运行，最终退出码仍失败。这样一轮即可收集不同包的问题，避免为补齐未运行的目标反复执行整仓测试。
-
-`profiles` 阶段同时覆盖 `minimal` 与 `linux-embedded`：`check-minimal-profile`、`test-minimal-profile`、`minimal-dependency-boundary`，以及 `check-linux-embedded-profile`、`test-linux-embedded-profile`、`embedded-dependency-boundary`。这六个步骤都属于 `PortabilitySize` 类别且默认 required —— `minimal` 是该类别的必需一半，不能只按 `linux-embedded` 理解这个阶段。
+`quality-process.py` 在 Windows 直接使用 Node/npm CLI，不经批处理解释器；在不同平台上使用同一个 argv 契约。取消先终止本次进程树或带随机标签的容器，再保留失败/aborted 证据，停止后续调度。缓存超预算时保留实际用量和已有结果，不自动删除缓存。
 
 ### 开发、收口与发布三段的验证口径
 
 三个阶段的验证强度递增，后一段不能被前一段的局部结论替代：
 
 - **开发中**（写代码或修缺陷时）：结构问题先用 CodeGraph 找调用者和共享根路径再动手；只运行受影响的测试目标（例如 `cargo test --locked -p claw-runtime --test runtime_services`），不为单点修复跑整仓；修错误行为时先留下当前会失败的用例（先红后绿），修复后用同一条命令验证转绿才算修复。
-- **一批收口**（一个批次完成时）：按改动面归并验证——宿主或恢复语义改动跑对应阶段的契约测试目标，配置与持久化改动跑 config/file preimage 与 backup 契约，GUI 改动跑 `npm run typecheck`、`npm run lint`、`npm test -- --run`（必要时加 `npm run build`），部署脚本改动跑 `pwsh -NoProfile -File scripts/check-deploy-contracts.ps1`；同一配置的测试一轮执行、结论按类别归属，不为每类结论重复执行同一条命令。
-- **提交发布**（批次被接受、准备收口提交时）：完整门禁 `pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all -StrictGitState`，要求全程同一 HEAD、两份锁文件哈希一致、干净工作树，证据使用真实产物（`.sisyphus/evidence` 的证据 JSON/Markdown 与 `.tmp/quality` 的日志哈希）。partial 阶段的 `NotRun` 会使结果 `UNVERIFIED`，局部通过不能覆盖全局结论。
+- **一批收口**（一个批次完成时）：按改动面归并验证——宿主或恢复语义改动跑对应阶段的契约测试目标，配置与持久化改动跑 config/file preimage 与 backup 契约，GUI 改动跑 `npm run typecheck`、`npm run lint`、`npm test -- --run`（必要时加 `npm run build`），部署脚本改动跑 `python -B scripts/quality-native-gates.py --gate deploy-script-contracts`；同一配置的测试一轮执行、结论按类别归属，不为每类结论重复执行同一条命令。
+- **提交发布**（批次被接受、准备收口提交时）：完整门禁 `python -B scripts/quality-check.py --stage all --strict-git-state`，要求全程同一 HEAD、两份锁文件哈希一致、干净工作树，证据使用真实产物（`.sisyphus/evidence` 的证据 JSON/Markdown 与 `.tmp/quality` 的日志哈希）。partial 阶段的 `NotRun` 会使结果 `UNVERIFIED`，局部通过不能覆盖全局结论。
 
 ### 静态审查、白盒与黑盒验证
 
 | 检查 | 实际证明的内容 | 入口 |
 |---|---|---|
-| 结构与静态审查 | CodeGraph 提供调用者和共享路径；Clippy、类型检查、governance 与 profile 依赖门分别检查源码约束 | 用 `quality-check.ps1 -Stage governance -PlanOnly` 查看实际命令，再执行对应检查 |
+| 结构与静态审查 | CodeGraph 提供调用者和共享路径；Clippy、类型检查、governance 与 profile 依赖门分别检查源码约束 | 用 `quality-check.py --stage governance --plan-only` 查看实际命令，再执行对应检查 |
 | 白盒回归 | 函数、状态转换、错误传播和跨层契约 | Cargo 指定测试目标、GUI Vitest、Python unittest |
 | CLI 黑盒 | 真实 Agent 读取、拒绝写入、确认后写入；原请求不重复发送 | `tools/embodied/check_cli_agent.py` |
 | HTTP 黑盒 | 鉴权、运行与事件身份、SSE/快照一致、ACK 与 replay；诊断 profile 拒绝在线模型 | Linux 上的 `tools/embodied/smoke_gateway.py --inspection-only` |
 | 物理仿真 | 固定 MuJoCo 4.0.0 的原生接触求解与可选模型装载 | `integrations/microduck/test_mujoco4.py` |
 
-`check-test-execution.ps1` 与本地门禁共用 `Update-TestExecutionEvidence`。Cargo、unittest 和 Vitest 分别解析自己的输出；忽略、skip 和 todo 不算执行，只有进程成功且至少一项测试实际执行才通过。`tests/quality_test_execution.ps1` 验证正常、空套件、全部跳过、异常退出和格式不符，在本地 hygiene 与 CI 中登记。Cargo 的同次运行归属不会使用其他框架的汇总行。
+`quality-ci.py test` 与本地门禁共用 `quality-test-evidence.py`。Cargo、unittest 和 Vitest 分别解析自己的输出；忽略、skip 和 todo 不算执行，只有进程成功且至少一项测试实际执行才通过。`test_quality_process.py`、`test_quality_test_evidence.py` 与 `test_quality_ci.py` 验证正常、空套件、全部跳过、异常退出和格式不符，在本地 hygiene 与 CI 中登记。Cargo 的同次运行归属不会使用其他框架的汇总行。
 
 防劣化扫描器按根 `Cargo.toml` 的显式 workspace 成员扫描各自 `src`，同时扫描根 `src`；网关和 Tauri 源码因此与其他包使用同一清单，构建缓存不进入扫描。缺失目录、读取错误或无效 UTF-8 会让测试失败。它是正则检查，不能证明 Rust 语法、动态调用路径或运行行为。手工 `ast_duplicate_scan.py` 等脚本也不属于当前门禁，不可据此宣称架构已验证。
 
 黑盒测试使用私有配置、回环模型和独立数据目录。Rust 测试应在不含真实运行数据库的源码副本中执行，复用登记的 Cargo 缓存；复制后记录输入摘要。CLI 输出目录必须是仓库 `.tmp` 下的新目录，不能复用上次结果：
 
-```powershell
+```text
 uv run --no-project --offline --no-python-downloads --python 3.15.0b1 python -B tools/embodied/check_cli_agent.py C:/path/to/claw.exe .tmp/cli-agent-check
 ```
 
@@ -397,13 +337,12 @@ CLI 的确认写入证据不能替代 HTTP 在线模型验证；diagnostic profi
 说明：
 
 - Windows 下优先使用 `stable-x86_64-pc-windows-gnu` 跑 strict clippy，规避 MSVC rustfmt/clippy 工具链异常。
-- `cargo fmt --all -- --check` 默认是 required；只有临时隔离格式漂移时才加 `-AdvisoryFormat`。
-- 依赖审计使用 `cargo audit --no-fetch`，避免本地验证依赖网络状态；需要跳过审计时加 `-SkipAudit`。
+- `cargo fmt --all -- --check` 默认是 required；只有临时隔离格式漂移时才加 `--advisory-format`。
+- 依赖审计使用 `cargo audit --no-fetch`，避免本地验证依赖网络状态；需要跳过审计时加 `--skip-audit`。
 - GUI 前端使用 `package-lock.json` 和 `npm ci --ignore-scripts` 保持可复现安装，再执行 lint/typecheck/test/audit。
-- workspace inventory 默认验证 Cargo workspace 包存在且未被 `.gitignore` 覆盖；`quality-check.ps1` 加 `-StrictGitState` 会把未跟踪 workspace 源码作为失败处理，并对 `src-tauri` 包识别外层 GUI 应用根目录。
-- strict inventory 默认展示前 25 个未跟踪文件；可用 `-InventoryUntrackedFileLimit` 调整。
-- advisory 步骤输出过长时可加 `-QuietAdvisory`，完整日志默认写入 `.tmp/quality`，可用 `-LogDir` 改写。
-- 已允许的 audit warning 树较长时可加 `-QuietAudit`，仍按 `cargo audit` 退出码决定 required 结果。
+- workspace inventory 默认验证 Cargo workspace 包存在且未被 `.gitignore` 覆盖；`quality-check.py` 加 `--strict-git-state` 会把未跟踪 workspace 源码作为失败处理，并对 `src-tauri` 包识别外层 GUI 应用根目录。
+- strict inventory 默认展示前 25 个未跟踪文件；可用 `--inventory-untracked-file-limit` 调整。
+- 步骤日志默认写入 `.tmp/quality`，可用 `--log-dir` 改写；`--log-tail-lines` 设置安静步骤失败时补打的尾部行数，默认 80 行，不改变门禁判定。
 
 质量 runner 的证据契约还包括：先记录 canonical repository root、HEAD、dirty 状态和两份锁文件 hash，再在每个 gate 后重新探测；记录实际执行的 rustfmt/Clippy 命令及版本，并为每个 gate 保存 repository snapshot。输入变化、探测不可用或只运行 partial stage 都会使结果 `UNVERIFIED`，不能从缺失命令推断通过。
 
@@ -415,7 +354,7 @@ root hygiene 的体积守卫只扫描以下生成/临时 scope，并同时执行
 | `.tmp` | 测试、质量门禁和其他临时输出 | 1,024 MiB（1 GiB） |
 | `crates/claw-gui/node_modules` | GUI 锁定安装依赖 | 512 MiB |
 | `crates/claw-gui/dist` | GUI 构建输出 | 64 MiB |
-| `.sisyphus/evidence` | 质量与协作证据（本 guard 不清理；`quality-check.ps1` 自行裁剪它自己产出的 `quality-check-*` / `aborted-*`） | 64 MiB |
+| `.sisyphus/evidence` | 质量与协作证据（本 guard 不清理；`quality-check.py` 自行裁剪它自己产出的 `quality-check-*` / `aborted-*`） | 64 MiB |
 
 managed total 上限为 8,192 MiB（8 GiB）。单项预算之和可以高于合计预算，合计仍是硬上限；这些预算只约束生成/临时状态，不是当前占用快照。logs、memory、output、audit、checkpoint、backup、recovery/quarantine 等运行时受保护状态不计入，也不由该 guard 清理。
 
@@ -429,18 +368,18 @@ Linux 验证的 Cargo home 与 target 共用仓库外的构建缓存，默认路
 - 根目录临时文件模式（如 `clippy*.log`、`*_output.txt`、`*_results.txt`、`*_report.txt`、`*.tmp`）以及未忽略的额外 `target*` 目录会使检查失败；
 - `.sisyphus/evidence` 只按 64 MiB 预算计量，永不由该 guard 自动删除；清理脚本只报告风险，不替代人工确认。
 
-治理阶段调用 `scripts/check-release-metadata.ps1` 作为唯一的发布元数据实现：它使用锁定的 Cargo metadata 校验 workspace 包的版本与 repository 一致性，并将根 Cargo 版本与 GUI `package.json`、`package-lock.json` 和 Tauri 配置对齐，同时 fail-closed 检查根 `LICENSE`、NSIS 打包契约、release-candidate workflow 和 SBOM 工具版本固定。该检查只证明输入与发布契约自洽，不执行 SBOM/许可证材料生成，不生成安装包或签名，也不宣称外部发布已就绪。
+治理阶段调用 `scripts/quality-native-gates.py --gate release-metadata` 作为唯一的发布元数据实现：它使用锁定的 Cargo metadata 校验 workspace 包的版本与 repository 一致性，并将根 Cargo 版本与 GUI `package.json`、`package-lock.json` 和 Tauri 配置对齐，同时 fail-closed 检查根 `LICENSE`、NSIS 打包契约、release-candidate workflow 和 SBOM 工具版本固定。该检查只证明输入与发布契约自洽，不执行 SBOM/许可证材料生成，不生成安装包或签名，也不宣称外部发布已就绪。
 
 ### 当前分发边界
 
-仓库已包含根目录 MIT `LICENSE`、本地合规材料生成入口 `scripts/generate-release-compliance.ps1` 和手动触发的 `.github/workflows/release-candidate.yml`。生成入口固定 cargo-cyclonedx 0.5.9、cyclonedx-npm 6.0.0、cargo-about 0.9.1，不安装工具或访问 registry；本地/CI 必须预装或缓存这些工具，且当前候选尚未执行 generator，因此未生成或提交当前 SBOM/第三方许可证材料。release-candidate 需要同提交的 CI `quality_run_id`，在被调用时校验质量与二进制证据、构建 unsigned Windows x64 NSIS、执行安装/启动/终止/卸载 smoke，并上传未发布 bundle；当前真实 CI、该 workflow、NSIS smoke、WebView2 原生运行时验证、签名、SBOM/许可证 generator 和 HIL 均未执行。候选脚本仍执行 CLI 10/5 MiB、NSIS 64 MiB、合规材料 16 MiB、总包 128 MiB 预算；这些预算是守卫，不是当前产物或发布证明。维护者仍需决定版权主体、分发渠道、目标平台、签名密钥与供应链留证后，才能把匹配的 local/CI evidence 提升为外部发布材料。
+仓库已包含根目录 MIT `LICENSE`、本地合规材料生成入口 `scripts/generate-release-compliance.py` 和手动触发的 `.github/workflows/release-candidate.yml`。生成入口固定 cargo-cyclonedx 0.5.9、cyclonedx-npm 6.0.0、cargo-about 0.9.1，不安装工具或访问 registry；本地/CI 必须预装或缓存这些工具，且当前候选尚未执行 generator，因此未生成或提交当前 SBOM/第三方许可证材料。release-candidate 需要同提交的 CI `quality_run_id`，在被调用时校验质量与二进制证据、构建 unsigned Windows x64 NSIS、执行安装/启动/终止/卸载 smoke，并上传未发布 bundle；当前真实 CI、该 workflow、NSIS smoke、WebView2 原生运行时验证、签名、SBOM/许可证 generator 和 HIL 均未执行。候选脚本仍执行 CLI 10/5 MiB、NSIS 64 MiB、合规材料 16 MiB、总包 128 MiB 预算；这些预算是守卫，不是当前产物或发布证明。维护者仍需决定版权主体、分发渠道、目标平台、签名密钥与供应链留证后，才能把匹配的 local/CI evidence 提升为外部发布材料。
 
 ### GUI 品牌与应用图标
 
 GUI 品牌母图位于 `crates/claw-gui/public/brand/claw-app-icon.svg`，浏览器标志、512px 应用图标、180px Apple touch icon 和单色标志位于同目录；Tauri 的 ICO、PNG、ICNS 及平台尺寸文件也是由母图生成的构建输入，不应手工修改。更新母图后运行：
 
-```powershell
-pwsh -NoProfile -File scripts/generate-gui-icons.ps1
+```text
+python -B scripts/generate-gui-icons.py
 ```
 
 界面导航使用 `ProductGlyph` 统一产品语义，发送、刷新、复制等通用操作继续使用 Lucide。新增图标必须保持 24px viewBox、currentColor 线性轮廓、可见焦点和 `aria-label`/文本状态，不得以 emoji 或孤立颜色替代状态含义。
@@ -458,7 +397,7 @@ CI 检查宿主 ELF 架构、动态依赖、最高 glibc 符号版本、SHA-256 
 
 新增可选 feature 时至少验证：
 
-```powershell
+```text
 cargo check --locked -p claw --no-default-features
 cargo check --locked -p claw --no-default-features --features linux-embedded --profile embedded-release
 cargo tree --locked -p claw --no-default-features --features linux-embedded -e features
@@ -470,13 +409,13 @@ cargo tree --locked -p claw --no-default-features --features linux-embedded -e f
 
 ## 快速清理
 
-先确认当前目录是仓库根目录，再使用 PowerShell 的显式路径清理临时产物：
+先用共享只读入口检查受管范围和预算；输出不会删除临时产物：
 
-```powershell
-pwsh -NoProfile -File scripts/check-root-hygiene.ps1 -Root .
+```text
+python -B scripts/quality-native-gates.py --gate root-hygiene
 ```
 
-`check-root-hygiene.ps1` 只报告预算和 reparse-point 风险，不自动删除 `.tmp` 或受保护状态。不要对未解析的变量、workspace root、用户目录或广泛 glob 执行递归删除；若要清理 `.tmp`，必须先确认没有 cargo/npm/CodeGraph 消费者，再针对已确认的具体子目录执行可恢复的人工操作。数据库损坏现场、`.claw-backup-*`、`state-corrupt-*`、审计日志和 CI metadata 不属于普通临时文件，清理前必须确认恢复与留证需求。
+`quality-native-gates.py --gate root-hygiene` 只报告预算和 reparse-point 风险，不自动删除 `.tmp` 或受保护状态。不要对未解析的变量、workspace root、用户目录或广泛 glob 执行递归删除；若要清理 `.tmp`，必须先确认没有 cargo/npm/CodeGraph 消费者，再针对已确认的具体子目录执行可恢复的人工操作。数据库损坏现场、`.claw-backup-*`、`state-corrupt-*`、审计日志和 CI metadata 不属于普通临时文件，清理前必须确认恢复与留证需求。
 
 ## 文档管理
 
@@ -510,21 +449,21 @@ Windows 的 MSVC 包装只提供编译环境；自动验证仍须显式设置已
 
 跨 HEAD 或锁文件继续使用同一仓库、同一任务的 target 时，可以运行：
 
-```powershell
-pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all -StrictGitState -CargoTargetDir <已登记的缓存目录> -ReuseCargoTarget
+```text
+python -B scripts/quality-check.py --stage all --strict-git-state --cargo-target-dir <已登记的缓存目录> --reuse-cargo-target
 ```
 
-`-ReuseCargoTarget` 只在原 marker 的仓库、任务和路径均匹配时更新输入记录，保留旧记录到本次质量报告；Cargo 仍按源码、feature、工具链与锁文件校验依赖。它不接受无归属或其他仓库的目录，也不能与 `-CleanupCargoTarget` 同用。缓存复用不改变产物哈希校验、锁定构建或干净树要求。删除旧编译中间文件前确认没有编译和测试消费者，保留固定源码、锁文件、正式产物与故障现场。
+`--reuse-cargo-target` 只在原 marker 的仓库、任务和路径均匹配时更新输入记录，保留旧记录到本次质量报告；Cargo 仍按源码、feature、工具链与锁文件校验依赖。它不接受无归属或其他仓库的目录，也不能与 `--cleanup-cargo-target` 同用。缓存复用不改变产物哈希校验、锁定构建或干净树要求。删除旧编译中间文件前确认没有编译和测试消费者，保留固定源码、锁文件、正式产物与故障现场。
 
 使用外置 target 时，同时盘点仓库内遗留的 target，避免长期保存两套完整 debug 缓存。清理前逐项确认绝对路径、生成入口、链接和运行进程；可重建的编译中间文件直接清理，不再为它们创建完整备份。记录清理前后的磁盘可用空间，不能把逻辑文件大小当作实际释放量。
 
-质量门禁在确认外置 target 的路径和归属后，分别在执行命令前和全部命令结束后统计普通文件的逻辑字节，并在报告中记录两次结果和固定的 8 GiB 上限。目录内出现链接、扫描出错或超额时停止，不自动清理；即使指定了 `-CleanupCargoTarget`，容量检查失败时也保留该目录，其他情况下该选项的清理行为不变。这只是两个时点的检查，不是文件系统配额，不能阻止构建中途的峰值或其他进程并发写入；逻辑字节也不等于磁盘实际分配空间。
+质量门禁在确认外置 target 的路径和归属后，分别在执行命令前和全部命令结束后统计普通文件的逻辑字节，并在报告中记录两次结果和固定的 8 GiB 上限。目录内出现链接、扫描出错或超额时停止，不自动清理；即使指定了 `--cleanup-cargo-target`，容量检查失败时也保留该目录，其他情况下该选项的清理行为不变。这只是两个时点的检查，不是文件系统配额，不能阻止构建中途的峰值或其他进程并发写入；逻辑字节也不等于磁盘实际分配空间。
 
-需要观察 Cargo 编译事件时，可在当前 PowerShell 进程显式设置 `$env:CLAW_VERIFY_OBSERVE_CARGO = '1'`，完成后移除该环境变量。`quality-check.ps1 -InContainer` 仅将该精确值透传为容器环境变量，其他值不透传。`Invoke-Step` 与 `Invoke-ContractTest` 共用观察器，只对识别的 Cargo 编译命令追加机器输出格式；已有 `--message-format` 时保持原命令并标为 `Incomplete`。默认不启用，任意脚本内部的其他写入者不因此获得覆盖。
+需要观察 Cargo 编译事件时，在调用环境设置 `CLAW_VERIFY_OBSERVE_CARGO=1`；`quality-container.py` 仅将该精确值透传为容器环境变量。coordinator 与 runtime adapter 共用 `quality-process.py` 的观察器，只对识别的 Cargo 编译命令追加机器输出格式；已有 `--message-format` 时保持原命令并标为 `Incomplete`。默认不启用，任意脚本内部的其他写入者不因此获得覆盖。
 
 原有有界合并日志是事件的唯一载荷，`CargoObservation` 仅附命令、计数和完整性摘要；实际 artifact 路径仍从父结果 `LogPath` 对应的原始事件读取，并核对 `LogSha256`。未知或损坏事件、缺少成功结束事件、子进程失败或日志截断均标为 `Incomplete`，观察结果不改变原退出码、实际测试执行或 section 判定。合并流也可能包含测试自行输出的 JSON，因此这些记录不能证明完整缓存保留闭包、所有写入者覆盖或授权 GC。真实 Cargo 输出协议及跨平台兼容需要独立验收，合成事件测试不能替代。
 
-缓存后端需先验证 Cargo 所需的时间精度；2026-11-28 的探针确认当前 Windows Docker bind 将亚秒 mtime 取整，原生 Linux 目录保留精度。稳定 compiler、SQLite 路径和 host 编译配置后仍发生同输入重编译，因此不在该后端重复大构建来验收热缓存，不通过修改时间戳、生产 sleep 或整套 clean 掩盖原因。原生卷迁移必须先登记归属、排空消费者和证明恢复路径，旧根与新卷共同遵守原 8 GiB。使用 `scripts/migrate-verification-cache.ps1 -VolumeName <明确卷名> -ReceiptPath <仓库.tmp内回执>` 进行一次迁移；中断时只续接同一归属和卷。完成登记并投入构建后，journal 是迁移时的历史凭据，不能再运行迁移命令检查已经合法更新或清理的缓存。小 Cargo 目标复用只证明该探针；产品热缓存和包等价另行验收，详见[当前收口设计](specs/2026-11-22-microduck-integrated-design.md#原生-linux-缓存迁移与验证效率)。
+缓存后端需先验证 Cargo 所需的时间精度；2026-11-28 的探针确认当前 Windows Docker bind 将亚秒 mtime 取整，原生 Linux 目录保留精度。稳定 compiler、SQLite 路径和 host 编译配置后仍发生同输入重编译，因此不在该后端重复大构建来验收热缓存，不通过修改时间戳、生产 sleep 或整套 clean 掩盖原因。原生卷迁移必须先登记归属、排空消费者和证明恢复路径，旧根与新卷共同遵守原 8 GiB。使用 `python -B scripts/migrate-verification-cache.py --volume-name <明确卷名> --receipt-path <仓库.tmp内回执>` 进行一次迁移；中断时只续接同一归属和卷。完成登记并投入构建后，journal 是迁移时的历史凭据，不能再运行迁移命令检查已经合法更新或清理的缓存。小 Cargo 目标复用只证明该探针；产品热缓存和包等价另行验收，详见[当前收口设计](specs/2026-11-22-microduck-integrated-design.md#原生-linux-缓存迁移与验证效率)。
 
 本地构建与普通回归复用已登记的镜像和共享缓存，兼容 selector 合批串行执行，不按子代理、用例或轮次新增镜像或缓存。常规验证使用 `--rm`，执行结束后不保留容器；确需持续运行或不同 cgroup 的隔离试验时，先固定容器数量和职责。只读检查使用现有 Docker 或 WSL 命令，不启动诊断容器。现有环境不可用时先停止测试并核对原因，不自动创建同名替代环境。
 

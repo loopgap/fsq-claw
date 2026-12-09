@@ -15,7 +15,7 @@
 
 在本目录运行：
 
-```powershell
+```text
 npm ci --ignore-scripts
 npm run typecheck
 npm run lint
@@ -25,5 +25,5 @@ npm run build
 
 `npm run dev` 只用于浏览器视觉预览；原生桌面流程使用 `npm run tauri:dev`，
 由项目锁定的 `@tauri-apps/cli` 启动，不依赖全局 `cargo-tauri`。
-发布或交付前仍必须回到仓库根目录执行 `scripts/quality-check.ps1`，并以同一
+发布或交付前仍必须回到仓库根目录执行 `scripts/quality-check.py`，并以同一
 HEAD 的质量证据为准。

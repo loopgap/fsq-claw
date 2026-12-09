@@ -53,9 +53,10 @@ def runtime_definitions(root, platform):
         overrides = entry.get('platformOverrides', {})
         require(isinstance(overrides, dict) and set(overrides) <= {'windows', 'nonWindows'},
                 f'invalid runtime overrides: {name}')
-        tests = list(entry.get('requiredTests', []))
+        tests = entry.get('requiredTests', [])
         require(strings(tests) and len(tests) == len(set(tests)),
                 f'invalid runtime required tests: {name}')
+        tests = list(tests)
         override = overrides.get(projection, {})
         require(isinstance(override, dict) and
                 set(override) <= {'appendRequiredTests', 'excludeRequiredTests'},
@@ -124,7 +125,10 @@ def plan(root, stage, context):
         variant = entry.get('variant')
         require(variant in (None, 'windowsGnu', 'format', 'strictInventory', 'offlineAudit'),
                 f'unknown command variant: {name}')
-        command = [context[token[1:-1]] if token in ('{npm}', '{embodiedPython}') else token
+        command = [
+            sys.executable if token == '{python}'
+            else context[token[1:-1]] if token in ('{npm}', '{embodiedPython}')
+            else token
                    for token in entry['command']]
         required = entry.get('required', True) and entry['stage'] not in ('quick', 'core')
         if entry.get('requiredPlatform') == 'Linux':
@@ -136,7 +140,7 @@ def plan(root, stage, context):
             required = False
             note = 'format was explicitly downgraded; release status will be UNVERIFIED'
         if variant == 'strictInventory' and context['strictGitState']:
-            command += ['-StrictGitState', '-ListUntrackedFiles', '-MaxUntrackedFiles',
+            command += ['--strict-git-state', '--list-untracked-files', '--max-untracked-files',
                         str(context['inventoryUntrackedFileLimit'])]
         if variant == 'offlineAudit' and context['inVerificationContainer']:
             command += ['--db', '/opt/fsq-verification/advisory-db']
@@ -168,12 +172,14 @@ def plan(root, stage, context):
             recovery = group in ('media', 'storage')
             add(dict(name=f'runtime-{group}-contracts', stage='recovery' if recovery else 'hardware',
                 category='Recovery' if recovery else 'HardwareContract', requiredPlatform='Linux',
-                testFramework='Cargo', command=['pwsh', '-NoProfile', '-File',
-                'scripts/check-test-execution.ps1', '-Group', group]))
+                testFramework='Cargo', command=[
+                    sys.executable, '-B',
+                    'scripts/quality-native-gates.py', '--gate', f'runtime-{group}-contracts']))
         for contract in runtime_definitions(root, context['platform']):
             add(dict(name=contract['Name'], stage=contract['Stage'], category=contract['Category'],
-                command=['pwsh', '-NoProfile', '-File', 'scripts/check-test-execution.ps1',
-                         '-Name', contract['Name']], requiredPlatform='Linux', testFramework='Cargo',
+                command=[sys.executable, '-B',
+                         'scripts/quality-native-gates.py', '--gate', 'runtime-contract',
+                         '--name', contract['Name']], requiredPlatform='Linux', testFramework='Cargo',
                 note='required on Linux; other hosts record explicit NotRun', attribution=dict(
                     SourceGate='runtime-all-contracts' if stage == 'all' else f"runtime-{contract['Group']}-contracts",
                     SectionKind=contract['SectionKind'], SectionBin=contract['SectionBin'],

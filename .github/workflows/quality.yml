@@ -20,12 +20,22 @@ env:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   gateway-and-embodied:
     name: Rust gateway and Python embodied tools
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The registration regressions verify hash-bound historical Git objects.
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15.2"
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
@@ -52,8 +62,8 @@ jobs:
       - name: Check Python lock
         run: uv lock --locked --offline --no-python-downloads --project tools/embodied --python 3.15.2
       - name: Test Python embodied tools
-        shell: pwsh
-        run: ./scripts/check-test-execution.ps1 -Format Unittest -Command @("uv", "run", "--no-project", "--offline", "--no-python-downloads", "--python", "3.15.2", "python", "-B", "-m", "unittest", "discover", "-s", "tools/embodied/tests")
+        run: >-
+          python -B scripts/quality-ci.py test --format Unittest -- python -B -m unittest discover -s tools/embodied/tests
 
   fmt:
     name: Rustfmt
@@ -111,46 +121,54 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15.2"
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Runtime evidence parser contracts
-        shell: pwsh
-        run: ./tests/quality_runtime_contracts.ps1
+        run: >-
+          python -B scripts/quality-native-gates.py --gate runtime-test-evidence-contract
+
       - name: Check repository-root hygiene
-        shell: pwsh
-        run: ./scripts/check-root-hygiene.ps1
+        run: >-
+          python -B scripts/quality-native-gates.py --gate root-hygiene
+
       - name: Check locked workspace inventory
-        shell: pwsh
-        run: ./scripts/check-workspace-inventory.ps1 -StrictGitState
-      # Mirrors the local `hygiene` stage's diff-whitespace and
-      # diff-staged-whitespace gates. On a clean CI checkout both are trivially
-      # empty, so these exist to keep the two gate sets aligned on the same
-      # command rather than to catch PR whitespace today.
+        run: >-
+          python -B scripts/quality-native-gates.py --gate workspace-inventory --strict-git-state
+
       - name: Check unstaged whitespace errors
         run: git diff --check
       - name: Check staged whitespace errors
         run: git diff --cached --check
       - name: Test non-empty execution evidence
-        shell: pwsh
-        run: ./tests/quality_test_execution.ps1
+        run: >-
+          python -B scripts/quality-native-gates.py --gate test-execution-contract
+
       - name: Test owned Cargo cache reuse and cleanup
-        shell: pwsh
-        run: ./tests/quality_target_reuse.ps1
+        run: >-
+          python -B scripts/quality-native-gates.py --gate cargo-target-reuse-contract
+
       - name: Test deployment entrypoint contracts
-        shell: pwsh
-        run: ./tests/quality_deploy_entrypoints.ps1
+        run: >-
+          python -B scripts/quality-native-gates.py --gate deploy-entrypoints-contract
 
   governance:
     name: Governance and Architecture Boundaries
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15.2"
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Enforce canonical instructions, no-stub, and GUI boundary rules
-        shell: pwsh
-        run: ./scripts/check-governance.ps1 -StrictGitState
+        run: >-
+          python -B scripts/quality-native-gates.py --gate governance-contract --strict-git-state
+
       - name: Test release candidate artifact validation
-        shell: pwsh
-        run: ./tests/release_candidate_artifact.ps1
+        run: >-
+          python -B scripts/quality-ci.py test --format Unittest -- python -B -m unittest tools.embodied.tests.test_promote_release_candidate
 
   test:
     name: Test (${{ matrix.os }}, ${{ matrix.profile }})
@@ -176,6 +194,13 @@ jobs:
             cargo_args: -p claw --bins --tests --no-default-features --features minimal
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Only the full Python regressions inspect frozen historical Git objects.
+          fetch-depth: ${{ matrix.os == 'windows-latest' && matrix.profile == 'pc-agent' && '0' || '1' }}
+      - uses: actions/setup-python@v6
+        if: matrix.os == 'windows-latest' && matrix.profile == 'pc-agent'
+        with:
+          python-version: "3.15.2"
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: actions/cache@v4
         with:
@@ -188,16 +213,19 @@ jobs:
           restore-keys: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-test-
       - name: Run tests
         run: cargo test --locked ${{ matrix.cargo_args }}
-      - name: Test release candidate artifact validation on Windows
+      - name: Test Python framework on Windows
         if: matrix.os == 'windows-latest' && matrix.profile == 'pc-agent'
-        shell: pwsh
-        run: ./tests/release_candidate_artifact.ps1
+        run: >-
+          python -B scripts/quality-ci.py test --format Unittest -- python -B -m unittest discover -s tools/embodied/tests
 
   recovery-contracts:
     name: Recovery Contracts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15.2"
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: actions/cache@v4
         with:
@@ -209,26 +237,33 @@ jobs:
           key: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-recovery-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-recovery-
       - name: Graph recovery contracts
-        shell: pwsh
-        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind 'unittests src/lib.rs' -SectionBin claw_runtime -Command @('cargo','test','--locked','-p','claw-runtime','--lib','graph::tests')
+        run: >-
+          python -B scripts/quality-ci.py test --format Cargo --section-kind "unittests src/lib.rs" --section-bin claw_runtime -- cargo test --locked -p claw-runtime --lib graph::tests
+
       - name: State backup contracts
-        shell: pwsh
-        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind 'unittests src/lib.rs' -SectionBin claw_runtime -Command @('cargo','test','--locked','-p','claw-runtime','--lib','backup::tests')
+        run: >-
+          python -B scripts/quality-ci.py test --format Cargo --section-kind "unittests src/lib.rs" --section-bin claw_runtime -- cargo test --locked -p claw-runtime --lib backup::tests
+
       - name: Runtime services recovery contracts
-        shell: pwsh
-        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind tests/runtime_services.rs -SectionBin runtime_services -Command @('cargo','test','--locked','-p','claw-runtime','--test','runtime_services')
+        run: >-
+          python -B scripts/quality-ci.py test --format Cargo --section-kind "tests/runtime_services.rs" --section-bin runtime_services -- cargo test --locked -p claw-runtime --test runtime_services
+
       - name: Configuration preimage contracts
-        shell: pwsh
-        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind 'unittests src/lib.rs' -SectionBin claw_config -Command @('cargo','test','--locked','-p','claw-config','--lib','preimage')
+        run: >-
+          python -B scripts/quality-ci.py test --format Cargo --section-kind "unittests src/lib.rs" --section-bin claw_config -- cargo test --locked -p claw-config --lib preimage
+
       - name: File preimage contracts
-        shell: pwsh
-        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind 'unittests src/lib.rs' -SectionBin claw_tools -Command @('cargo','test','--locked','-p','claw-tools','--lib','overwrite_retains_exact_preimage_backup')
+        run: >-
+          python -B scripts/quality-ci.py test --format Cargo --section-kind "unittests src/lib.rs" --section-bin claw_tools -- cargo test --locked -p claw-tools --lib overwrite_retains_exact_preimage_backup
 
   hardware-contracts:
     name: Hardware Safety Contracts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15.2"
       - uses: dtolnay/rust-toolchain@1.99.1
       # Cargo registry and target cache restored BEFORE the deploy-script
       # contract gate: the delegated gate (cargo run xtask) and the claw build
@@ -253,8 +288,8 @@ jobs:
       - name: Build claw probe binary
         run: cargo build --locked -p claw --bin claw
       # Required deploy-script contract gate: the single rule set lives in
-      # xtask shell-static (scripts/check-deploy-contracts.ps1 is only the
-      # delegation shim; exit codes 0/1/2 semantics unchanged). Rule set: bash
+      # xtask shell-static (the native gate is only the delegation shim;
+      # exit codes 0/1/2 semantics unchanged). Rule set: bash
       # -n on the five generic scripts/deploy/*.sh scripts plus every board
       # script under deploy/** (recursive), shellcheck --severity=warning on
       # the same set, and both regression self-tests (test-health-probe.sh,
@@ -263,13 +298,13 @@ jobs:
       # that step as an advisory NotRun instead; this job is the required
       # enforcement point.
       - name: Deploy script contracts
-        shell: pwsh
-        run: ./scripts/check-deploy-contracts.ps1
+        run: python3 -B scripts/quality-native-gates.py --gate deploy-script-contracts
       - name: Microduck build cache contracts
         run: python3 -B integrations/microduck/test_build_cache.py
       - name: Runtime execution, skill, media and storage contracts
-        shell: pwsh
-        run: ./scripts/check-test-execution.ps1 -Group all
+        run: >-
+          python -B scripts/quality-native-gates.py --group all
+
   binary-size:
     name: Binary Size (${{ matrix.variant }})
     runs-on: ubuntu-latest
@@ -551,6 +586,9 @@ jobs:
       REPORT_DIR: artifacts/binary-size-windows-${{ matrix.variant }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15.2"
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: actions/cache@v4
         with:
@@ -562,148 +600,15 @@ jobs:
           key: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-binary-${{ matrix.variant }}-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-binary-${{ matrix.variant }}-${{ matrix.target }}-
       - name: Record toolchain
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path $env:REPORT_DIR | Out-Null
-          $rustVersion = rustc --version
-          if (-not $rustVersion.StartsWith("rustc $env:RUST_TOOLCHAIN ")) {
-            throw "rustc is '$rustVersion', expected $env:RUST_TOOLCHAIN"
-          }
-          $cargoVersion = cargo --version
-          @(
-            "variant=${{ matrix.variant }}"
-            "target=${{ matrix.target }}"
-            "profile=${{ matrix.profile }}"
-            "profile_dir=${{ matrix.profile_dir }}"
-            "features=${{ matrix.features }}"
-            "commit=$env:GITHUB_SHA"
-            "run_id=$env:GITHUB_RUN_ID"
-            "run_attempt=$env:GITHUB_RUN_ATTEMPT"
-            "repository=$env:GITHUB_REPOSITORY"
-            "workflow_path=.github/workflows/quality.yml"
-            "workflow_ref=$env:GITHUB_WORKFLOW_REF"
-            "ref=$env:GITHUB_REF"
-            rustc -Vv
-            $cargoVersion
-            cargo pkgid --locked -p claw
-            "Cargo.lock sha256=$((Get-FileHash Cargo.lock -Algorithm SHA256).Hash.ToLowerInvariant())"
-          ) | Set-Content -Encoding UTF8 -Path (Join-Path $env:REPORT_DIR "toolchain.txt")
-          $treePath = Join-Path $env:REPORT_DIR "dependency-tree.txt"
-          & cargo tree --locked -p claw --target "${{ matrix.target }}" --no-default-features --features "${{ matrix.features }}" -e features,no-dev 2>&1 |
-            Tee-Object -FilePath $treePath |
-            ForEach-Object { Write-Host $_ }
-          if ($LASTEXITCODE -ne 0) {
-            throw "cargo tree failed with exit code $LASTEXITCODE"
-          }
-          if ("${{ matrix.variant }}" -eq "minimal") {
-            $forbidden = 'claw-providers|claw-tui|claw-telegram|claw-channels|claw-sandbox|reqwest v|keyring v|claw-tools feature "shell"|claw-device-bridge|claw-platform'
-            if (Select-String -LiteralPath $treePath -Pattern $forbidden -Quiet) {
-              throw "Windows minimal reintroduced a forbidden desktop, platform, or device dependency"
-            }
-          }
+        run: >-
+          python -B scripts/quality-ci.py windows-record --variant "${{ matrix.variant }}" --target "${{ matrix.target }}" --profile "${{ matrix.profile }}" --profile-dir "${{ matrix.profile_dir }}" --features "${{ matrix.features }}"
+
       - name: Build Windows size profile
         run: cargo build --locked -p claw --target "${{ matrix.target }}" --profile "${{ matrix.profile }}" --no-default-features --features "${{ matrix.features }}"
       - name: Verify Windows binary size
-        shell: pwsh
-        run: |
-          if (-not (Test-Path -LiteralPath $env:BINARY_PATH -PathType Leaf)) {
-            throw "Expected binary was not produced at $env:BINARY_PATH"
-          }
-          $rustVersion = rustc --version
-          if (-not $rustVersion.StartsWith("rustc $env:RUST_TOOLCHAIN ")) {
-            throw "rustc is '$rustVersion', expected $env:RUST_TOOLCHAIN"
-          }
-          $cargoVersion = cargo --version
-          $binary = Get-Item -LiteralPath $env:BINARY_PATH
-          if ($binary.Length -gt ${{ matrix.max_bytes }}) {
-            throw "$env:BINARY_PATH exceeds ${{ matrix.max_bytes }} bytes ($($binary.Length) bytes)"
-          }
-          $artifactFile = "claw-${{ matrix.variant }}.exe"
-          $artifactPath = Join-Path $env:REPORT_DIR $artifactFile
-          Copy-Item -LiteralPath $binary.FullName -Destination $artifactPath
-          $artifact = Get-Item -LiteralPath $artifactPath
-          $peBytes = [System.IO.File]::ReadAllBytes($artifact.FullName)
-          if ($peBytes.Length -lt 64 -or $peBytes[0] -ne 0x4D -or $peBytes[1] -ne 0x5A) {
-            throw "$artifactFile is not a valid PE image (missing DOS header)"
-          }
-          $peHeaderOffset = [System.BitConverter]::ToInt32($peBytes, 0x3C)
-          if ($peHeaderOffset -lt 0 -or $peHeaderOffset -gt ($peBytes.Length - 6)) {
-            throw "$artifactFile has an invalid PE header offset ($peHeaderOffset)"
-          }
-          if ($peBytes[$peHeaderOffset] -ne 0x50 -or
-              $peBytes[$peHeaderOffset + 1] -ne 0x45 -or
-              $peBytes[$peHeaderOffset + 2] -ne 0x00 -or
-              $peBytes[$peHeaderOffset + 3] -ne 0x00) {
-            throw "$artifactFile is not a valid PE image (missing PE signature)"
-          }
-          $machineCode = [System.BitConverter]::ToUInt16($peBytes, $peHeaderOffset + 4)
-          $machine = "0x{0:X4}" -f $machineCode
-          $architecture = switch ($machineCode) {
-            0x8664 { "x86-64" }
-            default { "unknown" }
-          }
-          if ($machine -ne "${{ matrix.expected_machine }}" -or
-              $architecture -ne "${{ matrix.expected_architecture }}") {
-            throw "$artifactFile has PE machine $machine, expected ${{ matrix.expected_machine }} (${{ matrix.expected_architecture }})"
-          }
-          $hash = (Get-FileHash -LiteralPath $artifact.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          $cargoLock = (Get-FileHash Cargo.lock -Algorithm SHA256).Hash.ToLowerInvariant()
-          $guiLock = (Get-FileHash crates/claw-gui/package-lock.json -Algorithm SHA256).Hash.ToLowerInvariant()
-          @(
-            "path=$($artifact.FullName)"
-            "sha256=$hash"
-            "size_bytes=$($artifact.Length)"
-            "max_bytes=${{ matrix.max_bytes }}"
-            "machine=$machine"
-            "architecture=$architecture"
-          ) | Set-Content -Encoding UTF8 -Path (Join-Path $env:REPORT_DIR "binary-metadata.txt")
-          [ordered]@{
-            schemaVersion = 1
-            variant = "${{ matrix.variant }}"
-            platform = "windows"
-            target = "${{ matrix.target }}"
-            profile = "${{ matrix.profile }}"
-            profileDir = "${{ matrix.profile_dir }}"
-            features = "--no-default-features --features ${{ matrix.features }}"
-            rustToolchain = $env:RUST_TOOLCHAIN
-            rustcVersion = $rustVersion
-            cargoVersion = $cargoVersion
-            commit = $env:GITHUB_SHA
-            headSha = $env:GITHUB_SHA
-            runId = [long]$env:GITHUB_RUN_ID
-            runAttempt = [long]$env:GITHUB_RUN_ATTEMPT
-            repository = $env:GITHUB_REPOSITORY
-            workflowPath = ".github/workflows/quality.yml"
-            workflowRef = $env:GITHUB_WORKFLOW_REF
-            ref = $env:GITHUB_REF
-            provenance = [ordered]@{
-              runId = [long]$env:GITHUB_RUN_ID
-              runAttempt = [long]$env:GITHUB_RUN_ATTEMPT
-              repository = $env:GITHUB_REPOSITORY
-              workflowPath = ".github/workflows/quality.yml"
-              workflowRef = $env:GITHUB_WORKFLOW_REF
-              ref = $env:GITHUB_REF
-              headSha = $env:GITHUB_SHA
-            }
-            lockfiles = [ordered]@{
-              "Cargo.lock" = $cargoLock
-              "crates/claw-gui/package-lock.json" = $guiLock
-            }
-            artifactFile = $artifactFile
-            artifactSha256 = $hash
-            sizeBytes = $artifact.Length
-            maxBytes = ${{ matrix.max_bytes }}
-            machine = $machine
-            architecture = $architecture
-          } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 -Path (Join-Path $env:REPORT_DIR "artifact-manifest.json")
-          @(
-            "### Windows Binary Size: ${{ matrix.variant }}"
-            ""
-            "- Profile / directory: ``${{ matrix.profile }}`` / ``${{ matrix.profile_dir }}``"
-            "- Size: ``$($artifact.Length)`` bytes (limit: ``${{ matrix.max_bytes }}``)"
-            "- PE machine / architecture: ``$machine`` / ``$architecture``"
-            "- SHA-256: ``$hash``"
-          ) | Add-Content -Encoding UTF8 -Path $env:GITHUB_STEP_SUMMARY
+        run: >-
+          python -B scripts/quality-ci.py windows-verify --variant "${{ matrix.variant }}" --target "${{ matrix.target }}" --profile "${{ matrix.profile }}" --profile-dir "${{ matrix.profile_dir }}" --features "${{ matrix.features }}" --max-bytes ${{ matrix.max_bytes }} --machine "${{ matrix.expected_machine }}" --architecture "${{ matrix.expected_architecture }}"
+
       - name: Upload Windows binary and build evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -732,14 +637,19 @@ jobs:
       GUI_AUDIT_DIR: ${{ github.workspace }}/artifacts/gui-audit
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15.2"
       - name: UI/UX scorecard hard gate
-        shell: pwsh
         working-directory: ${{ github.workspace }}
-        run: ./scripts/check-ui-ux.ps1 -Root . -MinScore 90
+        run: >-
+          python -B scripts/quality-native-gates.py --gate ui-ux-score
+
       - name: UI/UX scorecard contracts
-        shell: pwsh
         working-directory: ${{ github.workspace }}
-        run: ./tests/quality_ui_ux.ps1
+        run: >-
+          python -B scripts/quality-native-gates.py --gate ui-ux-scorecard-contract
+
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -766,48 +676,18 @@ jobs:
       - name: Lint
         run: npm run lint
       - name: Test
-        shell: pwsh
-        run: ../../scripts/check-test-execution.ps1 -Format Vitest -Command @("npm", "test", "--", "--run")
+        run: >-
+          python -B ../../scripts/quality-ci.py test --format Vitest -- npm test -- --run
+
       - name: Build
         run: npm run build
       - name: Audit full and production dependencies with shared fail-closed parser
         id: npm_audit
         continue-on-error: true
         working-directory: ${{ github.workspace }}
-        run: |
-          mkdir -p "$GUI_AUDIT_DIR"
-          full_json="$GUI_AUDIT_DIR/npm-audit.json"
-          production_json="$GUI_AUDIT_DIR/npm-audit-production.json"
-          set +e
-          pwsh -NoProfile -File "$GITHUB_WORKSPACE/scripts/gui-audit.ps1" -JsonPath "$full_json"
-          full_exit=$?
-          pwsh -NoProfile -File "$GITHUB_WORKSPACE/scripts/gui-audit.ps1" -Production -JsonPath "$production_json"
-          production_exit=$?
-          set -e
-          full_outcome=success
-          production_outcome=success
-          [ "$full_exit" -eq 0 ] || full_outcome=failure
-          [ "$production_exit" -eq 0 ] || production_outcome=failure
-          full_sha256=""
-          production_sha256=""
-          [ -s "$full_json" ] && full_sha256=$(sha256sum "$full_json" | cut -d ' ' -f 1)
-          [ -s "$production_json" ] && production_sha256=$(sha256sum "$production_json" | cut -d ' ' -f 1)
-          echo "full npm audit exit code: $full_exit"
-          echo "full npm audit JSON SHA-256: $full_sha256"
-          echo "production npm audit exit code: $production_exit"
-          echo "production npm audit JSON SHA-256: $production_sha256"
-          echo "json_sha256=$full_sha256" >> "$GITHUB_OUTPUT"
-          echo "exit_code=$full_exit" >> "$GITHUB_OUTPUT"
-          echo "full_outcome=$full_outcome" >> "$GITHUB_OUTPUT"
-          echo "production_json_sha256=$production_sha256" >> "$GITHUB_OUTPUT"
-          echo "production_exit_code=$production_exit" >> "$GITHUB_OUTPUT"
-          echo "production_outcome=$production_outcome" >> "$GITHUB_OUTPUT"
-          overall_exit=0
-          [ "$full_exit" -eq 0 ] || overall_exit=$full_exit
-          if [ "$overall_exit" -eq 0 ] && [ "$production_exit" -ne 0 ]; then
-            overall_exit=$production_exit
-          fi
-          exit "$overall_exit"
+        run: >-
+          python -B scripts/quality-ci.py gui-audits
+
       - name: Upload npm audit evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -836,6 +716,9 @@ jobs:
       SECURITY_AUDIT_DIR: ${{ github.workspace }}/artifacts/security-audit
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15.2"
       - name: Check out RustSec advisory database
         uses: actions/checkout@v4
         with:
@@ -854,14 +737,17 @@ jobs:
           key: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-security-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-security-
       - name: Security boundary contracts
-        shell: pwsh
-        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind tests/anti_regression_test.rs -SectionBin anti_regression_test -Command @('cargo','test','--locked','-p','claw','--test','anti_regression_test','security')
+        run: >-
+          python -B scripts/quality-ci.py test --format Cargo --section-kind "tests/anti_regression_test.rs" --section-bin anti_regression_test -- cargo test --locked -p claw --test anti_regression_test security
+
       - name: Sandbox boundary contracts
-        shell: pwsh
-        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind 'unittests src/lib.rs' -SectionBin claw_sandbox -Command @('cargo','test','--locked','-p','claw-sandbox','--lib')
+        run: >-
+          python -B scripts/quality-ci.py test --format Cargo --section-kind "unittests src/lib.rs" --section-bin claw_sandbox -- cargo test --locked -p claw-sandbox --lib
+
       - name: Audit chain contracts
-        shell: pwsh
-        run: ./scripts/check-test-execution.ps1 -Format Cargo -SectionKind 'unittests src/lib.rs' -SectionBin claw_tools -Command @('cargo','test','--locked','-p','claw-tools','--lib','audit')
+        run: >-
+          python -B scripts/quality-ci.py test --format Cargo --section-kind "unittests src/lib.rs" --section-bin claw_tools -- cargo test --locked -p claw-tools --lib audit
+
       - name: Record Rust and RustSec provenance
         id: rust_provenance
         if: always()
@@ -972,6 +858,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15.2"
       - name: Download binary artifact evidence
         if: always()
         continue-on-error: true

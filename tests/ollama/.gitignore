@@ -3,6 +3,6 @@
 !.gitignore
 !*.rs
 !*.sh
-!*.ps1
+!*.py
 !*.toml
 !README.md

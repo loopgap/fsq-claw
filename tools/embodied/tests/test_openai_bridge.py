@@ -297,7 +297,7 @@ class RelayTests(unittest.TestCase):
             opener = real_builder(*handlers)
             constructed.append((handlers, opener))
             return opener
-        with patch.dict(bridge.os.environ, {"https_proxy": "http://127.0.0.1:9"}), \
+        with patch.object(bridge.os, "environ", bridge.os.environ | {"https_proxy": "http://127.0.0.1:9"}), \
                 patch.object(bridge.urllib.request, "build_opener", side_effect=build), \
                 patch.object(bridge.urllib.request.OpenerDirector, "open", return_value=Response()):
             self.assertEqual(bridge.call_openai(request(), "synthetic-key", bridge.OutputCache())["content"], "OK")

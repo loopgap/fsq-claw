@@ -40,10 +40,10 @@
 在仓库根目录：
 
     # 1) 校验最终镜像
-    pwsh -NoProfile -File deploy/radxa-zero3w/tools/check-image.ps1
+    python -B deploy/radxa-zero3w/tools/check-image.py --image "D:/Radxa/final/fsq-test-1gb-tools.img.xz"
 
     # 2) 校验通过后打开 Rufus（不会自动选盘/写盘）
-    pwsh -NoProfile -File deploy/radxa-zero3w/tools/open-rufus.ps1
+    python -B deploy/radxa-zero3w/tools/open-rufus.py --image "D:/Radxa/final/fsq-test-1gb-tools.img.xz"
 
 Rufus 内：
 
@@ -83,7 +83,7 @@ Rufus 内：
 | D:\Radxa\final\fsq-test-1gb-tools.tools.txt | 工具包版本清单 |
 | deploy/radxa-zero3w/tools/rufus-4.16.exe | 本机 Rufus，不入 git；官方下载 <https://rufus.ie/zh/> |
 
-当前已烧录候选：1,622,759,072 bytes；SHA256 0a0c253c74b0fc148ac4fcffe5c6bc2f20ff868d36fe7bee7d76ca2835c81e03。已通过 xz -t、解压 SHA256 对账和 check-image.ps1。
+当前已烧录候选：1,622,759,072 bytes；SHA256 0a0c253c74b0fc148ac4fcffe5c6bc2f20ff868d36fe7bee7d76ca2835c81e03。已通过 xz -t、解压 SHA256 对账和 check-image.py。
 
 摄像头 overlay 已烘焙的新候选：1,625,196,572 bytes；SHA256 c420ca6f672acedce0f830cd2b2bad77e304076f14b03b6a6e811c0ea42c4926；raw SHA256 4f590a809eabf8dd5afafad9c9666e25a5e93d412524a25fc3cfaa1058420111。它只是 **static image candidate**：`/boot/extlinux` 的 `fdtoverlays`、`dtbo`、工具、camera-preflight 均已核对，但**尚未烧录/启动**，不能称为板上通过。
 

@@ -1,10 +1,14 @@
-"""Regression checks for exact generated-ELF cache retirement."""
+"""Regression checks for cache-budget guardrails and exact test-artifact retirement."""
 import hashlib
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,6 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("cache_artifacts", ROOT / "scripts/verification-cache-artifacts.py")
 ARTIFACTS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ARTIFACTS)
+GUARD_SPEC = importlib.util.spec_from_file_location("verification_cache_guard", ROOT / "scripts/verification-cache.py")
+GUARD = importlib.util.module_from_spec(GUARD_SPEC)
+GUARD_SPEC.loader.exec_module(GUARD)
 
 
 class CacheArtifactTests(unittest.TestCase):
@@ -193,6 +200,76 @@ class CacheArtifactTests(unittest.TestCase):
         self.assertTrue(other.exists())
         receipt = json.loads((self.destination() / "receipt.json").read_bytes())
         self.assertEqual(receipt["retired"], [self.record["path"]])
+
+
+class VerificationCacheBudgetTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        self.control, self.native = root / "control", root / "native"
+        self.control.mkdir()
+        self.native.mkdir()
+        owner = "fsq-claw-verification-cache-v1\nrepository\nidentity\n"
+        (self.control / GUARD.OWNER).write_text(owner, encoding="utf-8")
+        (self.native / GUARD.OWNER).write_text(owner, encoding="utf-8")
+        (self.control / GUARD.VOLUME).write_text(
+            "fsq-claw-verification-volume-v1\nrepository\nidentity\nvolume\n", encoding="utf-8")
+        (self.native / "cargo").mkdir()
+        (self.native / "target").mkdir()
+
+    def argv(self, *options):
+        return ["verification-cache.py", "run", "--control", str(self.control),
+                "--native", str(self.native), *options, "--", sys.executable,
+                "-B", "-c", "print('guarded command executed')"]
+
+    def invoke(self, argv):
+        with patch.object(GUARD.sys, "argv", argv):
+            return GUARD.main()
+
+    def test_default_run_rejects_over_budget_before_command(self):
+        with patch.object(GUARD, "size", return_value=GUARD.BUDGET + 1), \
+             patch.object(GUARD.subprocess, "run") as run, \
+             contextlib.redirect_stderr(io.StringIO()) as error:
+            result = self.invoke(self.argv())
+        self.assertEqual(result, 2)
+        self.assertIn("exceeding", error.getvalue())
+        run.assert_not_called()
+
+    def test_run_only_waiver_measures_both_boundaries_and_executes_command(self):
+        real_run = subprocess.run
+        completed = []
+
+        def run_child(command, check=False):
+            result = real_run(command, check=check, capture_output=True, text=True)
+            completed.append(result)
+            return result
+
+        with patch.object(GUARD, "size", return_value=GUARD.BUDGET + 123) as measure, \
+             patch.object(GUARD.subprocess, "run", side_effect=run_child):
+            result = self.invoke(self.argv("--allow-over-budget"))
+        self.assertEqual(result, 0)
+        self.assertEqual(measure.call_count, 2)
+        self.assertEqual(len(completed), 1)
+        self.assertIn("guarded command executed", completed[0].stdout)
+
+    def test_waiver_does_not_bypass_owner_validation(self):
+        (self.native / GUARD.OWNER).write_text("foreign", encoding="utf-8")
+        with patch.object(GUARD, "size") as measure, \
+             patch.object(GUARD.subprocess, "run") as run, \
+             contextlib.redirect_stderr(io.StringIO()):
+            result = self.invoke(self.argv("--allow-over-budget"))
+        self.assertEqual(result, 2)
+        measure.assert_not_called()
+        run.assert_not_called()
+
+    def test_probe_cannot_use_run_budget_waiver(self):
+        argv = ["verification-cache.py", "probe", "--control", str(self.control),
+                "--native", str(self.native), "--allow-over-budget"]
+        with patch.object(GUARD.sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                GUARD.main()
+        self.assertEqual(error.exception.code, 2)
 
 
 if __name__ == "__main__":

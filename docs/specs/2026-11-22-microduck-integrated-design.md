@@ -200,12 +200,12 @@ GC 的两路工作量分别有界：数据库每轮最多读取 32 条原始对�
 
 ### 共用入口与执行精度
 
-继续使用 `scripts/quality-contracts.psm1` 的定义表、批量器和证据解析器，`scripts/check-test-execution.ps1` 负责独立/CI 入口，`scripts/quality-check.ps1` 负责全阶段和同运行归属。首次不新增 runner、测试数据库或常驻评测服务。
+继续使用 `scripts/quality-gates.json`、`scripts/runtime-contracts.json` 的定义表与 `scripts/quality-plan.py` 的计划投影；`scripts/quality-native-gates.py` 负责原生门和 runtime 合批，`scripts/quality-test-evidence.py` 负责证据解析，`scripts/quality-ci.py` 复用同一解析器承接 CI，`scripts/quality-check.py` 负责全阶段和同运行归属。不新增 runner、测试数据库或常驻评测服务。
 
 | 内容 | 既有位置与生命周期 | 独立验收要求 |
 | --- | --- | --- |
 | 产品回归 | 各 crate 的 `src` 单元与 `tests` 集成目标 | 真实消费者、平台及 feature 匹配；跨进程辅助入口不算父覆盖 |
-| 门禁自身回归 | 根 `tests/quality_*.ps1`，复用原解析器和定义表 | 故障样例必须让父断言验证拒绝，不能把其中的 Fail 当产品失败 |
+| 门禁自身回归 | `tools/embodied/tests/test_quality_*.py`，复用同一解析器和定义表 | 故障样例必须让父断言验证拒绝，不能把其中的 Fail 当产品失败 |
 | 执行日志 | 受管 `.tmp/quality/` 的任务目录与 `QualityRunId` 子目录 | 含最终容量拒绝在内的每次日志独立归属，报告保存真实 hash/长度，后轮不得覆盖 |
 | 测试夹具 | 原 `.tmp/<test>-<uuid>` 或隔离容器临时根 | 仅清理本次精确创建路径，finally 收尾；保留唯一失败状态 |
 | 长期证据 | `.sisyphus/evidence/` 中既有批次摘要、输入与哈希 | 原失败不覆盖；不复制整份构建目录或重复日志充当证据 |
@@ -235,7 +235,7 @@ GC 的两路工作量分别有界：数据库每轮最多读取 32 条原始对�
 | 媒体与 provider | MIME/Base64/isError/多工具、真实编码边界、错 owner/损坏/缺失 | 原 media 四包批次、Responses 桥、真实 graph/Agent 重开 | ToolOutput 唯一表示；工具原子组、最新请求与媒体窗口保持 |
 | 存储/备份/GC | 发布/提交/删除崩溃、备份期间 GC、保护满额和 reservation 失败 | `storage_acceptance`、`storage_growth`、原 100 请求 accumulation、backup/VFS | 实际 DB/WAL/文件计量、无重复收费、受保护恢复源不删 |
 | 场景结果 | 健康异常、运动未知、停止未知、成功/失败/未知巡检夹具 | 真实 CLI/HTTP 与隔离 daemon 的有界场景 | 判据来源独立于模型文字、协议 ACK 和测试数量 |
-| 框架自身 | 零执行、全跳过、错误汇总、子进程误归属、filter/必需用例丢失 | `quality_runtime_contracts.ps1`、`quality_test_execution.ps1`、原 target reuse 自测 | 同运行与 feature 绑定；日志 hash/容量与临时夹具清理 |
+| 框架自身 | 零执行、全跳过、错误汇总、子进程误归属、filter/必需用例丢失 | `quality-native-gates.py` 的 `runtime-test-evidence-contract`、`test-execution-contract`、`cargo-target-reuse-contract` 自测 | 同运行与 feature 绑定；日志 hash/容量与临时夹具清理 |
 
 ### 故障注入与退出条件
 
@@ -262,7 +262,7 @@ GC 的两路工作量分别有界：数据库每轮最多读取 32 条原始对�
 | OS | 继续原 OS/profile 限制；记录实际 RSS、线程、CPU/延迟、DB/WAL/媒体/备份，不从 Rust 包体推导运行占用 |
 | 门禁耗时 | 容器静态层≤2秒、自证层≤8秒保持；全路径约8.5秒继续实测，不创设新硬门 |
 | 发布产物 | 8 MiB 历史任务门与现行 CI 5 MiB host 门分开；现有 AArch64 5 MiB 失败保持，完整 runtime 包还需 gateway 与私有 SQLite |
-| Docker | 保留当前唯一 `fsq-claw-verify:20261119`，验证容器 `--rm`；逻辑回收与 VHDX 实际释放分开，不重复已验收压缩 |
+| Docker | 只使用 `docker/verify.Dockerfile` 登记并钉住 ID 的唯一镜像，验证容器 `--rm`；逻辑回收与 VHDX 实际释放分开，不重复已验收压缩 |
 
 纯文字、显式技能、视觉三条路径分别记录增量。性能比较使用同口径一次预热、三次实测中位；冷/热缓存、架构、profile、输入与产物 hash 分开。新功能没有旧基线时登记绝对值，不虚构加速或跨框架资源排名。
 
@@ -397,7 +397,7 @@ GC 的两路工作量分别有界：数据库每轮最多读取 32 条原始对�
 | 建立确定性反例 | 原 checkpoint/graph、storage、VFS 和 facade 目标，复用现有通知与写入屏障 | 每个故障先证明屏障实际到达、真实 SQLite/账本或 socket 发生预期行为。失败时解除屏障、abort/join 模拟任务并排空实际工作，保留必要现场；不新增测试 runner 或重写被测存储器 |
 | 共享根因修复 | 只修改反例证实的共享函数及其调用者，先核对 CodeGraph 影响面与当前源码 | 红测转绿且原成功路径保持；保留原 owner、容量、回执、durable-before-I/O、取消沉降和未决隔离。改锁范围、合并转换或调度前均证明其资源和恢复后果 |
 | 跨层闭环 | 原存储累积、八并发、动作恢复、robot_brain、关闭及 ACK 目标 | 成功/失败/取消、迟到结算、显式 ACK 重试、强杀/重开各有真实结果；Prepared/Uncertain 零自动重发。ACKPending 与未沉降工作继续保护；只在 ACK 及真实工作结束后要求可退休记录归零 |
-| 性能与完整门 | 原 Linux 镜像、Windows 原生入口、profile/包、原 `quality-check.ps1` | 局部和跨层通过后，按同输入一次预热及三次原八轮样本验收；首次失败保留并停止剩余性能重复。最后固定同 HEAD/锁、处理文件归属和容量，再实际执行全部 required stage；任一 Fail/NotRun 不关闭全局状态 |
+| 性能与完整门 | 唯一 Linux 镜像、Windows 原生入口、profile/包、`scripts/quality-check.py` | 局部和跨层通过后，按同输入一次预热及三次原八轮样本验收；首次失败保留并停止剩余性能重复。最后固定同 HEAD/锁、处理文件归属和容量，再实际执行全部 required stage；任一 Fail/NotRun 不关闭全局状态 |
 
 #### 必须落入原目标的故障矩阵
 
@@ -436,7 +436,7 @@ GC 的两路工作量分别有界：数据库每轮最多读取 32 条原始对�
 
 | 步骤 | 实现边界与验收 |
 | --- | --- |
-| 入口与分区 | 核对 `quality-contracts.psm1` 的归属/计量、`quality-check.ps1 -InContainer`、L0 gate 与 `xtask/src/runner.rs`；容器内仍使用 `/cargo`、`/target`、`/verify-cache`。Linux 缓存采用显式登记的原生卷；Windows 原生 target 及其他所有者文件保持 |
+| 入口与分区 | 核对 `quality-target.py` 的 target 归属、`verification-cache.py` 的联合计量、`python -B scripts/quality-container.py -- --stage quick` 与同一 `quality-check.py` 协调器，以及 `xtask/src/runner.rs`；容器内仍使用 `/cargo`、`/target`、`/verify-cache`。Linux 缓存采用显式登记的原生卷；Windows 原生 target 及其他所有者文件保持 |
 | 元数据先验 | 创建卷前记录具体归属和恢复路径，启动前 inspect 已存在的卷；缺失或 owner 不符明确停止。先用小文件验证时间精度、链接拒绝和原缓存契约，不先跑发布编译；仅有卷或文件系统名称不能证明兼容 |
 | 有界迁移 | 排空缓存消费者后计量旧根与新卷的联合逻辑字节，保留 8 GiB。按剩余额度逐文件或小批复制、校验普通文件 SHA-256 与所需元数据，再退休匹配源件；单文件超过余量则停止并保留两端状态，不先复制完整 8 GiB，也不创建第二完整备份 |
 | 恢复与切换 | 迁移记录保留每个已验证文件所在端，发布配置前证明中断可恢复、两端合计无漏计。复制、校验或发布失败不启动空缓存替代；全部入口使用同一后端和计量，再退休已匹配的旧目录与标记 |
@@ -468,9 +468,9 @@ GC 的两路工作量分别有界：数据库每轮最多读取 32 条原始对�
 | StorageBudget::write_ledger | rename 前后强杀保留正确 canonical 状态和 WAL owner；原 Reservation 的真实 VFS 回执红测及恢复接口发布/取消矩阵在 Windows/Linux 通过 | 原许可与实际 worker 共享有界结算进度；先验证回执，再固定 outcome 与可选增长量。rename 成功立即记录发布；仅同一调用可在原锁内核对现存有效 canonical 和已退休分配，再补目录同步，保留其他写者。recover_request_tail_step 在原恢复集合保存 owner 与共享 attempt，首次冻结前核验资格及无需回执，释放 accounting/recovery 锁后复用结算器；仅成功 await 的调用方退休身份，错误和取消保留。无回执、不同 outcome/growth、未知缺失记录继续拒绝；故障注入不证明真实磁盘故障或断电 |
 | `SqliteCheckpointStore` 与 `GraphRunner::command_with_owner_and_budget` | Prepared 和预算同事务；COMMIT 失败、结算 Busy、真实账本锁下取消/期限及沉降已有回归 | 复用原场景核对终态、ACK 与控制记录；继续验证剩余发布/取消窗口，不能由旧 checkpoint 推断正在执行的下一阶段 |
 | `facade_emergency_stop_is_not_queued_behind_ordinary_load` | 原一秒普通准备反例保留，停止尚未提交时的失败不能算停止饥饿 | 前述观测能关联工作后再执行原八轮组合；首错保留并停止性能重复，确认具体共享阶段后只修该责任点，再验原组合与无泄漏，不延长一秒断言 |
-| `Get-RuntimeContractDefinitions` 与 `Invoke-ContractTest` | 必需名称、完整父汇总、退出码与非零执行一起判定 | 新可靠反例并入原组和缺名自检；兼容 feature/profile 合批，文档/元数据变化复用未变产品输入。容量由整批前后 guard 检查，不逐用例扫描 |
+| `quality-plan.py` 的 `runtime_definitions` 与 `quality-native-gates.py` 的 `run_runtime` | 必需名称、完整父汇总、退出码与非零执行一起判定 | 新可靠反例并入原组和缺名自检；兼容 feature/profile 合批，文档/元数据变化复用未变产品输入。容量由整批前后 guard 检查，不逐用例扫描 |
 
-验证顺序继续使用原入口，先运行新反例的精确 selector，转绿后按兼容 feature/profile 合批；新必需用例并入 `quality-contracts.psm1` 和原框架自检：
+验证顺序继续使用统一入口，先运行新反例的精确 selector，转绿后按兼容 feature/profile 合批；新必需用例并入 `scripts/runtime-contracts.json` 和原框架自检：
 
 ```text
 cargo test --locked -p claw-runtime --features robot --lib checkpoint::tests
@@ -480,7 +480,7 @@ cargo test --locked -p claw-runtime --features robot --test facade_estop_under_l
 cargo test --locked -p claw-runtime --features robot --test storage_reservation_accumulation --test embodied_concurrency_contract
 ```
 
-批次边界补原备份/服务关闭、严格 Clippy、共享消费者与框架自检；输入最终固定后执行 `cargo fmt --all -- --check`、workspace Clippy/check/test 及 `quality-check.ps1 -Stage all -StrictGitState`，保留既有 GUI required 要求。Unix 专项必须在唯一镜像的原生 Linux `/tmp` 实际非零执行，Windows 原生存储/SHM/恢复证据另验；不能用两平台不同输入相互替代。性能诊断与产品执行数量分别记录，阶段耗时不累加为墙钟。
+批次边界补原备份/服务关闭、严格 Clippy、共享消费者与框架自检；输入最终固定后执行 `cargo fmt --all -- --check`、workspace Clippy/check/test 及 `python -B scripts/quality-container.py -- --stage all --strict-git-state --reuse-cargo-target`，保留既有 GUI required 要求。Unix 专项必须在唯一镜像的原生 Linux `/tmp` 实际非零执行，Windows 原生存储/SHM/恢复证据另验；不能用两平台不同输入相互替代。性能诊断与产品执行数量分别记录，阶段耗时不累加为墙钟。
 
 收口必须同时具备根因反例、共享修复、故障与恢复结果、原一秒组合、无泄漏及同 HEAD 完整门。r42/D15 缺少原库或 model socket 输入时，只能登记可核对的等价验证及缺失项，不能标记原问题已复现或关闭。真机/HIL、长稳与物理急停仍为独立验收；媒体GC按2026-11-29要求恢复推进，其他Agent所有权、真实数据和外部发布边界保持。
 
@@ -627,8 +627,8 @@ cargo test --locked -p claw-runtime --features robot --test microduck_health --t
 cargo test --locked -p claw-runtime --features robot --lib media::tests
 cargo test --locked -p claw-runtime --features robot --lib backup::tests
 cargo test --locked -p claw-providers
-pwsh -NoProfile -File tests/quality_runtime_contracts.ps1
-pwsh -NoProfile -File tests/quality_test_execution.ps1
+python -B scripts/quality-native-gates.py --gate runtime-test-evidence-contract
+python -B scripts/quality-native-gates.py --gate test-execution-contract
 ```
 
 Windows经已可用的MSVC入口执行；Unix目标必须在唯一Linux镜像非零运行。先跑受影响红测，转绿后跑同批消费者/故障，阶段边界扩大集成；只有源码、锁、配置、工具链、平台/features/profile、夹具及对应产物均未变的证据可复用。缓存污染时仅退休已证明受影响的本批产物，不整体重置。

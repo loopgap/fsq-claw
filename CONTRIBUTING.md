@@ -16,8 +16,8 @@
 - 分支使用 `codex/<topic>`、`feature/<topic>` 或 `fix/<topic>`，一个分支只承载一个可回滚目标；不要在没有明确授权时改写历史、合并、推送或删除远端分支。
 - 提交保持单一意图，使用 `<type>(<scope>): <imperative summary>` 形式，例如 `fix(gui): keep workspace recovery visible`。源码、测试、文档和锁文件可以在同一提交中共存，但必须服务于同一行为变更。
 - 暂存前后都先按路径审阅：`git diff`、`git diff --cached`、`git status --short`；避免用 `git add -A` 把构建产物、运行时状态或本地配置带入提交。
-- 提交前运行 `pwsh -NoProfile -File scripts/git-preflight.ps1`。它只读检查差异空白、已跟踪但被忽略的文件、危险本地文件名和过大的 staged 文件，不会修改 Git 状态。
-- 收口或发布前运行 `pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all -StrictGitState`；只有同一 HEAD、干净树和锁文件哈希一致时才能使用 `VERIFIED`。
+- 提交前运行 `python -B scripts/workspace.py preflight`。它只读检查差异空白、已跟踪但被忽略的文件、危险本地文件名和过大的 staged 文件，不会修改 Git 状态。
+- 收口或发布前运行 `python -B scripts/quality-check.py --stage all --strict-git-state`；只有同一 HEAD、干净树和锁文件哈希一致时才能使用 `VERIFIED`。
 - 误操作恢复优先使用 `git reflog`、新分支和补丁导出；禁止用 `git reset --hard`、`git checkout --` 或无确认的 `git clean` 覆盖协作者改动。
 
 ## 协作边界

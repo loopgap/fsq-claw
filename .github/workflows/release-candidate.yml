@@ -24,6 +24,12 @@ env:
   CARGO_ABOUT_VERSION: "0.9.1"
   QUALITY_WORKFLOW_PATH: ".github/workflows/quality.yml"
   QUALITY_WORKFLOW_NAME: "CI"
+  QUALITY_RUN_ID: ${{ inputs.quality_run_id }}
+  EXPECTED_COMMIT: ${{ github.sha }}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   promote:
@@ -32,97 +38,59 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Validate quality run input
-        shell: pwsh
-        env:
-          QUALITY_RUN_ID: ${{ inputs.quality_run_id }}
-        run: |
-          if ($env:QUALITY_RUN_ID -notmatch '^[0-9]+$') {
-            throw "quality_run_id must be a numeric Actions run ID"
-          }
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const value = process.env.QUALITY_RUN_ID;
+            if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+              throw new Error("quality_run_id must be a numeric Actions run ID");
+            }
 
       - name: Validate selected quality run provenance
-        shell: pwsh
+        uses: actions/github-script@v7
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          QUALITY_RUN_ID: ${{ inputs.quality_run_id }}
           EXPECTED_REPOSITORY: ${{ github.repository }}
           EXPECTED_REF: ${{ github.ref }}
-          EXPECTED_COMMIT: ${{ github.sha }}
           EXPECTED_WORKFLOW_PATH: ${{ env.QUALITY_WORKFLOW_PATH }}
           EXPECTED_WORKFLOW_NAME: ${{ env.QUALITY_WORKFLOW_NAME }}
-        run: |
-          $headers = @{
-            Accept = "application/vnd.github+json"
-            Authorization = "Bearer $env:GITHUB_TOKEN"
-            "X-GitHub-Api-Version" = "2022-11-28"
-          }
-          $runUri = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:QUALITY_RUN_ID"
-          try {
-            $qualityRun = Invoke-RestMethod -Method Get -Uri $runUri -Headers $headers
-          }
-          catch {
-            throw "failed to read quality run $env:QUALITY_RUN_ID from the GitHub Actions API: $($_.Exception.Message)"
-          }
-          if ([string]$qualityRun.id -ne $env:QUALITY_RUN_ID) {
-            throw "Actions API returned run '$($qualityRun.id)' for requested quality run '$env:QUALITY_RUN_ID'"
-          }
-          if ([string]$qualityRun.repository.full_name -ne $env:EXPECTED_REPOSITORY) {
-            throw "quality run repository '$($qualityRun.repository.full_name)' does not match '$env:EXPECTED_REPOSITORY'"
-          }
-          $workflowId = [string]$qualityRun.workflow_id
-          if ($workflowId -notmatch '^[0-9]+$') {
-            throw "quality run workflow_id '$workflowId' is invalid"
-          }
-          $workflowUri = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/workflows/$workflowId"
-          try {
-            $qualityWorkflow = Invoke-RestMethod -Method Get -Uri $workflowUri -Headers $headers
-          }
-          catch {
-            throw "failed to read workflow $workflowId from the GitHub Actions API: $($_.Exception.Message)"
-          }
-          $workflowPath = ([string]$qualityWorkflow.path).Replace("\", "/")
-          if ($workflowPath -ne $env:EXPECTED_WORKFLOW_PATH) {
-            throw "quality run workflow '$workflowPath' does not match '$env:EXPECTED_WORKFLOW_PATH'"
-          }
-          if ([string]$qualityWorkflow.name -ne $env:EXPECTED_WORKFLOW_NAME) {
-            throw "quality run name '$($qualityWorkflow.name)' does not match '$env:EXPECTED_WORKFLOW_NAME'"
-          }
-          if ([string]$qualityRun.status -ne "completed" -or [string]$qualityRun.conclusion -ne "success") {
-            throw "quality run status/conclusion is '$($qualityRun.status)/$($qualityRun.conclusion)'; expected 'completed/success'"
-          }
-          if (-not [string]::Equals([string]$qualityRun.head_sha, $env:EXPECTED_COMMIT, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "quality run head_sha '$($qualityRun.head_sha)' does not match '$env:EXPECTED_COMMIT'"
-          }
-          $qualityRef = [string]$qualityRun.head_branch
-          if ($qualityRef -and $qualityRef -notmatch '^refs/') {
-            $qualityRef = "refs/heads/$qualityRef"
-          }
-          if ($qualityRef -ne $env:EXPECTED_REF) {
-            throw "quality run ref '$qualityRef' does not match '$env:EXPECTED_REF'"
-          }
-          $runAttempt = [int]$qualityRun.run_attempt
-          if ($runAttempt -lt 1) {
-            throw "quality run run_attempt '$($qualityRun.run_attempt)' is invalid"
-          }
-          $workflowRef = "$($qualityRun.repository.full_name)/$workflowPath@$qualityRef"
-          $provenance = [ordered]@{
-            runId = [long]$qualityRun.id
-            runAttempt = $runAttempt
-            repository = [string]$qualityRun.repository.full_name
-            workflowPath = $workflowPath
-            workflowRef = $workflowRef
-            ref = $qualityRef
-            head_sha = [string]$qualityRun.head_sha
-            conclusion = [string]$qualityRun.conclusion
-          }
-          $provenancePath = Join-Path $env:RUNNER_TEMP "rc-quality-run-provenance.json"
-          $provenance | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $provenancePath -Encoding utf8
-          "RC_QUALITY_RUN_PROVENANCE=$provenancePath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        with:
+          script: |
+            const runId = Number(process.env.QUALITY_RUN_ID);
+            if (!Number.isSafeInteger(runId) || runId < 1) throw new Error("invalid quality run ID");
+            const {owner, repo} = context.repo;
+            const {data: run} = await github.rest.actions.getWorkflowRun({owner, repo, run_id: runId});
+            if (run.id !== runId || run.repository.full_name !== process.env.EXPECTED_REPOSITORY) {
+              throw new Error("quality run identity or repository mismatch");
+            }
+            if (!Number.isSafeInteger(run.workflow_id) || run.workflow_id < 1) throw new Error("invalid workflow ID");
+            const {data: workflow} = await github.rest.actions.getWorkflow({owner, repo, workflow_id: run.workflow_id});
+            const workflowPath = workflow.path.replaceAll("\\", "/");
+            if (workflowPath !== process.env.EXPECTED_WORKFLOW_PATH || workflow.name !== process.env.EXPECTED_WORKFLOW_NAME) {
+              throw new Error("quality workflow identity mismatch");
+            }
+            if (run.status !== "completed" || run.conclusion !== "success") throw new Error("quality run is not completed/success");
+            if (run.head_sha.toLowerCase() !== process.env.EXPECTED_COMMIT.toLowerCase()) throw new Error("quality commit mismatch");
+            const ref = run.head_branch.startsWith("refs/") ? run.head_branch : `refs/heads/${run.head_branch}`;
+            if (ref !== process.env.EXPECTED_REF || !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) {
+              throw new Error("quality ref or attempt mismatch");
+            }
+            const provenance = {
+              runId: run.id, runAttempt: run.run_attempt, repository: run.repository.full_name,
+              workflowPath, workflowRef: `${run.repository.full_name}/${workflowPath}@${ref}`,
+              ref, head_sha: run.head_sha, conclusion: run.conclusion
+            };
+            const path = require("node:path").join(process.env.RUNNER_TEMP, "rc-quality-run-provenance.json");
+            require("node:fs").writeFileSync(path, JSON.stringify(provenance, null, 2) + "\n", {encoding: "utf8", flag: "wx"});
+            core.exportVariable("RC_QUALITY_RUN_PROVENANCE", path);
 
       - name: Check out the quality commit
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15.2"
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@1.99.1
@@ -131,16 +99,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Assert pinned Rust toolchain
-        shell: pwsh
-        run: |
-          $rustcVersion = rustc --version
-          if ($rustcVersion -notmatch '^rustc 1\.99\.1(?:\s|$)') {
-            throw "rustc is '$rustcVersion'; expected 1.99.1"
-          }
-          $activeToolchain = (rustup show active-toolchain).Trim()
-          if ($activeToolchain -notmatch '^1\.99\.1(?:\s|$)') {
-            throw "active Rust toolchain is '$activeToolchain'; expected 1.99.1"
-          }
+        run: python -B scripts/quality-ci.py rc-assert-rust
 
       - name: Set up pinned Node.js toolchain
         uses: actions/setup-node@v4
@@ -150,123 +109,13 @@ jobs:
           cache-dependency-path: crates/claw-gui/package-lock.json
 
       - name: Assert pinned Node.js toolchain
-        shell: pwsh
-        run: |
-          $nodeVersion = (node --version).Trim()
-          $expectedNodeVersion = "v$env:NODE_VERSION"
-          if ($nodeVersion -ne $expectedNodeVersion) {
-            throw "node is '$nodeVersion'; expected $expectedNodeVersion"
-          }
+        run: python -B scripts/quality-ci.py rc-assert-node
 
       - name: Prepare pinned SBOM tooling and record versions
-        shell: pwsh
         env:
           CARGO_HOME: ${{ runner.temp }}/rc-cargo-home
           NPM_CONFIG_CACHE: ${{ runner.temp }}/rc-npm-cache
-        run: |
-          $cargoHome = [System.IO.Path]::GetFullPath($env:CARGO_HOME)
-          $npmCache = [System.IO.Path]::GetFullPath($env:NPM_CONFIG_CACHE)
-          New-Item -ItemType Directory -Force -Path $cargoHome, $npmCache | Out-Null
-          $env:CARGO_HOME = $cargoHome
-          $env:NPM_CONFIG_CACHE = $npmCache
-          $cargoBin = Join-Path $cargoHome "bin"
-          $env:PATH = "$cargoBin$([System.IO.Path]::PathSeparator)$env:PATH"
-          cargo install --locked --version $env:CARGO_CYCLONEDX_VERSION cargo-cyclonedx
-          if ($LASTEXITCODE -ne 0) {
-            throw "cargo-cyclonedx $env:CARGO_CYCLONEDX_VERSION installation failed with exit code $LASTEXITCODE"
-          }
-          cargo install --locked --features cli --version $env:CARGO_ABOUT_VERSION cargo-about
-          if ($LASTEXITCODE -ne 0) {
-            throw "cargo-about $env:CARGO_ABOUT_VERSION installation failed with exit code $LASTEXITCODE"
-          }
-          Push-Location $env:RUNNER_TEMP
-          try {
-            npm exec --yes --cache $npmCache --package "@cyclonedx/cyclonedx-npm@$env:CYCLONEDX_NPM_VERSION" -- cyclonedx-npm --version
-            if ($LASTEXITCODE -ne 0) {
-              throw "cyclonedx-npm $env:CYCLONEDX_NPM_VERSION cache preparation failed with exit code $LASTEXITCODE"
-            }
-          }
-          finally {
-            Pop-Location
-          }
-          $cargoCyclonedxVersion = (& cargo cyclonedx --version 2>&1 | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or $cargoCyclonedxVersion -notmatch "(?m)(^|[^0-9])$([regex]::Escape($env:CARGO_CYCLONEDX_VERSION))([^0-9]|$)") {
-            throw "cargo-cyclonedx version probe returned '$cargoCyclonedxVersion'; expected $env:CARGO_CYCLONEDX_VERSION"
-          }
-          $cargoAboutVersion = (& cargo about --version 2>&1 | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or $cargoAboutVersion -notmatch "(?m)(^|[^0-9])$([regex]::Escape($env:CARGO_ABOUT_VERSION))([^0-9]|$)") {
-            throw "cargo-about version probe returned '$cargoAboutVersion'; expected $env:CARGO_ABOUT_VERSION"
-          }
-          Push-Location $env:RUNNER_TEMP
-          try {
-            $cyclonedxNpmVersion = (npm exec --yes --cache $npmCache --package "@cyclonedx/cyclonedx-npm@$env:CYCLONEDX_NPM_VERSION" -- cyclonedx-npm --version 2>&1 | Out-String).Trim()
-            if ($LASTEXITCODE -ne 0 -or $cyclonedxNpmVersion -notmatch "(?m)(^|[^0-9])$([regex]::Escape($env:CYCLONEDX_NPM_VERSION))([^0-9]|$)") {
-              throw "cyclonedx-npm version probe returned '$cyclonedxNpmVersion'; expected $env:CYCLONEDX_NPM_VERSION"
-            }
-          }
-          finally {
-            Pop-Location
-          }
-          $nodeVersion = (& node --version 2>&1 | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or $nodeVersion -notmatch '^v[0-9]+(?:\.[0-9]+){2}(?:[-+].*)?$') {
-            throw "node version probe returned '$nodeVersion'"
-          }
-          $npmVersion = (& npm --version 2>&1 | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or $npmVersion -notmatch '^[0-9]+(?:\.[0-9]+){2}(?:[-+].*)?$') {
-            throw "npm version probe returned '$npmVersion'"
-          }
-          function Get-BinaryRecord([string]$CommandName, [string]$Label) {
-            try {
-              $command = Get-Command -Name $CommandName -ErrorAction Stop | Select-Object -First 1
-            }
-            catch {
-              throw "$Label executable '$CommandName' could not be resolved: $($_.Exception.Message)"
-            }
-            $path = [string]$command.Path
-            if ([string]::IsNullOrWhiteSpace($path)) {
-              $path = [string]$command.Source
-            }
-            if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
-              throw "$Label executable path '$path' is not a file"
-            }
-            $item = Get-Item -LiteralPath $path -Force
-            return [ordered]@{
-              command = $CommandName
-              path = $item.FullName
-              sha256 = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            }
-          }
-          $cargoRecord = Get-BinaryRecord "cargo.exe" "cargo"
-          $cargoCyclonedxRecord = Get-BinaryRecord "cargo-cyclonedx.exe" "cargo-cyclonedx"
-          $cargoAboutRecord = Get-BinaryRecord "cargo-about.exe" "cargo-about"
-          $nodeRecord = Get-BinaryRecord "node.exe" "node"
-          $npmRecord = Get-BinaryRecord "npm.cmd" "npm"
-          $npxRecord = Get-BinaryRecord "npx.cmd" "npx"
-          if ([string]::Equals($npmRecord.path, $npxRecord.path, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $npxRecord["note"] = "npx uses the same launcher path as npm"
-          }
-          $toolRecord = [ordered]@{
-            cargoCyclonedx = $cargoCyclonedxVersion
-            cyclonedxNpm = $cyclonedxNpmVersion
-            cargoAbout = $cargoAboutVersion
-            nodeVersion = $nodeVersion
-            npmVersion = $npmVersion
-            binaries = [ordered]@{
-              cargo = $cargoRecord
-              cargoCyclonedx = $cargoCyclonedxRecord
-              cargoAbout = $cargoAboutRecord
-              node = $nodeRecord
-              npm = $npmRecord
-              npx = $npxRecord
-            }
-          }
-          $toolRecordPath = Join-Path $env:RUNNER_TEMP "rc-sbom-tool-versions.json"
-          $toolRecord | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $toolRecordPath -Encoding utf8
-          $cargoBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "CARGO_HOME=$cargoHome" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "NPM_CONFIG_CACHE=$npmCache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "npm_config_cache=$npmCache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "RC_SBOM_TOOL_VERSIONS=$toolRecordPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        run: python -B scripts/quality-ci.py rc-prepare-tools
 
       - name: Download quality gate evidence from the selected run
         uses: actions/download-artifact@v4
@@ -286,156 +135,27 @@ jobs:
           merge-multiple: false
 
       - name: Validate quality evidence and commit binding
-        shell: pwsh
-        env:
-          QUALITY_RUN_ID: ${{ inputs.quality_run_id }}
-          EXPECTED_COMMIT: ${{ github.sha }}
-        run: |
-          $script = Join-Path $env:GITHUB_WORKSPACE "scripts/promote-release-candidate.ps1"
-          & $script `
-            -QualityEvidenceRoot (Join-Path $env:RUNNER_TEMP "rc-quality-evidence") `
-            -BinaryEvidenceRoot (Join-Path $env:RUNNER_TEMP "rc-binary-evidence") `
-            -RepositoryRoot $env:GITHUB_WORKSPACE `
-            -ExpectedCommit $env:EXPECTED_COMMIT `
-            -QualityRunId $env:QUALITY_RUN_ID `
-            -QualityRunProvenancePath $env:RC_QUALITY_RUN_PROVENANCE `
-            -SbomToolVersionsPath $env:RC_SBOM_TOOL_VERSIONS `
-            -OutputRoot (Join-Path $env:RUNNER_TEMP ".tmp/rc-candidate-$env:QUALITY_RUN_ID") `
-            -ValidateOnly
+        run: python -B scripts/quality-ci.py rc-validate
 
       - name: Install locked GUI dependencies without lifecycle scripts
         working-directory: crates/claw-gui
         run: npm ci --ignore-scripts
 
       - name: Resolve Cargo target directory
-        shell: pwsh
-        run: |
-          $manifestPath = Join-Path $env:GITHUB_WORKSPACE "Cargo.toml"
-          $metadataJson = (& cargo metadata --locked --no-deps --format-version 1 --manifest-path $manifestPath | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0) {
-            throw "cargo metadata failed with exit code $LASTEXITCODE"
-          }
-          try {
-            $metadata = $metadataJson | ConvertFrom-Json
-          }
-          catch {
-            throw "cargo metadata returned invalid JSON: $($_.Exception.Message)"
-          }
-          $targetDirectoryValue = [string]$metadata.target_directory
-          if ([string]::IsNullOrWhiteSpace($targetDirectoryValue)) {
-            throw "cargo metadata did not return target_directory"
-          }
-          $targetDirectory = [System.IO.Path]::GetFullPath($targetDirectoryValue)
-          if (-not (Test-Path -LiteralPath $targetDirectory -PathType Container)) {
-            New-Item -ItemType Directory -Force -Path $targetDirectory | Out-Null
-          }
-          "CARGO_TARGET_DIR=$targetDirectory" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "RC_CARGO_TARGET_DIR=$targetDirectory" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        run: python -B scripts/quality-ci.py rc-resolve-target
 
       - name: Build unsigned Windows x64 NSIS candidate
         working-directory: crates/claw-gui
         run: npx --no-install tauri build --bundles nsis --no-sign
 
       - name: Locate NSIS candidate
-        shell: pwsh
-        run: |
-          $nsisRoot = Join-Path $env:RC_CARGO_TARGET_DIR "release/bundle/nsis"
-          if (-not (Test-Path -LiteralPath $nsisRoot -PathType Container)) {
-            throw "NSIS output directory does not exist under cargo metadata target_directory: $nsisRoot"
-          }
-          $files = @(Get-ChildItem -LiteralPath $nsisRoot -Filter "*.exe" -File -Force)
-          if ($files.Count -ne 1) {
-            throw "expected exactly one NSIS executable under $nsisRoot, found $($files.Count)"
-          }
-          "NSIS_PATH=$($files[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        run: python -B scripts/quality-ci.py rc-locate-nsis
 
       - name: Smoke-test unsigned NSIS install, start, terminate, and uninstall
-        shell: pwsh
-        run: |
-          $installRoot = Join-Path $env:RUNNER_TEMP "claw-rc-install"
-          if (Test-Path -LiteralPath $installRoot) {
-            Remove-Item -LiteralPath $installRoot -Recurse -Force
-          }
-          New-Item -ItemType Directory -Force -Path $installRoot | Out-Null
-          $installer = Start-Process -FilePath $env:NSIS_PATH -ArgumentList @("/S", "/D=$installRoot") -Wait -PassThru
-          if ($installer.ExitCode -ne 0) {
-            throw "NSIS silent install failed with exit code $($installer.ExitCode)"
-          }
-          $appCandidates = @(Get-ChildItem -LiteralPath $installRoot -Recurse -File -Filter "*.exe" -Force |
-            Where-Object { $_.Name -notmatch '^(uninstall|unins)[^.]*\.exe$' })
-          if ($appCandidates.Count -ne 1) {
-            throw "expected one installed application executable, found $($appCandidates.Count)"
-          }
-          $app = Start-Process -FilePath $appCandidates[0].FullName -PassThru -WindowStyle Hidden
-          $startupDeadline = [DateTime]::UtcNow.AddSeconds(30)
-          try {
-            while ($true) {
-              if ($app.HasExited) {
-                throw "installed application exited during smoke test with code $($app.ExitCode)"
-              }
-              if ([DateTime]::UtcNow -ge $startupDeadline) {
-                break
-              }
-              Start-Sleep -Seconds 1
-            }
-          } finally {
-            if (-not $app.HasExited) {
-              Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
-            }
-            if (-not $app.HasExited -and -not $app.WaitForExit(10000)) {
-              throw "installed application did not terminate before NSIS uninstall"
-            }
-          }
-          if (-not $app.HasExited) {
-            throw "installed application is still running before NSIS uninstall"
-          }
-          $uninstaller = @(Get-ChildItem -LiteralPath $installRoot -Recurse -File -Force |
-            Where-Object { $_.Name -match '^(uninstall|unins)[^.]*\.exe$' })
-          if ($uninstaller.Count -ne 1) {
-            throw "expected one uninstaller executable, found $($uninstaller.Count)"
-          }
-          $removed = Start-Process -FilePath $uninstaller[0].FullName -ArgumentList "/S" -Wait -PassThru
-          if ($removed.ExitCode -ne 0) {
-            throw "NSIS silent uninstall failed with exit code $($removed.ExitCode)"
-          }
-          $uninstallDeadline = [DateTime]::UtcNow.AddSeconds(30)
-          while ($true) {
-            $remaining = @(Get-ChildItem -LiteralPath $installRoot -Recurse -Force -ErrorAction SilentlyContinue)
-            if ($remaining.Count -eq 0) {
-              break
-            }
-            if ([DateTime]::UtcNow -ge $uninstallDeadline) {
-              throw "NSIS uninstall left files under $installRoot after timeout"
-            }
-            Start-Sleep -Seconds 1
-          }
-          if (Test-Path -LiteralPath $installRoot) {
-            $remaining = @(Get-ChildItem -LiteralPath $installRoot -Recurse -Force -ErrorAction SilentlyContinue)
-            if ($remaining.Count -ne 0) {
-              throw "NSIS uninstall left files under $installRoot"
-            }
-          }
+        run: python -B scripts/quality-ci.py rc-smoke
 
       - name: Assemble CLI packages, SBOM/license materials, and strict manifest
-        shell: pwsh
-        env:
-          QUALITY_RUN_ID: ${{ inputs.quality_run_id }}
-          EXPECTED_COMMIT: ${{ github.sha }}
-        run: |
-          $output = Join-Path $env:RUNNER_TEMP ".tmp/rc-candidate-$env:QUALITY_RUN_ID"
-          New-Item -ItemType Directory -Force -Path $output | Out-Null
-          $script = Join-Path $env:GITHUB_WORKSPACE "scripts/promote-release-candidate.ps1"
-          & $script `
-            -QualityEvidenceRoot (Join-Path $env:RUNNER_TEMP "rc-quality-evidence") `
-            -BinaryEvidenceRoot (Join-Path $env:RUNNER_TEMP "rc-binary-evidence") `
-            -RepositoryRoot $env:GITHUB_WORKSPACE `
-            -ExpectedCommit $env:EXPECTED_COMMIT `
-            -QualityRunId $env:QUALITY_RUN_ID `
-            -QualityRunProvenancePath $env:RC_QUALITY_RUN_PROVENANCE `
-            -SbomToolVersionsPath $env:RC_SBOM_TOOL_VERSIONS `
-            -NsisPath $env:NSIS_PATH `
-            -OutputRoot $output
-          "RC_OUTPUT=$output" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        run: python -B scripts/quality-ci.py rc-assemble
 
       - name: Upload unpublished release-candidate bundle
         uses: actions/upload-artifact@v4
@@ -446,31 +166,8 @@ jobs:
           retention-days: 14
 
       - name: Summarize candidate without publishing
-        shell: pwsh
-        env:
-          QUALITY_RUN_ID: ${{ inputs.quality_run_id }}
-        run: |
-          $output = Join-Path $env:RUNNER_TEMP ".tmp/rc-candidate-$env:QUALITY_RUN_ID"
-          $manifestPath = Join-Path $output "release-candidate-manifest.json"
-          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-          "### Release candidate (unpublished)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8
-          "" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          "- Commit: ``$($manifest.commit)``" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          "- Quality run: ``$($manifest.qualityRunId)``" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          "- Artifacts: $($manifest.artifacts.Count) (five CLI packages + unsigned NSIS)" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          "- Published: **$($manifest.published)**" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          "- Publication eligible: **$($manifest.publicationEligible)**" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          if ($manifest.publicationEligible -ne $false) {
-            throw "candidate manifest publicationEligible must remain false"
-          }
+        run: python -B scripts/quality-ci.py rc-summary
 
       - name: Remove generated staging directory only
         if: always()
-        shell: pwsh
-        env:
-          QUALITY_RUN_ID: ${{ inputs.quality_run_id }}
-        run: |
-          $staging = Join-Path $env:RUNNER_TEMP ".tmp/rc-candidate-$env:QUALITY_RUN_ID/.staging"
-          if (Test-Path -LiteralPath $staging) {
-            Remove-Item -LiteralPath $staging -Recurse -Force
-          }
+        run: python -B scripts/quality-ci.py rc-clean-staging

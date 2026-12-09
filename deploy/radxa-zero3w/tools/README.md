@@ -19,22 +19,21 @@
 
 在仓库根目录执行：
 
-```powershell
-pwsh -NoProfile -File deploy/radxa-zero3w/tools/check-image.ps1 `
-  -Image D:\Radxa\final\fsq-test-1gb-tools.img.xz
+```text
+python -B deploy/radxa-zero3w/tools/check-image.py --image "D:/Radxa/final/fsq-test-1gb-tools.img.xz"
 ```
 
-脚本会读取同目录的 `fsq-test-1gb-tools.img.xz.sha256`，比对 SHA256；不匹配直接非零退出。默认镜像就是当前 1 GiB 测试镜像，可以省略 `-Image`。
+`--image` 必须显式指定镜像路径。脚本会读取同目录、同文件名加 `.sha256` 的校验文件，比对 SHA256；不匹配直接非零退出。
 
 当前最终候选：1,622,759,072 bytes，SHA256 `0a0c253c74b0fc148ac4fcffe5c6bc2f20ff868d36fe7bee7d76ca2835c81e03`。最后验证：`OK: SHA256 matches`。
 
 ## 3. 打开 Rufus 并保留校验
 
-```powershell
-pwsh -NoProfile -File deploy/radxa-zero3w/tools/open-rufus.ps1
+```text
+python -B deploy/radxa-zero3w/tools/open-rufus.py --image "D:/Radxa/final/fsq-test-1gb-tools.img.xz"
 ```
 
-这个脚本只做两件事：先校验镜像，再打开 Rufus。它**不会**自动选择磁盘、不会自动点“开始”、不会格式化任何设备；写卡仍由你在 Rufus 界面里确认。
+`--image` 必须显式指定镜像路径。这个脚本只做两件事：先校验镜像，再打开 Rufus。它**不会**自动选择磁盘、不会自动点“开始”、不会格式化任何设备；写卡仍由你在 Rufus 界面里确认。
 
 ## 4. 为什么不提供自动写卡
 

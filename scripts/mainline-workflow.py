@@ -24,6 +24,19 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BOARD = '.sisyphus/evidence/mainline-20261130-session/space-management-r3/board.json'
 BASELINE_SEED = '.sisyphus/evidence/required-gates-20261207-v2/required-coverage.json'
 OWNER = 'scripts/mainline-workflow.py:v1'
+RECEIPT_SOURCE_FILES = (
+    'scripts/quality-check.py', 'scripts/quality-process.py', 'scripts/quality-target.py',
+    'scripts/quality-container.py', 'scripts/quality-test-evidence.py', 'scripts/quality-verdict.py',
+    'scripts/quality-native-gates.py', 'scripts/quality-ci.py',
+    'scripts/runtime-contracts.json', 'scripts/quality-gates.json', 'scripts/quality-plan.py',
+    'scripts/mainline-required-progress.py', 'scripts/mainline-workflow.py', 'scripts/mainline-run.py',
+    'scripts/mainline-test-evidence.py', 'scripts/verification-cache-artifacts.py',
+    'scripts/verification-cache.py', 'scripts/verification-image.py',
+    'tests/test_mainline_required_progress.py', 'tests/test_mainline_workflow.py',
+    'tests/test_mainline_run.py', 'tests/test_mainline_cache_artifacts.py',
+    'tools/embodied/tests/test_mainline_automation.py',
+    'tools/embodied/tests/test_quality_test_evidence.py',
+)
 EXECUTION_ROWS = frozenset({
     '完整 required 门与跨平台资格',
     'Rust workspace、runtime robot、headless 与 profile 验收',
@@ -71,6 +84,25 @@ def relative(root, path):
 def is_execution_row(row):
     """Only these three board rows receive generated execution summaries."""
     return row.get('name') in EXECUTION_ROWS
+
+
+def validate_execution_plan(runner, root, plan):
+    """Reject registrations that the bounded Docker runner cannot consume.
+
+    Registration is the last safe point before a new evidence directory and
+    board snapshot are created.  Keep this structural check here even though
+    ``mainline-run.py`` performs the actual argv substitutions: a plan-only
+    placeholder must never become an executable registration.
+    """
+    try:
+        argv = runner['execution_argv'](root, root / '.tmp', 'registration-plan-check', plan,
+            dict(command=['quality-plan-validation'], extraMounts=[], extraEnvironment=[]),
+            '0' * 32, new_baseline=True)
+    except (AttributeError, KeyError, ValueError, IndexError, TypeError) as error:
+        raise ValueError('registration plan cannot be consumed by the bounded mainline runner') from error
+    if argv[-1] != 'quality-plan-validation':
+        raise ValueError('registration plan command separator was not replaced by the runner')
+    return argv
 
 
 def atomic_write(path, payload):
@@ -155,14 +187,7 @@ def receipt_inventory(root, config, source_hashes=None):
     patterns = ('*-result.json', '*.process.json', '*-contract.json', '*-test-evidence.json',
                 '*-proof-failure.json', '*-source-*.json')
     files = {path for pattern in patterns for path in directory.glob(pattern)}
-    dependencies = {config['baseline'], 'Cargo.lock', 'crates/claw-gui/package-lock.json',
-        'scripts/quality-check.ps1', 'scripts/quality-contracts.psm1', 'scripts/check-test-execution.ps1',
-        'scripts/runtime-contracts.json', 'scripts/quality-gates.json', 'scripts/quality-plan.py',
-        'scripts/mainline-required-progress.py', 'scripts/mainline-workflow.py', 'scripts/mainline-run.py',
-        'scripts/mainline-test-evidence.ps1', 'scripts/verification-cache-artifacts.py',
-        'tests/quality_runtime_contracts.ps1', 'tests/test_mainline_required_progress.py',
-        'tests/test_mainline_workflow.py', 'tests/test_mainline_run.py', 'tests/test_mainline_cache_artifacts.py',
-        'tools/embodied/tests/test_mainline_automation.py'}
+    dependencies = {config['baseline'], 'Cargo.lock', 'crates/claw-gui/package-lock.json', *RECEIPT_SOURCE_FILES}
     coverage = read(checked_path(root, config['baseline']))
     if coverage.get('kind') == 'mainline-baseline':
         references = [coverage[name] for name in ('sourceSnapshot', 'seed', 'history')]
@@ -239,6 +264,7 @@ def collect(root, config, destination):
 def summarize(root, progress):
     rows = progress['rows']
     failures = [row['name'] for row in rows if row['required'] and row['status'] == 'Fail']
+    unverified = [row['name'] for row in rows if row['required'] and row['status'] == 'Unverified']
     stopped = {}
     for row in rows:
         execution = row.get('execution') or {}
@@ -311,6 +337,7 @@ def summarize(root, progress):
     rollup = failure_summary(rows, failed_batches, failed_tests)
     return dict(required=progress['counts']['requiredRows'], **rollup,
         failedRows=failures, failedBatches=failed_batches, failedTests=unique_failed_tests,
+        unverifiedRows=unverified, unverifiedCount=len(unverified),
         infrastructureStops=infrastructure_stops, infrastructureStopCount=len(infrastructure_stops),
         notRun=[row['name'] for row in rows if row['required'] and row['status'] == 'NotRun'],
         pending=pending, runtimeStatus=runtime.get('status', 'NotRun'), rawExecutions=raw_executions,
@@ -481,7 +508,8 @@ def sync(root, board_path, work, evidence_dir=None, baseline=None, collector=col
         board['updatedAt'] = dt.datetime.now(dt.timezone.utc).isoformat()
         active['requiredCoverage'] = relative(root, snapshot)
         counts = summary['required']
-        text = f'独立 required 映射：{counts.get("Pass", 0)} Pass / {counts.get("Fail", 0)} Fail / {counts.get("NotRun", 0)} NotRun。'
+        text = (f'独立 required 映射：{counts.get("Pass", 0)} Pass / {counts.get("Fail", 0)} Fail / '
+                f'{counts.get("Unverified", 0)} Unverified / {counts.get("NotRun", 0)} NotRun。')
         text += '原 runtime-all：' + summary['runtimeStatus'] + '。'
         if summary['requiredFailRows'] or summary['failedBatchCount']:
             text += (f"{summary['requiredFailRows']} 个 required 行标记 Fail；"
@@ -507,6 +535,14 @@ def sync(root, board_path, work, evidence_dir=None, baseline=None, collector=col
         elif summary['failedRows']:
             active['nextSequence'] = ('先定位原 required 失败：' + summary['failedRows'][0] +
                 '；读取其绑定回执并确认根因后，只运行受影响范围。单 Cargo、原缓存预算与门禁不变；整体 UNVERIFIED。')
+        elif summary['unverifiedRows']:
+            waived = '、'.join(summary['unverifiedRows'][:3])
+            if summary['notRun']:
+                active['nextSequence'] = (f"优先继续未运行的 required：{summary['notRun'][0]}；"
+                    f"缓存豁免执行 {waived} 保持 Unverified，不计为 Pass 或 Fail；后续再评估容量。")
+            else:
+                active['nextSequence'] = (f"缓存豁免执行 {waived} 保持 Unverified，不计为 Pass 或 Fail；"
+                    '后续再评估容量并按原 required 清单继续验证。')
         else:
             active['nextSequence'] = ('按原 required 清单从最小尚未运行范围继续；复用输入和源码哈希匹配的既有回执。'
                 '单 Cargo、原缓存预算与门禁不变；D14/WaitingInput、原生/设备资格仍独立。')
@@ -588,6 +624,11 @@ def register(root, board_path, work, evidence_dir, plan, retirement, collector=c
         references[key] = dict(path=relative(root, path), sha256=file_hash(path))
     runner = runpy.run_path(str(root / 'scripts/mainline-run.py'))
     mapper = runpy.run_path(str(root / 'scripts/mainline-required-progress.py'))
+    try:
+        plan_value = read(checked_path(root, plan))
+    except (OSError, ValueError, TypeError) as error:
+        raise ValueError('registration plan is not valid JSON') from error
+    validate_execution_plan(runner, root, plan_value)
     snapshot = runner['baseline'](root)
     directory.mkdir()
     snapshot_path, history_path = directory / 'source-snapshot.json', directory / 'history-board.json'
@@ -663,6 +704,8 @@ def status(root, board_path):
         revision=board['revision'], required=summary['required'], failedTests=summary['failedTests'],
         requiredFailRows=summary['requiredFailRows'], failedBatchCount=summary['failedBatchCount'],
         failedTestEvents=summary['failedTestEvents'],
+        unverifiedRows=summary.get('unverifiedRows', []),
+        unverifiedCount=summary.get('unverifiedCount', 0),
         infrastructureStops=summary.get('infrastructureStops', []),
         infrastructureStopCount=summary.get('infrastructureStopCount', 0),
         notRun=summary['notRun'], pending=summary['pending'], evidenceWarnings=summary['evidenceWarnings'],

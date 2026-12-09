@@ -41,20 +41,27 @@ class WorkflowTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('{}', encoding='utf-8')
         (self.root / 'scripts').mkdir()
-        sources = ('quality-check.ps1', 'quality-contracts.psm1', 'check-test-execution.ps1',
+        sources = ('quality-check.py', 'quality-process.py', 'quality-target.py',
             'runtime-contracts.json', 'quality-gates.json', 'quality-plan.py',
             'mainline-required-progress.py', 'mainline-workflow.py', 'mainline-run.py',
-            'mainline-test-evidence.ps1', 'verification-cache-artifacts.py')
+            'mainline-test-evidence.py', 'quality-test-evidence.py', 'verification-cache-artifacts.py')
         for name in sources:
             (self.root / 'scripts' / name).write_text('# fixture\n', encoding='utf-8')
         tests_dir = self.root / 'tests'
         tests_dir.mkdir()
-        for name in ('quality_runtime_contracts.ps1', 'test_mainline_required_progress.py',
+        for name in ('test_mainline_required_progress.py',
                      'test_mainline_workflow.py', 'test_mainline_run.py', 'test_mainline_cache_artifacts.py'):
             (tests_dir / name).write_text('# fixture\n', encoding='utf-8')
         bridge = self.root / 'tools/embodied/tests/test_mainline_automation.py'
         bridge.parent.mkdir(parents=True)
         bridge.write_text('# fixture\n', encoding='utf-8')
+        proof_tests = self.root / 'tools/embodied/tests/test_quality_test_evidence.py'
+        proof_tests.write_text('# fixture\n', encoding='utf-8')
+        for relative in workflow.RECEIPT_SOURCE_FILES:
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                path.write_text('# fixture\n', encoding='utf-8')
         receipt_inputs = []
         for name in ('runtime-batch-receipts-linux.process.json', 'runtime-batch-receipts-linux.stdout',
                      'runtime-batch-receipts-linux.stderr'):
@@ -121,12 +128,38 @@ class WorkflowTests(unittest.TestCase):
             [row['status'] for row in published_rows[3:]])
         self.assertEqual(['old'] * 4, [row['currentScope'] for row in published_rows[3:]])
         self.assertFalse(self.publish()['changed'])
-        (self.root / 'scripts/quality-contracts.psm1').write_text('# updated parser source\n', encoding='utf-8')
+        (self.root / 'scripts/quality-test-evidence.py').write_text('# updated parser source\n', encoding='utf-8')
         self.assertTrue(workflow.status(self.root, self.board_path)['needsSync'])
         self.assertTrue(self.publish()['changed'])
         self.assertFalse(workflow.status(self.root, self.board_path)['needsSync'])
         (self.evidence / 'new-terminal-result.json').write_text('{}', encoding='utf-8')
         self.assertTrue(workflow.status(self.root, self.board_path)['needsSync'])
+
+    def test_sync_and_status_publish_unverified_separately_and_prioritize_not_run(self):
+        def collect_unverified(root, config, destination):
+            progress = self.collect(root, config, destination, state='Unverified')
+            progress['rows'].append(dict(name='not-run-required', required=True, status='NotRun'))
+            progress['counts']['requiredRows']['NotRun'] = 1
+            progress['counts']['requiredRows']['Unverified'] = 1
+            destination.write_bytes(workflow.encoded(progress))
+            return progress
+
+        published = self.publish(collect_unverified)
+        active = workflow.read(self.board_path)['activeBatch']
+        summary = active['workflow']['summary']
+        self.assertEqual(summary['unverifiedRows'], ['runtime-all-contracts'])
+        self.assertEqual(summary['unverifiedCount'], 1)
+        self.assertEqual(summary['required']['Unverified'], 1)
+        self.assertEqual(summary['required']['Fail'], 0)
+        self.assertEqual(summary['required']['NotRun'], 1)
+        self.assertIn('1 Unverified / 1 NotRun', active['validationSummary'])
+        self.assertIn('not-run-required', active['nextSequence'])
+        self.assertIn('runtime-all-contracts', active['nextSequence'])
+        self.assertEqual(published['unverifiedRows'], ['runtime-all-contracts'])
+        self.assertEqual(published['unverifiedCount'], 1)
+        current = workflow.status(self.root, self.board_path)
+        self.assertEqual(current['unverifiedRows'], ['runtime-all-contracts'])
+        self.assertEqual(current['unverifiedCount'], 1)
 
     def test_head_mismatch_reports_history_without_changing_published_evidence(self):
         self.publish()
@@ -198,14 +231,20 @@ class WorkflowTests(unittest.TestCase):
         self.view.write_text('# historical generated view\n', encoding='utf-8')
         subprocess.run(['git', '-C', str(self.root), 'add', '.'], check=True, capture_output=True)
         subprocess.run(['git', '-C', str(self.root), 'commit', '-qm', 'fixture'], check=True, capture_output=True)
-        (self.root / 'scripts/quality-contracts.psm1').write_text('# retained user change\n', encoding='utf-8')
+        (self.root / 'scripts/quality-test-evidence.py').write_text('# retained user change\n', encoding='utf-8')
         self.current_head.return_value = runner.baseline(self.root)['head']
         self.new_evidence = self.root / '.sisyphus/evidence/task-r2'
         self.seed = self.root / workflow.BASELINE_SEED
         self.seed.parent.mkdir(parents=True)
         self.seed.write_bytes(workflow.encoded(dict(head='historical', rows=[dict(status='Pass')])))
         for name in ('rust-plan.json', 'retirement-completed.json'):
-            (self.evidence / name).write_bytes(b'{}\n')
+            if name == 'rust-plan.json':
+                plan = dict(minimal=dict(argv=[
+                    'docker', 'run', '--rm', '--name', 'fixture',
+                    runner.IMAGE, '--', 'cargo', 'check']))
+                (self.evidence / name).write_bytes(workflow.encoded(plan))
+            else:
+                (self.evidence / name).write_bytes(b'{}\n')
         self.registration_runner = runner
         def create(seed_path, source_path, environment, history):
             self.assertEqual(self.seed, seed_path)
@@ -219,7 +258,8 @@ class WorkflowTests(unittest.TestCase):
                     requiredRows=dict(Pass=0, Fail=0, NotRun=79)))
         self.registration_mapper = mock.Mock(side_effect=create)
         self.module_patch = mock.patch.object(workflow.runpy, 'run_path', side_effect=lambda path:
-            dict(baseline=runner.baseline) if path.endswith('mainline-run.py') else dict(create_baseline=self.registration_mapper))
+            dict(baseline=runner.baseline, execution_argv=runner.execution_argv)
+            if path.endswith('mainline-run.py') else dict(create_baseline=self.registration_mapper))
         self.module_patch.start()
         self.addCleanup(self.module_patch.stop)
 
@@ -263,6 +303,15 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'already exists'):
             self.register()
 
+    def test_register_rejects_plan_only_placeholder_before_creating_registration(self):
+        self.registration_fixture()
+        before = self.board_path.read_bytes()
+        (self.evidence / 'rust-plan.json').write_bytes(b'{"status":"PLAN_ONLY"}\n')
+        with self.assertRaisesRegex(ValueError, 'registration plan cannot be consumed'):
+            self.register()
+        self.assertFalse(self.new_evidence.exists())
+        self.assertEqual(before, self.board_path.read_bytes())
+
     def test_register_failures_preserve_old_publication_and_never_reuse_directory(self):
         self.registration_fixture()
         before = {path: path.read_bytes() for path in (self.board_path, self.current, self.view)}
@@ -293,7 +342,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(recover(self.root, work))
         self.assertFalse(workflow.status(self.root, self.board_path)['needsSync'])
         before = {path: path.read_bytes() for path in (self.board_path, self.current, self.new_evidence / 'board.md')}
-        (self.root / 'scripts/quality-contracts.psm1').write_text('# later change\n', encoding='utf-8')
+        (self.root / 'scripts/quality-test-evidence.py').write_text('# later change\n', encoding='utf-8')
         with self.assertRaisesRegex(ValueError, 'snapshot differs'):
             self.publish(self.collect_registered)
         self.assertEqual(before, {path: path.read_bytes() for path in before})
@@ -335,7 +384,7 @@ class WorkflowTests(unittest.TestCase):
         self.registration_fixture()
         self.register()
         before = self.registration_runner.baseline(self.root)
-        subprocess.run(['git', '-C', str(self.root), 'add', 'scripts/quality-contracts.psm1'], check=True)
+        subprocess.run(['git', '-C', str(self.root), 'add', 'scripts/quality-test-evidence.py'], check=True)
         after = self.registration_runner.baseline(self.root)
         self.assertEqual(before['head'], after['head'])
         self.assertEqual(before['sources'], after['sources'])
@@ -352,7 +401,7 @@ class WorkflowTests(unittest.TestCase):
     def test_status_reports_source_hash_change_and_head_from_one_observation(self):
         self.registration_fixture()
         self.register()
-        name = 'scripts/quality-contracts.psm1'
+        name = 'scripts/quality-test-evidence.py'
         before = self.registration_runner.baseline(self.root)
         (self.root / name).write_text('# later source\n', encoding='utf-8')
         state = workflow.status(self.root, self.board_path)

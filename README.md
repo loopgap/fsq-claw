@@ -119,7 +119,7 @@ PY
 
 需要仓库 CI 固定的 Rust 1.99.1 工具链。仓库默认 capability profile 是 `pc-agent`。
 
-```powershell
+```text
 cargo build --locked --release
 ./target/release/claw.exe --help
 ./target/release/claw.exe status
@@ -145,7 +145,7 @@ api_format = "openai"
 
 ## 使用
 
-```powershell
+```text
 # 交互式 Agent
 ./target/release/claw.exe chat
 
@@ -207,12 +207,12 @@ CI 会使用真实 AArch64 GNU linker 生成并检查 ELF 架构，且对该产�
 
 ## 验证与文档
 
-```powershell
-pwsh -NoProfile -File scripts/quality-check.ps1 -Stage quick
-pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all
+```text
+python -B scripts/quality-check.py --stage quick
+python -B scripts/quality-check.py --stage all
 ```
 
-`-Stage all` 是证据型全量门禁，会覆盖 workspace、恢复、安全、profile、硬件、GUI、治理和仓库卫生阶段。GUI 阶段包含锁定安装、TypeScript、ESLint、Vitest、构建、依赖审计和 UI/UX scorecard；`crates/claw-gui` 的 `npm run build` 还会执行 `check:tailwind4`，验证 Tailwind CSS 4 生成物。治理阶段还会调用 `scripts/check-release-metadata.ps1`，从 `cargo metadata --locked --no-deps` 与 GUI 清单读取版本/仓库元数据，并要求 workspace 包、`package.json`、`package-lock.json` 与 Tauri 配置保持一致。当前锁文件固定 `tailwindcss` 与 `@tailwindcss/vite` 为 4.3.3，并以 `@import "tailwindcss"` 作为入口。
+`--stage all` 是证据型全量门禁，会覆盖 workspace、恢复、安全、profile、硬件、GUI、治理和仓库卫生阶段。GUI 阶段包含锁定安装、TypeScript、ESLint、Vitest、构建、依赖审计和 UI/UX scorecard；`crates/claw-gui` 的 `npm run build` 还会执行 `check:tailwind4`，验证 Tailwind CSS 4 生成物。治理阶段还会调用 `scripts/quality-native-gates.py --gate release-metadata`，从 `cargo metadata --locked --no-deps` 与 GUI 清单读取版本/仓库元数据，并要求 workspace 包、`package.json`、`package-lock.json` 与 Tauri 配置保持一致。当前锁文件固定 `tailwindcss` 与 `@tailwindcss/vite` 为 4.3.3，并以 `@import "tailwindcss"` 作为入口。
 
 UI/UX scorecard 的最低分（默认 90）只是可重复的交互与可访问性门禁，不等于发布资格。本文件不固定门禁计数、得分或日期：当前证据是 `.sisyphus/evidence/` 中 `runStartedUtc` 最新的 `quality-check-*.json`，其 `status`、`score`、`applicableGates`、commit、锁文件 hash 与 `repository.cleanStateStable` 是唯一可引用的事实（`docs/STATUS.md` 有同一解析规则）。任何标记 `VERIFIED` 的报告只对它自身绑定的那个提交有效，历史全量报告保留在同一目录仅供追溯，不能作为当前状态。`releaseEligible=false` 是本地 attestation 的预期结果，不能替代匹配的 CI artifact 证据。
 
@@ -228,7 +228,7 @@ root-hygiene 只管理生成/临时状态，不在文档中固化会随构建变
 
 上述 scope 的 managed total 预算为 8,192 MiB（8 GiB）；单项预算之和可以高于合计预算，合计仍是硬上限。日志、memory、output、audit、checkpoint、backup、recovery/quarantine 等运行时受保护状态不属于该清理预算。安全清单包括：根目录必须是仓库内的 canonical 非 reparse 目录，且根目录及父路径不能是 reparse point；受管路径必须解析在该根目录内；扫描跳过 reparse point 并拒绝越界；缺失 scope 按零计量，非目录、扫描错误或越界按失败处理；根目录临时文件模式和未忽略的额外 `target*` 目录会失败；`.sisyphus/evidence` 只计量、不自动删除。预算是守卫，不是当前占用或发布证据。
 
-当前候选只定义本地质量证据；匹配的真实 CI workflow/artifact 仍未执行，不等同于外部发布。仓库现已包含根目录 MIT `LICENSE`、治理检查 `scripts/check-release-metadata.ps1`、本地合规材料生成入口 `scripts/generate-release-compliance.ps1`（固定 cargo-cyclonedx 0.5.9、cyclonedx-npm 6.0.0、cargo-about 0.9.1，要求工具已预装或缓存并离线运行），以及手动触发的 `.github/workflows/release-candidate.yml`。release-candidate 必须输入同提交的 CI `quality_run_id`，并在被调用时打包未发布的 CLI、合规材料与 unsigned Windows x64 NSIS candidate；本候选尚未执行真实 CI、该 workflow、NSIS install/start/terminate/uninstall smoke、WebView2 原生运行时验证、签名、SBOM/许可证 generator 或 HIL，因此不能把当前工作树当作已有发布证据。元数据一致性门禁和本地生成入口都不等于外部发布；版权主体、分发渠道、目标平台和签名策略仍需维护者另行确定。
+当前候选只定义本地质量证据；匹配的真实 CI workflow/artifact 仍未执行，不等同于外部发布。仓库现已包含根目录 MIT `LICENSE`、治理检查 `scripts/quality-native-gates.py --gate release-metadata`、本地合规材料生成入口 `scripts/generate-release-compliance.py`（固定 cargo-cyclonedx 0.5.9、cyclonedx-npm 6.0.0、cargo-about 0.9.1，要求工具已预装或缓存并离线运行），以及手动触发的 `.github/workflows/release-candidate.yml`。release-candidate 必须输入同提交的 CI `quality_run_id`，并在被调用时打包未发布的 CLI、合规材料与 unsigned Windows x64 NSIS candidate；本候选尚未执行真实 CI、该 workflow、NSIS install/start/terminate/uninstall smoke、WebView2 原生运行时验证、签名、SBOM/许可证 generator 或 HIL，因此不能把当前工作树当作已有发布证据。元数据一致性门禁和本地生成入口都不等于外部发布；版权主体、分发渠道、目标平台和签名策略仍需维护者另行确定。
 
 - [运行时架构与迁移](docs/CLAW_RUNTIME_ARCHITECTURE.md)
 - [安全保证与限制](SECURITY.md)

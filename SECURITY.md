@@ -191,11 +191,11 @@ Claw 将自动生成与自动生效严格分开。任何 prompt、model、permis
 
 ## 分发与供应链边界
 
-完整本地质量证据保存在 `.sisyphus/evidence/` 。本文件不固定日期、得分或门禁计数：当前证据是该目录中 `runStartedUtc` 最新的 `quality-check-*.json`，其 `status`、`score`、`applicableGates`、commit、锁文件 hash 与 `repository.cleanStateStable` 只能从报告自身读取，解析规则见 [`docs/STATUS.md`](docs/STATUS.md)。历史 `VERIFIED` 报告只对它自身绑定的那个提交有效。本地 attestation 的 `releaseEligible=false` 只证明源码与本地门禁输入一致，不证明外部发布。治理阶段的 `scripts/check-release-metadata.ps1` 还 fail-closed 校验根目录 MIT `LICENSE`、Rust workspace 与 GUI 清单的版本/repository 元数据、NSIS 打包契约、release-candidate workflow 和 SBOM 工具版本固定。`scripts/generate-release-compliance.ps1` 提供离线本地 SBOM/第三方许可证材料生成入口，但不安装工具或联网，且要求 cargo-cyclonedx 0.5.9、cyclonedx-npm 6.0.0、cargo-about 0.9.1 已预装或缓存；当前候选尚未执行 generator。`.github/workflows/release-candidate.yml` 是手动触发的未发布候选流程，必须绑定同提交 CI `quality_run_id`，并在实际运行时构建 unsigned Windows x64 NSIS、执行安装/启动/终止/卸载 smoke；当前真实 CI、该 workflow、NSIS smoke、WebView2 原生运行时验证、签名、SBOM/许可证 generator 和 HIL 均未执行。上述检查与生成入口不等于外部发布，外部发布仍需要维护者明确版权主体、渠道、目标平台、密钥策略和匹配的 artifact/HIL 证据。
+完整本地质量证据保存在 `.sisyphus/evidence/` 。本文件不固定日期、得分或门禁计数：当前证据是该目录中 `runStartedUtc` 最新的 `quality-check-*.json`，其 `status`、`score`、`applicableGates`、commit、锁文件 hash 与 `repository.cleanStateStable` 只能从报告自身读取，解析规则见 [`docs/STATUS.md`](docs/STATUS.md)。历史 `VERIFIED` 报告只对它自身绑定的那个提交有效。本地 attestation 的 `releaseEligible=false` 只证明源码与本地门禁输入一致，不证明外部发布。治理阶段的 `scripts/quality-native-gates.py --gate release-metadata` 还 fail-closed 校验根目录 MIT `LICENSE`、Rust workspace 与 GUI 清单的版本/repository 元数据、NSIS 打包契约、release-candidate workflow 和 SBOM 工具版本固定。`scripts/generate-release-compliance.py` 提供离线本地 SBOM/第三方许可证材料生成入口，但不安装工具或联网，且要求 cargo-cyclonedx 0.5.9、cyclonedx-npm 6.0.0、cargo-about 0.9.1 已预装或缓存；当前候选尚未执行 generator。`.github/workflows/release-candidate.yml` 是手动触发的未发布候选流程，必须绑定同提交 CI `quality_run_id`，并在实际运行时构建 unsigned Windows x64 NSIS、执行安装/启动/终止/卸载 smoke；当前真实 CI、该 workflow、NSIS smoke、WebView2 原生运行时验证、签名、SBOM/许可证 generator 和 HIL 均未执行。上述检查与生成入口不等于外部发布，外部发布仍需要维护者明确版权主体、渠道、目标平台、密钥策略和匹配的 artifact/HIL 证据。
 
 ## 仓库体积守卫与证据安全
 
-`scripts/check-root-hygiene.ps1` 只测量生成/临时 scope，不触碰运行时数据。受管目录和静态预算为：
+`scripts/quality-native-gates.py --gate root-hygiene` 只测量生成/临时 scope，不触碰运行时数据。受管目录和静态预算为：
 
 | Scope | 用途 | 单项预算 |
 |---|---|---:|

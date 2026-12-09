@@ -48,8 +48,8 @@ journalctl -b -o short-precise --no-pager > /tmp/boot.log
 2. 确认 Rufus 选择的是 **GPT + UEFI**，镜像是 `.img.xz` 的 **DD/raw** 模式。
 3. 重新校验镜像：
 
-   ```powershell
-   pwsh -NoProfile -File deploy/radxa-zero3w/tools/check-image.ps1
+   ```text
+   python -B deploy/radxa-zero3w/tools/check-image.py --image "D:/Radxa/final/fsq-test-1gb-tools.img.xz"
    ```
 
 4. 换卡、换读卡器、换 USB-C 线/电源；不要用仅数据线或劣质供电。
@@ -144,7 +144,7 @@ journalctl -u avahi-daemon -u avahi-conflict-check -b --no-pager | tail -100
 
 ### 4.1 连接命令
 
-```powershell
+```text
 ssh zero3
 # 或
 ssh radxa@fsq-test.local
@@ -156,7 +156,7 @@ ssh radxa@<实际IP>
 
 ### 4.2 host key 冲突
 
-```powershell
+```text
 ssh-keygen -R fsq-test.local
 ssh-keygen -R <实际IP>
 ssh zero3
@@ -370,7 +370,7 @@ mkdir -p /tmp/radxa-evidence
 
 需要带回 Windows 时：
 
-```powershell
+```text
 scp -r radxa@<实际IP>:/tmp/radxa-evidence .
 ```
 

@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "provenance": {
+    "source": ".sisyphus/evidence/quality-check-20261128-083214371-cc4ac3b5c411446e81307d2cbc7a12c1.json",
+    "sha256": "29edec0560738012fb57612a3921119de44e4a4897339c00fb5135de396a2bfe"
+  },
+  "requiredTopLevelKeys": [
+    "applicableGates",
+    "attestationScope",
+    "categories",
+    "completed",
+    "completedUtc",
+    "embeddedReleaseEligible",
+    "evidenceCoverage",
+    "evidencedGates",
+    "finalLockfiles",
+    "gates",
+    "generatedUtc",
+    "hilEvidence",
+    "localGateVerified",
+    "lockfileComparisons",
+    "lockfiles",
+    "options",
+    "paths",
+    "provenance",
+    "pythonVersionMatches",
+    "pythonVersionReason",
+    "releaseEligible",
+    "releaseRule",
+    "repository",
+    "requiredPythonVersion",
+    "requiredRustVersion",
+    "runId",
+    "runStartedUtc",
+    "rustVersionMatches",
+    "rustVersionReason",
+    "schemaVersion",
+    "score",
+    "stage",
+    "status",
+    "toolchain"
+  ],
+  "requiredObjectKeys": {
+    "paths": [
+      "cargoTargetDir",
+      "cargoTargetMarkerPath",
+      "cargoTargetMarkerSha256",
+      "logDir",
+      "reportDir",
+      "reportJsonPath",
+      "reportMarkdownPath"
+    ],
+    "repository": [
+      "cleanStateStable",
+      "commit",
+      "commitProbe",
+      "commitStable",
+      "dirty",
+      "dirtyEntryCount",
+      "dirtyProbe",
+      "finalCommit",
+      "finalCommitProbe",
+      "finalDirty",
+      "finalDirtyEntryCount",
+      "finalDirtyProbe",
+      "gateStatesStable",
+      "invocationRoot",
+      "lockfilesStable",
+      "root",
+      "rootIdentityStable",
+      "rootProbe",
+      "stable"
+    ],
+    "options": [
+      "advisoryFormat",
+      "containerImage",
+      "inContainer",
+      "skipAudit",
+      "strictGitState"
+    ],
+    "provenance": [
+      "cargoTarget",
+      "log",
+      "report"
+    ]
+  }
+}

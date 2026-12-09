@@ -1,5 +1,6 @@
 # One verification image: modern native checks and isolated GLIBC <= 2.31 deployment SDK.
 # Build from the repository root; use an isolated DOCKER_CONFIG if the host credential helper is unavailable.
+# IMAGE-REF: fsq-claw-verify:20261207
 # IMAGE-ID-PIN: sha256:50db031416dd304408002449861fb518f4b7b79560c8f8d7e6342849e0b261a8
 # The pin is updated only after the candidate image passes its real capability and deployment checks.
 FROM rust@sha256:c9155318d07341301a78b45ecdd81af2e43b8b297d64e8fd4c5e80d7735607c3 AS rust
@@ -69,12 +70,8 @@ RUN wget -qO /tmp/shellcheck.tar.xz \
  && echo '6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87  /tmp/shellcheck.tar.xz' | sha256sum -c - \
  && tar -xJf /tmp/shellcheck.tar.xz -C /tmp \
  && install -m 755 /tmp/shellcheck-v0.10.0/shellcheck /usr/local/bin/shellcheck \
- && wget -qO /tmp/packages-microsoft-prod.deb https://packages.microsoft.com/config/debian/11/packages-microsoft-prod.deb \
- && dpkg -i /tmp/packages-microsoft-prod.deb \
- && apt-get update -qq \
- && apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends powershell=7.7.0-1.deb \
  && apt-get install -y -qq --no-install-recommends ripgrep \
- && rm -rf /var/lib/apt/lists/* /tmp/shellcheck.tar.xz /tmp/shellcheck-v0.10.0 /tmp/packages-microsoft-prod.deb
+ && rm -rf /var/lib/apt/lists/* /tmp/shellcheck.tar.xz /tmp/shellcheck-v0.10.0
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.7@sha256:96f40d3904aad8d0bd010539001d36c8e2188b981e1334471a90c4a1d93bb490 /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/fsq-python
@@ -101,6 +98,6 @@ RUN chmod 755 /usr/local/bin/fsq-deploy-toolchain \
  && mkdir -p /opt/fsq-verification \
  && dpkg-query -W > /opt/fsq-verification/packages.txt \
  && { rustc --version; cargo --version; rustfmt --version; node --version; npm --version; \
-      pwsh --version; shellcheck --version; uv --version; qemu-aarch64 --version; \
+      shellcheck --version; uv --version; qemu-aarch64 --version; \
       pkg-config --modversion glib-2.0 gtk+-3.0 webkit2gtk-4.1; } > /opt/fsq-verification/versions.txt
 ENV npm_config_cache=/opt/fsq-npm-cache

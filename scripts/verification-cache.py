@@ -277,8 +277,10 @@ def main():
     parser.add_argument("--volume")
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--control-bytes", type=int)
+    parser.add_argument("--allow-over-budget", action="store_true",
+                        help="for run mode only, measure cache usage without enforcing the size cap")
     arguments, command = parser.parse_known_args()
-    if arguments.mode != "run" and command:
+    if arguments.mode != "run" and (command or arguments.allow_over_budget):
         parser.error("unexpected command arguments")
     started = arguments.mode != "run"
     try:
@@ -295,11 +297,15 @@ def main():
             if not command:
                 raise ValueError("cache guard requires a command")
             validate_native(arguments.control, arguments.native)
-            within_budget(size(arguments.control, arguments.native))
+            before_bytes = size(arguments.control, arguments.native)
+            if not arguments.allow_over_budget:
+                within_budget(before_bytes)
             started = True
             result = subprocess.run(command, check=False)
             validate_native(arguments.control, arguments.native)
-            within_budget(size(arguments.control, arguments.native))
+            after_bytes = size(arguments.control, arguments.native)
+            if not arguments.allow_over_budget:
+                within_budget(after_bytes)
             return result.returncode
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"[{'Fail' if started else 'NotRun'}] native verification cache: {error}", file=sys.stderr)

@@ -509,10 +509,11 @@
       "stage": "profiles",
       "category": "PortabilitySize",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-Command",
-        "& {\n    $tree = & cargo tree --locked -p claw --no-default-features --features 'minimal' -e features,no-dev 2>&1\n    $tree | ForEach-Object { Write-Output $_ }\n    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n    if ($tree | Select-String -Pattern 'claw-providers|claw-tui|claw-telegram|claw-channels|claw-sandbox|claw-device-bridge|claw-platform|reqwest v|keyring v|claw-tools feature \"shell\"') {\n        Write-Error 'minimal contains a forbidden dependency or feature'\n        exit 1\n    }\n}"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "minimal-dependency-boundary"
       ]
     },
     {
@@ -520,10 +521,11 @@
       "stage": "profiles",
       "category": "PortabilitySize",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-Command",
-        "& {\n    $tree = & cargo tree --locked -p claw --no-default-features --features 'linux-embedded' -e features,no-dev 2>&1\n    $tree | ForEach-Object { Write-Output $_ }\n    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n    if ($tree | Select-String -Pattern 'claw-providers|claw-tui|claw-telegram|claw-channels|claw-sandbox|reqwest v|keyring v|claw-tools feature \"shell\"') {\n        Write-Error 'linux-embedded contains a forbidden dependency or feature'\n        exit 1\n    }\n}"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "embedded-dependency-boundary"
       ]
     },
     {
@@ -534,10 +536,11 @@
       "stage": "hardware",
       "category": "HardwareContract",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-File",
-        "scripts/check-deploy-contracts.ps1"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "deploy-script-contracts"
       ],
       "required": false,
       "note": "shared with CI hardware-contracts job; bash missing -> advisory NotRun"
@@ -597,10 +600,11 @@
       "stage": "gui",
       "category": "Security",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-File",
-        "scripts/gui-audit.ps1"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "gui-audit"
       ],
       "note": "Full development audit is checked against the tracked, expiring advisory exceptions."
     },
@@ -609,11 +613,11 @@
       "stage": "gui",
       "category": "Security",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-File",
-        "scripts/gui-audit.ps1",
-        "-Production"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "gui-audit-production"
       ]
     },
     {
@@ -621,12 +625,11 @@
       "stage": "gui",
       "category": "Software",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-File",
-        "scripts/check-ui-ux.ps1",
-        "-Root",
-        "."
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "ui-ux-score"
       ]
     },
     {
@@ -634,10 +637,11 @@
       "stage": "gui",
       "category": "Software",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-File",
-        "tests/quality_ui_ux.ps1"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "ui-ux-scorecard-contract"
       ]
     },
     {
@@ -645,11 +649,12 @@
       "stage": "governance",
       "category": "Maintainability",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-File",
-        "scripts/check-governance.ps1",
-        "-StrictGitState"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "governance-contract",
+        "--strict-git-state"
       ]
     },
     {
@@ -678,10 +683,11 @@
       "stage": "hygiene",
       "category": "Maintainability",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-File",
-        "tests/quality_target_reuse.ps1"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "cargo-target-reuse-contract"
       ]
     },
     {
@@ -689,10 +695,11 @@
       "stage": "hygiene",
       "category": "Maintainability",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-File",
-        "tests/quality_runtime_contracts.ps1"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "runtime-test-evidence-contract"
       ]
     },
     {
@@ -700,10 +707,11 @@
       "stage": "hygiene",
       "category": "Maintainability",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-File",
-        "tests/quality_test_execution.ps1"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "test-execution-contract"
       ]
     },
     {
@@ -711,10 +719,11 @@
       "stage": "hygiene",
       "category": "Maintainability",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-File",
-        "tests/quality_deploy_entrypoints.ps1"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "deploy-entrypoints-contract"
       ]
     },
     {
@@ -722,10 +731,11 @@
       "stage": "hygiene",
       "category": "Maintainability",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-File",
-        "scripts/check-root-hygiene.ps1"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "root-hygiene"
       ]
     },
     {
@@ -733,10 +743,11 @@
       "stage": "hygiene",
       "category": "Maintainability",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-File",
-        "tests/quality_verify_image.ps1"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "verify-image-pin"
       ],
       "note": "CI runners have no local base image; the local gate host is the enforcement point"
     },
@@ -745,10 +756,11 @@
       "stage": "hygiene",
       "category": "Maintainability",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-File",
-        "scripts/check-workspace-inventory.ps1"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "workspace-inventory"
       ],
       "variant": "strictInventory"
     },
@@ -771,10 +783,11 @@
       "stage": "hygiene",
       "category": "Maintainability",
       "command": [
-        "pwsh",
-        "-NoProfile",
-        "-Command",
-        "& { $env:RUSTDOCFLAGS = '-D warnings'; cargo doc --locked --workspace --no-deps; exit $LASTEXITCODE }"
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "rustdoc-workspace"
       ]
     },
     {

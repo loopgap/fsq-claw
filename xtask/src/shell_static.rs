@@ -1,7 +1,8 @@
 //! shell-static：部署脚本契约门禁的唯一事实源。
 //!
-//! 规则集整体迁移自 scripts/check-deploy-contracts.ps1（该文件已降级为
-//! 委托层，只做二进制解析与退出码透传）：
+//! 规则集最初从 scripts/check-deploy-contracts.ps1 迁入本模块。当前
+//! scripts/quality-native-gates.py --gate deploy-script-contracts 负责解析 xtask
+//! 二进制或调用 Cargo，再透传 shell-static 的输出和退出码：
 //!
 //! 1. `bash -n` 对全部目标（通用层 5 个 + 板卡层 deploy/**）逐文件执行；
 //!    全部通过时汇总，失败路径附带对应文件与缩进的 bash 输出。
@@ -853,7 +854,7 @@ pub fn cmd_shell_static(rest: &[String], runner: &dyn Runner) -> ! {
 fn shell_static_usage(code: i32) -> ! {
     let text = r#"用法: xtask shell-static
 
-部署脚本契约门禁的唯一事实源（scripts/check-deploy-contracts.ps1 已降级为委托层）：
+部署脚本契约门禁的唯一事实源（scripts/quality-native-gates.py --gate deploy-script-contracts 已降级为委托层）：
   1. bash -n 全部目标逐文件执行，失败保留文件归因与输出
   2. shellcheck --severity=warning 逐文件并行执行，失败精确归因；工具不可用显式 SKIP
   3. test-health-probe.sh / test-deploy-bundle.sh 回归自证，汇总行 fail-closed 解析

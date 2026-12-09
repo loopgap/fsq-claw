@@ -1,6 +1,6 @@
 # UI/UX Scorecard and Iteration Loop
 
-This is the current, governance-required operating rubric for the React/Tauri interface. It is a measurement contract, not a claim about a historical report. The executable check is [`scripts/check-ui-ux.ps1`](../scripts/check-ui-ux.ps1), and the quality runner records its output with the same HEAD, dirty state, lockfile hashes and toolchain as the other gates. The scorecard is diagnostic; it never replaces the hard quality gate.
+This is the current, governance-required operating rubric for the React/Tauri interface. It is a measurement contract, not a claim about a historical report. The executable check is `python -B scripts/quality-native-gates.py --gate ui-ux-score`, and the quality runner records its output with the same HEAD, dirty state, lockfile hashes and toolchain as the other gates. The scorecard is diagnostic; it never replaces the hard quality gate.
 
 ## Score dimensions
 
@@ -30,7 +30,7 @@ The score is additive for iteration, but the release gate remains all-or-nothing
 2. Select one user journey. Examples: open navigation on a phone, switch Run Center, cancel a run, recover after an event gap, or submit a chat message.
 3. Change only the owning surface and its adapter/test. Preserve RuntimeFacade and durable event contracts.
 4. Add or update a regression test for the interaction and its failure/empty/unavailable state.
-5. Run `scripts/check-ui-ux.ps1`, then smoke-test 375, 768, 1024 and 1440 widths, including portrait/landscape where the surface changes.
+5. Run `python -B scripts/quality-native-gates.py --gate ui-ux-score`, then smoke-test 375, 768, 1024 and 1440 widths, including portrait/landscape where the surface changes.
 6. Run the full GUI gate and compare score, test evidence, overflow result, focus order and console errors with the baseline.
 7. Keep the change only when the score does not regress, no critical check fails, and the journey is better for keyboard, touch and reduced-motion users. Otherwise revert the cohesive batch, not an unrelated file.
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -49,13 +50,12 @@ def save(path, value):
 
 
 def baseline(root):
-    def git(*args):
-        return subprocess.check_output(['git', *args], cwd=root)
-    names = git('ls-files', '--cached', '--others', '--exclude-standard', '-z').decode().split('\0')
-    sources = {name: sha(root / name) for name in names if name and (root / name).is_file()}
-    return dict(head=git('rev-parse', 'HEAD').decode().strip(),
-        status=git('status', '--short', '--branch').decode(),
-        indexEntriesSha256=hashlib.sha256(git('ls-files', '--stage', '-z')).hexdigest(), sources=sources)
+    spec = importlib.util.spec_from_file_location('mainline_source_snapshot', ROOT / 'scripts/quality-check.py')
+    if spec is None or spec.loader is None:
+        raise RuntimeError('unable to load quality source snapshot owner')
+    quality = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(quality)
+    return quality.source_snapshot(root)
 
 
 def sample_cache():
@@ -72,7 +72,7 @@ def sample_cache():
             if attempt == 3:
                 raise
         else:
-            result = dict(combinedBytes=amount, budgetBytes=guard['BUDGET'],
+            result = dict(actualBytes=amount, combinedBytes=amount, budgetBytes=guard['BUDGET'],
                 withinBudget=amount <= guard['BUDGET'], attempts=attempt, transientMissing=missing)
             print(json.dumps(result), flush=True)
             return result
@@ -175,6 +175,20 @@ def execution_argv(root, out, prefix, plan, spec, owner, new_baseline=False):
     return argv
 
 
+def add_cache_budget_waiver(argv):
+    """Pass the explicit waiver to the inner cache guard, never to Cargo itself."""
+    try:
+        guard = argv.index('/repo/scripts/verification-cache.py')
+        if argv[guard + 1] != 'run':
+            raise ValueError('registered cache guard is not in run mode')
+        separator = argv.index('--', guard + 2)
+    except (ValueError, IndexError) as error:
+        raise ValueError('registered command has no recognized verification-cache run boundary') from error
+    if '--allow-over-budget' in argv[guard + 2:separator]:
+        raise ValueError('registered cache guard already contains a budget override')
+    return [*argv[:separator], '--allow-over-budget', *argv[separator:]]
+
+
 def prepare(root, board_path, prefix):
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,100}', prefix):
         raise ValueError('A safe, unique receipt prefix is required')
@@ -226,14 +240,14 @@ def prepare(root, board_path, prefix):
 
 
 def publish_test_evidence(root, out, prefix):
-    """Delegate proof to the original PowerShell parsers; never rerun Cargo."""
-    helper = repository_path(root, 'scripts/mainline-test-evidence.ps1')
-    command = ['pwsh', '-NoProfile', '-File', str(helper), '-Root', str(root),
-        '-EvidenceDirectory', str(out), '-Prefix', prefix]
+    """Delegate proof to the Python parser; never rerun Cargo."""
+    helper = repository_path(root, 'scripts/mainline-test-evidence.py')
+    command = [sys.executable, '-B', str(helper), '--root', str(root),
+        '--evidence-directory', str(out), '--prefix', prefix]
     parsed = invoke(command, timeout=60)
     try:
         if parsed['exitCode']:
-            raise ValueError('Original-parser proof helper failed')
+            raise ValueError('Python proof helper failed')
         proof = json.loads(parsed['stdout'])
         outer_path = out / (prefix + '-result.json')
         if proof['outerResultSha256'] != sha(outer_path):
@@ -242,13 +256,16 @@ def publish_test_evidence(root, out, prefix):
         return proof['passed'] is True
     except (ValueError, KeyError) as error:
         save(out / (prefix + '-proof-failure.json'), dict(error=str(error), helper=command,
-            helperSha256=sha(helper), outerResultSha256=sha(out / (prefix + '-result.json')),
+            helperSha256=sha(helper) if helper.exists() else None,
+            outerResultSha256=sha(out / (prefix + '-result.json')),
             invocation=parsed, certification='UNVERIFIED; product result retained; proof unavailable'))
         return False
 
 
-def run(root, board_path, prefix):
+def run(root, board_path, prefix, allow_cache_over_budget=False):
     out, spec_path, spec, argv, owner = prepare(root, board_path, prefix)
+    if allow_cache_over_budget:
+        argv = add_cache_budget_waiver(argv)
     docker, name = argv[:argv.index('run')], argv[argv.index('--name') + 1]
     before = baseline(root)
     active = load(board_path)['activeBatch']
@@ -266,7 +283,7 @@ def run(root, board_path, prefix):
     if consumers['exitCode'] or consumers['stdout'].strip():
         raise ValueError('Cache consumer check failed: ' + json.dumps(consumers))
     pre = outside_measure(root, docker)
-    if not pre['withinBudget'] or pre['combinedBytes'] >= STOP:
+    if not allow_cache_over_budget and (not pre['withinBudget'] or pre['combinedBytes'] >= STOP):
         raise ValueError('Cache has no measured space below the existing stop threshold')
     contract_path = out / (prefix + '-contract.json')
     direct_test = spec['command'][:2] == ['cargo', 'test']
@@ -276,8 +293,12 @@ def run(root, board_path, prefix):
         formalBudgetBytes=BUDGET, observationStopThresholdBytes=STOP, sampleIntervalSeconds=3,
         samplingMode='independent-read-only-container',
         captureMode='merged-at-process' if direct_test else 'separate-streams',
-        timeLimitSeconds=900, pre=pre, sourceBeforeSha256=sha(out / (prefix + '-source-before.json')),
-        limitation='Periodic observations are not an instantaneous peak guarantee. No allowance or alternate target.')
+        timeLimitSeconds=900, cacheBudgetWaived=bool(allow_cache_over_budget), pre=pre,
+        sourceBeforeSha256=sha(out / (prefix + '-source-before.json')),
+        limitation=('Cache budget waived for this invocation; this does not establish budget compliance. '
+            'Periodic observations are not an instantaneous peak guarantee. No alternate target.'
+            if allow_cache_over_budget else
+            'Periodic observations are not an instantaneous peak guarantee. No allowance or alternate target.'))
     if new_baseline:
         contract['baselineCoverageSha256'] = sha(coverage_path)
     save(contract_path, contract)
@@ -304,7 +325,7 @@ def run(root, board_path, prefix):
                     observed['seconds'] = time.monotonic() - clock
                     samples.append(observed)
                     print(json.dumps(observed), flush=True)
-                    if observed['combinedBytes'] >= STOP:
+                    if not allow_cache_over_budget and observed['combinedBytes'] >= STOP:
                         stop_reason = 'StoppedByBudgetObservation'
                 if time.monotonic() - clock >= 900:
                     stop_reason = 'StoppedByTimeBound'
@@ -345,6 +366,7 @@ def run(root, board_path, prefix):
     save(process_path, dict(registration=spec['registration'], dockerClientPid=process.pid if process else None,
         containerName=name, argv=argv, startedUtc=started, finishedUtc=dt.datetime.now(dt.timezone.utc).isoformat(),
         seconds=time.monotonic() - clock, exitCode=code, stopReason=stop_reason, stopReceipt=stop_receipt,
+        cacheBudgetWaived=bool(allow_cache_over_budget),
         runnerError=runner_error, clientTerminated=terminated, samples=samples, sampleFailures=failures,
         stdoutSha256=sha(stdout), stderrSha256=sha(stderr), contractSha256=sha(contract_path),
         postflightPending=True, certification='UNVERIFIED; process termination evidence only'))
@@ -355,15 +377,20 @@ def run(root, board_path, prefix):
     after = baseline(root)
     save(out / (prefix + '-source-after.json'), after)
     stable = before == after
-    status = 'Pass' if code == 0 and stop_reason is None and post['withinBudget'] and stable else 'Fail'
+    within_budget = all(item['withinBudget'] for item in [pre, post, *samples])
+    status = ('Pass' if code == 0 and stop_reason is None and stable and
+              (within_budget or allow_cache_over_budget) else 'Fail')
     save(out / (prefix + '-result.json'), dict(registration=spec['registration'], startedUtc=started,
         finishedUtc=dt.datetime.now(dt.timezone.utc).isoformat(), seconds=time.monotonic() - clock,
-        exitCode=code, result=status, stopReason=stop_reason, stopReceipt=stop_receipt, pre=pre, post=post,
+        exitCode=code, result=status, stopReason=stop_reason, stopReceipt=stop_receipt,
+        cacheBudgetWaived=bool(allow_cache_over_budget), withinBudget=within_budget, pre=pre, post=post,
         samples=samples, sampleFailures=failures,
         observedPeakBytes=max([pre['combinedBytes'], post['combinedBytes']] + [s['combinedBytes'] for s in samples]),
         sourceStable=stable, stdoutSha256=sha(stdout), stderrSha256=sha(stderr),
         registeredCommandActuallyStarted=True,
-        certification='UNVERIFIED; one bounded command; see registration for exact evidence scope'))
+        certification=('UNVERIFIED; cache budget waived for this invocation; budget conformance was not established'
+            if allow_cache_over_budget else
+            'UNVERIFIED; one bounded command; see registration for exact evidence scope')))
     if direct_test and stable and stop_reason is None:
         if not publish_test_evidence(root, out, prefix):
             return 1
@@ -373,9 +400,11 @@ def run(root, board_path, prefix):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--board', default=DEFAULT_BOARD)
+    parser.add_argument('--allow-cache-over-budget', action='store_true',
+                        help='record cache usage above the normal budget without stopping for size')
     parser.add_argument('prefix')
     args = parser.parse_args(argv)
-    return run(ROOT, repository_path(ROOT, args.board), args.prefix)
+    return run(ROOT, repository_path(ROOT, args.board), args.prefix, args.allow_cache_over_budget)
 
 
 if __name__ == '__main__':

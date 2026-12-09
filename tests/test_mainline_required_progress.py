@@ -79,6 +79,38 @@ class RequiredProgressTests(unittest.TestCase):
                 receipt['post'] = post
                 self.assertEqual(self.helpers['outcome'](receipt, True), 'Fail')
 
+    def test_explicit_successful_budget_waiver_is_unverified(self):
+        for waiver in (
+                {'budgetWaived': True},
+                {'cacheBudgetWaived': True},
+                {'certification': 'UNVERIFIED; cache budget waived for this invocation'}):
+            for within_budget in (False, True):
+                with self.subTest(waiver=waiver, within_budget=within_budget):
+                    receipt = self.successful_receipt()
+                    receipt['post'] = {'withinBudget': within_budget}
+                    receipt.update(waiver)
+                    self.assertEqual(self.helpers['outcome'](receipt, True), 'Unverified')
+
+    def test_waiver_does_not_hide_execution_or_source_failures(self):
+        receipt = self.successful_receipt()
+        receipt.update(post={'withinBudget': False}, cacheBudgetWaived=True)
+        receipt['exitCode'] = 1
+        self.assertEqual(self.helpers['outcome'](receipt, True), 'Fail')
+        receipt.update(exitCode=0, result='Fail')
+        self.assertEqual(self.helpers['outcome'](receipt, True), 'Fail')
+        receipt['result'] = 'Pass'
+        self.assertEqual(self.helpers['outcome'](receipt, False), 'Fail')
+        receipt['sourceStable'] = True
+        receipt['stopReason'] = 'StoppedByTimeBound'
+        self.assertEqual(self.helpers['outcome'](receipt, True), 'Fail')
+
+    def test_unverified_budget_waiver_is_not_inferred_without_explicit_evidence(self):
+        receipt = self.successful_receipt()
+        receipt['post'] = {'withinBudget': False}
+        self.assertEqual(self.helpers['outcome'](receipt, True), 'Fail')
+        receipt['certification'] = 'UNVERIFIED; ordinary execution receipt'
+        self.assertEqual(self.helpers['outcome'](receipt, True), 'Fail')
+
     def test_complete_nonzero_section_is_accepted(self):
         section = dict(RunningTests=1, ExecutedTests=1, MissingTests=[], SectionHeader='Running tests/wanted.rs')
         self.assertTrue(self.helpers['section_complete'](section))
@@ -129,6 +161,334 @@ class RequiredProgressTests(unittest.TestCase):
         self.assertFalse(rows['required']['linuxContainerExecution'])
         self.helpers['overlay'](rows, 'required', self.execution(platform='Linux unified candidate container'))
         self.assertTrue(rows['required']['linuxContainerExecution'])
+
+    def test_quality_report_overlay_binds_exact_inputs_and_maps_only_matching_gates(self):
+        root = self.helpers['ROOT']
+        with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
+            directory = Path(name)
+            run_id = '20261208-125452548-34b10cee7448488d8b839b8c21ec313c'
+            evidence_root = Path(tempfile.mkdtemp(dir=root / '.sisyphus/evidence'))
+            log_root = Path(tempfile.mkdtemp(dir=root / '.tmp/quality'))
+            run_log_root = log_root / run_id
+            run_log_root.mkdir()
+            cargo_log = run_log_root / 'cargo.log'
+            python_log = run_log_root / 'python.log'
+            cargo_log.write_text('cargo passed\n', encoding='utf-8')
+            python_log.write_text('python passed\n', encoding='utf-8')
+            baseline = dict(head='current-head', initialGitStatus=' M user.rs\n', cargoLockSha256='cargo-lock',
+                            guiLockSha256='gui-lock', rows=[
+                                dict(name='cargo-gate', stage='workspace', category='Software', required=True,
+                                     registeredCommand=['cargo', 'check']),
+                                dict(name='python-gate', stage='workspace', category='Software', required=True,
+                                     registeredCommand=['uv', 'run', '--no-project', '--offline',
+                                                        '--no-python-downloads', '--python', '3.15.0b1',
+                                                        'python', '-B', '-m', 'unittest']),
+                                dict(name='runtime-all-contracts', stage='hardware', category='HardwareContract',
+                                     required=True, registeredCommand=['python', '-B', 'wrapper.py']),
+                            ])
+            planned_steps = [dict(Name=row['name'], Stage=row['stage'], Category=row['category'],
+                                  Required=row['required'], Command=list(row['registeredCommand']),
+                                  RequireTestExecution=False) for row in baseline['rows']]
+            locks = [dict(Path='Cargo.lock', Status='Present', Sha256='cargo-lock'),
+                     dict(Path='crates/claw-gui/package-lock.json', Status='Present', Sha256='gui-lock')]
+            report_path = evidence_root / 'quality-check.json'
+            report_path_value = '/repo/' + report_path.relative_to(root).as_posix()
+            log_root_value = '/repo/' + log_root.relative_to(root).as_posix()
+            report = dict(schemaVersion=2, completed=True, stage='all', runId=run_id, status='UNVERIFIED',
+                          paths=dict(reportDir='/repo/' + evidence_root.relative_to(root).as_posix(),
+                                     reportJsonPath=report_path_value, logDir=log_root_value),
+                          options=dict(allowCacheOverBudget=True, inContainer=True, uvVersionMatches=True),
+                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.7 (test)')),
+                          repository=dict(root='/repo', invocationRoot='/repo', commit='current-head',
+                                          finalCommit='current-head', dirty=True, dirtyEntryCount=1,
+                                          finalDirty=True, finalDirtyEntryCount=1, stable=True,
+                                          commitStable=True, lockfilesStable=True, rootIdentityStable=True,
+                                          gateStatesStable=True,
+                                          **{name: dict(ExitCode=0) for name in (
+                                              'rootProbe', 'commitProbe', 'dirtyProbe', 'finalCommitProbe', 'finalDirtyProbe')}),
+                          lockfiles=locks, finalLockfiles=locks,
+                          lockfileComparisons=[dict(Path=item['Path'], Stable=True) for item in locks],
+                          gates=[
+                              dict(Stage='workspace', Category='Software', Name='cargo-gate', Required=True,
+                                   Command='cargo check', Status='Pass', ExitCode=0, LogPath=str(cargo_log),
+                                   LogSha256=self.helpers['sha'](cargo_log), LogTruncated=False,
+                                    postRepository=dict(stable=True, commit='current-head', dirty=True,
+                                                         dirtyEntryCount=1, lockfiles=locks)),
+                              dict(Stage='workspace', Category='Software', Name='python-gate', Required=True,
+                                   Command='/opt/fsq-python/cpython-3.15.0b1-linux-x86_64-gnu/bin/python3.15 -B -m unittest',
+                                   Status='Fail', ExitCode=1, LogPath=str(python_log),
+                                   LogSha256=self.helpers['sha'](python_log), LogTruncated=False,
+                                    postRepository=dict(stable=True, commit='current-head', dirty=True,
+                                                         dirtyEntryCount=1, lockfiles=locks)),
+                              dict(Stage='hardware', Category='HardwareContract', Name='runtime-all-contracts',
+                                   Required=True, Command=['python', '-B', 'wrapper.py'], Status='NotRun',
+                                   ExitCode=None, LogPath=None, LogSha256=None, LogTruncated=False,
+                                   postRepository=None),
+                          ])
+            report_path.write_text(json.dumps(report), encoding='utf-8')
+            bound = {}
+            def bind(path, expected=None):
+                actual = self.helpers['sha'](path)
+                if expected is not None:
+                    self.assertEqual(actual, expected)
+                bound[str(path)] = actual
+                return actual
+
+            with patch.dict(self.helpers['quality_report_overlay'].__globals__,
+                            {'current_quality_plan': lambda stage, platform: dict(steps=planned_steps)}):
+                imported = self.helpers['quality_report_overlay'](report_path, baseline, bind)
+            self.assertTrue(imported['budgetWaived'])
+            self.assertEqual(imported['rows']['cargo-gate']['status'], 'Unverified')
+            self.assertEqual(imported['rows']['python-gate']['status'], 'Fail')
+            self.assertEqual(imported['rows']['runtime-all-contracts']['status'], 'NotRun')
+            self.assertEqual(imported['diagnostics'], [])
+            self.assertIn(str(report_path), bound)
+            self.assertIn(str(cargo_log), bound)
+            self.assertIn(str(python_log), bound)
+            mutations = ('added', 'missing', 'duplicate', 'stage', 'category', 'required', 'command', 'wrapper', 'reordered')
+            for mutation in mutations:
+                changed = copy.deepcopy(report)
+                if mutation == 'added':
+                    extra = copy.deepcopy(changed['gates'][0])
+                    extra['Name'] = 'not-in-current-plan'
+                    changed['gates'].append(extra)
+                elif mutation == 'missing':
+                    changed['gates'].pop(0)
+                elif mutation == 'duplicate':
+                    changed['gates'].append(copy.deepcopy(changed['gates'][0]))
+                elif mutation == 'stage':
+                    changed['gates'][0]['Stage'] = 'security'
+                elif mutation == 'category':
+                    changed['gates'][0]['Category'] = 'Security'
+                elif mutation == 'required':
+                    changed['gates'][0]['Required'] = False
+                elif mutation == 'command':
+                    changed['gates'][0]['Command'] = 'cargo check --changed'
+                elif mutation == 'wrapper':
+                    changed['gates'].pop()
+                else:
+                    changed['gates'].reverse()
+                report_path.write_text(json.dumps(changed), encoding='utf-8')
+                with self.subTest(mutation=mutation), patch.dict(
+                        self.helpers['quality_report_overlay'].__globals__,
+                        {'current_quality_plan': lambda stage, platform: dict(steps=planned_steps)}), \
+                        self.assertRaises(AssertionError):
+                    self.helpers['quality_report_overlay'](report_path, baseline, bind)
+                self.assertEqual(imported['rows']['python-gate']['status'], 'Fail')
+            report_path.write_text(json.dumps(report), encoding='utf-8')
+
+            snapshot_path = directory / 'snapshot.json'
+            snapshot = dict(head=baseline['head'], status='## test-branch\n', sources={})
+            snapshot_path.write_text(json.dumps(snapshot, indent=2), encoding='utf-8')
+            baseline.update(initialGitStatus=snapshot['status'], sourceSnapshot=dict(
+                path=snapshot_path.relative_to(root).as_posix(), sha256=self.helpers['sha'](snapshot_path)))
+            content_sha = hashlib.sha256(json.dumps(
+                snapshot, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+            clean_report = copy.deepcopy(report)
+            clean_report['options']['allowCacheOverBudget'] = False
+            clean_report['repository'].update(dirty=False, dirtyEntryCount=0, finalDirty=False,
+                finalDirtyEntryCount=0, cleanStateStable=True, sourceSnapshotStable=True,
+                sourceSnapshotContentSha256=content_sha, finalSourceSnapshotContentSha256=content_sha)
+            for row in clean_report['gates']:
+                if row['postRepository'] is not None:
+                    row['postRepository'].update(root='/repo', dirty=False, dirtyEntryCount=0)
+            report_path.write_text(json.dumps(clean_report), encoding='utf-8')
+            with patch.dict(self.helpers['quality_report_overlay'].__globals__,
+                            {'current_quality_plan': lambda stage, platform: dict(steps=planned_steps)}):
+                clean_import = self.helpers['quality_report_overlay'](report_path, baseline, bind)
+            self.assertEqual(clean_import['rows']['cargo-gate']['status'], 'Pass')
+            self.assertEqual(clean_import['rows']['python-gate']['status'], 'Fail')
+            for field in ('sourceSnapshotContentSha256', 'finalSourceSnapshotContentSha256',
+                          'sourceSnapshotStable', 'cleanStateStable'):
+                changed = copy.deepcopy(clean_report)
+                changed['repository'].pop(field)
+                report_path.write_text(json.dumps(changed), encoding='utf-8')
+                with self.subTest(missing=field), patch.dict(
+                        self.helpers['quality_report_overlay'].__globals__,
+                        {'current_quality_plan': lambda stage, platform: dict(steps=planned_steps)}):
+                    rejected = self.helpers['quality_report_overlay'](report_path, baseline, bind)
+                self.assertEqual(rejected['rows']['cargo-gate']['status'], 'Unverified')
+                self.assertEqual(rejected['rows']['python-gate']['status'], 'Fail')
+
+            snapshot['status'] = ' M user.rs\n'
+            snapshot_path.write_text(json.dumps(snapshot), encoding='utf-8')
+            baseline.update(initialGitStatus=snapshot['status'], sourceSnapshot=dict(
+                path=snapshot_path.relative_to(root).as_posix(), sha256=self.helpers['sha'](snapshot_path)))
+            content_sha = hashlib.sha256(json.dumps(
+                snapshot, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+            changed = copy.deepcopy(clean_report)
+            changed['repository'].update(dirty=True, dirtyEntryCount=1, finalDirty=True,
+                finalDirtyEntryCount=1, cleanStateStable=False, sourceSnapshotContentSha256=content_sha,
+                finalSourceSnapshotContentSha256=content_sha)
+            for row in changed['gates']:
+                if row['postRepository'] is not None:
+                    row['postRepository'].update(dirty=True, dirtyEntryCount=1)
+            report_path.write_text(json.dumps(changed), encoding='utf-8')
+            with patch.dict(self.helpers['quality_report_overlay'].__globals__,
+                            {'current_quality_plan': lambda stage, platform: dict(steps=planned_steps)}):
+                rejected = self.helpers['quality_report_overlay'](report_path, baseline, bind)
+            self.assertEqual(rejected['rows']['cargo-gate']['status'], 'Unverified')
+            self.assertEqual(rejected['rows']['python-gate']['status'], 'Fail')
+            changed['repository']['stable'] = False
+            report_path.write_text(json.dumps(changed), encoding='utf-8')
+            with patch.dict(self.helpers['quality_report_overlay'].__globals__,
+                            {'current_quality_plan': lambda stage, platform: dict(steps=planned_steps)}):
+                rejected = self.helpers['quality_report_overlay'](report_path, baseline, bind)
+            self.assertEqual(rejected['rows']['cargo-gate']['status'], 'Unverified')
+            self.assertEqual(rejected['rows']['python-gate']['status'], 'Fail')
+            shutil.rmtree(evidence_root, ignore_errors=True)
+            shutil.rmtree(log_root, ignore_errors=True)
+
+    def test_quality_report_overlay_rejects_partial_stage_or_command_drift(self):
+        root = self.helpers['ROOT']
+        with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
+            directory = Path(name)
+            run_id = '20261208-125452548-34b10cee7448488d8b839b8c21ec313c'
+            evidence_root = Path(tempfile.mkdtemp(dir=root / '.sisyphus/evidence'))
+            log_root = Path(tempfile.mkdtemp(dir=root / '.tmp/quality'))
+            run_log_root = log_root / run_id
+            run_log_root.mkdir()
+            report_path = evidence_root / 'quality-check.json'
+            log = run_log_root / 'gate.log'
+            log.write_text('ok\n', encoding='utf-8')
+            baseline = dict(head='head', initialGitStatus=' M user.rs\n', cargoLockSha256='cargo', guiLockSha256='gui', rows=[
+                dict(name='gate', stage='workspace', category='Software', required=True,
+                     registeredCommand=['cargo', 'check'])])
+            report = dict(schemaVersion=2, completed=True, stage='workspace', runId=
+                          '20261208-125452548-34b10cee7448488d8b839b8c21ec313c', status='UNVERIFIED',
+                          paths=dict(reportDir='/repo/' + evidence_root.relative_to(root).as_posix(),
+                                     reportJsonPath='/repo/' + report_path.relative_to(root).as_posix(),
+                                     logDir='/repo/' + log_root.relative_to(root).as_posix()),
+                          options=dict(allowCacheOverBudget=False, inContainer=True, uvVersionMatches=True),
+                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.7 (test)')),
+                          repository=dict(root='/repo', invocationRoot='/repo', commit='head', finalCommit='head',
+                                          dirty=True, dirtyEntryCount=1, finalDirty=True, finalDirtyEntryCount=1,
+                                          stable=True, commitStable=True, lockfilesStable=True,
+                                          rootIdentityStable=True, gateStatesStable=True,
+                                          **{name: dict(ExitCode=0) for name in (
+                                              'rootProbe', 'commitProbe', 'dirtyProbe', 'finalCommitProbe', 'finalDirtyProbe')}),
+                          lockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo'),
+                                    dict(Path='crates/claw-gui/package-lock.json', Status='Present', Sha256='gui')],
+                          finalLockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo'),
+                                          dict(Path='crates/claw-gui/package-lock.json', Status='Present', Sha256='gui')],
+                          lockfileComparisons=[dict(Path='Cargo.lock', Stable=True),
+                                               dict(Path='crates/claw-gui/package-lock.json', Stable=True)], gates=[dict(
+                              Stage='workspace', Category='Software', Name='gate', Required=True,
+                              Command='cargo check --changed', Status='Pass', ExitCode=0,
+                              LogPath=str(log), LogSha256=self.helpers['sha'](log), LogTruncated=False,
+                              postRepository=dict(stable=True, commit='head', dirty=True, dirtyEntryCount=1,
+                                                   lockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo'),
+                                                             dict(Path='crates/claw-gui/package-lock.json', Status='Present', Sha256='gui')]))])
+            report_path.write_text(json.dumps(report), encoding='utf-8')
+            with self.assertRaisesRegex(AssertionError, 'all-stage'):
+                self.helpers['quality_report_overlay'](report_path, baseline, lambda path, expected=None: self.helpers['sha'](path))
+            report['stage'] = 'all'
+            report_path.write_text(json.dumps(report), encoding='utf-8')
+            with self.assertRaises(AssertionError):
+                self.helpers['quality_report_overlay'](report_path, baseline, lambda path, expected=None: self.helpers['sha'](path))
+            shutil.rmtree(evidence_root, ignore_errors=True)
+            shutil.rmtree(log_root, ignore_errors=True)
+
+    def test_quality_report_overlay_rejects_dirty_or_container_provenance_drift(self):
+        root = self.helpers['ROOT']
+        with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
+            directory = Path(name)
+            baseline = dict(head='head', initialGitStatus=' M user.rs\n', cargoLockSha256='cargo',
+                            guiLockSha256='gui', rows=[])
+            report_path = directory / 'quality-check.json'
+            report = dict(schemaVersion=2, completed=True, stage='all',
+                          runId='20261208-125452548-34b10cee7448488d8b839b8c21ec313c', status='UNVERIFIED',
+                          paths=dict(reportDir='/repo/.sisyphus/evidence',
+                                     reportJsonPath='/repo/.sisyphus/evidence/quality-check.json',
+                                     logDir='/repo/.tmp/quality'),
+                          options=dict(allowCacheOverBudget=False, inContainer=True, uvVersionMatches=True),
+                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.7 (test)')),
+                          repository=dict(root='/repo', invocationRoot='/repo', commit='head', finalCommit='head',
+                                          dirty=True, dirtyEntryCount=1, finalDirty=True, finalDirtyEntryCount=1,
+                                          stable=True, commitStable=True, lockfilesStable=True,
+                                          rootIdentityStable=True, gateStatesStable=True,
+                                          **{name: dict(ExitCode=0) for name in (
+                                              'rootProbe', 'commitProbe', 'dirtyProbe', 'finalCommitProbe', 'finalDirtyProbe')}),
+                          lockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo'),
+                                    dict(Path='crates/claw-gui/package-lock.json', Status='Present', Sha256='gui')],
+                          finalLockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo'),
+                                          dict(Path='crates/claw-gui/package-lock.json', Status='Present', Sha256='gui')],
+                          lockfileComparisons=[dict(Path='Cargo.lock', Stable=True),
+                                               dict(Path='crates/claw-gui/package-lock.json', Stable=True)], gates=[])
+            report_path.write_text(json.dumps(report), encoding='utf-8')
+            report['repository']['dirtyEntryCount'] = 2
+            report_path.write_text(json.dumps(report), encoding='utf-8')
+            with self.assertRaises(AssertionError):
+                self.helpers['quality_report_overlay'](report_path, baseline, lambda path, expected=None: self.helpers['sha'](path))
+
+    def test_quality_command_matching_keeps_uv_pin_and_flags(self):
+        registered = ['uv', 'run', '--no-project', '--offline', '--no-python-downloads',
+                      '--managed-python', '--python', '3.15.0b1', 'python', '-B', '-m', 'unittest']
+        self.assertTrue(self.helpers['_quality_command_matches'](
+            ['/opt/fsq-python/cpython-3.15.0b1-linux-x86_64-gnu/bin/python3.15', '-B', '-m', 'unittest'],
+            registered))
+        self.assertFalse(self.helpers['_quality_command_matches'](
+            ['uv', 'run', '--no-project', '--offline', '--no-python-downloads', '--managed-python',
+             '--python', '3.15.1', 'python', '-B', '-m', 'unittest'], registered))
+        self.assertFalse(self.helpers['_quality_command_matches'](
+            ['uv', 'run', '--no-project', '--offline', '--no-python-downloads', '--managed-python',
+             '--python', '3.15.0b1', '--with', 'evil', 'python', '-B', '-m', 'unittest'], registered))
+
+    def test_quality_command_matching_rejects_fake_interpreters_and_empty_commands(self):
+        match = self.helpers['_quality_command_matches']
+        registered = ['uv', 'run', '--no-project', '--offline', '--no-python-downloads',
+                      '--managed-python', '--python', '3.15.0b1', 'python', '-B', '-m', 'unittest']
+        for executable in ('python-malicious', 'python-custom', 'python3.15evil'):
+            with self.subTest(executable=executable):
+                self.assertFalse(match([executable, '-B', '-m', 'unittest'], registered))
+                changed = list(registered)
+                changed[changed.index('--python') + 1] = executable
+                self.assertFalse(match(changed, registered))
+        self.assertFalse(match(['python', 'python3.15-argument'], ['python', 'python3.14-argument']))
+        for value in ([], '', '   '):
+            with self.subTest(empty=value), self.assertRaises(AssertionError):
+                match(value, registered)
+
+    def test_quality_report_overlay_rejects_duplicate_locks_and_extra_gates(self):
+        root = self.helpers['ROOT']
+        with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
+            directory = Path(name)
+            report_path = directory / 'quality-check.json'
+            baseline = dict(head='head', initialGitStatus='', cargoLockSha256='cargo',
+                            guiLockSha256='gui', rows=[])
+            report = dict(schemaVersion=2, completed=True, stage='all',
+                          runId='20261208-125452548-34b10cee7448488d8b839b8c21ec313c', status='UNVERIFIED',
+                          paths=dict(reportDir='/repo/.sisyphus/evidence',
+                                     reportJsonPath='/repo/.sisyphus/evidence/quality-check.json',
+                                     logDir='/repo/.tmp/quality'),
+                          options=dict(allowCacheOverBudget=False, inContainer=True, uvVersionMatches=True),
+                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.7 (test)')),
+                          repository=dict(root='/repo', invocationRoot='/repo', commit='head', finalCommit='head',
+                                          dirty=False, dirtyEntryCount=0, finalDirty=False, finalDirtyEntryCount=0,
+                                          stable=True, commitStable=True, lockfilesStable=True,
+                                          rootIdentityStable=True, gateStatesStable=True,
+                                          **{probe: dict(ExitCode=0) for probe in (
+                                              'rootProbe', 'commitProbe', 'dirtyProbe', 'finalCommitProbe', 'finalDirtyProbe')}),
+                          lockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo'),
+                                    dict(Path='Cargo.lock', Status='Present', Sha256='cargo')],
+                          finalLockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo'),
+                                          dict(Path='crates/claw-gui/package-lock.json', Status='Present', Sha256='gui')],
+                          lockfileComparisons=[dict(Path='Cargo.lock', Stable=True),
+                                               dict(Path='crates/claw-gui/package-lock.json', Stable=True)], gates=[])
+            report_path.write_text(json.dumps(report), encoding='utf-8')
+            with self.assertRaises(AssertionError):
+                self.helpers['quality_report_overlay'](report_path, baseline, lambda path, expected=None: self.helpers['sha'](path))
+            report['lockfiles'] = report['finalLockfiles']
+            report['gates'] = [dict(Name='unexpected', Stage='workspace', Category='Software', Required=False,
+                                    Command=['cargo', 'check'], Status='NotRun')]
+            report_path.write_text(json.dumps(report), encoding='utf-8')
+            with self.assertRaises(AssertionError):
+                self.helpers['quality_report_overlay'](report_path, baseline, lambda path, expected=None: self.helpers['sha'](path))
+            report['repository']['dirtyEntryCount'] = 1
+            report['options']['inContainer'] = False
+            report_path.write_text(json.dumps(report), encoding='utf-8')
+            with self.assertRaises(AssertionError):
+                self.helpers['quality_report_overlay'](report_path, baseline, lambda path, expected=None: self.helpers['sha'](path))
 
     @staticmethod
     def source_bindings():
@@ -353,6 +713,19 @@ class RequiredProgressTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.helpers['named_batch'](report, 'named-contract', before)
 
+    def test_named_waiver_proof_keeps_incomplete_unverified_and_detects_failure(self):
+        report, before = self.named_report()
+        report['fullGroupCompleted'] = True
+        report['results'][0]['Result'].update(LogPath='named.log', LogSha256='log-sha')
+        incomplete = copy.deepcopy(report)
+        incomplete['results'][0]['Result']['Sections'][0]['ExecutedTests'] = 0
+        self.assertIsNone(self.helpers['named_batch'](incomplete, 'named-contract', before,
+            require_completed=True, allow_incomplete=True))
+        failed = copy.deepcopy(report)
+        failed['results'][0]['Result'].update(Passed=False, ExitCode=101)
+        self.assertIs(self.helpers['named_batch'](failed, 'named-contract', before,
+            require_completed=True, allow_incomplete=True), failed['results'][0])
+
     def test_named_report_rejects_wrong_head_or_lock_binding(self):
         for field in ('head', 'locks'):
             with self.subTest(field=field):
@@ -363,38 +736,84 @@ class RequiredProgressTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self.helpers['named_batch'](report, 'named-contract', before)
 
+    def test_named_python_command_requires_exact_registered_launcher_and_pin(self):
+        name = 'named-contract'
+        command = ['uv', 'run', '--no-project', '--offline', '--no-python-downloads', '--managed-python',
+                   '--python', self.helpers['local_python_version'](), 'python', '-B',
+                   'scripts/quality-native-gates.py', '--gate', 'runtime-contract', '--name', name]
+        match = self.helpers['named_wrapper_command']
+        self.assertTrue(match(command, name, new_baseline=True))
+        self.assertFalse(match(command, name, new_baseline=False))
+        historical = ['pwsh', '-NoProfile', '-File', 'scripts/check-test-execution.ps1', '-Name', name]
+        self.assertTrue(match(historical, name, new_baseline=False))
+        self.assertFalse(match(historical, name, new_baseline=True))
+        for index in range(len(command)):
+            changed = command[:index] + ['changed'] + command[index + 1:]
+            with self.subTest(index=index):
+                self.assertFalse(match(changed, name, new_baseline=True))
+                self.assertFalse(match(command[:index] + command[index + 1:], name, new_baseline=True))
+        self.assertFalse(match(command + ['--skip-validation'], name, new_baseline=True))
+
+    def test_named_python_report_requires_terminal_completion(self):
+        report, before = self.named_report()
+        for value in (False, None):
+            with self.subTest(value=value):
+                report['fullGroupCompleted'] = value
+                with self.assertRaisesRegex(AssertionError, 'did not complete'):
+                    self.helpers['named_batch'](report, 'named-contract', before, require_completed=True)
+        report['fullGroupCompleted'] = True
+        self.helpers['named_batch'](report, 'named-contract', before, require_completed=True)
+
     @staticmethod
     def cargo_proof():
         command = ['cargo', 'test', '--locked', '--features', 'minimal']
         proof = dict(schemaVersion=1, name='test-minimal-profile', command=command,
-                     parser='scripts/quality-contracts.psm1:Update-TestExecutionEvidence',
-                     parserSha256='parser-sha', outerResultSha256='outer-sha',
+                     parser='scripts/quality-test-evidence.py:test_execution_evidence',
+                     parserSha256='parser-sha', helperSha256='helper-sha', outerResultSha256='outer-sha',
                      stdoutSha256='stdout-sha', stderrSha256='stderr-sha',
                      passed=True, runningTests=107, executedTests=107, completeParentSummaries=9)
-        before = {'sources': {'scripts/quality-contracts.psm1': 'parser-sha'}}
+        before = {'sources': {'scripts/quality-test-evidence.py': 'parser-sha',
+                              'scripts/mainline-test-evidence.py': 'helper-sha'}}
         receipt = dict(stdoutSha256='stdout-sha', stderrSha256='stderr-sha')
         return proof, 'test-minimal-profile', command, before, receipt, 'outer-sha'
 
     def test_direct_cargo_proof_accepts_exact_parser_input_result_and_logs(self):
         values = self.cargo_proof()
+        values[0]['parser'] = 'scripts/quality-test-evidence.py:test_execution_evidence'
+        values[0]['parserSha256'] = 'parser-sha'
+        values[0]['helperSha256'] = 'helper-sha'
+        values[3]['sources']['scripts/quality-test-evidence.py'] = 'parser-sha'
+        values[3]['sources']['scripts/mainline-test-evidence.py'] = 'helper-sha'
         self.assertIs(self.helpers['direct_cargo_proof'](*values), values[0])
 
     def test_direct_cargo_proof_rejects_wrong_registration_or_parser(self):
+        original = self.cargo_proof()
+        original[0]['parser'] = 'scripts/quality-test-evidence.py:test_execution_evidence'
+        original[0]['parserSha256'] = 'parser-sha'
+        original[0]['helperSha256'] = 'helper-sha'
+        original[3]['sources']['scripts/quality-test-evidence.py'] = 'parser-sha'
+        original[3]['sources']['scripts/mainline-test-evidence.py'] = 'helper-sha'
         for field, value in (('schemaVersion', 2), ('name', 'other-profile'),
                              ('command', ['cargo', 'test', '--different']),
                              ('parser', 'other-parser'), ('parserSha256', 'other-source')):
             with self.subTest(field=field):
-                values = self.cargo_proof(); values[0][field] = value
+                values = copy.deepcopy(original); values[0][field] = value
                 with self.assertRaises(AssertionError):
                     self.helpers['direct_cargo_proof'](*values)
-        values = self.cargo_proof(); values[2][1] = 'check'
+        values = copy.deepcopy(original); values[2][1] = 'check'
         with self.assertRaises(AssertionError):
             self.helpers['direct_cargo_proof'](*values)
 
     def test_direct_cargo_proof_rejects_unbound_outer_or_streams(self):
         for field in ('outerResultSha256', 'stdoutSha256', 'stderrSha256'):
             with self.subTest(field=field):
-                values = self.cargo_proof(); values[0][field] = 'another-run'
+                values = copy.deepcopy(self.cargo_proof())
+                values[0]['parser'] = 'scripts/quality-test-evidence.py:test_execution_evidence'
+                values[0]['parserSha256'] = 'parser-sha'
+                values[0]['helperSha256'] = 'helper-sha'
+                values[3]['sources']['scripts/quality-test-evidence.py'] = 'parser-sha'
+                values[3]['sources']['scripts/mainline-test-evidence.py'] = 'helper-sha'
+                values[0][field] = 'another-run'
                 with self.assertRaises(AssertionError):
                     self.helpers['direct_cargo_proof'](*values)
 
@@ -402,16 +821,43 @@ class RequiredProgressTests(unittest.TestCase):
         for field, value in (('passed', False), ('runningTests', 0), ('executedTests', 0),
                              ('completeParentSummaries', 0)):
             with self.subTest(field=field):
-                values = self.cargo_proof(); values[0][field] = value
+                values = copy.deepcopy(self.cargo_proof())
+                values[0]['parser'] = 'scripts/quality-test-evidence.py:test_execution_evidence'
+                values[0]['parserSha256'] = 'parser-sha'
+                values[0]['helperSha256'] = 'helper-sha'
+                values[3]['sources']['scripts/quality-test-evidence.py'] = 'parser-sha'
+                values[3]['sources']['scripts/mainline-test-evidence.py'] = 'helper-sha'
+                values[0][field] = value
                 with self.assertRaises(AssertionError):
                     self.helpers['direct_cargo_proof'](*values)
 
+    def test_direct_cargo_waiver_proof_keeps_incomplete_unverified_and_detects_failure(self):
+        values = self.cargo_proof()
+        values[0]['parser'] = 'scripts/quality-test-evidence.py:test_execution_evidence'
+        values[0]['parserSha256'] = 'parser-sha'
+        values[0]['helperSha256'] = 'helper-sha'
+        values[3]['sources']['scripts/quality-test-evidence.py'] = 'parser-sha'
+        values[3]['sources']['scripts/mainline-test-evidence.py'] = 'helper-sha'
+        proof = copy.deepcopy(values[0])
+        proof.update(passed=False, runningTests=4, executedTests=4, completeParentSummaries=1)
+        self.assertIs(self.helpers['direct_cargo_proof'](proof, values[1], values[2], values[3],
+            values[4], values[5], allow_incomplete=True), proof)
+        incomplete = copy.deepcopy(proof)
+        incomplete['completeParentSummaries'] = 0
+        self.assertIsNone(self.helpers['direct_cargo_proof'](incomplete, values[1], values[2], values[3],
+            values[4], values[5], allow_incomplete=True))
+
     def test_workspace_failed_direct_proof_is_descriptive_and_cannot_be_pass(self):
         values = self.cargo_proof()
+        values[0]['parser'] = 'scripts/quality-test-evidence.py:test_execution_evidence'
+        values[0]['parserSha256'] = 'parser-sha'
+        values[3]['sources']['scripts/quality-test-evidence.py'] = 'parser-sha'
+        values[0]['helperSha256'] = 'helper-sha'
+        values[3]['sources']['scripts/mainline-test-evidence.py'] = 'helper-sha'
+        values[3]['sources']['scripts/mainline-test-evidence.py'] = 'helper-sha'
         proof, _, command, _, receipt, _ = values
         proof.update(name='test-workspace', passed=False, runningTests=0, executedTests=0,
                      completeParentSummaries=0, helperSha256='helper-sha', captureMode='merged-at-process')
-        values[3]['sources']['scripts/mainline-test-evidence.ps1'] = 'helper-sha'
         receipt.update(result='Fail', exitCode=101)
         values = (proof, 'test-workspace', command, values[3], receipt, values[5],
                   dict(captureMode='merged-at-process'))
@@ -424,9 +870,14 @@ class RequiredProgressTests(unittest.TestCase):
         for changed in ('helper', 'proof-capture', 'contract-capture', 'missing-contract'):
             with self.subTest(changed=changed):
                 values = list(self.cargo_proof())
+                values[0]['parser'] = 'scripts/quality-test-evidence.py:test_execution_evidence'
+                values[0]['parserSha256'] = 'parser-sha'
+                values[0]['helperSha256'] = 'helper-sha'
+                values[3]['sources']['scripts/quality-test-evidence.py'] = 'parser-sha'
+                values[3]['sources']['scripts/mainline-test-evidence.py'] = 'helper-sha'
+                values[3]['sources']['scripts/mainline-test-evidence.py'] = 'helper-sha'
                 values[0].update(name='test-workspace', helperSha256='helper-sha', captureMode='merged-at-process')
                 values[1] = 'test-workspace'
-                values[3]['sources']['scripts/mainline-test-evidence.ps1'] = 'helper-sha'
                 values[4].update(result='Pass', exitCode=0)
                 values.append(dict(captureMode='merged-at-process'))
                 self.helpers['direct_cargo_proof'](*values)
@@ -472,6 +923,11 @@ class RequiredProgressTests(unittest.TestCase):
             row['section'] = None
         self.assertEqual(self.helpers['workspace_attributions'](*values[:-1], 'Fail'),
                          {'whole-contract': 'Fail', 'filtered-contract': 'Fail'})
+
+    def test_workspace_budget_waiver_propagates_unverified_to_attributed_rows(self):
+        values = self.workspace_proof()
+        self.assertEqual(self.helpers['workspace_attributions'](*values[:-1], 'Unverified'),
+                         {'whole-contract': 'Unverified', 'filtered-contract': 'Unverified'})
 
     def test_new_workspace_failure_or_missing_proof_invalidates_previous_reference_pass(self):
         for source_state, expected in (('Fail', 'Fail'), ('Pass', 'NotRun')):
@@ -683,6 +1139,104 @@ class RequiredProgressTests(unittest.TestCase):
                 before = output.stat().st_mtime_ns
                 self.helpers['main'](argv)
                 self.assertEqual(output.stat().st_mtime_ns, before)
+
+    def test_quality_report_cli_is_forwarded_only_when_explicit(self):
+        root = self.helpers['ROOT']
+        with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
+            directory = Path(name)
+            output = directory / 'required-progress.json'
+            report = directory / 'quality-report.json'
+            report.write_text('{}', encoding='utf-8')
+            captured = []
+            result = dict(counts=dict(requiredRows=dict(Pass=0, Fail=0, NotRun=79)),
+                          sourceUpdatedUtc=None)
+            def collect(args):
+                captured.append(args)
+                return result
+            base = ['--evidence-dir', str(root / '.sisyphus/evidence'),
+                    '--baseline', str(root / 'required-coverage.json'),
+                    '--baseline-sha256', self.helpers['main'].__globals__['FROZEN_BASE_SHA'],
+                    '--output', str(output)]
+            with patch.dict(self.helpers['main'].__globals__, {'collect_progress': collect}):
+                self.helpers['main'](base)
+                self.helpers['main'](base + ['--quality-report', str(report)])
+            self.assertIsNone(captured[0].quality_report)
+            self.assertEqual(captured[1].quality_report, report.resolve())
+
+    def test_collect_progress_quality_report_overlays_exact_gate_and_keeps_wrapper_unrun(self):
+        root = self.helpers['ROOT']
+        with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
+            directory = Path(name)
+            seed_path, source, refs, history, snapshot, compatibility = self.baseline_inputs(directory)
+            with patch.dict(self.helpers['create_baseline'].__globals__,
+                            {'FROZEN_BASE_SHA': self.helpers['sha'](seed_path),
+                             'source_snapshot_matches': lambda value: None,
+                             'registry_compatibility': lambda value: (compatibility, [])}):
+                baseline = self.helpers['create_baseline'](seed_path, source, refs, history)
+            baseline_path = directory / 'baseline.json'
+            baseline_path.write_text(json.dumps(baseline), encoding='utf-8')
+            baseline_sha = self.helpers['sha'](baseline_path)
+            target = next(row for row in baseline['rows'] if row['name'] == 'check-workspace')
+            evidence_root = Path(tempfile.mkdtemp(dir=root / '.sisyphus/evidence'))
+            log_root = Path(tempfile.mkdtemp(dir=root / '.tmp/quality'))
+            run_id = '20261208-125452548-34b10cee7448488d8b839b8c21ec313c'
+            run_log_root = log_root / run_id
+            run_log_root.mkdir()
+            log = run_log_root / 'quality.log'
+            log.write_text('cargo check passed\n', encoding='utf-8')
+            report_path = evidence_root / 'quality-check.json'
+            locks = [dict(Path='Cargo.lock', Status='Present', Sha256=baseline['cargoLockSha256']),
+                     dict(Path='crates/claw-gui/package-lock.json', Status='Present',
+                          Sha256=baseline['guiLockSha256'])]
+            gates = []
+            for row in self.helpers['current_quality_plan']('all', 'linux')['steps']:
+                gate = dict(Stage=row['Stage'], Category=row['Category'], Name=row['Name'],
+                            Required=row['Required'], Command=list(row['Command']),
+                            Status='NotRun', ExitCode=None, LogPath=None, LogSha256=None,
+                            LogTruncated=False, postRepository=None)
+                if row['Name'] == target['name']:
+                    gate.update(Command='cargo check --locked --workspace --all-targets', Status='Pass', ExitCode=0,
+                                LogPath='/repo/' + log.relative_to(root).as_posix(),
+                                LogSha256=self.helpers['sha'](log),
+                                postRepository=dict(stable=True, commit=baseline['head'], dirty=True,
+                                                     dirtyEntryCount=1, lockfiles=locks))
+                gates.append(gate)
+            report = dict(schemaVersion=2, completed=True, stage='all',
+                          runId=run_id, status='UNVERIFIED',
+                          paths=dict(reportDir='/repo/' + evidence_root.relative_to(root).as_posix(),
+                                     reportJsonPath='/repo/' + report_path.relative_to(root).as_posix(),
+                                     logDir='/repo/' + log_root.relative_to(root).as_posix()),
+                          options=dict(allowCacheOverBudget=False, inContainer=True, uvVersionMatches=True),
+                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.7 (test)')),
+                          repository=dict(root='/repo', invocationRoot='/repo', commit=baseline['head'],
+                                          finalCommit=baseline['head'], dirty=True, dirtyEntryCount=1,
+                                          finalDirty=True, finalDirtyEntryCount=1, stable=True,
+                                          commitStable=True, lockfilesStable=True, rootIdentityStable=True,
+                                          gateStatesStable=True,
+                                          sourceSnapshotSha256=self.helpers['sha'](source),
+                                          **{name: dict(ExitCode=0) for name in (
+                                              'rootProbe', 'commitProbe', 'dirtyProbe', 'finalCommitProbe', 'finalDirtyProbe')}),
+                          lockfiles=locks, finalLockfiles=locks,
+                          lockfileComparisons=[dict(Path=item['Path'], Stable=True) for item in locks],
+                          gates=gates)
+            report_path.write_text(json.dumps(report), encoding='utf-8')
+            args = argparse.Namespace(evidence_dir=directory, baseline=baseline_path,
+                baseline_sha256=baseline_sha, runtime_report=None, runtime_batch_dir=None, run_binding=None,
+                quality_report=report_path)
+            with patch.dict(self.helpers['collect_progress'].__globals__,
+                            {'validate_new_baseline': lambda value, bind: snapshot}), \
+                    patch.object(self.helpers['subprocess'], 'check_output', return_value='current-head\n'):
+                result = self.helpers['collect_progress'](args)
+            observed = next(row for row in result['rows'] if row['name'] == target['name'])
+            wrapper = next(row for row in result['rows'] if row['name'] == 'runtime-all-contracts')
+            self.assertEqual(observed['status'], 'Unverified')
+            self.assertFalse(observed['execution']['sourceStable'])
+            self.assertFalse(observed['fullGateExecution'])
+            self.assertEqual(observed['certification'], 'UNVERIFIED')
+            self.assertEqual(wrapper['status'], 'NotRun')
+            self.assertEqual(result['qualityReport']['runId'], report['runId'])
+            shutil.rmtree(evidence_root, ignore_errors=True)
+            shutil.rmtree(log_root, ignore_errors=True)
 
     def baseline_inputs(self, root):
         def write(name, value):
@@ -928,62 +1482,253 @@ class RequiredProgressTests(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         self.helpers['compare_runtime_metadata'](historical, current)
 
-    def test_powershell_json_uses_strict_utf8_and_preserves_process_failures(self):
-        payload = {'value': '\u4e2d\u6587 \u2713'}
-        result = type('Result', (), {'stdout': json.dumps(payload, ensure_ascii=False)})()
-        with patch.object(self.helpers['subprocess'], 'run', return_value=result) as invoke:
-            self.assertEqual(self.helpers['powershell_json']('script', payload), payload)
-        options = invoke.call_args.kwargs
-        self.assertEqual(options['input'], json.dumps(payload, ensure_ascii=False))
-        self.assertEqual(options['encoding'], 'utf-8')
-        self.assertNotIn('errors', options)
-        self.assertTrue(options['check'])
-        script = invoke.call_args.args[0][-1]
-        self.assertIn('[Console]::InputEncoding=$utf8', script)
-        self.assertIn('[Console]::OutputEncoding=$utf8', script)
-        self.assertIn('$OutputEncoding=$utf8', script)
-        error = self.helpers['subprocess'].CalledProcessError(1, ['pwsh'], stderr='failure')
-        with patch.object(self.helpers['subprocess'], 'run', side_effect=error):
-            with self.assertRaises(self.helpers['subprocess'].CalledProcessError):
-                self.helpers['powershell_json']('script')
-
-    @unittest.skipUnless(shutil.which('pwsh'), 'PowerShell JSON boundary requires pwsh')
-    def test_powershell_json_roundtrips_non_ascii_through_real_pipes(self):
-        payload = {'value': '\u4e2d\u6587 \u2713'}
-        self.assertEqual(self.helpers['powershell_json'](
-            '[Console]::In.ReadToEnd() | ConvertFrom-Json | ConvertTo-Json -Compress', payload), payload)
-
-    def test_registry_compatibility_ast_selects_only_metadata_and_binds_manifest(self):
-        module = b'historical module'
-        quality = b'historical quality'
+    def test_registry_compatibility_uses_hash_bound_git_inputs_without_legacy_execution(self):
+        module, quality = b'historical module', b'historical quality'
+        catalog = json.dumps(dict(stages={'all': {}}, steps=[])).encode('utf-8')
         seed = dict(head='seed-head', registryExtraction=dict(sourceSha256={
             'scripts/quality-check.ps1': hashlib.sha256(quality).hexdigest(),
             'scripts/quality-contracts.psm1': hashlib.sha256(module).hexdigest()}))
-        metadata = self.runtime_metadata()
-        quality_metadata = self.quality_metadata()
-        result = type('Result', (), {'stdout': json.dumps(dict(functions={'proof': 'sha'},
-            historical=metadata, current=metadata, quality=quality_metadata))})()
-        with patch.dict(self.helpers['registry_compatibility'].__globals__, {'sha': lambda path: 'quality-sha',
-                'current_quality_plan': lambda stage, platform: quality_metadata[platform][stage]}), \
-                patch.object(self.helpers['subprocess'], 'check_output', side_effect=[quality, module]), \
-                patch.object(self.helpers['subprocess'], 'run', return_value=result) as invoke:
+        runtime, plans = self.runtime_metadata(), self.quality_metadata()
+        namespace = self.helpers['registry_compatibility'].__globals__
+        hashes = self.helpers['metadata_sha']
+        with patch.dict(namespace, {'sha': lambda path: 'quality-sha',
+                'FROZEN_CATALOG_SHA': hashlib.sha256(catalog).hexdigest(),
+                'FROZEN_QUALITY_METADATA_SHA': hashes(plans), 'FROZEN_RUNTIME_METADATA_SHA': hashes(runtime),
+                'current_quality_plan': lambda stage, platform: plans[platform][stage],
+                'python_runtime_metadata': lambda **options: runtime,
+                'migrated_quality_metadata': lambda plans, catalog: plans}), \
+                patch.object(self.helpers['subprocess'], 'check_output', side_effect=[quality, module, catalog]) as invoke, \
+                patch.object(self.helpers['subprocess'], 'run', side_effect=AssertionError('legacy code started')):
             proof, groups = self.helpers['registry_compatibility'](seed)
         self.assertEqual(proof['runtimeManifestSha256'], 'quality-sha')
         self.assertEqual(proof['catalogSha256'], 'quality-sha')
         self.assertEqual(proof['plannerSha256'], 'quality-sha')
         self.assertEqual(proof['seedQualitySha256'], hashlib.sha256(quality).hexdigest())
-        self.assertEqual(len(proof['metadataSha256']), 64)
-        self.assertEqual(len(proof['qualityMetadataSha256']), 64)
+        self.assertEqual(proof['metadataSha256'], hashes(runtime))
+        self.assertEqual(proof['frozenRuntimeMetadataSha256'], hashes(runtime))
+        self.assertEqual(proof['qualityMetadataSha256'], hashes(plans))
         self.assertEqual(groups[0], dict(Group='execution', Commands=[dict(
-            Command=metadata['nonWindows'][0]['Commands'][0]['Command'], Contracts=['contract'])]))
-        script = invoke.call_args.args[0][-1]
-        self.assertIn('FunctionDefinitionAst', script)
-        self.assertIn('$nodes.Count -ne 1', script)
-        self.assertNotIn('$functions[$name] -cne $text', script)
-        self.assertIn("@('windows','nonWindows')", script)
-        self.assertIn('Get-RuntimeContractDefinitions', script)
-        self.assertIn('Get-RuntimeContractBatches', script)
-        self.assertNotIn('Invoke-ContractTest', script)
+            Command=runtime['nonWindows'][0]['Commands'][0]['Command'], Contracts=['contract'])]))
+        self.assertEqual(len(invoke.call_args_list), 3)
+        self.assertTrue(all(call.args[0][:2] == ['git', 'show'] for call in invoke.call_args_list))
+
+    def test_declared_command_migrations_reject_argv_drift(self):
+        old = ['pwsh', '-NoProfile', '-File', 'scripts/check-governance.ps1', '-StrictGitState']
+        catalog = dict(steps=[dict(name='governance-contract', command=old)])
+        plans = self.quality_metadata()
+        for platform in plans:
+            plans[platform]['all']['steps'][0].update(Name='governance-contract', Command=[sys.executable,
+                '-B', 'scripts/quality-native-gates.py', '--gate', 'governance-contract', '--strict-git-state'])
+        restored = self.helpers['migrated_quality_metadata'](plans, catalog)
+        self.assertEqual(restored['linux']['all']['steps'][0]['Command'], old)
+        self.assertNotEqual(plans, restored)
+        for change in ('missing-strict', 'extra-flag', 'other-interpreter'):
+            changed = copy.deepcopy(plans)
+            command = changed['linux']['all']['steps'][0]['Command']
+            if change == 'missing-strict': command.pop()
+            elif change == 'extra-flag': command.append('--skip-validation')
+            else: command[0] = '/unregistered/python'
+            with self.subTest(change=change), self.assertRaisesRegex(AssertionError, 'undeclared quality command'):
+                self.helpers['migrated_quality_metadata'](changed, catalog)
+
+    def test_inventory_migration_preserves_frozen_arguments_and_rejects_drift(self):
+        old = ['pwsh', '-NoProfile', '-File', 'scripts/check-workspace-inventory.ps1']
+        old_flags = ['-StrictGitState', '-ListUntrackedFiles', '-MaxUntrackedFiles', '25']
+        catalog = dict(steps=[dict(name='workspace-inventory', command=old, variant='strictInventory')])
+        plans = self.quality_metadata()
+        for platform in plans:
+            plans[platform]['all']['steps'][0].update(Name='workspace-inventory', Command=[sys.executable,
+                '-B', 'scripts/quality-native-gates.py', '--gate', 'workspace-inventory',
+                '--strict-git-state', '--list-untracked-files', '--max-untracked-files', '25'])
+        original = copy.deepcopy(plans)
+        restored = self.helpers['migrated_quality_metadata'](plans, catalog)
+        self.assertEqual(plans, original)
+        for platform in plans:
+            self.assertEqual(restored[platform]['all']['steps'][0]['Command'], old + old_flags)
+        for change in ('missing-strict', 'extra-flag', 'changed-limit', 'legacy-flags'):
+            changed = copy.deepcopy(plans)
+            command = changed['linux']['all']['steps'][0]['Command']
+            if change == 'missing-strict': command.remove('--strict-git-state')
+            elif change == 'extra-flag': command.append('--skip-validation')
+            elif change == 'changed-limit': command[-1] = '26'
+            else: command[-4:] = old_flags
+            with self.subTest(change=change), self.assertRaisesRegex(AssertionError, 'undeclared quality command'):
+                self.helpers['migrated_quality_metadata'](changed, catalog)
+
+    def test_current_registration_preserves_frozen_inventory_with_python_commands(self):
+        seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
+        original = copy.deepcopy(seed)
+        rows = self.helpers['registered_fields'](seed)
+        self.assertEqual(seed, original)
+        self.assertEqual(len(rows), 80)
+        self.assertEqual(sum(row['required'] for row in rows), 79)
+        self.assertEqual([row['name'] for row in rows], [row['name'] for row in seed['rows']])
+        steps = {step['Name']: step for step in self.helpers['current_quality_plan']()['steps']}
+        prefix = ['uv', 'run', '--no-project', '--offline', '--no-python-downloads', '--managed-python',
+                  '--python', self.helpers['local_python_version'](), 'python']
+        for row in rows:
+            command = row['registeredCommand']
+            self.assertFalse(any(item.lower().endswith('.ps1') or item.lower() in ('pwsh', 'powershell') for item in command))
+            self.assertNotIn(sys.executable, command)
+            planned = steps[row['name']]['Command']
+            if planned[0] == sys.executable:
+                self.assertEqual(prefix + planned[1:], command, row['name'])
+            else:
+                self.assertEqual(planned, command, row['name'])
+
+    def test_registration_and_plan_share_the_coordinator_python_pin(self):
+        pin = runpy.run_path(str(self.helpers['ROOT'] / 'scripts/quality-check.py'),
+                            run_name='quality_pin_fixture')['LOCAL_PYTHON_VERSION']
+        self.assertEqual(pin, self.helpers['local_python_version']())
+        seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
+        with patch.dict(self.helpers['registered_fields'].__globals__, {'local_python_version': lambda: '3.15.0b2'}):
+            plan = self.helpers['current_quality_plan']()
+            embodied = next(step for step in plan['steps'] if step['Name'] == 'python-embodied-test')['Command']
+            self.assertEqual(embodied[embodied.index('--python') + 1], '3.15.0b2')
+            rows = self.helpers['registered_fields'](seed)
+        native = next(row for row in rows if row['name'] == 'runtime-all-contracts')['registeredCommand']
+        self.assertEqual(native[native.index('--python') + 1], '3.15.0b2')
+        self.assertIn('--managed-python', native)
+        self.assertEqual(native[-4:], ['-B', 'scripts/quality-native-gates.py', '--gate', 'runtime-all-contracts'])
+
+    def test_mainline_execution_keeps_the_registered_pinned_python_command(self):
+        seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
+        command = next(row for row in self.helpers['registered_fields'](seed)
+                       if row['name'] == 'runtime-all-contracts')['registeredCommand']
+        root = self.helpers['ROOT']
+        plan = dict(minimal=dict(argv=['docker', 'run', '--rm', '--name', 'previous', self.runner['IMAGE'],
+                                      'python', '-B', '/repo/scripts/verification-cache.py', 'run', '--', 'cargo', 'check']))
+        actual = self.runner['execution_argv'](root, root / '.tmp', 'pin-fixture', plan,
+            dict(command=command), 'owner', new_baseline=True)
+        self.assertEqual(actual[actual.index('--') + 1:], command)
+
+    def test_frozen_registration_rejects_semantic_drift(self):
+        seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
+        proof, groups = self.helpers['registry_compatibility'](seed)
+        self.assertEqual(proof['frozenRuntimeMetadataSha256'], self.helpers['FROZEN_RUNTIME_METADATA_SHA'])
+        self.assertEqual(proof['metadataSha256'], self.helpers['metadata_sha'](
+            self.helpers['compare_runtime_metadata'](self.helpers['python_runtime_metadata'](),
+                                                     self.helpers['python_runtime_metadata']())))
+        self.assertEqual(len(groups), 5)
+        namespace = self.helpers['registry_compatibility'].__globals__
+        for key, message in (('FROZEN_QUALITY_METADATA_SHA', 'quality metadata differs'),
+                             ('FROZEN_RUNTIME_METADATA_SHA', 'runtime metadata differs')):
+            with self.subTest(key=key), patch.dict(namespace, {key: 'changed'}):
+                with self.assertRaisesRegex(AssertionError, message):
+                    self.helpers['registry_compatibility'](seed)
+
+    def test_registration_distinguishes_frozen_batch_projection_from_exact_libraries(self):
+        frozen = self.helpers['python_runtime_metadata'](exact_libraries=False)
+        actual = self.helpers['python_runtime_metadata'](exact_libraries=True)
+        normalize = self.helpers['compare_runtime_metadata']
+        self.assertEqual(self.helpers['metadata_sha'](normalize(frozen, frozen)),
+                         self.helpers['FROZEN_RUNTIME_METADATA_SHA'])
+        self.assertNotEqual(self.helpers['metadata_sha'](normalize(actual, actual)),
+                            self.helpers['FROZEN_RUNTIME_METADATA_SHA'])
+        for platform in frozen:
+            for historical, current in zip(frozen[platform], actual[platform], strict=True):
+                self.assertEqual(historical['Definitions'], current['Definitions'])
+                for batch in current['Commands']:
+                    if '--exact' in batch['Command']:
+                        self.assertIn('--lib', batch['Command'])
+                        self.assertNotIn('--test', batch['Command'])
+                        self.assertNotIn('--bin', batch['Command'])
+        seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
+        proof, groups = self.helpers['registry_compatibility'](seed)
+        self.assertEqual(proof['metadataSha256'], self.helpers['metadata_sha'](normalize(actual, actual)))
+        self.assertEqual(groups, [dict(Group=g['Group'], Commands=[
+            dict(Command=b['Command'], Contracts=b['Contracts']) for b in g['Commands']])
+            for g in normalize(actual, actual)['nonWindows']])
+
+    def test_frozen_runtime_hash_rejects_definition_feature_and_required_test_drift(self):
+        seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
+        historical = self.helpers['python_runtime_metadata'](exact_libraries=False)
+        current = self.helpers['python_runtime_metadata'](exact_libraries=True)
+        for change in ('package', 'command-feature', 'required-tests'):
+            modified = copy.deepcopy(historical)
+            definition = modified['nonWindows'][0]['Definitions'][0]
+            if change == 'package':
+                definition['Package'] = 'unregistered-package'
+            elif change == 'command-feature':
+                definition['Command'].extend(['--features', 'unregistered-feature'])
+            else:
+                definition['RequiredTests'].append('unregistered-test')
+            with self.subTest(change=change), patch.dict(
+                    self.helpers['registry_compatibility'].__globals__,
+                    {'python_runtime_metadata': lambda *, exact_libraries=True: current if exact_libraries else modified}):
+                with self.assertRaisesRegex(AssertionError, 'runtime metadata differs'):
+                    self.helpers['registry_compatibility'](seed)
+
+    def test_new_named_receipt_collects_only_complete_exact_bound_python_evidence(self):
+        root = self.helpers['ROOT']
+        with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
+            directory = Path(name)
+            seed_path, source, refs, history, snapshot, compatibility = self.baseline_inputs(directory)
+            with patch.dict(self.helpers['create_baseline'].__globals__, {'FROZEN_BASE_SHA': self.helpers['sha'](seed_path),
+                    'source_snapshot_matches': lambda value: None,
+                    'registry_compatibility': lambda value: (compatibility, [])}):
+                baseline = self.helpers['create_baseline'](seed_path, source, refs, history)
+            baseline_path = directory / 'baseline.json'
+            baseline_path.write_text(json.dumps(baseline), encoding='utf-8')
+            baseline_sha = self.helpers['sha'](baseline_path)
+            target = next(row for row in baseline['rows'] if '--name' in row['registeredCommand'])
+            command, prefix = target['registeredCommand'], 'named-check'
+            args = argparse.Namespace(evidence_dir=directory, baseline=baseline_path,
+                baseline_sha256=baseline_sha, runtime_report=None, runtime_batch_dir=None, run_binding=None)
+            def write(suffix, value):
+                path = directory / (prefix + suffix)
+                path.write_text(json.dumps(value), encoding='utf-8')
+                return path
+            before = write('-source-before.json', snapshot)
+            write('-source-after.json', snapshot)
+            spec = dict(command=command, registration=dict(name=target['name'], command=command))
+            spec_path = write('.spec.json', spec)
+            contract = dict(registration=spec['registration'], containerOwner='current-owner',
+                specSha256=self.helpers['sha'](spec_path), argv=self.runner['execution_argv'](
+                    root, directory, prefix, self.helpers['load'](Path(refs['plan']['path'])), spec,
+                    'current-owner', new_baseline=True), sourceBeforeSha256=self.helpers['sha'](before),
+                baselineCoverageSha256=baseline_sha)
+            write('-contract.json', contract)
+            report_root = directory / 'named-report'
+            report_root.mkdir()
+            log = report_root / 'batch.log'
+            log.write_text('Running unittests src/lib.rs\nrunning 1 test\ntest case ... ok\n', encoding='utf-8')
+            stdout = directory / (prefix + '.stdout')
+            stdout.write_text('Targeted contract evidence: ' + str(report_root) + '\n', encoding='utf-8')
+            (directory / (prefix + '.stderr')).write_bytes(b'')
+            receipt = dict(registration=spec['registration'], finishedUtc='2026-12-06T00:00:00Z', result='Pass',
+                exitCode=0, stopReason=None, seconds=1, sourceStable=True, post=dict(withinBudget=True),
+                registeredCommandActuallyStarted=True, stdoutSha256=self.helpers['sha'](stdout),
+                stderrSha256=self.helpers['sha'](directory / (prefix + '.stderr')))
+            write('-result.json', receipt)
+            inputs = dict(head=snapshot['head'], dirty=snapshot['status'].splitlines()[1:], locks=[
+                dict(Path=str(root / key), Hash=snapshot['sources'][key])
+                for key in ('Cargo.lock', 'crates/claw-gui/package-lock.json')])
+            report, _ = self.named_report()
+            report.update(name=target['name'], input=inputs, finalInput=copy.deepcopy(inputs), fullGroupCompleted=True)
+            batch = report['results'][0]
+            batch['Targets'] = [target['name']]
+            batch['Result'].update(LogPath=str(log), LogSha256=self.helpers['sha'](log))
+            report_path = report_root / 'result.json'
+            with patch.dict(self.helpers['collect_progress'].__globals__,
+                    {'validate_new_baseline': lambda value, bind: snapshot}), \
+                    patch.object(self.helpers['subprocess'], 'check_output', return_value='current-head\n'):
+                missing = self.helpers['collect_progress'](copy.copy(args))
+                self.assertEqual(next(row for row in missing['rows'] if row['name'] == target['name'])['status'], 'Fail')
+                report_path.write_text(json.dumps(report), encoding='utf-8')
+                valid = self.helpers['collect_progress'](copy.copy(args))
+                observed = next(row for row in valid['rows'] if row['name'] == target['name'])
+                self.assertEqual(observed['status'], 'Pass')
+                self.assertIsNotNone(observed['execution']['namedWrapperProof'])
+                for mutation in ('incomplete', 'log-hash', 'section', 'input'):
+                    invalid = copy.deepcopy(report)
+                    if mutation == 'incomplete': invalid['fullGroupCompleted'] = False
+                    elif mutation == 'log-hash': invalid['results'][0]['Result']['LogSha256'] = 'wrong'
+                    elif mutation == 'section': invalid['results'][0]['Result']['Sections'][0]['ExecutedTests'] = 0
+                    else: invalid['finalInput']['head'] = 'wrong'
+                    report_path.write_text(json.dumps(invalid), encoding='utf-8')
+                    with self.subTest(mutation=mutation), self.assertRaises(AssertionError):
+                        self.helpers['collect_progress'](copy.copy(args))
 
     def test_new_kind_collect_starts_empty_then_accepts_only_exact_bound_receipt(self):
         root = self.helpers['ROOT']
@@ -1034,6 +1779,14 @@ class RequiredProgressTests(unittest.TestCase):
                 current = self.helpers['collect_progress'](copy.copy(args))
                 self.assertEqual(current['counts']['requiredRows'], dict(Pass=1, Fail=0, NotRun=78))
                 self.assertEqual([row['name'] for row in current['rows'] if row['status'] == 'Pass'], [target['name']])
+                receipt.update(cacheBudgetWaived=True,
+                    certification='UNVERIFIED; cache budget waived for this invocation; budget conformance was not established',
+                    post=dict(withinBudget=False))
+                write('-result.json', receipt)
+                waived = self.helpers['collect_progress'](copy.copy(args))
+                row = next(row for row in waived['rows'] if row['name'] == target['name'])
+                self.assertEqual(row['status'], 'Unverified')
+                self.assertEqual(waived['counts']['requiredRows']['Unverified'], 1)
                 contract['baselineCoverageSha256'] = 'historical-baseline'
                 write('-contract.json', contract)
                 with self.assertRaisesRegex(AssertionError, 'different baseline'):

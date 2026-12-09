@@ -13,12 +13,12 @@
 //!   docs/deploy/monitor-contract.md 第 1 节一致。网络/进程类探测点仍归
 //!   health-probe.sh，本命令不伪造；分发层为库函数直调（0 spawn）；
 //! - `shell-static`：部署脚本契约门禁的唯一事实源（scripts/check-deploy-
-//!   contracts.ps1 已降级为委托层），工具调用全部经 Runner 层（src/runner.rs）
+//!   contracts 的旧委托层已退休），工具调用全部经 Runner 层（src/runner.rs）
 //!   执行，见 src/shell_static.rs。
 //!
 //! 全局旗标：`--in-container` 选择 ContainerRunner——把整个步骤组包进一次
 //! docker run 在容器内重执行（镜像引用读 CLAW_VERIFY_IMAGE 或 `--image`，
-//! 缺省显式报错不猜；挂载/环境契约与 scripts/quality-check.ps1 -InContainer
+//! 缺省显式报错不猜；挂载/环境契约与 scripts/quality-container.py
 //! 同源）。容器内检测到防递归标记 CLAW_VERIFY=1 时不再包一层，直接执行。
 //!
 //! 运行：`cargo run -p xtask -- <子命令> [旗标...]`。
@@ -116,7 +116,7 @@ fn main() {
             let step_name = name.to_string();
             let rest: Vec<String> = positional[1..].to_vec();
             // 容器包装：--in-container 且尚未处于容器内（CLAW_VERIFY=1 为
-            // 防递归标记，与 quality-check.ps1 -InContainer 同一约定）。
+            // 防递归标记，与 quality-container.py 同一约定）。
             if in_container && std::env::var("CLAW_VERIFY").unwrap_or_default() != "1" {
                 exit(container_wrap(&step_name, &rest, image));
             }
@@ -202,13 +202,13 @@ fn usage(code: i32) -> ! {
 
 全局旗标:
   --in-container          整个步骤组包进一次 docker run 在容器内执行（挂载/环境契约
-                          与 scripts/quality-check.ps1 -InContainer 同源；容器内
+                          与 scripts/quality-container.py 同源；容器内
                           检测到 CLAW_VERIFY=1 时不再包一层）
   --image <镜像>          容器镜像引用；缺省读环境变量 CLAW_VERIFY_IMAGE，
                           两者皆缺省时显式报错，不猜默认镜像
 
 子命令:
-  shell-static  部署脚本契约门禁（唯一事实源；check-deploy-contracts.ps1 为委托层）
+  shell-static  部署脚本契约门禁（唯一事实源；quality-native-gates.py 为委托层）
                 bash -n 批 / shellcheck 批 / 自证脚本三块并发；bash 探活带超时与
                 GNU bash 横幅校验（绝不静默使用 WSL 等损坏启动器）
                 退出码: 0=全过（SKIP 如实登记） 1=任一 FAIL 2=bash 不可用

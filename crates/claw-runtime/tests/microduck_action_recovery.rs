@@ -803,20 +803,60 @@ mod motion_owner_contract {
         assert_eq!(record.action_id, action_id);
     }
 
-    async fn wait_outcome(facade: &RuntimeFacade, run_id: &str) -> claw_api::RunSnapshot {
-        tokio::time::timeout(Duration::from_secs(5), async {
+    async fn wait_outcome(
+        facade: &RuntimeFacade,
+        run_id: &str,
+        observe_writes: bool,
+    ) -> claw_api::RunSnapshot {
+        let started = std::time::Instant::now();
+        let mut writes: Vec<(u128, claw_runtime::GraphWriteDiagnostic)> = Vec::new();
+        let mut truncated = false;
+        let mut samples = tokio::time::interval(Duration::from_millis(5));
+        samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
+                samples.tick().await;
+                if observe_writes && let Some(page) = facade.try_run_graph_writes(run_id).unwrap() {
+                    for write in page.writes {
+                        let changed = writes
+                            .iter()
+                            .rev()
+                            .find(|(_, previous)| {
+                                previous.run_id == write.run_id
+                                    && previous.action_id == write.action_id
+                                    && previous.sequence == write.sequence
+                            })
+                            .is_none_or(|(_, previous)| {
+                                previous.stage != write.stage || previous.finished != write.finished
+                            });
+                        if changed {
+                            if writes.len() < 32 {
+                                writes.push((started.elapsed().as_micros(), write));
+                            } else {
+                                truncated = true;
+                            }
+                        }
+                    }
+                    truncated |= page.truncated;
+                }
                 let snapshot = facade.get_run_snapshot(run_id).await.unwrap();
                 if snapshot.state.is_terminal()
                     || snapshot.state == RunLifecycleState::RecoveryRequired
                 {
                     return snapshot;
                 }
-                tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap()
+        .await;
+        if observe_writes {
+            let samples = format!("{writes:?}");
+            println!(
+                "stop graph-write samples: run_id={run_id}, truncated={}, samples={}",
+                truncated || samples.chars().count() > 32 * 1024,
+                samples.chars().take(32 * 1024).collect::<String>()
+            );
+        }
+        result.unwrap()
     }
 
     async fn wait_stop_admission(facade: &RuntimeFacade) {
@@ -935,6 +975,7 @@ mod motion_owner_contract {
                 json!({"session":"boot","observation":4,"captured_ms":1000}),
             )
             .await;
+            let first_observe_reply_at = std::time::Instant::now();
             answer(
                 &mut stream,
                 "agent.acquire",
@@ -947,14 +988,24 @@ mod motion_owner_contract {
             let move_request: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(move_request["method"], "agent.move");
             assert_eq!(move_request["params"]["sequence"], 1);
+            let prepared_check_at = std::time::Instant::now();
+            let before_prepared_check_us = first_observe_reply_at.elapsed().as_micros();
             prepared(&server_config, "original-move").await;
+            let prepared_check_us = prepared_check_at.elapsed().as_micros();
             frames.prepared += 1;
             frames.moves += 1;
             stream.get_mut().write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":move_request["id"],"result":{"action_id":"original-move","accepted":true}})).as_bytes()).await.unwrap();
             answer(&mut stream, "agent.applied", json!({"applied":{"session":"boot","lease":"held-lease","action_id":"original-move","sequence":1,"observation":4,"applied_ms":1010}})).await;
             answer(&mut stream, "agent.observe", json!({"session":"boot","observation":5,"captured_ms":1020,"state":{"move":{"requested":[0.01,0,0],"applied":[0.01,0,0]}}})).await;
             let ready_at = std::time::Instant::now();
-            ready_tx.send(ready_at).unwrap();
+            ready_tx
+                .send((
+                    ready_at,
+                    before_prepared_check_us,
+                    prepared_check_us,
+                    ready_at.duration_since(first_observe_reply_at).as_micros(),
+                ))
+                .unwrap();
             line.clear();
             tokio::select! {
                 accepted = agent_listener.accept() => {
@@ -1089,15 +1140,19 @@ mod motion_owner_contract {
             ));
         }
         facade.resume(&movement.run_id, true).await.unwrap();
-        let ready_at = match tokio::time::timeout(Duration::from_secs(5), ready).await {
-            Ok(Ok(ready_at)) => ready_at,
-            _ => {
-                daemon.abort();
-                let _ = daemon.await;
-                facade.shutdown().await.unwrap();
-                panic!("original move did not exchange the daemon protocol");
-            }
-        };
+        let (ready_at, before_prepared_check_us, prepared_check_us, first_observe_to_ready_us) =
+            match tokio::time::timeout(Duration::from_secs(5), ready).await {
+                Ok(Ok(timeline)) => timeline,
+                _ => {
+                    daemon.abort();
+                    let _ = daemon.await;
+                    facade.shutdown().await.unwrap();
+                    panic!("original move did not exchange the daemon protocol");
+                }
+            };
+        println!(
+            "move pre-ready timeline: schedule={replay_schedule:?}, first_observe_to_prepared_check_us={before_prepared_check_us}, prepared_check_us={prepared_check_us}, first_observe_to_ready_us={first_observe_to_ready_us}"
+        );
         println!(
             "stop timeline: stage=before first replay, event=move_ready_received, ready_elapsed_us={}",
             ready_at.elapsed().as_micros()
@@ -1117,7 +1172,7 @@ mod motion_owner_contract {
             "stop timeline: stage=before first replay, event=start_tool_returned, ready_elapsed_us={}",
             ready_at.elapsed().as_micros()
         );
-        let terminal = wait_outcome(&facade, &stopped.run_id).await;
+        let terminal = wait_outcome(&facade, &stopped.run_id, true).await;
         println!(
             "stop timeline: stage=before first replay, event=wait_outcome_returned, ready_elapsed_us={}, state={:?}",
             ready_at.elapsed().as_micros(),
@@ -1130,6 +1185,21 @@ mod motion_owner_contract {
             terminal.state,
             diagnostic.worker_settled,
             facade.stop_resource_snapshot()
+        );
+        let details = format!(
+            "outcome={outcome:?}, graph_writes={:?}",
+            diagnostic.graph_writes
+        );
+        println!(
+            "durable stop details: chars={}, truncated={}, {}",
+            details.chars().count(),
+            details.chars().count() > 16 * 1024,
+            details.chars().take(16 * 1024).collect::<String>()
+        );
+        let stop_record = durable_action(&config, "operator-stop").await;
+        println!(
+            "durable stop record: phase={:?}, error={:?}, result_metadata={:?}",
+            stop_record.phase, stop_record.error, stop_record.result_metadata
         );
         // A durable result can precede worker cleanup; replay still uses bounded admission.
         wait_stop_admission(&facade).await;
@@ -1151,7 +1221,7 @@ mod motion_owner_contract {
             }
             ReplaySchedule::AfterHolderDrain => None,
         };
-        wait_outcome(&facade, &movement.run_id).await;
+        wait_outcome(&facade, &movement.run_id, false).await;
         let (frames, agent_listener) =
             match tokio::time::timeout(Duration::from_secs(5), &mut daemon).await {
                 Ok(result) => result.unwrap(),
@@ -1571,7 +1641,7 @@ mod motion_owner_contract {
             .start_tool(stop_request.clone(), stop_call.clone())
             .await
             .unwrap();
-        wait_outcome(&facade, &stopping.run_id).await;
+        wait_outcome(&facade, &stopping.run_id, true).await;
         let stopped = facade.tool_outcome(&stopping.run_id).await.unwrap();
         assert!(
             matches!(&stopped, GraphOutcome::Completed(result) if result.state == claw_api::ExecutionState::Succeeded),
@@ -1585,7 +1655,7 @@ mod motion_owner_contract {
         assert_eq!(output["controlled_action_id"], "fakeio-move");
         assert_eq!(output["session"], applied.session);
         assert_eq!(output["safe_state"], "unconfirmed");
-        wait_outcome(&facade, &movement.run_id).await;
+        wait_outcome(&facade, &movement.run_id, false).await;
         let url = format!(
             "sqlite://{}?mode=ro",
             root.join("runtime/graph-checkpoints.db").display()

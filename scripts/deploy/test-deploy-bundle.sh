@@ -12,7 +12,7 @@
 # "包可运行"无法在不执行目标 ELF 的前提下证明，不降级成假通过。
 #
 # 退出码：0 = 全部断言通过 或 显式 SKIP；1 = 有断言失败；2 = 前置工具缺失。
-# 汇总行格式与 test-health-probe.sh 一致，供 scripts/check-deploy-contracts.ps1 复用。
+# 汇总行格式与 test-health-probe.sh 一致，供 scripts/quality-native-gates.py --gate deploy-script-contracts 复用。
 # ============================================================================
 set -u
 export LC_ALL=C

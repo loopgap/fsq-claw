@@ -333,7 +333,7 @@ Fetch 仅接受 HTTP/HTTPS，过滤非公网地址和 metadata/localhost 名称�
 
 ### 7.5 软件模拟压力证据边界
 
-`scripts/stress-test.ps1 -RobotSimulation` 只调用 `claw-runtime`/`robot_brain` 的精确测试 `robot_simulation_stress`，覆盖 `ExecutionKernel → ToolRegistry → RobotTool → RobotController` 生产执行子路径，并要求该测试输出唯一一行 `robot_simulation_metrics`；完整 Facade/Agent 的 admission、replay 与恢复语义由独立 runtime services 测试证明。指标只包含测试直接观测的迭代数、并发数、命令结果、普通/safety 峰值、物理调用次数、真实延迟样本数、`simulation_host_latency_p50/p95/p99`、意外错误、permit 泄漏和安全饥饿计数。测试入口或指标行缺失、重复、格式错误或样本不足时脚本 fail-closed，不回退到宽泛测试，也不从聚合耗时合成百分位数。Busy/replay 由 admission targeted tests 证明，GUI/store ring 与 SQLite token/raw-telemetry 不属于该压力行。
+`scripts/stress-test.py --robot-simulation` 只调用 `claw-runtime`/`robot_brain` 的精确测试 `robot_simulation_stress`，覆盖 `ExecutionKernel → ToolRegistry → RobotTool → RobotController` 生产执行子路径，并要求该测试输出唯一一行 `robot_simulation_metrics`；完整 Facade/Agent 的 admission、replay 与恢复语义由独立 runtime services 测试证明。指标只包含测试直接观测的迭代数、并发数、命令结果、普通/safety 峰值、物理调用次数、真实延迟样本数、`simulation_host_latency_p50/p95/p99`、意外错误、permit 泄漏和安全饥饿计数。测试入口或指标行缺失、重复、格式错误或样本不足时脚本 fail-closed，不回退到宽泛测试，也不从聚合耗时合成百分位数。Busy/replay 由 admission targeted tests 证明，GUI/store ring 与 SQLite token/raw-telemetry 不属于该压力行。
 
 该模式只证明软件 transport、Governor、safety lane、边界和资源上限。`simulation_host_latency_*` 是宿主进程与 mock transport 的调度/协议延迟，不能解释为机器人停止时间、停止距离、jitter、传感器覆盖或实时性证明。GUI/store ring 上限、token 不落 SQLite 和原始遥测不落 SQLite 由各自 targeted tests 单独证明，不能用压力指标常量替代；Cargo 构建使用仓库外的共享 `CARGO_TARGET_DIR`，避免压力运行在工作区堆积构建副本。真实设备的动力学、制动、E-stop/STO、校准和 ODD 仍必须通过设备匹配的 HIL 证据验证。
 

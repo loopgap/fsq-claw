@@ -16,20 +16,20 @@
 | D:\Radxa\final\fsq-test-1gb-tools.img.xz.sha256 | SHA256 校验 |
 | D:\Radxa\final\fsq-test-1gb-tools.manifest.json | 构建清单 |
 | deploy/radxa-zero3w/tools/rufus-4.16.exe | 本机 Rufus，二进制不入 git |
-| deploy/radxa-zero3w/tools/check-image.ps1 | 刷前校验 |
-| deploy/radxa-zero3w/tools/open-rufus.ps1 | 校验后打开 Rufus |
+| deploy/radxa-zero3w/tools/check-image.py | 刷前校验 |
+| deploy/radxa-zero3w/tools/open-rufus.py | 校验后打开 Rufus |
 
 当前最终候选 SHA256：
 
 0a0c253c74b0fc148ac4fcffe5c6bc2f20ff868d36fe7bee7d76ca2835c81e03
 
-文件大小：1,622,759,072 bytes。已通过 xz -t、解压 SHA256 对账和 tools/check-image.ps1。
+文件大小：1,622,759,072 bytes。已通过 xz -t、解压 SHA256 对账和 tools/check-image.py。
 
 ## 2. 刷前校验（必做）
 
 在仓库根目录：
 
-    pwsh -NoProfile -File deploy/radxa-zero3w/tools/check-image.ps1
+    python -B deploy/radxa-zero3w/tools/check-image.py --image "D:/Radxa/final/fsq-test-1gb-tools.img.xz"
 
 期望最后一行是 OK: SHA256 matches。如果报 SHA256 mismatch，不要刷，重新下载/重新构建。
 
@@ -61,7 +61,7 @@
 
 ### 4.1 打开 Rufus
 
-    pwsh -NoProfile -File deploy/radxa-zero3w/tools/open-rufus.ps1
+    python -B deploy/radxa-zero3w/tools/open-rufus.py --image "D:/Radxa/final/fsq-test-1gb-tools.img.xz"
 
 它会先跑 SHA256 校验，再打开 Rufus；不会自动选盘、不会自动开始写。手工启动也可以：
 
@@ -220,7 +220,7 @@ gateway 的 `/v1/runtime` 需要 `Authorization: Bearer <FSQ_GATEWAY_TOKEN>`；�
 - 确认写的是 .img.xz 的 DD/raw 模式，不是把压缩包当文件复制；
 - 换一张 16 GB 卡排除容量/坏卡；
 - 接串口看是否有输出；没有输出先查供电和卡座；
-- 重新用 Rufus 写一次，写前再跑 check-image.ps1。
+- 重新用 Rufus 写一次，写前再跑 check-image.py。
 
 ### 9.2 有串口输出但 SSH 连不上
 

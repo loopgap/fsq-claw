@@ -55,12 +55,12 @@
 
 常用验证入口：
 
-```powershell
+```text
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -- -D warnings
 cargo check --locked --workspace --all-targets
 cargo test --locked --workspace
-pwsh -NoProfile -File scripts/quality-check.ps1 -Stage all -StrictGitState
+python -B scripts/quality-check.py --stage all --strict-git-state
 ```
 
 GUI 修改还必须执行 `npm ci --ignore-scripts`、`npm run typecheck`、`npm run lint`、`npm test -- --run` 和 `npm run build`。

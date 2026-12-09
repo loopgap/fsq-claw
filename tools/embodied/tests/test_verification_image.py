@@ -1,9 +1,11 @@
 """Image-gate regressions run in the existing cross-platform unittest discovery."""
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -19,10 +21,15 @@ SPEC.loader.exec_module(gate)
 
 class VerificationImageTests(unittest.TestCase):
     def setUp(self):
+        clean_environment = {key: value for key, value in os.environ.items() if not key.startswith('CLAW_VERIFY')}
+        self.environment = mock.patch.object(os, 'environ', clean_environment)
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
         self.directory = tempfile.TemporaryDirectory(prefix='image gate ', dir=ROOT / '.tmp')
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
-        for name in ('scripts/quality-check.ps1', 'docker/verify.Dockerfile', '.github/workflows/quality.yml'):
+        for name in ('docker/verify.Dockerfile', '.github/workflows/quality.yml',
+                     'scripts/verification-image.py', 'scripts/quality-container.py'):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes((ROOT / name).read_bytes())
@@ -36,9 +43,14 @@ class VerificationImageTests(unittest.TestCase):
 
     def test_existing_tag_and_pin_have_one_owner(self):
         self.assertEqual(gate.image_contract(ROOT), (self.tag, self.pin))
-        self.edit('scripts/quality-check.ps1', lambda text: text + f'\n$script:VerifyImageRef = "{self.tag}"\n')
+        self.edit('docker/verify.Dockerfile', lambda text: text + f'\n# IMAGE-REF: {self.tag}\n')
         with self.assertRaisesRegex(ValueError, 'one registered'):
             gate.image_contract(self.root)
+
+    def test_image_recipe_and_capability_contract_do_not_require_powershell(self):
+        self.assertNotIn('pwsh', gate.CAPABILITY_PROBE)
+        self.assertNotIn('powershell', (ROOT / 'docker/verify.Dockerfile').read_text(encoding='utf-8').lower())
+        self.assertIn('/opt/fsq-mujoco4/venv/bin/python -c', gate.CAPABILITY_PROBE)
 
     def test_duplicate_or_missing_pin_is_rejected(self):
         for replacement in ('', f'# IMAGE-ID-PIN: {self.pin}\n# IMAGE-ID-PIN: {self.pin}'):
@@ -131,7 +143,7 @@ class VerificationImageTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         arguments = [call.args[0] for call in calls]
         self.assertEqual(arguments[-1], ['path with spaces/docker', 'run', '--rm', '--network', 'none',
-                         '--entrypoint', 'sh', self.tag, '-c', gate.CAPABILITY_PROBE])
+                         '--entrypoint', 'sh', self.pin, '-c', gate.CAPABILITY_PROBE])
         self.assertEqual(sum(argv[1] == 'run' for argv in arguments), 1)
         self.assertEqual([argv[1:3] for argv in arguments[:-1]], [['version'], ['image', 'inspect'], ['image', 'ls']])
         self.assertEqual(arguments[2][3:], ['--all', '--no-trunc', '--format', '{{json .}}'])
@@ -188,6 +200,99 @@ class VerificationImageTests(unittest.TestCase):
         for inspected in ('', self.pin[7:19], 'sha256:' + 'f' * 64):
             results = [success[0], subprocess.CompletedProcess([], 0, inspected, '')]
             self.assertEqual(self.execute(results=results)[0], 1)
+
+    def image_proof(self):
+        path = self.root / 'proof.json'
+        proof = dict(schema=1, runToken='a' * 32, image=self.tag, imageId=self.pin,
+                     inventory=json.dumps(self.row), sourceHashes=gate.source_hashes(self.root))
+        raw = json.dumps(proof).encode('utf-8')
+        path.write_bytes(raw)
+        environment = dict(CLAW_VERIFY='1', CLAW_VERIFY_IMAGE=self.tag,
+                           CLAW_VERIFY_IMAGE_PROOF=str(path),
+                           CLAW_VERIFY_IMAGE_PROOF_SHA256=hashlib.sha256(raw).hexdigest(),
+                           CLAW_VERIFY_RUN_TOKEN='a' * 32)
+        return path, proof, environment
+
+    def test_container_proof_runs_current_capabilities_without_docker(self):
+        path, _, environment = self.image_proof()
+        with mock.patch.object(gate, 'IMAGE_PROOF_PATH', str(path)), \
+             mock.patch.object(os, 'environ', environment), \
+             mock.patch.object(gate.shutil, 'which') as docker, \
+             mock.patch.object(gate.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
+            self.assertEqual(gate.check(self.root), 0)
+        docker.assert_not_called()
+        run.assert_called_once_with(['sh', '-c', gate.CAPABILITY_PROBE],
+                                    capture_output=True, text=True, check=False)
+
+    def test_container_absent_proof_is_notrun_and_partial_is_failure(self):
+        with mock.patch.object(os, 'environ', {'CLAW_VERIFY': '1', 'CLAW_VERIFY_IMAGE': self.tag}), \
+             mock.patch.object(gate.subprocess, 'run') as run:
+            self.assertEqual(gate.check(self.root), 2)
+        run.assert_not_called()
+        for field in ('CLAW_VERIFY_IMAGE_PROOF', 'CLAW_VERIFY_IMAGE_PROOF_SHA256', 'CLAW_VERIFY_RUN_TOKEN'):
+            with self.subTest(field=field), mock.patch.object(os, 'environ',
+                    {'CLAW_VERIFY': '1', 'CLAW_VERIFY_IMAGE': self.tag, field: 'present'}):
+                with self.assertRaisesRegex(ValueError, 'incomplete'):
+                    gate.check(self.root)
+
+    def test_proof_tampering_is_rejected_before_capability_probe(self):
+        mutations = (
+            lambda proof: proof.update(schema=True),
+            lambda proof: proof.update(runToken='b' * 32),
+            lambda proof: proof.update(image='fsq-claw-verify:other'),
+            lambda proof: proof.update(imageId='sha256:' + 'b' * 64),
+            lambda proof: proof.update(imageId=None),
+            lambda proof: proof.update(inventory=json.dumps(dict(self.row, Tag='other'))),
+            lambda proof: proof.update(inventory=[]),
+            lambda proof: proof.update(sourceHashes={}),
+        )
+        for mutation in mutations:
+            path, proof, environment = self.image_proof()
+            mutation(proof)
+            raw = json.dumps(proof).encode('utf-8')
+            path.write_bytes(raw)
+            environment['CLAW_VERIFY_IMAGE_PROOF_SHA256'] = hashlib.sha256(raw).hexdigest()
+            with self.subTest(proof=proof), mock.patch.object(gate, 'IMAGE_PROOF_PATH', str(path)), \
+                 mock.patch.object(gate.subprocess, 'run') as run, self.assertRaises(ValueError):
+                gate.verify_image_proof(self.root, environment)
+            run.assert_not_called()
+
+    def test_proof_wrong_path_digest_size_and_source_drift_fail(self):
+        for invalid in ('path', 'hash', 'size', 'source'):
+            path, _, environment = self.image_proof()
+            if invalid == 'path':
+                environment['CLAW_VERIFY_IMAGE_PROOF'] = str(self.root / 'other.json')
+            elif invalid == 'hash':
+                environment['CLAW_VERIFY_IMAGE_PROOF_SHA256'] = 'f' * 64
+            elif invalid == 'size':
+                path.write_bytes(b'x' * 65537)
+            else:
+                self.edit('scripts/quality-container.py', lambda source: source + '\n# changed\n')
+            with self.subTest(invalid=invalid), mock.patch.object(gate, 'IMAGE_PROOF_PATH', str(path)), \
+                 mock.patch.object(gate.subprocess, 'run') as run, self.assertRaises(ValueError):
+                gate.verify_image_proof(self.root, environment)
+            run.assert_not_called()
+
+    def test_valid_proof_never_masks_capability_failure(self):
+        path, _, environment = self.image_proof()
+        with mock.patch.object(gate, 'IMAGE_PROOF_PATH', str(path)), \
+             mock.patch.object(gate.subprocess, 'run', return_value=subprocess.CompletedProcess([], 9, '', 'failed')), \
+             self.assertRaisesRegex(ValueError, 'capability probe failed'):
+            gate.verify_image_proof(self.root, environment)
+
+    def test_proof_requires_plain_file(self):
+        path, _, environment = self.image_proof()
+        target = self.root / 'actual.json'
+        path.rename(target)
+        try:
+            path.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest('symlink creation unavailable')
+        with mock.patch.object(gate, 'IMAGE_PROOF_PATH', str(path)), \
+             mock.patch.object(gate.subprocess, 'run') as run, \
+             self.assertRaisesRegex(ValueError, 'regular file'):
+            gate.verify_image_proof(self.root, environment)
+        run.assert_not_called()
 
 
 if __name__ == '__main__':

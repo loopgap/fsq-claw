@@ -265,8 +265,8 @@ fn wait_with_timeout(
 
 // ---- ContainerRunner --------------------------------------------------------------
 
-/// 容器化门禁的挂载与环境契约（与 scripts/quality-check.ps1 -InContainer 的
-/// `Invoke-ContainerizedQualityRun` 同源，见该函数与 docs/QUALITY_GATES.md
+/// 容器化门禁的挂载与环境契约（与 scripts/quality-container.py 的
+/// `build_docker_argv` 对齐，见该函数与 docs/QUALITY_GATES.md
 /// 「容器化门禁」）：`-w /repo`、`--network none`、`/repo(:ro)`、`/repo/.tmp`、
 /// `/repo/.sisyphus/evidence`、`/cargo`(CARGO_HOME)、`/target`
 /// (CARGO_TARGET_DIR)、`LANG=C.UTF-8`、`TZ=UTC`、防递归标记 `CLAW_VERIFY=1`。

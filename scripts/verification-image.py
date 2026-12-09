@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
 CAPABILITY_PROBE = " && ".join((
-    "pwsh --version | grep -qx 'PowerShell 7.7.0'",
     "shellcheck --version | sed -n 2p | grep -q 'version: 0.10.0'",
     "qemu-aarch64 --version | grep -q 'qemu-aarch64'",
     "fsq-deploy-aarch64-cc -dumpmachine | grep -qx aarch64-linux-gnu",
@@ -32,9 +34,17 @@ CAPABILITY_PROBE = " && ".join((
     "pkg-config --atleast-version=2.70 glib-2.0 && pkg-config --exists gobject-2.0 gio-2.0 gtk+-3.0 webkit2gtk-4.1",
     "test -d /opt/fsq-npm-cache/_cacache",
     "sh /opt/fsq-test-deploy-toolchain.sh",
-    "python -c \"import mujoco, numpy; assert mujoco.__version__ == '4.0.0' and numpy.__version__ == '2.5.5'\"",
+    "/opt/fsq-mujoco4/venv/bin/python -c \"import mujoco, numpy; assert mujoco.__version__ == '4.0.0' and numpy.__version__ == '2.5.5'\"",
     "test -e /lib/ld-linux-aarch64.so.1",
 ))
+
+IMAGE_PROOF_SCHEMA = 1
+IMAGE_PROOF_PATH = "/run/fsq-claw-image-proof.json"
+IMAGE_PROOF_SOURCE_FILES = (
+    "docker/verify.Dockerfile",
+    "scripts/verification-image.py",
+    "scripts/quality-container.py",
+)
 
 
 def require(condition, message):
@@ -42,12 +52,62 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def source_hashes(root):
+    """Hash the small source contract copied into the verification container."""
+    return {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+            for name in IMAGE_PROOF_SOURCE_FILES}
+
+
+def verify_image_proof(root=ROOT, environ=None):
+    """Verify the host's immutable image receipt before any quality gate runs."""
+    environ = os.environ if environ is None else environ
+    values = {name: environ.get(name) for name in (
+        'CLAW_VERIFY_IMAGE_PROOF', 'CLAW_VERIFY_IMAGE_PROOF_SHA256',
+        'CLAW_VERIFY_RUN_TOKEN', 'CLAW_VERIFY_IMAGE')}
+    if not any(environ.get(name) is not None for name in values if name != 'CLAW_VERIFY_IMAGE'):
+        return 2
+    require(all(values.values()), 'image proof environment is incomplete')
+    path = Path(values['CLAW_VERIFY_IMAGE_PROOF'])
+    require(path == Path(IMAGE_PROOF_PATH), 'image proof path is not the fixed container path')
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and not path.is_symlink() and
+            not getattr(info, 'st_file_attributes', 0) & 0x400,
+            'image proof must be a regular file')
+    with path.open('rb') as stream:
+        raw = stream.read(65537)
+    require(0 < len(raw) <= 65536, 'image proof size is invalid')
+    require(re.fullmatch(r'[0-9a-f]{64}', values['CLAW_VERIFY_IMAGE_PROOF_SHA256']) and
+            hashlib.sha256(raw).hexdigest() == values['CLAW_VERIFY_IMAGE_PROOF_SHA256'],
+            'image proof hash mismatch')
+    proof = json.loads(raw)
+    require(isinstance(proof, dict) and type(proof.get('schema')) is int and
+            proof['schema'] == IMAGE_PROOF_SCHEMA,
+            'unsupported image proof schema')
+    require(proof.get('runToken') == values['CLAW_VERIFY_RUN_TOKEN'] and
+            re.fullmatch(r'[0-9a-f]{32}', values['CLAW_VERIFY_RUN_TOKEN']),
+            'image proof run token mismatch')
+    require(proof.get('image') == values['CLAW_VERIFY_IMAGE'], 'image proof tag mismatch')
+    require(isinstance(proof.get('imageId'), str) and
+            re.fullmatch(r'sha256:[0-9a-f]{64}', proof['imageId']),
+            'image proof image ID is invalid')
+    canonical, pin = image_contract(root)
+    require(proof['image'] == canonical and proof['imageId'] == pin, 'image proof official pin mismatch')
+    require(proof.get('sourceHashes') == source_hashes(root), 'image proof source hashes changed')
+    inventory = proof.get('inventory')
+    require(isinstance(inventory, str), 'image proof inventory is invalid')
+    single_image_inventory(inventory, values['CLAW_VERIFY_IMAGE'], proof['imageId'])
+    result = subprocess.run(['sh', '-c', CAPABILITY_PROBE], capture_output=True, text=True, check=False)
+    require(result.returncode == 0, 'verification image capability probe failed: ' +
+            (result.stderr or result.stdout).strip()[-1000:])
+    return 0
+
+
 def image_contract(root):
-    """Read the existing tag and pin owners instead of introducing another pin."""
-    source = (root / 'scripts/quality-check.ps1').read_text(encoding='utf-8')
-    tags = re.findall(r'^\$script:VerifyImageRef = "([^"]+)"\s*$', source, re.MULTILINE)
-    require(len(tags) == 1, 'expected one registered verification-image tag')
+    """Read the canonical tag and immutable ID from the single build recipe."""
     dockerfile = (root / 'docker/verify.Dockerfile').read_text(encoding='utf-8')
+    tags = re.findall(r'^# IMAGE-REF:\s*(\S+)\s*$', dockerfile, re.MULTILINE)
+    require(len(tags) == 1 and re.fullmatch(r'fsq-claw-verify:[a-zA-Z0-9_.-]+', tags[0]),
+            'expected one registered Dockerfile IMAGE-REF tag')
     pins = re.findall(r'IMAGE-ID-PIN:?\s*(sha256:[0-9a-fA-F]{64})', dockerfile)
     require(len(pins) == 1, 'expected one Dockerfile IMAGE-ID-PIN')
     references = re.findall(r'^\s*(?:FROM\s+|COPY\s+--from=)(\S+)', dockerfile, re.MULTILINE)
@@ -95,6 +155,14 @@ def check(root, image=None, candidate=False):
     require(image, 'image reference cannot be empty')
     require(candidate or image == canonical, 'non-canonical images require explicit --candidate')
     require(not candidate or image != canonical, 'candidate mode cannot bypass the official pin')
+    if os.environ.get('CLAW_VERIFY') == '1':
+        require(not candidate, 'candidate image checks require the host Docker verifier')
+        code = verify_image_proof(root)
+        if code == 2:
+            print('[NotRun] host image proof is absent; image gate did not execute')
+        else:
+            print('[PASS] host image identity, single-image inventory and current container capabilities')
+        return code
     docker = shutil.which('docker')
     if docker is None:
         print('[NotRun] docker is unavailable; image gate did not execute')
@@ -116,7 +184,7 @@ def check(root, image=None, candidate=False):
         print(f'[PASS] single official verification image: {image} -> {actual_id}')
     else:
         print(f'[PASS] candidate image: {image} -> {actual_id}; official pin unchanged')
-    checked_command(docker, 'run', '--rm', '--network', 'none', '--entrypoint', 'sh', image,
+    checked_command(docker, 'run', '--rm', '--network', 'none', '--entrypoint', 'sh', actual_id,
                     '-c', CAPABILITY_PROBE)
     print('[PASS] Dockerfile, image identity and offline toolchain capabilities')
     return 0

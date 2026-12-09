@@ -1350,7 +1350,8 @@ fn read_headless_runtime(
 ) -> (CliChild, claw_api::host::HostFrame<serde_json::Value>) {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
-    let child = CliChild(
+    let startup_deadline = Instant::now() + Duration::from_secs(5);
+    let mut child = CliChild(
         Command::new(env!("CARGO_BIN_EXE_claw"))
             .current_dir(root)
             .env("FSQ_RESOURCE_PROFILE", "diagnostic")
@@ -1367,38 +1368,78 @@ fn read_headless_runtime(
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut stream = loop {
-        match UnixStream::connect(socket) {
-            Ok(stream) => break stream,
-            Err(error) if Instant::now() < deadline => {
-                let _ = error;
+    let stdout = capture_cli_output(child.0.stdout.take().unwrap());
+    let stderr = capture_cli_output(child.0.stderr.take().unwrap());
+    let request_runtime = |mut stream: UnixStream,
+                           deadline: Instant|
+     -> std::io::Result<claw_api::host::HostFrame<serde_json::Value>> {
+        let remaining = || {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "runtime deadline")
+                })
+        };
+        stream.set_write_timeout(Some(remaining()?))?;
+        serde_json::to_writer(
+            &mut stream,
+            &claw_api::host::HostRequest {
+                version: claw_api::host::HOST_PROTOCOL_VERSION,
+                principal: "operator".into(),
+                op: claw_api::host::HostOperation::Runtime,
+                run_id: String::new(),
+                body: serde_json::Value::Null,
+            },
+        )
+        .map_err(std::io::Error::other)?;
+        stream.write_all(b"\n")?;
+        stream.set_read_timeout(Some(remaining()?))?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line)?;
+        serde_json::from_str(&line).map_err(std::io::Error::other)
+    };
+    let result = (|| -> std::io::Result<_> {
+        let stream = loop {
+            match UnixStream::connect(socket) {
+                Ok(stream) => break stream,
+                Err(_) if Instant::now() < startup_deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        // Binding precedes initialization; only a real response establishes readiness.
+        let ready = request_runtime(stream, startup_deadline)?;
+        if ready.kind != claw_api::host::HostFrameKind::Result {
+            return Err(std::io::Error::other(format!(
+                "headless readiness returned {:?}: {}",
+                ready.kind, ready.data
+            )));
+        }
+        let request_deadline = Instant::now() + Duration::from_secs(3);
+        request_runtime(UnixStream::connect(socket)?, request_deadline)
+    })();
+    match result {
+        Ok(frame) => (child, frame),
+        Err(error) => {
+            let _ = child.0.kill();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while matches!(child.0.try_wait(), Ok(None)) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(error) => panic!("headless runtime did not accept its private socket: {error}"),
+            let output = |receive: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
+                receive
+                    .recv_timeout(Duration::from_secs(5))
+                    .map(|result| result.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+            };
+            let stdout = output(stdout);
+            let stderr = output(stderr);
+            panic!(
+                "headless runtime request failed: {error}\nstdout: {stdout:?}\nstderr: {stderr:?}"
+            );
         }
-    };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    serde_json::to_writer(
-        &mut stream,
-        &claw_api::host::HostRequest {
-            version: claw_api::host::HOST_PROTOCOL_VERSION,
-            principal: "operator".into(),
-            op: claw_api::host::HostOperation::Runtime,
-            run_id: String::new(),
-            body: serde_json::Value::Null,
-        },
-    )
-    .unwrap();
-    stream.write_all(b"\n").unwrap();
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).unwrap();
-    (child, serde_json::from_str(&line).unwrap())
+    }
 }
 
 #[cfg(all(unix, feature = "headless"))]

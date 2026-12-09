@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -41,7 +42,8 @@ class RunnerTests(unittest.TestCase):
         runner.save(self.out / 'rust-plan.json', dict(minimal=dict(argv=self.original_argv)))
         runner.save(self.out / 'retirement-completed.json', {})
         self.snapshot = dict(head='test-head', status='dirty', sources={}, indexEntriesSha256='test-index')
-        self.measurement = dict(withinBudget=True, combinedBytes=runner.STOP - 1)
+        self.measurement = dict(withinBudget=True, actualBytes=runner.STOP - 1,
+                                combinedBytes=runner.STOP - 1, budgetBytes=runner.BUDGET)
         self.client = mock.Mock(pid=111)
         self.client.poll.return_value = 0
         self.client.wait.return_value = 0
@@ -49,7 +51,7 @@ class RunnerTests(unittest.TestCase):
     def write_spec(self):
         self.spec_path.write_text(json.dumps(self.spec), encoding='utf-8')
 
-    def execute(self, **patches):
+    def execute(self, allow_cache_over_budget=False, **patches):
         arguments = dict(baseline=mock.Mock(return_value=self.snapshot),
             outside_measure=mock.Mock(return_value=self.measurement),
             invoke=mock.Mock(return_value=dict(exitCode=0, stdout='', stderr='')),
@@ -57,12 +59,26 @@ class RunnerTests(unittest.TestCase):
         arguments.update(patches)
         with mock.patch.multiple(runner, **arguments), mock.patch.object(runner.subprocess, 'Popen',
                 return_value=self.client) as start:
-            code = runner.run(self.root, self.board_path, self.prefix)
+            code = runner.run(self.root, self.board_path, self.prefix, allow_cache_over_budget)
             self.start_call = start.call_args
             return code
 
     def receipt(self, suffix='-result.json'):
         return runner.load(self.out / (self.prefix + suffix))
+
+    def test_baseline_reuses_quality_source_snapshot_without_changing_its_shape(self):
+        snapshot = dict(head='current-head', status='## branch\n', sources={'source.py': 'a' * 64},
+                        indexEntriesSha256='b' * 64)
+        capture = mock.Mock(return_value=snapshot)
+        module = mock.Mock(source_snapshot=capture)
+        spec = mock.Mock()
+        with mock.patch.object(runner.importlib.util, 'spec_from_file_location', return_value=spec) as load, \
+                mock.patch.object(runner.importlib.util, 'module_from_spec', return_value=module), \
+                mock.patch.object(runner.runpy, 'run_path', side_effect=AssertionError('nested runpy capture')):
+            self.assertEqual(runner.baseline(self.root), snapshot)
+        load.assert_called_once_with('mainline_source_snapshot', ROOT / 'scripts/quality-check.py')
+        spec.loader.exec_module.assert_called_once_with(module)
+        capture.assert_called_once_with(self.root)
 
     def test_prepare_preserves_registered_argv_resources_and_cache(self):
         out, _, spec, argv, owner = runner.prepare(self.root, self.board_path, self.prefix)
@@ -231,6 +247,12 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(process['clientTerminated'])
         self.assertTrue(result['sourceStable'])
         self.assertEqual(('Pass', 0, None), (result['result'], result['exitCode'], result['stopReason']))
+        self.assertFalse(result['cacheBudgetWaived'])
+        self.assertTrue(result['withinBudget'])
+        self.assertFalse(contract['cacheBudgetWaived'])
+        guard = self.start_call.args[0].index('/repo/scripts/verification-cache.py')
+        separator = self.start_call.args[0].index('--', guard + 2)
+        self.assertNotIn('--allow-over-budget', self.start_call.args[0][guard + 2:separator])
         self.assertTrue(result['registeredCommandActuallyStarted'])
         self.assertEqual(runner.sha(self.out / (self.prefix + '-source-before.json')), contract['sourceBeforeSha256'])
         self.assertEqual(900, contract['timeLimitSeconds'])
@@ -268,7 +290,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_independent_sample_budget_stop_remains_immediate(self):
         self.client.poll.return_value = None
-        reached = dict(self.measurement, combinedBytes=runner.STOP)
+        reached = dict(self.measurement, actualBytes=runner.STOP, combinedBytes=runner.STOP)
         measure = mock.Mock(side_effect=[dict(self.measurement), reached, dict(self.measurement)])
         with mock.patch.object(runner.time, 'sleep'), mock.patch.object(runner, 'print'), \
                 mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)) as stop:
@@ -276,6 +298,67 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(stop.call_args.kwargs['immediate'])
         self.assertEqual('StoppedByBudgetObservation', self.receipt()['stopReason'])
         self.assertEqual(runner.STOP, self.receipt()['observedPeakBytes'])
+
+    def test_default_preflight_still_rejects_over_budget_before_container_start(self):
+        over_budget = dict(self.measurement, withinBudget=False,
+                           actualBytes=runner.BUDGET + 1, combinedBytes=runner.BUDGET + 1,
+                           budgetBytes=runner.BUDGET)
+        with mock.patch.multiple(runner, baseline=mock.Mock(return_value=self.snapshot),
+                                 invoke=mock.Mock(return_value=dict(exitCode=0, stdout='', stderr='')),
+                                 outside_measure=mock.Mock(return_value=over_budget)), \
+             mock.patch.object(runner.subprocess, 'Popen') as start:
+            with self.assertRaisesRegex(ValueError, 'existing stop threshold'):
+                runner.run(self.root, self.board_path, self.prefix)
+        start.assert_not_called()
+
+    def test_explicit_cache_waiver_records_overage_and_keeps_time_bound_and_pass_scope(self):
+        self.client.poll.side_effect = [None, None, 0]
+        over_budget = dict(self.measurement, withinBudget=False,
+                           actualBytes=runner.BUDGET + 123, combinedBytes=runner.BUDGET + 123,
+                           budgetBytes=runner.BUDGET)
+        measure = mock.Mock(return_value=over_budget)
+        with mock.patch.object(runner.time, 'sleep'), mock.patch.object(runner, 'print'), \
+                mock.patch.object(runner, 'stop_owned') as stop:
+            self.assertEqual(0, self.execute(allow_cache_over_budget=True, outside_measure=measure))
+        contract = self.receipt('-contract.json')
+        process = self.receipt('-process.json')
+        result = self.receipt()
+        self.assertTrue(contract['cacheBudgetWaived'])
+        self.assertEqual(900, contract['timeLimitSeconds'])
+        self.assertIn('does not establish budget compliance', contract['limitation'])
+        self.assertIn('not an instantaneous peak guarantee', contract['limitation'])
+        self.assertTrue(process['cacheBudgetWaived'])
+        self.assertTrue(result['cacheBudgetWaived'])
+        self.assertFalse(result['withinBudget'])
+        self.assertEqual(over_budget, result['pre'])
+        self.assertEqual(over_budget, result['post'])
+        self.assertEqual([over_budget], result['samples'])
+        self.assertEqual(runner.BUDGET + 123, result['pre']['actualBytes'])
+        self.assertEqual(runner.BUDGET, result['post']['budgetBytes'])
+        self.assertEqual(runner.BUDGET + 123, result['observedPeakBytes'])
+        self.assertEqual('Pass', result['result'])
+        self.assertIn('UNVERIFIED', result['certification'])
+        self.assertIn('budget conformance was not established', result['certification'])
+        stop.assert_not_called()
+        self.assertEqual(3, measure.call_count)
+        command = self.start_call.args[0]
+        guard = command.index('/repo/scripts/verification-cache.py')
+        separator = command.index('--', guard + 2)
+        self.assertEqual(['--control', '/control', '--native', '/native', '--allow-over-budget'],
+                         command[guard + 2:separator])
+        self.assertEqual(['cargo', 'test', '--locked', '-p', 'claw-runtime', '--lib'],
+                         command[separator + 1:])
+
+    def test_budget_waiver_is_off_by_default_and_explicit_at_cli(self):
+        with mock.patch.object(runner, 'repository_path', return_value=self.board_path), \
+             mock.patch.object(runner, 'run', return_value=0) as run:
+            self.assertEqual(0, runner.main(['--board', str(self.board_path),
+                                             '--allow-cache-over-budget', self.prefix]))
+        self.assertTrue(run.call_args.args[3])
+        with mock.patch.object(runner, 'repository_path', return_value=self.board_path), \
+             mock.patch.object(runner, 'run', return_value=0) as run:
+            self.assertEqual(0, runner.main([self.prefix]))
+        self.assertFalse(run.call_args.args[3])
 
     def test_direct_cargo_merges_at_process_boundary_and_proof_failure_keeps_outer(self):
         producer = mock.Mock(return_value=False)
@@ -286,8 +369,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(('Pass', 0), (self.receipt()['result'], self.receipt()['exitCode']))
 
     def make_proof_fixture(self, failed=False, missing=False):
-        source_names = ('scripts/mainline-run.py', 'scripts/mainline-test-evidence.ps1',
-            'scripts/quality-contracts.psm1', 'scripts/quality-gates.json', 'scripts/quality-plan.py')
+        source_names = ('scripts/mainline-run.py', 'scripts/mainline-test-evidence.py',
+            'scripts/quality-test-evidence.py', 'scripts/quality-gates.json', 'scripts/quality-plan.py')
         for name in source_names:
             target = self.root / name
             target.parent.mkdir(exist_ok=True)
@@ -324,14 +407,14 @@ class RunnerTests(unittest.TestCase):
         runner.save(self.out / (self.prefix + '-contract.json'), dict(captureMode='merged-at-process',
             sourceBeforeSha256=runner.sha(self.out / (self.prefix + '-source-before.json'))))
 
-    def run_original_parser(self):
-        return subprocess.run(['pwsh', '-NoProfile', '-File', str(ROOT / 'scripts/mainline-test-evidence.ps1'),
-            '-Root', str(self.root), '-EvidenceDirectory', str(self.out), '-Prefix', self.prefix],
+    def run_python_parser(self):
+        return subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/mainline-test-evidence.py'),
+            '--root', str(self.root), '--evidence-directory', str(self.out), '--prefix', self.prefix],
             capture_output=True, text=True, encoding='utf-8', timeout=30)
 
-    def test_original_helper_binds_workspace_specs_and_interleaved_sections(self):
+    def test_python_helper_binds_workspace_specs_and_interleaved_sections(self):
         self.make_proof_fixture()
-        parsed = self.run_original_parser()
+        parsed = self.run_python_parser()
         self.assertEqual(0, parsed.returncode, parsed.stderr)
         proof = json.loads(parsed.stdout)
         self.assertTrue(proof['passed'])
@@ -350,9 +433,9 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(2, rows['graph-recovery-contract']['section']['ExecutedTests'])
         self.assertEqual(1, rows['graph-recovery-contract']['section']['FilterMatches'])
 
-    def test_original_helper_preserves_parent_fail_and_missing_section(self):
+    def test_python_helper_preserves_parent_fail_and_missing_section(self):
         self.make_proof_fixture(failed=True, missing=True)
-        parsed = self.run_original_parser()
+        parsed = self.run_python_parser()
         self.assertEqual(0, parsed.returncode, parsed.stderr)
         proof = json.loads(parsed.stdout)
         self.assertFalse(proof['passed'])
@@ -360,28 +443,90 @@ class RunnerTests(unittest.TestCase):
         self.assertIsNone(rows['sandbox-boundary-contract']['section'])
         self.assertEqual('Fail', self.receipt()['result'])
 
-    def test_original_helper_rejects_log_tamper_and_unstable_terminal(self):
+    def test_python_helper_rejects_log_tamper_and_unstable_terminal(self):
         self.make_proof_fixture()
         (self.out / (self.prefix + '.stdout')).write_text('changed', encoding='utf-8')
-        parsed = self.run_original_parser()
+        parsed = self.run_python_parser()
         self.assertNotEqual(0, parsed.returncode)
         self.assertIn('input hash changed', parsed.stderr)
 
-    def test_workspace_helper_rejects_catalog_source_drift(self):
+    def test_python_helper_rejects_catalog_source_drift(self):
         self.make_proof_fixture()
         with (self.root / 'scripts/quality-gates.json').open('a', encoding='utf-8') as stream:
             stream.write('\n')
-        parsed = self.run_original_parser()
+        parsed = self.run_python_parser()
         self.assertNotEqual(0, parsed.returncode)
         self.assertIn('Proof source changed: scripts/quality-gates.json', parsed.stderr)
 
-    def test_workspace_helper_rejects_planner_source_drift(self):
+    def test_python_helper_rejects_planner_source_drift(self):
         self.make_proof_fixture()
         with (self.root / 'scripts/quality-plan.py').open('a', encoding='utf-8') as stream:
             stream.write('\n')
-        parsed = self.run_original_parser()
+        parsed = self.run_python_parser()
         self.assertNotEqual(0, parsed.returncode)
         self.assertIn('Proof source changed: scripts/quality-plan.py', parsed.stderr)
+
+    def test_python_proof_matches_legacy_helper_schema_and_workspace_attribution(self):
+        self.make_proof_fixture()
+        python_result = self.run_python_parser()
+        self.assertEqual(0, python_result.returncode, python_result.stderr)
+        python_proof = json.loads(python_result.stdout)
+        outer_sha = runner.sha(self.out / (self.prefix + '-result.json'))
+        stdout_sha = runner.sha(self.out / (self.prefix + '.stdout'))
+        stderr_sha = runner.sha(self.out / (self.prefix + '.stderr'))
+        legacy_schema_fixture = {
+            'schemaVersion': 1,
+            'name': 'test-workspace',
+            'command': ['cargo', 'test', '--locked', '--workspace', '--no-fail-fast'],
+            'parser': 'scripts/quality-test-evidence.py:test_execution_evidence',
+            'parserSha256': self.snapshot['sources']['scripts/quality-test-evidence.py'],
+            'helperSha256': self.snapshot['sources']['scripts/mainline-test-evidence.py'],
+            'outerResultSha256': outer_sha,
+            'stdoutSha256': stdout_sha,
+            'stderrSha256': stderr_sha,
+            'captureMode': 'merged-at-process',
+            'logPath': '.sisyphus/evidence/task-r1/example.stdout',
+            'logSha256': stdout_sha,
+            'runningTests': 8,
+            'executedTests': 8,
+            'completeParentSummaries': 6,
+            'testSummaries': [
+                'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s',
+                'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s',
+                'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s',
+                'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s',
+                'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s',
+                'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s',
+            ],
+            'passed': True,
+            'scope': 'Python Cargo global nonzero-execution parser on a terminal merged FD log. Global tallies may include child summaries; workspace attribution uses the section parser. No product command rerun.',
+        }
+        self.assertEqual(legacy_schema_fixture, {key: python_proof[key] for key in legacy_schema_fixture})
+        self.assertEqual(set(legacy_schema_fixture) | {'workspaceAttribution'}, set(python_proof))
+        attribution = python_proof['workspaceAttribution']
+        self.assertEqual({
+            'sourceGate': 'test-workspace', 'registrySource': 'scripts/quality-gates.json',
+            'registrySha256': self.snapshot['sources']['scripts/quality-gates.json'],
+            'plannerSource': 'scripts/quality-plan.py',
+            'plannerSha256': self.snapshot['sources']['scripts/quality-plan.py'],
+            'runIdentity': outer_sha, 'logPath': legacy_schema_fixture['logPath'],
+            'logSha256': stdout_sha,
+        }, {key: attribution[key] for key in ('sourceGate', 'registrySource', 'registrySha256',
+            'plannerSource', 'plannerSha256', 'runIdentity', 'logPath', 'logSha256')})
+        rows = {row['name']: row for row in attribution['rows']}
+        self.assertEqual({'graph-recovery-contract', 'state-backup-contract',
+            'runtime-services-recovery-contract', 'config-preimage-contract',
+            'file-preimage-contract', 'security-boundary-contract',
+            'sandbox-boundary-contract', 'audit-chain-contract'}, set(rows))
+        self.assertEqual({'SourceGate': 'test-workspace', 'SectionKind': 'unittests src/lib.rs',
+            'SectionBin': 'claw_runtime', 'Filter': 'graph::tests', 'RequiredTests': []},
+            rows['graph-recovery-contract']['spec'])
+        self.assertEqual({'SectionHeader': 'Running unittests src/lib.rs (/target/debug/deps/claw_runtime-abcd)',
+            'RunningTests': 2, 'ExecutedTests': 2, 'FilterMatches': 1, 'MissingTests': []},
+            rows['graph-recovery-contract']['section'])
+        self.assertTrue(runner.publish_test_evidence(self.root, self.out, self.prefix))
+        published = self.receipt('-test-evidence.json')
+        self.assertEqual(outer_sha, published['outerResultSha256'])
 
     def test_zero_test_proof_is_retained_without_helper_failure(self):
         self.make_proof_fixture()
@@ -402,11 +547,26 @@ class RunnerTests(unittest.TestCase):
     def test_proof_failure_has_own_receipt_and_does_not_rewrite_product_result(self):
         self.make_proof_fixture()
         original = (self.out / (self.prefix + '-result.json')).read_bytes()
-        with mock.patch.object(runner, 'invoke', return_value=dict(exitCode=1, stdout='', stderr='parser failed')):
+        (self.out / (self.prefix + '-source-after.json')).write_text('{invalid', encoding='utf-8')
+        self.assertFalse(runner.publish_test_evidence(self.root, self.out, self.prefix))
+        self.assertEqual(original, (self.out / (self.prefix + '-result.json')).read_bytes())
+        failure = self.receipt('-proof-failure.json')
+        self.assertEqual(1, failure['invocation']['exitCode'])
+        self.assertIn('UNVERIFIED', failure['certification'])
+        self.assertFalse((self.out / (self.prefix + '-test-evidence.json')).exists())
+
+    def test_unrelated_python_proof_receipt_is_rejected_and_retained_unverified(self):
+        self.make_proof_fixture()
+        original = (self.out / (self.prefix + '-result.json')).read_bytes()
+        unrelated = dict(outerResultSha256='0' * 64, passed=True)
+        invocation = dict(argv=['python', 'proof'], exitCode=0,
+                          stdout=json.dumps(unrelated), stderr='')
+        with mock.patch.object(runner, 'invoke', return_value=invocation):
             self.assertFalse(runner.publish_test_evidence(self.root, self.out, self.prefix))
         self.assertEqual(original, (self.out / (self.prefix + '-result.json')).read_bytes())
-        self.assertEqual(1, self.receipt('-proof-failure.json')['invocation']['exitCode'])
-        self.assertFalse((self.out / (self.prefix + '-test-evidence.json')).exists())
+        failure = self.receipt('-proof-failure.json')
+        self.assertIn('unrelated outer result', failure['error'])
+        self.assertIn('UNVERIFIED', failure['certification'])
 
     def test_ctrl_c_stops_only_owned_container_and_waits_for_client(self):
         self.client.poll.return_value = None

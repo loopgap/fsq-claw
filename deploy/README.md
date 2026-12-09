@@ -43,4 +43,4 @@
 
 ## 与门禁的关系
 
-`scripts/check-deploy-contracts.ps1` 对 `deploy/` 下所有 `*.sh` 执行 `bash -n` 与 `shellcheck --severity=warning`（与 `scripts/deploy/` 同一套纪律）。新增板卡脚本自动纳入，不需要改门禁脚本。
+`scripts/quality-native-gates.py --gate deploy-script-contracts` 对 `deploy/` 下所有 `*.sh` 执行 `bash -n` 与 `shellcheck --severity=warning`（与 `scripts/deploy/` 同一套纪律）。新增板卡脚本自动纳入，不需要改门禁脚本。

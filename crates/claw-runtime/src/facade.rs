@@ -7274,8 +7274,8 @@ impl RuntimeFacade {
         // after its own durable write. The inherited value is still the right one to
         // start from, but only because every writer publishes durable state first and
         // then writes memory -- there is no type-level proof of that ordering.
-        // scripts/check-governance.ps1 fails closed if a new writer appears outside the
-        // known publisher set.
+        // quality-native-gates.py --gate governance-contract fails closed if a new
+        // writer appears outside the known publisher set.
         let mut messages = MessagesWrite::Keep;
         let mut pending_action = PendingActionWrite::Keep;
         let mut ack_required = snapshot.ack_required;

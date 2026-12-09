@@ -1,0 +1,322 @@
+"""CI adapters preserve test proof, artifact bindings and failure behavior."""
+
+import argparse
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[3]
+SPEC = importlib.util.spec_from_file_location('quality_ci', ROOT / 'scripts/quality-ci.py')
+ci = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(ci)
+
+
+def binary_fixture(path, machine=0x8664, stack=2 * 1024 * 1024):
+    data = bytearray(512)
+    data[:2] = b'MZ'
+    struct.pack_into('<I', data, 0x3c, 64)
+    data[64:68] = b'PE\0\0'
+    struct.pack_into('<H', data, 68, machine)
+    struct.pack_into('<H', data, 84, 240)
+    struct.pack_into('<H', data, 88, 0x20b)
+    struct.pack_into('<Q', data, 160, stack)
+    struct.pack_into('<I', data, 196, 16)
+    path.write_bytes(data)
+
+
+class CiTests(unittest.TestCase):
+    def run_proof(self, root, name, output, framework='Cargo', exit_code=0, **options):
+        argv = [sys.executable, '-B', '-c', 'import sys; print(' + repr(output) + '); sys.exit(' + str(exit_code) + ')']
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = ci.test_command(argv, framework, log_root=root / name, **options)
+        receipt = json.loads((root / name / 'result.json').read_text(encoding='utf-8'))
+        return code, receipt
+
+    def test_real_test_proof_rejects_empty_partial_failure_and_wrong_section(self):
+        header = '     Running tests/fixture.rs (target/debug/deps/fixture-12345678)\n'
+        successful = header + 'running 1 test\ntest expected ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;\n'
+        cases = [
+            ('pass', successful, 0, 'fixture', 0),
+            ('empty', 'running 0 tests\ntest result: ok. 0 passed; 0 failed;', 0, 'fixture', 1),
+            ('partial', header + 'running 1 test\ntest expected ...', 0, 'fixture', 1),
+            ('wrong-section', successful, 0, 'other', 1),
+            ('failed', successful, 1, 'fixture', 1),
+        ]
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as temporary:
+            root = Path(temporary)
+            for name, output, child_exit, section, expected in cases:
+                with self.subTest(name=name):
+                    code, receipt = self.run_proof(root, name, output, exit_code=child_exit,
+                        section_kind='tests/fixture.rs', section_bin=section, required_tests=['expected'])
+                    self.assertEqual(code, expected)
+                    self.assertEqual(receipt['Passed'], expected == 0)
+                    self.assertEqual(ci.digest(root / name / 'test.log'), receipt['LogSha256'])
+
+    def test_unittest_skips_do_not_count_as_execution(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as temporary:
+            root = Path(temporary)
+            code, receipt = self.run_proof(root, 'skipped', 'Ran 2 tests in 0.001s\nOK (skipped=2)', framework='Unittest')
+            self.assertEqual(code, 1)
+            self.assertEqual(receipt['ExecutedTests'], 0)
+            code, receipt = self.run_proof(root, 'executed', 'Ran 2 tests in 0.001s\nOK (skipped=1)', framework='Unittest')
+            self.assertEqual(code, 0)
+            self.assertEqual(receipt['ExecutedTests'], 1)
+
+    def test_real_nested_unittest_receipt_counts_only_outer_runner(self):
+        source = (
+            'import unittest\n'
+            'class Inner(unittest.TestCase):\n'
+            ' def test_one(self): pass\n'
+            ' def test_two(self): pass\n'
+            'class Outer(unittest.TestCase):\n'
+            ' def test_nested(self):\n'
+            '  result = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(Inner))\n'
+            '  self.assertTrue(result.wasSuccessful())\n'
+            'unittest.main(defaultTest="Outer")\n'
+        )
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as temporary:
+            log_root = Path(temporary) / 'nested'
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = ci.test_command([sys.executable, '-B', '-c', source], 'Unittest', log_root=log_root)
+            receipt = json.loads((log_root / 'result.json').read_text(encoding='utf-8'))
+            self.assertEqual(code, 0)
+            self.assertEqual((receipt['RunningTests'], receipt['ExecutedTests']), (1, 1))
+            log = (log_root / 'test.log').read_text(encoding='utf-8')
+            self.assertIn('Ran 2 tests', log)
+            self.assertIn('Ran 1 test', log)
+            self.assertEqual(ci.digest(log_root / 'test.log'), receipt['LogSha256'])
+
+    def test_proof_rejects_mismatched_section_arguments_before_start(self):
+        with patch.object(ci, 'load') as loader:
+            with self.assertRaises(ValueError):
+                ci.test_command(['unused'], 'Cargo', section_kind='only-kind')
+            loader.assert_not_called()
+
+    def test_exact_rust_pin_rejects_prefix_version(self):
+        with patch.object(ci, 'checked', return_value='rustc 1.99.10 (hash date)'):
+            with self.assertRaises(ValueError):
+                ci.assert_rust()
+        with patch.object(ci, 'checked', side_effect=['rustc 1.99.1 (hash date)', '1.99.10-x86_64-pc-windows-msvc (default)']):
+            with self.assertRaises(ValueError):
+                ci.assert_rust(include_active=True)
+        with patch.object(ci, 'checked', side_effect=['rustc 1.99.1 (hash date)', '1.99.1-x86_64-pc-windows-msvc (directory override)']):
+            self.assertTrue(ci.assert_rust(include_active=True).startswith('rustc 1.99.1 '))
+
+    def test_pe_validation_reuses_release_parser(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = Path(temporary) / 'claw.exe'
+            binary_fixture(binary)
+            info = ci.pe_info(binary)
+            self.assertEqual(info, {'machine': '0x8664', 'architecture': 'x86-64',
+                                    'stackReserveBytes': 2097152, 'signed': False})
+            binary_fixture(binary, machine=0xaa64)
+            with self.assertRaises(ValueError):
+                ci.pe_info(binary)
+            binary.write_bytes(b'MZ')
+            with self.assertRaises(ValueError):
+                ci.pe_info(binary)
+
+    def test_windows_artifact_manifest_binds_both_locks_and_workflow(self):
+        arguments = argparse.Namespace(variant='minimal', features='minimal', target='x86_64-pc-windows-msvc',
+            profile='embedded-release', profile_dir='embedded-release', max_bytes=5242880,
+            machine='0x8664', architecture='x86-64')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            report, binary = root / 'report', root / 'claw.exe'
+            binary_fixture(binary)
+            environment = {'REPORT_DIR': str(report), 'BINARY_PATH': str(binary), 'GITHUB_RUN_ID': '123',
+                'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_REPOSITORY': 'owner/repo', 'GITHUB_SHA': 'a' * 40,
+                'GITHUB_REF': 'refs/heads/main', 'GITHUB_WORKFLOW_REF': 'owner/repo/.github/workflows/quality.yml@refs/heads/main'}
+            with patch.object(os, 'environ', dict(os.environ, **environment)), patch.object(ci, 'assert_rust', return_value='rustc 1.99.1 (test)'), \
+                    patch.object(ci, 'checked', return_value='cargo 1.99.1 (test)'):
+                self.assertEqual(ci.windows_verify(arguments), 0)
+            manifest = json.loads((report / 'artifact-manifest.json').read_text(encoding='utf-8'))
+            self.assertEqual(manifest['provenance']['runAttempt'], 2)
+            self.assertEqual(manifest['headSha'], 'a' * 40)
+            self.assertEqual(manifest['profileDir'], 'embedded-release')
+            self.assertEqual(manifest['artifactSha256'], ci.digest(binary))
+            self.assertEqual(set(manifest['lockfiles']), {'Cargo.lock', 'crates/claw-gui/package-lock.json'})
+            self.assertEqual(manifest['features'], '--no-default-features --features minimal')
+
+    def test_windows_size_and_stack_contracts_fail_before_copy(self):
+        arguments = argparse.Namespace(variant='minimal', features='minimal', target='x86_64-pc-windows-msvc',
+            profile='embedded-release', profile_dir='embedded-release', max_bytes=10,
+            machine='0x8664', architecture='x86-64')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binary = root / 'claw.exe'
+            binary_fixture(binary, stack=1024)
+            with patch.object(os, 'environ', dict(os.environ, REPORT_DIR=str(root / 'report'), BINARY_PATH=str(binary))):
+                with self.assertRaisesRegex(ValueError, 'size budget'):
+                    ci.windows_verify(arguments)
+                arguments.max_bytes = 5242880
+                with patch.object(ci, 'assert_rust'), patch.object(ci, 'checked'):
+                    with self.assertRaisesRegex(ValueError, 'stack reserve'):
+                        ci.windows_verify(arguments)
+            self.assertFalse((root / 'report').exists())
+
+    def test_gui_raw_audits_survive_malformed_full_and_failing_production(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            production = json.dumps({'auditReportVersion': 2, 'vulnerabilities': {},
+                                     'metadata': {'vulnerabilities': {'info': 0, 'low': 0, 'moderate': 0,
+                                                                     'high': 0, 'critical': 0, 'total': 0}}})
+            results = [subprocess.CompletedProcess([], 0, 'malformed'), subprocess.CompletedProcess([], 2, production)]
+            with patch.object(ci, 'command', side_effect=results), patch.object(ci, 'append_actions') as output, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ci.gui_audits(root), 1)
+            self.assertEqual((root / 'npm-audit.json').read_text(encoding='utf-8'), 'malformed')
+            self.assertEqual((root / 'npm-audit-production.json').read_text(encoding='utf-8'), production)
+            values = output.call_args[0][1]
+            self.assertEqual(values['full_outcome'], 'failure')
+            self.assertEqual(values['production_outcome'], 'failure')
+            self.assertEqual(values['json_sha256'], ci.digest(root / 'npm-audit.json'))
+
+    def test_rc_commands_preserve_validate_only_and_assembly_arguments(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            env = {'RUNNER_TEMP': temporary, 'QUALITY_RUN_ID': '123', 'EXPECTED_COMMIT': 'a' * 40,
+                   'RC_QUALITY_RUN_PROVENANCE': 'provenance.json', 'RC_SBOM_TOOL_VERSIONS': 'tools.json',
+                   'NSIS_PATH': 'installer.exe'}
+            with patch.object(os, 'environ', dict(os.environ, **env)), patch.object(ci.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run, \
+                    patch.object(ci, 'append_actions') as output:
+                self.assertEqual(ci.rc_validate(), 0)
+                self.assertIn('--validate-only', run.call_args[0][0])
+                self.assertNotIn('--nsis-path', run.call_args[0][0])
+                self.assertEqual(ci.rc_validate(assemble=True), 0)
+                self.assertNotIn('--validate-only', run.call_args[0][0])
+                self.assertIn('--nsis-path', run.call_args[0][0])
+                self.assertEqual(output.call_args[0][0], 'GITHUB_ENV')
+
+    def test_npm_binary_record_hashes_the_executed_cli(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            launcher = directory / 'npm.cmd'
+            launcher.write_text('launcher')
+            cli = directory / 'node_modules/npm/bin/npm-cli.js'
+            cli.parent.mkdir(parents=True)
+            cli.write_text('actual npm program')
+            with patch.object(ci.shutil, 'which', return_value=str(launcher)):
+                record = ci.binary_record('npm.cmd')
+            self.assertEqual(record['command'], 'npm.cmd')
+            self.assertEqual(Path(record['path']), cli)
+            self.assertEqual(record['sha256'], ci.digest(cli))
+
+    def test_sbom_preparation_keeps_pins_cli_hashes_and_runner_environment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            environment = {'CARGO_HOME': str(directory / 'cargo'), 'NPM_CONFIG_CACHE': str(directory / 'npm'),
+                           'RUNNER_TEMP': str(directory)}
+            versions = ['cargo-cyclonedx 0.5.9', 'cargo-about 0.9.1', '6.0.0', 'v24.14.0', '11.10.0']
+            with patch.object(os, 'environ', dict(os.environ, **environment)), patch.object(ci, 'checked', side_effect=versions) as checked, \
+                    patch.object(ci, 'install') as installed, \
+                    patch.object(ci, 'binary_record', side_effect=lambda name: {'command': name, 'path': name, 'sha256': 'a' * 64}), \
+                    patch.object(ci, 'append_actions') as actions:
+                self.assertEqual(ci.rc_prepare_tools(), 0)
+            record = json.loads((directory / 'rc-sbom-tool-versions.json').read_text(encoding='utf-8'))
+            self.assertEqual(record['cargoCyclonedx'], 'cargo-cyclonedx 0.5.9')
+            self.assertEqual(set(record['binaries']), {'cargo', 'cargoCyclonedx', 'cargoAbout', 'node', 'npm', 'npx'})
+            self.assertIn(['cargo', 'install', '--locked', '--version', '0.5.9', 'cargo-cyclonedx'],
+                          [call.args[0] for call in installed.call_args_list])
+            self.assertEqual(actions.call_args[0][1]['NPM_CONFIG_CACHE'], directory / 'npm')
+
+    def test_sbom_preparation_rejects_prefix_version_before_tool_receipt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            environment = {'CARGO_HOME': str(directory / 'cargo'), 'NPM_CONFIG_CACHE': str(directory / 'npm'),
+                           'RUNNER_TEMP': str(directory)}
+            versions = ['cargo-cyclonedx 0.5.90', 'cargo-about 0.9.1', '6.0.0', 'v24.14.0', '11.10.0']
+            with patch.object(os, 'environ', dict(os.environ, **environment)), patch.object(ci, 'install'), patch.object(ci, 'checked', side_effect=versions):
+                with self.assertRaisesRegex(ValueError, 'cargoCyclonedx'):
+                    ci.rc_prepare_tools()
+            self.assertFalse((directory / 'rc-sbom-tool-versions.json').exists())
+
+    def test_installer_streams_and_rejects_failed_exit(self):
+        process = ci.load('quality-process')
+        with patch.object(process, 'execution_command', return_value=['resolved-tool']), \
+                patch.object(ci.subprocess, 'run', return_value=subprocess.CompletedProcess([], 9)) as run:
+            with self.assertRaisesRegex(ValueError, 'failed'):
+                ci.install(['tool', 'install'])
+        self.assertEqual(run.call_args[0][0], ['resolved-tool'])
+        self.assertNotIn('stdout', run.call_args.kwargs)
+        self.assertNotIn('stderr', run.call_args.kwargs)
+
+    def test_cleanup_is_confined_to_generated_staging(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary = Path(temporary)
+            output = temporary / '.tmp/rc-candidate-123'
+            staging = output / '.staging'
+            staging.mkdir(parents=True)
+            (staging / 'generated').write_text('generated')
+            (output / 'keep').write_text('keep')
+            with patch.object(os, 'environ', dict(os.environ, RUNNER_TEMP=str(temporary), QUALITY_RUN_ID='123')):
+                self.assertEqual(ci.rc_clean_staging(), 0)
+            self.assertFalse(staging.exists())
+            self.assertEqual((output / 'keep').read_text(), 'keep')
+            with patch.object(os, 'environ', dict(os.environ, RUNNER_TEMP=str(temporary), QUALITY_RUN_ID='../escape')):
+                with self.assertRaises(ValueError):
+                    ci.rc_clean_staging()
+
+    def test_actions_values_reject_newline_injection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'outputs'
+            with patch.object(os, 'environ', dict(os.environ, GITHUB_OUTPUT=str(output))):
+                with self.assertRaises(ValueError):
+                    ci.append_actions('GITHUB_OUTPUT', {'value': 'first\nforged=true'})
+            self.assertEqual(output.read_text(), '')
+
+    def test_workflows_have_no_powershell_and_preserve_jobs_matrices_artifacts(self):
+        quality = (ROOT / '.github/workflows/quality.yml').read_text(encoding='utf-8')
+        release = (ROOT / '.github/workflows/release-candidate.yml').read_text(encoding='utf-8')
+        for text in (quality, release):
+            self.assertNotRegex(text, r'(?i)pwsh|\.ps1\b|\.psm1\b')
+            self.assertIn('python-version: "3.15.2"', text)
+        jobs = re.findall(r'^  ([\w-]+):$', quality.split('\njobs:\n', 1)[1], re.M)
+        self.assertEqual(jobs, ['gateway-and-embodied', 'fmt', 'clippy', 'rustdoc', 'repository-hygiene',
+            'governance', 'test', 'recovery-contracts', 'hardware-contracts', 'binary-size',
+            'windows-binary-size', 'gui', 'security', 'evidence-summary'])
+        for marker in ('profile: linux-embedded', 'variant: linux-embedded-aarch64', 'profile: minimal',
+                       'variant: pc-agent', 'variant: minimal', 'name: npm-audit-evidence',
+                       'name: cargo-audit-evidence', 'name: quality-gate-evidence', 'name: binary-size-windows-${{ matrix.variant }}'):
+            self.assertIn(marker, quality)
+        for marker in ('getWorkflowRun', 'getWorkflow', 'run.head_sha', 'run.run_attempt', 'run.conclusion',
+                       'rc-validate', 'rc-prepare-tools', 'rc-resolve-target', 'rc-smoke', 'rc-assemble',
+                       'rc-clean-staging', 'pattern: binary-size-*', 'retention-days: 14', 'actions: read',
+                       'required: true', 'cancel-in-progress: false'):
+            self.assertIn(marker, release)
+
+    def test_mainline_regressions_have_frozen_git_history_in_ci(self):
+        quality = (ROOT / '.github/workflows/quality.yml').read_text(encoding='utf-8')
+        embodied = quality.split('\n  gateway-and-embodied:\n', 1)[1].split('\n  fmt:\n', 1)[0]
+        self.assertRegex(embodied, r'(?m)^      - uses: actions/checkout@v4\n'
+                         r'        with:\n(?:          #[^\n]*\n)*          fetch-depth: 0$')
+        self.assertIn('python -B -m unittest discover -s tools/embodied/tests', embodied)
+        wrapper = (ROOT / 'tools/embodied/tests/test_mainline_automation.py').read_text(encoding='utf-8')
+        self.assertIn('loader.discover(directory, pattern="test_mainline_*.py"', wrapper)
+
+    def test_windows_and_linux_run_the_complete_python_framework(self):
+        quality = (ROOT / '.github/workflows/quality.yml').read_text(encoding='utf-8')
+        linux = quality.split('\n  gateway-and-embodied:\n', 1)[1].split('\n  fmt:\n', 1)[0]
+        windows = quality.split('\n  test:\n', 1)[1].split('\n  recovery-contracts:\n', 1)[0]
+        command = 'python -B scripts/quality-ci.py test --format Unittest -- python -B -m unittest discover -s tools/embodied/tests'
+        self.assertIn('runs-on: ubuntu-latest', linux)
+        self.assertIn(command, linux)
+        self.assertIn("fetch-depth: ${{ matrix.os == 'windows-latest' && matrix.profile == 'pc-agent' && '0' || '1' }}", windows)
+        self.assertRegex(windows, r"- name: Test Python framework on Windows\n"
+                         r"        if: matrix.os == 'windows-latest' && matrix.profile == 'pc-agent'\n"
+                         r"        run: >-\n          " + re.escape(command))
+        self.assertTrue((ROOT / 'tools/embodied/tests/test_promote_release_candidate.py').is_file())
+
+
+if __name__ == '__main__':
+    unittest.main()

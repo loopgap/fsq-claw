@@ -2,7 +2,7 @@
 
 当前候选已按功能、测试和文档保存到本地分支 `codex/workspace-closure-20261127`，整体仍为 **UNVERIFIED**。分项回归支持已注明的行为；当前提交的完整门禁、干净树、发布产物和适用原生运行证据尚未收齐。
 
-本文件只描述当前可核对的能力与限制。[运行时架构](CLAW_RUNTIME_ARCHITECTURE.md)定义共享执行路径，[Microduck TODO](specs/2026-11-19-microduck-runtime-todo.md)是唯一推进清单，[整合设计](specs/2026-11-22-microduck-integrated-design.md)规定剩余接口、故障验证和部署后升级。
+本文件只描述当前可核对的能力与限制。[运行时架构](CLAW_RUNTIME_ARCHITECTURE.md)定义共享执行路径，[主线任务看板](specs/2026-12-04-mainline-task-board.md)是唯一进度入口，[Microduck TODO](specs/2026-11-19-microduck-runtime-todo.md)保留需求和验收约束，[整合设计](specs/2026-11-22-microduck-integrated-design.md)规定剩余接口、故障验证和部署后升级。
 
 ## 证据使用规则
 
@@ -27,7 +27,7 @@
 
 GUI 分项改动保存在 `8ef03d0`，取消和相机夹具校准保存在 `f9b6ee6`。这些提交及更早局部成功不构成当前完整验收。
 
-统一 Linux 验证镜像由 [docker/verify.Dockerfile](../docker/verify.Dockerfile)构建，固定身份由[镜像门禁](../tests/quality_verify_image.ps1)核对。门禁、MuJoCo 和双架构部署 SDK 共用这一入口；检查容器退出即删除，缓存复用已登记的仓库外数据根。Docker 逻辑空间与 Windows VHDX 实际压缩分别验收。
+统一 Linux 验证镜像由 [docker/verify.Dockerfile](../docker/verify.Dockerfile)构建，固定身份由[镜像门禁](../scripts/verification-image.py)核对。门禁、MuJoCo 和双架构部署 SDK 共用这一入口；检查容器退出即删除，缓存复用已登记的仓库外数据根。Docker 逻辑空间与 Windows VHDX 实际压缩分别验收。
 
 ## 剩余收口
 
