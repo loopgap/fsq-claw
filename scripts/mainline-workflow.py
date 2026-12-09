@@ -745,10 +745,14 @@ def main(argv=None):
     parser.add_argument('--plan')
     parser.add_argument('--retirement')
     parser.add_argument('--quality-report')
+    parser.add_argument('--allow-cache-over-budget', action='store_true',
+                        help='pass the explicit cache-budget waiver to the bounded runner')
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
     if args.quality_report is not None and args.action != 'sync':
         raise ValueError('--quality-report is only accepted by sync')
+    if args.allow_cache_over_budget and args.action != 'run':
+        raise ValueError('--allow-cache-over-budget is only accepted by run')
     board_path = checked_path(ROOT, args.board)
     with workflow_lock(ROOT) as work:
         if args.action == 'status':
@@ -788,8 +792,12 @@ def main(argv=None):
                     raise ValueError('Registered bounded runner is missing')
                 process = None
                 try:
-                    process = subprocess.Popen([sys.executable, '-u', '-B', str(runner),
-                        '--board', str(board_path), args.prefix], cwd=ROOT)
+                    runner_args = [sys.executable, '-u', '-B', str(runner),
+                        '--board', str(board_path)]
+                    if args.allow_cache_over_budget:
+                        runner_args.append('--allow-cache-over-budget')
+                    runner_args.append(args.prefix)
+                    process = subprocess.Popen(runner_args, cwd=ROOT)
                     interrupted = False
                     while True:
                         try:

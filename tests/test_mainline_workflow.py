@@ -907,6 +907,20 @@ class WorkflowTests(unittest.TestCase):
         run.assert_called_once()
         self.assertEqual(['--board', str(self.board_path), 'run-one'], run.call_args.args[0][-3:])
         sync.assert_called_once()
+        run.reset_mock()
+        child.wait.return_value = 0
+        with mock.patch.object(workflow, 'ROOT', self.root), \
+             mock.patch.object(workflow.subprocess, 'Popen', return_value=child) as waived_run, \
+             mock.patch.object(workflow, 'sync', return_value={'changed': True}):
+            self.assertEqual(0, workflow.main(['run', 'run-one', '--board', str(self.board_path),
+                '--evidence-dir', str(self.evidence), '--baseline', str(self.evidence / 'baseline.json'),
+                '--allow-cache-over-budget']))
+        waived_run.assert_called_once()
+        self.assertEqual(['--board', str(self.board_path), '--allow-cache-over-budget', 'run-one'],
+                         waived_run.call_args.args[0][-4:])
+        with mock.patch.object(workflow, 'ROOT', self.root):
+            with self.assertRaisesRegex(ValueError, 'only accepted by run'):
+                workflow.main(['status', '--board', str(self.board_path), '--allow-cache-over-budget'])
         spec['command'] = ['cargo', 'test', '--ignored']
         (self.evidence / 'wrong-command.spec.json').write_bytes(workflow.encoded(spec))
         with mock.patch.object(workflow, 'ROOT', self.root), \
