@@ -457,6 +457,8 @@ struct RequestAdmission {
     mode: RunAdmission,
     generation: u64,
     claim_started: oneshot::Sender<()>,
+    #[cfg(all(feature = "robot", unix))]
+    stop_handoff_ready: oneshot::Sender<claw_tools::robot::microduck_motion::StopHandoffMonitor>,
 }
 
 struct RunControl {
@@ -2818,6 +2820,8 @@ impl RuntimeFacade {
         let (claim_started, mut claim_handoff) = oneshot::channel();
         // Only durable claim work outlives its caller; abandoned preparation releases admission.
         let worker = tokio::spawn(async move {
+            #[cfg(all(feature = "robot", unix))]
+            let (stop_handoff_ready, stop_handoff_wait) = oneshot::channel();
             let start = facade.start_budgeted_inner(
                 request,
                 worker_budget,
@@ -2827,8 +2831,21 @@ impl RuntimeFacade {
                     mode: admission_mode,
                     generation: admission_generation,
                     claim_started,
+                    #[cfg(all(feature = "robot", unix))]
+                    stop_handoff_ready,
                 },
             );
+            #[cfg(all(feature = "robot", unix))]
+            let start = async move {
+                tokio::pin!(start);
+                tokio::select! {
+                    monitor = stop_handoff_wait => match monitor {
+                        Ok(monitor) => monitor.run(start, None).await,
+                        Err(_) => start.await,
+                    },
+                    result = &mut start => result,
+                }
+            };
             tokio::pin!(start);
             let (result, handed_off) = tokio::select! {
                 biased;
@@ -2862,6 +2879,8 @@ impl RuntimeFacade {
             mode: admission_mode,
             generation: admission_generation,
             claim_started,
+            #[cfg(all(feature = "robot", unix))]
+            stop_handoff_ready,
         } = admission;
         let _run_admission = self.run_admission_gate.read().await;
         let _agent_state = self.agent_state_gate.read().await;
@@ -2949,6 +2968,8 @@ impl RuntimeFacade {
             .with_tool_call(tool_call.clone())?
             .with_task_budget(budget.clone())
             .with_request_ledger(Arc::clone(self.services.session_manager()));
+        #[cfg(all(feature = "robot", unix))]
+        let mut stop_handoff = None;
         if let Some(call) = &tool_call {
             let bytes = claw_api::budget::serialized_json_size(
                 &(&request, call),
@@ -2987,7 +3008,52 @@ impl RuntimeFacade {
                 {
                     return Err(ClawError::PermissionDenied(reason).into());
                 }
+                #[cfg(all(feature = "robot", unix))]
+                if let Some(motion) = self.services.microduck_motion()
+                    && self
+                        .motion_operator
+                        .get()
+                        .is_none_or(|binding| binding.thread_id == request.thread_id)
+                {
+                    if !agent
+                        .visible_tool_names
+                        .contains(claw_api::microduck::MOTION_TOOL)
+                    {
+                        return Err(ClawError::PermissionDenied(
+                            "stop tool is outside the original profile".into(),
+                        )
+                        .into());
+                    }
+                    let owner: Arc<dyn Send + Sync> =
+                        if let Some(binding) = self.motion_operator.get() {
+                            binding.identity.clone()
+                        } else {
+                            // A fresh unbound request cannot borrow another run's control.
+                            Arc::new(())
+                        };
+                    stop_handoff = match motion.reserve_stop_handoff(
+                        claw_tools::robot::microduck_motion::MotionScope::new(
+                            owner,
+                            request.snapshot_fingerprint.clone(),
+                            budget.clone(),
+                        ),
+                        claw_api::ToolExecutionContext::new(&trace_id, &call.id)
+                            .with_run_id(Some(format!("agent:{trace_id}:tool:{}", call.id)))
+                            .with_snapshot_fingerprint(Some(request.snapshot_fingerprint.clone())),
+                    ) {
+                        Ok(handoff) => handoff,
+                        Err(error) => {
+                            // The original durable dispatch still owns rejected stop outcomes.
+                            tracing::debug!(%error, "stop handoff was not reserved");
+                            None
+                        }
+                    };
+                }
             }
+        }
+        #[cfg(all(feature = "robot", unix))]
+        if let Some(handoff) = &stop_handoff {
+            let _ = stop_handoff_ready.send(handoff.monitor());
         }
         if let Some(invocations) = &request.skill_invocations {
             let plan = crate::skill_run::freeze_plan(
@@ -3258,7 +3324,13 @@ impl RuntimeFacade {
                 .into());
             }
         }
-        if !self.spawn_agent_run(Arc::clone(&control), permit, None) {
+        if !self.spawn_agent_run(
+            Arc::clone(&control),
+            permit,
+            None,
+            #[cfg(all(feature = "robot", unix))]
+            stop_handoff,
+        ) {
             let error = ClawError::Execution("agent worker spawn was rejected".to_string());
             // Drain/drop the Accepted event before compensating the durable
             // claim.  Otherwise that already queued event could be persisted
@@ -3436,7 +3508,13 @@ impl RuntimeFacade {
             ClawError::Execution("projection admission lock is poisoned".to_string())
         })? = Arc::downgrade(&permit);
         // The original worker owns approval execution, cancellation and final projection.
-        if !self.spawn_agent_run(control.clone(), permit, Some(durable_run_id)) {
+        if !self.spawn_agent_run(
+            control.clone(),
+            permit,
+            Some(durable_run_id),
+            #[cfg(all(feature = "robot", unix))]
+            None,
+        ) {
             return Err(RuntimeFacadeError::Claw(ClawError::Config(format!(
                 "run '{run_id}' is already being resumed"
             ))));
@@ -7675,13 +7753,21 @@ impl RuntimeFacade {
         control: Arc<RunControl>,
         permit: Arc<ActivePermit>,
         confirmation_run_id: Option<String>,
+        #[cfg(all(feature = "robot", unix))] stop_handoff: Option<
+            claw_tools::robot::microduck_motion::StopHandoff,
+        >,
     ) -> bool {
         if control.execution_active.swap(true, Ordering::AcqRel) {
             return false;
         }
         let facade = Arc::clone(self);
         let worker_control = Arc::clone(&control);
-        let worker = tokio::spawn(async move {
+        #[cfg(all(feature = "robot", unix))]
+        let stop_cancellation = control
+            .provider_cancel
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        let worker_future = async move {
             let control = worker_control;
             {
                 let mut agent = control.agent.lock().await;
@@ -8219,7 +8305,19 @@ impl RuntimeFacade {
                 }
             }
             active_run.complete();
+        };
+        #[cfg(all(feature = "robot", unix))]
+        let worker = tokio::spawn(async move {
+            if let Some(handoff) = stop_handoff {
+                let monitor = handoff.monitor();
+                let _handoff = handoff;
+                monitor.run(worker_future, stop_cancellation).await;
+            } else {
+                worker_future.await;
+            }
         });
+        #[cfg(not(all(feature = "robot", unix)))]
+        let worker = tokio::spawn(worker_future);
         if let Ok(mut abort) = control.agent_abort.lock() {
             *abort = Some(worker.abort_handle());
         }

@@ -134,6 +134,8 @@ pub struct RuntimeServices {
     profile: RuntimeProfile,
     #[cfg(all(feature = "robot", unix))]
     microduck_socket: Option<PathBuf>,
+    #[cfg(all(feature = "robot", unix))]
+    microduck_motion: Option<Arc<claw_tools::robot::microduck_motion::MicroduckMotionTool>>,
     #[cfg(feature = "robot")]
     robot: Option<RobotRuntime>,
     skills: Vec<SkillTemplate>,
@@ -530,7 +532,7 @@ impl RuntimeServices {
             register_runtime_skills(config, &mut registry, registered_tools, &capabilities)?;
         let skills = skill_templates.as_ref().clone();
         #[cfg(all(feature = "robot", unix))]
-        if let Some(motion) = motion {
+        if let Some(motion) = &motion {
             motion.bind_scope_resolver(skill_run_wiring.clone())?;
         }
         let runtime_memory_dir = resolve_runtime_path(&config.workspace.memory_dir)?;
@@ -865,6 +867,8 @@ impl RuntimeServices {
             profile,
             #[cfg(all(feature = "robot", unix))]
             microduck_socket,
+            #[cfg(all(feature = "robot", unix))]
+            microduck_motion: motion,
             #[cfg(feature = "robot")]
             robot,
             skills,
@@ -895,6 +899,13 @@ impl RuntimeServices {
     #[must_use]
     pub fn kernel(&self) -> &Arc<ExecutionKernel> {
         &self.kernel
+    }
+
+    #[cfg(all(feature = "robot", unix))]
+    pub(crate) fn microduck_motion(
+        &self,
+    ) -> Option<&Arc<claw_tools::robot::microduck_motion::MicroduckMotionTool>> {
+        self.microduck_motion.as_ref()
     }
 
     #[must_use]

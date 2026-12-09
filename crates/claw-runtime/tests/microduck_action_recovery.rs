@@ -689,6 +689,7 @@ mod motion_owner_contract {
     #[derive(Clone, Copy)]
     enum Scenario {
         Bound,
+        PreparationWait,
         Unbound,
         OtherThread,
         LostAck,
@@ -946,6 +947,19 @@ mod motion_owner_contract {
             }
         }
         facade.initialize().await.unwrap();
+        let mut preparation_blocker = if matches!(scenario, Scenario::PreparationWait) {
+            let url = format!(
+                "sqlite://{}?mode=rw",
+                config
+                    .workspace
+                    .memory_dir
+                    .join("graph-checkpoints.db")
+                    .display()
+            );
+            Some(sqlx::SqliteConnection::connect(&url).await.unwrap())
+        } else {
+            None
+        };
         let request = |request_id: &str, thread_id: &str| CommandRequest {
             thread_id: thread_id.into(),
             request_id: request_id.into(),
@@ -963,6 +977,7 @@ mod motion_owner_contract {
             },
         };
         let (ready_tx, ready) = oneshot::channel();
+        let (preparation_silent, preparation_silence) = oneshot::channel();
         let server_config = config.clone();
         let mut daemon = tokio::spawn(async move {
             let mut frames = Frames::default();
@@ -1007,6 +1022,14 @@ mod motion_owner_contract {
                 ))
                 .unwrap();
             line.clear();
+            if matches!(scenario, Scenario::PreparationWait) {
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(450)) => {},
+                    read = stream.read_line(&mut line) => panic!("preparation barrier allowed premature I/O or EOF: {read:?}, {line:?}"),
+                    connection = agent_listener.accept() => panic!("preparation barrier opened another connection: {connection:?}"),
+                }
+                preparation_silent.send(()).unwrap();
+            }
             tokio::select! {
                 accepted = agent_listener.accept() => {
                     // Original defect: independent kernel stop admission opens
@@ -1164,10 +1187,35 @@ mod motion_owner_contract {
         };
         let stop_request = request("stop-request", stop_thread);
         let stop_call = call("operator-stop", json!({"action":"stop"}));
+        if let Some(blocker) = &mut preparation_blocker {
+            sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut *blocker)
+                .await
+                .unwrap();
+        }
         let stopped = facade
             .start_tool(stop_request.clone(), stop_call.clone())
             .await
             .unwrap();
+        if let Some(mut blocker) = preparation_blocker {
+            preparation_silence.await.unwrap();
+            // Explicit tools save their Agent checkpoint before starting the leaf graph.
+            let saved: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM checkpoints WHERE trace_id = ?")
+                    .bind(&stopped.trace_id)
+                    .fetch_one(&mut blocker)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                saved, 0,
+                "the stop checkpoint must not bypass the writer lock"
+            );
+            let snapshot = facade.get_run_snapshot(&stopped.run_id).await.unwrap();
+            assert!(!snapshot.state.is_terminal());
+            assert_ne!(snapshot.state, RunLifecycleState::RecoveryRequired);
+            sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
+            blocker.close().await.unwrap();
+        }
         println!(
             "stop timeline: stage=before first replay, event=start_tool_returned, ready_elapsed_us={}",
             ready_at.elapsed().as_micros()
@@ -1423,6 +1471,29 @@ mod motion_owner_contract {
         assert_eq!(frames.acquires, 1);
         assert_eq!(frames.moves, 1);
         assert_eq!(frames.stops, 1);
+        assert_eq!(frames.stop_sequence, Some(2));
+        assert_eq!(frames.prepared, 2);
+        assert!(replay);
+        assert_eq!(models, 0);
+    }
+
+    #[tokio::test]
+    async fn facade_stop_checkpoint_wait_outlives_holder_without_reconnect_or_early_io() {
+        let (outcome, frames, replay, models) =
+            run_case(Scenario::PreparationWait, ReplaySchedule::AfterHolderDrain).await;
+        assert!(
+            matches!(&outcome, GraphOutcome::Completed(result) if result.state == claw_api::ExecutionState::Succeeded),
+            "{outcome:?}, {frames:?}"
+        );
+        assert_eq!(
+            (
+                frames.connections,
+                frames.acquires,
+                frames.moves,
+                frames.stops
+            ),
+            (1, 1, 1, 1)
+        );
         assert_eq!(frames.stop_sequence, Some(2));
         assert_eq!(frames.prepared, 2);
         assert!(replay);
