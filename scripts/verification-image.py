@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,10 @@ IMAGE_PROOF_SOURCE_FILES = (
     "scripts/verification-image.py",
     "scripts/quality-container.py",
 )
+GUI_AUDIT_PATHS = {
+    "full": "/run/fsq-claw-npm-audit.json",
+    "production": "/run/fsq-claw-npm-audit-production.json",
+}
 
 
 def require(condition, message):
@@ -58,14 +63,14 @@ def source_hashes(root):
             for name in IMAGE_PROOF_SOURCE_FILES}
 
 
-def verify_image_proof(root=ROOT, environ=None):
-    """Verify the host's immutable image receipt before any quality gate runs."""
+def read_image_proof(root=ROOT, environ=None):
+    """Read and verify the host's immutable image receipt."""
     environ = os.environ if environ is None else environ
     values = {name: environ.get(name) for name in (
         'CLAW_VERIFY_IMAGE_PROOF', 'CLAW_VERIFY_IMAGE_PROOF_SHA256',
         'CLAW_VERIFY_RUN_TOKEN', 'CLAW_VERIFY_IMAGE')}
     if not any(environ.get(name) is not None for name in values if name != 'CLAW_VERIFY_IMAGE'):
-        return 2
+        return None
     require(all(values.values()), 'image proof environment is incomplete')
     path = Path(values['CLAW_VERIFY_IMAGE_PROOF'])
     require(path == Path(IMAGE_PROOF_PATH), 'image proof path is not the fixed container path')
@@ -96,10 +101,67 @@ def verify_image_proof(root=ROOT, environ=None):
     inventory = proof.get('inventory')
     require(isinstance(inventory, str), 'image proof inventory is invalid')
     single_image_inventory(inventory, values['CLAW_VERIFY_IMAGE'], proof['imageId'])
+    return proof
+
+
+def verify_image_proof(root=ROOT, environ=None):
+    """Verify the host's immutable image receipt before any quality gate runs."""
+    proof = read_image_proof(root, environ)
+    if proof is None:
+        return 2
     result = subprocess.run(['sh', '-c', CAPABILITY_PROBE], capture_output=True, text=True, check=False)
     require(result.returncode == 0, 'verification image capability probe failed: ' +
             (result.stderr or result.stdout).strip()[-1000:])
     return 0
+
+
+def _source_snapshot_digest(root):
+    spec = importlib.util.spec_from_file_location("quality_check", Path(__file__).with_name("quality-check.py"))
+    require(spec is not None and spec.loader is not None, "quality-check source loader unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.source_snapshot_digest(module.source_snapshot(root))
+
+
+def read_gui_audit(production=False, root=ROOT, environ=None):
+    """Read a host-provided npm audit report bound to this image proof."""
+    proof = read_image_proof(root, environ)
+    if proof is None or "guiAudits" not in proof:
+        return None
+    audits = proof["guiAudits"]
+    require(isinstance(audits, dict) and set(audits) == {"sourceSnapshotContentSha256", "reports"},
+            "GUI audit proof is invalid")
+    require(isinstance(audits["sourceSnapshotContentSha256"], str) and
+            re.fullmatch(r"[0-9a-f]{64}", audits["sourceSnapshotContentSha256"]) and
+            audits["sourceSnapshotContentSha256"] == _source_snapshot_digest(root),
+            "GUI audit source snapshot does not match")
+    reports = audits["reports"]
+    require(isinstance(reports, dict) and set(reports) == {"full", "production"},
+            "GUI audit reports are incomplete")
+    name = "production" if production else "full"
+    for descriptor in reports.values():
+        require(isinstance(descriptor, dict) and set(descriptor) == {"processExitCode", "sha256"},
+                "GUI audit report descriptor is invalid")
+        require(type(descriptor["processExitCode"]) is int and descriptor["processExitCode"] in (0, 1, 2),
+                "GUI audit process exit code is invalid")
+        require(isinstance(descriptor["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", descriptor["sha256"]),
+                "GUI audit report digest is invalid")
+    descriptor = reports[name]
+    code, digest = descriptor["processExitCode"], descriptor["sha256"]
+    path = Path(GUI_AUDIT_PATHS[name])
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and not path.is_symlink() and
+            not getattr(info, 'st_file_attributes', 0) & 0x400,
+            "GUI audit report must be a regular file")
+    with path.open("rb") as stream:
+        raw = stream.read(4 * 1024 * 1024 + 1)
+    require(0 < len(raw) <= 4 * 1024 * 1024, "GUI audit report size is invalid")
+    require(hashlib.sha256(raw).hexdigest() == digest, "GUI audit report hash mismatch")
+    try:
+        output = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError("GUI audit report is not UTF-8") from error
+    return code, output
 
 
 def image_contract(root):

@@ -198,21 +198,15 @@ def gui_audits(directory):
     outputs = {}
     for production in (False, True):
         filename = 'npm-audit-production.json' if production else 'npm-audit.json'
-        argv = ['npm', '--prefix', str(ROOT / 'crates/claw-gui'), 'audit', '--audit-level=moderate',
-                '--json', '--registry=https://registry.npmjs.org']
-        if production:
-            argv.append('--omit=dev')
-        result = command(argv, timeout=300)
         path = directory / filename
-        path.write_text(result.stdout, encoding='utf-8', newline='\n')
         try:
-            code = native.evaluate_gui_audit(result.stdout, production=production, process_exit_code=result.returncode)
+            code = native.gui_audit(production=production, json_path=path, quiet=True)
         except (ValueError, json.JSONDecodeError) as error:
             print('npm audit evidence rejected: ' + str(error))
             code = 1
         outcomes.append(code)
         prefix = 'production_' if production else ''
-        outputs[prefix + 'json_sha256'] = digest(path) if path.stat().st_size else ''
+        outputs[prefix + 'json_sha256'] = digest(path) if path.is_file() and path.stat().st_size else ''
         outputs[prefix + 'exit_code'] = code
         outputs['production_outcome' if production else 'full_outcome'] = 'success' if code == 0 else 'failure'
     append_actions('GITHUB_OUTPUT', outputs)

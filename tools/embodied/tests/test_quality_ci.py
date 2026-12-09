@@ -167,21 +167,93 @@ class CiTests(unittest.TestCase):
             self.assertFalse((root / 'report').exists())
 
     def test_gui_raw_audits_survive_malformed_full_and_failing_production(self):
+        native = ci.load('quality-native-gates')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             production = json.dumps({'auditReportVersion': 2, 'vulnerabilities': {},
                                      'metadata': {'vulnerabilities': {'info': 0, 'low': 0, 'moderate': 0,
                                                                      'high': 0, 'critical': 0, 'total': 0}}})
-            results = [subprocess.CompletedProcess([], 0, 'malformed'), subprocess.CompletedProcess([], 2, production)]
-            with patch.object(ci, 'command', side_effect=results), patch.object(ci, 'append_actions') as output, \
+            results = [(0, 'malformed'), (2, production)]
+            with patch.object(native.shutil, 'which', return_value='npm'), \
+                    patch.object(native, 'command', side_effect=results) as command, \
+                    patch.object(native, 'gui_audit', wraps=native.gui_audit) as audit, \
+                    patch.object(ci, 'command', side_effect=AssertionError('CI must use the shared audit runner')), \
+                    patch.object(ci, 'append_actions') as output, \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(ci.gui_audits(root), 1)
+            self.assertEqual(audit.call_args_list, [
+                unittest.mock.call(production=False, json_path=root / 'npm-audit.json', quiet=True),
+                unittest.mock.call(production=True, json_path=root / 'npm-audit-production.json', quiet=True)])
+            self.assertEqual(command.call_count, 2)
             self.assertEqual((root / 'npm-audit.json').read_text(encoding='utf-8'), 'malformed')
             self.assertEqual((root / 'npm-audit-production.json').read_text(encoding='utf-8'), production)
             values = output.call_args[0][1]
             self.assertEqual(values['full_outcome'], 'failure')
             self.assertEqual(values['production_outcome'], 'failure')
             self.assertEqual(values['json_sha256'], ci.digest(root / 'npm-audit.json'))
+            self.assertEqual(values['production_json_sha256'], ci.digest(root / 'npm-audit-production.json'))
+
+    def test_gui_shared_audits_publish_successful_raw_evidence_and_hashes(self):
+        native = ci.load('quality-native-gates')
+        report = json.dumps({'auditReportVersion': 2, 'vulnerabilities': {},
+                             'metadata': {'vulnerabilities': {'info': 0, 'low': 0, 'moderate': 0,
+                                                             'high': 0, 'critical': 0, 'total': 0}}})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(native.shutil, 'which', return_value='npm'), \
+                    patch.object(native, 'command', return_value=(0, report)) as command, \
+                    patch.object(ci, 'command', side_effect=AssertionError('CI must use the shared audit runner')), \
+                    patch.object(ci, 'append_actions') as output, \
+                    contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(ci.gui_audits(root), 0)
+            self.assertEqual(command.call_count, 2)
+            self.assertTrue(all(call.kwargs['quiet'] for call in command.call_args_list))
+            self.assertNotIn(report, stdout.getvalue())
+            self.assertNotIn('--omit=dev', command.call_args_list[0].args[0])
+            self.assertIn('--omit=dev', command.call_args_list[1].args[0])
+            self.assertEqual(output.call_args.args[1], {
+                'json_sha256': ci.digest(root / 'npm-audit.json'),
+                'exit_code': 0, 'full_outcome': 'success',
+                'production_json_sha256': ci.digest(root / 'npm-audit-production.json'),
+                'production_exit_code': 0, 'production_outcome': 'success'})
+            for filename in ('npm-audit.json', 'npm-audit-production.json'):
+                self.assertEqual((root / filename).read_bytes(), report.encode('utf-8'))
+
+    def test_gui_allowlist_error_preserves_raw_evidence_and_continues_production_audit(self):
+        native = ci.load('quality-native-gates')
+        report = json.dumps({'auditReportVersion': 2, 'vulnerabilities': {},
+                             'metadata': {'vulnerabilities': {'info': 0, 'low': 0, 'moderate': 0,
+                                                             'high': 0, 'critical': 0, 'total': 0}}})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(native.shutil, 'which', return_value='npm'), \
+                    patch.object(native, 'command', return_value=(0, report)) as command, \
+                    patch.object(native, 'load_json', return_value={}), \
+                    patch.object(ci, 'append_actions') as output, \
+                    contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(ci.gui_audits(root), 1)
+            self.assertEqual(command.call_count, 2)
+            self.assertNotIn(report, stdout.getvalue())
+            self.assertIn('npm audit evidence rejected: GUI audit exception file must contain an array',
+                          stdout.getvalue())
+            self.assertEqual(output.call_args.args[1]['full_outcome'], 'failure')
+            self.assertEqual(output.call_args.args[1]['production_outcome'], 'success')
+            for filename in ('npm-audit.json', 'npm-audit-production.json'):
+                self.assertEqual((root / filename).read_bytes(), report.encode('utf-8'))
+
+    def test_gui_missing_npm_preserves_not_run_outcomes_without_fabricated_json(self):
+        native = ci.load('quality-native-gates')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(native, 'gui_audit', return_value=2) as audit, \
+                    patch.object(ci, 'append_actions') as output:
+                self.assertEqual(ci.gui_audits(root), 2)
+            self.assertEqual(audit.call_count, 2)
+            self.assertEqual(output.call_args.args[1], {
+                'json_sha256': '', 'exit_code': 2, 'full_outcome': 'failure',
+                'production_json_sha256': '', 'production_exit_code': 2,
+                'production_outcome': 'failure'})
+            self.assertEqual(list(root.iterdir()), [])
 
     def test_rc_commands_preserve_validate_only_and_assembly_arguments(self):
         with tempfile.TemporaryDirectory() as temporary:

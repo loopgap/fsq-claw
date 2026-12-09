@@ -59,7 +59,7 @@ _PROCESS = load_sibling('quality-process')
 _EVIDENCE = load_sibling('quality-test-evidence')
 
 
-def command(argv, *, cwd=ROOT, env=None, timeout=None):
+def command(argv, *, cwd=ROOT, env=None, timeout=None, quiet=False):
     """Stream a native process while retaining at most the evidence log limit."""
     process = None
     handlers = {}
@@ -101,10 +101,12 @@ def command(argv, *, cwd=ROOT, env=None, timeout=None):
                 continue
             if block is None:
                 tail = decoder.decode(b'', final=True)
-                if tail:
+                if tail and not quiet:
                     _console_print(tail, end='', flush=True)
                 break
-            _console_print(decoder.decode(block), end='', flush=True)
+            text = decoder.decode(block)
+            if not quiet:
+                _console_print(text, end='', flush=True)
             available = MAX_CAPTURE_BYTES - captured
             if available > 0:
                 chunks.append(block[:available])
@@ -591,18 +593,36 @@ def parse_npm_audit(output):
     return counts, ids, records
 
 
-def gui_audit(production=False, json_path=None):
+def capture_gui_audit(production=False, json_path=None, quiet=False, *, root=None):
+    """Retain npm's original process result for local, CI and container evidence."""
+    root = ROOT if root is None else Path(root)
     npm = shutil.which('npm.cmd') if os.name == 'nt' else shutil.which('npm')
     if not npm:
         _console_print('[NotRun] npm is unavailable')
-        return 2
-    args = [npm, '--prefix', str(ROOT / 'crates/claw-gui'), 'audit', '--audit-level=moderate',
+        return None
+    args = [npm, '--prefix', str(root / 'crates/claw-gui'), 'audit', '--audit-level=moderate',
             '--json', '--registry=https://registry.npmjs.org']
     if production:
         args.append('--omit=dev')
-    code, output = command(args, timeout=300)
+    code, output = command(args, cwd=root, timeout=300, quiet=quiet)
     if json_path is not None:
-        Path(json_path).write_text(output, encoding='utf-8')
+        Path(json_path).write_text(output, encoding='utf-8', newline='\n')
+    return code, output
+
+
+def gui_audit(production=False, json_path=None, quiet=False):
+    if os.environ.get('CLAW_VERIFY') == '1':
+        result = load_sibling('verification-image').read_gui_audit(production, ROOT)
+        if result is None:
+            _console_print('[NotRun] this container has no host npm audit evidence')
+            return 2
+        if json_path is not None:
+            Path(json_path).write_text(result[1], encoding='utf-8', newline='\n')
+    else:
+        result = capture_gui_audit(production, json_path, quiet)
+        if result is None:
+            return 2
+    code, output = result
     return evaluate_gui_audit(output, production, code)
 
 

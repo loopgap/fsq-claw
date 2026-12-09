@@ -165,6 +165,7 @@ The GUI dependency gate runs both the full audit and `npm audit --omit=dev --aud
 | --- | --- |
 | 唯一镜像 | `docker/verify.Dockerfile` 的 `IMAGE-REF` 和 `IMAGE-ID-PIN`；`verification-image.py` 校验本地唯一项目 tag/ID，候选模式不构成正式资格 |
 | 镜像证明 | 宿主冻结真实 inspect ID、inventory、随机 run token 和源码哈希，以只读收据传入；按不可变 ID 启动。容器门禁校验收据后在当前容器实际探测工具能力；缺全部证明为 NotRun，部分或不符为 Fail |
+| npm 审计 | 实际选择 GUI 审计门时，宿主经共享 `quality-native-gates.py` 捕获官方 registry 的全量及生产原始报告和 npm 退出码；镜像收据绑定同次 run token、完整源码快照摘要及报告哈希，两份报告只读挂载。离线容器验证绑定后使用原有审计策略判定，缺证明为 NotRun，篡改或输入漂移为 Fail |
 | 固定输入 | 保留 Rust/uv/Python/Node/原生 SDK 与数据库 pin。配方不再安装 PowerShell；已安装镜像是否重建必须单独以实际镜像证据说明 |
 | 挂载与执行资源 | `/repo:ro`，只开放既有 `.tmp`、evidence、GUI 生成目录、`/cargo`、`/target`；默认 `--network none`，非 Windows 使用调用者 UID/GID；固定 2 CPU、4 GiB 内存、256 PID、`/tmp` 256 MiB tmpfs（rw/exec/nosuid/nodev）与 `CARGO_BUILD_JOBS=2` |
 | 缓存 | 继续使用仓库外原有 owned cache 或已登记的原生卷，验证全部父路径、owner、卷标签与迁移状态，不新建第二缓存 |
@@ -176,6 +177,8 @@ The GUI dependency gate runs both the full audit and `npm audit --omit=dev --aud
 | 原生部署域 | `xtask shell-static` 继续拥有部署静态规则和自证；原生脚本的语义不在此次编排迁移中重写 |
 
 容器契约测试通过只证明这些接口。Rust workspace、runtime/profile、GUI、审计、CI artifact 与 HIL 是否验收仍取决于同一候选的实际证据；HIL 不能由 Docker 测试替代。
+
+`--plan-only`、`--list-stages`、`--skip-audit` 及不含 GUI 审计的阶段不请求 npm registry。容器保持 `--network none`；宿主采集报告不代表门禁通过，npm 命令错误、无效报告、审阅例外漂移和生产依赖漏洞仍由共享审计判定器拒绝。CI 同样复用该采集与判定入口，并保存两份原始报告及哈希。
 
 本地或容器质量入口显式使用 `--allow-cache-over-budget` 时，仍会检查缓存身份、所有权、结构、marker 并记录执行前后字节数；该选项仅跳过容量上限拒绝，使门禁可继续执行。任何带此选项的完整运行都必须为 `UNVERIFIED`，不得用于资格认证。主线 `mainline-run.py --allow-cache-over-budget` 同样只豁免本次容量比较，收据保留命令执行结果、容量测量和豁免状态；主线进度将其标为 `Unverified` 并继续保留结构/归属校验。后续单独评估缓存清理或扩容。
 

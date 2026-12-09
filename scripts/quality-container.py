@@ -127,23 +127,46 @@ def _quality_log_root(repo_root: Path, quality_args: Sequence[str] | None = None
 
 
 def write_image_proof(repo_root: Path, token: str, inspected: dict,
-                      quality_args: Sequence[str] | None = None) -> tuple[Path, str]:
+                      quality_args: Sequence[str] | None = None, *, gui_audits: bool = False) -> tuple[Path, str]:
     """Freeze the host's actual inspect result in the coordinator's retained log tree."""
     if not re.fullmatch(r"[0-9a-f]{32}", token):
         raise ValueError("invalid image proof run token")
     verifier = _load_sibling("verification-image")
     quality = _load_sibling("quality-check")
     log_root = _quality_log_root(repo_root, quality_args)
-    for existing in log_root.glob(f"*/{token}.json"):
-        _assert_plain_chain(existing.parent)
-        if existing.is_file():
-            raise FileExistsError(existing)
+    for existing in log_root.glob(f"*-{token}"):
+        _assert_plain_chain(existing)
+        raise FileExistsError(existing)
     directory = log_root / quality.new_run_id(identifier=token)
     _assert_plain_chain(directory)
-    directory.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(parents=True, exist_ok=False)
     _assert_plain_chain(directory)
     receipt = {"schema": verifier.IMAGE_PROOF_SCHEMA, "runToken": token, **inspected,
                "sourceHashes": verifier.source_hashes(repo_root)}
+    if gui_audits:
+        native = _load_sibling("quality-native-gates")
+        initial = quality.source_snapshot(repo_root)
+        reports = {}
+        for name, production in (("full", False), ("production", True)):
+            result = native.capture_gui_audit(production=production, quiet=True, root=repo_root)
+            if result is None:
+                raise ContainerNotRun("host npm audit is unavailable")
+            code, output = result
+            if type(code) is not int or code not in (0, 1, 2):
+                raise ValueError("host npm audit process exit code is invalid")
+            payload = output.encode("utf-8")
+            if not 0 < len(payload) <= native.MAX_CAPTURE_BYTES:
+                raise ValueError("host npm audit report size is invalid")
+            filename = "npm-audit-production.json" if production else "npm-audit.json"
+            with (directory / filename).open("xb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            reports[name] = {"processExitCode": code, "sha256": hashlib.sha256(payload).hexdigest()}
+        if initial != quality.source_snapshot(repo_root):
+            raise ValueError("repository source changed during host npm audit")
+        receipt["guiAudits"] = {"sourceSnapshotContentSha256": quality.source_snapshot_digest(initial),
+                                "reports": reports}
     raw = (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     if len(raw) > 65536:
         raise ValueError("image proof exceeds metadata bound")
@@ -319,6 +342,16 @@ def filter_quality_args(args: Sequence[str]) -> list[str]:
     return result
 
 
+def gui_audit_selected(repo_root: Path, quality_args: Sequence[str]) -> bool:
+    """Use the actual Linux gate plan to avoid online work for unrelated stages."""
+    quality = _load_sibling("quality-check")
+    args = quality.parse_args(filter_quality_args(quality_args))
+    if args.plan_only or args.list_stages or args.skip_audit:
+        return False
+    plan = quality._PLAN.plan(repo_root, args.stage.lower(), quality.context(args, platform="linux"))
+    return any(step["Name"] in ("gui-audit", "gui-audit-production") for step in plan["selectedSteps"])
+
+
 def _docker_volume_inspect(docker: str, volume: str, repo_root: Path, cache_root: Path) -> None:
     template = '{{printf "%s\\n%s\\n%s\\n%s\\n" .Driver (index .Labels "io.fsq.claw.verify-cache.schema") (index .Labels "io.fsq.claw.verify-cache.repository") (index .Labels "io.fsq.claw.verify-cache.root")}}'
     result = _docker(docker, "volume", "inspect", "--format", template, volume)
@@ -372,6 +405,33 @@ def build_docker_argv(repo_root: Path, image: str, quality_args: Sequence[str], 
                  "-e", f"CLAW_VERIFY_IMAGE_PROOF={fixed_path}",
                  "-e", f"CLAW_VERIFY_IMAGE_PROOF_SHA256={proof_sha}",
                  "-e", f"CLAW_VERIFY_RUN_TOKEN={run_token}"]
+        _assert_plain_chain(proof_path.parent)
+        if _is_reparse(proof_path) or not proof_path.is_file():
+            raise ValueError("host image proof is not a regular file")
+        with proof_path.open("rb") as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("host image proof exceeds metadata bound")
+        if hashlib.sha256(raw).hexdigest() != proof_sha:
+            raise ValueError("host image proof hash changed before launch")
+        proof = json.loads(raw)
+        if proof.get("runToken") != run_token:
+            raise ValueError("host image proof run token differs from launch")
+        if "guiAudits" in proof:
+            verifier = _load_sibling("verification-image")
+            for name, target in verifier.GUI_AUDIT_PATHS.items():
+                filename = "npm-audit-production.json" if name == "production" else "npm-audit.json"
+                source = proof_path.parent / filename
+                _assert_plain_chain(source.parent)
+                if _is_reparse(source) or not source.is_file():
+                    raise ValueError("host npm audit report is not a regular file")
+                with source.open("rb") as stream:
+                    payload = stream.read(4 * 1024 * 1024 + 1)
+                if not 0 < len(payload) <= 4 * 1024 * 1024:
+                    raise ValueError("host npm audit report size is invalid")
+                if hashlib.sha256(payload).hexdigest() != proof["guiAudits"]["reports"][name]["sha256"]:
+                    raise ValueError("host npm audit report hash changed before launch")
+                argv += ["--mount", f"type=bind,source={source.as_posix()},target={target},readonly"]
     volume = volume_name(cache_root, repo_root)
     if volume:
         _docker_volume_inspect(docker, volume, repo_root, cache_root)
@@ -512,7 +572,8 @@ def run_container(repo_root: Path, image: str | None, quality_args: Sequence[str
     prepare_cache(root, cache)
     ensure_mount_sources(root)
     token = uuid.uuid4().hex
-    proof = write_image_proof(root, token, inspected, quality_args)
+    proof = write_image_proof(root, token, inspected, quality_args,
+                              gui_audits=gui_audit_selected(root, quality_args))
     argv = build_docker_argv(root, selected, quality_args, cache, docker=docker_path, run_token=token,
                              image_id=inspected["imageId"], image_proof=proof)
     handlers = _install_cancel_handlers()

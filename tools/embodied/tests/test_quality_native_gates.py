@@ -161,6 +161,73 @@ class NativeGateTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertLess(time.monotonic() - started, 8)
 
+    def test_quiet_native_command_keeps_utf8_and_failure_diagnostics(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            result = native.command([sys.executable, '-B', '-c',
+                'import sys; sys.stdout.buffer.write("café ☃".encode("utf-8")); sys.exit(1)'], quiet=True)
+        self.assertEqual(result, (1, 'café ☃'))
+        self.assertEqual(output.getvalue(), '')
+        with contextlib.redirect_stdout(io.StringIO()) as output, \
+                patch.object(native, 'MAX_CAPTURE_BYTES', 64):
+            code, captured = native.command([sys.executable, '-B', '-c', 'print("x"*1000)'], quiet=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(captured), 64)
+        self.assertIn('[truncated]', output.getvalue())
+        self.assertNotIn('x' * 64, output.getvalue())
+
+    def test_audit_capture_preserves_process_code_raw_utf8_and_fixed_registry(self):
+        report = '{"error":"café ☃"}\r\n'
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+            path = Path(directory) / 'audit.json'
+            with patch.object(native.shutil, 'which', return_value='npm'), \
+                    patch.object(native, 'command', return_value=(2, report)) as command:
+                self.assertEqual(native.capture_gui_audit(True, path, quiet=True, root=directory), (2, report))
+            self.assertEqual(path.read_bytes(), report.encode('utf-8'))
+        command.assert_called_once_with(['npm', '--prefix', str(Path(directory) / 'crates/claw-gui'),
+            'audit', '--audit-level=moderate', '--json', '--registry=https://registry.npmjs.org',
+            '--omit=dev'], cwd=Path(directory), timeout=300, quiet=True)
+
+    def test_audit_missing_npm_is_not_run_without_fabricated_raw_file(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+            path = Path(directory) / 'audit.json'
+            with patch.object(os, 'environ', dict(os.environ, CLAW_VERIFY='0')), \
+                    patch.object(native.shutil, 'which', return_value=None), \
+                    patch.object(native, 'command') as command, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(native.gui_audit(json_path=path), 2)
+            command.assert_not_called()
+            self.assertFalse(path.exists())
+
+    def test_container_audit_uses_verified_host_raw_and_never_launches_npm(self):
+        report = json.dumps(dict(auditReportVersion=2, vulnerabilities={}, metadata=dict(
+            vulnerabilities=dict(info=0, low=0, moderate=0, high=0, critical=0, total=0))))
+        verifier = Mock()
+        verifier.read_gui_audit.return_value = (0, report)
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+            path = Path(directory) / 'audit.json'
+            with patch.object(os, 'environ', dict(os.environ, CLAW_VERIFY='1')), \
+                    patch.object(native, 'load_sibling', return_value=verifier), \
+                    patch.object(native, 'capture_gui_audit') as capture:
+                self.assertEqual(native.gui_audit(True, path), 0)
+            self.assertEqual(path.read_bytes(), report.encode('utf-8'))
+        verifier.read_gui_audit.assert_called_once_with(True, ROOT)
+        capture.assert_not_called()
+
+    def test_container_audit_missing_or_rejected_proof_never_falls_back(self):
+        verifier = Mock()
+        with patch.object(os, 'environ', dict(os.environ, CLAW_VERIFY='1')), \
+                patch.object(native, 'load_sibling', return_value=verifier), \
+                patch.object(native, 'capture_gui_audit') as capture, \
+                patch.object(native, 'evaluate_gui_audit') as evaluate, \
+                contextlib.redirect_stdout(io.StringIO()):
+            verifier.read_gui_audit.return_value = None
+            self.assertEqual(native.gui_audit(), 2)
+            verifier.read_gui_audit.side_effect = ValueError('GUI audit report hash mismatch')
+            with self.assertRaisesRegex(ValueError, 'hash mismatch'):
+                native.gui_audit()
+        capture.assert_not_called()
+        evaluate.assert_not_called()
+
     def test_governance_gate_always_requests_original_strict_inventory(self):
         catalog = json.loads((ROOT / 'scripts/quality-gates.json').read_text(encoding='utf-8'))
         row = next(item for item in catalog['steps'] if item.get('name') == 'governance-contract')
