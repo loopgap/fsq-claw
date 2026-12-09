@@ -334,6 +334,8 @@ def execution_matches_baseline(contract, baseline, prefix, bind):
     runner = runpy.run_path(str(ROOT / 'scripts/mainline-run.py'), run_name='execution_contract_reader')
     expected = runner['execution_argv'](ROOT, OUT, prefix, load(plan_path), spec,
         contract['containerOwner'], new_baseline=True)
+    if contract.get('cacheBudgetWaived') is True:
+        expected = runner['add_cache_budget_waiver'](expected)
     assert contract['argv'] == expected, 'receipt container argv differs from registered execution inputs'
 
 

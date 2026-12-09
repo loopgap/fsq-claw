@@ -1387,6 +1387,52 @@ class RequiredProgressTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, 'bound input changed'):
                     check(contract, baseline, prefix, bind)
 
+    def test_new_execution_contract_reconstructs_explicit_cache_waiver(self):
+        root = self.helpers['ROOT']
+        with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
+            directory = Path(name)
+            _, _, refs, _, _, _ = self.baseline_inputs(directory)
+            baseline = dict(executionEnvironment=refs)
+            prefix, owner = 'waived-check', 'current-owner'
+            command = ['cargo', 'check', '--locked', '--workspace']
+            spec_path = directory / (prefix + '.spec.json')
+            spec = dict(command=command, registration=dict(name='check-workspace', command=command),
+                        extraEnvironment=['HOME=/tmp'])
+            spec_path.write_text(json.dumps(spec), encoding='utf-8')
+            plan = self.helpers['load'](Path(refs['plan']['path']))
+            normal = self.runner['execution_argv'](root, directory, prefix, plan, spec, owner,
+                                                   new_baseline=True)
+            contract = dict(registration=spec['registration'], specSha256=self.helpers['sha'](spec_path),
+                            containerOwner=owner, cacheBudgetWaived=True,
+                            argv=self.runner['add_cache_budget_waiver'](normal))
+            bound = {}
+
+            def bind(path, expected):
+                self.assertEqual(self.helpers['sha'](path), expected)
+                bound[path] = expected
+
+            with patch.dict(self.helpers['execution_matches_baseline'].__globals__, {'OUT': directory}):
+                self.helpers['execution_matches_baseline'](contract, baseline, prefix, bind)
+            self.assertIn(spec_path, bound)
+
+            with patch.dict(self.helpers['execution_matches_baseline'].__globals__, {'OUT': directory}):
+                waiver_index = contract['argv'].index('--allow-over-budget')
+                without_waiver = [*contract['argv'][:waiver_index],
+                                  *contract['argv'][waiver_index + 1:]]
+                for label, mutated in (
+                    ('duplicate', [*contract['argv'][:waiver_index], '--allow-over-budget',
+                                   *contract['argv'][waiver_index:]]),
+                    ('wrong position', [*without_waiver, '--allow-over-budget']),
+                    ('undeclared', normal),
+                ):
+                    with self.subTest(label=label):
+                        invalid = dict(contract, argv=mutated)
+                        if label == 'undeclared':
+                            invalid.pop('cacheBudgetWaived')
+                            invalid['argv'] = contract['argv']
+                        with self.assertRaisesRegex(AssertionError, 'container argv differs'):
+                            self.helpers['execution_matches_baseline'](invalid, baseline, prefix, bind)
+
     def test_registry_compatibility_rejects_quality_or_seed_module_drift(self):
         quality = b'frozen quality'
         seed = dict(head='seed-head', registryExtraction=dict(sourceSha256={
