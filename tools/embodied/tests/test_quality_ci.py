@@ -174,7 +174,8 @@ class CiTests(unittest.TestCase):
                                      'metadata': {'vulnerabilities': {'info': 0, 'low': 0, 'moderate': 0,
                                                                      'high': 0, 'critical': 0, 'total': 0}}})
             results = [(0, 'malformed'), (2, production)]
-            with patch.object(native.shutil, 'which', return_value='npm'), \
+            with patch.object(os, 'environ', dict(os.environ, CLAW_VERIFY='0')), \
+                    patch.object(native.shutil, 'which', return_value='npm'), \
                     patch.object(native, 'command', side_effect=results) as command, \
                     patch.object(native, 'gui_audit', wraps=native.gui_audit) as audit, \
                     patch.object(ci, 'command', side_effect=AssertionError('CI must use the shared audit runner')), \
@@ -200,7 +201,8 @@ class CiTests(unittest.TestCase):
                                                              'high': 0, 'critical': 0, 'total': 0}}})
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            with patch.object(native.shutil, 'which', return_value='npm'), \
+            with patch.object(os, 'environ', dict(os.environ, CLAW_VERIFY='0')), \
+                    patch.object(native.shutil, 'which', return_value='npm'), \
                     patch.object(native, 'command', return_value=(0, report)) as command, \
                     patch.object(ci, 'command', side_effect=AssertionError('CI must use the shared audit runner')), \
                     patch.object(ci, 'append_actions') as output, \
@@ -226,7 +228,8 @@ class CiTests(unittest.TestCase):
                                                              'high': 0, 'critical': 0, 'total': 0}}})
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            with patch.object(native.shutil, 'which', return_value='npm'), \
+            with patch.object(os, 'environ', dict(os.environ, CLAW_VERIFY='0')), \
+                    patch.object(native.shutil, 'which', return_value='npm'), \
                     patch.object(native, 'command', return_value=(0, report)) as command, \
                     patch.object(native, 'load_json', return_value={}), \
                     patch.object(ci, 'append_actions') as output, \
