@@ -169,7 +169,10 @@ def execution_argv(root, out, prefix, plan, spec, owner, new_baseline=False):
     extra = ['--label', OWNER_LABEL + '=' + owner]
     for mount in mounts:
         extra.extend(['--mount', mount])
-    for setting in environment:
+    effective_environment = list(environment)
+    if not any(setting.partition('=')[0] == 'HOME' for setting in effective_environment):
+        effective_environment.insert(0, 'HOME=/tmp')
+    for setting in effective_environment:
         extra.extend(['-e', setting])
     argv[argv.index(IMAGE):argv.index(IMAGE)] = extra
     return argv

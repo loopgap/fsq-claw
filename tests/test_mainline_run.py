@@ -92,6 +92,19 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(8_589_934_592, runner.BUDGET)
         self.assertEqual(8_522_825_728, runner.STOP)
 
+    def test_execution_argv_defaults_writable_home_without_spec_environment(self):
+        spec = dict(self.spec, extraEnvironment=[])
+        argv = runner.execution_argv(self.root, self.out, self.prefix,
+            dict(minimal=dict(argv=self.original_argv)), spec, 'owner')
+        self.assertEqual(1, argv.count('HOME=/tmp'))
+        home_index = argv.index('HOME=/tmp')
+        self.assertEqual('-e', argv[home_index - 1])
+
+    def test_execution_argv_does_not_duplicate_explicit_writable_home(self):
+        argv = runner.execution_argv(self.root, self.out, self.prefix,
+            dict(minimal=dict(argv=self.original_argv)), self.spec, 'owner')
+        self.assertEqual(1, argv.count('HOME=/tmp'))
+
     def test_command_mismatch_is_rejected_before_any_process_or_snapshot(self):
         self.spec['command'] = ['cargo', 'clean']
         self.write_spec()
