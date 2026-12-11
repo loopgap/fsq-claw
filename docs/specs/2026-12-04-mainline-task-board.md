@@ -40,3 +40,5 @@
 收口前主线基线为 `ab38ffaee4418d3083df7c19e11cf7e6d62bf63e`（`fix: remove retired mainline revision suffixes`）。本批仅做主线证据标签清理：现行 Windows 主机回执统一标为 `Windows host`；历史 `pwsh`/`.ps1` 字符串继续保留在冻结元数据回放与兼容校验中，不作为执行入口。
 
 在本批登记前，旧生成登记曾绑定 `34f0545d1f74f66d10ae14e7b7eb17bd70fede63`，并因此保持 `0 Pass / 0 Fail / 79 NotRun` 和 `UNVERIFIED`。登记完成后的动态状态以 `mainline-workflow.py status` 及其生成的 `board.json`/`CURRENT.md` 为准；任何新的主线提交都会使当前批次重新进入 `registrationRequired`，必须再次登记后才能运行或同步。部署线 `deploy/radxa-zero3w/**` 及 `docs/STATUS.md` 的 dirty 改动继续属于部署工作，不纳入主线提交。不得手改生成的 `board.json` 或 `CURRENT.md`，也不得把旧批次结果迁移为当前 HEAD 的通过证据。
+
+同日追加的 runner 修复：required workspace 容器原先只读挂载 `/repo`，但没有统一提供可写 `/repo/.tmp`；四个 Rust test target 因临时目录创建或证据截断得到 `EROFS`。`mainline-run.py` 现在为新基线自动添加已允许的 `.tmp` 输出挂载，并在显式规格已声明时保持单份。`tests.test_mainline_run`、`tests.test_mainline_required_progress`、`tests.test_mainline_workflow` 共 187 项通过，`py_compile` 和定向 `git diff --check` 通过。首次完整 workspace 运行因此只作为失败诊断：它仍是 exit 101，四个 target 因上述只读挂载失败；同时部署线在运行期间新增文件，导致源码快照不稳定。修复后的 workspace 门及 78 个其他 required 均未验收；待部署输入稳定后，重新登记当前 HEAD，再运行原门并依据收据判定。

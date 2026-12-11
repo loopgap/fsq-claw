@@ -218,9 +218,21 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.snapshot, self.receipt('-source-after.json'))
         self.assertEqual(runner.sha(self.coverage), self.receipt('-contract.json')['baselineCoverageSha256'])
         self.assertEqual(old_plan, (environment / 'rust-plan.json').read_bytes())
+        temp_mount = 'type=bind,src=' + (self.root / '.tmp').as_posix() + ',dst=/repo/.tmp'
+        self.assertEqual(1, prepared.count(temp_mount))
         for mount in self.spec['extraMounts']:
             self.assertIn(mount, prepared)
         self.assertIn('HOME=/tmp', prepared)
+
+    def test_new_baseline_adds_writable_workspace_temp_mount(self):
+        self.register_new_baseline()
+        self.spec['extraMounts'] = [mount for mount in self.spec['extraMounts']
+            if not mount.endswith(',dst=/repo/.tmp')]
+        self.write_spec()
+        with mock.patch.object(runner, 'baseline', return_value=self.snapshot):
+            prepared = runner.prepare(self.root, self.board_path, self.prefix)[3]
+        temp_mount = 'type=bind,src=' + (self.root / '.tmp').as_posix() + ',dst=/repo/.tmp'
+        self.assertEqual(1, prepared.count(temp_mount))
 
     def test_new_baseline_rejects_source_cache_and_foreign_mount_overrides(self):
         self.register_new_baseline()

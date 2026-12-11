@@ -166,6 +166,7 @@ def execution_argv(root, out, prefix, plan, spec, owner, new_baseline=False):
     """Build the exact process argv, restricting unbound overlays for new batches."""
     mounts, environment = spec.get('extraMounts', []), spec.get('extraEnvironment', [])
     if new_baseline:
+        temp_mount = 'type=bind,src=' + (root / '.tmp').as_posix() + ',dst=/repo/.tmp'
         allowed_mounts = {'type=bind,src=' + (root / source).as_posix() + ',dst=' + destination
             for source, destination in (
                 ('.tmp', '/repo/.tmp'),
@@ -178,6 +179,8 @@ def execution_argv(root, out, prefix, plan, spec, owner, new_baseline=False):
             raise ValueError('Extra mounts must be unique registered output overlays')
         if environment not in ([], ['HOME=/tmp']):
             raise ValueError('Extra environment permits only one HOME=/tmp setting')
+        if temp_mount not in mounts:
+            mounts = [temp_mount, *mounts]
     argv = list(plan['minimal']['argv'])
     if new_baseline:
         for index, value in enumerate(argv):
