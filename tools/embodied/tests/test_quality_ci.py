@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tarfile
 import unittest
 from unittest.mock import patch
 
@@ -36,6 +37,81 @@ def binary_fixture(path, machine=0x8664, stack=2 * 1024 * 1024):
 
 
 class CiTests(unittest.TestCase):
+    def make_binary_evidence(self, root, mutate=None, duplicate=False, package_layout='valid'):
+        promotion = ci.load('promote-release-candidate')
+        evidence = root / 'binary-evidence'
+        environment = {
+            'BINARY_EVIDENCE_DIR': str(evidence),
+            'GITHUB_SHA': 'a' * 40,
+            'GITHUB_RUN_ID': '123',
+            'GITHUB_RUN_ATTEMPT': '2',
+            'GITHUB_REPOSITORY': 'owner/repo',
+            'GITHUB_WORKFLOW_REF': 'owner/repo/.github/workflows/quality.yml@refs/heads/main',
+            'GITHUB_REF': 'refs/heads/main',
+            'RUST_TOOLCHAIN': ci.RUST_VERSION,
+        }
+        for spec in promotion.expected_artifacts():
+            directory = evidence / spec['EvidenceName']
+            directory.mkdir(parents=True)
+            artifact = directory / spec['ArtifactFile']
+            artifact.write_bytes((spec['EvidenceName'] + ' binary').encode())
+            manifest = {
+                'schemaVersion': 1, 'variant': spec['Variant'], 'platform': spec['Platform'],
+                'target': spec['Target'], 'profile': spec['Profile'], 'profileDir': spec['ProfileDir'],
+                'features': spec['Features'], 'rustToolchain': ci.RUST_VERSION,
+                'rustcVersion': 'rustc 1.99.1 (fixture)', 'cargoVersion': 'cargo 1.99.1 (fixture)',
+                'commit': environment['GITHUB_SHA'], 'headSha': environment['GITHUB_SHA'],
+                'runId': 123, 'runAttempt': 2, 'repository': 'owner/repo',
+                'workflowPath': '.github/workflows/quality.yml',
+                'workflowRef': environment['GITHUB_WORKFLOW_REF'], 'ref': 'refs/heads/main',
+                'provenance': {
+                    'runId': 123, 'runAttempt': 2, 'repository': 'owner/repo',
+                    'workflowPath': '.github/workflows/quality.yml',
+                    'workflowRef': environment['GITHUB_WORKFLOW_REF'], 'ref': 'refs/heads/main',
+                    'headSha': environment['GITHUB_SHA'],
+                },
+                'lockfiles': {name: ci.digest(ROOT / name)
+                              for name in ('Cargo.lock', 'crates/claw-gui/package-lock.json')},
+                'artifactFile': spec['ArtifactFile'], 'artifactSha256': ci.digest(artifact),
+                'sizeBytes': artifact.stat().st_size, 'maxBytes': spec['MaxBytes'],
+                'machine': spec['Machine'], 'architecture': spec['Architecture'],
+            }
+            if spec['Variant'] == 'linux-embedded-aarch64':
+                package_name = 'claw-linux-embedded-aarch64-runtime.tar.gz'
+                package = directory / package_name
+                self.write_runtime_package(package, artifact.read_bytes(), layout=package_layout)
+                manifest.update(runtimePackageFile=package_name, runtimePackageSha256=ci.digest(package),
+                                runtimePackageSizeBytes=package.stat().st_size)
+            if mutate:
+                mutate(spec, manifest, artifact, directory)
+            (directory / 'artifact-manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        if duplicate:
+            extra = evidence / 'unexpected' / 'artifact-manifest.json'
+            extra.parent.mkdir()
+            extra.write_text('{}', encoding='utf-8')
+        return evidence, environment
+
+    @staticmethod
+    def write_runtime_package(path, host_binary, layout='valid'):
+        with tarfile.open(path, 'w:gz') as archive:
+            files = {
+                'bin/claw': host_binary,
+                'bin/claw-gateway': b'gateway',
+                'lib/claw/libsqlite3.so.0': b'sqlite',
+            }
+            if layout == 'missing-gateway':
+                files.pop('bin/claw-gateway')
+            for name, data in files.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                member.mode = 0o755 if name.startswith('bin/') else 0o644
+                archive.addfile(member, io.BytesIO(data))
+            if layout != 'missing-symlink':
+                link = tarfile.TarInfo('lib/claw/libsqlite3.so')
+                link.type = tarfile.SYMTYPE
+                link.linkname = 'libsqlite3.so.0'
+                archive.addfile(link)
+
     def run_proof(self, root, name, output, framework='Cargo', exit_code=0, **options):
         argv = [sys.executable, '-B', '-c', 'import sys; print(' + repr(output) + '); sys.exit(' + str(exit_code) + ')']
         with contextlib.redirect_stdout(io.StringIO()):
@@ -337,8 +413,45 @@ class CiTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 args = argparse.Namespace(install_outcome=outcomes[0], version_outcome=outcomes[1],
                                           audit_outcome=outcomes[2])
-                self.assertEqual(ci.cargo_audit_state(args), 0)
+                self.assertEqual(ci.cargo_audit_state(args), 0 if expected == 'passed' else 1)
             output.assert_called_once_with('GITHUB_OUTPUT', {'state': expected})
+
+    def test_python_probe_enforces_exact_requested_version_through_cli(self):
+        with patch.object(ci, 'checked', return_value='Python 3.15.2') as checked, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ci.main(['python-probe', '--expected-version', '3.15.2']), 0)
+        checked.assert_called_once_with(['uv', 'run', '--no-project', '--offline', '--no-python-downloads',
+                                         '--python', '3.15.2', 'python', '--version'])
+        with patch.object(ci, 'checked', return_value='Python 3.15.3'), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ci.main(['python-probe', '--expected-version', '3.15.2']), 1)
+
+    def test_gui_provenance_records_pinned_node_and_npm_outputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'github-output.txt'
+            environment = dict(os.environ, NODE_VERSION='24.14.0', GITHUB_OUTPUT=str(output))
+            with patch.object(os, 'environ', environment), \
+                    patch.object(ci, 'checked', side_effect=['v24.14.0', '11.10.0', 'https://registry.npmjs.org']) as checked, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ci.main(['gui-provenance']), 0)
+            expected_cwd = ROOT / 'crates/claw-gui'
+            self.assertEqual(checked.call_args_list, [
+                unittest.mock.call(['node', '--version'], cwd=expected_cwd),
+                unittest.mock.call(['npm', '--version'], cwd=expected_cwd),
+                unittest.mock.call(['npm', 'config', 'get', 'registry'], cwd=expected_cwd),
+            ])
+            self.assertEqual(output.read_text(encoding='utf-8'),
+                             'node_version=v24.14.0\nnpm_version=11.10.0\n'
+                             'npm_registry=https://registry.npmjs.org\n')
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'github-output.txt'
+            environment = dict(os.environ, NODE_VERSION='24.14.0', GITHUB_OUTPUT=str(output))
+            with patch.object(os, 'environ', environment), patch.object(ci, 'checked',
+                    side_effect=['v24.14.1', '11.10.0', 'https://registry.npmjs.org']), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ci.main(['gui-provenance']), 1)
+            self.assertFalse(output.exists())
 
     def test_security_ci_subcommands_dispatch_through_existing_cli(self):
         cases = (
@@ -358,11 +471,305 @@ class CiTests(unittest.TestCase):
         security = quality.split('\n  security:\n', 1)[1].split('\n  evidence-summary:\n', 1)[0]
         for action in ('rustsec-provenance', 'cargo-audit-version', 'cargo-audit-run', 'cargo-audit-state'):
             self.assertIn('scripts/quality-ci.py ' + action, security)
-        for marker in ('name: cargo-audit-evidence', 'required cargo-audit gate did not pass',
-                       'if: always()', "continue-on-error: true"):
-            self.assertIn(marker, security)
+        self.assertIn('name: Upload cargo-audit evidence\n        if: always()', security)
+        self.assertNotIn('required cargo-audit gate did not pass', security)
+        self.assertNotIn('name: Enforce cargo-audit', security)
+        self.assertIn('continue-on-error: true', security)
         self.assertNotIn('cargo audit --no-fetch', security)
         self.assertNotIn('sha256sum', security)
+
+    def test_gui_job_fails_directly_from_shared_audit_and_preserves_upload(self):
+        quality = (ROOT / '.github/workflows/quality.yml').read_text(encoding='utf-8')
+        gui = quality.split('\n  gui:\n', 1)[1].split('\n  security:\n', 1)[0]
+        self.assertIn('python -B scripts/quality-ci.py gui-provenance', gui)
+        self.assertIn('python -B scripts/quality-ci.py gui-audits', gui)
+        self.assertNotIn('continue-on-error: true', gui)
+        self.assertNotIn('npm_audit.outcome !=', gui)
+        self.assertNotIn('required npm audit gate did not pass', gui)
+        self.assertIn('name: Upload npm audit evidence\n        if: always()', gui)
+
+    def test_summary_job_delegates_binary_manifest_validation_to_existing_ci_module(self):
+        quality = (ROOT / '.github/workflows/quality.yml').read_text(encoding='utf-8')
+        summary = quality.split('\n  evidence-summary:\n', 1)[1]
+        self.assertIn('scripts/quality-ci.py ci-summary', summary)
+        self.assertIn('--binary-evidence-dir', summary)
+        self.assertIn('--audit-evidence-dir', summary)
+        self.assertIn('--output-dir', summary)
+        self.assertNotIn('validate_artifact() {', summary)
+        self.assertNotIn('jq ', summary)
+        self.assertNotIn('sha256sum', summary)
+        self.assertNotIn('find "$BINARY_EVIDENCE_DIR" -type f -name artifact-manifest.json', summary)
+
+    def run_ci_summary_fixture(self, root, *, job_results=None, missing_jobs=(), binary_integrity=True,
+                               audit_hash_mismatch=False, missing_audits=False, duplicate_audit=False,
+                               output_dir=None, git_output=None):
+        binary, audits = root / 'binary', root / 'audits'
+        output = Path(output_dir) if output_dir is not None else root / 'quality'
+        binary.mkdir()
+        audits.mkdir()
+        reports = {
+            'cargo-audit.json': b'{"packages":[]}',
+            'npm-audit.json': b'{"auditReportVersion":2}',
+            'npm-audit-production.json': b'{"auditReportVersion":2}',
+        }
+        if not missing_audits:
+            for name, payload in reports.items():
+                (audits / name).write_bytes(payload)
+        needs = {
+            name: {'result': 'success', 'outputs': {}}
+            for name in ('test', 'gui', 'gateway-and-embodied', 'recovery-contracts', 'security',
+                         'binary-size', 'windows-binary-size', 'hardware-contracts', 'fmt', 'clippy',
+                         'rustdoc', 'repository-hygiene', 'governance')
+        }
+        needs['security']['outputs'] = {
+            'cargo_audit_state': 'passed', 'cargo_audit_version': 'cargo-audit 0.22.1',
+            'cargo_audit_json_sha256': ci.digest(audits / 'cargo-audit.json') if not missing_audits else 'c' * 64,
+            'cargo_audit_exit_code': '0', 'rustsec_db_revision': 'a' * 40, 'rustsec_db_tree_sha256': 'b' * 40,
+            'rustc_version': 'rustc 1.99.1', 'cargo_version': 'cargo 1.99.1',
+        }
+        needs['gui']['outputs'] = {
+            'node_version': 'v24.14.0', 'npm_version': '11.10.0', 'npm_registry': 'https://registry.npmjs.org',
+            'npm_audit_json_sha256': ci.digest(audits / 'npm-audit.json') if not missing_audits else 'd' * 64,
+            'npm_audit_exit_code': '0', 'npm_audit_outcome': 'success',
+            'npm_audit_production_json_sha256': ci.digest(audits / 'npm-audit-production.json') if not missing_audits else 'e' * 64,
+            'npm_audit_production_exit_code': '0', 'npm_audit_production_outcome': 'success',
+        }
+        if audit_hash_mismatch:
+            needs['security']['outputs']['cargo_audit_json_sha256'] = 'f' * 64
+        for name, result in (job_results or {}).items():
+            needs[name]['result'] = result
+        for name in missing_jobs:
+            needs.pop(name)
+        if duplicate_audit:
+            duplicate = audits / 'duplicate' / 'npm-audit.json'
+            duplicate.parent.mkdir()
+            duplicate.write_bytes(reports['npm-audit.json'])
+        artifact_row = {
+            'evidenceArtifact': 'binary-size-pc-agent', 'platform': 'windows', 'variant': 'pc-agent',
+            'profile': 'pc-agent', 'profileDir': 'release', 'downloadedSizeBytes': 128,
+            'downloadedSha256': '1' * 64, 'manifestSha256': '2' * 64, 'validated': binary_integrity,
+        }
+        binary_report = {'artifactIntegrity': binary_integrity, 'artifacts': [artifact_row], 'errors': []}
+        env = dict(os.environ, GITHUB_SHA='a' * 40, GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1',
+                   GITHUB_REPOSITORY='owner/repo', GITHUB_WORKFLOW_REF='owner/repo/.github/workflows/quality.yml@refs/heads/main',
+                   GITHUB_REF='refs/heads/main', RUST_TOOLCHAIN=ci.RUST_VERSION, CARGO_AUDIT_VERSION='0.22.1',
+                   NODE_VERSION='24.14.0', GITHUB_STEP_SUMMARY=str(root / 'actions-summary.md'),
+                   GITHUB_OUTPUT=str(root / 'actions-output.txt'))
+        needs_path = root / 'needs.json'
+        needs_path.write_text(json.dumps(needs), encoding='utf-8')
+        args = argparse.Namespace(needs_json=needs_path, binary_evidence_dir=binary,
+                                  audit_evidence_dir=audits, output_dir=output)
+        git_responses = git_output or [(0, ''), (0, 'a' * 40)]
+        with patch.object(os, 'environ', env), patch.object(ci, '_git_output', side_effect=git_responses), \
+                patch.object(ci, 'validate_binary_artifacts', side_effect=lambda call_args: call_args.output.write_text(
+                    json.dumps(binary_report), encoding='utf-8')):
+            result = ci.ci_summary(args)
+        return result, json.loads((output / 'summary.json').read_text(encoding='utf-8')), output, root
+
+    def test_ci_summary_emits_schema_three_and_actions_status(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            result, summary, output, root = self.run_ci_summary_fixture(root)
+            self.assertEqual(result, 0)
+            self.assertEqual(summary['schemaVersion'], 3)
+            self.assertEqual(summary['status'], 'VERIFIED')
+            self.assertEqual(summary['score'], 100)
+            self.assertEqual(summary['applicableGates'], 13)
+            self.assertEqual(summary['evidencedGates'], 13)
+            self.assertTrue(summary['releaseEligible'])
+            self.assertEqual(summary['audit']['cargoAudit']['status'], 'passed')
+            self.assertEqual(summary['jobs']['governance']['result'], 'success')
+            self.assertEqual(len(summary['categories']), 6)
+            self.assertEqual(summary['categories'][0], {'name': 'Software', 'weight': 20, 'status': 'Pass'})
+            markdown = (output / 'summary.md').read_text(encoding='utf-8')
+            self.assertIn('Schema version: `3`', markdown)
+            self.assertIn('Status: **VERIFIED**', markdown)
+            self.assertIn('Score: **100/100**', markdown)
+            self.assertIn('| Software | 20 | Pass |', markdown)
+            self.assertIn('| binary-size-pc-agent | windows | pc-agent |', markdown)
+            self.assertIn('| Lockfile | SHA-256 |', markdown)
+            self.assertEqual((root / 'actions-summary.md').read_text(encoding='utf-8'), markdown)
+            self.assertEqual((root / 'actions-output.txt').read_text(encoding='utf-8'), 'status=VERIFIED\n')
+
+    def test_ci_summary_maps_failed_skipped_and_missing_jobs(self):
+        cases = (
+            ('failed gate', {'job_results': {'governance': 'failure'}}, 'FAILED'),
+            ('skipped gate', {'job_results': {'governance': 'skipped'}}, 'UNVERIFIED'),
+            ('missing gate', {'missing_jobs': ('governance',)}, 'UNVERIFIED'),
+        )
+        for name, options, expected in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as temporary:
+                _, summary, _, _ = self.run_ci_summary_fixture(Path(temporary), **options)
+                self.assertEqual(summary['status'], expected)
+                self.assertFalse(summary['releaseEligible'])
+                if expected == 'UNVERIFIED':
+                    self.assertIsNone(summary['score'])
+                else:
+                    self.assertEqual(summary['score'], 90)
+
+    def test_ci_summary_keeps_coverage_when_only_a_job_is_unverified(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            _, summary, _, _ = self.run_ci_summary_fixture(
+                Path(temporary), job_results={'governance': 'skipped'})
+            self.assertEqual(summary['status'], 'UNVERIFIED')
+            self.assertIsNone(summary['score'])
+            self.assertEqual(summary['evidenceCoverage'], 92.31)
+            self.assertEqual(summary['evidencedGates'], 12)
+            self.assertEqual(summary['applicableGates'], 13)
+
+    def test_ci_summary_samples_git_state_before_creating_output_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / 'artifacts' / 'quality-gate'
+
+            def git_output(*arguments):
+                if arguments[0] == 'status':
+                    return 0, '?? artifacts/quality-gate' if output.exists() else ''
+                return 0, 'a' * 40
+
+            _, summary, _, _ = self.run_ci_summary_fixture(root, output_dir=output, git_output=git_output)
+            self.assertTrue(output.is_dir())
+            self.assertFalse(summary['dirty'])
+
+    def test_ci_summary_fails_closed_for_incomplete_binary_and_audit_evidence(self):
+        cases = (
+            ('binary integrity', {'binary_integrity': False}),
+            ('missing audit files', {'missing_audits': True}),
+            ('audit hash mismatch', {'audit_hash_mismatch': True}),
+        )
+        for name, options in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as temporary:
+                _, summary, _, _ = self.run_ci_summary_fixture(Path(temporary), **options)
+                self.assertEqual(summary['status'], 'UNVERIFIED')
+                self.assertFalse(summary['releaseEligible'])
+                self.assertIsNone(summary['score'])
+
+    def test_ci_summary_records_duplicate_audit_evidence_and_emits_unverified_summary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _, summary, output, root = self.run_ci_summary_fixture(root, duplicate_audit=True)
+            self.assertEqual(summary['status'], 'UNVERIFIED')
+            self.assertFalse(summary['releaseEligible'])
+            self.assertFalse(summary['auditProvenanceComplete'])
+            self.assertIn('duplicate audit evidence: npm-audit.json', summary['auditEvidenceErrors'])
+            self.assertTrue((output / 'summary.json').is_file())
+            self.assertTrue((output / 'binary-validation.json').is_file())
+            self.assertTrue((output / 'artifact-validation-errors.txt').is_file())
+            self.assertIn('duplicate audit evidence: npm-audit.json',
+                          (output / 'audit-validation-errors.txt').read_text(encoding='utf-8'))
+            markdown = (output / 'summary.md').read_text(encoding='utf-8')
+            self.assertIn('Audit evidence validation errors:', markdown)
+            self.assertEqual(markdown.count('duplicate audit evidence: npm-audit.json'), 1)
+            self.assertEqual((root / 'actions-output.txt').read_text(encoding='utf-8'), 'status=UNVERIFIED\n')
+
+    def test_binary_artifact_validator_is_reachable_through_existing_cli(self):
+        with patch.object(ci, 'validate_binary_artifacts', return_value=0) as validate:
+            self.assertEqual(ci.main(['validate-binary-artifacts', '--evidence-dir', 'binary-input',
+                                      '--output', 'report/binary-validation.json']), 0)
+        self.assertEqual(validate.call_count, 1)
+        self.assertEqual(validate.call_args.args[0].evidence_dir, Path('binary-input'))
+        self.assertEqual(validate.call_args.args[0].output, Path('report/binary-validation.json'))
+
+    def test_binary_artifact_validation_accepts_complete_provenance_bound_inputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, environment = self.make_binary_evidence(root)
+            output = root / 'quality-gate' / 'binary-validation.json'
+            with patch.object(os, 'environ', dict(os.environ, **environment)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ci.validate_binary_artifacts(argparse.Namespace(evidence_dir=evidence, output=output)), 0)
+            result = json.loads(output.read_text(encoding='utf-8'))
+            self.assertTrue(result['artifactIntegrity'])
+            self.assertEqual(len(result['artifacts']), 5)
+            self.assertTrue(all(row['validated'] for row in result['artifacts']))
+            runtime = next(row for row in result['artifacts'] if row['variant'] == 'linux-embedded-aarch64')
+            self.assertEqual(runtime['downloadedRuntimePackageSha256'], runtime['runtimePackageSha256'])
+            self.assertEqual((output.parent / 'artifact-validation-errors.txt').read_text(), '')
+
+    def test_binary_artifact_validation_rejects_missing_duplicate_and_mutated_inputs(self):
+        mutations = {
+            'artifact hash': lambda spec, manifest, artifact, directory: manifest.update(artifactSha256='0' * 64)
+                if spec['EvidenceName'] == 'binary-size-pc-agent' else None,
+            'artifact size': lambda spec, manifest, artifact, directory: manifest.update(sizeBytes=manifest['sizeBytes'] + 1)
+                if spec['EvidenceName'] == 'binary-size-pc-agent' else None,
+            'run binding': lambda spec, manifest, artifact, directory: manifest.update(runAttempt=9)
+                if spec['EvidenceName'] == 'binary-size-pc-agent' else None,
+            'run id binding': lambda spec, manifest, artifact, directory: manifest.update(runId=999)
+                if spec['EvidenceName'] == 'binary-size-pc-agent' else None,
+            'nested run type': lambda spec, manifest, artifact, directory: manifest['provenance'].update(runId=True)
+                if spec['EvidenceName'] == 'binary-size-pc-agent' else None,
+            'lock binding': lambda spec, manifest, artifact, directory: manifest['lockfiles'].update({'Cargo.lock': '0' * 64})
+                if spec['EvidenceName'] == 'binary-size-pc-agent' else None,
+            'architecture': lambda spec, manifest, artifact, directory: manifest.update(architecture='arm64')
+                if spec['EvidenceName'] == 'binary-size-pc-agent' else None,
+            'runtime package hash': lambda spec, manifest, artifact, directory: manifest.update(runtimePackageSha256='0' * 64)
+                if spec['Variant'] == 'linux-embedded-aarch64' else None,
+            'artifact over budget': lambda spec, manifest, artifact, directory: (
+                artifact.write_bytes(b'x' * (spec['MaxBytes'] + 1)),
+                manifest.update(artifactSha256=ci.digest(artifact), sizeBytes=artifact.stat().st_size))
+                if spec['EvidenceName'] == 'binary-size-pc-agent' else None,
+        }
+        cases = [('missing manifest', {}, None), ('missing binary', {'missing_binary': True}, None),
+                 ('duplicate manifest', {'duplicate': True}, None)]
+        cases.extend((name, {}, mutation) for name, mutation in mutations.items())
+        for name, options, mutation in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                evidence, environment = self.make_binary_evidence(
+                    root, mutate=mutation, duplicate=options.get('duplicate', False))
+                if name == 'missing manifest':
+                    (evidence / 'binary-size-pc-agent' / 'artifact-manifest.json').unlink()
+                if name == 'missing binary':
+                    (evidence / 'binary-size-pc-agent' / 'claw-pc-agent').unlink()
+                output = root / 'quality-gate' / 'binary-validation.json'
+                with patch.object(os, 'environ', dict(os.environ, **environment)), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(ci.validate_binary_artifacts(argparse.Namespace(evidence_dir=evidence, output=output)), 0)
+                result = json.loads(output.read_text(encoding='utf-8'))
+                self.assertFalse(result['artifactIntegrity'])
+                self.assertTrue(result['errors'])
+                self.assertTrue((output.parent / 'artifact-validation-errors.txt').is_file())
+
+    def test_binary_artifact_validation_rejects_runtime_archive_layout_and_host_mismatch(self):
+        for case, layout in (('missing member', 'missing-gateway'), ('missing symlink', 'missing-symlink')):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+
+                def refresh_package_hash(spec, manifest, _artifact, directory):
+                    if spec['Variant'] == 'linux-embedded-aarch64':
+                        package = directory / manifest['runtimePackageFile']
+                        self.write_runtime_package(package, b'not-the-host', layout=layout)
+                        manifest['runtimePackageSha256'] = ci.digest(package)
+                        manifest['runtimePackageSizeBytes'] = package.stat().st_size
+
+                evidence, environment = self.make_binary_evidence(root, mutate=refresh_package_hash)
+                output = root / 'quality-gate' / 'binary-validation.json'
+                with patch.object(os, 'environ', dict(os.environ, **environment)), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(ci.validate_binary_artifacts(argparse.Namespace(evidence_dir=evidence, output=output)), 0)
+                result = json.loads(output.read_text(encoding='utf-8'))
+                self.assertFalse(result['artifactIntegrity'])
+                self.assertTrue(any('runtime package contents are invalid' in error for error in result['errors']))
+
+    def test_binary_artifact_validation_records_malformed_runtime_archive_without_aborting_summary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            def corrupt_archive(spec, manifest, _artifact, directory):
+                if spec['Variant'] == 'linux-embedded-aarch64':
+                    package = directory / manifest['runtimePackageFile']
+                    package.write_bytes(b'not a gzip tar archive')
+                    manifest['runtimePackageSha256'] = ci.digest(package)
+                    manifest['runtimePackageSizeBytes'] = package.stat().st_size
+
+            evidence, environment = self.make_binary_evidence(root, mutate=corrupt_archive)
+            output = root / 'quality-gate' / 'binary-validation.json'
+            with patch.object(os, 'environ', dict(os.environ, **environment)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ci.validate_binary_artifacts(argparse.Namespace(evidence_dir=evidence, output=output)), 0)
+            result = json.loads(output.read_text(encoding='utf-8'))
+            self.assertFalse(result['artifactIntegrity'])
+            self.assertTrue(any('runtime package contents are invalid' in error for error in result['errors']))
 
     def test_gui_raw_audits_survive_malformed_full_and_failing_production(self):
         native = ci.load('quality-native-gates')

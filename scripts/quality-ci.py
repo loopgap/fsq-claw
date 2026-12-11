@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 import uuid
 
@@ -222,6 +223,163 @@ def linux_manifest(args):
     return 0
 
 
+def validate_binary_artifacts(args):
+    """Validate downloaded binary manifests against this Actions run."""
+    promotion = load('promote-release-candidate')
+    binary_root = Path(args.evidence_dir)
+    output = Path(args.output)
+    report = output.parent
+    report.mkdir(parents=True, exist_ok=True)
+    errors = []
+    artifacts = []
+
+    def reject(message):
+        errors.append(message)
+        print('::error::' + message)
+
+    environment = os.environ
+    checked_out_commit = environment.get('GITHUB_SHA', 'missing')
+    run_id = environment.get('GITHUB_RUN_ID', '0')
+    try:
+        run_id_value = int(run_id)
+    except ValueError:
+        run_id_value = 0
+    try:
+        run_attempt_value = int(environment.get('GITHUB_RUN_ATTEMPT', '0'))
+    except ValueError:
+        run_attempt_value = 0
+    repository = environment.get('GITHUB_REPOSITORY', 'missing')
+    workflow_path = '.github/workflows/quality.yml'
+    workflow_ref = environment.get('GITHUB_WORKFLOW_REF', 'missing')
+    ref = environment.get('GITHUB_REF', 'missing')
+    cargo_lock = digest(ROOT / 'Cargo.lock') if (ROOT / 'Cargo.lock').is_file() else 'missing'
+    gui_lock_path = ROOT / 'crates/claw-gui/package-lock.json'
+    gui_lock = digest(gui_lock_path) if gui_lock_path.is_file() else 'missing'
+    manifests = list(binary_root.rglob('artifact-manifest.json')) if binary_root.is_dir() else []
+    if len(manifests) != 5:
+        reject(f'expected 5 binary manifests, found {len(manifests)}')
+
+    for spec in promotion.expected_artifacts():
+        evidence_name = spec['EvidenceName']
+        evidence_dir = binary_root / evidence_name
+        manifest_path = evidence_dir / 'artifact-manifest.json'
+        artifact_path = evidence_dir / spec['ArtifactFile']
+        entry_valid = True
+        if not manifest_path.is_file():
+            reject(evidence_name + ' is missing artifact-manifest.json')
+            continue
+        try:
+            manifest = promotion.read_json(manifest_path)
+        except (OSError, ValueError, TypeError) as error:
+            reject(evidence_name + ' has invalid JSON metadata: ' + str(error))
+            continue
+
+        artifact_hash, artifact_size = 'missing', -1
+        if not artifact_path.is_file():
+            reject(evidence_name + ' is missing ' + spec['ArtifactFile'])
+            entry_valid = False
+        else:
+            try:
+                artifact_hash, artifact_size = digest(artifact_path), artifact_path.stat().st_size
+            except OSError as error:
+                reject(evidence_name + ' artifact cannot be read: ' + str(error))
+                entry_valid = False
+
+        manifest_hash = digest(manifest_path)
+        expected = {
+            'schemaVersion': 1,
+            'variant': spec['Variant'],
+            'platform': spec['Platform'],
+            'target': spec['Target'],
+            'profile': spec['Profile'],
+            'profileDir': spec['ProfileDir'],
+            'features': spec['Features'],
+            'rustToolchain': environment.get('RUST_TOOLCHAIN', ''),
+            'commit': checked_out_commit,
+            'headSha': checked_out_commit,
+            'runId': run_id_value,
+            'runAttempt': run_attempt_value,
+            'repository': repository,
+            'workflowPath': workflow_path,
+            'workflowRef': workflow_ref,
+            'ref': ref,
+            'provenance': {
+                'runId': run_id_value, 'runAttempt': run_attempt_value,
+                'repository': repository, 'workflowPath': workflow_path,
+                'workflowRef': workflow_ref, 'ref': ref, 'headSha': checked_out_commit,
+            },
+            'artifactFile': spec['ArtifactFile'],
+            'artifactSha256': artifact_hash,
+            'sizeBytes': artifact_size,
+            'maxBytes': spec['MaxBytes'],
+            'machine': spec['Machine'],
+            'architecture': spec['Architecture'],
+        }
+        for key, value in expected.items():
+            actual = manifest.get(key) if isinstance(manifest, dict) else None
+            if key == 'provenance':
+                valid = isinstance(actual, dict) and all(
+                    (type(actual.get(name)) is int and actual.get(name) == item)
+                    if type(item) is int else actual.get(name) == item
+                    for name, item in value.items())
+            elif key in ('schemaVersion', 'runId', 'runAttempt', 'sizeBytes', 'maxBytes'):
+                valid = type(actual) is int and actual == value
+            else:
+                valid = actual == value
+            if not valid:
+                reject(evidence_name + ' does not match its toolchain, commit, lockfiles, features, profile, binary, or architecture facts')
+                entry_valid = False
+                break
+        if artifact_size > spec['MaxBytes']:
+            reject(evidence_name + ' does not match its toolchain, commit, lockfiles, features, profile, binary, or architecture facts')
+            entry_valid = False
+
+        if not isinstance(manifest, dict) or not isinstance(manifest.get('rustcVersion'), str) or not manifest['rustcVersion'] \
+                or not isinstance(manifest.get('cargoVersion'), str) or not manifest['cargoVersion']:
+            reject(evidence_name + ' is missing toolchain version facts')
+            entry_valid = False
+        locks = manifest.get('lockfiles', {}) if isinstance(manifest, dict) else {}
+        if not isinstance(locks, dict) or locks.get('Cargo.lock') != cargo_lock \
+                or locks.get('crates/claw-gui/package-lock.json') != gui_lock:
+            reject(evidence_name + ' does not match its toolchain, commit, lockfiles, features, profile, binary, or architecture facts')
+            entry_valid = False
+
+        runtime_hash, runtime_size = 'missing', -1
+        if spec['Variant'] == 'linux-embedded-aarch64':
+            package_name = 'claw-linux-embedded-aarch64-runtime.tar.gz'
+            package_path = evidence_dir / package_name
+            if not package_path.is_file():
+                reject(evidence_name + ' is missing ' + package_name)
+                entry_valid = False
+            else:
+                runtime_hash, runtime_size = digest(package_path), package_path.stat().st_size
+                try:
+                    promotion.validate_runtime_package(package_path, runtime_hash, runtime_size, artifact_hash)
+                except (OSError, tarfile.TarError, ValueError, TypeError) as error:
+                    reject(evidence_name + ' runtime package contents are invalid: ' + str(error))
+                    entry_valid = False
+                if not isinstance(manifest, dict) or manifest.get('runtimePackageFile') != package_name \
+                        or manifest.get('runtimePackageSha256') != runtime_hash \
+                        or type(manifest.get('runtimePackageSizeBytes')) is not int \
+                        or manifest['runtimePackageSizeBytes'] != runtime_size or runtime_size <= 0:
+                    reject(evidence_name + ' runtime package hash or size does not match its manifest')
+                    entry_valid = False
+
+        entry = dict(manifest) if isinstance(manifest, dict) else {}
+        entry.update(evidenceArtifact=evidence_name, manifestSha256=manifest_hash,
+                     manifestProvenance=manifest.get('provenance', {}) if isinstance(manifest, dict) else {},
+                     downloadedSha256=artifact_hash, downloadedSizeBytes=artifact_size, validated=entry_valid)
+        if spec['Variant'] == 'linux-embedded-aarch64':
+            entry.update(downloadedRuntimePackageSha256=runtime_hash,
+                         downloadedRuntimePackageSizeBytes=runtime_size)
+        artifacts.append(entry)
+
+    error_path = report / 'artifact-validation-errors.txt'
+    error_path.write_text(''.join(message + '\n' for message in errors), encoding='utf-8', newline='\n')
+    write_json(output, {'artifactIntegrity': not errors, 'artifacts': artifacts, 'errors': errors})
+    return 0
+
+
 def rustsec_provenance(_args):
     rustc_version = checked(['rustc', '--version'], stderr=None)
     cargo_version = checked(['cargo', '--version'], stderr=None)
@@ -285,7 +443,7 @@ def cargo_audit_state(args):
         state = 'passed'
     print(f'cargo-audit evidence: {state}')
     append_actions('GITHUB_OUTPUT', {'state': state})
-    return 0
+    return 0 if state == 'passed' else 1
 
 
 def gui_audits(directory):
@@ -309,6 +467,277 @@ def gui_audits(directory):
         outputs['production_outcome' if production else 'full_outcome'] = 'success' if code == 0 else 'failure'
     append_actions('GITHUB_OUTPUT', outputs)
     return next((code for code in outcomes if code), 0)
+
+
+def python_probe(args):
+    version = checked(['uv', 'run', '--no-project', '--offline', '--no-python-downloads',
+                       '--python', args.expected_version, 'python', '--version'])
+    expected = 'Python ' + args.expected_version
+    require(version == expected, f'python probe is {version!r}, expected {expected!r}')
+    print('python probe: ' + version)
+    return 0
+
+
+def gui_provenance():
+    working_directory = ROOT / 'crates/claw-gui'
+    node_version = checked(['node', '--version'], cwd=working_directory)
+    npm_version = checked(['npm', '--version'], cwd=working_directory)
+    npm_registry = checked(['npm', 'config', 'get', 'registry'], cwd=working_directory)
+    expected = 'v' + os.environ.get('NODE_VERSION', NODE_VERSION)
+    require(node_version == expected, f'node is {node_version!r}, expected {expected!r}')
+    require(bool(npm_registry), 'npm registry is empty')
+    append_actions('GITHUB_OUTPUT', {'node_version': node_version, 'npm_version': npm_version,
+                                     'npm_registry': npm_registry})
+    print('\n'.join(('node=' + node_version, 'npm=' + npm_version, 'registry=' + npm_registry)))
+    return 0
+
+
+def _git_output(*arguments):
+    result = subprocess.run(['git', *arguments], cwd=ROOT, text=True,
+                            encoding='utf-8', errors='replace', stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, check=False)
+    return result.returncode, result.stdout.strip()
+
+
+def _audit_files(directory, destination):
+    destination.mkdir(parents=True, exist_ok=True)
+    paths = {}
+    errors = []
+    for name in ('cargo-audit.json', 'npm-audit.json', 'npm-audit-production.json'):
+        candidates = sorted(path for path in Path(directory).rglob(name) if path.is_file()) if Path(directory).is_dir() else []
+        if len(candidates) > 1:
+            errors.append('duplicate audit evidence: ' + name)
+            continue
+        if candidates:
+            if candidates[0].is_symlink():
+                errors.append('linked audit evidence: ' + name)
+                continue
+            target = destination / name
+            shutil.copyfile(candidates[0], target)
+            paths[name] = target
+    return paths, errors
+
+
+def ci_summary(args):
+    """Build the schema-3 CI evidence without shell or jq policy logic."""
+    # Capture repository state before creating any evidence under the checkout.
+    dirty = bool(_git_output('status', '--porcelain=v1', '--untracked-files=normal')[1])
+    checked_out = _git_output('rev-parse', 'HEAD')[1]
+    output = Path(args.output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    audit_dir = output / 'audits'
+    jobs_path = output / 'jobs.json'
+    (output / 'artifact-validation-errors.txt').write_text('', encoding='utf-8')
+    needs = json.loads(os.environ['NEEDS_JSON']) if args.needs_json == '-' \
+        else json.loads(Path(args.needs_json).read_text(encoding='utf-8'))
+    require(isinstance(needs, dict), 'needs JSON must be an object')
+    jobs_path.write_text(json.dumps(needs, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    audit_paths, audit_errors = _audit_files(args.audit_evidence_dir, audit_dir)
+    (output / 'audit-validation-errors.txt').write_text(
+        ''.join(error + '\n' for error in audit_errors), encoding='utf-8')
+    binary_output = output / 'binary-validation.json'
+    validate_binary_artifacts(argparse.Namespace(evidence_dir=Path(args.binary_evidence_dir), output=binary_output))
+    binary = json.loads(binary_output.read_text(encoding='utf-8'))
+
+    def job_result(name):
+        value = needs.get(name, {})
+        return value.get('result', 'missing') if isinstance(value, dict) else 'missing'
+
+    def category_status(*names):
+        results = [job_result(name) for name in names]
+        if any(value not in ('success', 'failure') for value in results):
+            return 'Unverified'
+        return 'Fail' if any(value == 'failure' for value in results) else 'Pass'
+
+    software = category_status('test', 'gui', 'gateway-and-embodied')
+    recovery = category_status('recovery-contracts')
+    security = category_status('security', 'gui')
+    cargo_outputs = needs.get('security', {}).get('outputs', {}) if isinstance(needs.get('security'), dict) else {}
+    gui_outputs = needs.get('gui', {}).get('outputs', {}) if isinstance(needs.get('gui'), dict) else {}
+    cargo_state = cargo_outputs.get('cargo_audit_state', 'missing')
+    cargo_reported = cargo_outputs.get('cargo_audit_version', '')
+    cargo_json_sha = cargo_outputs.get('cargo_audit_json_sha256', '')
+    cargo_exit = cargo_outputs.get('cargo_audit_exit_code', '')
+    rustsec_revision = cargo_outputs.get('rustsec_db_revision', '')
+    rustsec_tree = cargo_outputs.get('rustsec_db_tree_sha256', '')
+    rustc_version = cargo_outputs.get('rustc_version', '')
+    cargo_version = cargo_outputs.get('cargo_version', '')
+    node_version = gui_outputs.get('node_version', '')
+    npm_version = gui_outputs.get('npm_version', '')
+    npm_registry = gui_outputs.get('npm_registry', '')
+    npm_json_sha = gui_outputs.get('npm_audit_json_sha256', '')
+    npm_exit = gui_outputs.get('npm_audit_exit_code', '')
+    npm_outcome = gui_outputs.get('npm_audit_outcome', '')
+    npm_prod_sha = gui_outputs.get('npm_audit_production_json_sha256', '')
+    npm_prod_exit = gui_outputs.get('npm_audit_production_exit_code', '')
+    npm_prod_outcome = gui_outputs.get('npm_audit_production_outcome', '')
+
+    def audit_state(outcome, exit_code):
+        if outcome == 'success' and str(exit_code) == '0':
+            return 'passed', 'success'
+        if outcome in ('failure', 'success'):
+            return 'failed', 'failure'
+        return 'unavailable', 'unavailable'
+
+    npm_status, npm_conclusion = audit_state(npm_outcome, npm_exit)
+    npm_prod_status, npm_prod_conclusion = audit_state(npm_prod_outcome, npm_prod_exit)
+    sha_pattern = re.compile(r'^[0-9a-f]{64}$')
+    git_pattern = re.compile(r'^[0-9a-f]{40}$')
+    audit_complete = not audit_errors and all((sha_pattern.fullmatch(str(value)) for value in (cargo_json_sha, npm_json_sha, npm_prod_sha)))
+    for name, expected in (('cargo-audit.json', cargo_json_sha), ('npm-audit.json', npm_json_sha),
+                           ('npm-audit-production.json', npm_prod_sha)):
+        path = audit_paths.get(name)
+        audit_complete = audit_complete and path is not None and digest(path) == expected
+    node_pin = os.environ.get('NODE_VERSION', NODE_VERSION)
+    audit_complete = audit_complete and bool(git_pattern.fullmatch(str(rustsec_revision))) \
+        and bool(git_pattern.fullmatch(str(rustsec_tree))) and bool(rustc_version) and bool(cargo_version) \
+        and node_version == 'v' + node_pin and bool(npm_version) and bool(npm_registry)
+    cargo_evidence_complete = True
+    if cargo_state == 'failed' and security == 'Pass':
+        security = 'Fail'
+    elif cargo_state not in ('passed', 'failed'):
+        cargo_evidence_complete = False
+        if security == 'Pass':
+            security = 'Unverified'
+    cargo_conclusion = {'passed': 'success', 'failed': 'failure'}.get(cargo_state, 'unavailable')
+    audit_conclusion = 'success'
+    if any(value != 'success' for value in (cargo_conclusion, npm_conclusion, npm_prod_conclusion)):
+        audit_conclusion = 'unavailable' if 'unavailable' in (cargo_conclusion, npm_conclusion, npm_prod_conclusion) else 'failure'
+    if security == 'Pass' and not audit_complete:
+        security = 'Unverified'
+    if not audit_complete:
+        audit_conclusion = 'unavailable'
+    portability = category_status('test', 'binary-size', 'windows-binary-size')
+    if portability == 'Pass' and not binary.get('artifactIntegrity', False):
+        portability = 'Unverified'
+    hardware = category_status('hardware-contracts')
+    maintainability = category_status('fmt', 'clippy', 'rustdoc', 'repository-hygiene', 'governance')
+    total_gates = len(needs)
+    evidenced_gates = sum(job_result(name) in ('success', 'failure') for name in needs)
+    if not cargo_evidence_complete and evidenced_gates:
+        evidenced_gates -= 1
+    coverage = round(100 * evidenced_gates / total_gates, 2) if total_gates else 0.0
+    score = sum(weight for status, weight in ((software, 20), (recovery, 20), (security, 20),
+                                               (portability, 15), (hardware, 15), (maintainability, 10))
+                if status == 'Pass')
+    head_sha = os.environ.get('GITHUB_SHA', 'missing')
+    run_id_text = os.environ.get('GITHUB_RUN_ID', '0')
+    run_attempt_text = os.environ.get('GITHUB_RUN_ATTEMPT', '0')
+    run_id_valid = re.fullmatch(r'[0-9]+', run_id_text) is not None
+    run_attempt_valid = re.fullmatch(r'[0-9]+', run_attempt_text) is not None
+    run_id = int(run_id_text) if run_id_valid else 0
+    run_attempt = int(run_attempt_text) if run_attempt_valid else 0
+    repository = os.environ.get('GITHUB_REPOSITORY', 'missing')
+    workflow_path = '.github/workflows/quality.yml'
+    workflow_ref = os.environ.get('GITHUB_WORKFLOW_REF', 'missing')
+    ref = os.environ.get('GITHUB_REF', 'missing')
+    provenance_integrity = bool(run_id_valid and run_attempt_valid and repository != 'missing' and workflow_ref != 'missing' and
+                                ref != 'missing' and head_sha != 'missing' and workflow_ref.startswith(repository + '/' + workflow_path + '@'))
+    lockfiles = {name: digest(ROOT / name) if (ROOT / name).is_file() else 'missing'
+                 for name in ('Cargo.lock', 'crates/claw-gui/package-lock.json')}
+    repository_integrity = checked_out == head_sha and all(value != 'missing' for value in lockfiles.values())
+    categories = {'Software': software, 'Recovery': recovery, 'Security': security,
+                  'PortabilitySize': portability, 'HardwareContract': hardware, 'Maintainability': maintainability}
+    status = 'FAILED'
+    integrity_incomplete = (dirty or not repository_integrity or not provenance_integrity
+                            or not binary.get('artifactIntegrity', False)
+                            or not cargo_evidence_complete or not audit_complete)
+    if integrity_incomplete:
+        status = 'UNVERIFIED'
+        score_value = None
+        coverage = 0.0
+    elif 'Unverified' in categories.values():
+        status = 'UNVERIFIED'
+        score_value = None
+    elif score == 100:
+        status = 'VERIFIED'
+        score_value = score
+    else:
+        score_value = score
+    workflow_conclusion = 'success' if status == 'VERIFIED' else 'failure'
+    release_eligible = status == 'VERIFIED' and bool(binary.get('artifactIntegrity')) and repository_integrity and provenance_integrity and audit_complete
+    artifact_errors = binary.get('errors', [])
+    artifacts = binary.get('artifacts', [])
+    summary = {
+        'schemaVersion': 3, 'generatedUtc': dt.datetime.now(dt.timezone.utc).isoformat(),
+        'runId': run_id, 'runAttempt': run_attempt, 'repository': repository,
+        'workflowPath': workflow_path, 'workflowRef': workflow_ref, 'ref': ref, 'headSha': head_sha,
+        'provenance': {'runId': run_id, 'runAttempt': run_attempt, 'repository': repository,
+                       'workflowPath': workflow_path, 'workflowRef': workflow_ref, 'ref': ref,
+                       'headSha': head_sha, 'conclusion': workflow_conclusion},
+        'workflow': {'path': workflow_path, 'ref': workflow_ref, 'headSha': head_sha},
+        'commit': head_sha, 'checkedOutCommit': checked_out, 'rustToolchain': os.environ.get('RUST_TOOLCHAIN', ''),
+        'runtimeVersions': {'rustc': rustc_version, 'cargo': cargo_version, 'node': node_version, 'npm': npm_version, 'cargoAudit': cargo_reported},
+        'toolchain': {'rust': os.environ.get('RUST_TOOLCHAIN', ''), 'rustToolchain': os.environ.get('RUST_TOOLCHAIN', ''),
+                      'rustc': rustc_version, 'cargo': cargo_version, 'node': node_version, 'npm': npm_version},
+        'toolVersions': {'rustToolchain': os.environ.get('RUST_TOOLCHAIN', ''), 'rustc': rustc_version, 'cargo': cargo_version,
+                         'node': node_version, 'npm': npm_version, 'cargoAudit': cargo_reported},
+        'cargoAuditVersion': os.environ.get('CARGO_AUDIT_VERSION', ''), 'cargoAuditEvidence': cargo_state,
+        'cargoAuditReportedVersion': cargo_reported, 'cargoAuditJsonSha256': cargo_json_sha, 'cargoAuditJsonDigest': cargo_json_sha,
+        'cargoAuditExitCode': cargo_exit, 'rustsecDbRevision': rustsec_revision, 'rustSecDbRevision': rustsec_revision,
+        'rustsecDbTreeHash': rustsec_tree, 'rustsecDbTreeSha256': rustsec_tree, 'npmAuditJsonSha256': npm_json_sha,
+        'npmAuditJsonDigest': npm_json_sha, 'npmAuditExitCode': npm_exit, 'npmAuditProductionJsonSha256': npm_prod_sha,
+        'npmAuditProductionJsonDigest': npm_prod_sha, 'npmAuditProductionExitCode': npm_prod_exit, 'npmRegistry': npm_registry,
+        'auditProvenanceComplete': audit_complete,
+        'auditEvidenceErrors': audit_errors,
+        'audit': {'conclusion': audit_conclusion, 'cargoAuditEvidence': cargo_state, 'cargoAuditVersion': os.environ.get('CARGO_AUDIT_VERSION', ''),
+                  'cargoAuditReportedVersion': cargo_reported, 'cargoAuditJsonSha256': cargo_json_sha, 'rustsecDbRevision': rustsec_revision,
+                  'rustsecDbTreeHash': rustsec_tree, 'cargoAudit': {'status': cargo_state, 'conclusion': cargo_conclusion, 'version': cargo_reported,
+                  'jsonSha256': cargo_json_sha, 'rustsecDbRevision': rustsec_revision, 'rustsecDbTreeHash': rustsec_tree, 'exitCode': cargo_exit},
+                  'npmAudit': {'status': npm_status, 'conclusion': npm_conclusion, 'registry': npm_registry, 'jsonSha256': npm_json_sha, 'exitCode': npm_exit},
+                  'npmAuditProduction': {'status': npm_prod_status, 'conclusion': npm_prod_conclusion, 'jsonSha256': npm_prod_sha, 'exitCode': npm_prod_exit}},
+        'dirty': dirty, 'provenanceIntegrity': provenance_integrity, 'repositoryIntegrity': repository_integrity,
+        'artifactIntegrity': bool(binary.get('artifactIntegrity')), 'status': status, 'score': score_value,
+        'evidenceCoverage': coverage, 'evidencedGates': evidenced_gates, 'applicableGates': total_gates,
+        'releaseEligible': release_eligible, 'releaseRule': 'all hard gates successful, pinned toolchain and cargo-audit evidence complete, clean tree, matching commit and lockfiles, all downloaded binary hashes verified, score exactly 100',
+        'embeddedReleaseEligible': False, 'hilEvidence': 'NotRun',
+        'categories': [{'name': name, 'weight': weight, 'status': categories[name]} for name, weight in
+                       (('Software', 20), ('Recovery', 20), ('Security', 20), ('PortabilitySize', 15), ('HardwareContract', 15), ('Maintainability', 10))],
+        'lockfiles': lockfiles, 'binaryArtifacts': artifacts, 'artifactValidationErrors': artifact_errors, 'jobs': needs,
+    }
+    summary['audit']['cargo'] = {'version': cargo_reported, 'jsonSha256': cargo_json_sha,
+                                 'rustsecDbRevision': rustsec_revision, 'rustsecDbTreeHash': rustsec_tree,
+                                 'exitCode': cargo_exit}
+    summary['audit']['npm'] = {'registry': npm_registry, 'jsonSha256': npm_json_sha, 'exitCode': npm_exit}
+    summary['audit']['npmProduction'] = {'jsonSha256': npm_prod_sha, 'exitCode': npm_prod_exit}
+    write_json(output / 'summary.json', summary)
+    lines = ['# CI Quality Gate Evidence', '', '- Schema version: `3`', f'- Run: `{run_id}` (attempt `{run_attempt}`)',
+             f'- Repository: `{repository}`', f'- Workflow: `{workflow_path}`', f'- Workflow ref: `{workflow_ref}`', f'- Ref: `{ref}`',
+             f'- Head SHA: `{head_sha}`', f'- Commit: `{head_sha}`', f'- Checked-out commit: `{checked_out}`',
+             f'- Rust versions: `{rustc_version}`; `{cargo_version}` (toolchain `{os.environ.get("RUST_TOOLCHAIN", "")}`)',
+             f'- Node/npm versions: `{node_version}`; `{npm_version}`', f'- npm registry: `{npm_registry}`',
+             f'- cargo-audit: `{os.environ.get("CARGO_AUDIT_VERSION", "")}` (reported: `{cargo_reported}`)',
+             f'- cargo-audit evidence: **{cargo_state}**', f'- npm audit evidence: **{npm_status}** (exit code: `{npm_exit}`)',
+             f'- npm production audit evidence: **{npm_prod_status}** (exit code: `{npm_prod_exit}`)', f'- Audit conclusion: **{audit_conclusion}**',
+             f'- RustSec DB: revision `{rustsec_revision}`, tree `{rustsec_tree}`',
+             f'- cargo-audit JSON SHA-256: `{cargo_json_sha}`', f'- npm audit JSON SHA-256: `{npm_json_sha}`',
+             f'- npm production audit JSON SHA-256: `{npm_prod_sha}`',
+             f'- Audit provenance complete: `{str(audit_complete).lower()}`',
+             f'- Dirty tree: `{str(dirty).lower()}`', f'- Workflow provenance integrity: **{str(provenance_integrity).lower()}**',
+             f'- Workflow conclusion: **{workflow_conclusion}**', f'- Repository/lock integrity: **{str(repository_integrity).lower()}**',
+             f'- Downloaded binary integrity: **{str(bool(binary.get("artifactIntegrity"))).lower()}**', f'- Status: **{status}**',
+             f'- Score: **{"UNVERIFIED" if score_value is None else str(score_value) + "/100"}**',
+             f'- Evidence coverage: **{coverage:.2f}%** ({evidenced_gates}/{total_gates} jobs)', f'- Release eligible: **{str(release_eligible).lower()}**',
+             '- Embedded release eligible: **false** (matching-artifact HIL evidence is NotRun)', '',
+             'A score below 100 is never release-eligible. Skipped or cancelled jobs make this evidence UNVERIFIED.', '',
+             '| Category | Weight | Status |', '|---|---:|---|']
+    lines += [f'| {name} | {weight} | {categories[name]} |' for name, weight in (('Software',20),('Recovery',20),('Security',20),('PortabilitySize',15),('HardwareContract',15),('Maintainability',10))]
+    lines += ['', '| Hard gate job | Result |', '|---|---|']
+    lines += [f'| {name} | {job_result(name)} |' for name in sorted(needs)]
+    lines += ['', '| Lockfile | SHA-256 |', '|---|---|'] + [f'| {name} | `{value}` |' for name, value in lockfiles.items()]
+    lines += ['', '| Binary evidence | Platform | Variant | Profile / directory | Size | SHA-256 | Manifest SHA-256 | Validated |', '|---|---|---|---|---:|---|---|---|']
+    lines += [f'| {item.get("evidenceArtifact", "")} | {item.get("platform", "")} | {item.get("variant", "")} | `{item.get("profile", "")}` / `{item.get("profileDir", "")}` | {item.get("downloadedSizeBytes", "")} | `{item.get("downloadedSha256", "")}` | `{item.get("manifestSha256", "")}` | {item.get("validated", False)} |' for item in artifacts]
+    if not binary.get('artifactIntegrity', False):
+        lines += ['', 'Artifact validation errors:'] + [f'- {error}' for error in artifact_errors]
+    if audit_errors:
+        lines += ['', 'Audit evidence validation errors:'] + [f'- {error}' for error in audit_errors]
+    (output / 'summary.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    summary_path = os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary_path:
+        with Path(summary_path).open('a', encoding='utf-8') as stream:
+            stream.write('\n'.join(lines) + '\n')
+    append_actions('GITHUB_OUTPUT', {'status': status})
+    return 0
 
 
 def rc_paths():
@@ -495,6 +924,9 @@ def main(argv=None):
         linux.add_argument('--' + option, required=True)
     linux.add_argument('--max-bytes', type=int, required=True)
     linux.add_argument('--runtime-package-file', default='')
+    artifacts = sub.add_parser('validate-binary-artifacts')
+    artifacts.add_argument('--evidence-dir', type=Path, required=True)
+    artifacts.add_argument('--output', type=Path, required=True)
     for name in ('rustsec-provenance', 'cargo-audit-version', 'cargo-audit-run'):
         sub.add_parser(name)
     audit_state = sub.add_parser('cargo-audit-state')
@@ -502,6 +934,14 @@ def main(argv=None):
         audit_state.add_argument('--' + name, required=True)
     audit = sub.add_parser('gui-audits')
     audit.add_argument('--output', type=Path, default=os.environ.get('GUI_AUDIT_DIR'))
+    python_version = sub.add_parser('python-probe')
+    python_version.add_argument('--expected-version', required=True)
+    sub.add_parser('gui-provenance')
+    summary = sub.add_parser('ci-summary')
+    summary.add_argument('--needs-json', required=True, help='job matrix JSON path, or - to read NEEDS_JSON')
+    summary.add_argument('--binary-evidence-dir', type=Path, required=True)
+    summary.add_argument('--audit-evidence-dir', type=Path, required=True)
+    summary.add_argument('--output-dir', type=Path, required=True)
     for name in ('rc-assert-rust', 'rc-assert-node', 'rc-prepare-tools', 'rc-resolve-target', 'rc-locate-nsis',
                  'rc-smoke', 'rc-validate', 'rc-assemble', 'rc-summary', 'rc-clean-staging'):
         sub.add_parser(name)
@@ -518,6 +958,8 @@ def main(argv=None):
             return windows_verify(args)
         if args.action == 'linux-manifest':
             return linux_manifest(args)
+        if args.action == 'validate-binary-artifacts':
+            return validate_binary_artifacts(args)
         if args.action == 'rustsec-provenance':
             return rustsec_provenance(args)
         if args.action == 'cargo-audit-version':
@@ -529,6 +971,12 @@ def main(argv=None):
         if args.action == 'gui-audits':
             require(args.output is not None, 'GUI audit output directory is required')
             return gui_audits(args.output)
+        if args.action == 'python-probe':
+            return python_probe(args)
+        if args.action == 'gui-provenance':
+            return gui_provenance()
+        if args.action == 'ci-summary':
+            return ci_summary(args)
         if args.action == 'rc-assert-rust':
             assert_rust(include_active=True)
             return 0
