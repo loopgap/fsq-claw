@@ -1,5 +1,7 @@
 # 板上升级到新构建（storage ledger v3）
 
+> 2026-12-11 补充（本批）：板上已部署 22d01d5 候选包（`claw`/`claw-gateway` 来自 `.tmp/deploy-candidate-22d01d5`；`robotd` 来自外部 agent 补丁构建 `d13be2c1…`，patch `5b57379a…`）。本文第 1 节的 2026-11-29 构建是历史，不是本批。22d01d5 的部署、cold boot、5 分钟负载、30 次串行 ACK、TLS/OTA/回滚边界见 [TEST-REPORT.md §19–§20](TEST-REPORT.md)。正常 cold boot 在预算清空时通过；短时间多次启停会耗尽 `restart-permit`（2 次/15 分钟、4 次/小时），不要删除或重置 `restart-budget.json`，先等窗口释放并核对 `claw restart-state`。
+
 > 历史操作记录：2026-11-26—2026-11-30。文内路径、构建身份和 PASS 只适用于对应批次；新部署须重新核对受测产物、配置及授权范围。工作区进度见[主线任务看板](../../docs/specs/2026-12-04-mainline-task-board.md)。
 
 本文只描述可核对证据的升级路径与已知失败点，不是通用发布流程。当前章节对应 **2026-11-29 构建（HEAD 38ceb4c；777c4bf 与 38ceb4c 的 Rust 源码相同，diff 仅两个 quality 脚本）**；canonical 全量部署见 §1.5.3；2026-11-26 构建章节保留为历史，见第 2 节。

@@ -29,6 +29,8 @@ GUI 分项改动保存在 `8ef03d0`，取消和相机夹具校准保存在 `f9b6
 
 统一 Linux 验证镜像由 [docker/verify.Dockerfile](../docker/verify.Dockerfile)构建，固定身份由[镜像门禁](../scripts/verification-image.py)核对。门禁、MuJoCo 和双架构部署 SDK 共用这一入口；检查容器退出即删除，缓存复用已登记的仓库外数据根。Docker 逻辑空间与 Windows VHDX 实际压缩分别验收。
 
+2026-12-11 在 Radxa ZERO 3W 上部署了 22d01d5 候选包：`claw`/`claw-gateway` 来自 `.tmp/deploy-candidate-22d01d5`，`robotd` 来自外部 agent 补丁构建 `d13be2c1…`（patch `5b57379a…`），不能声称整包由本仓库 HEAD 直接编译。canonical `/opt/fsq-claw` 的 `claw deploy verify` PASS，板端 cold boot、5 分钟混合负载（agent `hello` 503 为 diagnostic profile 预期；第二次 health-only 复跑因 SSH `Connection reset`、随后 ping/22 不可达（原因未定）未完成）、30 次串行 ACK、参数矩阵和 health 探针已记录在 [deploy/radxa-zero3w/TEST-REPORT.md §19–§20](../deploy/radxa-zero3w/TEST-REPORT.md)。该批仍为 **UNVERIFIED**：没有同提交完整门禁和干净树；且短时间多次启停会耗尽 restart permit（2 次/15 分钟、4 次/小时），部署时序必须按 §19.3 的约束执行。
+
 ## 剩余收口
 
 按 TODO 的依赖顺序串行处理，每批实现与原反例、静态检查和跨层回归一起交付，再保存本地提交：

@@ -846,12 +846,12 @@ rknn `init_runtime=-1`，不要把这个当成设备故障。
 - 恢复后复核：`systemctl --failed` 0 units；health-probe **7/7 pass**；`claw deploy verify --bundle-dir /opt/fsq-claw` PASS；`GET /v1/runtime` 200。
 - 恢复后再次读取 `restart-state`：`initialized=true、last_15_minutes=3、last_hour=3、permit_pending=false`；因此当前服务虽 active，**不要立即再次 reboot**，应等窗口降到 <2（或至少 15 分钟）后再冷启动；冷启动前用 `claw restart-state --data-dir /var/lib/claw-agent-v5/runtime` 复核。
 - 证据：`board-postreboot.log`、`board-postreboot-failure.log`、`board-restart-permit.log`、`board-emergency-start.log`、`board-postrecovery-verify.log`。
-- 操作约束：**部署后至少等待 15 分钟再 cold boot**；不要删除或重置 `restart-budget.json`；后续若要彻底消除该窗口，需单独评审 systemd permit 策略（core/部署工具变更，本轮未改）。
+- 操作约束：**部署后至少等待 15 分钟再 cold boot**；不要删除或重置 `restart-budget.json`；后续若要彻底消除该窗口，需单独评审 systemd permit 策略（core/部署工具变更，本轮未改）。预算清空后的正常 cold boot 复核见 §20.2。
 
 ### 19.4 未覆盖与已知缺口
 
-- 未做 5 分钟完整全功能压测、真实相机 + NPU/YOLO、8/24 h 长稳、真实电机/HIL、真实 LLM provider、TLS/OTA、回滚演练；60 s 压测只作为资源/吞吐观察。
-- `full_load.py` camera worker 需要 Python GStreamer 绑定，本板缺失；camera-preflight 的 GStreamer CLI 路径通过，二者不能互相替代。
+- 5 分钟完整全功能压测、TLS/OTA/health 端点与回滚恢复已由 §20 补测；NPU/YOLO、8/24 h、真实电机/HIL、真实 LLM provider 本轮未执行；在线回滚未执行。
+- `full_load.py` camera worker 此前 60 s 报 `FileNotFoundError`；重新上传完整 harness 后 5 min 复跑 normal（5,810 帧/19.36 fps/exit 0），确认是 harness 环境问题，不是本板 Python GStreamer 绑定缺失。camera-preflight 的 GStreamer CLI 路径与 full_load 的 appsink 路径是两条路径，均已实测。
 - `stage-payload.sh` 先归档旧 payload 再打包，打包失败会留下没有 `bundle/` 的 payload（本轮绕过，未修脚本）；修复需人审。
 - `install-board.sh` 只投放 bin/lib/config/docs，不复制 `board/`、不刷新 canonical `FILE-COUNT/MANIFEST`；本轮用 `.tmp/radxa-ssh/refresh-manifest.sh` 手工刷新，属于部署工具缺口。
 - 本次 bundle 未携带 `test_api47_seeded.py`/`test_fake_socket.py`；板端使用既有副本，未记录板端脚本哈希与仓库版本的对应关系。仓库副本位于 `integrations/microduck/`，不能据此认定板端执行的文件与当前仓库版本一致。
@@ -861,3 +861,87 @@ rknn `init_runtime=-1`，不要把这个当成设备故障。
 ### 19.5 结论
 
 22d01d5 candidate 已在 Radxa ZERO 3 上完成 canonical 覆盖安装，preflight、依赖、网络、摄像头、Microduck fake socket、API 47 种子、CPU ONNX、Gateway E2E、参数矩阵和 60 s 混合负载均有实机结果；其中全功能压测为 PARTIAL，冷启动暴露 restart permit 预算时序问题并已恢复。完整证据索引见 [.sisyphus/evidence/deploy-22d01d5-20261211/README.md](../../.sisyphus/evidence/deploy-22d01d5-20261211/README.md)。
+
+## 20. 2026-12-11 下午补充测试（22d01d5）
+
+### 20.1 范围与判定
+
+本批只补测此前未完成的实机项：正常 cold boot、5 分钟混合负载、30 次串行 ACK、`/healthz`/`/v1/health` 端点、TLS、OTA/系统更新面、非在线回滚恢复演练。NPU/YOLO、8/24 h 长稳、真实电机/HIL、真实 LLM provider 不在本批执行范围内，因此不进入本轮 PASS/FAIL 计算。
+
+### 20.2 正常 cold boot（预算已清空）
+
+- 12:49:50 `systemctl reboot`；预算当时 `last_15_minutes=0`、`last_hour=0`。
+- 12:50:10 新 boot 起来；`claw-host`、`claw-gateway`、`robotd` 均 active，`systemctl --failed` 为 0 units。
+- `restart-state`：`initialized=true、last_15_minutes=1、last_hour=1、permit_pending=false`；说明正常 cold boot 能由 `ExecStartPre` 申请并消费一次许可。
+- `preflight-board.sh` PASS（通用 4 + 板卡 4）；`claw deploy verify --bundle-dir /opt/fsq-claw` PASS（file-count=30）；health 7/7 PASS。
+- 结论：§19.3 的首次失败是短时间多次启停耗尽 2/15 分钟窗口；**预算未耗尽的正常 cold boot 通过**。证据：`board-coldboot-20261211.log`、`board-coldboot-verify.log`。
+
+### 20.3 5 分钟全功能压测
+
+命令：`full_load.py run --duration 300 --camera-device /dev/video0 --onnx-workers 4 --gateway-clients 8 --agent --agent-health 4 --agent-messages both --agent-interval 60 --microduck-socket /run/robotd.sock`。
+
+| 指标 | 结果 |
+|---|---|
+| 总时长 / worker exit | 316.63 s；8 个 worker 全部 exit 0 |
+| camera | 5,810 帧、19.36 fps、0 error |
+| 4×ONNX | 65,341–66,800 loops；217.8–222.7 loops/s；0 error |
+| gateway | 38,721 请求，全部 200；129.05 req/s；0 error |
+| microduck | 14,999 sent / 14,997 accepted / 2 busy / 0 rejected；50.0 Hz；health 60/0 |
+| 资源峰值 | used 489.2 MiB、min available 484.5 MiB、85.6°C、load 10.06、claw PSS 15.1 MiB |
+| agent | 每 burst 1×200 `completed_pending_ack` + 3×429 `busy` + 4×503 `unavailable`（`hello` 在 diagnostic profile 下不接受，属预期） |
+
+结论：**资源/吞吐/摄像头/ONNX/gateway/microduck 全部通过 5 分钟观察；agent 的 `hello` 503 是离线 profile 语义，agent 部分只能算 PARTIAL。** 此前 60 s 的 camera `FileNotFoundError` 未重现；重新上传完整 harness 后 camera worker 正常，按 harness 环境问题记录。证据：`board-full-load-5min-summary.json`（sha256 `1b9149ca…86b9`）、`board-full-load-5min-samples.csv`。
+
+补充：尝试第二轮 `--agent-messages health` 的 5 分钟复跑时（约 13:02–13:03），SSH 在运行中 `Connection reset`，随后板卡 ping/22 不可达（原因未定，不能归因为 Wi-Fi 或产品失败）；没有 summary，不能算 PASS，见 §20.9。
+
+### 20.4 30 次串行 ACK 与并发准入
+
+`board_matrix.py --seq-runs 30 --burst 3`：30/30 为 `completed_pending_ack` 且 ACK 200；burst 依次 `200 / 429(Retry-After=1) / 429(Retry-After=1)`；after_release 200/200；8 项 verdict 全 PASS。证据：`board-matrix-30.log`、`board-matrix-30.json`（sha256 `3731ed1c…408f`）。
+
+### 20.5 `/healthz`、`/v1/health` 端点
+
+| 请求 | 无 token | 有效 token |
+|---|---:|---:|
+| `GET /healthz` | 401 `unauthorized` | 404 `not_found/unknown endpoint` |
+| `GET /v1/health` | 401 | 404 `not_found/unknown endpoint` |
+| `GET /health` | 401 | 404 |
+| `GET /` | 401 | 404 |
+| `GET /v1/runtime` | 401 | 200 |
+
+结论：gateway 没有 `/healthz` 或 `/v1/health` 路由；认证先于路由，所以无 token 先得到 401。存活探针只能用带 token 的 `GET /v1/runtime`。这是 D6 的实测边界，不能把 404 解释成“健康”。证据：`board-health-tls.log`。
+
+### 20.6 TLS
+
+- `ss -lntp` 只有 `0.0.0.0:8080`，没有 443/8443。
+- `/etc/fsq-claw` 没有 TLS/证书配置。
+- `openssl s_client -connect 127.0.0.1:8080 -tls1_2` 返回 `wrong version number`、`no peer certificate available`；`curl -k https://127.0.0.1:8080/v1/runtime` 失败（status 000）。
+- 源码 `services/gateway-rust/src/unix.rs:862-863` 使用 `TcpListener::bind` + hyper HTTP/1，没有 TLS listener；`FSQ_GATEWAY_MODEL_URL` 的 HTTPS 校验是**出站模型 URL**，不是入口 TLS。
+
+结论：**入口 TLS 未实现，当前 gateway 为明文 HTTP**；需要反向代理或后续版本，本轮未改核心代码。证据：`board-health-tls.log`。
+
+### 20.7 OTA / 系统更新面
+
+- 未发现 `rauc`、`swupdate`、`ostree`、`rpm-ostree`、`mender`；`/opt/fsq-claw` 无 OTA/update/upgrade 文件；`claw --help` 无 OTA 子命令。
+- `fwupd 1.8.12` 存在，但 `fwupdmgr get-devices` 返回 `No hardware detected with firmware update capability`；`apt-daily.timer`/`apt-daily-upgrade.timer` disabled；`system-update.target` inactive。
+- 结论：**没有应用/固件 OTA 通道**；升级仍是手工传 payload + `install-board.sh`，系统包更新未启用。这是能力边界，不是 PASS。证据：`board-ota-inventory.log`。
+
+### 20.8 回滚恢复演练（非在线）
+
+- 备份 hash：`opt-fsq-claw-20261210T183745Z.tgz`=`3e181918…d68b1b`；`systemd-claw-20261210T183745Z.tgz`=`975ca951…a328c8`。
+- 解到 `/tmp/rollback-drill-20261211/`：旧 `claw`=`a3bc0245…84a0`、`claw-gateway`=`ff251678…0f98`、`robotd`=`d67093b3…0e18`；旧 `claw 0.1.0` 可执行；旧 `claw deploy verify` PASS（file-count=30）；systemd 备份含 host/gateway units 与 20/30/40 drop-ins。
+- 首次以普通用户对解压出的旧包执行 `claw deploy verify` 时，因解压文件 root-only 报 `Permission denied`；用 `sudo` 复跑 PASS，属提取权限而非包内容失败。
+- 结论：**备份可解压、旧二进制可执行、旧包可验证**；未执行在线替换/切换（会消耗 restart permit 并中断当前服务），只能标“非在线恢复演练 PASS”，不能标完整回滚演练 PASS。证据：`board-rollback-inventory.log`、`board-rollback-drill.log`。
+
+### 20.9 边界与未完成
+
+- 第二轮 health-only 5 分钟复跑因 SSH `Connection reset`、随后 ping/22 不可达（原因未定）而未完成；没有可用结果，不能算 PASS；截至 13:17 板卡 ping/22 仍不可达，需人工检查供电/LED 或重新上电后再补测。
+- 5 分钟第一轮的 agent `hello` 503 是 diagnostic/offline profile 的预期语义，不是在线模型路径通过。
+- 未执行项：NPU/YOLO、8/24 h、真实电机/HIL、真实 LLM provider；均未测试，不能外推。
+- 在线回滚未执行；TLS/OTA/health 端点是能力缺失/边界，不是功能 PASS。
+- 板端 `test_api47_seeded.py` 与仓库 `integrations/microduck/test_api47_seeded.py` 同 sha256 `0434…`；板端 `test_fake_socket.py`（`2f3a…`）与仓库当前版本（`71d2…`）不同。本轮实机运行使用了板端副本，但没有把漂移版本加入仓库，避免形成第二个事实源；该项只能作为板端历史证据，不能作为当前仓库脚本的等价验证。
+- `stage-payload.sh` 归档顺序、`install-board.sh` board/manifest 缺口仍在，见 §19.4。
+- 本轮不是同提交完整门禁、干净树验证；总体仍为 **UNVERIFIED**。
+
+### 20.10 结论
+
+22d01d5 在预算清空后的正常 cold boot 通过；5 分钟混合负载的 camera、ONNX、gateway、microduck、资源曲线通过，agent 仅离线 health 路径通过、`hello` 503 为预期；30 次串行 ACK 全通过；`/healthz`、`/v1/health`、TLS、OTA 的能力边界已实测并记录；回滚只完成非在线恢复演练。整体仍不能标 VERIFIED。
