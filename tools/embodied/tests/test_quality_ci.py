@@ -43,6 +43,17 @@ class CiTests(unittest.TestCase):
         receipt = json.loads((root / name / 'result.json').read_text(encoding='utf-8'))
         return code, receipt
 
+    def test_command_can_leave_stderr_inherited_for_stdout_only_pins(self):
+        completed = subprocess.CompletedProcess(['git', '--version'], 0, stdout='git version test\n')
+        with patch.object(ci.load('quality-process'), 'execution_command', side_effect=lambda argv: argv), \
+                patch.object(ci.subprocess, 'run', return_value=completed) as run:
+            self.assertIs(ci.command(['git', '--version'], stderr=None), completed)
+        self.assertIsNone(run.call_args.kwargs['stderr'])
+        with patch.object(ci.load('quality-process'), 'execution_command', side_effect=lambda argv: argv), \
+                patch.object(ci.subprocess, 'run', return_value=completed) as run:
+            self.assertIs(ci.command(['git', '--version']), completed)
+        self.assertIs(run.call_args.kwargs['stderr'], subprocess.STDOUT)
+
     def test_real_test_proof_rejects_empty_partial_failure_and_wrong_section(self):
         header = '     Running tests/fixture.rs (target/debug/deps/fixture-12345678)\n'
         successful = header + 'running 1 test\ntest expected ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;\n'
@@ -240,6 +251,118 @@ class CiTests(unittest.TestCase):
             self.assertNotIn('runtimePackageFile', manifest)
             self.assertNotIn('runtimePackageSha256', manifest)
             self.assertNotIn('runtimePackageSizeBytes', manifest)
+
+    def test_rustsec_provenance_requires_exact_database_revision_before_outputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / 'rustsec-advisory-db'
+            (database / '.git').mkdir(parents=True)
+            environment = {'RUSTSEC_DB_PATH': str(database), 'RUSTSEC_DB_REVISION': 'a' * 40}
+            with patch.object(os, 'environ', dict(os.environ, **environment)), \
+                    patch.object(ci, 'checked', side_effect=['rustc 1.99.1 (test)', 'cargo 1.99.1 (test)',
+                        'b' * 40, 'c' * 40]) as checked, patch.object(ci, 'append_actions') as output:
+                with self.assertRaisesRegex(ValueError, 'RustSec advisory DB revision'):
+                    ci.rustsec_provenance(argparse.Namespace())
+            self.assertEqual([call.args[0][0] for call in checked.call_args_list],
+                             ['rustc', 'cargo', 'git', 'git'])
+            self.assertTrue(all(call.kwargs == {'stderr': None} for call in checked.call_args_list))
+            output.assert_not_called()
+            self.assertEqual(checked.call_args_list[2].args[0],
+                             ['git', '-C', str(database), 'rev-parse', 'HEAD'])
+            self.assertEqual(checked.call_args_list[3].args[0],
+                             ['git', '-C', str(database), 'rev-parse', 'HEAD^{tree}'])
+            with patch.object(os, 'environ', dict(os.environ, **environment)), \
+                    patch.object(ci, 'checked', side_effect=['rustc 1.99.1 (test)', 'cargo 1.99.1 (test)',
+                        'a' * 40, 'b' * 40]), patch.object(ci, 'append_actions') as output, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ci.rustsec_provenance(argparse.Namespace()), 0)
+            output.assert_called_once_with('GITHUB_OUTPUT', {'rustc_version': 'rustc 1.99.1 (test)',
+                'cargo_version': 'cargo 1.99.1 (test)', 'db_revision': 'a' * 40, 'db_tree_sha256': 'b' * 40})
+
+    def test_cargo_audit_version_keeps_exact_pin_and_raw_reported_value(self):
+        environment = {'CARGO_AUDIT_VERSION': '0.21.2'}
+        with patch.object(os, 'environ', dict(os.environ, **environment)), \
+                    patch.object(ci, 'checked', return_value='cargo-audit 0.21.2') as checked, \
+                patch.object(ci, 'append_actions') as output, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ci.cargo_audit_version(argparse.Namespace()), 0)
+        checked.assert_called_once_with(['cargo', 'audit', '--version'], stderr=None)
+        output.assert_called_once_with('GITHUB_OUTPUT', {'version': 'cargo-audit 0.21.2'})
+        with patch.object(os, 'environ', dict(os.environ, **environment)), \
+                patch.object(ci, 'checked', return_value='cargo-audit 0.21.20'), \
+                patch.object(ci, 'append_actions') as output:
+            with self.assertRaisesRegex(ValueError, 'unexpected cargo-audit version'):
+                ci.cargo_audit_version(argparse.Namespace())
+            output.assert_not_called()
+
+    def test_cargo_audit_run_preserves_raw_json_exit_code_hash_and_empty_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / 'security-audit'
+            environment = {'SECURITY_AUDIT_DIR': str(directory),
+                           'RUSTSEC_DB_PATH': str(Path(temporary) / 'rustsec-advisory-db')}
+            audit = b'{"vulnerabilities":[]}'
+
+            def run(argv, **options):
+                options['stdout'].write(audit)
+                return subprocess.CompletedProcess(argv, 17)
+
+            with patch.object(os, 'environ', dict(os.environ, **environment)), \
+                    patch.object(ci.subprocess, 'run', side_effect=run) as process, \
+                    patch.object(ci.load('quality-process'), 'execution_command', side_effect=lambda argv: argv), \
+                    patch.object(ci, 'append_actions') as output, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ci.cargo_audit_run(argparse.Namespace()), 17)
+            raw = directory / 'cargo-audit.json'
+            self.assertEqual(raw.read_bytes(), audit)
+            self.assertEqual(process.call_args.args[0], ['cargo', 'audit', '--no-fetch', '--db',
+                str(Path(temporary) / 'rustsec-advisory-db'), '--json'])
+            self.assertEqual(output.call_args.args[1], {'json_sha256': ci.digest(raw), 'exit_code': 17})
+
+            def empty_run(argv, **options):
+                return subprocess.CompletedProcess(argv, 0)
+
+            directory = Path(temporary) / 'empty-audit'
+            with patch.object(os, 'environ', dict(os.environ, SECURITY_AUDIT_DIR=str(directory),
+                    RUSTSEC_DB_PATH=environment['RUSTSEC_DB_PATH'])), \
+                    patch.object(ci.subprocess, 'run', side_effect=empty_run), \
+                    patch.object(ci.load('quality-process'), 'execution_command', side_effect=lambda argv: argv), \
+                    patch.object(ci, 'append_actions') as output, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ci.cargo_audit_run(argparse.Namespace()), 0)
+            raw = directory / 'cargo-audit.json'
+            self.assertEqual(raw.read_bytes(), b'{"error":"cargo audit produced no JSON output"}\n')
+            self.assertEqual(output.call_args.args[1], {'json_sha256': ci.digest(raw), 'exit_code': 0})
+
+    def test_cargo_audit_state_classifies_missing_failure_and_success_fail_closed(self):
+        for outcomes, expected in ((('failure', 'skipped', 'skipped'), 'unavailable'),
+                                   (('success', 'success', 'failure'), 'failed'),
+                                   (('success', 'success', 'success'), 'passed')):
+            with self.subTest(outcomes=outcomes), patch.object(ci, 'append_actions') as output, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                args = argparse.Namespace(install_outcome=outcomes[0], version_outcome=outcomes[1],
+                                          audit_outcome=outcomes[2])
+                self.assertEqual(ci.cargo_audit_state(args), 0)
+            output.assert_called_once_with('GITHUB_OUTPUT', {'state': expected})
+
+    def test_security_ci_subcommands_dispatch_through_existing_cli(self):
+        cases = (
+            (['rustsec-provenance'], 'rustsec_provenance'),
+            (['cargo-audit-version'], 'cargo_audit_version'),
+            (['cargo-audit-run'], 'cargo_audit_run'),
+            (['cargo-audit-state', '--install-outcome', 'success', '--version-outcome', 'success',
+              '--audit-outcome', 'failure'], 'cargo_audit_state'),
+        )
+        for argv, function in cases:
+            with self.subTest(argv=argv), patch.object(ci, function, return_value=0) as dispatch:
+                self.assertEqual(ci.main(argv), 0)
+            self.assertEqual(dispatch.call_count, 1)
+
+    def test_security_job_delegates_rustsec_and_audit_logic_to_python(self):
+        quality = (ROOT / '.github/workflows/quality.yml').read_text(encoding='utf-8')
+        security = quality.split('\n  security:\n', 1)[1].split('\n  evidence-summary:\n', 1)[0]
+        for action in ('rustsec-provenance', 'cargo-audit-version', 'cargo-audit-run', 'cargo-audit-state'):
+            self.assertIn('scripts/quality-ci.py ' + action, security)
+        for marker in ('name: cargo-audit-evidence', 'required cargo-audit gate did not pass',
+                       'if: always()', "continue-on-error: true"):
+            self.assertIn(marker, security)
+        self.assertNotIn('cargo audit --no-fetch', security)
+        self.assertNotIn('sha256sum', security)
 
     def test_gui_raw_audits_survive_malformed_full_and_failing_production(self):
         native = ci.load('quality-native-gates')

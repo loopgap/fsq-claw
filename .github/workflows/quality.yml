@@ -688,24 +688,7 @@ jobs:
       - name: Record Rust and RustSec provenance
         id: rust_provenance
         if: always()
-        run: |
-          rustc_version=$(rustc --version)
-          cargo_version=$(cargo --version)
-          db_revision=missing
-          db_tree_sha256=missing
-          if [ -d "$RUSTSEC_DB_PATH/.git" ]; then
-            db_revision=$(git -C "$RUSTSEC_DB_PATH" rev-parse HEAD)
-            db_tree_sha256=$(git -C "$RUSTSEC_DB_PATH" rev-parse HEAD^{tree})
-          fi
-          if [ "$db_revision" != "$RUSTSEC_DB_REVISION" ]; then
-            echo "::error::RustSec advisory DB revision is '$db_revision', expected $RUSTSEC_DB_REVISION"
-            exit 1
-          fi
-          printf '%s\n' "$rustc_version" "$cargo_version" "RustSec DB revision: $db_revision" "RustSec DB tree: $db_tree_sha256"
-          echo "rustc_version=$rustc_version" >> "$GITHUB_OUTPUT"
-          echo "cargo_version=$cargo_version" >> "$GITHUB_OUTPUT"
-          echo "db_revision=$db_revision" >> "$GITHUB_OUTPUT"
-          echo "db_tree_sha256=$db_tree_sha256" >> "$GITHUB_OUTPUT"
+        run: python -B scripts/quality-ci.py rustsec-provenance
       - name: Install cargo-audit
         id: cargo_audit_install
         continue-on-error: true
@@ -714,35 +697,12 @@ jobs:
         id: cargo_audit_version
         if: steps.cargo_audit_install.outcome == 'success'
         continue-on-error: true
-        run: |
-          version=$(cargo audit --version)
-          printf '%s\n' "$version"
-          reported_version="${version##* }"
-          if [ "$reported_version" != "$CARGO_AUDIT_VERSION" ]; then
-            echo "::error::cargo-audit is '$version', expected $CARGO_AUDIT_VERSION"
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+        run: python -B scripts/quality-ci.py cargo-audit-version
       - name: Run audit
         id: cargo_audit_run
         if: steps.cargo_audit_install.outcome == 'success' && steps.cargo_audit_version.outcome == 'success'
         continue-on-error: true
-        run: |
-          mkdir -p "$SECURITY_AUDIT_DIR"
-          audit_json="$SECURITY_AUDIT_DIR/cargo-audit.json"
-          set +e
-          cargo audit --no-fetch --db "$RUSTSEC_DB_PATH" --json > "$audit_json"
-          audit_exit=$?
-          set -e
-          if [ ! -s "$audit_json" ]; then
-            printf '%s\n' '{"error":"cargo audit produced no JSON output"}' > "$audit_json"
-          fi
-          audit_sha256=$(sha256sum "$audit_json" | cut -d ' ' -f 1)
-          echo "cargo audit exit code: $audit_exit"
-          echo "cargo audit JSON SHA-256: $audit_sha256"
-          echo "json_sha256=$audit_sha256" >> "$GITHUB_OUTPUT"
-          echo "exit_code=$audit_exit" >> "$GITHUB_OUTPUT"
-          exit "$audit_exit"
+        run: python -B scripts/quality-ci.py cargo-audit-run
       - name: Upload cargo-audit evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -753,19 +713,11 @@ jobs:
       - name: Classify cargo-audit evidence
         id: cargo_audit_state
         if: always()
-        run: |
-          install_outcome="${{ steps.cargo_audit_install.outcome }}"
-          version_outcome="${{ steps.cargo_audit_version.outcome }}"
-          audit_outcome="${{ steps.cargo_audit_run.outcome }}"
-          if [ "$install_outcome" != success ] || [ "$version_outcome" != success ]; then
-            state=unavailable
-          elif [ "$audit_outcome" != success ]; then
-            state=failed
-          else
-            state=passed
-          fi
-          echo "cargo-audit evidence: $state"
-          echo "state=$state" >> "$GITHUB_OUTPUT"
+        run: >-
+          python -B scripts/quality-ci.py cargo-audit-state
+          --install-outcome "${{ steps.cargo_audit_install.outcome }}"
+          --version-outcome "${{ steps.cargo_audit_version.outcome }}"
+          --audit-outcome "${{ steps.cargo_audit_run.outcome }}"
       # A required gate that never ran is not a pass. This mirrors the local
       # runner, where an unavailable cargo-audit makes the audit step `NotRun`
       # and the whole record `UNVERIFIED` rather than successful.

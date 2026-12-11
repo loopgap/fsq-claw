@@ -61,11 +61,11 @@ def append_actions(name, values):
                 stream.write(f'{key}={value}\n')
 
 
-def command(argv, *, cwd=ROOT, env=None, timeout=None):
+def command(argv, *, cwd=ROOT, env=None, timeout=None, stderr=subprocess.STDOUT):
     """Resolve Node launchers natively; never pass an argv through a shell."""
     actual = load('quality-process').execution_command([str(value) for value in argv])
     return subprocess.run(actual, cwd=cwd, env=env, text=True, encoding='utf-8', errors='replace',
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=timeout)
+                          stdout=subprocess.PIPE, stderr=stderr, check=False, timeout=timeout)
 
 
 def checked(argv, **options):
@@ -219,6 +219,72 @@ def linux_manifest(args):
                         runtimePackageSha256=digest(package),
                         runtimePackageSizeBytes=package.stat().st_size)
     write_json(report / 'artifact-manifest.json', manifest)
+    return 0
+
+
+def rustsec_provenance(_args):
+    rustc_version = checked(['rustc', '--version'], stderr=None)
+    cargo_version = checked(['cargo', '--version'], stderr=None)
+    database = Path(os.environ['RUSTSEC_DB_PATH'])
+    revision = tree = 'missing'
+    if (database / '.git').is_dir():
+        revision = checked(['git', '-C', str(database), 'rev-parse', 'HEAD'], stderr=None)
+        tree = checked(['git', '-C', str(database), 'rev-parse', 'HEAD^{tree}'], stderr=None)
+    expected = os.environ['RUSTSEC_DB_REVISION']
+    if revision != expected:
+        print(f"::error::RustSec advisory DB revision is '{revision}', expected {expected}", file=sys.stderr)
+        raise ValueError('RustSec advisory DB revision mismatch')
+    print('\n'.join((rustc_version, cargo_version, f'RustSec DB revision: {revision}',
+                     f'RustSec DB tree: {tree}')))
+    append_actions('GITHUB_OUTPUT', {'rustc_version': rustc_version, 'cargo_version': cargo_version,
+                                     'db_revision': revision, 'db_tree_sha256': tree})
+    return 0
+
+
+def cargo_audit_version(_args):
+    version = checked(['cargo', 'audit', '--version'], stderr=None)
+    reported = version.rsplit(maxsplit=1)[-1] if version else ''
+    expected = os.environ['CARGO_AUDIT_VERSION']
+    if reported != expected:
+        print(f"::error::cargo-audit is '{version}', expected {expected}", file=sys.stderr)
+        raise ValueError('unexpected cargo-audit version')
+    print(version)
+    append_actions('GITHUB_OUTPUT', {'version': version})
+    return 0
+
+
+def cargo_audit_run(_args):
+    directory = Path(os.environ['SECURITY_AUDIT_DIR'])
+    directory.mkdir(parents=True, exist_ok=True)
+    report = directory / 'cargo-audit.json'
+    database = os.environ['RUSTSEC_DB_PATH']
+    argv = ['cargo', 'audit', '--no-fetch', '--db', database, '--json']
+    actual = load('quality-process').execution_command(argv)
+    try:
+        with report.open('wb') as stream:
+            result = subprocess.run(actual, cwd=ROOT, stdout=stream, check=False)
+        exit_code = result.returncode
+    except OSError as error:
+        print(f'{argv[0]} could not start: {error}', file=sys.stderr)
+        exit_code = 127
+    if not report.is_file() or report.stat().st_size == 0:
+        report.write_bytes(b'{"error":"cargo audit produced no JSON output"}\n')
+    report_sha256 = digest(report)
+    print(f'cargo audit exit code: {exit_code}')
+    print(f'cargo audit JSON SHA-256: {report_sha256}')
+    append_actions('GITHUB_OUTPUT', {'json_sha256': report_sha256, 'exit_code': exit_code})
+    return exit_code
+
+
+def cargo_audit_state(args):
+    if args.install_outcome != 'success' or args.version_outcome != 'success':
+        state = 'unavailable'
+    elif args.audit_outcome != 'success':
+        state = 'failed'
+    else:
+        state = 'passed'
+    print(f'cargo-audit evidence: {state}')
+    append_actions('GITHUB_OUTPUT', {'state': state})
     return 0
 
 
@@ -429,6 +495,11 @@ def main(argv=None):
         linux.add_argument('--' + option, required=True)
     linux.add_argument('--max-bytes', type=int, required=True)
     linux.add_argument('--runtime-package-file', default='')
+    for name in ('rustsec-provenance', 'cargo-audit-version', 'cargo-audit-run'):
+        sub.add_parser(name)
+    audit_state = sub.add_parser('cargo-audit-state')
+    for name in ('install-outcome', 'version-outcome', 'audit-outcome'):
+        audit_state.add_argument('--' + name, required=True)
     audit = sub.add_parser('gui-audits')
     audit.add_argument('--output', type=Path, default=os.environ.get('GUI_AUDIT_DIR'))
     for name in ('rc-assert-rust', 'rc-assert-node', 'rc-prepare-tools', 'rc-resolve-target', 'rc-locate-nsis',
@@ -447,6 +518,14 @@ def main(argv=None):
             return windows_verify(args)
         if args.action == 'linux-manifest':
             return linux_manifest(args)
+        if args.action == 'rustsec-provenance':
+            return rustsec_provenance(args)
+        if args.action == 'cargo-audit-version':
+            return cargo_audit_version(args)
+        if args.action == 'cargo-audit-run':
+            return cargo_audit_run(args)
+        if args.action == 'cargo-audit-state':
+            return cargo_audit_state(args)
         if args.action == 'gui-audits':
             require(args.output is not None, 'GUI audit output directory is required')
             return gui_audits(args.output)
