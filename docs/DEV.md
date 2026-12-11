@@ -32,6 +32,8 @@ rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
 
 Claw 自有验证脚本用 uv 0.13.7。Windows 本地门禁固定 Python 3.15.0b1，CI 固定 Python 3.15.2；两端各自严格探测和记录实际版本，不把不同解释器的结果视为等价。虚拟环境放在 `.tmp`，用其中的解释器运行本仓脚本。MuJoCo 使用独立的 Python 3.12.16 环境。
 
+主线登记、看板归并和质量编排的标准库代码保持 CPython 3.12 兼容基线。登记的规划摘要不绑定宿主 `sys.executable` 的安装路径；实际执行命令、显式 Python 版本、工具链探测和证据中的解释器身份仍保留。该兼容范围不降低正式门禁的固定版本要求，也不改变 `tools/embodied/pyproject.toml` 的 Python 版本约束。采用较新解释器的可选加速特性前，须有实际收益证据、能力检测和语义一致的兼容路径；不能仅按版本号引入第二套实现。
+
 ```text
 uv --version
 uv python install 3.15.0b1 3.12.16 --no-bin

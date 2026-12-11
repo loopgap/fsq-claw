@@ -1663,6 +1663,57 @@ class RequiredProgressTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, message):
                     self.helpers['registry_compatibility'](seed)
 
+    def test_registry_identity_ignores_only_injected_python_launcher(self):
+        seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
+        project = self.helpers['current_quality_plan']
+        namespace = self.helpers['registry_compatibility'].__globals__
+        proofs = []
+        for executable in ('C:/Python312/python.exe', '/opt/python3.15/bin/python3.15'):
+            with self.subTest(executable=executable):
+                projected, original = [], []
+
+                def record_plan(stage, platform):
+                    value = project(stage, platform)
+                    projected.append(value)
+                    original.append(copy.deepcopy(value))
+                    return value
+
+                with patch.object(sys, 'executable', executable), patch.dict(
+                        namespace, {'current_quality_plan': record_plan}):
+                    proofs.append(self.helpers['registry_compatibility'](seed))
+                self.assertEqual(projected, original)
+        self.assertEqual(proofs[0], proofs[1])
+
+    def test_registry_identity_rejects_python_argument_pin_and_fixed_launcher_drift(self):
+        seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
+        project = self.helpers['current_quality_plan']
+        namespace = self.helpers['registry_compatibility'].__globals__
+        for change in ('argument', 'gate', 'pin', 'fixed-launcher'):
+            def changed_plan(stage, platform):
+                value = project(stage, platform)
+                if stage == 'all' and platform == 'linux':
+                    if change == 'pin':
+                        command = next(step['Command'] for step in value['steps']
+                                       if step['Name'] == 'python-embodied-test')
+                        command[command.index('--python') + 1] = '3.15.0b2'
+                    elif change == 'fixed-launcher':
+                        command = next(step['Command'] for step in value['steps']
+                                       if step['Command'][0] == 'python3')
+                        command[0] = 'python3.15'
+                    else:
+                        command = next(step['Command'] for step in value['steps']
+                                       if step['Name'] == 'governance-contract')
+                        if change == 'argument':
+                            command.remove('-B')
+                        else:
+                            command[command.index('--gate') + 1] = 'other-gate'
+                return value
+
+            with self.subTest(change=change), patch.dict(namespace, {'current_quality_plan': changed_plan}):
+                with self.assertRaisesRegex(AssertionError,
+                        'undeclared quality command migration|quality metadata differs from frozen registration'):
+                    self.helpers['registry_compatibility'](seed)
+
     def test_registration_distinguishes_frozen_batch_projection_from_exact_libraries(self):
         frozen = self.helpers['python_runtime_metadata'](exact_libraries=False)
         actual = self.helpers['python_runtime_metadata'](exact_libraries=True)

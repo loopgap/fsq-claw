@@ -445,8 +445,6 @@ jobs:
           cp -- "$BINARY_PATH" "$REPORT_DIR/$artifact_name"
           artifact_hash=$(sha256sum "$REPORT_DIR/$artifact_name" | cut -d ' ' -f 1)
           runtime_package_file=''
-          runtime_package_hash=''
-          runtime_package_size=0
           if [ "${{ matrix.variant }}" = linux-embedded-aarch64 ]; then
             runtime_dir="$RUNNER_TEMP/microduck-linux-build/build/${{ matrix.target }}"
             [ -f "$runtime_dir/bin/claw" ] && [ -f "$runtime_dir/bin/claw-gateway" ] \
@@ -458,8 +456,6 @@ jobs:
             runtime_package_file=claw-linux-embedded-aarch64-runtime.tar.gz
             tar -czf "$REPORT_DIR/$runtime_package_file" -C "$runtime_dir" \
               bin/claw bin/claw-gateway lib/claw/libsqlite3.so.0 lib/claw/libsqlite3.so
-            runtime_package_hash=$(sha256sum "$REPORT_DIR/$runtime_package_file" | cut -d ' ' -f 1)
-            runtime_package_size=$(stat --printf='%s' "$REPORT_DIR/$runtime_package_file")
           fi
           rust_version=$(rustc --version)
           if [[ "$rust_version" != "rustc $RUST_TOOLCHAIN "* ]]; then
@@ -467,79 +463,20 @@ jobs:
             exit 1
           fi
           cargo_version=$(cargo --version)
-          cargo_lock=$(sha256sum Cargo.lock | cut -d ' ' -f 1)
-          gui_lock=$(sha256sum crates/claw-gui/package-lock.json | cut -d ' ' -f 1)
-          jq -n \
-            --arg variant "${{ matrix.variant }}" \
-            --arg platform "linux" \
-            --arg target "${{ matrix.target }}" \
-            --arg profile "${{ matrix.profile }}" \
-            --arg profile_dir "${{ matrix.profile_dir }}" \
-            --arg features "${{ matrix.feature_args }}" \
-            --arg machine "$machine" \
-            --arg architecture "${{ matrix.expected_architecture }}" \
-            --arg rust_toolchain "$RUST_TOOLCHAIN" \
-            --arg rustc_version "$rust_version" \
-            --arg cargo_version "$cargo_version" \
-            --arg commit "$GITHUB_SHA" \
-            --argjson run_id "$GITHUB_RUN_ID" \
-            --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
-            --arg repository "$GITHUB_REPOSITORY" \
-            --arg workflow_path ".github/workflows/quality.yml" \
-            --arg workflow_ref "$GITHUB_WORKFLOW_REF" \
-            --arg ref "$GITHUB_REF" \
-            --arg cargo_lock_sha256 "$cargo_lock" \
-            --arg gui_lock_sha256 "$gui_lock" \
-            --arg artifact_file "$artifact_name" \
-            --arg artifact_sha256 "$artifact_hash" \
-            --arg runtime_package_file "$runtime_package_file" \
-            --arg runtime_package_sha256 "$runtime_package_hash" \
-            --argjson runtime_package_size "$runtime_package_size" \
-            --argjson size_bytes "$size" \
-            --argjson max_bytes "${{ matrix.max_bytes }}" \
-            '{
-              schemaVersion: 1,
-              variant: $variant,
-              platform: $platform,
-              target: $target,
-              profile: $profile,
-              profileDir: $profile_dir,
-              features: $features,
-              machine: $machine,
-              architecture: $architecture,
-              rustToolchain: $rust_toolchain,
-              rustcVersion: $rustc_version,
-              cargoVersion: $cargo_version,
-              commit: $commit,
-              headSha: $commit,
-              runId: $run_id,
-              runAttempt: $run_attempt,
-              repository: $repository,
-              workflowPath: $workflow_path,
-              workflowRef: $workflow_ref,
-              ref: $ref,
-              provenance: {
-                runId: $run_id,
-                runAttempt: $run_attempt,
-                repository: $repository,
-                workflowPath: $workflow_path,
-                workflowRef: $workflow_ref,
-                ref: $ref,
-                headSha: $commit
-              },
-              lockfiles: {
-                "Cargo.lock": $cargo_lock_sha256,
-                "crates/claw-gui/package-lock.json": $gui_lock_sha256
-              },
-              artifactFile: $artifact_file,
-              artifactSha256: $artifact_sha256,
-              sizeBytes: $size_bytes,
-              maxBytes: $max_bytes
-            } + (if $runtime_package_file == "" then {} else {
-              runtimePackageFile: $runtime_package_file,
-              runtimePackageSha256: $runtime_package_sha256,
-              runtimePackageSizeBytes: $runtime_package_size
-            } end)' > "$REPORT_DIR/artifact-manifest.json"
+          python3 -B scripts/quality-ci.py linux-manifest \
+            --variant "${{ matrix.variant }}" \
+            --target "${{ matrix.target }}" \
+            --profile "${{ matrix.profile }}" \
+            --profile-dir "${{ matrix.profile_dir }}" \
+            --features "${{ matrix.feature_args }}" \
+            --machine "$machine" \
+            --architecture "${{ matrix.expected_architecture }}" \
+            --rust-toolchain "$RUST_TOOLCHAIN" \
+            --rustc-version "$rust_version" \
+            --cargo-version "$cargo_version" \
+            --artifact-file "$artifact_name" \
+            --max-bytes "${{ matrix.max_bytes }}" \
+            --runtime-package-file "$runtime_package_file"
           {
             echo "### Binary Size: ${{ matrix.variant }}"
             echo

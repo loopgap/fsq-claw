@@ -90,17 +90,36 @@ def invoke(argv, timeout=30):
         return dict(argv=argv, exitCode=127, stdout='', stderr=f'{type(error).__name__}: {error}')
 
 
-def outside_measure(root, docker):
+def sampling_cache_mounts(argv):
+    """Reuse the registered cache sources without substituting another cache."""
+    selected = {}
+    for index, value in enumerate(argv[:argv.index(IMAGE)]):
+        if value != '--mount':
+            continue
+        mount = argv[index + 1]
+        fields = mount.split(',')
+        options = dict(field.split('=', 1) for field in fields if '=' in field)
+        destination = options.get('dst')
+        if destination in ('/control', '/native'):
+            if destination in selected or 'readonly' not in fields:
+                raise ValueError('Registered cache mounts must be unique and read-only')
+            selected[destination] = mount
+    if set(selected) != {'/control', '/native'}:
+        raise ValueError('Registered cache control and native mounts are required')
+    return [selected['/control'], selected['/native']]
+
+
+def outside_measure(root, argv):
+    docker = argv[:argv.index('run')]
     owner = uuid.uuid4().hex
     name = 'fsq-claw-mainline-measure-' + owner
-    argv = docker + ['run', '--rm', '--name', name, '--label', OWNER_LABEL + '=' + owner,
+    measure_argv = docker + ['run', '--rm', '--name', name, '--label', OWNER_LABEL + '=' + owner,
         '--network', 'none', '--read-only',
         '--mount', f'type=bind,src={root.as_posix()},dst=/repo,readonly',
-        '--mount', 'type=bind,src=D:/Destop/test/fsq-claw-build-cache,dst=/control,readonly',
-        '--mount', 'type=volume,src=fsq-claw-verify-cache,dst=/native,readonly,volume-nocopy',
+        *[argument for mount in sampling_cache_mounts(argv) for argument in ('--mount', mount)],
         '--workdir', '/repo', IMAGE, 'python', '-B', '-c', SAMPLE_CODE]
     try:
-        result = invoke(argv, timeout=60)
+        result = invoke(measure_argv, timeout=60)
     except KeyboardInterrupt:
         previous_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
@@ -281,11 +300,14 @@ def run(root, board_path, prefix, allow_cache_over_budget=False):
     save(out / (prefix + '-source-before.json'), before)
     if not new_baseline and not (out / 'retirement-completed.json').is_file():
         raise ValueError('Original cache retirement precondition is missing')
-    consumers = invoke(docker + ['ps', '-a', '--filter', 'volume=fsq-claw-verify-cache',
+    native = dict(field.split('=', 1) for field in sampling_cache_mounts(argv)[1].split(',') if '=' in field)
+    if native.get('type') != 'volume' or not native.get('src'):
+        raise ValueError('Registered native cache must name a volume source')
+    consumers = invoke(docker + ['ps', '-a', '--filter', 'volume=' + native['src'],
         '--format', '{{.ID}} {{.Names}}'])
     if consumers['exitCode'] or consumers['stdout'].strip():
         raise ValueError('Cache consumer check failed: ' + json.dumps(consumers))
-    pre = outside_measure(root, docker)
+    pre = outside_measure(root, argv)
     if not allow_cache_over_budget and (not pre['withinBudget'] or pre['combinedBytes'] >= STOP):
         raise ValueError('Cache has no measured space below the existing stop threshold')
     contract_path = out / (prefix + '-contract.json')
@@ -293,13 +315,15 @@ def run(root, board_path, prefix, allow_cache_over_budget=False):
     contract = dict(argv=argv, registration=spec['registration'], image=IMAGE,
         driverSha256=sha(Path(__file__)), specSha256=sha(spec_path), samplerSha256=sha(Path(__file__)),
         samplerSource='scripts/mainline-run.py:sample_cache', containerOwner=owner,
-        formalBudgetBytes=BUDGET, observationStopThresholdBytes=STOP, sampleIntervalSeconds=3,
-        samplingMode='independent-read-only-container',
+        formalBudgetBytes=BUDGET, observationStopThresholdBytes=STOP,
+        sampleIntervalSeconds=None if allow_cache_over_budget else 3,
+        samplingMode=('preflight-postflight-read-only-container' if allow_cache_over_budget else
+            'independent-read-only-container'),
         captureMode='merged-at-process' if direct_test else 'separate-streams',
         timeLimitSeconds=900, cacheBudgetWaived=bool(allow_cache_over_budget), pre=pre,
         sourceBeforeSha256=sha(out / (prefix + '-source-before.json')),
         limitation=('Cache budget waived for this invocation; this does not establish budget compliance. '
-            'Periodic observations are not an instantaneous peak guarantee. No alternate target.'
+            'Only preflight and postflight observations; not an instantaneous peak guarantee. No alternate target.'
             if allow_cache_over_budget else
             'Periodic observations are not an instantaneous peak guarantee. No allowance or alternate target.'))
     if new_baseline:
@@ -317,19 +341,20 @@ def run(root, board_path, prefix, allow_cache_over_budget=False):
                 time.sleep(3)
                 if process.poll() is not None:
                     break
-                try:
-                    # Cache observation must outlive the tested container's exit.
-                    observed = outside_measure(root, docker)
-                except Exception as error:
-                    failures.append(dict(type=type(error).__name__, error=str(error),
-                        seconds=time.monotonic() - clock))
-                    stop_reason = 'SamplerFailed'
-                else:
-                    observed['seconds'] = time.monotonic() - clock
-                    samples.append(observed)
-                    print(json.dumps(observed), flush=True)
-                    if not allow_cache_over_budget and observed['combinedBytes'] >= STOP:
-                        stop_reason = 'StoppedByBudgetObservation'
+                if not allow_cache_over_budget:
+                    try:
+                        # Cache observation must outlive the tested container's exit.
+                        observed = outside_measure(root, argv)
+                    except Exception as error:
+                        failures.append(dict(type=type(error).__name__, error=str(error),
+                            seconds=time.monotonic() - clock))
+                        stop_reason = 'SamplerFailed'
+                    else:
+                        observed['seconds'] = time.monotonic() - clock
+                        samples.append(observed)
+                        print(json.dumps(observed), flush=True)
+                        if observed['combinedBytes'] >= STOP:
+                            stop_reason = 'StoppedByBudgetObservation'
                 if time.monotonic() - clock >= 900:
                     stop_reason = 'StoppedByTimeBound'
                 if stop_reason:
@@ -376,7 +401,7 @@ def run(root, board_path, prefix, allow_cache_over_budget=False):
     if not terminated or (stop_receipt and not stop_receipt['containerStopped']):
         return 130 if stop_reason == 'Interrupted' else 1
     # Failure here leaves only a process receipt; incomplete postflight is never Pass.
-    post = outside_measure(root, docker)
+    post = outside_measure(root, argv)
     after = baseline(root)
     save(out / (prefix + '-source-after.json'), after)
     stable = before == after

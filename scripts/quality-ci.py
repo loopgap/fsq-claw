@@ -190,6 +190,38 @@ def windows_verify(args):
     return 0
 
 
+def linux_manifest(args):
+    """Write the Linux binary manifest from the already-verified report files."""
+    require(Path(args.artifact_file).name == args.artifact_file,
+            'artifact file must be a report-local name')
+    require(not args.runtime_package_file or
+            Path(args.runtime_package_file).name == args.runtime_package_file,
+            'runtime package file must be a report-local name')
+    report = Path(os.environ['REPORT_DIR']).resolve()
+    artifact = report / args.artifact_file
+    require(artifact.is_file(), 'expected artifact is missing: ' + str(artifact))
+    size = artifact.stat().st_size
+    require(size <= args.max_bytes, 'artifact exceeds size budget')
+    artifact_hash = digest(artifact)
+    origin = provenance()
+    locks = {name: digest(ROOT / name) for name in ('Cargo.lock', 'crates/claw-gui/package-lock.json')}
+    manifest = dict(schemaVersion=1, variant=args.variant, platform='linux', target=args.target,
+                    profile=args.profile, profileDir=args.profile_dir, features=args.features,
+                    machine=args.machine, architecture=args.architecture,
+                    rustToolchain=args.rust_toolchain, rustcVersion=args.rustc_version,
+                    cargoVersion=args.cargo_version, commit=origin['headSha'], **origin,
+                    provenance=origin, lockfiles=locks, artifactFile=args.artifact_file,
+                    artifactSha256=artifact_hash, sizeBytes=size, maxBytes=args.max_bytes)
+    if args.runtime_package_file:
+        package = report / args.runtime_package_file
+        require(package.is_file(), 'runtime package is missing: ' + str(package))
+        manifest.update(runtimePackageFile=args.runtime_package_file,
+                        runtimePackageSha256=digest(package),
+                        runtimePackageSizeBytes=package.stat().st_size)
+    write_json(report / 'artifact-manifest.json', manifest)
+    return 0
+
+
 def gui_audits(directory):
     native = load('quality-native-gates')
     directory = Path(directory)
@@ -391,6 +423,12 @@ def main(argv=None):
             child.add_argument('--max-bytes', type=int, required=True)
             child.add_argument('--machine', required=True)
             child.add_argument('--architecture', required=True)
+    linux = sub.add_parser('linux-manifest')
+    for option in ('variant', 'target', 'profile', 'profile-dir', 'features', 'machine', 'architecture',
+                   'rust-toolchain', 'rustc-version', 'cargo-version', 'artifact-file'):
+        linux.add_argument('--' + option, required=True)
+    linux.add_argument('--max-bytes', type=int, required=True)
+    linux.add_argument('--runtime-package-file', default='')
     audit = sub.add_parser('gui-audits')
     audit.add_argument('--output', type=Path, default=os.environ.get('GUI_AUDIT_DIR'))
     for name in ('rc-assert-rust', 'rc-assert-node', 'rc-prepare-tools', 'rc-resolve-target', 'rc-locate-nsis',
@@ -407,6 +445,8 @@ def main(argv=None):
             return windows_record(args)
         if args.action == 'windows-verify':
             return windows_verify(args)
+        if args.action == 'linux-manifest':
+            return linux_manifest(args)
         if args.action == 'gui-audits':
             require(args.output is not None, 'GUI audit output directory is required')
             return gui_audits(args.output)

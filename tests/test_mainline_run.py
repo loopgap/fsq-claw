@@ -37,6 +37,8 @@ class RunnerTests(unittest.TestCase):
         self.write_spec()
         self.original_argv = ['docker', '--config', 'fixture-config', 'run', '--rm', '--name', 'old-name',
             '--network', 'none', '--cpus', '2', '--memory', '4g', '--pids-limit', '256', '--read-only',
+            '--mount', 'type=bind,src=fixture-cache,dst=/control,readonly',
+            '--mount', 'type=volume,src=fixture-verification-cache,dst=/native,readonly,volume-nocopy',
             runner.IMAGE, 'python', '-B', '/repo/scripts/verification-cache.py', 'run', '--control', '/control',
             '--native', '/native', '--', 'cargo', 'check', '--locked']
         runner.save(self.out / 'rust-plan.json', dict(minimal=dict(argv=self.original_argv)))
@@ -104,6 +106,50 @@ class RunnerTests(unittest.TestCase):
         argv = runner.execution_argv(self.root, self.out, self.prefix,
             dict(minimal=dict(argv=self.original_argv)), self.spec, 'owner')
         self.assertEqual(1, argv.count('HOME=/tmp'))
+
+    def test_sampler_reuses_registered_cache_mount_sources(self):
+        argv = list(self.original_argv)
+        argv[argv.index('type=bind,src=fixture-cache,dst=/control,readonly')] = (
+            'type=bind,src=D:/explicit-cache,dst=/control,readonly')
+        argv[argv.index('type=volume,src=fixture-verification-cache,dst=/native,readonly,volume-nocopy')] = (
+            'type=volume,src=explicit-verification-cache,dst=/native,readonly,volume-nocopy')
+        argv.extend(['--mount', 'type=bind,src=command-option,dst=/control,readonly'])
+        with mock.patch.object(runner, 'invoke', return_value=dict(exitCode=0,
+                stdout='{"combinedBytes":1}', stderr='')) as invoke:
+            self.assertEqual({'combinedBytes': 1}, runner.outside_measure(self.root, argv))
+        measured = invoke.call_args.args[0]
+        self.assertEqual(argv[:argv.index('run')], measured[:len(argv[:argv.index('run')])])
+        self.assertIn('type=bind,src=D:/explicit-cache,dst=/control,readonly', measured)
+        self.assertIn('type=volume,src=explicit-verification-cache,dst=/native,readonly,volume-nocopy', measured)
+        self.assertNotIn('type=bind,src=command-option,dst=/control,readonly', measured)
+        self.assertNotIn('D:/Destop/test/fsq-claw-build-cache', measured)
+        self.assertNotIn('fsq-claw-verify-cache', measured)
+
+    def test_sampler_rejects_ambiguous_or_writable_cache_mounts(self):
+        for mounts in (
+            ['type=bind,src=one,dst=/control,readonly',
+             'type=bind,src=two,dst=/control,readonly',
+             'type=volume,src=native,dst=/native,readonly'],
+            ['type=bind,src=control,dst=/control',
+             'type=volume,src=native,dst=/native,readonly'],
+        ):
+            with self.subTest(mounts=mounts):
+                argv = [value for value in self.original_argv if not (
+                    value == '--mount' or value.startswith('type=bind,src=fixture-cache') or
+                    value.startswith('type=volume,src=fixture-verification-cache'))]
+                image = argv.index(runner.IMAGE)
+                argv[image:image] = [argument for mount in mounts for argument in ('--mount', mount)]
+                with mock.patch.object(runner, 'invoke') as invoke:
+                    with self.assertRaisesRegex(ValueError, 'Registered cache mounts'):
+                        runner.outside_measure(self.root, argv)
+                invoke.assert_not_called()
+
+    def test_consumer_check_uses_registered_native_cache_volume(self):
+        invoke = mock.Mock(return_value=dict(exitCode=0, stdout='', stderr=''))
+        self.assertEqual(0, self.execute(invoke=invoke))
+        self.assertEqual(self.original_argv[:self.original_argv.index('run')] +
+            ['ps', '-a', '--filter', 'volume=fixture-verification-cache',
+             '--format', '{{.ID}} {{.Names}}'], invoke.call_args.args[0])
 
     def test_command_mismatch_is_rejected_before_any_process_or_snapshot(self):
         self.spec['command'] = ['cargo', 'clean']
@@ -278,11 +324,12 @@ class RunnerTests(unittest.TestCase):
         self.client.poll.side_effect = [None, None, 0]
         measure = mock.Mock(side_effect=[dict(self.measurement), dict(self.measurement), dict(self.measurement)])
         commands = mock.Mock(return_value=dict(exitCode=0, stdout='', stderr=''))
-        with mock.patch.object(runner.time, 'sleep'), mock.patch.object(runner, 'print'), \
+        with mock.patch.object(runner.time, 'sleep') as sleep, mock.patch.object(runner, 'print'), \
                 mock.patch.object(runner, 'stop_owned') as stop:
             self.assertEqual(0, self.execute(outside_measure=measure, invoke=commands))
         stop.assert_not_called()
-        self.assertEqual([mock.call(self.root, self.original_argv[:3])] * 3, measure.call_args_list)
+        sleep.assert_called_once_with(3)
+        self.assertEqual([mock.call(self.root, self.start_call.args[0])] * 3, measure.call_args_list)
         self.assertTrue(all('exec' not in call.args[0] for call in commands.call_args_list))
         self.assertEqual(1, len(self.receipt()['samples']))
         self.assertEqual([], self.receipt()['sampleFailures'])
@@ -330,7 +377,7 @@ class RunnerTests(unittest.TestCase):
                            actualBytes=runner.BUDGET + 123, combinedBytes=runner.BUDGET + 123,
                            budgetBytes=runner.BUDGET)
         measure = mock.Mock(return_value=over_budget)
-        with mock.patch.object(runner.time, 'sleep'), mock.patch.object(runner, 'print'), \
+        with mock.patch.object(runner.time, 'sleep') as sleep, mock.patch.object(runner, 'print'), \
                 mock.patch.object(runner, 'stop_owned') as stop:
             self.assertEqual(0, self.execute(allow_cache_over_budget=True, outside_measure=measure))
         contract = self.receipt('-contract.json')
@@ -338,6 +385,8 @@ class RunnerTests(unittest.TestCase):
         result = self.receipt()
         self.assertTrue(contract['cacheBudgetWaived'])
         self.assertEqual(900, contract['timeLimitSeconds'])
+        self.assertIsNone(contract['sampleIntervalSeconds'])
+        self.assertEqual('preflight-postflight-read-only-container', contract['samplingMode'])
         self.assertIn('does not establish budget compliance', contract['limitation'])
         self.assertIn('not an instantaneous peak guarantee', contract['limitation'])
         self.assertTrue(process['cacheBudgetWaived'])
@@ -345,7 +394,7 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(result['withinBudget'])
         self.assertEqual(over_budget, result['pre'])
         self.assertEqual(over_budget, result['post'])
-        self.assertEqual([over_budget], result['samples'])
+        self.assertEqual([], result['samples'])
         self.assertEqual(runner.BUDGET + 123, result['pre']['actualBytes'])
         self.assertEqual(runner.BUDGET, result['post']['budgetBytes'])
         self.assertEqual(runner.BUDGET + 123, result['observedPeakBytes'])
@@ -353,7 +402,8 @@ class RunnerTests(unittest.TestCase):
         self.assertIn('UNVERIFIED', result['certification'])
         self.assertIn('budget conformance was not established', result['certification'])
         stop.assert_not_called()
-        self.assertEqual(3, measure.call_count)
+        sleep.assert_called_once_with(3)
+        self.assertEqual(2, measure.call_count)
         command = self.start_call.args[0]
         guard = command.index('/repo/scripts/verification-cache.py')
         separator = command.index('--', guard + 2)
@@ -361,6 +411,34 @@ class RunnerTests(unittest.TestCase):
                          command[guard + 2:separator])
         self.assertEqual(['cargo', 'test', '--locked', '-p', 'claw-runtime', '--lib'],
                          command[separator + 1:])
+
+    def test_cache_waiver_keeps_wall_clock_stop_without_periodic_scans(self):
+        self.client.poll.return_value = None
+        measure = mock.Mock(return_value=self.measurement)
+        with mock.patch.object(runner.time, 'sleep') as sleep, \
+                mock.patch.object(runner.time, 'monotonic', side_effect=[0, 900, 900, 900]), \
+                mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)) as stop:
+            self.assertEqual(1, self.execute(allow_cache_over_budget=True, outside_measure=measure))
+        sleep.assert_called_once_with(3)
+        stop.assert_called_once()
+        self.assertFalse(stop.call_args.kwargs['immediate'])
+        self.assertEqual(2, measure.call_count)
+        self.assertEqual('StoppedByTimeBound', self.receipt()['stopReason'])
+        self.assertEqual([], self.receipt()['samples'])
+
+    def test_cache_waiver_keeps_cancellation_and_real_postflight(self):
+        self.client.poll.return_value = None
+        self.client.wait.return_value = 137
+        measure = mock.Mock(return_value=self.measurement)
+        with mock.patch.object(runner.time, 'sleep', side_effect=KeyboardInterrupt), \
+                mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)) as stop:
+            self.assertEqual(130, self.execute(allow_cache_over_budget=True, outside_measure=measure))
+        stop.assert_called_once()
+        self.client.wait.assert_called_once_with(timeout=60)
+        self.assertEqual(2, measure.call_count)
+        self.assertEqual('Interrupted', self.receipt()['stopReason'])
+        self.assertEqual(self.measurement, self.receipt()['post'])
+        self.assertEqual([], self.receipt()['samples'])
 
     def test_budget_waiver_is_off_by_default_and_explicit_at_cli(self):
         with mock.patch.object(runner, 'repository_path', return_value=self.board_path), \
@@ -676,8 +754,8 @@ class RunnerTests(unittest.TestCase):
         with mock.patch.object(runner, 'invoke', return_value=dict(exitCode=124, stdout='', stderr='timeout')), \
                 mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)) as stop:
             with self.assertRaisesRegex(RuntimeError, 'Cache measurement failed'):
-                runner.outside_measure(self.root, ['docker'])
-        self.assertEqual(['docker'], stop.call_args.args[0])
+                runner.outside_measure(self.root, self.original_argv)
+        self.assertEqual(self.original_argv[:self.original_argv.index('run')], stop.call_args.args[0])
         self.assertEqual('fsq-claw-mainline-measure-' + stop.call_args.args[2], stop.call_args.args[1])
         self.assertTrue(stop.call_args.kwargs['immediate'])
         previous = signal.getsignal(signal.SIGINT)
@@ -685,7 +763,7 @@ class RunnerTests(unittest.TestCase):
                 mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)) as stop, \
                 mock.patch.object(runner, 'print'):
             with self.assertRaises(KeyboardInterrupt):
-                runner.outside_measure(self.root, ['docker'])
+                runner.outside_measure(self.root, self.original_argv)
         stop.assert_called_once()
         self.assertEqual(previous, signal.getsignal(signal.SIGINT))
 

@@ -166,6 +166,81 @@ class CiTests(unittest.TestCase):
                         ci.windows_verify(arguments)
             self.assertFalse((root / 'report').exists())
 
+    def test_linux_manifest_binds_artifact_runtime_package_locks_and_provenance(self):
+        arguments = argparse.Namespace(variant='linux-embedded-aarch64',
+            target='aarch64-unknown-linux-gnu', profile='embedded-release',
+            profile_dir='embedded-release', features='--no-default-features --features linux-embedded',
+            machine='AArch64', architecture='aarch64', rust_toolchain='1.99.1',
+            rustc_version='rustc 1.99.1 (test)', cargo_version='cargo 1.99.1 (test)',
+            artifact_file='claw-linux-embedded-aarch64', max_bytes=5 * 1024 * 1024,
+            runtime_package_file='claw-linux-embedded-aarch64-runtime.tar.gz')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            report = root / 'report'
+            report.mkdir()
+            artifact = report / arguments.artifact_file
+            artifact.write_bytes(b'linux executable')
+            package = report / arguments.runtime_package_file
+            package.write_bytes(b'runtime package')
+            environment = {'REPORT_DIR': str(report), 'GITHUB_RUN_ID': '123',
+                'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_REPOSITORY': 'owner/repo',
+                'GITHUB_SHA': 'a' * 40, 'GITHUB_REF': 'refs/heads/main',
+                'GITHUB_WORKFLOW_REF': 'owner/repo/.github/workflows/quality.yml@refs/heads/main'}
+            with patch.object(os, 'environ', dict(os.environ, **environment)):
+                self.assertEqual(ci.linux_manifest(arguments), 0)
+            manifest = json.loads((report / 'artifact-manifest.json').read_text(encoding='utf-8'))
+            self.assertEqual(manifest['schemaVersion'], 1)
+            self.assertEqual(manifest['variant'], arguments.variant)
+            self.assertEqual(manifest['platform'], 'linux')
+            self.assertEqual(manifest['features'], arguments.features)
+            self.assertEqual(manifest['commit'], 'a' * 40)
+            self.assertEqual(manifest['provenance']['runAttempt'], 2)
+            self.assertEqual(manifest['artifactFile'], arguments.artifact_file)
+            self.assertEqual(manifest['artifactSha256'], ci.digest(artifact))
+            self.assertEqual(manifest['sizeBytes'], artifact.stat().st_size)
+            self.assertEqual(manifest['runtimePackageFile'], arguments.runtime_package_file)
+            self.assertEqual(manifest['runtimePackageSha256'], ci.digest(package))
+            self.assertEqual(manifest['runtimePackageSizeBytes'], package.stat().st_size)
+            self.assertEqual(set(manifest['lockfiles']), {'Cargo.lock', 'crates/claw-gui/package-lock.json'})
+
+    def test_linux_manifest_rejects_missing_or_oversized_artifact(self):
+        arguments = argparse.Namespace(variant='pc-agent', target='x86_64-unknown-linux-gnu',
+            profile='release', profile_dir='release', features='--no-default-features --features pc-agent',
+            machine='Advanced Micro Devices X86-64', architecture='x86-64', rust_toolchain='1.99.1',
+            rustc_version='rustc 1.99.1 (test)', cargo_version='cargo 1.99.1 (test)',
+            artifact_file='claw-pc-agent', max_bytes=1, runtime_package_file='')
+        with tempfile.TemporaryDirectory() as temporary:
+            report = Path(temporary) / 'report'
+            report.mkdir()
+            environment = {'REPORT_DIR': str(report), 'GITHUB_RUN_ID': '123',
+                'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_REPOSITORY': 'owner/repo',
+                'GITHUB_SHA': 'a' * 40, 'GITHUB_REF': 'refs/heads/main',
+                'GITHUB_WORKFLOW_REF': 'owner/repo/.github/workflows/quality.yml@refs/heads/main'}
+            with patch.object(os, 'environ', dict(os.environ, **environment)):
+                with self.assertRaisesRegex(ValueError, 'artifact is missing'):
+                    ci.linux_manifest(arguments)
+                (report / arguments.artifact_file).write_bytes(b'too large')
+                with self.assertRaisesRegex(ValueError, 'size budget'):
+                    ci.linux_manifest(arguments)
+                arguments.max_bytes = 100
+                for field, filename, error in (
+                    ('artifact_file', '../claw-pc-agent', 'artifact file must be a report-local name'),
+                    ('runtime_package_file', '../runtime.tar.gz', 'runtime package file must be a report-local name'),
+                    ('runtime_package_file', 'missing-runtime.tar.gz', 'runtime package is missing'),
+                ):
+                    with self.subTest(field=field, filename=filename):
+                        original = getattr(arguments, field)
+                        setattr(arguments, field, filename)
+                        with self.assertRaisesRegex(ValueError, error):
+                            ci.linux_manifest(arguments)
+                        self.assertFalse((report / 'artifact-manifest.json').exists())
+                        setattr(arguments, field, original)
+                self.assertEqual(ci.linux_manifest(arguments), 0)
+            manifest = json.loads((report / 'artifact-manifest.json').read_text(encoding='utf-8'))
+            self.assertNotIn('runtimePackageFile', manifest)
+            self.assertNotIn('runtimePackageSha256', manifest)
+            self.assertNotIn('runtimePackageSizeBytes', manifest)
+
     def test_gui_raw_audits_survive_malformed_full_and_failing_production(self):
         native = ci.load('quality-native-gates')
         with tempfile.TemporaryDirectory() as temporary:

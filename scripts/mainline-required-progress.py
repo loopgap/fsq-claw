@@ -216,6 +216,14 @@ def registry_compatibility(seed):
             assert frozen['Definitions'] == actual['Definitions'], 'runtime definitions differ between batch projections'
     groups = [dict(Group=group['Group'], Commands=[dict(Command=batch['Command'], Contracts=batch['Contracts'])
               for batch in group['Commands']]) for group in equivalent['nonWindows']]
+    # The injected interpreter path is host-specific; registered argv stays exact.
+    quality_metadata = copy.deepcopy(quality_equivalent)
+    for stages in quality_metadata.values():
+        for projection in stages.values():
+            for step in projection['steps']:
+                command = step['Command']
+                if command[0] == sys.executable:
+                    command[0] = '<python>'
     return dict(seedModuleSha256=hashlib.sha256(historical).hexdigest(),
                 seedQualityHead=FROZEN_QUALITY_HEAD, seedQualitySha256=hashlib.sha256(quality_source).hexdigest(),
                 frozenCatalogHead=FROZEN_CATALOG_HEAD, frozenCatalogSha256=FROZEN_CATALOG_SHA,
@@ -223,7 +231,7 @@ def registry_compatibility(seed):
                 nativeGatesSha256=sha(ROOT / 'scripts/quality-native-gates.py'),
                 runtimeManifestSha256=sha(ROOT / 'scripts/runtime-contracts.json'),
                 catalogSha256=sha(ROOT / 'scripts/quality-gates.json'), plannerSha256=sha(ROOT / 'scripts/quality-plan.py'),
-                qualityMetadataSha256=metadata_sha(quality_equivalent),
+                qualityMetadataSha256=metadata_sha(quality_metadata),
                 frozenQualityMetadataSha256=FROZEN_QUALITY_METADATA_SHA,
                 frozenRuntimeMetadataSha256=FROZEN_RUNTIME_METADATA_SHA,
                 metadataSha256=metadata_sha(equivalent),
