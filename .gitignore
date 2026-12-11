@@ -11,6 +11,7 @@
 
 # Local caches and generated evidence
 /.cache/
+/.local-tools/
 .fastembed_cache/
 /.tmp/
 /.claw/config.toml

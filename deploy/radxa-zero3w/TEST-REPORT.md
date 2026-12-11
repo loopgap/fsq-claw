@@ -804,3 +804,60 @@ rknn `init_runtime=-1`，不要把这个当成设备故障。
 验证：`bash -n` rc=0；在板端 `/tmp/fsq-preflight` 用修复后的 `board.env` + `preflight-board.sh` 复跑，**PASS（通用 4 + 板卡 4；board_model/cgroup/ram_tier 均 PASS，仅保留 <4 GiB 的 ADV 拓扑提示）**，见 [board-preflight-patched.log](../../.sisyphus/evidence/npu-20261130-network/board-preflight-patched.log)。修复前 FAIL 原件为 [board-preflight-recheck.log](../../.sisyphus/evidence/npu-20261130-network/board-preflight-recheck.log)。
 
 边界：这是 **deploy 测试脚本修复**，未改 core/agent；canonical `/opt/fsq-claw/board` 仍是旧版本，需下一次部署回灌后才生效；本次没有安装到 canonical。
+
+## 19. 2026-12-11 22d01d5 实机部署与测试
+
+### 19.1 部署对象与边界
+
+- 基线：`22d01d56d7441603f389b7166bf046be81569f63`（`codex/workspace-closure-20261127`）；开始时工作树干净。
+- candidate bundle：`.tmp/deploy-candidate-22d01d5/bundle`。`claw` 6,640,704 B sha256 `57bd1c6c…b418cee`；`claw-gateway` 2,045,808 B sha256 `e1da95c1…0d7c40aa`；`robotd` 10,029,456 B sha256 `cac6a8e2…f2f572d`。
+- payload：`deploy/radxa-zero3w/payload/SHA256-INDEX.txt` sha256 `4b734a8f…0e4799682`，17 文件、约 20 MiB；旧 payload 归档在 `payload/previous-20261210-183511`。
+- robotd 的 `build.json` 记录 `sourceCommit d13be2c1a2f4b1e0b0e499b08b92f870518b1384`、`agentPatchSha256 5b57379a…8efb`；这是外部 agent 补丁构建，**不是本仓库 HEAD 的直接编译产物**。claw/claw-gateway 来自 `.tmp/microduck-linux-build-22d01d5`。三者的来源差异必须保留，不能合并成“全部由 22d01d5 构建”。
+- 安装前 canonical 为旧包（`a3bc…/ff25…/d670…`，file-count 30，旧 `preflight-board.sh` 报 3 项误判 FAIL）；安装后 canonical 为 candidate 哈希，`preflight-board.sh` PASS（通用 4 + 板卡 4），`claw deploy verify --bundle-dir /opt/fsq-claw` PASS（file-count=30；shared-libs `libgcc_s.so.1`/`libsqlite3.so.0`；glibc 家族按宿主解析）。
+- 板端备份：`/root/backups/opt-fsq-claw-20261210T183745Z.tgz` sha256 `3e181918…d68b1b`；`/root/backups/systemd-claw-20261210T183745Z.tgz` sha256 `975ca951…28c8`。
+
+### 19.2 实机测试结果
+
+| 测试 | 结果 |
+| --- | --- |
+| `tests/preflight-dependencies.sh` | PASS：toolbox/base tools、binary linkage、ONNX runtime/models、files/users/group、service state；重启后复跑仍 PASS |
+| `tests/real-board-network.sh` | PASS：wlan0 activated、192.168.137.181/24、Avahi `fsq-test.local` 解析、SSH DNS-SD 完成、NetworkManager/avahi/ssh active |
+| `tests/camera-preflight.sh` | PASS：/dev/video0 采 30 帧、19.39 fps、363,686,400 B；GStreamer 30 buffers；温度 60°C |
+| `test_fake_socket.py` | PASS：`fake socket integration passed` |
+| `test_api47_seeded.py` | PASS：seed 47、4701、4702 全部通过 |
+| `test_onnx_models.py` | PASS：onnxruntime 1.32.0；pickup walking/held/wrapped、pet_detect load/run 通过；YOLO duck_detect 因可选资产未装 SKIP |
+| Gateway HTTP | 无 token/bad token 均 401；`GET /v1/runtime` 200；带 token 的 `/healthz`/`/v1/health`/`/health`/`/` 均 404（D6 仍存在，不是健康端点） |
+| Gateway E2E `microduck health` | PASS：`completed_pending_ack`，ACK 200；返回 `healthy=true`、`cpu_temp_c=60.0`；`thread_id=headless:operator`；重启恢复后复跑仍 PASS（`cpu_temp_c=60.555`） |
+| `param-matrix/board_matrix.py` | PASS 8/8：runtime_contract、clamp_visible、health_ack_loop、admission_busy_429、retry_after_header、ack_releases_slot、probe_storage_ledger、probe_wal_db_sizes；burst_429_count=2、Retry-After 存在、ack 后 200 |
+| `agent_probe.py --concurrency 4 --rounds 1 --ack` | 预期准入语义：1×200、3×429 `busy`（max_concurrent_runs=1）；200 的 run 完成并 ACK 200 |
+| `full_load.py --duration 60` | **PARTIAL**：gateway 10,880/0 错误；4×ONNX 18,886–19,903 loops、0 错误；microduck 2,999/2,999、49.98 Hz；峰值 used 460.9 MiB / min available 512.8 MiB / 83.3°C / load 8.47；camera worker 因 Python GStreamer 绑定 `FileNotFoundError` 被终止，不能算全功能 PASS（camera-preflight 单独 PASS） |
+| host `test_network_render.py` | PASS 7/7 |
+| host `test-network-contract.sh` | PASS：渲染 1 profile，duplicate SSID/XML/firstboot 契约通过（无 radio） |
+| host `test-health-probe.sh` | PASS 95/95（qemu-aarch64 + candidate `bin/claw` 作为 `CLAW_PROBE_BIN`） |
+| host `test-deploy-bundle.sh` | **ENV-BLOCKED/PARTIAL**：验证镜像无 cargo，仅有 2026-11-19 旧 `target/release/xtask`；旧 xtask 在无 RUNPATH 夹具把 `libc.so.6` 打进 manifest（5 PASS/1 FAIL），不能据此判定当前源码失败；当前源码 D15 新构建 xtask 未验证 |
+
+`board-param-matrix.log` 在矩阵自身输出 `MATRIX_RC=0` 后，还记录了一条辅助 JSON 展示命令的 Python `SyntaxError`；8/8 结果依据此前输出的判定 JSON 和矩阵退出码，辅助展示命令错误不属于矩阵执行结果。
+
+### 19.3 冷启动失败与恢复（P0 部署时序风险）
+
+- 执行 `systemctl reboot` 后首次冷启动：`claw-host.service` 在 `ExecStartPre` 申请 restart permit 时失败，日志为 `Error: 无法申请重启许可；旧宿主必须已退出，且不得超过重启次数上限 / Caused by: restart budget exhausted`；`claw-gateway.service` 因依赖失败 inactive；robotd active。
+- 当时 `claw restart-state --data-dir /var/lib/claw-agent-v5/runtime` 为 `last_15_minutes=2、last_hour=2`。上限是 2/15 分钟、4/小时；部署后的启动、停机再启动和冷启动共用窗口。**部署刚完成短时间内再次 cold boot 会失败**，这是操作时序问题，不是二进制损坏或 unit 未 enable。
+- 等待窗口释放后：`restart-state` 降为 0/2；人工 `claw restart-permit` 成功并得到 pending permit；由于 systemd 的 `ExecStartPre` 会再次申请许可，直接用普通 `systemctl start` 会再次撞上预算，最终用一次性恢复 drop-in 跳过重复 prestart，让已授予的 pending permit 被宿主消费，服务启动成功；恢复后 drop-in 已删除、`daemon-reload` 已执行。
+- 恢复后复核：`systemctl --failed` 0 units；health-probe **7/7 pass**；`claw deploy verify --bundle-dir /opt/fsq-claw` PASS；`GET /v1/runtime` 200。
+- 恢复后再次读取 `restart-state`：`initialized=true、last_15_minutes=3、last_hour=3、permit_pending=false`；因此当前服务虽 active，**不要立即再次 reboot**，应等窗口降到 <2（或至少 15 分钟）后再冷启动；冷启动前用 `claw restart-state --data-dir /var/lib/claw-agent-v5/runtime` 复核。
+- 证据：`board-postreboot.log`、`board-postreboot-failure.log`、`board-restart-permit.log`、`board-emergency-start.log`、`board-postrecovery-verify.log`。
+- 操作约束：**部署后至少等待 15 分钟再 cold boot**；不要删除或重置 `restart-budget.json`；后续若要彻底消除该窗口，需单独评审 systemd permit 策略（core/部署工具变更，本轮未改）。
+
+### 19.4 未覆盖与已知缺口
+
+- 未做 5 分钟完整全功能压测、真实相机 + NPU/YOLO、8/24 h 长稳、真实电机/HIL、真实 LLM provider、TLS/OTA、回滚演练；60 s 压测只作为资源/吞吐观察。
+- `full_load.py` camera worker 需要 Python GStreamer 绑定，本板缺失；camera-preflight 的 GStreamer CLI 路径通过，二者不能互相替代。
+- `stage-payload.sh` 先归档旧 payload 再打包，打包失败会留下没有 `bundle/` 的 payload（本轮绕过，未修脚本）；修复需人审。
+- `install-board.sh` 只投放 bin/lib/config/docs，不复制 `board/`、不刷新 canonical `FILE-COUNT/MANIFEST`；本轮用 `.tmp/radxa-ssh/refresh-manifest.sh` 手工刷新，属于部署工具缺口。
+- 本次 bundle 未携带 `test_api47_seeded.py`/`test_fake_socket.py`；板端使用既有副本，未记录板端脚本哈希与仓库版本的对应关系。仓库副本位于 `integrations/microduck/`，不能据此认定板端执行的文件与当前仓库版本一致。
+- `/healthz`、`/v1/health` 仍为 404；D6/D7 等旧缺陷未被本轮部署修复。
+- 本报告没有同提交完整门禁和干净树证明，只能作为**板端部署/实机测试记录**，不得写 `VERIFIED` 或“全栈验证通过”。
+
+### 19.5 结论
+
+22d01d5 candidate 已在 Radxa ZERO 3 上完成 canonical 覆盖安装，preflight、依赖、网络、摄像头、Microduck fake socket、API 47 种子、CPU ONNX、Gateway E2E、参数矩阵和 60 s 混合负载均有实机结果；其中全功能压测为 PARTIAL，冷启动暴露 restart permit 预算时序问题并已恢复。完整证据索引见 [.sisyphus/evidence/deploy-22d01d5-20261211/README.md](../../.sisyphus/evidence/deploy-22d01d5-20261211/README.md)。

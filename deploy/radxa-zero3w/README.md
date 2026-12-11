@@ -2,7 +2,7 @@
 
 本目录是 Radxa Zero 3W（RK3566 / aarch64 / 1 GiB RAM）测试镜像的板卡专属交付层：镜像构建、Windows 刷写、首次启动、SSH/串口验收、故障排查、本机 WSL 环境和 Wi-Fi/mDNS 说明都在这里。
 
-> 历史快照：以下镜像与板端结果记录于 2026-11-21—2026-11-30，保留原构建与配置身份，不证明后续提交。工作区进度见[主线任务看板](../../docs/specs/2026-12-04-mainline-task-board.md)。
+> 历史快照：本文既有镜像与板端结果记录于 2026-11-21—2026-11-30，保留原构建与配置身份，不证明后续提交；2026-12-11 的部署与实机测试作为独立附录记录在 [TEST-REPORT.md §19](TEST-REPORT.md)。工作区进度见[主线任务看板](../../docs/specs/2026-12-04-mainline-task-board.md)。
 
 > 当时镜像是测试候选，不是量产固件。固定测试密码、NOPASSWD sudo、测试 token 和 Wi-Fi PSK 只允许在隔离热点使用。最终镜像已烧录并启动；Radxa 8M 219 MIPI 摄像头已通过手工 overlay 验证，但该 overlay 尚未烘焙进 0a0c 镜像；NPU 硬件存在，默认 DT 关闭；2026-11-24 NPU test image 已让驱动 v0.9.8 初始化、rknn_server 2.3.0 启动，`/dev/rknpu` 不存在但该版走 DRM renderD129；YOLOv8n `.rknn` 已转换并在板上跑通：rknnlite load/init=0，20 次 198.62 ms，300 次压力无 fault/OOM；NPU 单独模型为 PASS；enable rknpu2.service 后 reboot 仍 active；但 2026-11-24 全功能并发压测（camera+NPU YOLO+agent+Microduck+CPU ONNX+gateway）**不是全 PASS**：5 min 803.7 MiB used / 169.9 available / 93.1 °C，NPU 仅 1.61 fps、camera 4.91 fps；不能把 NPU 模型 PASS 写成全功能 PASS；真实 API key 仍未闭合。2026-11-21 22:26–23:04 热点停止 beacon，板子未断电、23:04 自动重连；随后完成 5 分钟 soak、CPU YOLO 测试和 warm reboot。详见第 6 节。
 
@@ -20,7 +20,8 @@
 | 板卡事实、硬件未核验项、出处 | [materials/README.md](materials/README.md) |
 | SSH 客户端片段 | [ssh/config.snippet](ssh/config.snippet) |
 | 静态/模型/真机测试分层 | [tests/README.md](tests/README.md) |
-| 本轮 PASS/FAIL/NOT_TESTED 报告 | [TEST-REPORT.md](TEST-REPORT.md)（当前 2026-11-23 快照 + 2026-11-26/11-29 复测段） |
+| 2026-12-11 部署与实机测试报告 | [TEST-REPORT.md §19](TEST-REPORT.md)；证据索引 [deploy-22d01d5-20261211](../../.sisyphus/evidence/deploy-22d01d5-20261211/README.md) |
+| 历史 PASS/FAIL/NOT_TESTED 报告 | [TEST-REPORT.md](TEST-REPORT.md)（2026-11-23 快照 + 2026-11-26/11-29 复测段） |
 | 测试覆盖总结：已测/未测清单、结论强度、P0–P2 补测顺序（2026-11-30） | [TEST-REPORT.md §17](TEST-REPORT.md) |
 | 2026-11-30 优化批次：D1/D15/D16/D18/D19 修复、板端 8/8 复测与开放项 | [TEST-REPORT.md §18](TEST-REPORT.md) |
 | 当前实机 SIL 矩阵/复现 | [tests/TEST-MATRIX.md](tests/TEST-MATRIX.md) |
@@ -152,10 +153,10 @@ Rufus 内：
 - claw-host 通过 drop-in 使用 --microduck-socket /run/robotd.sock、--microduck-agent-socket /run/robotd-agent.sock、--model-socket /run/claw-agent/model.sock 和 --allow-motion；
 - claw-host Requires/After robotd，并在 ExecStartPre 等待 /run/robotd.sock；避免 Type=exec 的 socket 创建竞态；
 - claw-gateway 在 ExecStartPre 等待 /run/claw-agent/runtime.sock，避免宿主 socket 尚未就绪；
-- restart-permit 不预置；首次启动由 host 自己登记；后续启动（含冷启动）由 `30-boot-permit.conf` 在确认旧 owner 退出后申请一次许可，仍受 2/15 分钟、4/小时预算约束；上一 boot 的 attempt 按 wall clock 计算，避免重启后 uptime=0 把历史 attempt 误算成 0 秒并耗尽预算；
+- restart-permit 不预置；首次启动由 host 自己登记；后续启动（含冷启动）由 canonical drop-in 的 `ExecStartPre` 在确认旧 owner 退出后申请一次许可，仍受 2/15 分钟、4/小时预算约束；上一 boot 的 attempt 按 wall clock 计算，避免重启后 uptime=0 把历史 attempt 误算成 0 秒并耗尽预算；**部署后短时间内多次启停会耗尽窗口，cold boot 至少等待 15 分钟（见 TEST-REPORT §19.3）**；
 - AIC8800 reset 的 status 2 被容忍，rsetup 首启后移除该 instance；hciattach 继续负责 hci0。
 - 本轮实机把 gateway/host 统一为 `full`，host 使用 `PcAgent`，gateway 通过 `/run/claw-agent/model.sock` 转发到本地 fake provider；`/v1/runs` 已可执行真实 run。`FSQ_RESOURCE_PROFILE=full` 与 `claw-agent.slice` 的 256M 上限必须一致，否则 gateway 会拒绝启动在线 run。
-- 测试数据根 `memory/control` 曾因旧 30-boot-permit 预算耗尽而失败；本轮把 `30-boot-permit.conf` 替换为 `30-full-permit.conf`，permit 数据根指向 `/var/lib/claw-agent-full/memory`，重启测试通过。旧 drop-in 已改名为 `.disabled`，生产回归前必须确认新路径仍匹配实际 `workspace.root`。
+- 2026-11-30 历史：测试数据根 `memory/control` 曾因旧 30-boot-permit 预算耗尽而失败；当时把 `30-boot-permit.conf` 替换为 `30-full-permit.conf`，permit 数据根指向 `/var/lib/claw-agent-full/memory`，重启测试通过。当前 canonical 以 `40-canonical.conf` 为准（`--data-dir /var/lib/claw-agent-v5/runtime`），并见 §19.3 的 2026-12-11 重启预算时序风险。
 
 ### 4.6 1 GiB 资源边界
 
@@ -329,7 +330,7 @@ B1 的 rsetup.service 会读取 config 分区的 /config/before.txt。镜像保�
 
 payload/ + install-board.sh 是镜像之外的板端覆盖安装路径，适合已经启动的测试板做增量验证。它不是当前镜像的主路径；当前镜像已经把 Claw/robotd/systemd 配置烘焙进去。
 
-> 2026-11-30T02:10+08 已用最终构建重新生成 payload：`bundle` file-count=7（含 robotd）、MANIFEST 8 行、`docs/monitor-contract.md` `03a27cff…a37e`、`board/health-probe.sh` `86f061c0…9b87`；`SHA256-INDEX` 哈希 `ba713b28…ae05e`；旧产物归档 `payload/previous-20261129-180950`。
+> 2026-12-11T02:37+08 已用 22d01d5 candidate 重新生成 payload：`bundle` 7 文件（含 robotd）、MANIFEST 8 行；`SHA256-INDEX` 哈希 `4b734a8f…0e4799682`（17 文件，bundle+board 约 20 MiB）；旧产物归档 `payload/previous-20261210-183511`。candidate 的 claw/gateway/robotd 哈希与板端安装后一致，详见 [TEST-REPORT.md §19](TEST-REPORT.md) 和 [`.sisyphus/evidence/deploy-22d01d5-20261211/README.md`](../../.sisyphus/evidence/deploy-22d01d5-20261211/README.md)。
 
 如果确实要用：
 
@@ -342,8 +343,9 @@ payload/ + install-board.sh 是镜像之外的板端覆盖安装路径，适合�
     ssh radxa@<BOARD_IP> 'cd /tmp && sha256sum --check SHA256-INDEX.txt'
     ssh radxa@<BOARD_IP> 'bash /tmp/board/preflight-board.sh'
 
-> 2026-11-30 已知：canonical `/opt/fsq-claw/board/preflight-board.sh` 仍是旧版，会因 3W 的 DTS `model="Radxa ZERO 3"`、单行 `cgroup.controllers`、1 GiB 档 `MemTotal=973 MiB` 误报 FAIL；仓库 `board.env`/`preflight-board.sh` 已修，待下一次回灌。
     ssh radxa@<BOARD_IP> 'bash /tmp/board/install-board.sh --bundle /tmp/bundle'
+
+> 2026-12-11 更新：canonical `/opt/fsq-claw/board/preflight-board.sh` 已回灌为当前版本，实测 PASS（通用 4 + 板卡 4）。注意：`install-board.sh` 只投放 bin/lib/config/docs，不复制 `board/`、也不刷新 canonical `FILE-COUNT/MANIFEST`；复制 board 后需用仓库的 manifest 刷新流程重建，否则 `claw deploy verify` 会报清单不一致。
 
 注意：stage-payload.sh 会归档旧 payload/bundle 到 payload/previous-*，这是本地回滚，不应提交；当前镜像构建不依赖这些归档。
 

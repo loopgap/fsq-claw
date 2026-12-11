@@ -39,6 +39,10 @@ uv venv --managed-python --python 3.15.0b1 .tmp/venv-claw-dev
 & ./.tmp/venv-claw-dev/Scripts/python.exe --version
 ```
 
+### 本机辅助命令
+
+缺失或损坏的通用命令可放在仓库根目录的 `.local-tools/bin/`；该目录已加入 `.gitignore`，只用于本机开发，不是项目运行时或质量门禁依赖。优先复用机器上已有且可执行的安装，将所需二进制复制到该目录后，通过相对路径调用；Windows 使用 `.exe` 文件名，Linux/macOS 使用无扩展名文件名。同时在 `.local-tools/manifest.json` 记录工具名、版本、来源和 SHA-256，便于在工具更新后核对副本。已有系统安装工作的 `git`、Python、Cargo、Docker、uv 和 Node/npm 不重复复制；新增其他工具前先确认有实际调用方。不得把本机二进制、机器绝对路径或工具安装脚本提交到仓库。
+
 Microduck 的仿真与训练依赖在独立的 `microduck_rl` checkout 中安装。上游当前要求 Python 3.12，在该 checkout 运行 `uv sync --locked --python 3.12.16`，使用它自己的 `.venv` 和锁文件。板端 `robotd` 使用其发布产物。
 
 ### Linux 无界面宿主
