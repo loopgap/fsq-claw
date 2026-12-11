@@ -184,7 +184,11 @@ def execution_argv(root, out, prefix, plan, spec, owner, new_baseline=False):
             if value.startswith('type=bind,src=') and value.endswith(',dst=/evidence'):
                 argv[index] = 'type=bind,src=' + out.as_posix() + ',dst=/evidence'
     argv[argv.index('--') + 1:] = spec['command']
-    argv[argv.index('--name') + 1] = 'fsq-claw-' + prefix + '-r10'
+    # The receipt prefix is already unique within the registered batch. The
+    # retired revision suffix made container names depend on an old mainline
+    # generation and could collide with a prefix that already carried a
+    # revision marker.
+    argv[argv.index('--name') + 1] = 'fsq-claw-' + prefix
     extra = ['--label', OWNER_LABEL + '=' + owner]
     for mount in mounts:
         extra.extend(['--mount', mount])

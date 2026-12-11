@@ -1219,7 +1219,7 @@ def collect_progress(args):
     source_times = [item[0] for item in host_attempts + attempts]
     if quality_import:
         source_times.append(quality_import['report'].get('completedUtc') or quality_import['report'].get('generatedUtc'))
-    output = dict(task='required-progress-r10', sourceUpdatedUtc=max(source_times) if source_times else None,
+    output = dict(task='required-progress', sourceUpdatedUtc=max(source_times) if source_times else None,
         scope='Mixed independent latest executions; not current same-input full-gate evidence',
         certification='UNVERIFIED', fullGateCompleted=False, releaseEligible=False,
         head=original['head'], baselineCoveragePath=str(BASE.relative_to(ROOT)),

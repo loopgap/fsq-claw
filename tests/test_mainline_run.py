@@ -342,7 +342,7 @@ class RunnerTests(unittest.TestCase):
                 mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)) as stop:
             self.assertEqual(1, self.execute(outside_measure=measure))
         contract = self.receipt('-contract.json')
-        stop.assert_called_once_with(self.original_argv[:3], 'fsq-claw-example-r10',
+        stop.assert_called_once_with(self.original_argv[:3], 'fsq-claw-example',
             contract['containerOwner'], immediate=False)
         result = self.receipt()
         self.assertEqual(('Fail', 0, 'SamplerFailed'), (result['result'], result['exitCode'], result['stopReason']))
@@ -667,7 +667,7 @@ class RunnerTests(unittest.TestCase):
                 mock.patch.object(runner, 'stop_owned', return_value=dict(containerStopped=True)) as stop:
             self.assertEqual(130, self.execute())
         contract = self.receipt('-contract.json')
-        stop.assert_called_once_with(self.original_argv[:3], 'fsq-claw-example-r10',
+        stop.assert_called_once_with(self.original_argv[:3], 'fsq-claw-example',
             contract['containerOwner'], immediate=False)
         self.client.wait.assert_called_once_with(timeout=60)
         self.assertEqual(previous, signal.getsignal(signal.SIGINT))
