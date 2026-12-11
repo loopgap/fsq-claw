@@ -40,7 +40,7 @@ class RequiredProgressTests(unittest.TestCase):
         }
 
     @staticmethod
-    def execution(state='Pass', platform='Windows host pwsh'):
+    def execution(state='Pass', platform='Windows host'):
         return dict(status=state, actualCommand=['cargo', 'check'], platform=platform)
 
     def test_updater_parses_and_import_exposes_helpers_without_main(self):

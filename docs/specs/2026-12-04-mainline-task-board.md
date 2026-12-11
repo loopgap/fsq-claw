@@ -8,7 +8,7 @@
 
 提交前先明确剩余源码、配置和测试的归属，并复用现有定向检查；板卡专属内容归入 `deploy/<board-id>/`，通用部署实现留在 `scripts/deploy/`，生成物和本地依赖遵循各目录的受管规则。
 
-## 2026-12-11 主线收口计划
+## 2026-12-11 主线收口计划（历史记录）
 
 本批次基线为 `f85e6d9800d63b2649ed31e129fe8e4697071964`。工作区中 `deploy/radxa-zero3w/` 与 `docs/STATUS.md` 的改动属于部署线，主线收口不得编辑、回滚或纳入提交。
 
@@ -27,10 +27,16 @@
 
 可证伪条件：同一输入下 Python 与冻结的原判定在任一状态、字段或退出码不一致；schema-3 消费者拒绝生成物；或 workflow 仍在 Python 入口之外执行业务 verdict。出现任一条件时保持 `UNVERIFIED`，回到对应根因处理，不用局部通过覆盖全局状态。
 
-## 2026-12-11 当前主线登记补充
+## 2026-12-11 主线登记补充（历史记录）
 
-当前工作区 HEAD 为 `f85e6d9800d63b2649ed31e129fe8e4697071964`。旧登记绑定其他 HEAD 与输入快照，当前状态不能直接 `sync`；在运行任何 required gate 前，必须先按当前输入重新 `register` 一个唯一的新证据批次。
+该日工作区 HEAD 为 `f85e6d9800d63b2649ed31e129fe8e4697071964`。当时的旧登记绑定其他 HEAD 与输入快照，不能直接 `sync`；在运行任何 required gate 前，必须先按当时输入重新 `register` 一个唯一的新证据批次。
 
 本次主线允许收口的文件范围为 `.github/workflows/quality.yml`、`scripts/quality-ci.py`、`tools/embodied/tests/test_quality_ci.py` 和本看板文件。`deploy/radxa-zero3w/**` 与 `docs/STATUS.md` 的现有改动继续归属部署线，排除在本次主线收口与提交范围之外。
 
 重新登记后按定向验证顺序推进：先验证 Python 回归、workflow 语法与本看板 diff，再核对 schema-3 下游兼容性，最后才进入 required gate。当前批次仍未形成可发布或 `VERIFIED` 结论；真实 Actions、完整 required 门禁、Windows 原生资格与 Radxa HIL 仍须各自产生同一候选的证据。
+
+## 2026-12-12 主线收口核对
+
+收口前主线基线为 `ab38ffaee4418d3083df7c19e11cf7e6d62bf63e`（`fix: remove retired mainline revision suffixes`）。本批仅做主线证据标签清理：现行 Windows 主机回执统一标为 `Windows host`；历史 `pwsh`/`.ps1` 字符串继续保留在冻结元数据回放与兼容校验中，不作为执行入口。
+
+在本批登记前，旧生成登记曾绑定 `34f0545d1f74f66d10ae14e7b7eb17bd70fede63`，并因此保持 `0 Pass / 0 Fail / 79 NotRun` 和 `UNVERIFIED`。登记完成后的动态状态以 `mainline-workflow.py status` 及其生成的 `board.json`/`CURRENT.md` 为准；任何新的主线提交都会使当前批次重新进入 `registrationRequired`，必须再次登记后才能运行或同步。部署线 `deploy/radxa-zero3w/**` 及 `docs/STATUS.md` 的 dirty 改动继续属于部署工作，不纳入主线提交。不得手改生成的 `board.json` 或 `CURRENT.md`，也不得把旧批次结果迁移为当前 HEAD 的通过证据。

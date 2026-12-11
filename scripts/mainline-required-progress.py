@@ -934,7 +934,7 @@ def collect_progress(args):
             bind(stream_path, info['sha256'] if isinstance(info, dict) else receipt[stream + 'Sha256'])
         overlay(by_name, name, dict(status='Pass' if receipt['exitCode'] == 0 else 'Fail',
             exitCode=receipt['exitCode'], actualCommand=receipt['argv'], evidence=str(path.relative_to(ROOT)),
-            platform='Windows host pwsh', seconds=receipt['seconds'],
+            platform='Windows host', seconds=receipt['seconds'],
             finishedUtc=receipt.get('finishedUtc', receipt.get('observedUtc')),
             sourceSha256=receipt.get('sourceSha256'),
             sourceBinding=('Worker source SHA plan and fixture receipt' if prefix.startswith('test-efficiency-')
