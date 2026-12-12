@@ -612,6 +612,29 @@ class WorkflowTests(unittest.TestCase):
         active = workflow.read(self.board_path)['activeBatch']
         self.assertIn('先定位原 required 失败：runtime-all-contracts', active['nextSequence'])
 
+    def test_root_hygiene_failure_does_not_delay_unrun_required_gates(self):
+        def collect_hygiene_only_failure(root, config, destination):
+            progress = self.collect(root, config, destination, state='Pass')
+            progress['rows'] = [
+                dict(name='test-workspace', required=True, status='NotRun'),
+                dict(name='root-hygiene', required=True, status='Fail'),
+                dict(name='runtime-all-contracts', required=True, status='Pass'),
+            ]
+            progress['counts']['requiredRows'] = dict(Pass=1, Fail=1, NotRun=1)
+            destination.write_bytes(workflow.encoded(progress))
+            return progress
+
+        result = self.publish(collect_hygiene_only_failure)
+        self.assertEqual(1, result['required']['Fail'])
+        self.assertEqual(1, result['requiredFailRows'])
+        active = workflow.read(self.board_path)['activeBatch']
+        summary = active['workflow']['summary']
+        self.assertEqual(['root-hygiene'], summary['failedRows'])
+        self.assertEqual('UNVERIFIED', summary['certification'])
+        self.assertIn('继续未运行的 required：test-workspace', active['nextSequence'])
+        self.assertIn('root-hygiene 的 Fail 保留', active['nextSequence'])
+        self.assertIn('UNVERIFIED', active['nextSequence'])
+
     def test_workspace_success_drops_historical_infrastructure_stop(self):
         self.publish(self.collect_workspace)
         result = self.publish(lambda *args: self.collect_workspace(*args, state='Pass'))

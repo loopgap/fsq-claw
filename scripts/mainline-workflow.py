@@ -558,6 +558,9 @@ def sync(root, board_path, work, evidence_dir=None, baseline=None, collector=col
         elif summary['failedTests']:
             active['nextSequence'] = ('定向复现并定位：' + summary['failedTests'][0] +
                 '；根因确认后只运行受影响范围，再推进未运行的原 required。单 Cargo、原缓存预算与门禁不变；整体 UNVERIFIED。')
+        elif summary['failedRows'] == ['root-hygiene'] and summary['notRun']:
+            active['nextSequence'] = (f"继续未运行的 required：{summary['notRun'][0]}；"
+                'root-hygiene 的 Fail 保留，完整验收仍为 UNVERIFIED；容量问题单独处理。')
         elif summary['failedRows']:
             active['nextSequence'] = ('先定位原 required 失败：' + summary['failedRows'][0] +
                 '；读取其绑定回执并确认根因后，只运行受影响范围。单 Cargo、原缓存预算与门禁不变；整体 UNVERIFIED。')
