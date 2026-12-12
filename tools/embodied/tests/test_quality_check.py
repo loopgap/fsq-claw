@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -85,6 +86,76 @@ class QualityCheckTests(unittest.TestCase):
                     if path == payload else original(path))):
                 with self.assertRaisesRegex(ValueError, 'unsupported special file'):
                     quality_check.evidence_bytes(root)
+
+    def test_evidence_capacity_ignores_socket_reparse_nodes_before_link_checks(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / '.sisyphus/evidence') as directory:
+            root = Path(directory)
+            (root / 'receipt.json').write_bytes(b'12345')
+            unix_socket = root / 'agent.sock'
+            windows_socket = root / 'agent-windows.sock'
+            unix_socket.touch()
+            windows_socket.touch()
+            original_lstat = Path.lstat
+            socket_info = os.stat_result((stat.S_IFSOCK, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+            reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+            windows_socket_info = SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o666,
+                st_file_attributes=reparse_flag,
+                st_reparse_tag=quality_check.IO_REPARSE_TAG_AF_UNIX)
+
+            def lstat(path):
+                if path == unix_socket:
+                    return socket_info
+                if path == windows_socket:
+                    return windows_socket_info
+                return original_lstat(path)
+
+            with mock.patch.object(Path, 'lstat', autospec=True, side_effect=lstat), \
+                 mock.patch.object(quality_check, 'is_reparse_point',
+                                   side_effect=lambda path: Path(path) in (unix_socket, windows_socket)) as reparse_check:
+                self.assertEqual(quality_check.evidence_bytes(root), 5)
+            checked_paths = [call.args[0] for call in reparse_check.call_args_list]
+            self.assertNotIn(unix_socket, checked_paths)
+            self.assertNotIn(windows_socket, checked_paths)
+
+            other_reparse = root / 'other-reparse.sock'
+            other_reparse.touch()
+            other_reparse_info = SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o666,
+                st_file_attributes=reparse_flag,
+                st_reparse_tag=quality_check.IO_REPARSE_TAG_AF_UNIX ^ 1)
+
+            def lstat_with_other_tag(path):
+                if path == other_reparse:
+                    return other_reparse_info
+                return lstat(path)
+
+            with mock.patch.object(Path, 'lstat', autospec=True, side_effect=lstat_with_other_tag), \
+                 mock.patch.object(quality_check, 'is_reparse_point',
+                                   side_effect=lambda path: Path(path) in (unix_socket, windows_socket,
+                                                                          other_reparse)) as reparse_check:
+                with self.assertRaisesRegex(ValueError, 'reparse point'):
+                    quality_check.evidence_bytes(root)
+            self.assertIn(other_reparse, [call.args[0] for call in reparse_check.call_args_list])
+
+    def test_evidence_capacity_requires_reparse_flag_for_windows_socket_tag(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / '.sisyphus/evidence') as directory:
+            root = Path(directory)
+            tagged_file = root / 'regular-file-without-reparse-attribute'
+            tagged_file.touch()
+            original_lstat = Path.lstat
+            tag_only_info = SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o666,
+                st_size=7,
+                st_reparse_tag=quality_check.IO_REPARSE_TAG_AF_UNIX)
+
+            def lstat(path):
+                if path == tagged_file:
+                    return tag_only_info
+                return original_lstat(path)
+
+            with mock.patch.object(Path, 'lstat', autospec=True, side_effect=lstat):
+                self.assertEqual(quality_check.evidence_bytes(root), 7)
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'historical Unix socket fixture')
     def test_evidence_capacity_preserves_socket_and_cargo_target_remains_strict(self):

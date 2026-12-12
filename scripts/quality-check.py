@@ -27,6 +27,7 @@ WEIGHTS = {
     "PortabilitySize": 15, "HardwareContract": 15, "Maintainability": 10,
 }
 RUN_ID = re.compile(r"^\d{8}-\d{9}-[0-9a-fA-F]{32}$")
+IO_REPARSE_TAG_AF_UNIX = 0x80000023
 RUST_VERSION = "1.99.1"
 UV_VERSION = "0.13.7"
 LOCAL_PYTHON_VERSION = "3.15.0b1"
@@ -289,12 +290,20 @@ def evidence_bytes(path):
     assert_no_reparse_chain(path)
     if not path.is_dir():
         raise ValueError(f"Evidence path must be a directory: {path}")
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     total, pending = 0, [path]
     while pending:
         for child in pending.pop().iterdir():
+            info = child.lstat()
+            windows_unix_socket = (
+                getattr(info, "st_reparse_tag", None) == IO_REPARSE_TAG_AF_UNIX
+                and getattr(info, "st_file_attributes", 0) & reparse_flag
+            )
+            if (stat.S_ISSOCK(info.st_mode)
+                    or windows_unix_socket):
+                continue
             if is_reparse_point(child):
                 raise ValueError(f"Evidence path contains a reparse point: {child}")
-            info = child.lstat()
             if stat.S_ISDIR(info.st_mode):
                 pending.append(child)
             elif stat.S_ISREG(info.st_mode):
