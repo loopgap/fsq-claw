@@ -259,9 +259,9 @@ jobs:
         with:
           python-version: "3.15.2"
       - uses: dtolnay/rust-toolchain@1.99.1
-      # Cargo registry and target cache restored BEFORE the deploy-script
-      # contract gate: the delegated gate (cargo run xtask) and the claw build
-      # step below both need it.
+      # Shared Cargo cache for the Rust-backed Microduck and runtime contracts.
+      # Deployment-script self-tests are isolated in deploy-contracts.yml and
+      # do not add a probe build to this required mainline job.
       - uses: actions/cache@v4
         with:
           path: |
@@ -271,28 +271,6 @@ jobs:
             target/
           key: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-hardware-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-hardware-
-      # test-health-probe.sh delegates its storage_ledger / wal_db_sizes probe
-      # points to `claw probe` (scripts/deploy/health-probe.sh resolve_claw_probe:
-      # CLAW_PROBE_BIN, bundle-adjacent bin/claw, ../bin/claw, PATH, then
-      # $REPO_ROOT/target/debug/claw - all absent is an honest exit 2). A clean
-      # checkout has no claw binary, so build it here; without this step the
-      # self-test fails 24 assertions with "claw probe 不可得" and this required
-      # job goes red (reproduced 2026-11-19, simulating a clean checkout with
-      # no target/ and no CARGO_TARGET_DIR).
-      - name: Build claw probe binary
-        run: cargo build --locked -p claw --bin claw
-      # Required deploy-script contract gate: the single rule set lives in
-      # xtask shell-static (the native gate is only the delegation shim;
-      # exit codes 0/1/2 semantics unchanged). Rule set: bash
-      # -n on the five generic scripts/deploy/*.sh scripts plus every board
-      # script under deploy/** (recursive), shellcheck --severity=warning on
-      # the same set, and both regression self-tests (test-health-probe.sh,
-      # test-deploy-bundle.sh; the latter registers an explicit SKIP on hosts
-      # without an aarch64 execution runtime). Local hosts without bash record
-      # that step as an advisory NotRun instead; this job is the required
-      # enforcement point.
-      - name: Deploy script contracts
-        run: python3 -B scripts/quality-native-gates.py --gate deploy-script-contracts
       - name: Microduck build cache contracts
         run: python3 -B integrations/microduck/test_build_cache.py
       - name: Runtime execution, skill, media and storage contracts

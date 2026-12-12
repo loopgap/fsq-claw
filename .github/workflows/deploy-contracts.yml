@@ -1,0 +1,50 @@
+name: Deployment Script Contracts
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  RUST_TOOLCHAIN: "1.99.1"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy-script-contracts:
+    name: Deployment script contracts (manual)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15.2"
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-hardware-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-hardware-
+      # The probe binary is a prerequisite of the health-probe regression.
+      # This build belongs to this optional deployment workflow only.
+      - name: Build claw probe binary
+        run: cargo build --locked -p claw --bin claw
+      - name: Deploy script contracts
+        run: python3 -B scripts/quality-native-gates.py --gate deploy-script-contracts
+      - name: Upload deployment contract evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deploy-script-contracts-${{ github.run_id }}
+          path: .tmp/quality/**
+          if-no-files-found: warn
+          retention-days: 14

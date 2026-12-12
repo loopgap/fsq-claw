@@ -543,7 +543,7 @@
         "deploy-script-contracts"
       ],
       "required": false,
-      "note": "shared with CI hardware-contracts job; bash missing -> advisory NotRun"
+      "note": "shared with manual deployment workflow; bash missing -> advisory NotRun"
     },
     {
       "name": "microduck-build-cache-contracts",

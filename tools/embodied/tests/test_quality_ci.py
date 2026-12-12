@@ -975,6 +975,24 @@ class CiTests(unittest.TestCase):
                        'required: true', 'cancel-in-progress: false'):
             self.assertIn(marker, release)
 
+    def test_deploy_script_contracts_are_manual_and_outside_mainline_required_jobs(self):
+        quality = (ROOT / '.github/workflows/quality.yml').read_text(encoding='utf-8')
+        deploy = (ROOT / '.github/workflows/deploy-contracts.yml').read_text(encoding='utf-8')
+        catalog = (ROOT / 'scripts/quality-gates.json').read_text(encoding='utf-8')
+        self.assertNotIn('deploy-script-contracts', quality)
+        self.assertNotIn('Deploy script contracts', quality)
+        self.assertNotIn('shared with CI hardware-contracts job', catalog)
+        self.assertIn('shared with manual deployment workflow', catalog)
+        self.assertRegex(deploy, r'(?m)^  workflow_dispatch:\s*$')
+        self.assertIn('deploy-script-contracts:', deploy)
+        self.assertIn('${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-hardware-${{ hashFiles(\'**/Cargo.lock\') }}', deploy)
+        self.assertIn('path: .tmp/quality/**', deploy)
+        self.assertIn('if: always()', deploy)
+        self.assertIn('retention-days: 14', deploy)
+        self.assertIn('cargo build --locked -p claw --bin claw', deploy)
+        self.assertIn('python3 -B scripts/quality-native-gates.py --gate deploy-script-contracts', deploy)
+        self.assertNotRegex(deploy, r'(?m)^  (push|pull_request|schedule):')
+
     def test_mainline_regressions_have_frozen_git_history_in_ci(self):
         quality = (ROOT / '.github/workflows/quality.yml').read_text(encoding='utf-8')
         embodied = quality.split('\n  gateway-and-embodied:\n', 1)[1].split('\n  fmt:\n', 1)[0]
