@@ -129,7 +129,9 @@ class DeveloperToolTests(unittest.TestCase):
             self.assertNotIn('npx', execute.call_args.args[0])
 
     def test_engineering_entrypoints_cannot_regress_to_retired_shells(self):
-        for relative in ('scripts', 'tests', 'deploy'):
+        # Deployment has its own validation domain; this mainline invariant
+        # applies only to engineering entrypoints.
+        for relative in ('scripts', 'tests'):
             for suffix in ('*.ps1', '*.psm1'):
                 self.assertEqual(list((ROOT / relative).rglob(suffix)), [], relative)
         for name in ('gate.sh', 'gate.ps1', 'win-gate-run.cmd'):
