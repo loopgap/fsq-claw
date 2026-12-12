@@ -209,9 +209,19 @@ def attributed(step, spec, rows, run_id, initial):
                    Note=f"{prefix}: source gate failed, contract fails with it (own command not re-executed)")
         return row
     log_path = source.get("LogPath")
-    if not log_path or not Path(log_path).is_file():
+    log_sha256 = source.get("LogSha256")
+    if not log_path or not isinstance(log_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", log_sha256):
         return None
-    lines = Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines()
+    try:
+        source_log = Path(log_path)
+        if not source_log.is_file():
+            return None
+        log_contents = source_log.read_bytes()
+    except (OSError, TypeError, ValueError):
+        return None
+    if hashlib.sha256(log_contents).hexdigest() != log_sha256:
+        return None
+    lines = log_contents.decode("utf-8", errors="replace").splitlines()
     proof = _EVIDENCE.test_section_evidence(lines, spec["SectionKind"], spec["SectionBin"],
                                              spec.get("Filter"), spec.get("RequiredTests", []))
     if not proof or proof["RunningTests"] <= 0 or proof["ExecutedTests"] <= 0 or proof["MissingTests"]:

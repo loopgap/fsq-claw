@@ -2,6 +2,7 @@
 import importlib.util
 import datetime as dt
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -399,6 +400,54 @@ class QualityCheckTests(unittest.TestCase):
                 log.write_text("unrelated output\n", encoding="utf-8")
                 unproven = dict(failed_source, Status="Pass", LogTruncated=False, LogPath=str(log))
                 self.assertIsNone(quality_check.attributed(step, spec, [unproven], "run", initial))
+
+    def test_attribution_runs_contract_when_source_log_sha256_has_drifted(self):
+        source_step = {"Stage": "workspace", "Category": "Software", "Name": "source",
+                       "Command": ["cargo", "test", "-p", "demo"], "Required": True,
+                       "RequireTestExecution": True, "TestFramework": "Cargo"}
+        contract_step = {"Stage": "recovery", "Category": "Recovery", "Name": "contract",
+                         "Command": ["cargo", "test", "-p", "demo", "--lib", "parent_case"],
+                         "Required": True, "RequireTestExecution": True, "TestFramework": "Cargo"}
+        plan = {"steps": [source_step, contract_step], "selectedStages": ["workspace", "recovery"],
+                "attributions": {"contract": {"SourceGate": "source", "SectionKind": "tests/parent.rs",
+                                                "SectionBin": "parent", "Filter": None,
+                                                "RequiredTests": ["parent_case"]}}}
+        args = quality_check.parse_args(["--stage", "all"])
+        source_repository = {"root": str(ROOT), "commit": "a" * 40, "dirty": False,
+                             "dirtyEntryCount": 0, "lockfiles": [], "stable": True}
+        original_log = b"registered source log before mutation\n"
+        changed_log = ("    Running tests/parent.rs (target/debug/deps/parent-fixture)\n"
+                       "running 1 test\n"
+                       "test parent_case ... diagnostic=value\n"
+                       "ok\n"
+                       "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n").encode()
+
+        with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as directory:
+            log = Path(directory) / "source.log"
+            log.write_bytes(original_log)
+            recorded_sha256 = hashlib.sha256(log.read_bytes()).hexdigest()
+            log.write_bytes(changed_log)
+            self.assertEqual(quality_check._EVIDENCE.test_section_evidence(
+                changed_log.decode().splitlines(), "tests/parent.rs", "parent",
+                required_tests=["parent_case"])["MissingTests"], [])
+
+            source_row = dict(source_step, Status="Pass", ExitCode=0, LogTruncated=False,
+                              LogPath=str(log), LogSha256=recorded_sha256, LogBytes=len(original_log),
+                              postRepository=source_repository)
+            contract_row = dict(contract_step, Status="Pass", ExitCode=0, LogTruncated=False,
+                                LogPath=str(log), LogSha256=hashlib.sha256(changed_log).hexdigest(),
+                                LogBytes=len(changed_log), postRepository=source_repository)
+            with mock.patch.object(quality_check, "run_gate", side_effect=[source_row, contract_row]) as run_gate, \
+                    mock.patch.object(quality_check, "with_repository", side_effect=lambda row, _: row):
+                rows, cancelled = quality_check.run_plan(
+                    plan, "20261212-123456123-0123456789abcdef0123456789abcdef",
+                    quality_check.snapshot(), ROOT / ".tmp", args)
+
+        self.assertIsNone(cancelled)
+        self.assertEqual([row["Name"] for row in rows], ["source", "contract"])
+        self.assertEqual([call.args[0]["Name"] for call in run_gate.call_args_list], ["source", "contract"])
+        self.assertEqual(rows[1]["Status"], "Pass")
+        self.assertNotIn("own command not re-executed", rows[1].get("Note", ""))
 
     def test_aborted_receipt_records_remaining_not_run_gates(self):
         with tempfile.TemporaryDirectory(dir=ROOT / ".sisyphus/evidence") as directory:
