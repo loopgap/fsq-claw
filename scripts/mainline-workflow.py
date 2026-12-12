@@ -18,12 +18,17 @@ import re
 import runpy
 import subprocess
 import sys
+import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BOARD = '.sisyphus/evidence/mainline-20261130-session/space-management-r3/board.json'
 BASELINE_SEED = '.sisyphus/evidence/required-gates-20261207-v2/required-coverage.json'
 OWNER = 'scripts/mainline-workflow.py:v1'
+RUNNER_WATCHDOG_SECONDS = 1800
+RUNNER_INTERRUPT_GRACE_SECONDS = 120
+RUNNER_FINALIZE_SECONDS = 120
+RUNNER_KILL_SECONDS = 10
 RECEIPT_SOURCE_FILES = (
     'scripts/quality-check.py', 'scripts/quality-process.py', 'scripts/quality-target.py',
     'scripts/quality-container.py', 'scripts/quality-test-evidence.py', 'scripts/quality-verdict.py',
@@ -201,7 +206,7 @@ def head_state(root, board, config, require_match=False, current=None):
 def receipt_inventory(root, config, source_hashes=None):
     directory = checked_path(root, config['evidenceDir'])
     patterns = ('*-result.json', '*.process.json', '*-contract.json', '*-test-evidence.json',
-                '*-proof-failure.json', '*-source-*.json')
+                '*-proof-failure.json', '*-source-*.json', '*-supervisor.json')
     files = {path for pattern in patterns for path in directory.glob(pattern)}
     dependencies = {config['baseline'], 'Cargo.lock', 'crates/claw-gui/package-lock.json', *RECEIPT_SOURCE_FILES}
     if config.get('qualityReport') is not None:
@@ -735,6 +740,88 @@ def status(root, board_path):
         certification='UNVERIFIED', **heads, **source_state)
 
 
+def wait_bounded(process, timeout_seconds):
+    """Wait for a runner without extending the deadline on repeated interrupts."""
+    deadline = time.monotonic() + timeout_seconds
+    interrupted = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, interrupted, True
+        try:
+            code = process.wait(timeout=remaining)
+            return code, interrupted, time.monotonic() >= deadline
+        except KeyboardInterrupt:
+            if not interrupted:
+                interrupted = True
+                deadline = min(deadline, time.monotonic() + RUNNER_INTERRUPT_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            return None, interrupted, True
+
+
+def stop_registered_container(root, evidence_dir, prefix, spec_path, spec):
+    """Stop only the runner container proven by its matching attempt contract."""
+    contract_path = checked_path(root, Path(evidence_dir) / (prefix + '-contract.json'))
+    if not contract_path.is_file():
+        return dict(attempted=False, reason='Runner contract was not written')
+    try:
+        contract = read(contract_path)
+        if contract.get('specSha256') != file_hash(spec_path) or contract.get('registration') != spec['registration']:
+            raise ValueError('Runner contract does not match the registered spec')
+        argv = contract['argv']
+        if not isinstance(argv, list) or not all(isinstance(value, str) for value in argv):
+            raise ValueError('Runner contract has no valid argv')
+        command = spec.get('command')
+        if not argv or argv[0] != 'docker' or not command or argv[-len(command):] != command:
+            raise ValueError('Runner contract does not preserve the registered Docker command')
+        run_index = argv.index('run')
+        name_index = argv.index('--name', run_index)
+        expected_name = 'fsq-claw-' + prefix
+        if name_index + 1 >= len(argv) or argv[name_index + 1] != expected_name:
+            raise ValueError('Runner contract container name does not match its prefix')
+        owner = contract['containerOwner']
+        if not isinstance(owner, str) or not owner:
+            raise ValueError('Runner contract has no container owner')
+        runner = runpy.run_path(str(checked_path(root, 'scripts/mainline-run.py')))
+        cleanup = runner['stop_owned'](argv[:run_index], expected_name, owner, immediate=True)
+        return dict(attempted=True, containerName=expected_name, cleanup=cleanup)
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        return dict(attempted=False, error=f'{type(error).__name__}: {error}')
+
+
+def finalize_runner(root, process, evidence_dir, prefix, spec_path, spec, trigger, started_utc):
+    try:
+        cleanup = stop_registered_container(root, evidence_dir, prefix, spec_path, spec)
+    except Exception as error:
+        cleanup = dict(attempted=False, error=f'{type(error).__name__}: {error}')
+    code, _, timed_out = wait_bounded(process, RUNNER_FINALIZE_SECONDS)
+    if timed_out:
+        try:
+            process.kill()
+        except OSError as error:
+            cleanup['runnerKillError'] = f'{type(error).__name__}: {error}'
+        code, _, timed_out = wait_bounded(process, RUNNER_KILL_SECONDS)
+    terminated = code is not None
+    receipt = dict(registration=spec['registration'], trigger=trigger,
+        startedUtc=started_utc, finishedUtc=dt.datetime.now(dt.timezone.utc).isoformat(),
+        watchdogSeconds=RUNNER_WATCHDOG_SECONDS,
+        interruptGraceSeconds=RUNNER_INTERRUPT_GRACE_SECONDS,
+        finalizeGraceSeconds=RUNNER_FINALIZE_SECONDS,
+        runnerExitCode=code, runnerTerminated=terminated, containerCleanup=cleanup,
+        certification='UNVERIFIED; runner supervision ended without a gate pass')
+    receipt_path = checked_path(root, Path(evidence_dir) / (prefix + '-supervisor.json'))
+    receipt['receiptWritten'] = True
+    try:
+        with receipt_path.open('xb') as stream:
+            stream.write(encoded(receipt))
+            stream.flush()
+            os.fsync(stream.fileno())
+    except OSError as error:
+        receipt['receiptWritten'] = False
+        receipt['receiptError'] = f'{type(error).__name__}: {error}'
+    return code, terminated, receipt
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('sync', 'status', 'run', 'clean', 'register'))
@@ -782,7 +869,7 @@ def main(argv=None):
                         not any(row['name'] == registration['name'] and row['registeredCommand'] == registration['command']
                                 for row in coverage['rows'])):
                     raise ValueError('Spec is not an exact registered command')
-                suffixes = ('-result.json', '-contract.json', '-process.json', '.stdout', '.stderr',
+                suffixes = ('-result.json', '-contract.json', '-process.json', '-supervisor.json', '.stdout', '.stderr',
                             '-source-before.json', '-source-after.json')
                 if any(checked_path(ROOT, Path(config['evidenceDir']) / (args.prefix + suffix)).exists()
                        for suffix in suffixes):
@@ -798,15 +885,31 @@ def main(argv=None):
                         runner_args.append('--allow-cache-over-budget')
                     runner_args.append(args.prefix)
                     process = subprocess.Popen(runner_args, cwd=ROOT)
-                    interrupted = False
-                    while True:
+                    watchdog_started = dt.datetime.now(dt.timezone.utc).isoformat()
+                    code, interrupted, timed_out = wait_bounded(process, RUNNER_WATCHDOG_SECONDS)
+                    run_error = None
+                    if timed_out:
+                        trigger = 'WatchdogTimeout' if not interrupted else 'InterruptGraceExpired'
                         try:
-                            code = process.wait()
-                            break
-                        except KeyboardInterrupt:
-                            # The foreground runner receives Ctrl-C too; let it stop its owned container.
-                            interrupted = True
-                    run_error = 'KeyboardInterrupt; bounded runner exited' if interrupted else None
+                            code, terminated, supervisor = finalize_runner(ROOT, process, config['evidenceDir'],
+                                args.prefix, spec_path, spec, trigger, watchdog_started)
+                        except Exception as error:
+                            run_error = f'{trigger}; runner finalization failed: {error}'
+                            print(json.dumps(dict(testExitCode=124 if not interrupted else 130,
+                                runError=run_error,
+                                publicationError='Runner finalization raised; publication withheld'),
+                                ensure_ascii=False), file=sys.stderr)
+                            return 130 if interrupted else 124
+                        code = 130 if interrupted else 124
+                        run_error = f'{trigger}; bounded runner did not finish within its deadline'
+                        if not terminated or not supervisor.get('receiptWritten'):
+                            print(json.dumps(dict(testExitCode=code, runError=run_error,
+                                supervisor=supervisor,
+                                publicationError='Runner is not terminal or supervisor receipt is unavailable; publication withheld'),
+                                ensure_ascii=False), file=sys.stderr)
+                            return code
+                    elif interrupted:
+                        run_error = 'KeyboardInterrupt; bounded runner exited'
                     if interrupted and code == 0:
                         code = 130
                 except Exception as error:

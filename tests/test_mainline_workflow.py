@@ -955,6 +955,139 @@ class WorkflowTests(unittest.TestCase):
                     '--evidence-dir', str(self.evidence), '--baseline', str(self.evidence / 'baseline.json')])
         repeated.assert_not_called()
 
+    def test_run_watchdog_stops_only_owned_container_and_records_unverified_receipt(self):
+        spec = dict(command=['cargo', 'test'],
+                    registration=dict(name='runtime-all-contracts', command=['cargo', 'test']))
+        spec_path = self.evidence / 'run-one.spec.json'
+        spec_path.write_bytes(workflow.encoded(spec))
+        (self.evidence / 'baseline.json').write_bytes(workflow.encoded(dict(head='test-head', rows=[dict(
+            name='runtime-all-contracts', registeredCommand=['cargo', 'test'])])))
+        runner_path = self.root / 'scripts/mainline-run.py'
+        runner_path.write_text('# fixture\n', encoding='utf-8')
+        contract = dict(specSha256=workflow.file_hash(spec_path), registration=spec['registration'],
+            containerOwner='owner-token', argv=['docker', '--context', 'desktop-linux', 'run',
+                '--name', 'fsq-claw-run-one', '--label', 'fsq-claw.mainline-run=owner-token',
+                '--', 'cargo', 'test'])
+        child = mock.Mock()
+        child.wait.side_effect = [subprocess.TimeoutExpired(['python', 'runner'], 1), 7]
+        stop = mock.Mock(return_value=dict(containerStopped=True))
+        def start_runner(*_args, **_kwargs):
+            (self.evidence / 'run-one-contract.json').write_bytes(workflow.encoded(contract))
+            return child
+        with mock.patch.object(workflow, 'ROOT', self.root), \
+             mock.patch.object(workflow, 'RUNNER_WATCHDOG_SECONDS', 1), \
+             mock.patch.object(workflow, 'RUNNER_FINALIZE_SECONDS', 1), \
+             mock.patch.object(workflow.subprocess, 'Popen', side_effect=start_runner), \
+             mock.patch.object(workflow.runpy, 'run_path', return_value=dict(stop_owned=stop)), \
+             mock.patch.object(workflow, 'sync', return_value={'changed': True}) as sync:
+            code = workflow.main(['run', 'run-one', '--board', str(self.board_path),
+                '--evidence-dir', str(self.evidence), '--baseline', str(self.evidence / 'baseline.json')])
+        self.assertEqual(124, code)
+        stop.assert_called_once_with(['docker', '--context', 'desktop-linux'],
+            'fsq-claw-run-one', 'owner-token', immediate=True)
+        child.kill.assert_not_called()
+        sync.assert_called_once()
+        receipt = workflow.read(self.evidence / 'run-one-supervisor.json')
+        self.assertEqual('WatchdogTimeout', receipt['trigger'])
+        self.assertTrue(receipt['runnerTerminated'])
+        self.assertEqual(7, receipt['runnerExitCode'])
+        self.assertTrue(receipt['receiptWritten'])
+        self.assertEqual('UNVERIFIED; runner supervision ended without a gate pass', receipt['certification'])
+        self.assertIn('.sisyphus/evidence/task-r1/run-one-supervisor.json',
+            workflow.receipt_inventory(self.root, dict(evidenceDir='.sisyphus/evidence/task-r1',
+                baseline='.sisyphus/evidence/task-r1/baseline.json')))
+        with mock.patch.object(workflow, 'ROOT', self.root), \
+             mock.patch.object(workflow.subprocess, 'Popen') as repeated:
+            with self.assertRaisesRegex(ValueError, 'already has an execution attempt'):
+                workflow.main(['run', 'run-one', '--board', str(self.board_path),
+                    '--evidence-dir', str(self.evidence), '--baseline', str(self.evidence / 'baseline.json')])
+        repeated.assert_not_called()
+
+    def test_runner_supervisor_preserves_contract_mismatch_and_bounds_interrupt_retries(self):
+        spec_path = self.evidence / 'run-one.spec.json'
+        spec = dict(command=['cargo', 'test'],
+            registration=dict(name='runtime-all-contracts', command=['cargo', 'test']))
+        spec_path.write_bytes(workflow.encoded(spec))
+        contract_path = self.evidence / 'run-one-contract.json'
+        contract_path.write_bytes(workflow.encoded(dict(specSha256='wrong', registration=spec['registration'],
+            containerOwner='owner-token', argv=['docker', 'run', '--name', 'fsq-claw-run-one'])))
+        with mock.patch.object(workflow.runpy, 'run_path') as load_runner:
+            result = workflow.stop_registered_container(self.root, '.sisyphus/evidence/task-r1',
+                'run-one', spec_path, spec)
+        self.assertFalse(result['attempted'])
+        self.assertIn('does not match', result['error'])
+        load_runner.assert_not_called()
+        child = mock.Mock()
+        child.wait.side_effect = [KeyboardInterrupt(), KeyboardInterrupt()]
+        child.poll.return_value = None
+        with mock.patch.object(workflow.time, 'monotonic', side_effect=[0, 1, 2, 3, 4]), \
+             mock.patch.object(workflow, 'RUNNER_INTERRUPT_GRACE_SECONDS', 2):
+            code, interrupted, timed_out = workflow.wait_bounded(child, 20)
+        self.assertIsNone(code)
+        self.assertTrue(interrupted)
+        self.assertTrue(timed_out)
+        self.assertEqual(2, child.wait.call_count)
+        child = mock.Mock()
+        child.wait.return_value = 0
+        with mock.patch.object(workflow.time, 'monotonic', side_effect=[0, 0, 2]):
+            code, interrupted, timed_out = workflow.wait_bounded(child, 1)
+        self.assertEqual(0, code)
+        self.assertFalse(interrupted)
+        self.assertTrue(timed_out)
+        child.wait.assert_called_once()
+        child = mock.Mock()
+        child.wait.return_value = 0
+        with mock.patch.object(workflow.time, 'monotonic', side_effect=[0, 0, 1]):
+            code, interrupted, timed_out = workflow.wait_bounded(child, 1)
+        self.assertEqual(0, code)
+        self.assertFalse(interrupted)
+        self.assertTrue(timed_out)
+
+    def test_watchdog_finalization_exception_with_exited_runner_withholds_publication(self):
+        spec = dict(command=['cargo', 'test'],
+            registration=dict(name='runtime-all-contracts', command=['cargo', 'test']))
+        spec_path = self.evidence / 'run-three.spec.json'
+        spec_path.write_bytes(workflow.encoded(spec))
+        (self.evidence / 'baseline.json').write_bytes(workflow.encoded(dict(head='test-head', rows=[dict(
+            name='runtime-all-contracts', registeredCommand=['cargo', 'test'])])))
+        child = mock.Mock()
+        child.poll.return_value = 0
+        with mock.patch.object(workflow, 'ROOT', self.root), \
+             mock.patch.object(workflow, 'RUNNER_WATCHDOG_SECONDS', 1), \
+             mock.patch.object(workflow.subprocess, 'Popen', return_value=child), \
+             mock.patch.object(workflow, 'wait_bounded', return_value=(None, False, True)), \
+             mock.patch.object(workflow, 'finalize_runner', side_effect=RuntimeError('receipt path failed')), \
+             mock.patch.object(workflow, 'sync') as sync:
+            code = workflow.main(['run', 'run-three', '--board', str(self.board_path),
+                '--evidence-dir', str(self.evidence), '--baseline', str(self.evidence / 'baseline.json')])
+        self.assertEqual(124, code)
+        sync.assert_not_called()
+
+    def test_runner_supervisor_marks_unproven_cleanup_unverified_after_bounded_kill(self):
+        spec = dict(command=['cargo', 'test'],
+            registration=dict(name='runtime-all-contracts', command=['cargo', 'test']))
+        spec_path = self.evidence / 'run-two.spec.json'
+        spec_path.write_bytes(workflow.encoded(spec))
+        child = mock.Mock()
+        child.wait.side_effect = [
+            subprocess.TimeoutExpired(['python', 'runner'], 1),
+            137,
+        ]
+        with mock.patch.object(workflow, 'RUNNER_FINALIZE_SECONDS', 1), \
+             mock.patch.object(workflow, 'RUNNER_KILL_SECONDS', 1):
+            code, terminated, receipt = workflow.finalize_runner(self.root, child,
+                '.sisyphus/evidence/task-r1', 'run-two', spec_path, spec,
+                'WatchdogTimeout', '2026-12-12T00:00:00+00:00')
+        self.assertEqual(137, code)
+        self.assertTrue(terminated)
+        child.kill.assert_called_once()
+        self.assertFalse(receipt['containerCleanup']['attempted'])
+        self.assertTrue(receipt['runnerTerminated'])
+        self.assertTrue(receipt['receiptWritten'])
+        self.assertEqual('UNVERIFIED; runner supervision ended without a gate pass', receipt['certification'])
+        self.assertFalse((self.evidence / 'run-two-result.json').exists())
+        self.assertTrue((self.evidence / 'run-two-supervisor.json').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

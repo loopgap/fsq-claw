@@ -259,7 +259,8 @@ def prepare(root, board_path, prefix):
             for row in coverage['rows'])):
         raise ValueError('Actual command is not the exact registered command')
     suffixes = ('-result.json', '-contract.json', '-process.json', '.stdout', '.stderr',
-        '-source-before.json', '-source-after.json', '-test-evidence.json', '-proof-failure.json')
+        '-source-before.json', '-source-after.json', '-test-evidence.json', '-proof-failure.json',
+        '-supervisor.json')
     if any((out / (prefix + suffix)).exists() for suffix in suffixes):
         raise ValueError('Receipt prefix already has an execution attempt')
     owner = uuid.uuid4().hex

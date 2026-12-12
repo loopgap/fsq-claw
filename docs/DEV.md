@@ -211,7 +211,7 @@ D14 的连接与双锁寿命由共享 lifetime guard 约束；用真实 SQLite w
 
 #### 既有执行入口与证据发布
 
-`scripts/mainline-workflow.py` 是主线批次的收口入口，复用原登记命令、required 解析器和现有 JSON 看板。执行交给版本控制内的 `mainline-run.py`，不执行 `.tmp` 中的驱动代码。每个批次使用唯一执行前缀；进程结束并取得后验收据后，入口生成哈希绑定的 required 快照，更新共享 board，并由同一快照渲染 Markdown 视图和 `CURRENT.md`。相同收据与输入不会增加 revision。`status` 只读取并显示失败项、未运行项、未终态收据及视图/证据漂移；`sync` 只归并终态，不会启动 Cargo。
+`scripts/mainline-workflow.py` 是主线批次的收口入口，复用原登记命令、required 解析器和现有 JSON 看板。执行交给版本控制内的 `mainline-run.py`，不执行 `.tmp` 中的驱动代码。每个批次使用唯一执行前缀；父入口设有 30 分钟 watchdog，用户中断后的收尾也有界。超时先根据匹配本次 spec 的 contract 调用 runner 的 owner 校验与容器停止路径；若仍不能终止，会留下独立 `UNVERIFIED` supervisor 收据，不生成测试结果或 Pass。若 runner 无法终止或该收据无法写入，则停止发布，保留现有看板状态并报告原因。正常进程结束并取得后验收据后，入口生成哈希绑定的 required 快照，更新共享 board，并由同一快照渲染 Markdown 视图和 `CURRENT.md`。相同收据与输入不会增加 revision。`status` 只读取并显示失败项、未运行项、未终态收据及视图/证据漂移；`sync` 只归并终态，不会启动 Cargo。
 
 独立容器完整门报告通过 `sync --quality-report <quality-check-*.json>` 接入同一解析器。解析器仍须验证已终态的 schema-2 `all` 报告、源码、双锁、完整计划和日志；部分阶段不能进入 required 清单。发布成功后，workflow 保存报告路径与 SHA-256，后续 `sync` 和 `status` 复用该绑定；原路径内容改变会拒绝，选择新报告须显式提供新路径。采集期间输入漂移不发布看板或视图；`register` 为新批次清空报告选择，旧选择保留在历史 board 中。
 

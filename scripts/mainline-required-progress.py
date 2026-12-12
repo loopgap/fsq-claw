@@ -347,16 +347,23 @@ def execution_matches_baseline(contract, baseline, prefix, bind):
     assert contract['argv'] == expected, 'receipt container argv differs from registered execution inputs'
 
 
-def discover_runtime_report(attempts, pending_contracts, override=None):
+def discover_runtime_report(attempts, pending_contracts, override=None, latest_supervisor=None):
     """Use only the latest terminal outer's hash-bound publication, never an old run."""
     for path in pending_contracts:
         if load(path).get('registration', {}).get('name') == 'runtime-all-contracts':
             raise AssertionError('runtime-all command is not terminal; previous result is not current')
     runtime = [item for item in attempts if item[2]['registration']['name'] == 'runtime-all-contracts']
+    latest = max(runtime, key=lambda item: (item[0], str(item[1])), default=None)
+    if latest_supervisor is not None and supervisor_supersedes(latest_supervisor[1], latest_supervisor[0],
+            ({**latest[2], 'finishedUtc': latest[2].get('finishedUtc', latest[0])} if latest else None),
+            latest[1].name.removesuffix('-result.json') if latest else None):
+        if override is not None:
+            raise AssertionError('runtime report predates the latest supervised attempt')
+        return None
     if not runtime:
         assert override is None, 'runtime report has no corresponding outer result'
         return None
-    _, outer_path, outer = max(runtime, key=lambda item: (item[0], str(item[1])))
+    _, outer_path, outer = latest
     stdout = outer_path.with_name(outer_path.name.removesuffix('-result.json') + '.stdout')
     assert sha(stdout) == outer['stdoutSha256'], 'runtime stdout SHA differs'
     published = re.findall(r'^Targeted contract evidence: (.+)$', stdout.read_text(encoding='utf-8'), re.M)
@@ -367,6 +374,26 @@ def discover_runtime_report(attempts, pending_contracts, override=None):
     if override is not None:
         assert repo_path(override) == report, 'runtime report does not belong to latest outer result'
     return report
+
+
+def utc_timestamp(value):
+    if not isinstance(value, str):
+        raise AssertionError('receipt timestamp is missing or invalid')
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except ValueError as error:
+        raise AssertionError('receipt timestamp is missing or invalid') from error
+    if parsed.utcoffset() is None:
+        raise AssertionError('receipt timestamp must include a timezone')
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def supervisor_supersedes(supervisor, supervisor_prefix, attempt, attempt_prefix):
+    if supervisor is None:
+        return False
+    if attempt is None or supervisor_prefix == attempt_prefix:
+        return True
+    return utc_timestamp(supervisor['finishedUtc']) > utc_timestamp(attempt['finishedUtc'])
 
 
 def outcome(receipt, stable):
@@ -957,8 +984,29 @@ def collect_progress(args):
         attempts.append((receipt['finishedUtc'], path, receipt))
     pending_contracts = [path for path in sorted(OUT.glob('*-contract.json'))
                          if not path.with_name(path.name.removesuffix('-contract.json') + '-result.json').exists()]
+    supervisors = {}
+    latest_supervisors = {}
+    for path in sorted(OUT.glob('*-supervisor.json')):
+        receipt = load(path)
+        bind(path)
+        prefix = path.name.removesuffix('-supervisor.json')
+        registration = receipt.get('registration', {})
+        gate = registration.get('name')
+        if gate in by_name and registration.get('command') == by_name[gate]['registeredCommand']:
+            supervisors[prefix] = receipt
+            utc_timestamp(receipt.get('finishedUtc'))
+            previous = latest_supervisors.get(gate)
+            if previous is None or utc_timestamp(receipt['finishedUtc']) > utc_timestamp(previous[1]['finishedUtc']):
+                latest_supervisors[gate] = (prefix, receipt)
+        cleanup = receipt.get('containerCleanup', {}).get('cleanup', {})
+        container_state = 'confirmed' if cleanup.get('containerStopped') is True else 'unconfirmed'
+        pending.append(f'{path.name}: {receipt.get("trigger", "unknown")}; '
+                       f'runnerTerminated={receipt.get("runnerTerminated") is True}; containerStop={container_state}')
     if not args.runtime_batch_dir and quality_report is None:
-        args.runtime_report = discover_runtime_report(attempts, pending_contracts, args.runtime_report)
+        discovery_pending = [path for path in pending_contracts
+                             if path.name.removesuffix('-contract.json') not in supervisors]
+        args.runtime_report = discover_runtime_report(attempts, discovery_pending, args.runtime_report,
+            latest_supervisors.get('runtime-all-contracts'))
     for _, path, receipt in sorted(attempts):
         prefix = path.name.removesuffix('-result.json')
         contract_path = OUT / (prefix + '-contract.json')
@@ -1021,6 +1069,11 @@ def collect_progress(args):
                                            reportSha256=sha(proof_path), testEvidence=proof)
         if name == 'runtime-all-contracts' and state == 'Pass' and not args.runtime_report:
             state = 'Unverified'
+        supervisor_entry = latest_supervisors.get(name)
+        supervisor = supervisor_entry[1] if supervisor_entry is not None else None
+        supervisor_prefix = supervisor_entry[0] if supervisor_entry is not None else None
+        if supervisor_supersedes(supervisor, supervisor_prefix, receipt, prefix) and state != 'Fail':
+            state = 'Unverified'
         certification = receipt.get('certification')
         budget_waived = (receipt.get('budgetWaived') is True or receipt.get('cacheBudgetWaived') is True
                          or isinstance(certification, str)
@@ -1070,7 +1123,9 @@ def collect_progress(args):
                     sourceBefore=str(before_path.relative_to(ROOT)), sourceAfter=str(after_path.relative_to(ROOT)),
                     spec=item.get('spec'), section=item.get('section'), log=str(log_path.relative_to(ROOT)),
                     logSha256=receipt['stdoutSha256'], finishedUtc=receipt['finishedUtc']))
-    pending.extend(sorted(path.name for path in pending_contracts))
+    supervised = set(supervisors)
+    pending.extend(sorted(path.name for path in pending_contracts
+                          if path.name.removesuffix('-contract.json') not in supervised))
 
     if args.runtime_report or args.runtime_batch_dir:
         runtime = by_name['runtime-all-contracts']['execution']

@@ -1850,10 +1850,12 @@ class RequiredProgressTests(unittest.TestCase):
                 target = next(row for row in baseline['rows'] if row['name'] == 'check-workspace')
                 command = target['registeredCommand']
                 prefix = 'new-check'
-                def write(suffix, value):
-                    path = directory / (prefix + suffix)
+                def write_for(attempt_prefix, suffix, value):
+                    path = directory / (attempt_prefix + suffix)
                     path.write_text(json.dumps(value), encoding='utf-8')
                     return path
+                def write(suffix, value):
+                    return write_for(prefix, suffix, value)
                 before = write('-source-before.json', snapshot)
                 write('-source-after.json', snapshot)
                 spec = dict(command=command, registration=dict(name=target['name'], command=command),
@@ -1876,6 +1878,59 @@ class RequiredProgressTests(unittest.TestCase):
                 current = self.helpers['collect_progress'](copy.copy(args))
                 self.assertEqual(current['counts']['requiredRows'], dict(Pass=1, Fail=0, NotRun=78))
                 self.assertEqual([row['name'] for row in current['rows'] if row['status'] == 'Pass'], [target['name']])
+                supervisor = dict(registration=spec['registration'], trigger='WatchdogTimeout',
+                    finishedUtc='2026-12-06T00:00:01Z',
+                    runnerTerminated=True, containerCleanup=dict(attempted=False, reason='contract missing'),
+                    certification='UNVERIFIED; runner supervision ended without a gate pass')
+                supervisor_path = write_for('check-timeout', '-supervisor.json', supervisor)
+                supervised = self.helpers['collect_progress'](copy.copy(args))
+                row = next(row for row in supervised['rows'] if row['name'] == target['name'])
+                self.assertEqual(row['status'], 'Unverified')
+                self.assertEqual(supervised['counts']['requiredRows']['Unverified'], 1)
+                self.assertTrue(any(item.startswith('check-timeout-supervisor.json: WatchdogTimeout;')
+                    for item in supervised['unfinishedReceipts']))
+                self.assertIn(str(supervisor_path.relative_to(root)).replace('\\', '/'),
+                    supervised['verifiedNewEvidenceSha256'])
+                supervisor_path.unlink()
+                runtime_target = next(row for row in baseline['rows'] if row['name'] == 'runtime-all-contracts')
+                runtime_command = runtime_target['registeredCommand']
+                runtime_prefix = 'interrupted-runtime'
+                runtime_spec = dict(command=runtime_command,
+                    registration=dict(name=runtime_target['name'], command=runtime_command),
+                    extraEnvironment=['HOME=/tmp'])
+                runtime_spec_path = write_for(runtime_prefix, '.spec.json', runtime_spec)
+                runtime_contract = dict(registration=runtime_spec['registration'], containerOwner='runtime-owner',
+                    specSha256=self.helpers['sha'](runtime_spec_path), baselineCoverageSha256=baseline_sha,
+                    argv=self.runner['execution_argv'](root, directory, runtime_prefix,
+                        self.helpers['load'](Path(refs['plan']['path'])), runtime_spec,
+                        'runtime-owner', new_baseline=True))
+                write_for(runtime_prefix, '-contract.json', runtime_contract)
+                write_for(runtime_prefix, '-supervisor.json', dict(registration=runtime_spec['registration'],
+                    finishedUtc='2026-12-06T00:00:01Z',
+                    trigger='WatchdogTimeout', runnerTerminated=True,
+                    containerCleanup=dict(attempted=False, reason='owner not confirmed'),
+                    certification='UNVERIFIED; runner supervision ended without a gate pass'))
+                interrupted = self.helpers['collect_progress'](copy.copy(args))
+                runtime_row = next(row for row in interrupted['rows'] if row['name'] == runtime_target['name'])
+                self.assertEqual('NotRun', runtime_row['status'])
+                self.assertTrue(any(item.startswith('interrupted-runtime-supervisor.json: WatchdogTimeout;')
+                    for item in interrupted['unfinishedReceipts']))
+                self.assertFalse(any(item == 'interrupted-runtime-contract.json'
+                    for item in interrupted['unfinishedReceipts']))
+                supersedes = self.helpers['supervisor_supersedes']
+                old_attempt = dict(finishedUtc='2026-12-06T00:00:00Z')
+                newer_event = dict(finishedUtc='2026-12-06T00:00:01Z')
+                older_event = dict(finishedUtc='2026-12-05T23:59:59Z')
+                self.assertTrue(supersedes(newer_event, 'next-prefix', old_attempt, 'old-prefix'))
+                self.assertFalse(supersedes(older_event, 'old-prefix', old_attempt, 'new-prefix'))
+                self.assertTrue(supersedes(older_event, 'same-prefix', old_attempt, 'same-prefix'))
+                old_runtime = (old_attempt['finishedUtc'], Path('old-runtime-result.json'),
+                    dict(registration=dict(name='runtime-all-contracts'), finishedUtc=old_attempt['finishedUtc']))
+                runtime_supervisor = ('new-runtime-prefix', dict(finishedUtc=newer_event['finishedUtc']))
+                discover = self.helpers['discover_runtime_report']
+                self.assertIsNone(discover([old_runtime], [], latest_supervisor=runtime_supervisor))
+                with self.assertRaisesRegex(AssertionError, 'predates the latest supervised attempt'):
+                    discover([old_runtime], [], Path('old-runtime-report.json'), runtime_supervisor)
                 receipt.update(cacheBudgetWaived=True,
                     certification='UNVERIFIED; cache budget waived for this invocation; budget conformance was not established',
                     post=dict(withinBudget=False))
