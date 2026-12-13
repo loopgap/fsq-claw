@@ -105,7 +105,7 @@ python3 -B tools/embodied/smoke_gateway.py /absolute/path/to/claw /absolute/path
 
 ### 空间预算
 
-当前预算以 `scripts/quality-native-gates.py --gate root-hygiene` 为准；`.tmp` 为 1 GiB，其他范围和合计上限见下文“当前门禁与证据边界”。这替代历史的 300 MB 约定，不改变运行时数据保护规则。
+当前预算以 `scripts/quality-native-gates.py --gate root-hygiene` 为准；`.tmp` 为 1,536 MiB（1.5 GiB），其他范围和合计上限见下文“当前门禁与证据边界”。这替代历史的 300 MB 约定，不改变运行时数据保护规则。
 
 - npm 缓存使用用户目录的默认位置；Rust 检查复用已登记的仓库外 Cargo 缓存。
 - 清理前逐项核对精确路径、来源、消费者和恢复方式；独有失败证据先移入 `.sisyphus/evidence/`，不得静默删除。
@@ -359,10 +359,10 @@ root hygiene 的体积守卫只扫描以下生成/临时 scope，并同时执行
 | Scope | 用途 | 单项预算 |
 |---|---|---:|
 | `target` | Rust 构建产物 | 7,168 MiB（7 GiB） |
-| `.tmp` | 测试、质量门禁和其他临时输出 | 1,024 MiB（1 GiB） |
+| `.tmp` | 测试、质量门禁和其他临时输出 | 1,536 MiB（1.5 GiB） |
 | `crates/claw-gui/node_modules` | GUI 锁定安装依赖 | 512 MiB |
 | `crates/claw-gui/dist` | GUI 构建输出 | 64 MiB |
-| `.sisyphus/evidence` | 质量与协作证据（本 guard 不清理；`quality-check.py` 自行裁剪它自己产出的 `quality-check-*` / `aborted-*`） | 64 MiB |
+| `.sisyphus/evidence` | 质量与协作证据（本 guard 不清理；`quality-check.py` 自行裁剪它自己产出的 `quality-check-*` / `aborted-*`） | 256 MiB |
 
 managed total 上限为 8,192 MiB（8 GiB）。单项预算之和可以高于合计预算，合计仍是硬上限；这些预算只约束生成/临时状态，不是当前占用快照。logs、memory、output、audit、checkpoint、backup、recovery/quarantine 等运行时受保护状态不计入，也不由该 guard 清理。
 
@@ -374,7 +374,7 @@ Linux 验证的 Cargo home 与 target 共用仓库外的构建缓存，默认路
 - 每个 managed scope 必须保持在 canonical root 内，越界解析、非目录、扫描错误或 reparse scope 会失败关闭；
 - 递归扫描跳过 reparse point，不跟随链接到工作区之外；缺失 scope 按零计量；
 - 根目录临时文件模式（如 `clippy*.log`、`*_output.txt`、`*_results.txt`、`*_report.txt`、`*.tmp`）以及未忽略的额外 `target*` 目录会使检查失败；
-- `.sisyphus/evidence` 只按 64 MiB 预算计量，永不由该 guard 自动删除；清理脚本只报告风险，不替代人工确认。
+- `.sisyphus/evidence` 只按 256 MiB 预算计量，永不由该 guard 自动删除；清理脚本只报告风险，不替代人工确认。
 
 治理阶段调用 `scripts/quality-native-gates.py --gate release-metadata` 作为唯一的发布元数据实现：它使用锁定的 Cargo metadata 校验 workspace 包的版本与 repository 一致性，并将根 Cargo 版本与 GUI `package.json`、`package-lock.json` 和 Tauri 配置对齐，同时 fail-closed 检查根 `LICENSE`、NSIS 打包契约、release-candidate workflow 和 SBOM 工具版本固定。该检查只证明输入与发布契约自洽，不执行 SBOM/许可证材料生成，不生成安装包或签名，也不宣称外部发布已就绪。
 

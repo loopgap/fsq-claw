@@ -56,6 +56,9 @@ _PROCESS = _load("quality-process")
 _EVIDENCE = _load("quality-test-evidence")
 _VERDICT = _load("quality-verdict")
 _TARGET = _load("quality-target")
+_BUDGETS = _load("quality-budgets")
+EVIDENCE_BUDGET_MIB = _BUDGETS.EVIDENCE_BUDGET_MIB
+EVIDENCE_BUDGET_BYTES = _BUDGETS.EVIDENCE_BUDGET_BYTES
 
 
 def now():
@@ -512,8 +515,8 @@ def write_report(report, report_dir, reparse_check=is_reparse_point, publish_lin
         payloads = ((json_tmp, json.dumps(report, ensure_ascii=False, indent=2) + "\n"),
                     (md_tmp, markdown(report)))
         occupied_bytes = evidence_bytes(report_dir)
-        if occupied_bytes + sum(len(payload.encode("utf-8")) for _, payload in payloads) >= 64 * 1024**2:
-            raise ValueError("Evidence directory is at or above the 64 MiB safety limit")
+        if occupied_bytes + sum(len(payload.encode("utf-8")) for _, payload in payloads) >= EVIDENCE_BUDGET_BYTES:
+            raise ValueError(f"Evidence directory is at or above the {EVIDENCE_BUDGET_MIB} MiB safety limit")
         for path, payload in payloads:
             with path.open("x", encoding="utf-8", newline="\n") as stream:
                 stream.write(payload)
@@ -883,8 +886,8 @@ def main(argv=None, *, interpreter_resolver=resolve_pinned_python,
         assert_no_reparse_chain(report_info["path"])
         assert_no_reparse_chain(log_info["path"])
         prune_owned_artifacts(report_info['path'], log_info['path'], run_id)
-        if evidence_bytes(report_info["path"]) >= 64 * 1024**2:
-            raise ValueError("Evidence directory is at or above the 64 MiB safety limit")
+        if evidence_bytes(report_info["path"]) >= EVIDENCE_BUDGET_BYTES:
+            raise ValueError(f"Evidence directory is at or above the {EVIDENCE_BUDGET_MIB} MiB safety limit")
         log_root = log_info["path"] / run_id
         log_root.mkdir(exist_ok=False)
         assert_no_reparse_chain(log_root)

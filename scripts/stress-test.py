@@ -143,8 +143,8 @@ def main(argv=None):
     logs = CHECK.resolve_managed_path('.tmp/quality', '.tmp/quality', 'stress logs')['path'] / run_id
     reports.mkdir(parents=True, exist_ok=True)
     logs.mkdir(parents=True, exist_ok=False)
-    if TARGET.measure(reports) >= 64 * 1024**2:
-        raise ValueError('evidence is at or above the 64 MiB limit')
+    if TARGET.measure(reports) >= CHECK.EVIDENCE_BUDGET_BYTES:
+        raise ValueError(f'evidence is at or above the {CHECK.EVIDENCE_BUDGET_MIB} MiB limit')
     lock = next(row['Sha256'] for row in initial['lockfiles'] if row['Path'] == 'Cargo.lock')
     if not initial['stable'] or not lock or any(row['Status'] != 'Present' for row in initial['lockfiles']):
         raise ValueError('repository and both lockfiles must be readable')
@@ -187,7 +187,7 @@ def main(argv=None):
                   admissionSamples=len(ordered), admissionPercentilesMs=percentiles, admissionMetrics=metrics.admissions,
                   criterionMediansMs=metrics.medians, robotSimulationMetrics=metrics.robots)
     payload = (json.dumps(report, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
-    if TARGET.measure(reports) + len(payload) >= 64 * 1024**2:
+    if TARGET.measure(reports) + len(payload) >= CHECK.EVIDENCE_BUDGET_BYTES:
         raise ValueError('stress report exceeds evidence capacity; logs preserved')
     destination = reports / ('stress-test-' + run_id + '.json')
     with destination.open('xb') as stream:

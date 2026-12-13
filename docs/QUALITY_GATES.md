@@ -105,10 +105,10 @@ The root-hygiene volume guard measures only generated/temporary scopes. It appli
 | Scope | Purpose | Per-scope budget |
 |---|---|---:|
 | `target` | Rust build artifacts | 7,168 MiB (7 GiB) |
-| `.tmp` | Test, quality-gate, and other temporary output | 1,024 MiB (1 GiB) |
+| `.tmp` | Test, quality-gate, and other temporary output | 1,536 MiB (1.5 GiB) |
 | `crates/claw-gui/node_modules` | Locked GUI install dependencies | 512 MiB |
 | `crates/claw-gui/dist` | GUI build output | 64 MiB |
-| `.sisyphus/evidence` | Quality and collaboration evidence; protected from auto-cleanup | 64 MiB |
+| `.sisyphus/evidence` | Quality and collaboration evidence; protected from auto-cleanup | 256 MiB |
 
 The managed-total budget is 8,192 MiB (8 GiB). Per-scope budgets may sum above that aggregate cap; the aggregate remains a hard limit. Runtime-protected state (logs, memory, output, audit, checkpoints, backups, recovery and quarantine) is excluded from this cleanup budget. These are static guardrails, not a claim about current occupancy or release eligibility.
 
@@ -153,7 +153,7 @@ The resource gate verifies SQLite pool bounds and busy-timeout configuration, bo
 
 Runtime admission uses the same bounded gate in Facade and Kernel. Active ordinary work is capped by both agent.max_concurrent_runs and ResourceLimits.active_tasks (at most 8); at most 16 callers may wait. A full entry returns retryable `busy` without creating a durable claim, including replay traffic; inside an accepted entry, replay precedes execution-slot waiting. Trusted local read-only diagnostics have one separate non-queued slot and a Kernel-enforced side-effect restriction. Tool dispatch must hold both global and per-tool permits before `Prepared`. `scripts/stress-test.py` records the same HEAD, dirty state, lock hash, command exit codes, configured iteration/concurrency, and observed Busy count; `--robot-simulation` additionally requires the exact structured robot metrics contract above. Criterion latency regressions remain scheduled/manual evidence rather than a release claim.
 
-Durable admission also enforces `runtime.max_outstanding_runs` (default 256) for every non-terminal request. Terminal detail collection follows the configured retention and row limits. The original fixed retry-window receipt survives ACK and detail collection; unexpired receipts are never evicted to admit new work, and the configured receipt capacity rejects admission instead. Unacknowledged Agent completion checkpoints are retained. Token chunks use a bounded volatile accumulator and are never written as SQLite events; a sequence gap requires snapshot resynchronization. `.tmp/quality` keeps the union of the newest 20 runs and the newest 14 days. `.sisyphus/evidence` applies the same union to the artifacts `quality-check.py` itself produced — it matches only its own `quality-check-*` and `aborted-*` file names and scans the top level only, so anything else in that directory is never touched — and is checked against a 64 MiB preflight limit. A run that ends on an unexpected exception writes an `aborted-<runId>.json` receipt before its temporary files are removed, so an aborted run stays distinguishable from a run that never started.
+Durable admission also enforces `runtime.max_outstanding_runs` (default 256) for every non-terminal request. Terminal detail collection follows the configured retention and row limits. The original fixed retry-window receipt survives ACK and detail collection; unexpired receipts are never evicted to admit new work, and the configured receipt capacity rejects admission instead. Unacknowledged Agent completion checkpoints are retained. Token chunks use a bounded volatile accumulator and are never written as SQLite events; a sequence gap requires snapshot resynchronization. `.tmp/quality` keeps the union of the newest 20 runs and the newest 14 days. `.sisyphus/evidence` applies the same union to the artifacts `quality-check.py` itself produced — it matches only its own `quality-check-*` and `aborted-*` file names and scans the top level only, so anything else in that directory is never touched — and is checked against a 256 MiB preflight limit. A run that ends on an unexpected exception writes an `aborted-<runId>.json` receipt before its temporary files are removed, so an aborted run stays distinguishable from a run that never started.
 
 The GUI dependency gate runs both the full audit and `npm audit --omit=dev --audit-level=moderate` through `scripts/quality-native-gates.py --gate gui-audit`. The wrapper parses and validates npm audit v2 JSON (`auditReportVersion`, `vulnerabilities`, and `metadata`) before making any decision; empty, malformed, or command-error output is a failure. The production audit is a hard gate and requires zero `moderate`, `high`, or `critical` findings. The full audit is also hard and may pass only when the parsed GHSA advisory set exactly matches the non-expired, reviewed entries in `scripts/gui-audit-exceptions.json`; additions, changes, or expired exceptions fail closed. CI stores and hashes both raw JSON reports.
 
@@ -182,7 +182,7 @@ The GUI dependency gate runs both the full audit and `npm audit --omit=dev --aud
 
 本地或容器质量入口显式使用 `--allow-cache-over-budget` 时，仍会检查缓存身份、所有权、结构、marker 并记录执行前后字节数；该选项仅跳过容量上限拒绝，使门禁可继续执行。任何带此选项的完整运行都必须为 `UNVERIFIED`，不得用于资格认证。主线 `mainline-run.py --allow-cache-over-budget` 同样只豁免本次容量比较，收据保留命令执行结果、容量测量和豁免状态；主线进度将其标为 `Unverified` 并继续保留结构/归属校验。后续单独评估缓存清理或扩容。
 
-报告目录的 64 MiB 容量检查累计普通文件字节，保留历史失败 fixture 中的 Unix socket 节点；不连接或删除这些节点。扫描仍拒绝符号链接、重解析点、其他特殊文件和读取错误。Cargo 缓存继续使用只允许普通文件及目录的严格扫描，证据扫描不改变缓存规则。
+报告目录的 256 MiB 容量检查累计普通文件字节，保留历史失败 fixture 中的 Unix socket 节点；不连接或删除这些节点。扫描仍拒绝符号链接、重解析点、其他特殊文件和读取错误。Cargo 缓存继续使用只允许普通文件及目录的严格扫描，证据扫描不改变缓存规则。
 
 ### 历史实测基线（2026-11-19，Windows 宿主 Docker Desktop 29.9.3，证据 `.tmp/three-step/containerizer/`）
 

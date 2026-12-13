@@ -184,8 +184,9 @@ class QualityCheckTests(unittest.TestCase):
             root = Path(directory)
             report = {'runId': '20261208-123456123-0123456789abcdef0123456789abcdef'}
             with mock.patch.object(quality_check, 'markdown', return_value='report\n'), \
-                 mock.patch.object(quality_check, 'evidence_bytes', return_value=64 * 1024**2):
-                with self.assertRaisesRegex(ValueError, '64 MiB'):
+                 mock.patch.object(quality_check, 'evidence_bytes',
+                                   return_value=quality_check.EVIDENCE_BUDGET_BYTES):
+                with self.assertRaisesRegex(ValueError, f'{quality_check.EVIDENCE_BUDGET_MIB} MiB'):
                     quality_check.write_report(report, root)
             self.assertEqual(list(root.iterdir()), [])
 

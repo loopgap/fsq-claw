@@ -18,6 +18,7 @@ import queue
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -57,6 +58,7 @@ def load_sibling(name):
 
 _PROCESS = load_sibling('quality-process')
 _EVIDENCE = load_sibling('quality-test-evidence')
+_BUDGETS = load_sibling('quality-budgets')
 
 
 def command(argv, *, cwd=ROOT, env=None, timeout=None, quiet=False):
@@ -425,24 +427,39 @@ def _no_link_components(path):
     return True
 
 
-def _directory_bytes(root):
+def _directory_bytes(root, errors=None):
     total = 0
     pending = [root]
+    reparse_point = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+
+    def report(path, error):
+        if errors is None:
+            raise error
+        errors.append((str(path), error))
+
     while pending:
         current = pending.pop()
-        for child in current.iterdir():
-            if _is_link(child):
-                continue
-            if child.is_dir():
-                pending.append(child)
-            elif child.is_file():
-                total += child.stat(follow_symlinks=False).st_size
+        try:
+            with os.scandir(current) as children:
+                for child in children:
+                    try:
+                        metadata = child.stat(follow_symlinks=False)
+                    except OSError as error:
+                        report(child.path, error)
+                        continue
+                    if stat.S_ISLNK(metadata.st_mode) or getattr(metadata, 'st_file_attributes', 0) & reparse_point:
+                        continue
+                    if stat.S_ISDIR(metadata.st_mode):
+                        pending.append(child.path)
+                    elif stat.S_ISREG(metadata.st_mode):
+                        total += metadata.st_size
+        except OSError as error:
+            report(current, error)
     return total
 
 
 def root_hygiene():
-    scopes = [('target', 7 * 1024), ('.tmp', 1024), ('crates/claw-gui/node_modules', 512),
-              ('crates/claw-gui/dist', 64), ('.sisyphus/evidence', 64)]
+    scopes = _BUDGETS.ROOT_HYGIENE_SCOPE_BUDGETS_MIB
     violations = []
     if not _no_link_components(ROOT):
         _console_print('[NotRun] repository path contains a reparse-point component')
@@ -456,6 +473,7 @@ def root_hygiene():
             if ignored.returncode != 0:
                 violations.append(f'unignored build artifact directory: {path.name}')
     total = 0
+    incomplete = False
     for relative, budget_mib in scopes:
         path = ROOT / relative
         if not _no_link_components(path):
@@ -469,13 +487,34 @@ def root_hygiene():
         if not path.is_dir():
             violations.append(f'managed scope is not a directory: {relative}')
             continue
-        amount = _directory_bytes(path)
+        errors = []
+        try:
+            amount = _directory_bytes(path, errors)
+        except OSError as error:
+            errors.append((str(path), error))
+            amount = 0
+        if errors:
+            incomplete = True
+            total += amount
+            for failed_path, error in errors:
+                try:
+                    failed_relative = Path(failed_path).relative_to(ROOT).as_posix()
+                except ValueError:
+                    failed_relative = failed_path
+                violations.append(f'unable to measure managed scope {relative} at {failed_relative}: '
+                                  f'{type(error).__name__}: {error}')
+            _console_print(f'{relative}: incomplete ({amount / 1048576:.2f} MiB measured before read error)')
+            continue
         total += amount
         _console_print(f'{relative}: {amount / 1048576:.2f} MiB / {budget_mib} MiB')
         if amount > budget_mib * 1048576:
             violations.append(f'volume budget exceeded: {relative}')
-    _console_print(f'Workspace volume guard: {total / 1048576:.2f} MiB / 8192 MiB')
-    if total > 8192 * 1048576:
+    if incomplete:
+        _console_print(f'Workspace volume guard: incomplete ({total / 1048576:.2f} MiB measured; scope unreadable)')
+    else:
+        budget_mib = _BUDGETS.ROOT_HYGIENE_TOTAL_BUDGET_MIB
+        _console_print(f'Workspace volume guard: {total / 1048576:.2f} MiB / {budget_mib} MiB')
+    if not incomplete and total > _BUDGETS.ROOT_HYGIENE_TOTAL_BUDGET_MIB * 1048576:
         violations.append('managed total volume budget exceeded')
     for violation in violations:
         _console_print('FAIL: ' + violation)

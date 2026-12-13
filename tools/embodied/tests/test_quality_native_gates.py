@@ -310,6 +310,103 @@ class NativeGateTests(unittest.TestCase):
                 self.assertEqual(native.root_hygiene(), 1)
             scan.assert_not_called()
 
+    def test_hygiene_uses_shared_capacity_budgets_at_the_scope_boundary(self):
+        budgets = dict(native._BUDGETS.ROOT_HYGIENE_SCOPE_BUDGETS_MIB)
+        self.assertEqual(budgets['.tmp'], 1536)
+        self.assertEqual(budgets['.sisyphus/evidence'], native._BUDGETS.EVIDENCE_BUDGET_MIB)
+        self.assertEqual(native._BUDGETS.ROOT_HYGIENE_TOTAL_BUDGET_MIB, 8192)
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+            root = Path(directory)
+            for relative, _ in native._BUDGETS.ROOT_HYGIENE_SCOPE_BUDGETS_MIB:
+                (root / relative).mkdir(parents=True)
+
+            def measure(path, errors=None):
+                return budgets['.tmp'] * 1024**2 if path == root / '.tmp' else 0
+
+            with patch.object(native, 'ROOT', root), \
+                    patch.object(native, '_directory_bytes', side_effect=measure), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(native.root_hygiene(), 0)
+            self.assertIn('.tmp: 1536.00 MiB / 1536 MiB', output.getvalue())
+
+            def over_budget(path, errors=None):
+                return budgets['.tmp'] * 1024**2 + 1 if path == root / '.tmp' else 0
+
+            with patch.object(native, 'ROOT', root), \
+                    patch.object(native, '_directory_bytes', side_effect=over_budget), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(native.root_hygiene(), 1)
+            self.assertIn('volume budget exceeded: .tmp', output.getvalue())
+
+    def test_directory_bytes_counts_nested_regular_files(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+            root = Path(directory)
+            (root / 'top.bin').write_bytes(b'123')
+            nested = root / 'nested'
+            nested.mkdir()
+            (nested / 'child.bin').write_bytes(b'12345')
+            self.assertEqual(native._directory_bytes(root), 8)
+
+    def test_directory_bytes_counts_accessible_siblings_when_a_subtree_is_unreadable(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+            root = Path(directory)
+            blocked = root / 'blocked'
+            blocked.mkdir()
+            (blocked / 'hidden.bin').write_bytes(b'ignored')
+            (root / 'visible.bin').write_bytes(b'123')
+            nested = root / 'nested'
+            nested.mkdir()
+            (nested / 'child.bin').write_bytes(b'12345')
+            original_scandir = os.scandir
+
+            def deny_one(path):
+                if Path(path) == blocked:
+                    raise PermissionError('fixture denied')
+                return original_scandir(path)
+
+            errors = []
+            with patch.object(native.os, 'scandir', side_effect=deny_one):
+                self.assertEqual(native._directory_bytes(root, errors), 8)
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(errors[0][0], str(blocked))
+            self.assertIsInstance(errors[0][1], PermissionError)
+
+    def test_directory_bytes_skips_file_and_directory_symlinks(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+            root = Path(directory)
+            target = root / 'target.bin'
+            target.write_bytes(b'12345')
+            nested = root / 'nested'
+            nested.mkdir()
+            (nested / 'child.bin').write_bytes(b'1234567')
+            try:
+                (root / 'target-link').symlink_to(target)
+                (root / 'nested-link').symlink_to(nested, target_is_directory=True)
+            except (NotImplementedError, OSError) as error:
+                self.skipTest(f'symlinks are unavailable: {error}')
+            self.assertEqual(native._directory_bytes(root), 12)
+
+    def test_hygiene_reports_unreadable_scope_and_continues(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+            root = Path(directory)
+            (root / '.tmp').mkdir()
+            for relative in ('crates/claw-gui/node_modules', 'crates/claw-gui/dist',
+                             '.sisyphus/evidence'):
+                (root / relative).mkdir(parents=True)
+
+            def measure(path, errors=None):
+                if path == root / '.tmp':
+                    raise PermissionError('fixture denied')
+                return 0
+
+            with patch.object(native, 'ROOT', root), \
+                    patch.object(native, '_directory_bytes', side_effect=measure), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(native.root_hygiene(), 1)
+            self.assertIn('unable to measure managed scope .tmp at .tmp: PermissionError', output.getvalue())
+            self.assertIn('Workspace volume guard: incomplete', output.getvalue())
+            self.assertIn('crates/claw-gui/node_modules: 0.00 MiB', output.getvalue())
+
     def test_strict_inventory_rejects_untracked_owned_workspace_sources(self):
         with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
             root = Path(directory)

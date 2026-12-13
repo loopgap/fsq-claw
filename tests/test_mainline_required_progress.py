@@ -167,8 +167,12 @@ class RequiredProgressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
             directory = Path(name)
             run_id = '20261208-125452548-34b10cee7448488d8b839b8c21ec313c'
-            evidence_root = Path(tempfile.mkdtemp(dir=root / '.sisyphus/evidence'))
-            log_root = Path(tempfile.mkdtemp(dir=root / '.tmp/quality'))
+            evidence_temp = tempfile.TemporaryDirectory(dir=root / '.sisyphus/evidence')
+            self.addCleanup(evidence_temp.cleanup)
+            evidence_root = Path(evidence_temp.name)
+            log_temp = tempfile.TemporaryDirectory(dir=root / '.tmp/quality')
+            self.addCleanup(log_temp.cleanup)
+            log_root = Path(log_temp.name)
             run_log_root = log_root / run_id
             run_log_root.mkdir()
             cargo_log = run_log_root / 'cargo.log'
@@ -336,16 +340,17 @@ class RequiredProgressTests(unittest.TestCase):
                 rejected = self.helpers['quality_report_overlay'](report_path, baseline, bind)
             self.assertEqual(rejected['rows']['cargo-gate']['status'], 'Unverified')
             self.assertEqual(rejected['rows']['python-gate']['status'], 'Fail')
-            shutil.rmtree(evidence_root, ignore_errors=True)
-            shutil.rmtree(log_root, ignore_errors=True)
-
     def test_quality_report_overlay_rejects_partial_stage_or_command_drift(self):
         root = self.helpers['ROOT']
         with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
             directory = Path(name)
             run_id = '20261208-125452548-34b10cee7448488d8b839b8c21ec313c'
-            evidence_root = Path(tempfile.mkdtemp(dir=root / '.sisyphus/evidence'))
-            log_root = Path(tempfile.mkdtemp(dir=root / '.tmp/quality'))
+            evidence_temp = tempfile.TemporaryDirectory(dir=root / '.sisyphus/evidence')
+            self.addCleanup(evidence_temp.cleanup)
+            evidence_root = Path(evidence_temp.name)
+            log_temp = tempfile.TemporaryDirectory(dir=root / '.tmp/quality')
+            self.addCleanup(log_temp.cleanup)
+            log_root = Path(log_temp.name)
             run_log_root = log_root / run_id
             run_log_root.mkdir()
             report_path = evidence_root / 'quality-check.json'
@@ -1177,8 +1182,12 @@ class RequiredProgressTests(unittest.TestCase):
             baseline_path.write_text(json.dumps(baseline), encoding='utf-8')
             baseline_sha = self.helpers['sha'](baseline_path)
             target = next(row for row in baseline['rows'] if row['name'] == 'check-workspace')
-            evidence_root = Path(tempfile.mkdtemp(dir=root / '.sisyphus/evidence'))
-            log_root = Path(tempfile.mkdtemp(dir=root / '.tmp/quality'))
+            evidence_temp = tempfile.TemporaryDirectory(dir=root / '.sisyphus/evidence')
+            self.addCleanup(evidence_temp.cleanup)
+            evidence_root = Path(evidence_temp.name)
+            log_temp = tempfile.TemporaryDirectory(dir=root / '.tmp/quality')
+            self.addCleanup(log_temp.cleanup)
+            log_root = Path(log_temp.name)
             run_id = '20261208-125452548-34b10cee7448488d8b839b8c21ec313c'
             run_log_root = log_root / run_id
             run_log_root.mkdir()
@@ -1235,9 +1244,6 @@ class RequiredProgressTests(unittest.TestCase):
             self.assertEqual(observed['certification'], 'UNVERIFIED')
             self.assertEqual(wrapper['status'], 'NotRun')
             self.assertEqual(result['qualityReport']['runId'], report['runId'])
-            shutil.rmtree(evidence_root, ignore_errors=True)
-            shutil.rmtree(log_root, ignore_errors=True)
-
     def baseline_inputs(self, root):
         def write(name, value):
             path = root / name
