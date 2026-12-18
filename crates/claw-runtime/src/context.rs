@@ -1,8 +1,8 @@
 //! Context management for agent conversations
 //!
 //! 2026 performance model:
-//! - **COW snapshots**: `ContextSnapshot` wraps `Arc<Vec<Arc<Message>>>` — cloning is
-//!   a single pointer bump (O(1)), restore is an Arc swap.
+//! - **COW snapshots**: share messages and token estimates through `Arc` so
+//!   restoring a snapshot never needs to estimate its messages again.
 //! - **Zero-copy reads**: `messages()` returns `Vec<Message>` by cloning internally for API compatibility,
 //!   while `messages_arc()` returns `Arc<Vec<Arc<Message>>>` — callers that only read get
 //!   a shared reference without any deep cloning.
@@ -12,12 +12,20 @@
 //!   are never touched by eviction. Eviction scans from `pinned_count` onward.
 
 use claw_api::{ContentPart, Message};
+use std::collections::BTreeSet;
 use std::sync::Arc;
+use tokio::task::JoinSet;
 
 /// 默认最大上下文消息数
 const DEFAULT_MAX_CONTEXT_MESSAGES: usize = 100;
 /// 默认最大 token 预算
 const DEFAULT_MAX_TOKENS: usize = 120_000;
+
+// Divide first so even a maximal allowance cannot overflow.
+fn percentage(allowance: usize, percent: usize) -> usize {
+    allowance / 100 * percent + allowance % 100 * percent / 100
+}
+
 /// Token 预算估算器（零外部依赖，2026 启发式）
 #[derive(Debug, Clone, Copy)]
 pub struct TokenEstimator {
@@ -93,6 +101,7 @@ mod multimodal_tests {
 pub struct ContextSnapshot {
     /// Arc 共享的消息 Vec — clone 只 bump 引用计数
     messages: Arc<Vec<Arc<Message>>>,
+    token_cache: Arc<Vec<usize>>,
     pinned_count: usize,
     estimated_tokens: usize,
 }
@@ -101,7 +110,7 @@ pub struct Context {
     /// 消息存储：用 `Arc<Vec<Arc<Message>>>`，实现秒级快照与 COW 的完美统一。
     messages: Arc<Vec<Arc<Message>>>,
     /// 每条消息预计算的 token 数（与 messages 等长，同步维护）
-    token_cache: Vec<usize>,
+    token_cache: Arc<Vec<usize>>,
     /// 钉扎消息数（索引 0..pinned_count 不会被淘汰）
     pinned_count: usize,
     max_messages: usize,
@@ -110,12 +119,74 @@ pub struct Context {
     estimated_tokens: usize,
 }
 
+/// Indices refer only to this immutable COW snapshot. An untrimmed request
+/// needs no per-message index set or second copy of its contents.
+pub(crate) struct ContextSelection {
+    source: Arc<Vec<Arc<Message>>>,
+    pinned_count: usize,
+    allowance: usize,
+    pub(crate) protected_messages: usize,
+    pub(crate) protected_tokens: usize,
+    pub(crate) selected_tokens: usize,
+    retained: Option<BTreeSet<usize>>,
+    target: usize,
+}
+
+impl ContextSelection {
+    fn matches(&self, context: &Context, allowance: usize) -> bool {
+        Arc::ptr_eq(&self.source, &context.messages)
+            && self.pinned_count == context.pinned_count
+            && self.allowance == allowance
+    }
+
+    fn select(mut self, tokens: &[usize]) -> Self {
+        let Some(retained) = &mut self.retained else {
+            return self;
+        };
+        self.selected_tokens = self.protected_tokens;
+        let mut end = self.source.len();
+        while end > 0 && self.selected_tokens < self.target {
+            if retained.contains(&(end - 1)) {
+                end -= 1;
+                continue;
+            }
+            let Some(group) = claw_api::atomic_message_group(&self.source, end - 1) else {
+                break;
+            };
+            end = group.start;
+            // protected_message_indices always includes complete atomic groups.
+            let cost = tokens[group.clone()]
+                .iter()
+                .fold(0usize, |sum, &cost| sum.saturating_add(cost));
+            if cost <= self.target - self.selected_tokens {
+                self.selected_tokens += cost;
+                retained.extend(group);
+            }
+        }
+        self
+    }
+
+    pub(crate) fn messages(&self) -> Option<Vec<Message>> {
+        if self.protected_tokens > self.allowance {
+            return None;
+        }
+        Some(match &self.retained {
+            Some(indices) => indices.iter().map(|&i| (*self.source[i]).clone()).collect(),
+            None => self
+                .source
+                .iter()
+                .map(|message| (**message).clone())
+                .collect(),
+        })
+    }
+}
+
 impl Context {
     #[must_use]
     pub fn new() -> Self {
         Self {
             messages: Arc::new(Vec::new()),
-            token_cache: Vec::new(),
+            token_cache: Arc::new(Vec::new()),
             pinned_count: 0,
             max_messages: DEFAULT_MAX_CONTEXT_MESSAGES,
             token_estimator: TokenEstimator::new(DEFAULT_MAX_TOKENS),
@@ -127,7 +198,7 @@ impl Context {
     pub fn with_limits(max_messages: usize, max_tokens: usize) -> Self {
         Self {
             messages: Arc::new(Vec::new()),
-            token_cache: Vec::new(),
+            token_cache: Arc::new(Vec::new()),
             pinned_count: 0,
             max_messages,
             token_estimator: TokenEstimator::new(max_tokens),
@@ -145,7 +216,7 @@ impl Context {
         let tokens = TokenEstimator::estimate_message(&message);
         let msg_arc = Arc::new(message);
         Arc::make_mut(&mut self.messages).insert(self.pinned_count, msg_arc);
-        self.token_cache.insert(self.pinned_count, tokens);
+        Arc::make_mut(&mut self.token_cache).insert(self.pinned_count, tokens);
         self.pinned_count += 1;
         self.estimated_tokens = self.estimated_tokens.saturating_add(tokens);
     }
@@ -155,12 +226,10 @@ impl Context {
         let tokens = TokenEstimator::estimate_message(&message);
         let msg_arc = Arc::new(message);
         Arc::make_mut(&mut self.messages).push(msg_arc);
-        self.token_cache.push(tokens);
+        Arc::make_mut(&mut self.token_cache).push(tokens);
         self.estimated_tokens = self.estimated_tokens.saturating_add(tokens);
 
-        if self.messages.len() > self.max_messages {
-            self.evict_unpinned(false);
-        }
+        self.trim_to_message_limit(false);
     }
 
     /// 前插消息。
@@ -168,12 +237,10 @@ impl Context {
         let tokens = TokenEstimator::estimate_message(&message);
         let msg_arc = Arc::new(message);
         Arc::make_mut(&mut self.messages).insert(self.pinned_count, msg_arc);
-        self.token_cache.insert(self.pinned_count, tokens);
+        Arc::make_mut(&mut self.token_cache).insert(self.pinned_count, tokens);
         self.estimated_tokens = self.estimated_tokens.saturating_add(tokens);
 
-        if self.messages.len() > self.max_messages {
-            self.evict_unpinned(true);
-        }
+        self.trim_to_message_limit(true);
     }
 
     /// 零拷贝读取：返回 `Arc<Vec<Arc<Message>>>`，clone 只 bump 引用计数。
@@ -232,13 +299,12 @@ impl Context {
         self.token_estimator.exceeds_budget(self.estimated_tokens)
     }
 
-    /// COW 快照：O(1) — 只做 Arc 拷贝 + 两个 usize 拷贝。
-    ///
-    /// 比旧实现的 `iter().cloned().collect()` 快 ~100x。
+    /// COW 快照共享消息和对应的 token 缓存。
     #[must_use]
     pub fn snapshot(&self) -> ContextSnapshot {
         ContextSnapshot {
             messages: self.messages.clone(),
+            token_cache: self.token_cache.clone(),
             pinned_count: self.pinned_count,
             estimated_tokens: self.estimated_tokens,
         }
@@ -248,39 +314,57 @@ impl Context {
     ///
     /// 旧实现需要 O(n) VecDeque 重建。
     pub fn restore(&mut self, snapshot: ContextSnapshot) {
-        let snap_len = snapshot.messages.len();
         self.messages = snapshot.messages;
-        self.token_cache = self
-            .messages
-            .iter()
-            .map(|m| TokenEstimator::estimate_message(m))
-            .collect();
+        self.token_cache = snapshot.token_cache;
         self.pinned_count = snapshot.pinned_count;
         self.estimated_tokens = snapshot.estimated_tokens;
-        debug_assert_eq!(self.messages.len(), snap_len);
+        debug_assert_eq!(self.messages.len(), self.token_cache.len());
     }
 
     pub fn clear(&mut self) {
         Arc::make_mut(&mut self.messages).clear();
-        self.token_cache.clear();
+        Arc::make_mut(&mut self.token_cache).clear();
         self.pinned_count = 0;
         self.estimated_tokens = 0;
     }
 
     /// 替换所有消息（压缩用）。
-    pub fn replace_messages(&mut self, messages: Vec<Message>) {
-        self.token_cache = messages
-            .iter()
-            .map(TokenEstimator::estimate_message)
-            .collect();
-        let messages_arc: Vec<Arc<Message>> = messages.into_iter().map(Arc::new).collect();
-        self.messages = Arc::new(messages_arc);
-        self.estimated_tokens = self
-            .token_cache
-            .iter()
-            .fold(0usize, |total, tokens| total.saturating_add(*tokens));
+    pub fn replace_messages(&mut self, mut messages: Vec<Message>) {
+        // Imports reset pins. Only the latest user can interrupt the evicted
+        // prefix, and the final group survives even with a zero message limit.
+        let excess = messages.len().saturating_sub(self.max_messages.max(1));
+        if excess > 0 {
+            let user = claw_api::latest_user_message_index(&messages).filter(|&i| i < excess);
+            let boundary = if user.is_some() { excess } else { excess - 1 };
+            if let Some(group) = claw_api::atomic_message_group(&messages, boundary) {
+                // Evict the entire boundary group unless it is the protected tail.
+                let end = if group.end == messages.len() {
+                    group.start
+                } else {
+                    group.end
+                };
+                if let Some(index) = user {
+                    messages.swap(0, index);
+                    messages.drain(1..end);
+                } else {
+                    messages.drain(..end);
+                }
+            }
+        }
+
+        let mut retained = Vec::with_capacity(messages.len());
+        let mut tokens = Vec::with_capacity(messages.len());
+        let mut total = 0usize;
+        for message in messages {
+            let cost = TokenEstimator::estimate_message(&message);
+            total = total.saturating_add(cost);
+            tokens.push(cost);
+            retained.push(Arc::new(message));
+        }
+        self.messages = Arc::new(retained);
+        self.token_cache = Arc::new(tokens);
+        self.estimated_tokens = total;
         self.pinned_count = 0;
-        while self.messages.len() > self.max_messages && self.evict_unpinned(false) != 0 {}
     }
 
     /// Apply a compression projection without replacing or unpinning trusted context.
@@ -326,32 +410,19 @@ impl Context {
             return false;
         }
         self.messages = Arc::new(selected);
-        self.token_cache = tokens;
+        self.token_cache = Arc::new(tokens);
         self.estimated_tokens = estimated_tokens;
-        while self.messages.len() > self.max_messages && self.evict_unpinned(false) != 0 {}
+        self.trim_to_message_limit(false);
         true
     }
 
-    /// 寻找与给定索引消息关联的整个原子消息组（Assistant 及其紧随其后的 Tool 消息）。
-    /// 如果该组中任何一个消息已被 pinned（索引小于 pinned_count），则整组都会被保护起来。
-    fn get_atomic_group(&self, idx: usize) -> std::collections::BTreeSet<usize> {
-        claw_api::atomic_message_group(self.messages.as_ref(), idx)
-            .into_iter()
-            .flatten()
-            .collect()
+    /// A previously protected group can become optional when a new request arrives.
+    fn trim_to_message_limit(&mut self, from_back: bool) {
+        while self.len() > self.max_messages && self.evict_unpinned(from_back) != 0 {}
     }
-    /// 原子地驱逐 idx 处消息所属的整个原子组，并更新 token 缓存和估计。
-    /// 返回实际被驱逐的消息数量。
-    fn evict_atomic_group_at(&mut self, idx: usize) -> usize {
-        let group = self.get_atomic_group(idx);
-        let count = group.len();
-        for &i in group.iter().rev() {
-            let tokens = self.token_cache[i];
-            Arc::make_mut(&mut self.messages).remove(i);
-            self.token_cache.remove(i);
-            self.estimated_tokens = self.estimated_tokens.saturating_sub(tokens);
-        }
-        count
+
+    fn get_atomic_group(&self, idx: usize) -> std::ops::Range<usize> {
+        claw_api::atomic_message_group(self.messages.as_ref(), idx).unwrap_or_default()
     }
 
     /// Select messages for a provider request without exceeding `max_tokens`.
@@ -362,67 +433,91 @@ impl Context {
     /// are selected or omitted as one group; they are never split.
     #[must_use]
     pub fn messages_within_budget(&self, max_tokens: usize) -> Option<Vec<Message>> {
-        if self.messages.is_empty() {
-            return Some(Vec::new());
-        }
-
-        let mut selected =
-            claw_api::protected_message_indices(self.messages.as_ref(), self.pinned_count);
-
-        let mut used = selected.iter().fold(0usize, |total, &idx| {
-            total.saturating_add(self.token_cache[idx])
-        });
-        if used > max_tokens {
-            return None;
-        }
-
-        for idx in (0..self.messages.len()).rev() {
-            if selected.contains(&idx) {
-                continue;
-            }
-
-            let additions: Vec<_> = self
-                .get_atomic_group(idx)
-                .into_iter()
-                .filter(|candidate| !selected.contains(candidate))
-                .collect();
-            let group_tokens = additions.iter().fold(0usize, |total, &candidate| {
-                total.saturating_add(self.token_cache[candidate])
-            });
-            if used.saturating_add(group_tokens) <= max_tokens {
-                used = used.saturating_add(group_tokens);
-                selected.extend(additions);
-            }
-        }
-
-        Some(
-            self.messages
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| selected.contains(idx))
-                .map(|(_, message)| (**message).clone())
-                .collect(),
-        )
+        self.selection_plan(max_tokens, false)
+            .select(&self.token_cache)
+            .messages()
     }
 
-    /// Project a deterministic working window under the actual request allowance.
-    /// Protected groups keep their full cost; only optional history uses the soft thresholds.
-    pub(crate) fn messages_for_request_budget(&self, max_tokens: usize) -> Option<Vec<Message>> {
+    fn selection_plan(&self, allowance: usize, soft_limits: bool) -> ContextSelection {
         let protected =
             claw_api::protected_message_indices(self.messages.as_ref(), self.pinned_count);
-        let protected_tokens = protected.iter().try_fold(0usize, |total, &index| {
-            total.checked_add(self.token_cache[index])
-        })?;
-        let available = max_tokens.checked_sub(protected_tokens)?;
-        // Divide first so even a maximal allowance cannot overflow.
-        let fraction = |percent| available / 100 * percent + available % 100 * percent / 100;
-        let trigger = protected_tokens + fraction(85);
-        let target = protected_tokens + fraction(68);
-        self.messages_within_budget(if self.estimated_tokens > trigger {
-            target
+        let protected_tokens = protected.iter().fold(0usize, |total, &index| {
+            total.saturating_add(self.token_cache[index])
+        });
+        let available = allowance.saturating_sub(protected_tokens);
+        let target = if soft_limits
+            && self.estimated_tokens > protected_tokens + percentage(available, 85)
+        {
+            protected_tokens + percentage(available, 68)
         } else {
-            max_tokens
-        })
+            allowance
+        };
+        ContextSelection {
+            source: Arc::clone(&self.messages),
+            pinned_count: self.pinned_count,
+            allowance,
+            protected_messages: protected.len(),
+            protected_tokens,
+            selected_tokens: self.estimated_tokens,
+            retained: (protected_tokens <= allowance && self.estimated_tokens > target)
+                .then_some(protected),
+            target,
+        }
+    }
+
+    /// Overlap the exact selection with the caller's checkpoint I/O. JoinSet
+    /// aborts its sole task if the owner is cancelled. The worker shares both
+    /// the immutable message snapshot and its cached estimates.
+    pub(crate) fn background_compact(&self, allowance: usize) -> Option<JoinSet<ContextSelection>> {
+        if self.len() > DEFAULT_MAX_CONTEXT_MESSAGES
+            || self.estimated_tokens <= percentage(allowance, 85)
+        {
+            return None;
+        }
+        let plan = self.selection_plan(allowance, true);
+        plan.retained.as_ref()?;
+        let tokens = self.token_cache.clone();
+        let mut task = JoinSet::new();
+        task.spawn(async move { plan.select(&tokens) });
+        Some(task)
+    }
+
+    pub(crate) fn request_selection(
+        &self,
+        allowance: usize,
+        prepared: Option<ContextSelection>,
+    ) -> ContextSelection {
+        prepared
+            .filter(|selection| selection.matches(self, allowance))
+            .unwrap_or_else(|| {
+                self.selection_plan(allowance, true)
+                    .select(&self.token_cache)
+            })
+    }
+
+    /// Keep the selected Arcs and their exact cached costs, including duplicate
+    /// messages whose contents happen to match a pin or another retained turn.
+    pub(crate) fn apply_selection(&mut self, selection: ContextSelection) {
+        if !selection.matches(self, selection.allowance) {
+            return;
+        }
+        let Some(indices) = selection.retained else {
+            return;
+        };
+        let mut messages = Vec::with_capacity(indices.len());
+        let mut tokens = Vec::with_capacity(indices.len());
+        for index in indices {
+            messages.push(Arc::clone(&self.messages[index]));
+            tokens.push(self.token_cache[index]);
+        }
+        self.estimated_tokens = selection.selected_tokens;
+        self.messages = Arc::new(messages);
+        self.token_cache = Arc::new(tokens);
+    }
+
+    #[cfg(test)]
+    fn messages_for_request_budget(&self, max_tokens: usize) -> Option<Vec<Message>> {
+        self.request_selection(max_tokens, None).messages()
     }
 
     /// 按 token 预算淘汰：跳过 pinned 区域，从最老的 unpinned 消息开始。
@@ -452,14 +547,23 @@ impl Context {
     fn evict_unpinned(&mut self, from_back: bool) -> usize {
         let protected =
             claw_api::protected_message_indices(self.messages.as_ref(), self.pinned_count);
-        let mut removable = (self.pinned_count..self.messages.len())
-            .filter(|&index| self.get_atomic_group(index).is_disjoint(&protected));
+        // Protection covers whole groups, including any group crossing the pin boundary.
+        let mut removable =
+            (self.pinned_count..self.messages.len()).filter(|index| !protected.contains(index));
         let index = if from_back {
             removable.next_back()
         } else {
             removable.next()
         };
-        index.map_or(0, |index| self.evict_atomic_group_at(index))
+        let Some(index) = index else {
+            return 0;
+        };
+        let group = self.get_atomic_group(index);
+        Arc::make_mut(&mut self.messages).drain(group.clone());
+        for tokens in Arc::make_mut(&mut self.token_cache).drain(group.clone()) {
+            self.estimated_tokens = self.estimated_tokens.saturating_sub(tokens);
+        }
+        group.len()
     }
 }
 
@@ -787,9 +891,14 @@ mod tests {
         ctx.add_message(sample_msg("hello"));
         let tokens_before = ctx.estimated_tokens();
         let snap = ctx.snapshot();
+        let cache = Arc::clone(&ctx.token_cache);
+        assert!(Arc::ptr_eq(&cache, &snap.token_cache));
 
         ctx.add_message(sample_msg("world"));
+        assert!(!Arc::ptr_eq(&cache, &ctx.token_cache));
+        assert_eq!(cache.as_slice(), &[tokens_before]);
         ctx.restore(snap);
+        assert!(Arc::ptr_eq(&cache, &ctx.token_cache));
         assert_eq!(ctx.estimated_tokens(), tokens_before);
     }
 
@@ -1288,6 +1397,54 @@ mod closure_contract_tests {
             context.estimated_tokens(),
             TokenEstimator::estimate_messages(&context.messages())
         );
+
+        let snapshot = context.snapshot();
+        let next = text(Role::User, "new request");
+        context.add_message(next.clone());
+        assert_eq!(context.estimated_tokens(), next.estimated_tokens());
+        assert_eq!(context.messages(), [next]);
+        assert_eq!(snapshot.messages.len(), 5);
+        assert_eq!(snapshot.token_cache.len(), 5);
+    }
+
+    #[test]
+    fn history_import_matches_oldest_group_eviction_at_every_boundary() {
+        let [action, result] = tool_exchange();
+        let mut memory = text(Role::User, "memory");
+        memory.name = Some("retrieved_memory".into());
+        let history = [
+            result.clone(),
+            text(Role::User, "first"),
+            action.clone(),
+            result.clone(),
+            result.clone(),
+            text(Role::Assistant, "answer"),
+            text(Role::User, "latest"),
+            memory,
+            action.clone(),
+            result.clone(),
+            text(Role::System, "separator"),
+            result.clone(),
+            action,
+            result,
+        ];
+        for end in 0..=history.len() {
+            let mut reference = Context::with_limits(usize::MAX, usize::MAX);
+            reference.replace_messages(history[..end].to_vec());
+            for limit in (0..=end).rev() {
+                while reference.len() > limit && reference.evict_unpinned(false) != 0 {}
+                let mut imported = Context::with_limits(limit, usize::MAX);
+                imported.pin_message(text(Role::System, "previous pin"));
+                imported.replace_messages(history[..end].to_vec());
+                assert_eq!(
+                    imported.messages, reference.messages,
+                    "end={end}, limit={limit}"
+                );
+                assert_eq!(imported.token_cache, reference.token_cache);
+                assert_eq!(imported.estimated_tokens(), reference.estimated_tokens());
+                assert_eq!(imported.pinned_count(), 0);
+            }
+        }
     }
 
     #[test]
@@ -1316,5 +1473,75 @@ mod closure_contract_tests {
                 context.messages()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn background_compact_preserves_pins_atomic_groups_and_cached_message_identity() {
+        let mut context = Context::new();
+        let pin = text(Role::System, "fixed");
+        context.pin_message(pin.clone());
+        context.add_message(text(Role::User, &"old".repeat(500)));
+        context.add_message(pin);
+        for message in tool_exchange() {
+            context.add_message(message);
+        }
+        context.add_message(text(Role::User, "latest"));
+        for message in tool_exchange() {
+            context.add_message(message);
+        }
+        let original = context.messages_arc();
+        let allowance = 600;
+        let mut task = context.background_compact(allowance).unwrap();
+        assert_eq!(task.len(), 1);
+        let prepared = task.join_next().await.unwrap().unwrap();
+        assert_eq!(
+            prepared.messages(),
+            context.messages_for_request_budget(allowance)
+        );
+        assert_eq!(prepared.protected_messages, 4);
+        assert!(std::sync::Arc::ptr_eq(&original, &context.messages_arc()));
+        context.apply_selection(context.request_selection(allowance, Some(prepared)));
+        assert_eq!(context.pinned_count(), 1);
+        assert_eq!(context.len(), original.len() - 1);
+        for (retained, index) in context.messages_iter().zip([0, 2, 3, 4, 5, 6, 7]) {
+            assert!(std::sync::Arc::ptr_eq(retained, &original[index]));
+        }
+        assert_eq!(
+            context.estimated_tokens(),
+            TokenEstimator::estimate_messages(&context.messages())
+        );
+        assert!(context.background_compact(allowance).is_none());
+    }
+
+    #[tokio::test]
+    async fn background_compact_rejects_stale_history_and_changed_allowance() {
+        let mut context = Context::new();
+        context.add_message(text(Role::User, &"x".repeat(400)));
+        context.add_message(text(Role::User, "current"));
+        let allowance = 300;
+        let mut task = context.background_compact(allowance).unwrap();
+        let prepared = task.join_next().await.unwrap().unwrap();
+        assert_eq!(prepared.messages().unwrap().len(), 1);
+        assert_eq!(
+            context
+                .request_selection(1000, Some(prepared))
+                .messages()
+                .unwrap(),
+            context.messages()
+        );
+
+        let mut task = context.background_compact(allowance).unwrap();
+        let replacement = vec![text(Role::User, "new"), text(Role::User, "updated")];
+        context.replace_messages(replacement.clone());
+        let prepared = task.join_next().await.unwrap().unwrap();
+        assert_eq!(
+            context
+                .request_selection(allowance, Some(prepared))
+                .messages()
+                .unwrap(),
+            replacement
+        );
+        assert!(context.background_compact(1).is_none());
+        assert!(context.messages_for_request_budget(1).is_none());
     }
 }

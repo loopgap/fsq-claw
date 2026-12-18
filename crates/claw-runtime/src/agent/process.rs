@@ -39,7 +39,7 @@ use tracing::{debug, error, info, instrument, warn};
 
 use super::{Agent, await_provider};
 use crate::checkpoint::{AGENT_CHECKPOINT_VERSION, AgentCheckpoint, AgentCheckpointPhase};
-use crate::context::TokenEstimator;
+use crate::context::{ContextSelection, TokenEstimator};
 use crate::facade::ProviderWorkerTeardown;
 use crate::intelligence::{
     EccActionEvidence, EccActionOutcome, EccClosure, EccLoop, EccObservation, LearningCandidate,
@@ -54,6 +54,44 @@ pub(super) const TOOL_DEFINITION_PROTOCOL_OVERHEAD_TOKENS: usize = 32;
 struct RequestAssembly {
     request: Result<claw_api::ChatRequest, ClawError>,
     budget: ContextBudgetSnapshot,
+    selection: ContextSelection,
+}
+
+#[derive(Clone)]
+pub(super) struct RequestTools {
+    catalog: Arc<Vec<claw_api::ToolDefinition>>,
+    definitions: Arc<Vec<claw_api::ToolDefinition>>,
+    schema_tokens: usize,
+}
+
+pub(super) fn tool_schema_tokens(
+    definitions: &[claw_api::ToolDefinition],
+) -> Result<usize, ClawError> {
+    claw_api::budget::serialized_json_size(definitions, usize::MAX)
+        .map(|size| size.saturating_add(TOOL_DEFINITION_PROTOCOL_OVERHEAD_TOKENS))
+        .map_err(|error| ClawError::Agent(format!("Cannot size tool definitions: {error}")))
+}
+
+struct RequestInputs {
+    fixed: ModelContextBudget,
+    messages: Vec<Message>,
+    tools: Option<Arc<Vec<claw_api::ToolDefinition>>>,
+    input_parts: Option<Arc<Vec<ContentPart>>>,
+    media_tokens: usize,
+}
+
+impl RequestInputs {
+    fn allowance(&self) -> Option<usize> {
+        self.fixed
+            .input_budget_tokens?
+            .checked_sub(self.media_tokens)
+    }
+}
+
+pub(super) struct ProviderCheckpoint<'a> {
+    message: &'a str,
+    iteration: u32,
+    tool_calls_received: usize,
 }
 
 /// Fixed input and output reservations for one already-bound model projection.
@@ -571,8 +609,8 @@ impl Agent {
             let mut response = String::new();
             while let Some(content) = receive.recv().await {
                 let content = content?;
-                on_content(content.clone());
                 response.push_str(&content);
+                on_content(content);
             }
             let finish_reason = worker.await.map_err(|error| {
                 ClawError::Execution(format!("provider task failed: {error}"))
@@ -968,10 +1006,10 @@ impl Agent {
             budget_usage.record_compaction(&run_budget)?;
         }
 
-        // Token-aware eviction: drop oldest unpinned messages if over budget
-        let evicted = self.context.compress_to_fit();
-        if evicted > 0 {
-            debug!("Token budget: evicted {} messages to fit", evicted);
+        // New model turns select from the full history using the same net
+        // allowance as preview. Keep the existing recovery and tool boundaries.
+        if resumed || !pending_tool_calls.is_empty() {
+            self.context.compress_to_fit();
         }
 
         // Keep the durable tool path authoritative, but use the provider's
@@ -979,12 +1017,7 @@ impl Agent {
         // streaming: there is no model-selected action to interrupt or replay,
         // so every emitted token remains presentation-only until the completed
         // response is checkpointed below.
-        if self.skill_invocations.is_none()
-            && self.tool_call.is_none()
-            && self.config.stream
-            && self.cached_tool_defs.is_empty()
-            && pending_tool_calls.is_empty()
-        {
+        if self.streams_plain_text() && pending_tool_calls.is_empty() {
             budget_usage.consume_provider_call(&run_budget)?;
             let response = self
                 .stream_provider_text(
@@ -1040,17 +1073,17 @@ impl Agent {
                     ));
                 }
                 budget_usage.consume_provider_call(&run_budget)?;
-                // This snapshot is advisory: repeating a provider request is safe,
-                // while the tool-boundary snapshot below is mandatory.
-                if let Err(error) = self
-                    .save_agent_checkpoint(&trace_id, message, iteration, tool_calls_received, &[])
-                    .await
-                {
-                    warn!("Checkpoint save failed before provider call: {error}");
-                }
-
                 let request = self
-                    .build_provider_request(&trace_id, true, Some(&mut budget_usage))
+                    .build_provider_request(
+                        &trace_id,
+                        true,
+                        Some(&mut budget_usage),
+                        Some(ProviderCheckpoint {
+                            message,
+                            iteration,
+                            tool_calls_received,
+                        }),
+                    )
                     .await?;
                 let response = self
                     .managed_provider_chat(&trace_id, request, task_budget.clone())
@@ -1346,15 +1379,17 @@ impl Agent {
     where
         F: FnMut(StepEvent),
     {
-        if let Err(error) = self
-            .save_agent_checkpoint(trace_id, message, iteration, 0, &[])
-            .await
-        {
-            warn!("Checkpoint save failed before streaming provider call: {error}");
-        }
-
         let mut request = self
-            .build_provider_request(trace_id, false, Some(usage))
+            .build_provider_request(
+                trace_id,
+                false,
+                Some(usage),
+                Some(ProviderCheckpoint {
+                    message,
+                    iteration,
+                    tool_calls_received: 0,
+                }),
+            )
             .await?;
         request.stream = Some(true);
         let budget = self.task_budget.clone().ok_or_else(|| {
@@ -1484,16 +1519,68 @@ impl Agent {
         Ok((final_content, input.iteration))
     }
 
-    /// Inspect the full bound catalog before request-specific projection, without I/O.
+    fn streams_plain_text(&self) -> bool {
+        self.skill_invocations.is_none()
+            && self.tool_call.is_none()
+            && self.config.stream
+            && self.cached_tool_defs.is_empty()
+    }
+
+    /// Inspect fixed costs before request-specific projection. Plain text streams
+    /// send no tool field, including no empty array or protocol overhead.
     pub fn model_context_budget(&self) -> Result<ModelContextBudget, ClawError> {
-        self.fixed_model_input(Some(self.cached_tool_defs.as_slice()))
-            .map(|(budget, _messages)| budget)
+        let tools = (!self.streams_plain_text())
+            .then(|| self.project_request_tools(None))
+            .transpose()?;
+        Ok(self.fixed_model_input(tools.as_ref()).0)
+    }
+
+    fn project_request_tools(&self, names: Option<&[String]>) -> Result<RequestTools, ClawError> {
+        let catalog = &self.cached_tool_defs;
+        // Intersect afresh with the bound catalog. Only its ordered subset can
+        // be cached, regardless of duplicates or unknown names in the hint.
+        let visible = catalog.iter().filter(|definition| {
+            names.is_none_or(|names| names.contains(&definition.function.name))
+        });
+        let full_catalog = names.is_none_or(|names| {
+            names.len() >= catalog.len() && visible.clone().count() == catalog.len()
+        });
+        if full_catalog && let Some(schema) = self.validated_schema() {
+            return Ok(RequestTools {
+                catalog: Arc::clone(catalog),
+                definitions: Arc::clone(catalog),
+                schema_tokens: schema.tokens,
+            });
+        }
+        let mut cache = self.request_tools.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = &*cache
+            && Arc::ptr_eq(&previous.catalog, catalog)
+            && visible
+                .clone()
+                .map(|tool| &tool.function.name)
+                .eq(previous.definitions.iter().map(|tool| &tool.function.name))
+        {
+            return Ok(previous.clone());
+        }
+        let definitions = if full_catalog {
+            Arc::clone(catalog)
+        } else {
+            Arc::new(visible.cloned().collect())
+        };
+        let schema_tokens = tool_schema_tokens(&definitions)?;
+        let projection = RequestTools {
+            catalog: Arc::clone(catalog),
+            definitions,
+            schema_tokens,
+        };
+        *cache = Some(projection.clone());
+        Ok(projection)
     }
 
     fn fixed_model_input(
         &self,
-        tools: Option<&[claw_api::ToolDefinition]>,
-    ) -> Result<(ModelContextBudget, Vec<Message>), ClawError> {
+        tools: Option<&RequestTools>,
+    ) -> (ModelContextBudget, Vec<Message>) {
         let context_window = self.context.token_budget();
         let capabilities = ModelCapabilities::for_runtime(
             context_window,
@@ -1506,7 +1593,7 @@ impl Agent {
             capabilities,
             self.config.enable_reflection,
             self.config.enable_kgr,
-            tools.map_or(0, |definitions| definitions.len()),
+            tools.map_or(0, |tools| tools.definitions.len()),
         ) {
             messages.push(Message {
                 role: Role::System,
@@ -1517,16 +1604,7 @@ impl Agent {
             });
         }
         let system_tokens = TokenEstimator::estimate_messages(&messages);
-        let tool_schema_tokens = if let Some(definitions) = tools {
-            serde_json::to_vec(definitions)
-                .map_err(|error| {
-                    ClawError::Agent(format!("Cannot size tool definitions: {error}"))
-                })?
-                .len()
-                .saturating_add(TOOL_DEFINITION_PROTOCOL_OVERHEAD_TOKENS)
-        } else {
-            0
-        };
+        let tool_schema_tokens = tools.map_or(0, |tools| tools.schema_tokens);
         let headroom = (context_window / PROVIDER_HEADROOM_DIVISOR)
             .max(MIN_PROVIDER_HEADROOM_TOKENS)
             .min(context_window / 4);
@@ -1535,7 +1613,7 @@ impl Agent {
             .saturating_add(headroom)
             .saturating_add(system_tokens)
             .saturating_add(tool_schema_tokens);
-        Ok((
+        (
             ModelContextBudget {
                 context_window,
                 output_reserve,
@@ -1545,14 +1623,16 @@ impl Agent {
                 input_budget_tokens: context_window.checked_sub(reserved),
             },
             messages,
-        ))
+        )
     }
 
     /// Build a chat request from context
     #[instrument(skip(self))]
     #[cfg(test)]
     pub(super) fn build_request(&self) -> Result<claw_api::ChatRequest, ClawError> {
-        self.build_request_with_tools(true)
+        let assembly = self.assemble_request()?;
+        self.record_context_budget(assembly.budget)?;
+        assembly.request
     }
 
     pub(super) async fn build_provider_request(
@@ -1560,20 +1640,43 @@ impl Agent {
         trace_id: &str,
         include_tools: bool,
         usage: Option<&mut claw_api::RunBudgetUsage>,
+        checkpoint: Option<ProviderCheckpoint<'_>>,
     ) -> Result<claw_api::ChatRequest, ClawError> {
-        let assembly = self.assemble_request(include_tools)?;
+        let inputs = self.request_inputs(include_tools);
+        let mut checkpoint = checkpoint.filter(|_| self.checkpoint_manager.is_some());
+        let mut background = None;
+        // A bounded history can be checkpointed while selection runs. For a
+        // larger import, save only the selected history before dispatch.
+        if !self.context.exceeds_token_budget()
+            && let Some(checkpoint) = checkpoint.take()
+        {
+            background = inputs
+                .as_ref()
+                .ok()
+                .and_then(RequestInputs::allowance)
+                .and_then(|allowance| self.context.background_compact(allowance));
+            self.save_provider_checkpoint(trace_id, checkpoint).await;
+        }
+        let prepared = match background {
+            Some(mut task) => task.join_next().await.and_then(Result::ok),
+            None => None,
+        };
+        let assembly = self.assemble_inputs(inputs?, prepared);
         self.record_context_budget(assembly.budget)?;
         let request = assembly.request;
-        if let Ok(request) = &request
-            && assembly.budget.selected_tokens < self.context.estimated_tokens()
-        {
+        if request.is_ok() && assembly.budget.selected_tokens < self.context.estimated_tokens() {
             if let Some(budget) = &self.task_budget {
                 budget.charge_compaction().map_err(budget_error)?;
             }
             if let Some(usage) = usage {
                 usage.record_compaction(&self.config.run_budget)?;
             }
-            self.apply_request_projection(request, &assembly.budget);
+            self.context.apply_selection(assembly.selection);
+        }
+        if request.is_ok()
+            && let Some(checkpoint) = checkpoint
+        {
+            self.save_provider_checkpoint(trace_id, checkpoint).await;
         }
         // A refusal never reaches prepare_provider's original-owner budget write.
         if request.is_err() && (self.request_ledger.is_some() || self.durable_runtime_bound) {
@@ -1585,14 +1688,19 @@ impl Agent {
         request
     }
 
-    #[cfg(test)]
-    fn build_request_with_tools(
-        &self,
-        include_tools: bool,
-    ) -> Result<claw_api::ChatRequest, ClawError> {
-        let assembly = self.assemble_request(include_tools)?;
-        self.record_context_budget(assembly.budget)?;
-        assembly.request
+    async fn save_provider_checkpoint(&self, trace_id: &str, checkpoint: ProviderCheckpoint<'_>) {
+        if let Err(error) = self
+            .save_agent_checkpoint(
+                trace_id,
+                checkpoint.message,
+                checkpoint.iteration,
+                checkpoint.tool_calls_received,
+                &[],
+            )
+            .await
+        {
+            warn!("Checkpoint save failed before provider call: {error}");
+        }
     }
 
     fn record_context_budget(&self, snapshot: ContextBudgetSnapshot) -> Result<(), ClawError> {
@@ -1604,35 +1712,21 @@ impl Agent {
     }
 
     pub(crate) fn request_context_budget(&self) -> Result<ContextBudgetSnapshot, ClawError> {
-        self.assemble_request(true).map(|assembly| assembly.budget)
+        self.assemble_request().map(|assembly| assembly.budget)
     }
 
     pub(crate) fn compress_for_provider(&mut self) -> Result<ContextBudgetSnapshot, ClawError> {
-        let assembly = self.assemble_request(true)?;
-        let request = assembly.request?;
-        self.apply_request_projection(&request, &assembly.budget);
+        let assembly = self.assemble_request()?;
+        assembly.request?;
+        self.context.apply_selection(assembly.selection);
         Ok(assembly.budget)
     }
 
-    fn apply_request_projection(
-        &mut self,
-        request: &claw_api::ChatRequest,
-        budget: &ContextBudgetSnapshot,
-    ) -> bool {
-        let start = request.messages.len() - budget.selected_messages;
-        self.context
-            .replace_compressed_messages(request.messages[start..].to_vec())
+    fn assemble_request(&self) -> Result<RequestAssembly, ClawError> {
+        Ok(self.assemble_inputs(self.request_inputs(!self.streams_plain_text())?, None))
     }
 
-    fn assemble_request(&self, include_tools: bool) -> Result<RequestAssembly, ClawError> {
-        let model = self
-            .config
-            .model
-            .clone()
-            .unwrap_or_else(|| "default".to_string());
-        let temperature = self.config.temperature.or(Some(0.7));
-
-        let context_window = self.context.token_budget();
+    fn request_inputs(&self, include_tools: bool) -> Result<RequestInputs, ClawError> {
         let history = self.context.messages_arc();
         let latest_user_text = claw_api::latest_user_message_index(history.as_ref())
             .and_then(|index| history.get(index))
@@ -1663,23 +1757,39 @@ impl Agent {
         let media_tokens = input_parts
             .as_deref()
             .map_or(0, |parts| TokenEstimator::estimate_content_parts(parts));
-        let tools = include_tools.then(|| {
-            self.provider
-                .tool_names_for_request(history.as_ref(), input_parts.as_deref().map(Vec::as_slice))
-                .map_or_else(
-                    || Arc::clone(&self.cached_tool_defs),
-                    |names| {
-                        Arc::new(
-                            self.cached_tool_defs
-                                .iter()
-                                .filter(|definition| names.contains(&definition.function.name))
-                                .cloned()
-                                .collect(),
-                        )
-                    },
-                )
-        });
-        let (fixed, mut messages) = self.fixed_model_input(tools.as_deref().map(Vec::as_slice))?;
+        let tools = if include_tools {
+            let names = self.provider.tool_names_for_request(
+                history.as_ref(),
+                input_parts.as_deref().map(Vec::as_slice),
+            );
+            Some(self.project_request_tools(names.as_deref())?)
+        } else {
+            None
+        };
+        let (fixed, messages) = self.fixed_model_input(tools.as_ref());
+        Ok(RequestInputs {
+            fixed,
+            messages,
+            tools: tools.map(|tools| tools.definitions),
+            input_parts,
+            media_tokens,
+        })
+    }
+
+    fn assemble_inputs(
+        &self,
+        inputs: RequestInputs,
+        prepared: Option<ContextSelection>,
+    ) -> RequestAssembly {
+        let allowance = inputs.allowance();
+        let RequestInputs {
+            fixed,
+            mut messages,
+            tools,
+            input_parts,
+            media_tokens,
+        } = inputs;
+        let context_window = fixed.context_window;
         let system_tokens = fixed.system_tokens;
         let tool_tokens = fixed.tool_schema_tokens;
         let headroom = fixed.headroom;
@@ -1689,8 +1799,9 @@ impl Agent {
             .saturating_add(system_tokens)
             .saturating_add(tool_tokens)
             .saturating_add(media_tokens);
-        let protected =
-            claw_api::protected_message_indices(history.as_ref(), self.context.pinned_count());
+        let selection = self
+            .context
+            .request_selection(allowance.unwrap_or_default(), prepared);
         let mut accounting = ContextBudgetSnapshot {
             context_window,
             output_reserve: fixed.output_reserve,
@@ -1699,17 +1810,15 @@ impl Agent {
             tool_schema_tokens: tool_tokens,
             input_parts_tokens: media_tokens,
             conversation_tokens: self.context.estimated_tokens(),
-            conversation_messages: history.len(),
-            protected_tokens: protected.iter().fold(0usize, |tokens, &index| {
-                tokens.saturating_add(TokenEstimator::estimate_message(&history[index]))
-            }),
-            protected_messages: protected.len(),
+            conversation_messages: self.context.len(),
+            protected_tokens: selection.protected_tokens,
+            protected_messages: selection.protected_messages,
             selected_tokens: 0,
             selected_messages: 0,
             request_upper_bound: reserved,
             outcome: ContextBudgetOutcome::FixedInputExceedsWindow,
         };
-        let message_budget = context_window.checked_sub(reserved).ok_or_else(|| {
+        let message_budget = allowance.ok_or_else(|| {
             ClawError::Context(format!(
                 "Provider context budget exhausted before conversation messages: window={context_window}, output_reserve={}, headroom={headroom}, fixed_input={}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}, conversation_tokens={}, pinned_messages={}",
                 self.config.max_tokens,
@@ -1723,15 +1832,15 @@ impl Agent {
         let message_budget = match message_budget {
             Ok(tokens) => tokens,
             Err(error) => {
-                return Ok(RequestAssembly {
+                return RequestAssembly {
                     request: Err(error),
                     budget: accounting,
-                });
+                    selection,
+                };
             }
         };
-        let context_messages = self
-            .context
-            .messages_for_request_budget(message_budget)
+        let context_messages = selection
+            .messages()
             .ok_or_else(|| {
                 ClawError::Context(format!(
                     "Pinned context and latest message group exceed provider input budget of {message_budget} tokens: window={context_window}, output_reserve={}, headroom={headroom}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}, conversation_tokens={}, pinned_messages={}",
@@ -1746,13 +1855,14 @@ impl Agent {
                 accounting.outcome = ContextBudgetOutcome::ProtectedContextExceedsWindow;
                 accounting.request_upper_bound =
                     reserved.saturating_add(accounting.protected_tokens);
-                return Ok(RequestAssembly {
+                return RequestAssembly {
                     request: Err(error),
                     budget: accounting,
-                });
+                    selection,
+                };
             }
         };
-        accounting.selected_tokens = TokenEstimator::estimate_messages(&context_messages);
+        accounting.selected_tokens = selection.selected_tokens;
         accounting.selected_messages = context_messages.len();
         messages.extend(context_messages);
         let request_upper_bound = TokenEstimator::estimate_messages(&messages)
@@ -1767,20 +1877,25 @@ impl Agent {
             ContextBudgetOutcome::Fits
         };
         if request_upper_bound > context_window {
-            return Ok(RequestAssembly {
+            return RequestAssembly {
                 request: Err(ClawError::Context(format!(
                     "Provider request exceeds configured context window: upper_bound={request_upper_bound}, window={context_window}, output_reserve={}, headroom={headroom}, system_tokens={system_tokens}, tool_schema_tokens={tool_tokens}, input_parts_tokens={media_tokens}",
                     self.config.max_tokens,
                 ))),
                 budget: accounting,
-            });
+                selection,
+            };
         }
 
-        Ok(RequestAssembly {
+        RequestAssembly {
             request: Ok(claw_api::ChatRequest {
-                model,
+                model: self
+                    .config
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string()),
                 messages,
-                temperature,
+                temperature: self.config.temperature.or(Some(0.7)),
                 top_p: self.config.top_p,
                 frequency_penalty: self.config.frequency_penalty,
                 presence_penalty: self.config.presence_penalty,
@@ -1795,7 +1910,8 @@ impl Agent {
                 input_parts,
             }),
             budget: accounting,
-        })
+            selection,
+        }
     }
 
     /// Build a non-tool provider request under the same hard context window.
@@ -2276,15 +2392,21 @@ impl Agent {
             tool_call_id: None,
             tool_calls: None,
         });
-        self.context.compress_to_fit();
-        if let Err(error) = self
-            .save_agent_checkpoint(trace_id, message, 0, 0, &[])
-            .await
-        {
-            warn!("Checkpoint save failed before streaming provider call: {error}");
+        if resumed {
+            self.context.compress_to_fit();
         }
-
-        let mut request = self.build_provider_request(trace_id, false, None).await?;
+        let mut request = self
+            .build_provider_request(
+                trace_id,
+                false,
+                None,
+                Some(ProviderCheckpoint {
+                    message,
+                    iteration: 0,
+                    tool_calls_received: 0,
+                }),
+            )
+            .await?;
         request.stream = Some(true);
         let response = self
             .managed_provider_stream(trace_id, request, budget, &mut on_token)
@@ -3430,7 +3552,7 @@ mod managed_budget_tests {
             tool_calls: None,
         });
         let error = agent
-            .build_provider_request(&fixture.owner.trace_id, true, None)
+            .build_provider_request(&fixture.owner.trace_id, true, None, None)
             .await
             .unwrap_err();
         assert!(
@@ -3901,7 +4023,6 @@ mod managed_budget_tests {
                     ecc: None,
                 },
                 &recovery_work,
-                None,
             )
             .await
             .unwrap();

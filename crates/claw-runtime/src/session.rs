@@ -460,22 +460,6 @@ pub(crate) enum ManagedEventError {
     Incomplete(ClawError),
 }
 
-/// Owned guard of the per-run lifecycle gate. A managed event persistence
-/// task acquires it through [`LifecycleGateEnter`] after the caller's last
-/// cancellation window and holds it until the SQL transaction and its
-/// settlement hooks have finished.
-pub(crate) type LifecycleGateGuard = tokio::sync::OwnedMutexGuard<()>;
-
-/// Caller-provided pre-SQL callback of `persist_managed_runtime_event`. Each
-/// call yields one gate-guard future; it is awaited after the test
-/// fault-injection hook and before the runtime write gate, so an aborted
-/// persistence task can only be cancelled while it holds neither the gate nor
-/// a storage reservation.
-pub(crate) type LifecycleGateEnter = Box<
-    dyn FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = LifecycleGateGuard> + Send>>
-        + Send,
->;
-
 impl RequestClaimError {
     fn incomplete(error: ClawError) -> Self {
         let error = match error {
@@ -608,7 +592,7 @@ impl LifecycleWriteFaultHandle {
         }
     }
 
-    async fn before_sql(&self) -> Result<(), ClawError> {
+    pub(crate) async fn before_sql(&self) -> Result<(), ClawError> {
         let fault = self.state().script.pop_front();
         match fault {
             None => Ok(()),
@@ -959,23 +943,24 @@ async fn apply_session_schema_step(
     step: claw_memory::sqlite::ManagedSchemaStep,
 ) -> Result<(), ClawError> {
     use claw_memory::sqlite::{ManagedSchemaBegin, ManagedSchemaStep};
-    if let Some(managed) = managed {
-        if let ManagedSchemaStep::Statement(statement) = step {
-            return claw_memory::sqlite::execute_managed_schema_statement(
-                pool.clone(),
-                managed.vfs.clone(),
-                Arc::clone(&managed.limiter),
-                claw_api::storage_budget::WalDatabase::Memory,
-                managed.transaction_growth_bytes,
-                statement,
-            )
-            .await;
-        }
+    let ManagedSchemaStep::Statement(statement) = step else {
+        // Serialize the existence check and ALTER even for standalone openers.
         return apply_session_schema_transaction(
             pool,
-            Some(managed),
+            managed,
             ManagedSchemaBegin::Immediate,
             vec![step],
+        )
+        .await;
+    };
+    if let Some(managed) = managed {
+        return claw_memory::sqlite::execute_managed_schema_statement(
+            pool.clone(),
+            managed.vfs.clone(),
+            Arc::clone(&managed.limiter),
+            claw_api::storage_budget::WalDatabase::Memory,
+            managed.transaction_growth_bytes,
+            statement,
         )
         .await;
     }
@@ -1483,6 +1468,7 @@ impl SessionManager {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 messages TEXT NOT NULL DEFAULT '[]',
+                history_version BLOB,
                 pinned INTEGER NOT NULL DEFAULT 0,
                 tags TEXT NOT NULL DEFAULT '[]',
                 archived INTEGER NOT NULL DEFAULT 0,
@@ -1491,16 +1477,13 @@ impl SessionManager {
             ",
         )).await?;
 
-        for (column, statement) in [
+        let session_columns = [
             ("pinned", "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"),
             ("tags", "ALTER TABLE sessions ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'"),
             ("archived", "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"),
             ("agent_id", "ALTER TABLE sessions ADD COLUMN agent_id TEXT"),
-        ] {
-            apply_session_schema_step(&pool, managed, ManagedSchemaStep::AddColumnIfMissing {
-                table: "sessions", column, statement,
-            }).await?;
-        }
+            ("history_version", "ALTER TABLE sessions ADD COLUMN history_version BLOB"),
+        ];
 
         apply_session_schema_step(&pool, managed, ManagedSchemaStep::Statement(
             r"
@@ -1521,6 +1504,7 @@ impl SessionManager {
                 ack_required INTEGER NOT NULL DEFAULT 0,
                 recovery_action TEXT,
                 messages TEXT NOT NULL DEFAULT '[]',
+                history_version BLOB,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (namespace, thread_id, request_id)
@@ -1541,14 +1525,17 @@ impl SessionManager {
             ("graph_gc", "ALTER TABLE runtime_requests ADD COLUMN graph_gc TEXT"),
             ("budget_json", "ALTER TABLE runtime_requests ADD COLUMN budget_json TEXT"),
             ("dedupe_expires_at", "ALTER TABLE runtime_requests ADD COLUMN dedupe_expires_at INTEGER"),
+            ("history_version", "ALTER TABLE runtime_requests ADD COLUMN history_version BLOB"),
         ];
         apply_session_schema_transaction(
             &pool,
             managed,
             ManagedSchemaBegin::Immediate,
-            request_columns.into_iter().map(|(column, statement)| ManagedSchemaStep::AddColumnIfMissing {
+            session_columns.into_iter().map(|(column, statement)| ManagedSchemaStep::AddColumnIfMissing {
+                table: "sessions", column, statement,
+            }).chain(request_columns.into_iter().map(|(column, statement)| ManagedSchemaStep::AddColumnIfMissing {
                 table: "runtime_requests", column, statement,
-            }).collect(),
+            })).collect(),
         ).await?;
 
         apply_session_schema_step(&pool, managed, ManagedSchemaStep::Statement(
@@ -1816,6 +1803,33 @@ impl SessionManager {
         get_session_from_connection(&mut connection, id).await
     }
 
+    /// Load only the messages belonging to this claim. A concurrent replacement
+    /// must never become another request's initial context.
+    pub(crate) async fn claimed_history(
+        &self,
+        owner: &crate::GraphOwner,
+    ) -> Result<Option<Vec<Message>>, ClawError> {
+        let row: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT CASE WHEN r.history_version IS s.history_version THEN s.messages END
+             FROM runtime_requests r JOIN sessions s ON s.id = r.thread_id
+             WHERE r.namespace = ? AND r.thread_id = ? AND r.request_id = ? AND r.trace_id = ?
+               AND r.lifecycle_state IN ('accepted', 'running') AND r.recovery_action IS NULL",
+        )
+        .bind(&owner.namespace)
+        .bind(&owner.thread_id)
+        .bind(&owner.request_id)
+        .bind(&owner.trace_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| ClawError::Database(error.to_string()))?;
+        row.ok_or_else(|| ClawError::Execution("session or active request is unavailable".into()))?
+            .map(|json| {
+                serde_json::from_str(&json)
+                    .map_err(|error| ClawError::Serialization(error.to_string()))
+            })
+            .transpose()
+    }
+
     /// Save (replace) messages for a session
     ///
     /// # Errors
@@ -1823,6 +1837,25 @@ impl SessionManager {
     /// Returns `ClawError::NotFound` if the session does not exist,
     /// or `ClawError::Serialization`/`ClawError::Database` on failure.
     pub async fn save_messages(&self, id: &str, messages: &[Message]) -> Result<(), ClawError> {
+        self.replace_session_messages(id, messages, None).await
+    }
+
+    /// Complete a request on a store without managed WAL accounting.
+    pub(crate) async fn save_unmanaged_request_messages(
+        &self,
+        owner: &crate::GraphOwner,
+        messages: &[Message],
+    ) -> Result<(), ClawError> {
+        self.replace_session_messages(&owner.thread_id, messages, Some(owner))
+            .await
+    }
+
+    async fn replace_session_messages(
+        &self,
+        id: &str,
+        messages: &[Message],
+        owner: Option<&crate::GraphOwner>,
+    ) -> Result<(), ClawError> {
         let messages_json = serde_json::to_string(messages)
             .map_err(|error| ClawError::Serialization(error.to_string()))?;
         let reservation_payload = messages_json.len();
@@ -1832,6 +1865,11 @@ impl SessionManager {
             ));
         }
         if self.managed_wal_enabled() {
+            if owner.is_some() {
+                return Err(ClawError::Execution(
+                    "managed request writes require the original work reservation".to_string(),
+                ));
+            }
             return self
                 .management_write(
                     reservation_payload,
@@ -1859,7 +1897,7 @@ impl SessionManager {
                     .acquire()
                     .await
                     .map_err(|error| ClawError::Database(error.to_string()))?;
-                match write_session_messages(&mut connection, id, &messages_json, None, false)
+                match write_session_messages(&mut connection, id, &messages_json, owner, false)
                     .await
                     .map_err(MemoryWriteFailure::into_error)?
                 {
@@ -1954,7 +1992,7 @@ impl SessionManager {
                         connection,
                         managed,
                         sqlx::query(
-                            "UPDATE sessions SET messages = ?, updated_at = ? WHERE id = ? AND updated_at = ? AND agent_id IS ? AND messages = ? AND NOT EXISTS(SELECT 1 FROM runtime_requests WHERE thread_id = sessions.id AND (COALESCE(lifecycle_state, '') NOT IN ('completed', 'cancelled', 'failed') OR COALESCE(ack_required, 1) != 0 OR recovery_action IS NOT NULL)) AND NOT EXISTS(SELECT 1 FROM runtime_dependency_work WHERE thread_id = sessions.id AND (status IS NULL OR status != 'completed'))",
+                            "UPDATE sessions SET messages = ?, updated_at = ?, history_version = randomblob(16) WHERE id = ? AND updated_at = ? AND agent_id IS ? AND messages = ? AND NOT EXISTS(SELECT 1 FROM runtime_requests WHERE thread_id = sessions.id AND (COALESCE(lifecycle_state, '') NOT IN ('completed', 'cancelled', 'failed') OR COALESCE(ack_required, 1) != 0 OR recovery_action IS NOT NULL)) AND NOT EXISTS(SELECT 1 FROM runtime_dependency_work WHERE thread_id = sessions.id AND (status IS NULL OR status != 'completed'))",
                         )
                         .bind(replacement)
                         .bind(chrono::Utc::now().to_rfc3339())
@@ -2998,8 +3036,10 @@ impl SessionManager {
         // INSERT OR IGNORE closes the SELECT-then-INSERT race when two UI
         // retries arrive concurrently. Exactly one caller creates the row;
         // the other reads the durable row and follows the replay path.
+        // Capture the original message version under the same writer lock. A
+        // replay or a confirmation must never rebase a request onto a later edit.
         let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO runtime_requests (namespace, thread_id, request_id, user_message, input_parts, trace_id, snapshot_fingerprint, agent_id, tool_profile, run_id, state, lifecycle_state, last_sequence, ack_required, recovery_action, messages, created_at, updated_at, graph_gc, budget_json, dedupe_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accepted', 'accepted', 0, 0, NULL, '[]', ?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO runtime_requests (namespace, thread_id, request_id, user_message, input_parts, trace_id, snapshot_fingerprint, agent_id, tool_profile, run_id, state, lifecycle_state, last_sequence, ack_required, recovery_action, messages, created_at, updated_at, graph_gc, budget_json, dedupe_expires_at, history_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accepted', 'accepted', 0, 0, NULL, '[]', ?, ?, ?, ?, ?, (SELECT history_version FROM sessions WHERE id = ?))",
         )
         .bind(namespace)
         .bind(thread_id)
@@ -3016,6 +3056,7 @@ impl SessionManager {
         .bind(graph_gc)
         .bind(budget_json)
         .bind(dedupe_expires_at)
+        .bind(thread_id)
         .execute(&mut *transaction)
         .await
         .map_err(|e| ClawError::Database(e.to_string()))?;
@@ -3713,9 +3754,8 @@ impl SessionManager {
         namespace: &str,
         persistence: RuntimeEventPersistence<'_>,
         _work: &claw_api::budget::WorkReservation,
-        enter_sql: Option<&mut LifecycleGateEnter>,
     ) -> Result<(), ManagedEventError> {
-        self.persist_managed_runtime_event(namespace, persistence, enter_sql)
+        self.persist_managed_runtime_event(namespace, persistence)
             .await
     }
 
@@ -3724,7 +3764,6 @@ impl SessionManager {
         namespace: &str,
         persistence: RuntimeEventPersistence<'_>,
         _permit: &crate::budget::ActivePermit,
-        enter_sql: Option<&mut LifecycleGateEnter>,
     ) -> Result<(), ManagedEventError> {
         let context_recovery = persistence.event.state == RunLifecycleState::RecoveryRequired
             && matches!(
@@ -3749,7 +3788,7 @@ impl SessionManager {
                 "control work can only persist cancellation or recovery events".to_string(),
             )));
         }
-        self.persist_managed_runtime_event(namespace, persistence, enter_sql)
+        self.persist_managed_runtime_event(namespace, persistence)
             .await
     }
 
@@ -3757,23 +3796,8 @@ impl SessionManager {
         &self,
         namespace: &str,
         persistence: RuntimeEventPersistence<'_>,
-        enter_sql: Option<&mut LifecycleGateEnter>,
     ) -> Result<(), ManagedEventError> {
         use claw_memory::sqlite::{ManagedWalConnection, ManagedWalOutcome};
-
-        #[cfg(test)]
-        self.lifecycle_write_faults
-            .before_sql()
-            .await
-            .map_err(ManagedEventError::NotCommitted)?;
-        // Take the caller-provided lifecycle guard after the fault-injection
-        // window and before any accounting reservation: from here on the
-        // persistence task can no longer be cancelled, so an abort can never
-        // leak a storage reservation or orphan the write gate.
-        let _lifecycle_guard = match enter_sql {
-            Some(enter_sql) => Some(enter_sql().await),
-            None => None,
-        };
         let _write_gate = self.runtime_write_gate.lock().await;
         let event = persistence.event;
         let trace_id = event.trace_id.as_str();
@@ -4937,11 +4961,20 @@ async fn write_session_messages(
     let request_id = owner.map(|owner| owner.request_id.as_str());
     let trace_id = owner.map(|owner| owner.trace_id.as_str());
     let updated_at = chrono::Utc::now().to_rfc3339();
+    // A legacy session and its original requests both start with NULL. The
+    // first write (or recreation) gives the history a fresh, opaque identity.
     let result = management::management_statement!(
         connection,
         managed,
         sqlx::query(
-            "UPDATE sessions SET messages = ?, updated_at = ? WHERE id = ? AND (? IS NULL OR EXISTS(SELECT 1 FROM runtime_requests WHERE namespace = ? AND thread_id = ? AND request_id = ? AND trace_id = ? AND lifecycle_state IN ('accepted', 'running') AND recovery_action IS NULL))",
+            "UPDATE sessions SET messages = ?, updated_at = ?, history_version = randomblob(16)
+             WHERE id = ? AND (? IS NULL OR EXISTS(
+                 SELECT 1 FROM runtime_requests r
+                 WHERE r.namespace = ? AND r.thread_id = sessions.id AND r.thread_id = ?
+                   AND r.request_id = ? AND r.trace_id = ?
+                   AND r.lifecycle_state IN ('accepted', 'running') AND r.recovery_action IS NULL
+                   AND r.history_version IS sessions.history_version
+             ))",
         )
         .bind(messages)
         .bind(updated_at)
@@ -4954,14 +4987,46 @@ async fn write_session_messages(
         |error: sqlx::Error| ClawError::Database(error.to_string())
     );
     if result.rows_affected() == 0 {
-        let error = if owner.is_some() {
-            ClawError::Execution("request is no longer active for session messages".to_string())
-        } else {
-            ClawError::NotFound(id.to_string())
+        let Some(owner) = owner else {
+            return Ok(management::ManagementSuccess::Committed(Err(
+                ClawError::NotFound(id.to_string()),
+            )));
         };
-        return Ok(management::ManagementSuccess::Committed(Err(error)));
+        // Explicit commands publish their own durable result and ACK. A competing
+        // history write must neither replace the winning history nor turn an
+        // executed command into a failed action. Recheck the exact active owner.
+        let outcome = explicit_history_conflict(connection, owner).await;
+        return Ok(management::ManagementSuccess::Committed(outcome));
     }
     Ok(management::ManagementSuccess::Committed(Ok(())))
+}
+
+async fn explicit_history_conflict(
+    connection: &mut sqlx::SqliteConnection,
+    owner: &crate::GraphOwner,
+) -> Result<(), ClawError> {
+    let input: Option<String> = sqlx::query_scalar(
+        "SELECT r.input_parts FROM runtime_requests r JOIN sessions s ON s.id = r.thread_id
+         WHERE r.namespace = ? AND r.thread_id = ? AND r.request_id = ? AND r.trace_id = ?
+           AND r.lifecycle_state IN ('accepted', 'running') AND r.recovery_action IS NULL
+           AND r.history_version IS NOT s.history_version",
+    )
+    .bind(&owner.namespace)
+    .bind(&owner.thread_id)
+    .bind(&owner.request_id)
+    .bind(&owner.trace_id)
+    .fetch_optional(connection)
+    .await
+    .map_err(|error| ClawError::Database(error.to_string()))?;
+    if let Some(input) = input {
+        let (_, skills, call) = decode_request_input(&input)?;
+        if skills.is_some() || call.is_some() {
+            return Ok(());
+        }
+    }
+    Err(ClawError::Execution(
+        "session history changed or request is no longer active; reload the thread".to_string(),
+    ))
 }
 
 fn memory_storage_demands(
@@ -6328,6 +6393,128 @@ mod tests {
             .await
     }
 
+    async fn claim_history(manager: &SessionManager, request_id: &str) -> crate::GraphOwner {
+        let owner = crate::GraphOwner {
+            namespace: "runtime".to_string(),
+            thread_id: "history".to_string(),
+            request_id: request_id.to_string(),
+            trace_id: format!("trace-{request_id}"),
+        };
+        manager
+            .begin_request_with_agent(
+                RequestIdentity {
+                    namespace: &owner.namespace,
+                    thread_id: &owner.thread_id,
+                    request_id: &owner.request_id,
+                    trace_id: &owner.trace_id,
+                    snapshot_fingerprint: "snapshot",
+                },
+                "input",
+                "default-agent",
+                &format!("run-{request_id}"),
+            )
+            .await
+            .unwrap();
+        owner
+    }
+
+    #[tokio::test]
+    async fn stale_history_one_writer_wins_across_connections_and_replay() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        let first = SessionManager::open(&path).await.unwrap();
+        let second = SessionManager::open(&path).await.unwrap();
+        first.ensure_session("history", "original").await.unwrap();
+        let left = claim_history(&first, "left").await;
+        let right = claim_history(&second, "right").await;
+        first.update_name("history", "renamed").await.unwrap();
+        second.toggle_pin("history").await.unwrap();
+        first.add_tag("history", "keep").await.unwrap();
+        let a = [sample_message("first")];
+        let b = [sample_message("second")];
+        let (x, y) = tokio::join!(
+            first.save_unmanaged_request_messages(&left, &a),
+            second.save_unmanaged_request_messages(&right, &b),
+        );
+        let (winner, loser) = match (x, y) {
+            (Ok(()), Err(ClawError::Execution(_))) => (a, right),
+            (Err(ClawError::Execution(_)), Ok(())) => (b, left),
+            result => panic!("expected one writer and one conflict, got {result:?}"),
+        };
+        first.close().await;
+        second.close().await;
+        let reopened = SessionManager::open(&path).await.unwrap();
+        let replay = claim_history(&reopened, &loser.request_id).await;
+        assert!(matches!(
+            reopened.save_unmanaged_request_messages(&replay, &[]).await,
+            Err(ClawError::Execution(_))
+        ));
+        let saved = reopened.get("history").await.unwrap().unwrap();
+        assert_eq!(saved.messages, winner);
+        assert_eq!(saved.name, "renamed");
+        assert!(saved.pinned);
+        assert_eq!(saved.tags, ["keep"]);
+        reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn stale_history_legacy_rows_and_recreated_empty_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        let legacy = SessionManager::open(&path).await.unwrap();
+        legacy.ensure_session("history", "original").await.unwrap();
+        let active = claim_history(&legacy, "legacy").await;
+        for statement in [
+            "ALTER TABLE sessions DROP COLUMN history_version",
+            "ALTER TABLE runtime_requests DROP COLUMN history_version",
+            "ALTER TABLE agents DROP COLUMN tool_profile",
+            "ALTER TABLE ecc_cycles DROP COLUMN verdict",
+            "ALTER TABLE ecc_cycles DROP COLUMN verdict_source",
+            "ALTER TABLE ecc_cycles DROP COLUMN verdict_provenance",
+        ] {
+            sqlx::query(statement).execute(&legacy.pool).await.unwrap();
+        }
+        legacy.close().await;
+        let (manager, peer) =
+            tokio::join!(SessionManager::open(&path), SessionManager::open(&path));
+        let manager = manager.unwrap();
+        peer.unwrap().close().await;
+        let old = claim_history(&manager, "old").await;
+        assert_eq!(manager.claimed_history(&old).await.unwrap(), Some(vec![]));
+        manager
+            .save_unmanaged_request_messages(&active, &[sample_message("accepted")])
+            .await
+            .unwrap();
+        manager.save_messages("history", &[]).await.unwrap();
+        assert!(matches!(
+            manager.save_unmanaged_request_messages(&old, &[]).await,
+            Err(ClawError::Execution(_))
+        ));
+        let original = claim_history(&manager, "before-recreation").await;
+        manager.delete("history").await.unwrap();
+        manager
+            .ensure_session("history", "replacement")
+            .await
+            .unwrap();
+        assert_eq!(manager.claimed_history(&original).await.unwrap(), None);
+        assert!(matches!(
+            manager
+                .save_unmanaged_request_messages(&original, &[sample_message("stale")])
+                .await,
+            Err(ClawError::Execution(_))
+        ));
+        assert!(
+            manager
+                .get("history")
+                .await
+                .unwrap()
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        manager.close().await;
+    }
+
     #[tokio::test]
     async fn managed_messages_use_the_original_request_and_tail() {
         use claw_api::budget::BudgetPhase;
@@ -6456,7 +6643,6 @@ mod tests {
                         ecc: None,
                     },
                     &permit,
-                    None,
                 )
                 .await,
             Err(ManagedEventError::NotCommitted(ClawError::Config(_)))
@@ -6505,7 +6691,6 @@ mod tests {
                             ecc: None,
                         },
                         &permit,
-                        None,
                     )
                     .await,
                 Err(ManagedEventError::NotCommitted(ClawError::Config(_)))
@@ -6533,7 +6718,6 @@ mod tests {
                     ecc: None,
                 },
                 &permit,
-                None,
             )
             .await
             .unwrap();
@@ -6609,7 +6793,7 @@ mod tests {
                 .is_err()
         );
         manager
-            .persist_runtime_event_with_work("runtime", persistence(), &ordinary_work, None)
+            .persist_runtime_event_with_work("runtime", persistence(), &ordinary_work)
             .await
             .unwrap();
         assert_eq!(
@@ -6623,7 +6807,7 @@ mod tests {
         );
         assert!(matches!(
             manager
-                .persist_runtime_event_with_work("runtime", persistence(), &ordinary_work, None)
+                .persist_runtime_event_with_work("runtime", persistence(), &ordinary_work)
                 .await,
             Err(ManagedEventError::NotCommitted(ClawError::Execution(_)))
         ));
@@ -6666,7 +6850,6 @@ mod tests {
                     ecc: None,
                 },
                 &recovery_work,
-                None,
             )
             .await
             .unwrap();
@@ -6727,7 +6910,6 @@ mod tests {
                     ecc: None,
                 },
                 &recovery_work,
-                None,
             )
             .await
             .unwrap();

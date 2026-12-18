@@ -1507,28 +1507,23 @@ fn backup_handle_matches(file: &File, stamp: &BackupStamp) -> Result<bool, ClawE
         .map_err(|error| ClawError::Io(format!("inspect open backup: {error}")))?;
     let path = fs::symlink_metadata(&stamp.database)
         .map_err(|error| ClawError::Io(format!("inspect backup path: {error}")))?;
-    if !path.is_file()
-        || handle.len() != stamp.database_size
-        || path.len() != stamp.database_size
-        || handle.modified().ok() != stamp.database_modified
-        || path.modified().ok() != stamp.database_modified
-        || handle.created().ok() != stamp.database_created
-        || path.created().ok() != stamp.database_created
-    {
-        return Ok(false);
-    }
+    let matches = path.is_file()
+        && handle.len() == stamp.database_size
+        && path.len() == stamp.database_size
+        && handle.modified().ok() == stamp.database_modified
+        && path.modified().ok() == stamp.database_modified
+        && handle.created().ok() == stamp.database_created
+        && path.created().ok() == stamp.database_created;
     #[cfg(unix)]
-    {
+    let matches = {
         use std::os::unix::fs::MetadataExt;
-        if handle.dev() != stamp.database_device
-            || path.dev() != stamp.database_device
-            || handle.ino() != stamp.database_inode
-            || path.ino() != stamp.database_inode
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+        matches
+            && handle.dev() == stamp.database_device
+            && path.dev() == stamp.database_device
+            && handle.ino() == stamp.database_inode
+            && path.ino() == stamp.database_inode
+    };
+    Ok(matches)
 }
 
 struct SelectedPair {

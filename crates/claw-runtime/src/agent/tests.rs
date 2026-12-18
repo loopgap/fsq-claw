@@ -2918,6 +2918,9 @@ fn request_tool_catalog_uses_projected_costs_without_mutating_the_lease() {
     assert!(full_cost.ensure_model_input_capacity().is_err());
     let request = agent.build_request().unwrap();
     let projected = request.tools.as_ref().unwrap();
+    let repeated = agent.build_request().unwrap();
+    assert!(Arc::ptr_eq(projected, repeated.tools.as_ref().unwrap()));
+    assert_eq!(request.messages, repeated.messages);
     assert_eq!(projected.len(), 1);
     assert_eq!(projected[0].function.name, "test_tool");
     assert_eq!(request.max_tokens, Some(2048));
@@ -2959,6 +2962,126 @@ fn request_tool_catalog_uses_projected_costs_without_mutating_the_lease() {
     assert!(Arc::ptr_eq(&visible, &agent.visible_tool_names));
     assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     assert_eq!(budget.snapshot().usage.provider_calls, 0);
+}
+
+#[test]
+fn request_tool_schema_cache_expires_when_the_bound_catalog_changes() {
+    let mut agent = Agent::new(
+        Arc::new(MockProvider {}),
+        vec![Arc::new(MockTool {
+            name: "test_tool",
+            result: "unused".into(),
+        })],
+        AgentConfig::default(),
+    );
+    let first = agent.model_context_budget().unwrap();
+    let before = agent.build_request().unwrap().tools.unwrap();
+    Arc::make_mut(&mut agent.cached_tool_defs)[0]
+        .function
+        .description
+        .push_str(" updated");
+    let next = agent.model_context_budget().unwrap();
+    let after = agent.build_request().unwrap().tools.unwrap();
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert!(Arc::ptr_eq(&agent.cached_tool_defs, &after));
+    assert_eq!(
+        next.tool_schema_tokens,
+        first.tool_schema_tokens + " updated".len()
+    );
+}
+
+#[test]
+fn resolved_catalog_rechecks_hints_but_reuses_the_full_schema_budget() {
+    let provider = Arc::new(RequestCatalogProvider::default());
+    let tools: Vec<Arc<dyn Tool>> = ["test_tool", "another_tool"]
+        .into_iter()
+        .map(|name| {
+            Arc::new(MockTool {
+                name,
+                result: "unused".into(),
+            }) as Arc<dyn Tool>
+        })
+        .collect();
+    let agent = Agent::new(provider.clone(), tools, AgentConfig::default());
+    assert_eq!(agent.cached_tool_defs[0].function.name, "test_tool");
+    let mut agent = agent.with_tool_profile(AgentToolProfile::all()).unwrap();
+    let catalog = Arc::clone(&agent.cached_tool_defs);
+    assert_eq!(catalog[0].function.name, "another_tool");
+    let full = agent.model_context_budget().unwrap();
+    assert_eq!(
+        full.tool_schema_tokens,
+        serde_json::to_vec(catalog.as_ref()).unwrap().len()
+            + process::TOOL_DEFINITION_PROTOCOL_OVERHEAD_TOKENS
+    );
+    assert!(agent.request_tools.lock().unwrap().is_none());
+    for (text, projected) in [
+        ("microduck health", true),
+        ("ordinary goal", false),
+        ("microduck health", true),
+    ] {
+        agent.context.add_message(Message {
+            role: claw_api::Role::User,
+            content: text.into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+        let request = agent.build_request().unwrap();
+        let tools = request.tools.unwrap();
+        if projected {
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].function.name, "test_tool");
+        } else {
+            assert!(Arc::ptr_eq(&catalog, &tools));
+        }
+        assert_eq!(agent.model_context_budget().unwrap(), full);
+    }
+    assert_eq!(provider.projections.load(Ordering::SeqCst), 3);
+    Arc::make_mut(&mut agent.cached_tool_defs)[0]
+        .function
+        .description
+        .push_str(" changed");
+    assert_eq!(
+        agent.model_context_budget().unwrap().tool_schema_tokens,
+        full.tool_schema_tokens + " changed".len()
+    );
+    let resolved = agent.with_tool_profile(AgentToolProfile::all()).unwrap();
+    assert_eq!(resolved.model_context_budget().unwrap(), full);
+}
+
+#[test]
+fn replacing_the_kernel_or_runner_invalidates_validated_tool_profiles() {
+    let mut profile = AgentToolProfile::all();
+    profile.disabled_tools.insert("test_tool".into());
+    let make_agent = || {
+        Agent::new(
+            Arc::new(MockProvider {}),
+            vec![Arc::new(MockTool {
+                name: "test_tool",
+                result: "unused".into(),
+            })],
+            AgentConfig::default(),
+        )
+        .with_tool_profile(profile.clone())
+        .unwrap()
+    };
+    let replacement = ExecutionKernel::with_tools(vec![], PolicyGate::default());
+    assert!(matches!(
+        make_agent()
+            .with_kernel(replacement.clone())
+            .with_tool_profile(profile.clone()),
+        Err(ClawError::PermissionDenied(_))
+    ));
+    let graph = Arc::new(GraphRunner::new(
+        Arc::new(replacement),
+        Arc::new(MemoryCheckpointStore::default()),
+    ));
+    let replaced = make_agent().with_graph_runner(graph);
+    assert!(replaced.validated_schema().is_none());
+    assert!(matches!(
+        replaced.with_tool_profile(profile),
+        Err(ClawError::PermissionDenied(_))
+    ));
 }
 
 #[tokio::test]
@@ -4220,6 +4343,20 @@ fn agent_tool_profile_projects_skill_dependencies_from_the_original_catalog() {
             .description
             .contains("profiled_skill")
     );
+    agent.config.skill_guidance = claw_api::skill::SkillGuidance::Concise;
+    let concise = agent.with_tool_profile(AgentToolProfile::all()).unwrap();
+    let projected = concise.build_request().unwrap().tools.unwrap();
+    let skill = projected
+        .iter()
+        .find(|tool| tool.function.name == crate::skill_run::SKILL_RUN_TOOL)
+        .unwrap();
+    assert!(skill.function.description.contains("\"inputs\""));
+    assert!(!skill.function.description.contains("\"input_schema\""));
+    assert_eq!(
+        concise.model_context_budget().unwrap().tool_schema_tokens,
+        serde_json::to_vec(projected.as_ref()).unwrap().len()
+            + process::TOOL_DEFINITION_PROTOCOL_OVERHEAD_TOKENS
+    );
     assert_eq!(serde_json::to_vec(templates.as_ref()).unwrap(), original);
 }
 
@@ -4966,7 +5103,7 @@ async fn request_projection_preview_compression_and_send_share_one_assembly() {
         let projections = provider.projections.load(Ordering::SeqCst);
         let mut usage = claw_api::RunBudgetUsage::default();
         let request = agent
-            .build_provider_request("one-assembly", true, Some(&mut usage))
+            .build_provider_request("one-assembly", true, Some(&mut usage), None)
             .await
             .unwrap();
         assert_eq!(provider.projections.load(Ordering::SeqCst), projections + 1);
@@ -4986,7 +5123,7 @@ async fn request_projection_preview_compression_and_send_share_one_assembly() {
             "repeating an identical projection has no savings"
         );
         agent
-            .build_provider_request("same-assembly", true, Some(&mut usage))
+            .build_provider_request("same-assembly", true, Some(&mut usage), None)
             .await
             .unwrap();
         assert_eq!(
@@ -4996,4 +5133,267 @@ async fn request_projection_preview_compression_and_send_share_one_assembly() {
         );
         assert_eq!(usage.compactions, 1);
     }
+}
+
+#[tokio::test]
+async fn background_compact_matches_preview_on_durable_chat_and_text_streams() {
+    for (stream, embedded) in [(false, false), (true, false), (false, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("compact.db");
+        std::fs::File::create(&database).unwrap();
+        let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
+        let trace = "background-compact";
+        let message = "latest input";
+        let (budget, ledger, owner, _permit) = durable_request_fixture(&url, trace, message).await;
+        let checkpoint = Arc::new(CheckpointManager::new(&url).await.unwrap());
+        let provider = Arc::new(ResponseContractProvider {
+            response: Response {
+                content: Some("answer".into()),
+                tool_calls: None,
+                finish_reason: Some("stop".into()),
+                usage: None,
+            },
+            calls: AtomicUsize::new(0),
+        });
+        let config = if embedded {
+            AgentConfig::for_embedded()
+        } else {
+            AgentConfig {
+                max_context_tokens: 4096,
+                max_tokens: 2048,
+                enable_reflection: false,
+                enable_kgr: false,
+                stream,
+                ..AgentConfig::default()
+            }
+        };
+        let mut agent = Agent::new(provider.clone(), vec![], config)
+            .with_checkpoint(checkpoint.clone())
+            .with_task_budget(budget.clone())
+            .with_request_ledger(ledger.clone());
+        agent.set_graph_owner(owner);
+        let user = |text: &str| Message {
+            role: claw_api::Role::User,
+            content: text.into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        };
+        for text in ["first", "second", "recent"] {
+            agent.context.add_message(user(&text.repeat(140)));
+        }
+        let initial = agent.context.snapshot();
+        agent.context.add_message(user(message));
+        let expected = agent.request_context_budget().unwrap();
+        assert!(expected.selected_messages < expected.conversation_messages);
+        assert!(expected.selected_messages > expected.protected_messages);
+        assert_eq!(agent.compress_for_provider().unwrap(), expected);
+        let selected = agent.messages();
+        agent.context.restore(initial);
+        let response = agent.process_with_trace(trace, message).await;
+        assert_eq!(budget.snapshot().usage.compactions, 1);
+        assert_eq!(budget.agent_context_budget().unwrap(), Some(expected));
+        let stored = checkpoint.load(trace).await.unwrap().unwrap();
+        if embedded {
+            // This fixture provider lacks bounded I/O. The existing embedded
+            // gate must still reject it after selection but before dispatch.
+            assert!(
+                matches!(response, Err(ClawError::Provider(reason)) if reason.contains("content limits"))
+            );
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(stored.messages.len(), expected.conversation_messages);
+            assert_eq!(agent.messages(), selected);
+        } else {
+            assert_eq!(response.unwrap(), "answer");
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(stored.messages, agent.messages());
+            assert_eq!(&stored.messages[..stored.messages.len() - 1], selected);
+        }
+        ledger.close().await;
+    }
+}
+
+#[tokio::test]
+async fn background_compact_stream_preview_fits_at_exact_context_limit() {
+    let provider = Arc::new(ResponseContractProvider {
+        response: Response {
+            content: Some("answer".into()),
+            tool_calls: None,
+            finish_reason: Some("stop".into()),
+            usage: None,
+        },
+        calls: AtomicUsize::new(0),
+    });
+    let budget = claw_api::TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+    let mut agent = Agent::new(
+        provider.clone(),
+        vec![],
+        AgentConfig {
+            max_context_tokens: 4096,
+            max_tokens: 2048,
+            stream: true,
+            ..AgentConfig::default()
+        },
+    )
+    .with_task_budget(budget.clone());
+    // 2048 output + 256 headroom + 16 framing + 1776 text bytes = 4096.
+    let message = "x".repeat(1776);
+    agent.context.add_message(Message {
+        role: claw_api::Role::User,
+        content: message.as_str().into(),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+    });
+    let preview = agent.request_context_budget().unwrap();
+    assert_eq!(preview.tool_schema_tokens, 0);
+    assert_eq!(preview.request_upper_bound, preview.context_window);
+    assert_eq!(
+        agent.model_context_budget().unwrap().input_budget_tokens,
+        Some(1792)
+    );
+    assert_eq!(agent.compress_for_provider().unwrap(), preview);
+    agent.clear();
+    assert_eq!(
+        agent
+            .process_with_trace("stream-budget", &message)
+            .await
+            .unwrap(),
+        "answer"
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(budget.agent_context_budget().unwrap(), Some(preview));
+    assert_eq!(budget.snapshot().usage.compactions, 0);
+}
+
+async fn check_oversized_history(stream: bool) {
+    let provider = Arc::new(ResponseContractProvider {
+        response: Response {
+            content: Some("answer".into()),
+            tool_calls: None,
+            finish_reason: Some("stop".into()),
+            usage: None,
+        },
+        calls: AtomicUsize::new(0),
+    });
+    let trace = "oversized-history";
+    let latest = "latest";
+    let root = tempfile::tempdir().unwrap();
+    let database = root.path().join("history.db");
+    std::fs::File::create(&database).unwrap();
+    let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
+    let (budget, ledger, owner, _permit) = durable_request_fixture(&url, trace, latest).await;
+    let checkpoint = Arc::new(CheckpointManager::new(&url).await.unwrap());
+    let mut agent = Agent::new(
+        provider.clone(),
+        vec![],
+        AgentConfig {
+            max_context_tokens: 4096,
+            max_tokens: 2048,
+            stream,
+            ..AgentConfig::default()
+        },
+    )
+    .with_task_budget(budget.clone())
+    .with_checkpoint(checkpoint.clone())
+    .with_request_ledger(ledger.clone());
+    agent.set_graph_owner(owner);
+    let message = |role, text: String| Message {
+        role,
+        content: text.into(),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+    };
+    let earlier = message(claw_api::Role::User, "x".repeat(100));
+    let user = message(claw_api::Role::User, latest.to_string());
+    agent.replace_messages(vec![
+        earlier.clone(),
+        message(claw_api::Role::Assistant, "y".repeat(4100)),
+    ]);
+    let history = agent.context.snapshot();
+    agent.context.add_message(user.clone());
+    let preview = agent.request_context_budget().unwrap();
+    assert_eq!(
+        (preview.conversation_tokens, preview.selected_tokens),
+        (4254, 138)
+    );
+    assert_eq!(agent.compress_for_provider().unwrap(), preview);
+    let selected = vec![earlier, user];
+    assert_eq!(agent.messages(), selected);
+    agent.context.restore(history);
+    assert_eq!(
+        agent.process_with_trace(trace, latest).await.unwrap(),
+        "answer"
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    let actual = budget.agent_context_budget().unwrap().unwrap();
+    assert_eq!(actual.selected_tokens, preview.selected_tokens);
+    assert_eq!(actual, preview);
+    assert_eq!(budget.snapshot().usage.compactions, 1);
+    let stored = checkpoint.load(trace).await.unwrap().unwrap();
+    assert_eq!(stored.messages, agent.messages());
+    assert_eq!(&stored.messages[..stored.messages.len() - 1], selected);
+    assert!(stored.estimated_tokens <= actual.context_window);
+    ledger.close().await;
+}
+
+#[tokio::test]
+async fn oversized_history_chat_selection_matches_preview() {
+    check_oversized_history(false).await;
+}
+
+#[tokio::test]
+async fn oversized_history_stream_selection_matches_preview() {
+    check_oversized_history(true).await;
+}
+
+#[tokio::test]
+async fn oversized_history_direct_stream_checkpoints_selected_messages_before_dispatch() {
+    let checkpoint = Arc::new(CheckpointManager::new("sqlite::memory:").await.unwrap());
+    let budget = claw_api::TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+    let provider = Arc::new(NeverCalledProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let mut agent = Agent::new(
+        provider.clone(),
+        vec![],
+        AgentConfig {
+            max_context_tokens: 4096,
+            max_tokens: 2048,
+            stream: true,
+            embedded: true,
+            ..AgentConfig::default()
+        },
+    )
+    .with_checkpoint(checkpoint.clone())
+    .with_task_budget(budget.clone());
+    for text in ["earlier".to_string(), "x".repeat(4096)] {
+        agent.context.add_message(Message {
+            role: claw_api::Role::User,
+            content: text.into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+    }
+    // Embedded preflight rejects this provider after the BeforeProvider write.
+    let result = agent
+        .stream_text_with_trace("direct-stream", "latest", |_| {})
+        .await;
+    assert!(
+        matches!(result, Err(ClawError::Provider(reason)) if reason.contains("content limits"))
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    let saved = checkpoint.load("direct-stream").await.unwrap().unwrap();
+    assert_eq!(saved.phase, crate::AgentCheckpointPhase::BeforeProvider);
+    assert_eq!(saved.messages, agent.messages());
+    assert_eq!(saved.messages.len(), 2);
+    assert_eq!(saved.messages[0].content, "earlier".into());
+    assert_eq!(saved.messages[1].content, "latest".into());
+    let accounting = budget.agent_context_budget().unwrap().unwrap();
+    assert_eq!(accounting.conversation_messages, 3);
+    assert_eq!(saved.estimated_tokens, accounting.selected_tokens);
+    assert!(saved.estimated_tokens <= accounting.context_window);
+    assert_eq!(budget.snapshot().usage.compactions, 1);
 }

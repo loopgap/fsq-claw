@@ -188,10 +188,10 @@ impl ToastManager {
         self.toasts.retain(|t| !t.is_animation_done());
 
         // 限制最大可见数量
-        if self.toasts.len() > self.max_visible {
-            let excess = self.toasts.len() - self.max_visible;
-            for i in 0..excess {
-                self.toasts[i].start_closing();
+        let excess = self.toasts.len().saturating_sub(self.max_visible);
+        for toast in &mut self.toasts[..excess] {
+            if !toast.is_closing {
+                toast.start_closing();
             }
         }
     }
@@ -408,6 +408,20 @@ mod tests {
         }
         // 应该限制在最大可见数量
         assert!(manager.toasts.len() <= manager.max_visible);
+    }
+
+    #[test]
+    fn excess_toast_keeps_closing_across_short_frames() {
+        let mut manager = ToastManager::new();
+        for i in 0..=manager.max_visible {
+            manager.info(i.to_string());
+        }
+        manager.tick(100);
+        manager.cleanup();
+        assert_eq!(manager.toasts[0].animation_progress, 0.5);
+        manager.tick(100);
+        assert_eq!(manager.toasts.len(), manager.max_visible);
+        assert_eq!(manager.toasts[0].message, "1");
     }
 
     #[test]

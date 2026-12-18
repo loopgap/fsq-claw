@@ -188,7 +188,7 @@ impl SessionManager {
                 let now = chrono::Utc::now().to_rfc3339();
                 let messages_json = serde_json::to_string(&Vec::<Message>::new())
                     .map_err(|error| ClawError::Serialization(error.to_string()))?;
-                management_statement!(connection, managed, sqlx::query("INSERT INTO sessions (id, name, created_at, updated_at, messages, pinned, tags, archived, agent_id) VALUES (?, ?, ?, ?, ?, 0, '[]', 0, NULL)")
+                management_statement!(connection, managed, sqlx::query("INSERT INTO sessions (id, name, created_at, updated_at, messages, pinned, tags, archived, agent_id, history_version) VALUES (?, ?, ?, ?, ?, 0, '[]', 0, NULL, randomblob(16))")
                     .bind(&id).bind(&name).bind(&now).bind(&now).bind(&messages_json), database_error);
                 Ok(ManagementSuccess::Committed(Ok(Session {
                     id, name, created_at: now.clone(), updated_at: now,
@@ -212,7 +212,7 @@ impl SessionManager {
                     return Ok(ManagementSuccess::Unwritten(Ok(existing)));
                 }
                 let now = chrono::Utc::now().to_rfc3339();
-                management_statement!(connection, managed, sqlx::query("INSERT OR IGNORE INTO sessions (id, name, created_at, updated_at, messages, pinned, tags, archived, agent_id) VALUES (?, ?, ?, ?, '[]', 0, '[]', 0, NULL)")
+                management_statement!(connection, managed, sqlx::query("INSERT OR IGNORE INTO sessions (id, name, created_at, updated_at, messages, pinned, tags, archived, agent_id, history_version) VALUES (?, ?, ?, ?, '[]', 0, '[]', 0, NULL, randomblob(16))")
                     .bind(&id).bind(&name).bind(&now).bind(&now), database_error);
                 let value = get_session_from_connection(connection, &id).await
                     .and_then(|value| value.ok_or_else(|| ClawError::NotFound(id)));

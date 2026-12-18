@@ -1196,6 +1196,67 @@ async fn pending_ack_does_not_hold_single_execution_slot_or_repeat_tool() {
 }
 
 #[tokio::test]
+async fn explicit_tool_keeps_its_result_and_ack_after_a_concurrent_history_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let provider = Arc::new(NoProvider::default());
+    let release = Arc::new(Semaphore::new(0));
+    let tool = Arc::new(ProbeTool {
+        hold: Some(release.clone()),
+        ..ProbeTool::new()
+    });
+    let (services, facade) = open(&config, vec![tool.clone()], provider.clone()).await;
+    let request = request(&facade, &services, "history-conflict").await;
+    let original = call(TOOL, "actual");
+    let accepted = facade
+        .start_tool(request.clone(), original.clone())
+        .await
+        .unwrap();
+    let entered = tokio::time::timeout(SETTLE, tool.entered.notified()).await;
+    let edit = [claw_api::Message {
+        role: claw_api::Role::User,
+        content: "independent revision".into(),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let saved = facade
+        .save_session_messages(&request.thread_id, &edit)
+        .await;
+    release.add_permits(1);
+    entered.unwrap();
+    saved.unwrap();
+    let snapshot = wait_state(
+        &facade,
+        &accepted.run_id,
+        RunLifecycleState::CompletedPendingAck,
+    )
+    .await;
+    assert!(
+        snapshot
+            .messages
+            .iter()
+            .any(|message| message.tool_call_id.as_ref() == Some(&original.id))
+    );
+    facade.acknowledge(&accepted.run_id).await.unwrap();
+    let replay = facade.start_tool(request.clone(), original).await.unwrap();
+    assert!(replay.replay);
+    assert_eq!(replay.run_id, accepted.run_id);
+    assert_eq!(
+        facade
+            .get_session(&request.thread_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .messages,
+        edit
+    );
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    facade.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn explicit_tool_uses_zero_provider_calls_and_original_owner() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path());

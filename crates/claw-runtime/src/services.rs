@@ -786,10 +786,8 @@ impl RuntimeServices {
         let registry = registry.with_audit_logger(audit);
         let admission = Arc::new(
             crate::budget::AdmissionBudget::new(
-                config
-                    .agent
-                    .max_concurrent_runs
-                    .max(1)
+                profile
+                    .max_concurrent_runs(config.agent.max_concurrent_runs)
                     .min(config.runtime.resources.active_tasks),
                 config.runtime.resources.waiting_tasks,
             )

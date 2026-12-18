@@ -186,7 +186,8 @@ pub struct ProviderConfig {
     pub base_url: Option<String>,
     pub model: String,
     pub enabled: bool,
-    /// API format: "openai" (default, OpenAI-compatible), "anthropic", "google"
+    /// API format: "openai" (Chat Completions, default), "openai-responses",
+    /// or "anthropic". Google has no provider factory route yet.
     #[serde(default = "default_api_format")]
     pub api_format: String,
     /// Optional display name override
@@ -224,7 +225,8 @@ pub struct CustomProviderConfig {
     pub api_key: Option<String>,
     /// Default model name
     pub model: String,
-    /// API format: "openai" (default), "anthropic", "google"
+    /// API format: "openai" (Chat Completions, default), "openai-responses",
+    /// or "anthropic". Google has no provider factory route yet.
     #[serde(default = "default_api_format")]
     pub api_format: String,
     /// Whether this provider is enabled

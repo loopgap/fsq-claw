@@ -324,18 +324,25 @@ fn configured_provider(
 ) -> claw_api::Result<std::sync::Arc<dyn claw_api::Provider>> {
     use claw_api::ClawError;
     validate_provider_options(api_format, &config.agent)?;
-    match api_format.trim().to_ascii_lowercase().as_str() {
-        "openai" => {
+    let normalized_api_format = api_format.trim().to_ascii_lowercase();
+    match normalized_api_format.as_str() {
+        "openai" | "openai-responses" => {
             #[cfg(feature = "openai")]
             {
-                wrap_provider(
-                    std::sync::Arc::new(OpenAIProvider::try_with_base_url_and_timeout(
+                let provider = if normalized_api_format == "openai-responses" {
+                    OpenAIProvider::try_with_responses_base_url_and_timeout(
                         _api_key,
                         _base_url,
                         provider_timeout(config),
-                    )?),
-                    config,
-                )
+                    )?
+                } else {
+                    OpenAIProvider::try_with_base_url_and_timeout(
+                        _api_key,
+                        _base_url,
+                        provider_timeout(config),
+                    )?
+                };
+                wrap_provider(std::sync::Arc::new(provider), config)
             }
             #[cfg(not(feature = "openai"))]
             return Err(ClawError::Config(
@@ -475,6 +482,15 @@ fn validate_provider_options(
     {
         return Err(claw_api::ClawError::Config(
             "Anthropic provider supports stop_sequences only; non-default top_p and penalties are unsupported".into(),
+        ));
+    }
+    if format == "openai-responses"
+        && (agent.frequency_penalty != 0.0
+            || agent.presence_penalty != 0.0
+            || !agent.stop_sequences.is_empty())
+    {
+        return Err(claw_api::ClawError::Config(
+            "OpenAI Responses API supports temperature and top_p; frequency_penalty, presence_penalty, and stop_sequences are unsupported".into(),
         ));
     }
     if format == "ollama" && (agent.frequency_penalty != 0.0 || agent.presence_penalty != 0.0) {
@@ -720,6 +736,63 @@ mod tests {
         config.providers.custom.push(custom_provider("openai"));
         let provider = provider_from_config("custom-model", &config).unwrap();
         assert_eq!(provider.name(), "openai");
+    }
+
+    #[cfg(feature = "openai")]
+    #[test]
+    fn custom_provider_routes_openai_responses_format_without_network() {
+        let mut config = Config::default();
+        config
+            .providers
+            .custom
+            .push(custom_provider(" OpenAI-Responses "));
+        let provider = provider_from_config("custom-model", &config).unwrap();
+        assert_eq!(provider.name(), "openai");
+
+        config.agent.frequency_penalty = 0.1;
+        let result = provider_from_config("custom-model", &config);
+        assert!(
+            matches!(result, Err(ClawError::Config(message)) if message.contains("OpenAI Responses API"))
+        );
+    }
+
+    #[cfg(feature = "openai")]
+    #[tokio::test]
+    async fn custom_provider_responses_format_uses_native_http_route() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "ok"}]
+                }]
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let mut config = Config::default();
+        config.agent.max_retries = 0;
+        let mut custom = custom_provider(" OpenAI-Responses ");
+        custom.base_url = format!("{}/v1", mock_server.uri());
+        config.providers.custom.push(custom);
+        let provider = provider_from_config("custom-model", &config).unwrap();
+        let mut request = provider_error_test_request();
+        request.model = "custom-model".into();
+
+        let response = provider.chat(&request).await.unwrap();
+        assert_eq!(response.content.as_deref(), Some("ok"));
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.path(), "/v1/responses");
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["model"], "custom-model");
+        assert_eq!(body["stream"], false);
+        mock_server.verify().await;
     }
 
     #[test]

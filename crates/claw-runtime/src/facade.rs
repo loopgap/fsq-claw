@@ -50,6 +50,10 @@ const TOKEN_BATCH_INTERVAL_MS: u64 = 16;
 const MAX_INFLIGHT_ACTIONS: usize = 64;
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
+async fn wait_for_confirmation_projection(received: oneshot::Receiver<()>) -> bool {
+    received.await.is_ok()
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct RunAccepted {
     pub thread_id: String,
@@ -1940,6 +1944,28 @@ impl RuntimeFacade {
             .await
     }
 
+    /// Clear desktop history only if it is idle and still matches the loaded session.
+    ///
+    /// # Errors
+    /// Returns an error if the session is missing, busy, changed, or cannot be stored.
+    pub async fn clear_session_history(&self, session_id: &str) -> Result<(), ClawError> {
+        let session = self
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| ClawError::NotFound(session_id.to_string()))?;
+        if !self
+            .services
+            .session_manager()
+            .save_messages_if_unchanged(&session, &[])
+            .await?
+        {
+            return Err(ClawError::Execution(
+                "session changed or has pending work; reload before clearing history".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn toggle_session_pin(&self, session_id: &str) -> Result<bool, ClawError> {
         self.services.session_manager().toggle_pin(session_id).await
     }
@@ -2935,16 +2961,16 @@ impl RuntimeFacade {
                 dedupe_expires_at: record.dedupe_expires_at.map(|time| time.to_rfc3339()),
             });
         }
-        let session = self
-            .services
-            .session_manager()
-            .get(&request.thread_id)
+        // Reject malformed history before consuming this request's identity.
+        let session_agent_id = self
+            .get_session(&request.thread_id)
             .await?
-            .ok_or_else(|| ClawError::NotFound(request.thread_id.clone()))?;
+            .ok_or_else(|| ClawError::NotFound(request.thread_id.clone()))?
+            .agent_id;
         let agent_id = request
             .agent_id
             .clone()
-            .or(session.agent_id.clone())
+            .or(session_agent_id)
             .unwrap_or_else(|| "default-agent".to_string());
         self.ensure_agent_active_unlocked(&agent_id).await?;
         let trace_id = uuid::Uuid::new_v4().to_string();
@@ -3067,8 +3093,6 @@ impl RuntimeFacade {
             )?;
             crate::skill_run::validate_plan_visibility(&plan, &agent.visible_tool_names)?;
         }
-        agent.replace_messages(session.messages);
-
         let permit = Arc::new(self.start_admitted_work(waiting, &budget).await?);
         let lifetime: Arc<dyn Send + Sync> = permit.clone();
         budget
@@ -6537,7 +6561,7 @@ impl RuntimeFacade {
         }
         // An in-flight managed persistence task is only cancellable before it
         // enters SQL: once it holds the lifecycle gate it clears this slot
-        // (see `persist_managed_runtime_event`), so this abort can never land
+        // (see `persist_runtime_event`), so this abort can never land
         // between the storage reservation and the WAL receipt.
         if let Ok(inflight) = control.inflight_persist.lock()
             && let Some(handle) = inflight.as_ref()
@@ -6935,18 +6959,7 @@ impl RuntimeFacade {
                     // never held across the fault-injection hook and an abort
                     // of the in-flight task can only release queue guards and
                     // budget work instead of orphaning the gate.
-                    let gate_control = Arc::clone(&control);
                     let (registered_tx, registered_rx) = tokio::sync::oneshot::channel::<()>();
-                    let enter_sql: crate::session::LifecycleGateEnter = Box::new(move || {
-                        let gate_control = Arc::clone(&gate_control);
-                        Box::pin(async move {
-                            let guard = Arc::clone(&gate_control.lifecycle_gate).lock_owned().await;
-                            if let Ok(mut inflight) = gate_control.inflight_persist.lock() {
-                                *inflight = None;
-                            }
-                            guard
-                        })
-                    });
                     let (persist_death_sender, persist_death_receiver) =
                         tokio::sync::oneshot::channel::<()>();
                     let task = tokio::spawn(async move {
@@ -6959,11 +6972,10 @@ impl RuntimeFacade {
                         let _persist_death = persist_death_sender;
                         let _pending = owned_pending;
                         let result = std::panic::AssertUnwindSafe(
-                            owned_facade.persist_runtime_event(
+                            owned_facade.persist_runtime_event_with_retry(
                                 &owned_control,
                                 &owned_prepared,
                                 persist_permit.as_ref(),
-                                Some(enter_sql),
                             ),
                         )
                         .catch_unwind()
@@ -7000,7 +7012,7 @@ impl RuntimeFacade {
                     }
                 } else {
                     facade
-                        .persist_runtime_event(&control, &prepared, None, None)
+                        .persist_runtime_event_with_retry(&control, &prepared, None)
                         .await
                 };
                 if let Err(failure) = persisted {
@@ -7486,102 +7498,14 @@ impl RuntimeFacade {
         })
     }
 
-    async fn persist_runtime_event(
+    async fn persist_runtime_event_with_retry(
         &self,
-        control: &Arc<RunControl>,
+        control: &RunControl,
         prepared: &PreparedRuntimeEvent,
         work: Option<&EventPermit>,
-        mut enter_sql: Option<crate::session::LifecycleGateEnter>,
     ) -> Result<(), crate::session::ManagedEventError> {
-        // Resolve the two externally owned fields against the live projection.
-        // The agent worker writes `messages` straight into the snapshot when its
-        // provider call returns, so any list read while the event was being
-        // prepared is already outdated by the time the durable write runs; the
-        // only correct base for an append is the current list. Both the durable
-        // columns and the in-memory snapshot are then written from this one
-        // resolved value, so they cannot disagree.
-        let (messages, pending_action) = {
-            let snapshot = control.snapshot.lock().await;
-            let mut messages = snapshot.messages.clone();
-            if let MessagesWrite::Append(message) = &prepared.messages
-                && messages
-                    .last()
-                    .is_none_or(|existing| existing.content != message.content)
-            {
-                messages.push(message.clone());
-            }
-            let pending_action = match &prepared.pending_action {
-                PendingActionWrite::Keep => snapshot.pending_action.clone(),
-                PendingActionWrite::Set(action) => Some(action.clone()),
-                PendingActionWrite::Clear => None,
-            };
-            (messages, pending_action)
-        };
         for attempt in 0..EVENT_PERSIST_RETRIES {
-            let persistence = crate::RuntimeEventPersistence {
-                event: &prepared.runtime_event,
-                messages: &messages,
-                recovery_action: pending_action.as_ref(),
-                ack_required: prepared.ack_required,
-                ecc: prepared.ecc.as_ref(),
-            };
-            let result = if control.session.managed_wal_enabled() {
-                let work = work.ok_or_else(|| {
-                    crate::session::ManagedEventError::NotCommitted(ClawError::Execution(
-                        "managed runtime event has no original work reservation".to_string(),
-                    ))
-                })?;
-                match work {
-                    EventPermit::Request(work) => {
-                        control
-                            .session
-                            .persist_runtime_event_with_work(
-                                RUNTIME_NAMESPACE,
-                                persistence,
-                                work,
-                                enter_sql.as_mut(),
-                            )
-                            .await
-                    }
-                    EventPermit::Control(permit) => {
-                        control
-                            .session
-                            .persist_runtime_event_with_control(
-                                RUNTIME_NAMESPACE,
-                                persistence,
-                                permit,
-                                enter_sql.as_mut(),
-                            )
-                            .await
-                    }
-                }
-            } else {
-                control
-                    .session
-                    .persist_runtime_event(RUNTIME_NAMESPACE, persistence)
-                    .await
-                    .map_err(crate::session::ManagedEventError::NotCommitted)
-            };
-            match result {
-                Ok(()) => {
-                    let mut snapshot = control.snapshot.lock().await;
-                    snapshot.sequence = prepared.runtime_event.sequence;
-                    snapshot.state = prepared.runtime_event.state;
-                    snapshot.updated_at = Some(chrono::Utc::now().to_rfc3339());
-                    snapshot.messages = messages;
-                    snapshot.pending_action = pending_action;
-                    snapshot.ack_required = prepared.ack_required;
-                    snapshot.recovery_required = prepared.recovery_required;
-                    snapshot.error = prepared.error.clone();
-                    snapshot.ecc = prepared.snapshot_ecc.clone();
-                    control
-                        .sequence
-                        .store(prepared.runtime_event.sequence, Ordering::Release);
-                    return Ok(());
-                }
-                Err(crate::session::ManagedEventError::Incomplete(error)) => {
-                    return Err(crate::session::ManagedEventError::Incomplete(error));
-                }
+            match self.persist_runtime_event(control, prepared, work).await {
                 Err(crate::session::ManagedEventError::NotCommitted(error))
                     if claw_memory::sqlite::is_managed_wal_settlement_pending(&error) =>
                 {
@@ -7599,12 +7523,102 @@ impl RuntimeFacade {
                         "retrying runtime event persistence"
                     );
                 }
-                Err(error) => return Err(error),
+                result => return result,
             }
         }
         Err(crate::session::ManagedEventError::NotCommitted(
             ClawError::Execution("runtime event persistence retry budget exhausted".to_string()),
         ))
+    }
+
+    async fn persist_runtime_event(
+        &self,
+        control: &RunControl,
+        prepared: &PreparedRuntimeEvent,
+        work: Option<&EventPermit>,
+    ) -> Result<(), crate::session::ManagedEventError> {
+        let managed = control.session.managed_wal_enabled();
+        #[cfg(test)]
+        if managed {
+            control
+                .session
+                .test_lifecycle_write_faults()
+                .before_sql()
+                .await
+                .map_err(crate::session::ManagedEventError::NotCommitted)?;
+        }
+        // The agent publishes its conversation under the same gate. Resolve
+        // the live fields only after the last cancellable wait, and keep the
+        // guard through WAL settlement and publication on every attempt.
+        let _gate = control.lifecycle_gate.lock().await;
+        if managed && let Ok(mut inflight) = control.inflight_persist.lock() {
+            *inflight = None;
+        }
+        let (messages, pending_action) = {
+            let snapshot = control.snapshot.lock().await;
+            let mut messages = snapshot.messages.clone();
+            if let MessagesWrite::Append(message) = &prepared.messages
+                && messages
+                    .last()
+                    .is_none_or(|existing| existing.content != message.content)
+            {
+                messages.push(message.clone());
+            }
+            let pending_action = match &prepared.pending_action {
+                PendingActionWrite::Keep => snapshot.pending_action.clone(),
+                PendingActionWrite::Set(action) => Some(action.clone()),
+                PendingActionWrite::Clear => None,
+            };
+            (messages, pending_action)
+        };
+        let persistence = crate::RuntimeEventPersistence {
+            event: &prepared.runtime_event,
+            messages: &messages,
+            recovery_action: pending_action.as_ref(),
+            ack_required: prepared.ack_required,
+            ecc: prepared.ecc.as_ref(),
+        };
+        if managed {
+            let work = work.ok_or_else(|| {
+                crate::session::ManagedEventError::NotCommitted(ClawError::Execution(
+                    "managed runtime event has no original work reservation".to_string(),
+                ))
+            })?;
+            match work {
+                EventPermit::Request(work) => {
+                    control
+                        .session
+                        .persist_runtime_event_with_work(RUNTIME_NAMESPACE, persistence, work)
+                        .await
+                }
+                EventPermit::Control(permit) => {
+                    control
+                        .session
+                        .persist_runtime_event_with_control(RUNTIME_NAMESPACE, persistence, permit)
+                        .await
+                }
+            }
+        } else {
+            control
+                .session
+                .persist_runtime_event(RUNTIME_NAMESPACE, persistence)
+                .await
+                .map_err(crate::session::ManagedEventError::NotCommitted)
+        }?;
+        let mut snapshot = control.snapshot.lock().await;
+        snapshot.sequence = prepared.runtime_event.sequence;
+        snapshot.state = prepared.runtime_event.state;
+        snapshot.updated_at = Some(chrono::Utc::now().to_rfc3339());
+        snapshot.messages = messages;
+        snapshot.pending_action = pending_action;
+        snapshot.ack_required = prepared.ack_required;
+        snapshot.recovery_required = prepared.recovery_required;
+        snapshot.error = prepared.error.clone();
+        snapshot.ecc = prepared.snapshot_ecc.clone();
+        control
+            .sequence
+            .store(prepared.runtime_event.sequence, Ordering::Release);
+        Ok(())
     }
 
     async fn enter_event_recovery(
@@ -7886,11 +7900,31 @@ impl RuntimeFacade {
                     return;
                 }
             }
-            let (result, messages) = {
+            let owner = crate::GraphOwner {
+                namespace: RUNTIME_NAMESPACE.to_string(),
+                thread_id: control.request.thread_id.clone(),
+                request_id: control.request.request_id.clone(),
+                trace_id: control.trace_id.clone(),
+            };
+            let (result, messages, confirmation_projection) = {
+                let mut confirmation_projection = None;
                 let mut agent = control.agent.lock().await;
                 let result = async {
                     if let Some(run_id) = confirmation_run_id.as_deref() {
                         agent.resolve_tool_confirmation(run_id, true).await?;
+                    } else {
+                        // Compression can commit while admission waits. Only the
+                        // history captured by the durable claim belongs to this run.
+                        let history = control.session.claimed_history(&owner).await?;
+                        if agent.tool_call.is_some() || agent.skill_invocations.is_some() {
+                            // An explicit command needs only its own frozen input.
+                            agent.replace_messages(history.unwrap_or_default());
+                        } else {
+                            let messages = history.ok_or_else(|| ClawError::Execution(
+                                "session history changed before chat started; reload the thread".into(),
+                            ))?;
+                            agent.context.replace_messages(messages);
+                        }
                     }
                     agent
                         .process_with_trace_and_events_with_ecc_and_input(
@@ -7974,7 +8008,24 @@ impl RuntimeFacade {
                                     | StepEvent::Error { .. } => None,
                                 };
                                 if let Some(pending) = pending {
-                                    let _ = control.send_event(pending);
+                                    if confirmation_run_id.is_some()
+                                        && matches!(
+                                            &pending.kind,
+                                            RuntimeEventKind::ToolCompleted { .. }
+                                        )
+                                    {
+                                        // Skill leaves complete through their parent call.
+                                        // The ordered queue's last completion receipt also
+                                        // covers every earlier tool result in this continuation.
+                                        let (completed, received) = oneshot::channel();
+                                        let _ = control.send_event_with_completion(
+                                            pending,
+                                            Some(completed),
+                                        );
+                                        confirmation_projection = Some(received);
+                                    } else {
+                                        let _ = control.send_event(pending);
+                                    }
                                 }
                             },
                             |closure, candidate_reference| {
@@ -7998,8 +8049,43 @@ impl RuntimeFacade {
                 }
                 .await;
                 let messages = agent.messages();
-                (result, messages)
+                (result, messages, confirmation_projection)
             };
+            if confirmation_run_id.is_some() && result.is_ok() && confirmation_projection.is_none()
+            {
+                control
+                    .agent_compensation_failed
+                    .store(true, Ordering::Release);
+                let mut phase = facade.phase.write().await;
+                if *phase == LifecyclePhase::Running {
+                    *phase = LifecyclePhase::Quiescing;
+                }
+                drop(phase);
+                tracing::error!(
+                    run_id = %control.run_id,
+                    "confirmed tool completed without a durable projection receipt"
+                );
+                active_run.complete();
+                return;
+            }
+            if let Some(received) = confirmation_projection
+                && !wait_for_confirmation_projection(received).await
+            {
+                control
+                    .agent_compensation_failed
+                    .store(true, Ordering::Release);
+                let mut phase = facade.phase.write().await;
+                if *phase == LifecyclePhase::Running {
+                    *phase = LifecyclePhase::Quiescing;
+                }
+                drop(phase);
+                tracing::error!(
+                    run_id = %control.run_id,
+                    "confirmed tool result projection did not settle"
+                );
+                active_run.complete();
+                return;
+            }
             if let Err(ClawError::RecoveryRequired {
                 run_id,
                 action_id,
@@ -8129,12 +8215,6 @@ impl RuntimeFacade {
                                 return;
                             }
                         };
-                        let owner = crate::GraphOwner {
-                            namespace: RUNTIME_NAMESPACE.to_string(),
-                            thread_id: control.request.thread_id.clone(),
-                            request_id: control.request.request_id.clone(),
-                            trace_id: control.trace_id.clone(),
-                        };
                         let owned_facade = Arc::clone(&facade);
                         let owned_control = Arc::clone(&control);
                         let pending = PendingEventGuard::new(
@@ -8229,10 +8309,9 @@ impl RuntimeFacade {
                         active_run.complete();
                         return;
                     }
-                    if let Err(error) = facade
-                        .services
-                        .session_manager()
-                        .save_messages(&control.request.thread_id, &messages)
+                    if let Err(error) = control
+                        .session
+                        .save_unmanaged_request_messages(&owner, &messages)
                         .await
                     {
                         if control.send_event(PendingEvent {
@@ -9364,6 +9443,462 @@ mod configured_model_tests {
         assert_eq!(before.updated_at, after.updated_at);
     }
 
+    fn history_message(
+        role: claw_api::Role,
+        content: impl Into<claw_api::MessageContent>,
+    ) -> Message {
+        Message {
+            role,
+            content: content.into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }
+    }
+
+    async fn finish_history_run(
+        facade: &Arc<RuntimeFacade>,
+        control: Arc<RunControl>,
+        release: &Notify,
+    ) -> (Vec<Message>, claw_api::budget::ContextBudgetSnapshot) {
+        release.notify_one();
+        timeout(
+            Duration::from_secs(10),
+            facade.wait_event_worker_completion(&control),
+        )
+        .await
+        .unwrap();
+        let diagnostics = facade.run_diagnostics(&control.run_id, None).await.unwrap();
+        let saved = facade.get_session("fault-thread").await.unwrap().unwrap();
+        facade.acknowledge(&control.run_id).await.unwrap();
+        drop(control);
+        facade.shutdown().await.unwrap();
+        (saved.messages, diagnostics.agent_context_budget.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stale_history_event_waiting_for_sql_keeps_the_completed_conversation() {
+        let (facade, services, _directory, control, release, _) =
+            test_facade_with_parked_agent().await;
+        let faults = services.session_manager().test_lifecycle_write_faults();
+        faults
+            .arm(&[crate::session::LifecycleWriteFault::BlockBeforeSql])
+            .unwrap();
+        assert!(control.send_event(PendingEvent {
+            state: RunLifecycleState::Running,
+            kind: RuntimeEventKind::ToolCompleted {
+                action_id: "earlier".into(),
+                tool_name: "probe".into(),
+                output: "done".into(),
+                is_error: false,
+            },
+            ecc: None,
+            action_id: Some("earlier".into()),
+        }));
+        timeout(Duration::from_secs(10), faults.wait_until_blocked())
+            .await
+            .unwrap();
+        release.notify_one();
+        let finished = timeout(Duration::from_secs(10), async {
+            while !control.agent_done_flag.load(Ordering::Acquire) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        faults.release();
+        finished.unwrap();
+        wait_for_pending_events(&facade, &control).await;
+        let expected = facade
+            .get_session(&control.request.thread_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot = facade.get_run_snapshot(&control.run_id).await.unwrap();
+        let record = durable_record(&services, &control.run_id);
+        facade.acknowledge(&control.run_id).await.unwrap();
+        drop(control);
+        facade.shutdown().await.unwrap();
+        assert!(
+            expected
+                .messages
+                .iter()
+                .any(|message| message.role == claw_api::Role::User)
+        );
+        assert_eq!(record.messages, expected.messages);
+        assert_eq!(snapshot.messages, expected.messages);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn confirmed_tool_history_waits_for_its_durable_projection() {
+        use claw_api::budget::BudgetPhase;
+
+        let (facade, services, _directory, control, chat_release, _) =
+            test_facade_with_parked_agent().await;
+        let session = services.session_manager();
+        let before_completion = control.snapshot.lock().await.sequence;
+        let (earlier_completed, earlier_received) = oneshot::channel();
+        drop(earlier_received);
+        assert!(control.send_event_with_completion(
+            PendingEvent {
+                state: RunLifecycleState::Running,
+                kind: RuntimeEventKind::ToolCompleted {
+                    action_id: "earlier-call".into(),
+                    tool_name: "probe".into(),
+                    output: "earlier action committed".into(),
+                    is_error: false,
+                },
+                ecc: None,
+                action_id: Some("earlier-call".into()),
+            },
+            Some(earlier_completed),
+        ));
+        wait_for_pending_events(&facade, &control).await;
+        let earlier_events = session
+            .runtime_events_since(
+                RUNTIME_NAMESPACE,
+                &control.request.thread_id,
+                &control.request.request_id,
+                before_completion,
+            )
+            .await
+            .unwrap();
+        assert_eq!(earlier_events.len(), 1);
+        assert!(matches!(
+            &earlier_events[0].kind,
+            RuntimeEventKind::ToolCompleted {
+                action_id,
+                is_error: false,
+                ..
+            } if action_id == "earlier-call"
+        ));
+        let current = session
+            .get_request_by_run(RUNTIME_NAMESPACE, &control.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let action = claw_api::ActionSummary {
+            run_id: format!("agent:{}:tool:confirmed-call", control.trace_id),
+            action_id: String::new(),
+            tool_name: "probe".into(),
+            reason: "operator confirmed the action".into(),
+        };
+        let waiting = session
+            .test_permitted_lifecycle(crate::session::RequestLifecycleUpdate {
+                namespace: RUNTIME_NAMESPACE,
+                thread_id: &control.request.thread_id,
+                request_id: &control.request.request_id,
+                lifecycle_state: RunLifecycleState::WaitingConfirmation,
+                sequence: current.last_sequence + 1,
+                messages: &current.messages,
+                ack_required: false,
+                recovery_action: Some(&action),
+            })
+            .await
+            .unwrap();
+        {
+            let mut snapshot = control.snapshot.lock().await;
+            snapshot.state = RunLifecycleState::WaitingConfirmation;
+            snapshot.pending_action = Some(action);
+            snapshot.sequence = waiting.last_sequence;
+            control
+                .sequence
+                .store(waiting.last_sequence, Ordering::Release);
+        }
+
+        let owner = crate::GraphOwner {
+            namespace: RUNTIME_NAMESPACE.into(),
+            thread_id: control.request.thread_id.clone(),
+            request_id: control.request.request_id.clone(),
+            trace_id: control.trace_id.clone(),
+        };
+        let messages = vec![
+            history_message(claw_api::Role::User, "confirmed request"),
+            history_message(claw_api::Role::Assistant, "confirmed response"),
+        ];
+        let premature_work = control
+            .task_budget
+            .as_ref()
+            .unwrap()
+            .try_begin_work(BudgetPhase::Recovery)
+            .unwrap();
+        assert!(matches!(
+            session
+                .save_messages_for_request(&owner, &messages, &premature_work)
+                .await,
+            Err(crate::session::ManagedEventError::NotCommitted(
+                ClawError::Execution(_)
+            ))
+        ));
+        drop(premature_work);
+
+        let faults = session.test_lifecycle_write_faults();
+        faults
+            .arm(&[crate::session::LifecycleWriteFault::BlockBeforeSql])
+            .unwrap();
+        let (completed, received) = oneshot::channel();
+        assert!(control.send_event_with_completion(
+            PendingEvent {
+                state: RunLifecycleState::Running,
+                kind: RuntimeEventKind::ToolCompleted {
+                    action_id: "confirmed-call".into(),
+                    tool_name: "probe".into(),
+                    output: "action committed".into(),
+                    is_error: false,
+                },
+                ecc: None,
+                action_id: Some("confirmed-call".into()),
+            },
+            Some(completed),
+        ));
+        timeout(Duration::from_secs(10), faults.wait_until_blocked())
+            .await
+            .unwrap();
+
+        let work = control
+            .task_budget
+            .as_ref()
+            .unwrap()
+            .try_begin_work(BudgetPhase::Recovery)
+            .unwrap();
+        let save_control = Arc::clone(&control);
+        let save_session = Arc::clone(session);
+        let save_owner = owner.clone();
+        let save_messages = messages.clone();
+        let mut save = tokio::spawn(async move {
+            if !wait_for_confirmation_projection(received).await {
+                return Err("confirmation event did not settle".to_string());
+            }
+            let _lifecycle_gate = Arc::clone(&save_control.lifecycle_gate).lock_owned().await;
+            save_session
+                .save_messages_for_request(&save_owner, &save_messages, &work)
+                .await
+                .map_err(|error| match error {
+                    crate::session::ManagedEventError::NotCommitted(error)
+                    | crate::session::ManagedEventError::Incomplete(error) => error.to_string(),
+                })
+        });
+        assert!(
+            timeout(WORKER_STOP_TIMEOUT + Duration::from_millis(100), &mut save)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            session
+                .get(&control.request.thread_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .messages,
+            current.messages
+        );
+        faults.release();
+        save.await.unwrap().unwrap();
+        assert_eq!(
+            session
+                .get(&control.request.thread_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .messages,
+            messages
+        );
+
+        release_test_provider(&control, &chat_release, true).await;
+        wait_for_pending_events(&facade, &control).await;
+        drop(control);
+        facade.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_history_before_worker_start_never_reaches_the_provider() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let (facade, _services, _directory) = test_facade_with_provider_count(
+            None,
+            Some(Arc::clone(&release)),
+            Some(Arc::clone(&calls)),
+        )
+        .await;
+        let hook = Arc::new(ControlRegistrationHook {
+            reached: Notify::new(),
+            release: Notify::new(),
+        });
+        *facade.registration_hook.lock().unwrap() = Some(Arc::clone(&hook));
+        let starting = Arc::clone(&facade);
+        let worker = tokio::spawn(async move { start_never_run(&starting).await });
+        timeout(Duration::from_secs(10), hook.reached.notified())
+            .await
+            .unwrap();
+        let edited = [history_message(claw_api::Role::User, "private new history")];
+        facade
+            .save_session_messages("fault-thread", &edited)
+            .await
+            .unwrap();
+        *facade.registration_hook.lock().unwrap() = None;
+        hook.release.notify_one();
+        release.notify_one();
+        let run = worker.await.unwrap();
+        let state = timeout(Duration::from_secs(10), async {
+            loop {
+                let snapshot = facade.get_run_snapshot(&run.run_id).await.unwrap();
+                if snapshot.state.is_terminal() || snapshot.ack_required {
+                    return snapshot.state;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved = facade.get_session("fault-thread").await.unwrap().unwrap();
+        facade.shutdown().await.unwrap();
+        assert_eq!(state, RunLifecycleState::Failed);
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        assert_eq!(saved.messages, edited);
+    }
+
+    #[tokio::test]
+    async fn stale_history_completion_preserves_an_independent_edit_and_does_not_replay() {
+        let (facade, _services, _directory, control, release, calls) =
+            test_facade_with_parked_agent().await;
+        assert!(matches!(
+            facade
+                .clear_session_history(&control.request.thread_id)
+                .await,
+            Err(ClawError::Execution(_))
+        ));
+        let edited = [history_message(claw_api::Role::User, "independent edit")];
+        facade
+            .save_session_messages(&control.request.thread_id, &edited)
+            .await
+            .unwrap();
+        release.notify_one();
+        timeout(
+            Duration::from_secs(10),
+            facade.wait_event_worker_completion(&control),
+        )
+        .await
+        .unwrap();
+        let saved = facade
+            .get_session(&control.request.thread_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot = facade.get_run_snapshot(&control.run_id).await.unwrap();
+        let replay = facade.start(control.request.clone()).await.unwrap();
+        assert_eq!(replay.run_id, control.run_id);
+        facade
+            .clear_session_history(&control.request.thread_id)
+            .await
+            .unwrap();
+        let cleared = facade
+            .get_session(&control.request.thread_id)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(control);
+        facade.shutdown().await.unwrap();
+        assert!(cleared.messages.is_empty());
+        assert_eq!(saved.messages, edited);
+        assert_eq!(snapshot.state, RunLifecycleState::Failed);
+        assert!(!snapshot.ack_required);
+        assert!(replay.replay);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn queued_request_uses_history_compressed_before_its_claim() {
+        use claw_api::Role;
+
+        let release = Arc::new(Notify::new());
+        let (facade, _services, _directory) =
+            test_facade_with_chat_notification(None, Some(Arc::clone(&release))).await;
+        let allowance = facade
+            .current_snapshot()
+            .default_model_context()
+            .input_budget_tokens
+            .unwrap();
+        // Manual compression protects the latest user. After another user turn,
+        // a stale history would select the smaller, previously discarded turn.
+        let history = [
+            history_message(Role::User, "a".repeat(allowance / 7)),
+            history_message(Role::Assistant, "b".repeat(allowance / 7)),
+            history_message(Role::User, "c".repeat(allowance * 4 / 5)),
+            history_message(Role::Assistant, "latest reply"),
+        ];
+        facade
+            .save_session_messages("fault-thread", &history)
+            .await
+            .unwrap();
+
+        let slots: Vec<_> = (0..facade.run_capacity().0)
+            .map(|_| facade.enter_run().unwrap())
+            .collect();
+        let starting = Arc::clone(&facade);
+        let worker = tokio::spawn(async move { started_control(&starting).await });
+        timeout(Duration::from_secs(10), async {
+            while facade.controller.active_lease_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the waiting request must have read the session and bound its lease");
+        assert_eq!(facade.resource_snapshot().waiting, 1);
+        let compressed = facade
+            .compress_session_to_fit("fault-thread")
+            .await
+            .unwrap();
+        assert_eq!(compressed.entries_removed, 2);
+        assert!(compressed.messages == history[2..]);
+        drop(slots);
+
+        let control = timeout(Duration::from_secs(10), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        let (saved, budget) = finish_history_run(&facade, control, &release).await;
+        assert!(
+            saved.starts_with(&compressed.messages),
+            "completion replaced the manually compressed history with stale messages"
+        );
+        assert_eq!(saved.len(), compressed.messages.len() + 2);
+        assert_eq!(budget.conversation_messages, compressed.messages.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn fresh_chat_keeps_small_messages_when_history_exceeds_the_window() {
+        use claw_api::Role;
+
+        let release = Arc::new(Notify::new());
+        let (facade, _services, _directory) =
+            test_facade_with_chat_notification(None, Some(Arc::clone(&release))).await;
+        let window = facade
+            .current_snapshot()
+            .default_model_context()
+            .context_window;
+        let history = [
+            history_message(Role::User, "small earlier turn"),
+            history_message(Role::Assistant, "x".repeat(window)),
+            history_message(Role::User, "latest question"),
+            history_message(Role::Assistant, "latest reply"),
+        ];
+        facade
+            .save_session_messages("fault-thread", &history)
+            .await
+            .unwrap();
+        let (_, preview) = facade
+            .session_context_preview("fault-thread")
+            .await
+            .unwrap();
+        assert_eq!(preview.selected_messages, 3);
+        let control = started_control(&facade).await;
+        let (saved, budget) = finish_history_run(&facade, control, &release).await;
+        assert_eq!(saved.first(), Some(&history[0]));
+        assert_eq!(&saved[1..3], &history[2..]);
+        assert_eq!(budget.conversation_messages, history.len() + 1);
+        assert_eq!(budget.selected_messages, preview.selected_messages + 1);
+        assert!(budget.request_upper_bound <= window);
+    }
+
     #[tokio::test]
     async fn admission_projection_keeps_the_three_real_gates_separate() {
         let (facade, _services, _temp) = test_facade().await;
@@ -9771,7 +10306,6 @@ mod configured_model_tests {
                     ecc: None,
                 },
                 &event_work,
-                None,
             )
             .await
             .unwrap();
@@ -10775,7 +11309,7 @@ mod configured_model_tests {
             // observed. The 700 ms cadence keeps each occupation short
             // relative to the retry window, so the bounded retry can win the
             // slot back between sweeps.
-            let loader_stop = Arc::new(AtomicBool::new(false));
+            let loader_stop = Arc::new(tokio::sync::Notify::new());
             let loader_busy = Arc::new(AtomicU64::new(0));
             let loader_attempts = Arc::new(AtomicU64::new(0));
             let loader_failures = Arc::new(AtomicU64::new(0));
@@ -10786,7 +11320,7 @@ mod configured_model_tests {
                 let attempts = Arc::clone(&loader_attempts);
                 let failures = Arc::clone(&loader_failures);
                 tokio::spawn(async move {
-                    while !stop.load(Ordering::Acquire) {
+                    loop {
                         attempts.fetch_add(1, Ordering::AcqRel);
                         match services.maintenance_once().await {
                             Ok(report) => {
@@ -10798,7 +11332,10 @@ mod configured_model_tests {
                                 failures.fetch_add(1, Ordering::AcqRel);
                             }
                         }
-                        tokio::time::sleep(Duration::from_millis(700)).await;
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_millis(700)) => {}
+                            () = stop.notified() => break,
+                        }
                     }
                 })
             };
@@ -10909,7 +11446,7 @@ mod configured_model_tests {
                 }
             }
 
-            loader_stop.store(true, Ordering::Release);
+            loader_stop.notify_one();
             loader.await.expect("maintenance loader should stop");
             let status = facade.maintenance_status();
             loader_attempts_total += loader_attempts.load(Ordering::Acquire);
@@ -13256,7 +13793,7 @@ mod configured_model_tests {
             .expect("the run budget should admit an ordinary event")
             .expect("managed mode supplies an event permit");
         facade
-            .persist_runtime_event(&control, &prepared, Some(&work), None)
+            .persist_runtime_event(&control, &prepared, Some(&work))
             .await
             .expect("the cycle should persist");
         drop(work);
@@ -13745,7 +14282,7 @@ mod configured_model_tests {
             .expect("the run budget should admit the recovery event")
             .expect("managed mode supplies an event permit");
         facade
-            .persist_runtime_event(&control, &prepared, Some(&work), None)
+            .persist_runtime_event(&control, &prepared, Some(&work))
             .await
             .expect("the original action and messages should persist");
         drop(work);
@@ -14103,7 +14640,7 @@ mod configured_model_tests {
             .expect("the run budget should admit the recovery event")
             .expect("managed mode supplies an event permit");
         facade
-            .persist_runtime_event(&control, &prepared, Some(&work), None)
+            .persist_runtime_event(&control, &prepared, Some(&work))
             .await
             .expect("the tool completion should persist");
         drop(work);
@@ -14147,7 +14684,7 @@ mod configured_model_tests {
             .expect("the run budget should admit the recovery event")
             .expect("managed mode supplies an event permit");
         facade
-            .persist_runtime_event(&control, &completed, Some(&work), None)
+            .persist_runtime_event(&control, &completed, Some(&work))
             .await
             .expect("the completion should persist");
         drop(work);

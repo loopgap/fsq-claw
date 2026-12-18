@@ -230,6 +230,56 @@ fn default_model_role_plan() -> ModelRolePlan {
     plan
 }
 
+/// The full provider catalog and dispatch names resolved together for one graph.
+/// Request-specific tool hints never modify this projection.
+#[derive(Clone)]
+pub(crate) struct AgentToolCatalog {
+    definitions: Arc<Vec<claw_api::ToolDefinition>>,
+    visible_names: Arc<BTreeSet<String>>,
+    profile: AgentToolProfile,
+    validated_schema: Option<ValidatedSchema>,
+}
+
+#[derive(Clone)]
+struct ValidatedSchema {
+    definitions: Arc<Vec<claw_api::ToolDefinition>>,
+    guidance: claw_api::skill::SkillGuidance,
+    tokens: usize,
+}
+
+impl AgentToolCatalog {
+    pub(crate) fn resolve(
+        runner: &GraphRunner,
+        profile: AgentToolProfile,
+        guidance: claw_api::skill::SkillGuidance,
+    ) -> Result<Self, ClawError> {
+        let mut resolved = profile.resolve(&runner.kernel().tool_catalog()).map_err(
+            |error: CapabilityProfileError| ClawError::PermissionDenied(error.to_string()),
+        )?;
+        for definition in &mut resolved.tool_definitions {
+            if definition.function.name == crate::skill_run::SKILL_RUN_TOOL {
+                definition.function.description = crate::skill_run::guidance_description(
+                    runner.skill_templates(),
+                    guidance,
+                    Some(&resolved.visible_tools),
+                )?;
+            }
+        }
+        let definitions = Arc::new(resolved.tool_definitions);
+        let tokens = process::tool_schema_tokens(&definitions)?;
+        Ok(Self {
+            definitions: Arc::clone(&definitions),
+            visible_names: Arc::new(resolved.visible_tools),
+            profile,
+            validated_schema: Some(ValidatedSchema {
+                definitions,
+                guidance,
+                tokens,
+            }),
+        })
+    }
+}
+
 /// Agent loop
 pub struct Agent {
     pub(crate) provider: Arc<dyn Provider>,
@@ -238,6 +288,9 @@ pub struct Agent {
     pub(crate) compressor: Option<Compressor>,
     scheduler: Scheduler,
     pub(crate) cached_tool_defs: Arc<Vec<claw_api::ToolDefinition>>,
+    validated_schema: Option<ValidatedSchema>,
+    /// One declaration projection per lease, shared by previews and tool rounds.
+    request_tools: std::sync::Mutex<Option<process::RequestTools>>,
     /// Provider-visible tool names for this immutable Agent lease.  The
     /// execution kernel remains host-owned and policy protected; this set is
     /// an additional fail-closed visibility boundary.
@@ -337,9 +390,9 @@ impl Agent {
         }
     }
 
-    fn ephemeral_graph_runner(kernel: &ExecutionKernel) -> Arc<GraphRunner> {
+    fn ephemeral_graph_runner(kernel: ExecutionKernel) -> Arc<GraphRunner> {
         Arc::new(GraphRunner::new(
-            Arc::new(kernel.clone()),
+            Arc::new(kernel),
             Arc::new(MemoryCheckpointStore::default()),
         ))
     }
@@ -347,21 +400,40 @@ impl Agent {
     fn adopt_graph_runner(&mut self, graph_runner: Arc<GraphRunner>) {
         self.kernel = graph_runner.kernel().as_ref().clone();
         self.cached_tool_defs = Arc::new(self.kernel.tool_definitions());
+        self.validated_schema = None;
         self.visible_tool_names = Arc::new(self.kernel.tool_names().into_iter().collect());
         self.tool_profile = AgentToolProfile::all();
         self.graph_runner = graph_runner;
     }
 
     /// Create a new agent
-    #[allow(clippy::needless_pass_by_value)]
     pub fn new(
         provider: Arc<dyn Provider>,
         tools: Vec<Arc<dyn Tool>>,
         config: AgentConfig,
     ) -> Self {
-        let cached_tool_defs = Self::build_tool_definitions(&tools);
-        let kernel = ExecutionKernel::with_tools(tools.clone(), PolicyGate::default());
-        let graph_runner = Self::ephemeral_graph_runner(&kernel);
+        let definitions = Self::build_tool_definitions(&tools);
+        let kernel = ExecutionKernel::with_tools(tools, PolicyGate::default());
+        let catalog = AgentToolCatalog {
+            definitions,
+            visible_names: Arc::new(kernel.tool_names().into_iter().collect()),
+            profile: AgentToolProfile::all(),
+            validated_schema: None,
+        };
+        Self::from_graph(
+            provider,
+            config,
+            Self::ephemeral_graph_runner(kernel),
+            catalog,
+        )
+    }
+
+    pub(crate) fn from_graph(
+        provider: Arc<dyn Provider>,
+        config: AgentConfig,
+        graph_runner: Arc<GraphRunner>,
+        catalog: AgentToolCatalog,
+    ) -> Self {
         let context = Self::context_for_config(&config);
         Self {
             provider,
@@ -369,11 +441,13 @@ impl Agent {
             config,
             compressor: None,
             scheduler: Scheduler::new(),
-            cached_tool_defs,
-            visible_tool_names: Arc::new(kernel.tool_names().into_iter().collect()),
-            tool_profile: AgentToolProfile::all(),
+            cached_tool_defs: catalog.definitions,
+            validated_schema: catalog.validated_schema,
+            request_tools: std::sync::Mutex::new(None),
+            visible_tool_names: catalog.visible_names,
+            tool_profile: catalog.profile,
             memory: None,
-            kernel,
+            kernel: graph_runner.kernel().as_ref().clone(),
             graph_runner,
             checkpoint_manager: None,
             durable_runtime_bound: false,
@@ -393,44 +467,15 @@ impl Agent {
     }
 
     /// Create a new agent with compression enabled
-    #[allow(clippy::needless_pass_by_value)]
     pub fn with_compressor(
         provider: Arc<dyn Provider>,
         tools: Vec<Arc<dyn Tool>>,
         config: AgentConfig,
         compression_config: CompressionConfig,
     ) -> Self {
-        let cached_tool_defs = Self::build_tool_definitions(&tools);
-        let kernel = ExecutionKernel::with_tools(tools.clone(), PolicyGate::default());
-        let graph_runner = Self::ephemeral_graph_runner(&kernel);
-        let context = Self::context_for_config(&config);
-        Self {
-            provider,
-            context,
-            config,
-            compressor: Some(Compressor::new(compression_config)),
-            scheduler: Scheduler::new(),
-            cached_tool_defs,
-            visible_tool_names: Arc::new(kernel.tool_names().into_iter().collect()),
-            tool_profile: AgentToolProfile::all(),
-            memory: None,
-            kernel,
-            graph_runner,
-            checkpoint_manager: None,
-            durable_runtime_bound: false,
-            pending_input_parts: None,
-            media_store: None,
-            skill_invocations: None,
-            tool_call: None,
-            snapshot_fingerprint: None,
-            graph_owner: None,
-            provider_cancellation: None,
-            provider_worker_abort: None,
-            task_budget: None,
-            implicit_budget_trace: None,
-            request_ledger: None,
-            task_versions: None,
-        }
+        let mut agent = Self::new(provider, tools, config);
+        agent.compressor = Some(Compressor::new(compression_config));
+        agent
     }
 
     /// Attach the shared volatile per-thread request version clock.
@@ -444,7 +489,8 @@ impl Agent {
     #[must_use]
     pub fn with_kernel(mut self, kernel: ExecutionKernel) -> Self {
         self.cached_tool_defs = Arc::new(kernel.tool_definitions());
-        self.graph_runner = Self::ephemeral_graph_runner(&kernel);
+        self.validated_schema = None;
+        self.graph_runner = Self::ephemeral_graph_runner(kernel.clone());
         self.kernel = kernel;
         self.durable_runtime_bound = false;
         self
@@ -538,27 +584,23 @@ impl Agent {
     /// the kernel, policy gate, graph runner, checkpoint manager, audit chain,
     /// recovery manager, event ledger, or configuration store.
     pub fn with_tool_profile(mut self, profile: AgentToolProfile) -> Result<Self, ClawError> {
-        let resolved = profile.resolve(&self.kernel.tool_catalog()).map_err(
-            |error: CapabilityProfileError| ClawError::PermissionDenied(error.to_string()),
-        )?;
-        self.cached_tool_defs = Arc::new(resolved.tool_definitions);
-        if resolved
-            .visible_tools
-            .contains(crate::skill_run::SKILL_RUN_TOOL)
-        {
-            for definition in Arc::make_mut(&mut self.cached_tool_defs) {
-                if definition.function.name == crate::skill_run::SKILL_RUN_TOOL {
-                    definition.function.description = crate::skill_run::guidance_description(
-                        self.graph_runner.skill_templates(),
-                        self.config.skill_guidance,
-                        Some(&resolved.visible_tools),
-                    )?;
-                }
-            }
+        if self.tool_profile == profile && self.validated_schema().is_some() {
+            return Ok(self);
         }
-        self.visible_tool_names = Arc::new(resolved.visible_tools);
-        self.tool_profile = profile;
+        let catalog =
+            AgentToolCatalog::resolve(&self.graph_runner, profile, self.config.skill_guidance)?;
+        self.cached_tool_defs = catalog.definitions;
+        self.validated_schema = catalog.validated_schema;
+        self.visible_tool_names = catalog.visible_names;
+        self.tool_profile = catalog.profile;
         Ok(self)
+    }
+
+    fn validated_schema(&self) -> Option<&ValidatedSchema> {
+        self.validated_schema.as_ref().filter(|schema| {
+            schema.guidance == self.config.skill_guidance
+                && Arc::ptr_eq(&schema.definitions, &self.cached_tool_defs)
+        })
     }
 
     /// Bind request-scoped multimodal input to this immutable Agent lease.
@@ -727,12 +769,19 @@ impl Agent {
         graph_runner: Arc<GraphRunner>,
         checkpoint_manager: Arc<CheckpointManager>,
     ) -> Result<Self, ClawError> {
-        if !graph_runner.has_durable_store() {
+        self.adopt_graph_runner(graph_runner);
+        self.bind_durable_checkpoints(checkpoint_manager)
+    }
+
+    pub(crate) fn bind_durable_checkpoints(
+        mut self,
+        checkpoint_manager: Arc<CheckpointManager>,
+    ) -> Result<Self, ClawError> {
+        if !self.graph_runner.has_durable_store() {
             return Err(ClawError::Agent(
                 "durable runtime requires a persistent graph checkpoint store".to_string(),
             ));
         }
-        self.adopt_graph_runner(graph_runner);
         self.checkpoint_manager = Some(checkpoint_manager);
         self.durable_runtime_bound = true;
         Ok(self)

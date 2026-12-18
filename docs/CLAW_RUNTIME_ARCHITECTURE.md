@@ -10,38 +10,41 @@ Claw 当前采用 Windows-first 策略：先把桌面 Agent 的上下文、工�
 
 ```mermaid
 flowchart LR
-    CLI["CLI chat / skill"] --> RF["RuntimeFacade"]
+    CLI["CLI"] --> RF["RuntimeFacade"]
     TUI["TUI"] --> RF
-    GUI["Tauri GUI"] --> RF
+    GUI["Desktop host: Tauri source, GPUI target"] --> RF
+    HEADLESS["Headless host / claw serve"] --> RF
+    GW["Optional HTTP gateway"] --> HEADLESS
     RF --> RC["RuntimeController"]
     RC --> SNAP["Immutable Snapshot / Lease"]
     SNAP --> AG["Agent"]
-    RC --> REQ["Request Ledger"]
-    RS["RuntimeServices"] --> RC
+    RF --> SM["SessionManager / Request Ledger"]
+    RS["RuntimeServices"] --> SM
     RS --> MEM["SQLite Memory"]
     RS --> GR["GraphRunner"]
     RS --> EK["ExecutionKernel"]
+    RS --> AUD["Audit Logger"]
     AG --> CTX["Bounded Context"]
     AG --> MEM
     AG --> GR
-    GR --> CP["SQLite Checkpoints"]
+    GR --> CP["Checkpoint Store"]
     GR --> EK
     EK --> PG["PolicyGate"]
     EK --> TR["ToolRegistry"]
-    TR --> AUD["SHA-256 Audit Chain"]
     TR --> TOOLS["File / Search / Shell / Fetch / Device"]
-    CP --> BM["StateBackupManager"]
-    MEM --> BM
+    TR --> AUD
+    CP --> BACKUP["Paired State Backup"]
+    MEM --> BACKUP
 ```
 
-`RuntimeServices` 是宿主装配边界，负责：
+`RuntimeServices` 是宿主资源装配边界。宿主先读取配置并选择 `RuntimeProfile`，再把结果传给 services。Services 负责：
 
-- 读取配置并选择 `RuntimeProfile`；
 - 由 profile capability 构建 `PolicyGate` 和默认工具 registry；
 - 初始化 tamper-evident 审计 logger；
 - 打开 checkpoint 与长期记忆 SQLite；
 - 执行完整性检查、恢复与启停快照；
 - 可选连接机器人 transport，并把 device capability/tool 注入同一内核；
+- 持有共享 `SessionManager`，由 Facade 协调 durable request identity、claim、replay 和 presentation projection；
 - 通过 `runtime_bindings` 把 kernel、memory、graph runner 和 checkpoint manager 封装成不可变绑定。
 
 `RuntimeController` 是请求装配和配置切换边界，负责：
@@ -50,9 +53,9 @@ flowchart LR
 - 在请求开始时发放 `RuntimeLease`，让活跃请求固定 provider、model、policy、tool profile 和 runtime generation；
 - 对 sparse config patch 执行 candidate validation、provider 构建、原子配置保存和 active snapshot 发布；
 - 在最近历史中保留旧 fingerprint，使确认、恢复和取消可以绑定原始运行时快照；
-- 将配置变更和 durable request identity 与 presentation state 隔离。
+- 保留有限的旧 snapshot，使原 run 的续跑继续绑定原配置；request identity 本身由 Facade 和 `SessionManager` 管理。
 
-CLI、TUI 与 GUI 的 Agent 对话都应从 `RuntimeFacade` 进入，由 facade 为请求取得 `RuntimeController` lease。Tauri 新 UI 使用 `start_run` 作为 canonical 启动命令，`stream_message` 仅是旧客户端兼容适配器。展示层只负责输入、状态呈现和明确的人工决策，不应复制 provider→tool 循环、直接切换 Agent model 或维护平行 provider/config 事实源。非对话命令若尚未有 facade projection，只能以明确的 `Unavailable` 暴露，不能自行创建第二套 policy/registry。
+CLI、TUI、桌面与 headless host 的 Agent 对话都从 `RuntimeFacade` 进入，由 facade 为请求取得 `RuntimeController` lease。桌面当前以 Tauri/React 为迁移来源，GPUI 是目标宿主；迁移进度与切换验收见[GPUI 迁移说明](specs/2026-12-13-gpui-migration.md)。当前 Tauri `start_run` 是 canonical 启动命令，`stream_message` 仅是旧客户端兼容适配器。展示层只负责输入、状态呈现和明确的人工决策，不应复制 provider→tool 循环、直接切换 Agent model 或维护平行 provider/config 事实源。非对话命令若尚未有 facade projection，只能以明确的 `Unavailable` 暴露，不能自行创建第二套 policy/registry。
 
 Linux `claw serve` 也使用 `RuntimeFacade`。一个宿主绑定一个操作者身份和持久线程，socket 目录仅限其所有者访问。可选 Rust 网关核对 HTTP 凭据后转发身份，宿主核对同 UID 的 Unix 对端和运行所属线程。确认时还核对当前等待动作的快照指纹及事件序号，然后恢复原 `run_id`。每次订阅先发送快照，遇到序号缺口时重新读取快照。
 
@@ -66,9 +69,15 @@ Microduck 巡检通过受信宿主指定 `robotd` socket 来启用。`RuntimeSer
 
 一次 request lease 固定以下值直到请求结束：`provider`、`agent_config.model`、policy/tool bindings、runtime generation 和 snapshot fingerprint。配置更新只影响新 lease；旧 lease 不会因为 UI 设置变化而改变。
 
-更新顺序必须是：读取当前 snapshot → 应用并验证 sparse patch → 构建 provider 和 agent bindings → 原子保存配置层 → 发布 active snapshot。候选构建、保存或 active lock 任一步失败都保留旧磁盘配置、旧内存 snapshot 和旧 generation。并发更新按 activation mutex 串行化，并以 base generation 检测冲突。
+成功更新按 activation mutex 串行化，并以 base generation 与 write epoch 检测冲突：每次成功激活（包括不发布 snapshot 的延迟保存）都递增 epoch，`prepare` 记录的 base epoch 不一致时 `activate` 返回 Conflict。候选验证和 provider 构建在保存前完成。若 patch 不含 `agent.max_concurrent_runs` 或 `runtime.max_outstanding_runs`（`patch_requires_restart` 是这两个字段的单一事实源），则持久化配置、更新 workspace binding（如有）、记录快照历史并发布 candidate。若 patch 包含任一字段，则保存完整 patch 后不发布 candidate、不更新 workspace binding，也不写入快照历史；该 patch 的所有字段（包括 workspace 和热更新字段）都延迟到重启后生效。存在活跃 lease 时，含 `workspace.root` 的混合延迟补丁仍按 workspace 守卫拒绝（候选按整包校验 workspace 规则）。
 
-生产 presentation code 不得调用 `Agent::set_model`、直接替换 provider，或自行实现 rollback。需要切换模型时必须通过 `RuntimeController::prepare`/`activate`，不支持热切换的字段必须明确返回 `Unavailable`。
+当前实现的失败边界尚不能保证磁盘和内存总是一起回滚。配置保存先写入并同步临时文件，再把旧主文件移为备份，把临时文件移为主文件，最后同步父目录。若移动临时文件失败，代码会尝试恢复备份，但忽略恢复失败；若新主文件已替换而父目录同步失败，保存返回错误，主文件可能是新配置，而 active snapshot 仍是旧配置。`RuntimeFacade::update_config` 在 snapshot 激活后更新 retention 设置。候选校验会排除无效的 retention 上限，正常启动也会先绑定 storage limiter；后续更新失败主要意味着锁中毒或内部绑定不变量被破坏。此时调用方仍会收到错误，但配置文件和 active snapshot 已改变。
+
+延迟补丁成功保存后，active snapshot、generation、fingerprint、workspace binding 和历史保持不变。`ConfigUpdateResult.generation` 与 `fingerprint` 指向当前 active snapshot，`changed_fields` 列出完整 patch 的纯字段路径（无后缀；整包相位由 `restart_required` 与 `active_for_new_requests` 表达），`active_for_new_requests` 为 `false`。`restart_required` 描述本次 patch 是否包含这两个需重启字段，不代表进程中是否还留有此前延迟保存的配置。后续只包含热更新字段的 patch 可以返回 `restart_required = false` 并更新 active snapshot；保存 overlay 时仍会保留先前延迟的字段，重启后再据此创建 admission budget 和 outstanding capacity。
+
+热更新会先持久化再发布；延迟补丁会先持久化再返回当前 active identity，不发布候选。候选验证、provider 构建、generation 与 epoch 冲突发生在保存前。主文件替换后的回滚语义仍有上述边界；目录同步失败可能导致磁盘与 active snapshot 不一致。Retention 更新失败属于激活后的内部不变量故障（对延迟结果刷新的是当前 active 的旧上限，通常无变化；若失败，调用方收到错误而延迟补丁已持久化），需要让调用方获得与已激活状态一致的结果，不应扩展成常驻的不确定状态机。形式化 `SnapshotActivation` 模型已覆盖正常激活、延迟（Defer）与重启（Restart）转换；尚未覆盖主文件替换后的目录同步失败，也未细化 write epoch 的并发竞争（由 Rust 单测 `deferred_activation_conflicts_with_candidate_prepared_before_it` 覆盖）。
+
+生产 presentation code 不得调用 `Agent::set_model`、直接替换 provider，或自行实现 rollback。需要切换模型时必须通过 `RuntimeController::prepare`/`activate`。新的配置字段只有在共享资源实际随之更新且结果能说明其生效阶段后，才可加入热更新。
 
 ## 2.2 Durable request identity
 
@@ -301,7 +310,7 @@ GUI Tauri 只安装把结构化 `tracing` 事件转发到 Runtime writer 的 fil
 
 最近日志从文件尾部以 8 KiB 块读取，按时间与过滤条件取得所需记录，避免每次刷新解析全部历史。单行上限为 128 KiB；超长行、UTF-8 或目录读取错误显式返回，诊断读取保留原有 flush 语义。此日志读取路径与审计、checkpoint 及其耐久规则分开管理。
 
-SQLite memory 的桌面默认连接池为 4（硬上限 8），嵌入式 profile 为 2，连接统一设置 5 秒 busy timeout；WAL/FULL 与启动 quick check 保持不变，优先保证可回溯性。TaskPool 维持固定 worker、bounded priority queue 和 condvar 唤醒，移除没有查询者的全局任务索引，避免每次提交额外的 HashMap 锁和 Arc 持有。
+生产 `RuntimeServices` 通过 managed-storage 路径打开 SQLite memory，并把同一连接池共享给 SessionManager。该路径在桌面和嵌入式 profile 下都最多使用 2 个连接，连接统一设置 5 秒 busy timeout；WAL/FULL 与启动 quick check 保持不变，优先保证可回溯性。TaskPool 维持固定 worker、bounded priority queue 和 condvar 唤醒，移除没有查询者的全局任务索引，避免每次提交额外的 HashMap 锁和 Arc 持有。
 
 `RuntimeRecoveryStatus` 只读取备份 manifest、文件大小和 SHA-256，返回 checkpoint/memory 最近备份是否可验证；真正恢复仍由启动路径执行 checksum、quarantine、sidecar 隔离和 SQLite quick check。任何不确定副作用继续进入人工 recovery，诊断投影不代替恢复动作。
 

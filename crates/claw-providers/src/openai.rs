@@ -68,6 +68,79 @@ struct OpenAIResponse {
     usage: Option<OpenAIUsage>,
 }
 
+#[derive(Debug, Serialize)]
+struct ResponsesFunctionTool {
+    #[serde(rename = "type")]
+    tool_type: &'static str,
+    name: String,
+    description: String,
+    parameters: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesResponse {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    output: Vec<ResponsesOutputItem>,
+    #[serde(default)]
+    usage: Option<ResponsesUsage>,
+    #[serde(default)]
+    incomplete_details: Option<ResponsesIncompleteDetails>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesOutputItem {
+    #[serde(rename = "type")]
+    item_type: String,
+    #[serde(default)]
+    call_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+    #[serde(default)]
+    content: Vec<ResponsesOutputContent>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesOutputContent {
+    #[serde(rename = "type")]
+    item_type: String,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesUsage {
+    input_tokens: u32,
+    output_tokens: u32,
+    total_tokens: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesIncompleteDetails {
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesStreamEvent {
+    #[serde(rename = "type")]
+    event_type: String,
+    #[serde(default)]
+    delta: Option<String>,
+    #[serde(default)]
+    output_index: Option<u32>,
+    #[serde(default)]
+    item: Option<serde_json::Value>,
+    #[serde(default)]
+    response: Option<ResponsesResponse>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+}
+
 /// `OpenAI` choice
 #[derive(Debug, Deserialize)]
 struct OpenAIChoice {
@@ -270,11 +343,225 @@ fn parse_sse_chunk(data: &str) -> Result<Option<StreamChunk>> {
     }))
 }
 
+fn parse_responses_response(response: ResponsesResponse) -> Result<Response> {
+    if let Some(error) = response.error {
+        return Err(ClawError::Provider(format!(
+            "OpenAI Responses API returned an error: {error}"
+        )));
+    }
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    for item in response.output {
+        match item.item_type.as_str() {
+            "message" => {
+                for part in item.content {
+                    if part.item_type == "output_text"
+                        && let Some(text) = part.text
+                    {
+                        content.push_str(&text);
+                    }
+                }
+            }
+            "function_call" => {
+                let id = item.call_id.ok_or_else(|| {
+                    ClawError::Serialization(
+                        "Responses API function call is missing call_id".into(),
+                    )
+                })?;
+                let name = item.name.ok_or_else(|| {
+                    ClawError::Serialization("Responses API function call is missing name".into())
+                })?;
+                let arguments = item.arguments.ok_or_else(|| {
+                    ClawError::Serialization(
+                        "Responses API function call is missing arguments".into(),
+                    )
+                })?;
+                tool_calls.push(claw_api::ToolCall {
+                    id,
+                    function: claw_api::FunctionCall { name, arguments },
+                });
+            }
+            _ => {}
+        }
+    }
+    let finish_reason = match response.status.as_deref() {
+        Some("incomplete") => Some(
+            response
+                .incomplete_details
+                .map(|details| details.reason)
+                .unwrap_or_else(|| "incomplete".into()),
+        ),
+        Some("failed" | "cancelled") => {
+            return Err(ClawError::Provider(format!(
+                "OpenAI Responses API finished with status {}",
+                response.status.as_deref().unwrap_or("unknown")
+            )));
+        }
+        _ if !tool_calls.is_empty() => Some("tool_calls".into()),
+        Some("completed") => Some("stop".into()),
+        other => other.map(str::to_owned),
+    };
+    let usage = response.usage.map(|usage| claw_api::Usage {
+        prompt_tokens: usage.input_tokens,
+        completion_tokens: usage.output_tokens,
+        total_tokens: usage.total_tokens,
+    });
+    Ok(Response {
+        content: (!content.is_empty()).then_some(content),
+        tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+        finish_reason,
+        usage,
+    })
+}
+
+#[derive(Default)]
+struct ResponsesStreamState {
+    tool_indices: std::collections::HashMap<u32, u32>,
+    next_tool_index: u32,
+}
+
+impl ResponsesStreamState {
+    fn tool_index(&mut self, output_index: u32) -> u32 {
+        if let Some(index) = self.tool_indices.get(&output_index) {
+            return *index;
+        }
+        let index = self.next_tool_index;
+        self.next_tool_index = self.next_tool_index.saturating_add(1);
+        self.tool_indices.insert(output_index, index);
+        index
+    }
+}
+
+fn parse_responses_sse_event(
+    data: &str,
+    state: &mut ResponsesStreamState,
+) -> Result<Option<StreamChunk>> {
+    let event: ResponsesStreamEvent = serde_json::from_str(data)
+        .map_err(|error| ClawError::Provider(format!("Responses SSE JSON parse error: {error}")))?;
+    let index = event.output_index.unwrap_or_default();
+    let chunk = match event.event_type.as_str() {
+        "response.output_text.delta" => Some(StreamChunk {
+            delta: claw_api::Delta {
+                content: event.delta,
+                tool_calls: None,
+            },
+            finish_reason: None,
+        }),
+        "response.output_item.added" => {
+            let Some(item) = event.item else {
+                return Ok(None);
+            };
+            if item.get("type").and_then(serde_json::Value::as_str) != Some("function_call") {
+                return Ok(None);
+            }
+            let id = item
+                .get("call_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let name = item
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            Some(StreamChunk {
+                delta: claw_api::Delta {
+                    content: None,
+                    tool_calls: Some(vec![claw_api::ToolCallDelta {
+                        index: state.tool_index(index),
+                        id,
+                        function: Some(claw_api::FunctionCallDelta {
+                            name,
+                            arguments: None,
+                        }),
+                    }]),
+                },
+                finish_reason: None,
+            })
+        }
+        "response.function_call_arguments.delta" => Some(StreamChunk {
+            delta: claw_api::Delta {
+                content: None,
+                tool_calls: Some(vec![claw_api::ToolCallDelta {
+                    index: state.tool_index(index),
+                    id: None,
+                    function: Some(claw_api::FunctionCallDelta {
+                        name: None,
+                        arguments: event.delta,
+                    }),
+                }]),
+            },
+            finish_reason: None,
+        }),
+        "response.completed" | "response.incomplete" => {
+            let response = event.response.ok_or_else(|| {
+                ClawError::Serialization("Responses completed event is missing response".into())
+            })?;
+            if let Some(error) = response.error {
+                return Err(ClawError::Provider(format!(
+                    "OpenAI Responses API stream failed: {error}"
+                )));
+            }
+            let finish_reason = match response.status.as_deref() {
+                Some("incomplete") => Some(
+                    response
+                        .incomplete_details
+                        .map(|details| details.reason)
+                        .unwrap_or_else(|| "incomplete".into()),
+                ),
+                Some("failed" | "cancelled") => {
+                    return Err(ClawError::Provider(format!(
+                        "OpenAI Responses API finished with status {}",
+                        response.status.as_deref().unwrap_or("unknown")
+                    )));
+                }
+                _ if response
+                    .output
+                    .iter()
+                    .any(|item| item.item_type == "function_call") =>
+                {
+                    Some("tool_calls".into())
+                }
+                Some("completed") => Some("stop".into()),
+                other => other.map(str::to_owned),
+            };
+            Some(StreamChunk {
+                delta: claw_api::Delta {
+                    content: None,
+                    tool_calls: None,
+                },
+                finish_reason,
+            })
+        }
+        "response.failed" | "error" => {
+            let error = event.error.unwrap_or(serde_json::Value::Null);
+            return Err(ClawError::Provider(format!(
+                "OpenAI Responses API stream failed: {error}"
+            )));
+        }
+        "response.function_call_arguments.done"
+        | "response.output_item.done"
+        | "response.content_part.added"
+        | "response.content_part.done"
+        | "response.output_text.done"
+        | "response.created"
+        | "response.in_progress"
+        | "response.queued" => None,
+        _ => None,
+    };
+    Ok(chunk)
+}
+
 /// `OpenAI` provider
 pub struct OpenAIProvider {
     client: std::result::Result<Client, String>,
     api_key: String,
     base_url: String,
+    api_format: OpenAIProtocol,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenAIProtocol {
+    ChatCompletions,
+    Responses,
 }
 
 impl OpenAIProvider {
@@ -285,6 +572,7 @@ impl OpenAIProvider {
             client: crate::build_http_client().map_err(|e| e.to_string()),
             api_key,
             base_url: OPENAI_BASE_URL.to_string(),
+            api_format: OpenAIProtocol::ChatCompletions,
         }
     }
 
@@ -299,6 +587,7 @@ impl OpenAIProvider {
                 .map_err(|e| ClawError::Provider(format!("Failed to build HTTP client: {e}")))?),
             api_key,
             base_url: OPENAI_BASE_URL.to_string(),
+            api_format: OpenAIProtocol::ChatCompletions,
         })
     }
 
@@ -310,6 +599,7 @@ impl OpenAIProvider {
             client: crate::build_http_client().map_err(|e| e.to_string()),
             api_key,
             base_url,
+            api_format: OpenAIProtocol::ChatCompletions,
         }
     }
 
@@ -339,7 +629,29 @@ impl OpenAIProvider {
                 .map_err(|e| ClawError::Provider(format!("Failed to build HTTP client: {e}")))?),
             api_key,
             base_url,
+            api_format: OpenAIProtocol::ChatCompletions,
         })
+    }
+
+    /// Create an OpenAI Responses API provider with an optional total request timeout.
+    ///
+    /// # Errors
+    /// Returns an error if the HTTP client cannot be constructed.
+    pub fn try_with_responses_base_url_and_timeout(
+        api_key: String,
+        base_url: String,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Self> {
+        let mut provider = Self::try_with_base_url_and_timeout(api_key, base_url, timeout)?;
+        provider.api_format = OpenAIProtocol::Responses;
+        Ok(provider)
+    }
+
+    #[cfg(test)]
+    fn with_responses_base_url(api_key: String, base_url: String) -> Self {
+        let mut provider = Self::with_base_url(api_key, base_url);
+        provider.api_format = OpenAIProtocol::Responses;
+        provider
     }
 
     fn client(&self) -> Result<&Client> {
@@ -503,6 +815,264 @@ impl OpenAIProvider {
             claw_api::ImageDetail::High => "high",
         }
     }
+
+    fn responses_request(request: &ChatRequest, stream: bool) -> Result<serde_json::Value> {
+        Self::validate_responses_request(request)?;
+        let messages = Self::convert_messages(&request.messages, request.input_parts.as_ref())?;
+        let mut instructions = Vec::new();
+        let mut input = Vec::new();
+
+        for message in messages {
+            match message.role.as_str() {
+                "system" => {
+                    let text = message
+                        .content
+                        .as_ref()
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            ClawError::Serialization(
+                                "Responses API system messages must contain text".into(),
+                            )
+                        })?;
+                    if !text.is_empty() {
+                        instructions.push(text.to_owned());
+                    }
+                }
+                "tool" => {
+                    let call_id = message.tool_call_id.ok_or_else(|| {
+                        ClawError::Serialization("Responses API tool output has no call ID".into())
+                    })?;
+                    let output = message
+                        .content
+                        .and_then(|content| content.as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    input.push(serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": output,
+                    }));
+                }
+                "user" | "assistant" => {
+                    let role = message.role.clone();
+                    if let Some(content) = message.content.filter(|content| !content.is_null()) {
+                        let content = Self::responses_content(role.as_str(), content)?;
+                        if content.as_str().is_none_or(|text| !text.is_empty())
+                            && content.as_array().is_none_or(|parts| !parts.is_empty())
+                        {
+                            input.push(serde_json::json!({
+                                "type": "message",
+                                "role": role,
+                                "content": content,
+                            }));
+                        }
+                    }
+                    if let Some(tool_calls) = message.tool_calls {
+                        for call in tool_calls {
+                            input.push(serde_json::json!({
+                                "type": "function_call",
+                                "call_id": call.id,
+                                "name": call.function.name,
+                                "arguments": call.function.arguments,
+                            }));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(ClawError::Serialization(
+                        "unsupported role in Responses API input".into(),
+                    ));
+                }
+            }
+        }
+
+        let mut body = serde_json::json!({
+            "model": request.model,
+            "input": input,
+            "stream": stream,
+        });
+        if !instructions.is_empty() {
+            body["instructions"] = serde_json::Value::String(instructions.join("\n\n"));
+        }
+        if let Some(max_output_tokens) = request.max_tokens {
+            body["max_output_tokens"] = serde_json::json!(max_output_tokens);
+        }
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = serde_json::json!(temperature);
+        }
+        if let Some(top_p) = request
+            .top_p
+            .filter(|value| (*value - 1.0).abs() > f32::EPSILON)
+        {
+            body["top_p"] = serde_json::json!(top_p);
+        }
+        if let Some(tools) = &request.tools {
+            let tools = tools
+                .iter()
+                .map(|tool| ResponsesFunctionTool {
+                    tool_type: "function",
+                    name: tool.function.name.clone(),
+                    description: tool.function.description.clone(),
+                    parameters: tool.function.parameters.clone(),
+                })
+                .collect::<Vec<_>>();
+            body["tools"] = serde_json::to_value(tools)
+                .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        }
+        Ok(body)
+    }
+
+    fn responses_content(role: &str, content: serde_json::Value) -> Result<serde_json::Value> {
+        let serde_json::Value::Array(parts) = content else {
+            return Ok(content);
+        };
+        if role != "user" {
+            return Err(ClawError::Serialization(
+                "Responses API multimodal content is supported for user messages only".into(),
+            ));
+        }
+        let parts = parts
+            .into_iter()
+            .map(
+                |part| match part.get("type").and_then(serde_json::Value::as_str) {
+                    Some("text") => Ok(serde_json::json!({
+                        "type": "input_text",
+                        "text": part.get("text").cloned().unwrap_or_default(),
+                    })),
+                    Some("image_url") => {
+                        let image = part.get("image_url").ok_or_else(|| {
+                            ClawError::Serialization(
+                                "OpenAI image input is missing image_url".into(),
+                            )
+                        })?;
+                        let mut input_image = serde_json::Map::new();
+                        input_image.insert(
+                            "type".into(),
+                            serde_json::Value::String("input_image".into()),
+                        );
+                        input_image.insert(
+                            "image_url".into(),
+                            image.get("url").cloned().ok_or_else(|| {
+                                ClawError::Serialization(
+                                    "OpenAI image input is missing its URL".into(),
+                                )
+                            })?,
+                        );
+                        if let Some(detail) = image.get("detail") {
+                            input_image.insert("detail".into(), detail.clone());
+                        }
+                        Ok(serde_json::Value::Object(input_image))
+                    }
+                    _ => Err(ClawError::Serialization(
+                        "unsupported Responses API user content part".into(),
+                    )),
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
+        Ok(serde_json::Value::Array(parts))
+    }
+
+    fn validate_responses_request(request: &ChatRequest) -> Result<()> {
+        if request
+            .frequency_penalty
+            .is_some_and(|value| value.abs() > f32::EPSILON)
+            || request
+                .presence_penalty
+                .is_some_and(|value| value.abs() > f32::EPSILON)
+            || request
+                .stop_sequences
+                .as_ref()
+                .is_some_and(|stops| !stops.is_empty())
+        {
+            return Err(ClawError::Config(
+                "OpenAI Responses API does not support frequency_penalty, presence_penalty, or stop_sequences".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn chat_responses(&self, request: &ChatRequest) -> Result<Response> {
+        crate::validate_chat_request(request)?;
+        let body = Self::responses_request(request, false)?;
+        let url = format!("{}/responses", self.base_url);
+        let response = Self::apply_request_timeout(
+            self.client()?
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .header(HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON)
+                .json(&body),
+            request,
+        )
+        .send()
+        .await
+        .map_err(|error| crate::classify_request_error("HTTP error", error))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            return Err(crate::classify_http_error(status, &error_text));
+        }
+        let response: ResponsesResponse = crate::decode_json_response(response).await?;
+        parse_responses_response(response)
+    }
+
+    async fn stream_responses_chat(
+        &self,
+        request: &ChatRequest,
+    ) -> Result<Box<dyn futures::Stream<Item = Result<StreamChunk>> + Send + Unpin>> {
+        crate::validate_chat_request(request)?;
+        let body = Self::responses_request(request, true)?;
+        let url = format!("{}/responses", self.base_url);
+        let response = Self::apply_request_timeout(
+            self.client()?
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .header(HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON)
+                .json(&body),
+            request,
+        )
+        .send()
+        .await
+        .map_err(|error| crate::classify_request_error("HTTP error", error))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            return Err(crate::classify_http_error(status, &error_text));
+        }
+
+        let stream = crate::decode_utf8_stream(response.bytes_stream());
+        let mut sse_parser = OpenAISSEParser::new();
+        let mut state = ResponsesStreamState::default();
+        let parsed = stream.flat_map(move |item| match item {
+            Ok(text) => {
+                let events = sse_parser.feed(&text);
+                let chunks = events
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        SseEvent::Data(data) => {
+                            match parse_responses_sse_event(&data, &mut state) {
+                                Ok(Some(chunk)) => Some(Ok(chunk)),
+                                Ok(None) => None,
+                                Err(error) => Some(Err(error)),
+                            }
+                        }
+                        SseEvent::Done => None,
+                    })
+                    .collect::<Vec<_>>();
+                futures::stream::iter(chunks)
+            }
+            Err(error) => {
+                futures::stream::iter(vec![Err(crate::classify_body_error("Stream error", error))])
+            }
+        });
+        Ok(Box::new(Box::pin(parsed)))
+    }
 }
 
 #[async_trait]
@@ -520,6 +1090,9 @@ impl Provider for OpenAIProvider {
     }
 
     async fn chat(&self, request: &ChatRequest) -> Result<Response> {
+        if self.api_format == OpenAIProtocol::Responses {
+            return self.chat_responses(request).await;
+        }
         crate::validate_chat_request(request)?;
         let model = request.model.clone();
         let openai_request = OpenAIRequest {
@@ -604,6 +1177,9 @@ impl Provider for OpenAIProvider {
         &self,
         request: &ChatRequest,
     ) -> Result<Box<dyn futures::Stream<Item = Result<StreamChunk>> + Send + Unpin>> {
+        if self.api_format == OpenAIProtocol::Responses {
+            return self.stream_responses_chat(request).await;
+        }
         crate::validate_chat_request(request)?;
         let model = request.model.clone();
         let openai_request = OpenAIRequest {
@@ -892,6 +1468,206 @@ mod tests {
     }
 
     #[test]
+    fn responses_request_maps_instructions_images_tools_and_sampling() {
+        let mut request = make_request();
+        request.messages.insert(
+            0,
+            Message {
+                role: Role::System,
+                content: "use concise answers".into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+        );
+        request.input_parts = Some(std::sync::Arc::new(vec![
+            claw_api::ContentPart::Text {
+                text: "inspect this image".into(),
+            },
+            claw_api::ContentPart::ImageBase64 {
+                media_type: "image/png".into(),
+                data: "aGVsbG8=".into(),
+                detail: Some(claw_api::ImageDetail::Low),
+            },
+        ]));
+        request.temperature = Some(0.2);
+        request.top_p = Some(0.4);
+        request.tools = Some(std::sync::Arc::new(vec![claw_api::ToolDefinition {
+            tool_type: "function".into(),
+            function: claw_api::FunctionDefinition {
+                name: "inspect".into(),
+                description: "inspect a scene".into(),
+                parameters: serde_json::json!({"type":"object","properties":{}}),
+            },
+        }]));
+
+        let body = OpenAIProvider::responses_request(&request, true).unwrap();
+        assert_eq!(body["model"], "gpt-4o");
+        assert_eq!(body["instructions"], "use concise answers");
+        assert_eq!(body["max_output_tokens"], 100);
+        assert!(
+            body["temperature"]
+                .as_f64()
+                .is_some_and(|value| (value - 0.2).abs() < 1e-6),
+            "temperature should retain the requested value: {}",
+            body["temperature"]
+        );
+        assert!(
+            body["top_p"]
+                .as_f64()
+                .is_some_and(|value| (value - 0.4).abs() < 1e-6),
+            "top_p should retain the requested value: {}",
+            body["top_p"]
+        );
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["input"][0]["role"], "user");
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(body["input"][0]["content"][0]["text"], "Hello");
+        assert_eq!(body["input"][0]["content"][1]["text"], "inspect this image");
+        assert_eq!(body["input"][0]["content"][2]["type"], "input_image");
+        assert_eq!(
+            body["input"][0]["content"][2]["image_url"],
+            "data:image/png;base64,aGVsbG8="
+        );
+        assert_eq!(body["input"][0]["content"][2]["detail"], "low");
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["name"], "inspect");
+        assert_eq!(body["tools"][0]["parameters"]["type"], "object");
+    }
+
+    #[test]
+    fn responses_request_preserves_function_call_and_tool_output_pairing() {
+        let mut request = make_request();
+        request.messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: "checking".into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Some(vec![claw_api::ToolCall {
+                    id: "call_1".into(),
+                    function: claw_api::FunctionCall {
+                        name: "inspect".into(),
+                        arguments: "{\"target\":\"door\"}".into(),
+                    },
+                }]),
+            },
+            Message {
+                role: Role::Tool,
+                content: "door is open".into(),
+                name: Some("inspect".into()),
+                tool_call_id: Some("call_1".into()),
+                tool_calls: None,
+            },
+            Message {
+                role: Role::User,
+                content: "summarize".into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+        ];
+
+        let body = OpenAIProvider::responses_request(&request, false).unwrap();
+        assert_eq!(body["input"][0]["type"], "message");
+        assert_eq!(body["input"][0]["role"], "assistant");
+        assert_eq!(body["input"][1]["type"], "function_call");
+        assert_eq!(body["input"][1]["call_id"], "call_1");
+        assert_eq!(body["input"][1]["name"], "inspect");
+        assert_eq!(body["input"][2]["type"], "function_call_output");
+        assert_eq!(body["input"][2]["call_id"], "call_1");
+        assert_eq!(body["input"][2]["output"], "door is open");
+        assert_eq!(body["input"][3]["role"], "user");
+    }
+
+    #[test]
+    fn responses_request_rejects_unsupported_sampling_fields() {
+        let mut request = make_request();
+        request.frequency_penalty = Some(0.1);
+        assert!(OpenAIProvider::responses_request(&request, false).is_err());
+        request.frequency_penalty = None;
+        request.stop_sequences = Some(vec!["END".into()]);
+        assert!(OpenAIProvider::responses_request(&request, false).is_err());
+    }
+
+    #[test]
+    fn responses_response_maps_text_tools_usage_and_completion() {
+        let response: ResponsesResponse = serde_json::from_value(serde_json::json!({
+            "status": "completed",
+            "output": [
+                {"type":"message","content":[
+                    {"type":"output_text","text":"Door "},
+                    {"type":"output_text","text":"is open."}
+                ]},
+                {"type":"function_call","call_id":"call_1","name":"inspect","arguments":"{\"target\":\"door\"}"}
+            ],
+            "usage": {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}
+        }))
+        .unwrap();
+        let response = parse_responses_response(response).unwrap();
+        assert_eq!(response.content.as_deref(), Some("Door is open."));
+        assert_eq!(response.finish_reason.as_deref(), Some("tool_calls"));
+        let call = response.tool_calls.unwrap().remove(0);
+        assert_eq!(call.id, "call_1");
+        assert_eq!(call.function.name, "inspect");
+        assert_eq!(call.function.arguments, "{\"target\":\"door\"}");
+        let usage = response.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 11);
+        assert_eq!(usage.completion_tokens, 7);
+        assert_eq!(usage.total_tokens, 18);
+    }
+
+    #[test]
+    fn responses_sse_events_map_text_tool_deltas_and_terminal_status() {
+        let mut state = ResponsesStreamState::default();
+        let text = parse_responses_sse_event(
+            r#"{"type":"response.output_text.delta","delta":"open"}"#,
+            &mut state,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(text.delta.content.as_deref(), Some("open"));
+
+        let added = parse_responses_sse_event(
+            r#"{"type":"response.output_item.added","output_index":4,"item":{"type":"function_call","call_id":"call_1","name":"inspect","arguments":""}}"#,
+            &mut state,
+        )
+        .unwrap()
+        .unwrap();
+        let call = &added.delta.tool_calls.as_ref().unwrap()[0];
+        assert_eq!(call.index, 0);
+        assert_eq!(call.id.as_deref(), Some("call_1"));
+        assert_eq!(
+            call.function.as_ref().unwrap().name.as_deref(),
+            Some("inspect")
+        );
+
+        let arguments_event = serde_json::json!({
+            "type": "response.function_call_arguments.delta",
+            "output_index": 4,
+            "delta": r#"{"target":"door"}"#,
+        })
+        .to_string();
+        let arguments = parse_responses_sse_event(&arguments_event, &mut state)
+            .unwrap()
+            .unwrap();
+        let call = &arguments.delta.tool_calls.as_ref().unwrap()[0];
+        assert_eq!(call.index, 0);
+        assert_eq!(
+            call.function.as_ref().unwrap().arguments.as_deref(),
+            Some(r#"{"target":"door"}"#)
+        );
+
+        let completed = parse_responses_sse_event(
+            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"inspect","arguments":"{}"}]}}"#,
+            &mut state,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(completed.finish_reason.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
     fn request_timeout_is_only_attached_when_positive() {
         let client = Client::new();
         for timeout in [None, Some(0)] {
@@ -1018,6 +1794,122 @@ mod tests {
         assert_eq!(tool_call.id, "call_123");
         assert_eq!(tool_call.function.name, "lookup");
         assert_eq!(tool_call.function.arguments, r#"{"city":"Paris"}"#);
+    }
+
+    #[tokio::test]
+    async fn responses_chat_posts_native_request_and_converts_function_output() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(body_partial_json(serde_json::json!({
+                "input": [{"role":"user","content":"Hello"}],
+                "max_output_tokens": 100,
+                "stream": false
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "completed",
+                "output": [
+                    {"type":"message","content":[{"type":"output_text","text":"Hello there."}]},
+                    {"type":"function_call","call_id":"call_42","name":"lookup","arguments":"{\"city\":\"Paris\"}"}
+                ],
+                "usage": {"input_tokens": 4, "output_tokens": 5, "total_tokens": 9}
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let provider = OpenAIProvider::with_responses_base_url("key".into(), mock_server.uri());
+        let response = provider.chat(&make_request()).await.unwrap();
+        assert_eq!(response.content.as_deref(), Some("Hello there."));
+        assert_eq!(response.finish_reason.as_deref(), Some("tool_calls"));
+        let call = response.tool_calls.unwrap().remove(0);
+        assert_eq!(call.id, "call_42");
+        assert_eq!(call.function.name, "lookup");
+        assert_eq!(call.function.arguments, "{\"city\":\"Paris\"}");
+        assert_eq!(response.usage.unwrap().total_tokens, 9);
+    }
+
+    #[tokio::test]
+    async fn responses_stream_chat_converts_text_and_tool_events() {
+        let mock_server = MockServer::start().await;
+        let body = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Door\"}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"inspect\",\"arguments\":\"\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"delta\":\"{}\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"inspect\",\"arguments\":\"{}\"}]}}\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(body_partial_json(serde_json::json!({"stream": true})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let provider = OpenAIProvider::with_responses_base_url("key".into(), mock_server.uri());
+        let mut stream = provider.stream_chat(&make_request()).await.unwrap();
+        let mut chunks = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            chunks.push(chunk.unwrap());
+        }
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(chunks[0].delta.content.as_deref(), Some("Door"));
+        assert_eq!(
+            chunks[1].delta.tool_calls.as_ref().unwrap()[0]
+                .id
+                .as_deref(),
+            Some("call_1")
+        );
+        assert_eq!(chunks[2].delta.tool_calls.as_ref().unwrap()[0].index, 0);
+        assert_eq!(chunks[3].finish_reason.as_deref(), Some("tool_calls"));
+    }
+
+    #[tokio::test]
+    async fn responses_stream_chat_preserves_incomplete_terminal_reason() {
+        for reason in [Some("max_output_tokens"), Some("content_filter"), None] {
+            let mock_server = MockServer::start().await;
+            let terminal = serde_json::json!({
+                "type": "response.incomplete",
+                "sequence_number": 3,
+                "response": {
+                    "id": "resp_incomplete",
+                    "status": "incomplete",
+                    "output": [],
+                    "incomplete_details": reason.map(|reason| serde_json::json!({"reason": reason})),
+                    "error": null
+                }
+            });
+            let body = format!(
+                "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"Partial answer\"}}\n\ndata: {terminal}\n\n"
+            );
+            Mock::given(method("POST"))
+                .and(path("/responses"))
+                .and(body_partial_json(serde_json::json!({"stream": true})))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(body),
+                )
+                .mount(&mock_server)
+                .await;
+
+            let provider = OpenAIProvider::with_responses_base_url("key".into(), mock_server.uri());
+            let mut stream = provider.stream_chat(&make_request()).await.unwrap();
+            let mut chunks = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                chunks.push(chunk.unwrap());
+            }
+            assert_eq!(chunks.len(), 2);
+            assert_eq!(chunks[0].delta.content.as_deref(), Some("Partial answer"));
+            assert_eq!(
+                chunks[1].finish_reason.as_deref(),
+                Some(reason.unwrap_or("incomplete"))
+            );
+            assert!(chunks[1].delta.content.is_none());
+            assert!(chunks[1].delta.tool_calls.is_none());
+        }
     }
 
     #[tokio::test]

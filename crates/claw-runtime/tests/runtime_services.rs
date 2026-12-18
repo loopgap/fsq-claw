@@ -3737,3 +3737,132 @@ async fn outstanding_limit_is_atomic_across_processes() {
         "cross-process admission must not produce setup errors: {different_results:?}"
     );
 }
+
+#[tokio::test]
+async fn restart_required_limits_take_effect_after_runtime_reassembly() {
+    async fn open_runtime(
+        config_path: &Path,
+        config: Config,
+    ) -> (
+        Arc<RuntimeServices>,
+        Arc<RuntimeController>,
+        Arc<RuntimeFacade>,
+    ) {
+        let services = Arc::new(
+            RuntimeServices::start(&config, RuntimeProfile::PcAgent)
+                .await
+                .expect("runtime services should start"),
+        );
+        let provider: Arc<dyn Provider> = Arc::new(TextOnlyProvider);
+        let factory_provider = Arc::clone(&provider);
+        let controller = Arc::new(
+            RuntimeController::new(
+                config_path,
+                config,
+                provider,
+                services.runtime_bindings(),
+                Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+            )
+            .expect("runtime controller should start"),
+        );
+        let facade = RuntimeFacade::new(Arc::clone(&controller), Arc::clone(&services));
+        facade
+            .initialize()
+            .await
+            .expect("runtime facade should initialize");
+        (services, controller, facade)
+    }
+
+    let root = tempfile::tempdir().expect("runtime test directory should be created");
+    let config_path = root.path().join("config.toml");
+    let mut config = restart_config(root.path());
+    config.agent.stream = true;
+    config.agent.max_concurrent_runs = 1;
+    config.runtime.max_outstanding_runs = 4;
+    config.runtime.resources.active_tasks = 8;
+    config
+        .save(&config_path)
+        .expect("complete initial config should be persisted");
+
+    let (services, controller, facade) = open_runtime(&config_path, config).await;
+    let restart_result = facade
+        .update_config(claw_config::ConfigPatch {
+            runtime: Some(claw_config::RuntimeConfigPatch {
+                max_outstanding_runs: Some(9),
+                ..Default::default()
+            }),
+            agent: Some(claw_config::AgentConfigPatch {
+                max_concurrent_runs: Some(2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("restart-required limits should persist");
+    assert!(restart_result.restart_required);
+    assert!(!restart_result.active_for_new_requests);
+
+    let current = facade.current_snapshot();
+    assert_eq!(current.config.agent.max_concurrent_runs, 1);
+    assert_eq!(current.config.runtime.max_outstanding_runs, 4);
+    let admission = services.kernel.admission_budget().snapshot();
+    assert_eq!(admission.active + admission.available_active, 1);
+    assert_eq!(facade.outstanding_capacity(), 4);
+
+    let hot_result = facade
+        .update_config(claw_config::ConfigPatch {
+            agent: Some(claw_config::AgentConfigPatch {
+                stream: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("hot config should persist");
+    assert!(!hot_result.restart_required);
+    assert!(hot_result.active_for_new_requests);
+
+    let current = facade.current_snapshot();
+    assert!(!current.config.agent.stream);
+    assert_eq!(current.config.agent.max_concurrent_runs, 1);
+    assert_eq!(current.config.runtime.max_outstanding_runs, 4);
+    let admission = services.kernel.admission_budget().snapshot();
+    assert_eq!(admission.active + admission.available_active, 1);
+    assert_eq!(facade.outstanding_capacity(), 4);
+
+    let persisted = Config::load(&config_path).expect("merged config should load");
+    assert!(!persisted.agent.stream);
+    assert_eq!(persisted.agent.max_concurrent_runs, 2);
+    assert_eq!(persisted.runtime.max_outstanding_runs, 9);
+
+    facade
+        .shutdown()
+        .await
+        .expect("initial runtime should shut down cleanly");
+    drop(facade);
+    drop(controller);
+    drop(services);
+
+    let restarted_config = Config::load(&config_path).expect("persisted config should reload");
+    let (services, _controller, facade) = open_runtime(&config_path, restarted_config).await;
+    assert!(!facade.current_snapshot().config.agent.stream);
+    assert_eq!(
+        facade.current_snapshot().config.agent.max_concurrent_runs,
+        2
+    );
+    assert_eq!(
+        facade
+            .current_snapshot()
+            .config
+            .runtime
+            .max_outstanding_runs,
+        9
+    );
+    let admission = services.kernel.admission_budget().snapshot();
+    assert_eq!(admission.active + admission.available_active, 2);
+    assert_eq!(facade.outstanding_capacity(), 9);
+    facade
+        .shutdown()
+        .await
+        .expect("reassembled runtime should shut down cleanly");
+}

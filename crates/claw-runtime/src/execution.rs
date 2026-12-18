@@ -29,6 +29,14 @@ pub enum RuntimeProfile {
 }
 
 impl RuntimeProfile {
+    /// Ordinary runs share this profile ceiling across the host and its agent leases.
+    pub(crate) fn max_concurrent_runs(self, configured: usize) -> usize {
+        match self {
+            Self::PcAgent => configured.max(1),
+            Self::EmbeddedAgent => 1,
+        }
+    }
+
     /// Convert into a tool profile.
     #[must_use]
     pub fn tool_profile(self) -> ToolProfile {

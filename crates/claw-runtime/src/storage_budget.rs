@@ -1458,7 +1458,7 @@ impl StorageBudget {
                         // a writer remains open. Read the current size through a
                         // file handle; an unreadable file must fail closed.
                         #[cfg(windows)]
-                        let size = live_file_size(&path);
+                        let size = self.entry_size(&path, live_file_size);
                         #[cfg(not(windows))]
                         let size = entry.metadata().map(|metadata| metadata.len());
                         let bytes = match size {
@@ -1587,6 +1587,29 @@ impl StorageBudget {
         } else {
             7
         }
+    }
+
+    #[cfg(windows)]
+    fn entry_size(
+        &self,
+        path: &Path,
+        mut read_size: impl FnMut(&Path) -> std::io::Result<u64>,
+    ) -> std::io::Result<u64> {
+        // A rotating log may be delete-pending between enumeration and open.
+        // Windows reports ERROR_ACCESS_DENIED until the deleting handle closes.
+        // Reopen briefly under the accounting lock. Only an actual NotFound
+        // can be handled as a disappearance by the caller.
+        let mut result = read_size(path);
+        for delay_ms in [1, 2, 4] {
+            if !result.as_ref().is_err_and(|e| e.raw_os_error() == Some(5))
+                || !path.starts_with(&self.layout.logs)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            result = read_size(path);
+        }
+        result
     }
 
     fn disappeared_sidecar(&self, path: &Path, error: &std::io::Error) -> bool {
@@ -5044,6 +5067,53 @@ mod tests {
             *budget.scan_remove_after_enumeration.lock().unwrap() = Some(path.clone());
             assert!(matches!(budget.status().await, Err(ClawError::Io(_))));
             assert!(!path.exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rotating_log_is_reopened_until_measured_or_confirmed_missing() {
+        let (_directory, budget, _) = fixture();
+        let path = budget.layout.logs.join("audit.manifest.json.previous");
+        fs::write(&path, b"manifest").unwrap();
+        for exists in [true, false] {
+            if !exists {
+                fs::remove_file(&path).unwrap();
+            }
+            let mut attempts = 0;
+            let result = budget.entry_size(&path, |candidate| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(std::io::Error::from_raw_os_error(5))
+                } else {
+                    live_file_size(candidate)
+                }
+            });
+            assert_eq!(attempts, 2);
+            if exists {
+                assert_eq!(result.unwrap(), 8);
+            } else {
+                assert!(budget.disappeared_sidecar(&path, &result.unwrap_err()));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn log_size_retries_are_bounded_and_other_read_errors_fail_immediately() {
+        let (_directory, budget, memory) = fixture();
+        let log = budget.layout.logs.join("audit.manifest.json.previous");
+        for (path, code, expected_attempts) in [(&log, 5, 4), (&log, 32, 1), (&memory, 5, 1)] {
+            let mut attempts = 0;
+            let error = budget
+                .entry_size(path, |_| {
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(code))
+                })
+                .unwrap_err();
+            assert_eq!(attempts, expected_attempts);
+            assert_eq!(error.raw_os_error(), Some(code));
+            assert!(!budget.disappeared_sidecar(path, &error));
         }
     }
 

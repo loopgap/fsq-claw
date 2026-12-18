@@ -756,13 +756,30 @@ pub enum RuntimeEventKind {
     },
 }
 
-/// Result returned by a successful configuration activation.
+/// Result of persisting and applying a configuration patch.
+///
+/// `generation` and `fingerprint` identify the active snapshot after the
+/// update. A patch has one activation phase for all of its fields: when it
+/// contains a restart-required field the complete patch is saved for the next
+/// restart and none of its fields becomes active now, so these values continue
+/// to identify the current active snapshot and `active_for_new_requests` is
+/// false.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConfigUpdateResult {
+    /// Generation of the active snapshot after this update.
     pub generation: u64,
+    /// Fingerprint of the active snapshot after this update.
     pub fingerprint: String,
+    /// Configuration paths included in the complete patch submitted by this
+    /// update. Entries are plain field paths such as `agent.stream` without
+    /// activation-phase suffixes; when `restart_required` is true none of them
+    /// is active yet.
     pub changed_fields: Vec<String>,
+    /// Whether the complete patch is active for new requests. False when the
+    /// whole patch is deferred to the next restart.
     pub active_for_new_requests: bool,
+    /// Whether this patch requires a restart. Scoped to this patch; it does
+    /// not report previously deferred changes already saved on disk.
     #[serde(default)]
     pub restart_required: bool,
 }
