@@ -13,7 +13,7 @@ Schema 与流程的唯一规范源：`docs/specs/2026-12-21-0.0.1-beta-final-spe
 | audit | `crates/claw-runtime`（audit/event ledger） | kernel | audit 契约（写失败显式失败） | self | append-only、写失败不静默降级 | 现役 / 2026-12-22 |
 | behavior-contracts | `scripts/runtime-contracts.json`（36 契约/281 requiredTests）+ TLA+ 模型 | contract | 自身即契约面 | self | 替换必先扩契约证等价（§13.6 五步） | 现役 / 2026-12-22 |
 | gui-platform | `crates/claw-gui`（GPUI 绑定） | upstream-reuse | gui-native-entrypoint/gui-release-build 门 + parity 走查 | gpui 0.3.0（Zed） | 本地 store 仅投影、facade 单入口 | 现役 / 2026-12-22 |
-| provider-transport | `crates/claw-providers`（`openai.rs` 双协议 Chat Completions/Responses + 自研 SSE/retry） | adapter | provider-completion/provider-tool-media 契约 + Provider trait 安全钩子 | self（候选 genai/async-openai/aither/rig） | 安全钩子/审计/预算语义不变；**决策待主代理分析+用户裁决（§13.7）** | 现役 / 2026-12-22 |
+| provider-transport | `crates/claw-providers`（`openai.rs` 双协议 Chat Completions/Responses + 自研 SSE/retry） | adapter | provider-completion/provider-tool-media 契约 + Provider trait 安全钩子 | self → genai 0.7.1 试点 | 安全钩子（resource_identity/capabilities/supports_request_cancellation/supports_bounded_io/tool_names_for_request/chat_with_context）必自研，仅复用商品协议传输层；**2026-12-22 用户裁决＝genai 单 provider 试点后推广（spec §13.10 第 5 项），实施待 greenlight** | 现役 / 2026-12-22 |
 | memory-store | `crates/claw-memory`（SQLite/FTS5） | adapter | storage-* 契约族 | sqlx 0.9 | 存储增长/恢复窗口契约、迁移可回滚 | 现役 / 2026-12-22 |
 | microduck-extension | `crates/claw-microduck` + `integrations/microduck` | contract+adapter | microduck-* 契约族 + motion scope 绑定 | robotd 上游锚定 | Q1（B9）后 runtime 零扩展知识；motion 绑原 lease+fingerprint+budget | 现役 / 2026-12-22 |
 
