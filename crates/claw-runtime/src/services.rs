@@ -10,7 +10,10 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(all(feature = "robot", unix))]
-use claw_api::extension::MicroduckExtension;
+use claw_api::extension::{
+    Channel, ExtensionHost, ExtensionManifest, MotionReservation, MotionScopeResolver,
+};
+use claw_api::extension::{Extension, ExtensionSockets};
 #[cfg(feature = "robot")]
 use claw_api::{Action, ActionKind};
 use claw_api::{Memory, SkillTemplate, Tool};
@@ -137,11 +140,11 @@ pub struct RuntimeServices {
     workspace_root: Arc<std::sync::RwLock<PathBuf>>,
     profile: RuntimeProfile,
     #[cfg(all(feature = "robot", unix))]
-    microduck_socket: Option<PathBuf>,
+    extension_socket: Option<PathBuf>,
     #[cfg(all(feature = "robot", unix))]
-    microduck_manifest: Option<claw_api::microduck::MicroduckManifest>,
+    extension_manifest: Option<ExtensionManifest>,
     #[cfg(all(feature = "robot", unix))]
-    microduck_motion: Option<Arc<dyn claw_api::extension::MotionReservation>>,
+    motion_reservation: Option<Arc<dyn MotionReservation>>,
     #[cfg(feature = "robot")]
     robot: Option<RobotRuntime>,
     skills: Vec<SkillTemplate>,
@@ -182,6 +185,7 @@ impl RuntimeServices {
             registered_tools,
             profile.tool_profile().capabilities(),
             Arc::new(crate::skill_run::Wiring::default()),
+            None,
         )?;
         Ok(registry.descriptors())
     }
@@ -301,7 +305,15 @@ impl RuntimeServices {
         config: &Config,
         profile: RuntimeProfile,
     ) -> Result<Self, RuntimeServiceError> {
-        Self::start_inner(config, profile, None, None, Vec::new()).await
+        Self::start_inner(
+            config,
+            profile,
+            None,
+            ExtensionSockets::default(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
     }
 
     /// Register host-selected tools through the same policy, registry and audit.
@@ -311,111 +323,43 @@ impl RuntimeServices {
         profile: RuntimeProfile,
         tools: Vec<Arc<dyn claw_api::Tool>>,
     ) -> Result<Self, RuntimeServiceError> {
-        Self::start_inner(config, profile, None, None, tools).await
-    }
-
-    /// Assemble a runtime with read-only health access to a host-selected Microduck socket.
-    ///
-    /// # Errors
-    /// Returns an error when the socket cannot be canonicalized, its path is not
-    /// absolute, a general robot is also configured, or runtime assembly fails.
-    #[cfg(all(feature = "robot", unix))]
-    pub async fn start_with_microduck(
-        config: &Config,
-        profile: RuntimeProfile,
-        socket: PathBuf,
-    ) -> Result<Self, RuntimeServiceError> {
-        let socket = Self::prepare_microduck_socket(config, &socket)?;
-        Self::start_inner(config, profile, Some(socket), None, Vec::new()).await
-    }
-
-    /// Assemble a runtime that additionally exposes bounded Microduck motion
-    /// over the official agent channel.
-    ///
-    /// `socket` is the operator socket that serves `robot.health`;
-    /// `agent_socket` is the dedicated agent listener that serves
-    /// `agent.*`. The official daemon starts the agent channel on its own
-    /// listener and refuses identical paths (robotd/src/main.rs:1183-1186 at
-    /// reference commit d13be2c1a2f4b1e0b0e499b08b92f870518b1384), so this
-    /// assembly keeps the two identities separate and rejects equality.
-    ///
-    /// The motion tool requires the `device-write` capability on top of the
-    /// read-only health capability. Motion intents stay bounded by the
-    /// daemon's agent arbitration: one exclusive lease per connection, a
-    /// deadline at most `MOTION_DEADLINE_HORIZON_MS` ahead of the observation,
-    /// and daemon-side stopping.
-    ///
-    /// # Errors
-    /// Same validation as [`RuntimeServices::start_with_microduck`] for both
-    /// sockets, plus the distinct-path requirement.
-    #[cfg(all(feature = "robot", unix))]
-    pub async fn start_with_microduck_motion(
-        config: &Config,
-        profile: RuntimeProfile,
-        socket: PathBuf,
-        agent_socket: PathBuf,
-    ) -> Result<Self, RuntimeServiceError> {
-        Self::start_with_microduck_motion_and_tools(
+        Self::start_inner(
             config,
             profile,
-            socket,
-            agent_socket,
+            None,
+            ExtensionSockets::default(),
             Vec::new(),
+            tools,
         )
         .await
     }
 
-    /// Assemble Microduck with additional host-selected tools through the same registry.
-    /// Additional tools retain extension provenance and cannot claim the builtin safety lane.
+    /// Generic extension assembly.
     ///
-    /// # Errors
-    /// Returns the same validation and registration errors as `start_with_microduck_motion`.
+    /// The host selects and validates sockets, owns the capability grants, and
+    /// supplies the concrete extension as a trait object; the runtime never
+    /// names a concrete extension crate. The policy gate is initialized and
+    /// engaged before the extension installs, and registration before that
+    /// point is rejected fail-closed.
     #[cfg(all(feature = "robot", unix))]
-    pub async fn start_with_microduck_motion_and_tools(
+    pub async fn start_with_extension(
         config: &Config,
         profile: RuntimeProfile,
-        socket: PathBuf,
-        agent_socket: PathBuf,
-        tools: Vec<Arc<dyn claw_api::Tool>>,
+        extension: Option<Arc<dyn Extension>>,
+        sockets: ExtensionSockets,
+        grants: Vec<String>,
+        tools: Vec<Arc<dyn Tool>>,
     ) -> Result<Self, RuntimeServiceError> {
-        let socket = Self::prepare_microduck_socket(config, &socket)?;
-        let agent_socket = Self::prepare_microduck_socket(config, &agent_socket)?;
-        if agent_socket == socket {
-            return Err(RuntimeServiceError::State(
-                "Microduck agent socket must be distinct from the robot.health socket".to_string(),
-            ));
-        }
-        Self::start_inner(config, profile, Some(socket), Some(agent_socket), tools).await
-    }
-
-    /// Validate and resolve a host-selected Microduck socket before assembly.
-    #[cfg(all(feature = "robot", unix))]
-    fn prepare_microduck_socket(
-        config: &Config,
-        socket: &Path,
-    ) -> Result<PathBuf, RuntimeServiceError> {
-        if !socket.is_absolute() {
-            return Err(RuntimeServiceError::State(
-                "Microduck socket path must be absolute".to_string(),
-            ));
-        }
-        if config.robot.is_some() {
-            return Err(RuntimeServiceError::State(
-                "Microduck integration cannot be combined with general robot configuration"
-                    .to_string(),
-            ));
-        }
-        socket.canonicalize().map_err(|error| {
-            RuntimeServiceError::State(format!("cannot resolve Microduck socket: {error}"))
-        })
+        Self::start_inner(config, profile, extension, sockets, grants, tools).await
     }
 
     async fn start_inner(
         config: &Config,
         profile: RuntimeProfile,
-        microduck_socket: Option<PathBuf>,
-        microduck_agent_socket: Option<PathBuf>,
-        host_tools: Vec<Arc<dyn claw_api::Tool>>,
+        extension: Option<Arc<dyn Extension>>,
+        sockets: ExtensionSockets,
+        grants: Vec<String>,
+        host_tools: Vec<Arc<dyn Tool>>,
     ) -> Result<Self, RuntimeServiceError> {
         if config
             .workspace
@@ -434,13 +378,18 @@ impl RuntimeServices {
             .validate()
             .map_err(claw_api::ClawError::Config)
             .map_err(RuntimeServiceError::Config)?;
-        #[cfg(not(all(feature = "robot", unix)))]
-        let _ = (&microduck_socket, &microduck_agent_socket);
         #[cfg(not(feature = "robot"))]
         if config.robot.is_some() {
             return Err(RuntimeServiceError::State(
                 "robot configuration requires the claw-runtime 'robot' feature".to_string(),
             ));
+        }
+        // On non-Unix / non-robot builds the extension and its sockets are
+        // assembled by the host; the runtime entry does not consume them here.
+        #[cfg(not(all(feature = "robot", unix)))]
+        {
+            let _ = extension;
+            let _ = sockets;
         }
         if !config.memory.backend.eq_ignore_ascii_case("sqlite") {
             return Err(RuntimeServiceError::State(format!(
@@ -458,29 +407,29 @@ impl RuntimeServices {
             RobotBrain::validate_config(robot)?;
         }
 
-        let capabilities = profile.tool_profile().capabilities().to_vec();
+        let mut capabilities: Vec<String> = profile
+            .tool_profile()
+            .capabilities()
+            .iter()
+            .copied()
+            .map(String::from)
+            .collect();
         #[cfg(feature = "robot")]
-        let capabilities = {
-            let mut capabilities = capabilities;
-            if config.robot.is_some() {
-                capabilities.push("device-read");
-                capabilities.push("device-write");
-            }
-            #[cfg(unix)]
-            if microduck_socket.is_some() {
-                capabilities.push("device-read");
-            }
-            // Motion is opt-in per host assembly and rides on the dedicated
-            // agent socket: the write capability is granted only when the
-            // host assembled the motion tool, so a health-only runtime
-            // cannot dispatch motion.
-            #[cfg(unix)]
-            if microduck_agent_socket.is_some() {
-                capabilities.push(claw_api::microduck::MOTION_CAPABILITY);
-            }
-            capabilities
-        };
-        let policy = PolicyGate::from_config(config).with_capabilities(capabilities.clone());
+        if config.robot.is_some() {
+            capabilities.push("device-read".into());
+            capabilities.push("device-write".into());
+        }
+        // Host-selected capability grants are decided by the host assembly,
+        // not by the runtime inspecting extension sockets.
+        capabilities.extend(grants);
+        let capability_refs: Vec<&str> = capabilities.iter().map(String::as_str).collect();
+
+        // The policy gate is initialized here before any extension tool may
+        // register. The extension host adapter starts unengaged and is engaged
+        // only after the policy exists; registration before that point fails
+        // closed (B9 invariant: an extension must not register or run ahead
+        // of policy initialization/engagement).
+        let policy = PolicyGate::from_config(config).with_capabilities(capability_refs.clone());
 
         let (registry, workspace_root_handle) = assemble_workspace_registry(config, profile)?;
         let mut registry = registry;
@@ -491,20 +440,20 @@ impl RuntimeServices {
         // motion scope resolver, and the skill run tool shares the same Wiring.
         let skill_run_wiring = Arc::new(crate::skill_run::Wiring::default());
         #[cfg(all(feature = "robot", unix))]
-        let (microduck_manifest, motion_slot) = match (&microduck_socket, &microduck_agent_socket) {
-            (None, None) => (None, None),
-            _ => {
-                let sockets = claw_api::extension::MicroduckSockets {
-                    health: microduck_socket.clone(),
-                    agent: microduck_agent_socket.clone(),
-                };
-                let adapter = MicroduckHostAdapter {
+        let (extension_manifest, motion_slot) = match extension.as_ref() {
+            None => (None, None),
+            Some(extension) => {
+                let engaged = Arc::new(AtomicBool::new(false));
+                let adapter = ExtensionHostAdapter {
                     sockets: &sockets,
-                    resolver: Arc::clone(&skill_run_wiring)
-                        as Arc<dyn claw_api::extension::MotionScopeResolver>,
+                    resolver: Arc::clone(&skill_run_wiring) as Arc<dyn MotionScopeResolver>,
                     registered: StdMutex::new(Vec::new()),
+                    engaged: Arc::clone(&engaged),
                 };
-                let install = claw_microduck::extension()
+                // Policy is initialized above; engage the adapter before the
+                // extension may register anything.
+                engaged.store(true, Ordering::Release);
+                let install = extension
                     .install(&adapter, &sockets)
                     .map_err(|error| RuntimeServiceError::Extension(error.to_string()))?;
                 for (tool, provenance) in adapter
@@ -515,7 +464,7 @@ impl RuntimeServices {
                 {
                     registry.register_arc_with_source(tool, &provenance)?;
                 }
-                (Some(install.manifest.clone()), install.motion)
+                (Some(install.manifest), install.motion)
             }
         };
         #[cfg(feature = "robot")]
@@ -541,12 +490,19 @@ impl RuntimeServices {
         #[cfg(not(feature = "robot"))]
         let registered_tools = registry.names();
         let mut registry = registry;
+        #[cfg(all(feature = "robot", unix))]
+        let motion_tool = motion_slot
+            .as_ref()
+            .map(|reservation| reservation.motion_tool_name());
+        #[cfg(not(all(feature = "robot", unix)))]
+        let motion_tool: Option<&str> = None;
         let (skill_templates, extension_diagnostics, skill_run_wiring) = register_runtime_skills(
             config,
             &mut registry,
             registered_tools,
-            &capabilities,
+            &capability_refs,
             skill_run_wiring,
+            motion_tool,
         )?;
         let skills = skill_templates.as_ref().clone();
         let runtime_memory_dir = resolve_runtime_path(&config.workspace.memory_dir)?;
@@ -878,11 +834,11 @@ impl RuntimeServices {
             workspace_root: workspace_root_handle,
             profile,
             #[cfg(all(feature = "robot", unix))]
-            microduck_socket,
+            extension_socket: sockets.health,
             #[cfg(all(feature = "robot", unix))]
-            microduck_manifest,
+            extension_manifest,
             #[cfg(all(feature = "robot", unix))]
-            microduck_motion: motion_slot,
+            motion_reservation: motion_slot,
             #[cfg(feature = "robot")]
             robot,
             skills,
@@ -916,10 +872,8 @@ impl RuntimeServices {
     }
 
     #[cfg(all(feature = "robot", unix))]
-    pub(crate) fn microduck_motion(
-        &self,
-    ) -> Option<&Arc<dyn claw_api::extension::MotionReservation>> {
-        self.microduck_motion.as_ref()
+    pub(crate) fn motion_reservation(&self) -> Option<&Arc<dyn MotionReservation>> {
+        self.motion_reservation.as_ref()
     }
 
     #[must_use]
@@ -1022,8 +976,8 @@ impl RuntimeServices {
         .with_task_version_clock(Arc::clone(&self.task_version_clock));
         #[cfg(all(feature = "robot", unix))]
         let bindings = bindings
-            .with_microduck_socket(self.microduck_socket.clone())
-            .with_microduck_manifest(self.microduck_manifest.clone());
+            .with_extension_socket(self.extension_socket.clone())
+            .with_extension_manifest(self.extension_manifest.clone());
         Arc::new(bindings)
     }
 
@@ -1549,19 +1503,26 @@ type RegisteredRuntimeSkills = (
 type RegisteredExtensionTool = (Arc<dyn Tool>, String);
 
 #[cfg(all(feature = "robot", unix))]
-struct MicroduckHostAdapter<'a> {
-    sockets: &'a claw_api::extension::MicroduckSockets,
-    resolver: Arc<dyn claw_api::extension::MotionScopeResolver>,
+struct ExtensionHostAdapter<'a> {
+    sockets: &'a ExtensionSockets,
+    resolver: Arc<dyn MotionScopeResolver>,
     registered: StdMutex<Vec<RegisteredExtensionTool>>,
+    engaged: Arc<AtomicBool>,
 }
 
 #[cfg(all(feature = "robot", unix))]
-impl claw_api::extension::ExtensionHost for MicroduckHostAdapter<'_> {
+impl ExtensionHost for ExtensionHostAdapter<'_> {
     fn register_tool(
         &self,
         tool: Arc<dyn Tool>,
         provenance: &str,
     ) -> Result<(), claw_api::extension::ToolRegistrationError> {
+        // Fail-closed: an extension must not register or run ahead of policy
+        // initialization/engagement. The host only clears this flag after the
+        // policy gate exists; any earlier registration is rejected explicitly.
+        if !self.engaged.load(Ordering::Acquire) {
+            return Err(claw_api::extension::ToolRegistrationError::PolicyNotEngaged);
+        }
         let mut registered = self
             .registered
             .lock()
@@ -1570,14 +1531,14 @@ impl claw_api::extension::ExtensionHost for MicroduckHostAdapter<'_> {
         Ok(())
     }
 
-    fn socket_path(&self, channel: claw_api::extension::MicroduckChannel) -> Option<PathBuf> {
+    fn socket_path(&self, channel: Channel) -> Option<PathBuf> {
         match channel {
-            claw_api::extension::MicroduckChannel::Health => self.sockets.health.clone(),
-            claw_api::extension::MicroduckChannel::Agent => self.sockets.agent.clone(),
+            Channel::Health => self.sockets.health.clone(),
+            Channel::Agent => self.sockets.agent.clone(),
         }
     }
 
-    fn scope_resolver(&self) -> Arc<dyn claw_api::extension::MotionScopeResolver> {
+    fn scope_resolver(&self) -> Arc<dyn MotionScopeResolver> {
         Arc::clone(&self.resolver)
     }
 
@@ -1592,6 +1553,7 @@ fn register_runtime_skills(
     registered_tools: Vec<String>,
     granted_capabilities: &[&str],
     wiring: Arc<crate::skill_run::Wiring>,
+    motion_tool: Option<&str>,
 ) -> Result<RegisteredRuntimeSkills, RuntimeServiceError> {
     let mut skills = Vec::new();
     let mut extension_diagnostics = Vec::new();
@@ -1661,16 +1623,16 @@ fn register_runtime_skills(
                     }
                 }
                 if contract.preconditions.motion_available
-                    && !registered_tools
-                        .iter()
-                        .any(|registered| registered == claw_api::microduck::MOTION_TOOL)
+                    && motion_tool.is_none_or(|name| {
+                        !registered_tools.iter().any(|registered| registered == name)
+                    })
                 {
                     report.diagnostics.push(SkillDiagnostic {
                         source: template.source.clone(),
                         message: format!(
                             "skill '{}' references missing tool '{}'",
                             template.id,
-                            claw_api::microduck::MOTION_TOOL
+                            motion_tool.unwrap_or("motion")
                         ),
                     });
                 }
@@ -2701,6 +2663,49 @@ mod checkpoint_space_tests;
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "robot", unix))]
+    #[test]
+    fn extension_registration_before_policy_engage_is_rejected() {
+        use claw_api::extension::ToolRegistrationError;
+
+        struct DummyTool;
+
+        #[async_trait::async_trait]
+        impl claw_api::Tool for DummyTool {
+            fn name(&self) -> &str {
+                "extension_dummy"
+            }
+            fn description(&self) -> &str {
+                "dummy registration probe"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            async fn execute(&self, _: serde_json::Value) -> claw_api::Result<String> {
+                Err(claw_api::ClawError::Execution("unused".into()))
+            }
+        }
+
+        let sockets = ExtensionSockets::default();
+        let engaged = Arc::new(AtomicBool::new(false));
+        let adapter = ExtensionHostAdapter {
+            sockets: &sockets,
+            resolver: Arc::new(crate::skill_run::Wiring::default()) as Arc<dyn MotionScopeResolver>,
+            registered: StdMutex::new(Vec::new()),
+            engaged: Arc::clone(&engaged),
+        };
+        let tool = Arc::new(DummyTool) as Arc<dyn claw_api::Tool>;
+
+        // Fail-closed: registration ahead of policy engagement is rejected explicitly.
+        assert!(matches!(
+            adapter.register_tool(tool.clone(), "builtin"),
+            Err(ToolRegistrationError::PolicyNotEngaged)
+        ));
+
+        engaged.store(true, Ordering::Release);
+        assert!(adapter.register_tool(tool, "builtin").is_ok());
+    }
+
     #[test]
     fn read_only_tool_catalog_preserves_builtins_and_skill_run_without_files() {
         let root = tempfile::tempdir().unwrap();
@@ -2747,653 +2752,6 @@ mod tests {
             RuntimeServices::tool_catalog_read_only(&config, RuntimeProfile::PcAgent).unwrap_err();
         assert!(matches!(error, RuntimeServiceError::Extension(_)));
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
-    }
-
-    #[cfg(all(feature = "robot", unix))]
-    async fn microduck_test_facade(
-        config: &Config,
-        services: Arc<RuntimeServices>,
-    ) -> Arc<crate::RuntimeFacade> {
-        struct NoModel;
-        #[async_trait::async_trait]
-        impl claw_api::Provider for NoModel {
-            fn name(&self) -> &'static str {
-                "motion-assembly-no-model"
-            }
-            async fn is_available(&self) -> bool {
-                true
-            }
-            async fn chat(
-                &self,
-                _: &claw_api::ChatRequest,
-            ) -> claw_api::Result<claw_api::Response> {
-                Err(claw_api::ClawError::Provider(
-                    "explicit stop must not call a model".into(),
-                ))
-            }
-            async fn stream_chat(
-                &self,
-                _: &claw_api::ChatRequest,
-            ) -> claw_api::Result<
-                Box<
-                    dyn futures::Stream<Item = claw_api::Result<claw_api::StreamChunk>>
-                        + Send
-                        + Unpin,
-                >,
-            > {
-                Err(claw_api::ClawError::Provider(
-                    "explicit stop must not stream a model".into(),
-                ))
-            }
-            async fn warmup(&self) -> claw_api::Result<()> {
-                Ok(())
-            }
-            async fn models(&self) -> claw_api::Result<Vec<String>> {
-                Ok(Vec::new())
-            }
-        }
-        services
-            .session_manager()
-            .ensure_session("motion-thread", "Motion contract")
-            .await
-            .unwrap();
-        let provider: Arc<dyn claw_api::Provider> = Arc::new(NoModel);
-        let factory = provider.clone();
-        let controller = Arc::new(
-            crate::RuntimeController::new(
-                config.workspace.root.join("config.toml"),
-                config.clone(),
-                provider,
-                services.runtime_bindings(),
-                Arc::new(move |_| Ok(factory.clone())),
-            )
-            .unwrap(),
-        );
-        let facade = crate::RuntimeFacade::new(controller, services);
-        facade.initialize().await.unwrap();
-        facade
-    }
-
-    #[cfg(all(feature = "robot", unix))]
-    #[tokio::test]
-    async fn start_with_microduck_motion_rejects_invalid_sockets() {
-        let root = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        config.workspace.root = root.path().to_path_buf();
-        config.workspace.memory_dir = root.path().join("runtime");
-        config.workspace.logs_dir = root.path().join("logs");
-        config.workspace.temp_dir = root.path().join("tmp");
-        config.memory.path = root.path().join("memory.db");
-        let existing = root.path().join("existing.sock");
-        std::fs::write(&existing, b"").unwrap();
-        let missing = RuntimeServices::start_with_microduck_motion(
-            &config,
-            RuntimeProfile::PcAgent,
-            root.path().join("missing.sock"),
-            existing.clone(),
-        )
-        .await;
-        assert!(
-            matches!(missing, Err(RuntimeServiceError::State(message)) if message.contains("cannot resolve Microduck socket"))
-        );
-        let missing_agent = RuntimeServices::start_with_microduck_motion(
-            &config,
-            RuntimeProfile::PcAgent,
-            existing.clone(),
-            root.path().join("missing-agent.sock"),
-        )
-        .await;
-        assert!(
-            matches!(missing_agent, Err(RuntimeServiceError::State(message)) if message.contains("cannot resolve Microduck socket"))
-        );
-        let relative = RuntimeServices::start_with_microduck_motion(
-            &config,
-            RuntimeProfile::PcAgent,
-            std::path::PathBuf::from("relative.sock"),
-            existing.clone(),
-        )
-        .await;
-        assert!(
-            matches!(relative, Err(RuntimeServiceError::State(message)) if message.contains("must be absolute"))
-        );
-        // The official daemon refuses identical operator and agent paths
-        // (robotd/src/main.rs:1183-1186); the assembly mirrors that guard.
-        let identical = RuntimeServices::start_with_microduck_motion(
-            &config,
-            RuntimeProfile::PcAgent,
-            existing.clone(),
-            existing,
-        )
-        .await;
-        assert!(
-            matches!(identical, Err(RuntimeServiceError::State(message)) if message.contains("must be distinct"))
-        );
-    }
-
-    #[cfg(all(feature = "robot", unix))]
-    #[tokio::test]
-    async fn microduck_motion_registers_tool_and_grants_motion_capability() {
-        use claw_api::ExecutionState;
-        use claw_api::microduck::{MOTION_DEADLINE_HORIZON_MS, MOTION_TOOL};
-        use serde_json::{Value, json};
-        use std::time::Duration;
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::UnixListener;
-
-        let root = tempfile::tempdir().unwrap();
-        let socket = root.path().join("robotd.sock");
-        let health_listener = UnixListener::bind(&socket).unwrap();
-        let agent_socket = root.path().join("robotd-agent.sock");
-        let agent_listener = UnixListener::bind(&agent_socket).unwrap();
-        let mut config = Config::default();
-        config.workspace.root = root.path().to_path_buf();
-        config.workspace.memory_dir = root.path().join("runtime");
-        config.workspace.logs_dir = root.path().join("logs");
-        config.workspace.temp_dir = root.path().join("tmp");
-        config.memory.path = root.path().join("memory.db");
-        let baseline = RuntimeServices::start(&config, RuntimeProfile::PcAgent)
-            .await
-            .unwrap();
-        let baseline_names: std::collections::BTreeSet<_> =
-            baseline.kernel().tool_names().into_iter().collect();
-        baseline.shutdown().await.unwrap();
-        let services = Arc::new(
-            RuntimeServices::start_with_microduck_motion(
-                &config,
-                RuntimeProfile::PcAgent,
-                socket.clone(),
-                agent_socket.clone(),
-            )
-            .await
-            .unwrap(),
-        );
-        let newly_registered: Vec<String> = services
-            .kernel()
-            .tool_names()
-            .into_iter()
-            .filter(|name| !baseline_names.contains(name))
-            .collect();
-        assert!(newly_registered.contains(&"microduck_health".to_string()));
-        assert!(newly_registered.contains(&MOTION_TOOL.to_string()));
-        let motion_tool = services.kernel().get_tool(MOTION_TOOL).unwrap();
-        assert!(motion_tool.physical_resource().is_some());
-        assert_eq!(
-            motion_tool.physical_resource(),
-            services
-                .kernel()
-                .get_tool("microduck_health")
-                .unwrap()
-                .physical_resource()
-        );
-        assert_eq!(
-            motion_tool.required_capabilities(),
-            ["device-read", "device-write"]
-        );
-        assert!(
-            motion_tool
-                .semantics_for(&json!({"action": "move"}))
-                .external_side_effect
-        );
-        assert!(
-            motion_tool
-                .semantics_for(&json!({"action": "observe"}))
-                .read_only
-        );
-
-        // Prove the motion capability grant end to end with the low-risk
-        // stop action: it requires device-write, so a health-only runtime
-        // would deny it before any socket contact. The stop traffic must
-        // reach the agent socket only.
-        let facade = microduck_test_facade(&config, services.clone()).await;
-        let mut fake = tokio::spawn(async move {
-            let (stream, _) = agent_listener.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            for (method, result) in [
-                (
-                    "agent.observe",
-                    json!({"session": "fake", "observation": 4, "captured_ms": 1_000}),
-                ),
-                (
-                    "agent.acquire",
-                    json!({"session": "fake", "lease": "fake-lease", "expires_ms": 1_500}),
-                ),
-            ] {
-                let mut line = String::new();
-                stream.read_line(&mut line).await.unwrap();
-                let request: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(request["method"], method);
-                let response = json!({"jsonrpc":"2.0", "id":request["id"], "result":result});
-                stream
-                    .get_mut()
-                    .write_all(format!("{response}\n").as_bytes())
-                    .await
-                    .unwrap();
-            }
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["method"], "agent.stop");
-            assert_eq!(request["params"]["action_id"], "kernel-stop");
-            assert_eq!(
-                request["params"]["deadline_ms"],
-                1_000 + MOTION_DEADLINE_HORIZON_MS
-            );
-            let response = json!({"jsonrpc":"2.0","id":request["id"],"result":{"action_id":"kernel-stop","accepted":true}});
-            stream
-                .get_mut()
-                .write_all(format!("{response}\n").as_bytes())
-                .await
-                .unwrap();
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["method"], "agent.observe");
-            let response = json!({"jsonrpc":"2.0","id":request["id"],"result":{"session":"fake","observation":8,"captured_ms":1_010,"state":{"move":{"requested":[0,0,0],"applied":[0,0,0]}}}});
-            stream
-                .get_mut()
-                .write_all(format!("{response}\n").as_bytes())
-                .await
-                .unwrap();
-            let mut line = String::new();
-            assert_eq!(stream.read_line(&mut line).await.unwrap(), 0);
-        });
-        let accepted = facade
-            .start_tool(
-                claw_api::CommandRequest {
-                    thread_id: "motion-thread".into(),
-                    request_id: "motion-assembly-stop".into(),
-                    user_message: "stop the microduck".into(),
-                    snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
-                    agent_id: None,
-                    input_parts: Vec::new(),
-                    skill_invocations: None,
-                },
-                claw_api::ToolCall {
-                    id: "kernel-stop".into(),
-                    function: claw_api::FunctionCall {
-                        name: MOTION_TOOL.into(),
-                        arguments: json!({"action":"stop"}).to_string(),
-                    },
-                },
-            )
-            .await
-            .unwrap();
-        let outcome = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let state = facade
-                    .get_run_snapshot(&accepted.run_id)
-                    .await
-                    .unwrap()
-                    .state;
-                if state.is_terminal() || state == claw_api::RunLifecycleState::RecoveryRequired {
-                    return facade.tool_outcome(&accepted.run_id).await.unwrap();
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        if !matches!(&outcome, Ok(GraphOutcome::Completed(result)) if result.state == ExecutionState::Succeeded)
-        {
-            fake.abort();
-            let _ = fake.await;
-            facade.shutdown().await.unwrap();
-            panic!("motion dispatch failed before fake protocol completed: {outcome:?}");
-        }
-        let GraphOutcome::Completed(result) = outcome.unwrap() else {
-            unreachable!()
-        };
-        match tokio::time::timeout(Duration::from_secs(10), &mut fake).await {
-            Ok(joined) => joined.unwrap(),
-            Err(error) => {
-                fake.abort();
-                let _ = fake.await;
-                panic!("fake protocol did not finish: {error}");
-            }
-        }
-        assert_eq!(result.state, ExecutionState::Succeeded);
-        let output = result.output.structured_value().unwrap();
-        assert_eq!(output["request_status"], "accepted");
-        assert_eq!(output["application_status"], "velocity_intent_cleared");
-        // The agent-only exchange must leave the health socket untouched.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), health_listener.accept())
-                .await
-                .is_err()
-        );
-        facade.shutdown().await.unwrap();
-    }
-
-    #[cfg(all(feature = "robot", unix))]
-    #[tokio::test]
-    async fn microduck_health_and_motion_tools_use_distinct_sockets() {
-        use claw_api::microduck::{HEALTH_TOOL, MOTION_TOOL};
-        use claw_api::{ExecutionRequest, ExecutionState};
-        use serde_json::{Value, json};
-        use std::time::Duration;
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::UnixListener;
-
-        let root = tempfile::tempdir().unwrap();
-        let socket = root.path().join("robotd.sock");
-        let health_listener = Arc::new(tokio::sync::Mutex::new(
-            UnixListener::bind(&socket).unwrap(),
-        ));
-        let agent_socket = root.path().join("robotd-agent.sock");
-        let agent_listener = UnixListener::bind(&agent_socket).unwrap();
-        let mut config = Config::default();
-        config.workspace.root = root.path().to_path_buf();
-        config.workspace.memory_dir = root.path().join("runtime");
-        config.workspace.logs_dir = root.path().join("logs");
-        config.workspace.temp_dir = root.path().join("tmp");
-        config.memory.path = root.path().join("memory.db");
-        let services = Arc::new(
-            RuntimeServices::start_with_microduck_motion(
-                &config,
-                RuntimeProfile::PcAgent,
-                socket.clone(),
-                agent_socket.clone(),
-            )
-            .await
-            .unwrap(),
-        );
-
-        let facade = microduck_test_facade(&config, services.clone()).await;
-
-        // Health traffic must reach the operator socket and never the agent
-        // socket.
-        let health_fake_listener = Arc::clone(&health_listener);
-        let health_fake = tokio::spawn(async move {
-            let (stream, _) = health_fake_listener.lock().await.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(
-                request,
-                json!({"jsonrpc": "2.0", "id": 1, "method": "robot.health"})
-            );
-            let response = json!({"jsonrpc":"2.0","id":1,"result":{"healthy":true}});
-            stream
-                .get_mut()
-                .write_all(format!("{response}\n").as_bytes())
-                .await
-                .unwrap();
-        });
-        let health_request = ExecutionRequest::new(
-            "trace",
-            "read health",
-            Action::new(
-                "kernel-health",
-                ActionKind::Custom(HEALTH_TOOL.into()),
-                HEALTH_TOOL,
-                json!({}),
-            ),
-        );
-        let health_result = services.kernel().dispatch(health_request).await;
-        health_fake.await.unwrap();
-        assert_eq!(health_result.state, ExecutionState::Succeeded);
-        let health = health_result.output.structured_value().unwrap();
-        assert_eq!(health["healthy"], true);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), agent_listener.accept())
-                .await
-                .is_err()
-        );
-
-        // Motion traffic must reach the agent socket and never the operator
-        // socket.
-        let mut motion_fake = tokio::spawn(async move {
-            let (stream, _) = agent_listener.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            for (method, result) in [
-                (
-                    "agent.observe",
-                    json!({"session": "fake", "observation": 1, "captured_ms": 500}),
-                ),
-                (
-                    "agent.acquire",
-                    json!({"session": "fake", "lease": "fake-lease", "expires_ms": 1_000}),
-                ),
-            ] {
-                let mut line = String::new();
-                stream.read_line(&mut line).await.unwrap();
-                let request: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(request["method"], method);
-                let response = json!({"jsonrpc":"2.0", "id":request["id"], "result":result});
-                stream
-                    .get_mut()
-                    .write_all(format!("{response}\n").as_bytes())
-                    .await
-                    .unwrap();
-            }
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["method"], "agent.stop");
-            let response = json!({"jsonrpc":"2.0","id":request["id"],"result":{"action_id":"kernel-stop","accepted":true}});
-            stream
-                .get_mut()
-                .write_all(format!("{response}\n").as_bytes())
-                .await
-                .unwrap();
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["method"], "agent.observe");
-            let response = json!({"jsonrpc":"2.0","id":request["id"],"result":{"session":"fake","observation":8,"captured_ms":1_010,"state":{"move":{"requested":[0,0,0],"applied":[0,0,0]}}}});
-            stream
-                .get_mut()
-                .write_all(format!("{response}\n").as_bytes())
-                .await
-                .unwrap();
-            let mut line = String::new();
-            assert_eq!(stream.read_line(&mut line).await.unwrap(), 0);
-        });
-        let accepted = facade
-            .start_tool(
-                claw_api::CommandRequest {
-                    thread_id: "motion-thread".into(),
-                    request_id: "distinct-sockets-stop".into(),
-                    user_message: "stop the microduck".into(),
-                    snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
-                    agent_id: None,
-                    input_parts: Vec::new(),
-                    skill_invocations: None,
-                },
-                claw_api::ToolCall {
-                    id: "kernel-stop".into(),
-                    function: claw_api::FunctionCall {
-                        name: MOTION_TOOL.into(),
-                        arguments: json!({"action":"stop"}).to_string(),
-                    },
-                },
-            )
-            .await
-            .unwrap();
-        let stop_result = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let state = facade
-                    .get_run_snapshot(&accepted.run_id)
-                    .await
-                    .unwrap()
-                    .state;
-                if state.is_terminal() || state == claw_api::RunLifecycleState::RecoveryRequired {
-                    return facade.tool_outcome(&accepted.run_id).await.unwrap();
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        if !matches!(&stop_result, Ok(GraphOutcome::Completed(result)) if result.state == ExecutionState::Succeeded)
-        {
-            motion_fake.abort();
-            let _ = motion_fake.await;
-            facade.shutdown().await.unwrap();
-            panic!("distinct-socket motion dispatch failed: {stop_result:?}");
-        }
-        match tokio::time::timeout(Duration::from_secs(10), &mut motion_fake).await {
-            Ok(joined) => joined.unwrap(),
-            Err(error) => {
-                motion_fake.abort();
-                let _ = motion_fake.await;
-                panic!("distinct-socket fake did not finish: {error}");
-            }
-        }
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), async {
-                health_listener.lock().await.accept().await
-            })
-            .await
-            .is_err()
-        );
-        facade.shutdown().await.unwrap();
-    }
-
-    #[cfg(all(feature = "robot", unix))]
-    #[tokio::test]
-    async fn microduck_motion_graph_persists_prepared_before_the_move_frame() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use crate::graph::CheckpointStore;
-        use crate::{Interrupt, ToolActionPhase};
-        use claw_api::microduck::{MOTION_DEADLINE_HORIZON_MS, MOTION_TOOL};
-        use claw_microduck::motion::MicroduckMotionTool;
-        use claw_tools::ToolRegistry;
-        use serde_json::{Value, json};
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::UnixListener;
-
-        const RUN_ID: &str = "microduck-motion-graph-run";
-        const ACTION_ID: &str = "microduck-motion-move";
-
-        let temp = tempfile::tempdir().unwrap();
-        // The motion tool speaks to the dedicated agent socket; this fake
-        // listener plays that role.
-        let socket = temp.path().join("robotd-agent.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let database_url = format!(
-            "sqlite://{}?mode=rwc",
-            temp.path().join("graph.db").display()
-        );
-        let store = Arc::new(SqliteCheckpointStore::new(&database_url).await.unwrap());
-        let moves = Arc::new(AtomicUsize::new(0));
-        let fake_store = Arc::clone(&store);
-        let fake_moves = Arc::clone(&moves);
-        let fake = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            for (method, result) in [
-                (
-                    "agent.observe",
-                    json!({"session": "fake", "observation": 4, "captured_ms": 1_000}),
-                ),
-                (
-                    "agent.acquire",
-                    json!({"session": "fake", "lease": "fake-lease", "expires_ms": 1_500}),
-                ),
-            ] {
-                let mut line = String::new();
-                stream.read_line(&mut line).await.unwrap();
-                let request: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(request["method"], method);
-                let response = json!({"jsonrpc":"2.0", "id":request["id"], "result":result});
-                stream
-                    .get_mut()
-                    .write_all(format!("{response}\n").as_bytes())
-                    .await
-                    .unwrap();
-            }
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["method"], "agent.move");
-            assert_eq!(request["params"]["action_id"], ACTION_ID);
-            assert_eq!(request["params"]["observation"], 4);
-            assert_eq!(
-                request["params"]["deadline_ms"],
-                1_000 + MOTION_DEADLINE_HORIZON_MS
-            );
-            assert_eq!(
-                fake_store
-                    .load_action(RUN_ID, ACTION_ID)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .phase,
-                ToolActionPhase::Prepared
-            );
-            fake_moves.fetch_add(1, Ordering::SeqCst);
-            // Drop without replying: the acknowledgment is lost, so the
-            // action stays uncertain and must never be replayed.
-        });
-
-        let registry = ToolRegistry::with_tools(vec![Arc::new(MicroduckMotionTool::new(socket))]);
-        let policy = PolicyGate::default().with_capabilities(["device-write"]);
-        let runner = GraphRunner::new(
-            Arc::new(ExecutionKernel::new(registry, policy)),
-            Arc::clone(&store) as Arc<dyn CheckpointStore>,
-        );
-        let command = |run_id: &'static str| GraphCommand::Start {
-            run_id: run_id.into(),
-            thread_id: "thread".into(),
-            goal: "queue one bounded motion".into(),
-            action: Action::new(
-                ACTION_ID,
-                ActionKind::Custom(MOTION_TOOL.into()),
-                MOTION_TOOL,
-                json!({"action": "move", "vx": 0.01, "vy": 0.0, "vyaw": 0.0}),
-            ),
-        };
-        assert!(matches!(
-            runner.command(command(RUN_ID)).await,
-            GraphOutcome::Interrupted(Interrupt::Confirmation { .. })
-        ));
-        let outcome = runner
-            .command(GraphCommand::Resume {
-                run_id: RUN_ID.into(),
-                approved: true,
-            })
-            .await;
-        fake.await.unwrap();
-        assert_eq!(moves.load(Ordering::SeqCst), 1);
-        assert!(
-            matches!(
-                outcome,
-                GraphOutcome::Interrupted(Interrupt::UncertainSideEffect { .. })
-            ),
-            "{outcome:?}"
-        );
-        assert_eq!(
-            store
-                .load_action(RUN_ID, ACTION_ID)
-                .await
-                .unwrap()
-                .unwrap()
-                .phase,
-            ToolActionPhase::Uncertain
-        );
-
-        // Reopening the same run must not resend the move frame.
-        for outcome in [
-            runner.command(command(RUN_ID)).await,
-            runner
-                .command(GraphCommand::Resume {
-                    run_id: RUN_ID.into(),
-                    approved: true,
-                })
-                .await,
-        ] {
-            assert!(
-                matches!(
-                    outcome,
-                    GraphOutcome::Interrupted(Interrupt::UncertainSideEffect { .. })
-                ),
-                "{outcome:?}"
-            );
-        }
-        assert_eq!(moves.load(Ordering::SeqCst), 1);
-        drop(runner);
-        store.close().await;
     }
 
     #[tokio::test]
@@ -4637,93 +3995,5 @@ mod tests {
         );
         second.shutdown().await.unwrap();
         first.shutdown().await.unwrap();
-    }
-
-    /// The shipped skill sources at the repository root. The motion skill
-    /// there is the artifact the contract tests exercise end to end.
-    #[cfg(all(feature = "robot", unix))]
-    fn shipped_skills_dir() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills")
-    }
-
-    #[cfg(all(feature = "robot", unix))]
-    fn config_with_skill_source(root: &Path, skills: PathBuf) -> Config {
-        let mut config = Config::default();
-        config.workspace.root = root.to_path_buf();
-        config.workspace.memory_dir = root.join("runtime");
-        config.workspace.logs_dir = root.join("logs");
-        config.workspace.temp_dir = root.join("tmp");
-        config.memory.path = root.join("memory.db");
-        config.extensions.skills = vec![claw_config::SkillSourceConfig {
-            path: skills,
-            required: false,
-            // 保持既有行为：技能模型调用仅由任务预算自身期限约束。
-            timeout_ms: None,
-        }];
-        config
-    }
-
-    #[cfg(all(feature = "robot", unix))]
-    #[tokio::test]
-    async fn motion_skill_dropped_on_health_only_host() {
-        use tokio::net::UnixListener;
-
-        let root = tempfile::tempdir().unwrap();
-        let socket = root.path().join("robotd.sock");
-        // Bind the health socket so assembly can canonicalize the path; the
-        // daemon itself is never contacted by assembly.
-        let _health_listener = UnixListener::bind(&socket).unwrap();
-        let config = config_with_skill_source(root.path(), shipped_skills_dir());
-        let services =
-            RuntimeServices::start_with_microduck(&config, RuntimeProfile::PcAgent, socket.clone())
-                .await
-                .unwrap();
-        assert!(
-            services
-                .skills()
-                .iter()
-                .all(|template| template.id != "microduck-motion-intent"),
-            "the motion skill must be dropped from a health-only host, got: {:?}",
-            services
-                .skills()
-                .iter()
-                .map(|t| t.id.clone())
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            services.extension_diagnostics().iter().any(|diagnostic| {
-                diagnostic.message.contains("microduck-motion-intent")
-                    && diagnostic.message.contains("references missing tool")
-            }),
-            "the drop must be explained by a missing-tool diagnostic: {:?}",
-            services.extension_diagnostics()
-        );
-        services.shutdown().await.unwrap();
-    }
-
-    #[cfg(all(feature = "robot", unix))]
-    #[tokio::test]
-    async fn motion_skill_reports_ungranted_capability() {
-        use tokio::net::UnixListener;
-
-        let root = tempfile::tempdir().unwrap();
-        let socket = root.path().join("robotd.sock");
-        let _health_listener = UnixListener::bind(&socket).unwrap();
-        let config = config_with_skill_source(root.path(), shipped_skills_dir());
-        let services =
-            RuntimeServices::start_with_microduck(&config, RuntimeProfile::PcAgent, socket)
-                .await
-                .unwrap();
-        assert!(
-            services.extension_diagnostics().iter().any(|diagnostic| {
-                diagnostic.message.contains("microduck-motion-intent")
-                    && diagnostic
-                        .message
-                        .contains("requires ungranted capability 'device-write'")
-            }),
-            "the health-only host must report the ungranted device-write capability: {:?}",
-            services.extension_diagnostics()
-        );
-        services.shutdown().await.unwrap();
     }
 }

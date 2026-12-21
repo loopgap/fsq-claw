@@ -15,7 +15,6 @@ use claw_api::host::{
     HostOperation as Operation, HostRequest as Request, HostRequestV2, HostResourceStatus,
     MODEL_IDENTITY_NONCE_BYTES, MODEL_IDENTITY_PING_PREFIX, ResourceProfile, control_socket_path,
 };
-use claw_api::microduck::MicroduckManifest;
 use claw_api::{CommandRequest, RunLifecycleState, RunSnapshot, RuntimeErrorInfo};
 use claw_runtime::budget::AdmissionSnapshot;
 use claw_runtime::{
@@ -28,6 +27,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Semaphore, broadcast};
 
+pub(crate) mod extension;
 mod provider;
 
 pub(crate) async fn preview_skill(
@@ -121,7 +121,7 @@ struct RuntimeReply<'a> {
     snapshot_fingerprint: String,
     thread_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    microduck: Option<MicroduckManifest>,
+    microduck: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resource_limits: Option<ResourceLimits>,
     resource_status: HostResourceStatus,
@@ -252,22 +252,14 @@ pub(super) async fn serve(
     let _restart_lease = claw_runtime::restart::RestartBudget::open(&data_root)
         .and_then(|budget| budget.register_current_process())
         .context("重启登记失败；请确认旧宿主已停止，并查看 claw restart-state 获取说明")?;
-    let services_result = match (&microduck_socket, &microduck_agent_socket) {
-        (Some(health), Some(agent)) => {
-            RuntimeServices::start_with_microduck_motion(
-                &config,
-                profile,
-                health.clone(),
-                agent.clone(),
-            )
-            .await
-        }
-        (Some(path), None) => {
-            RuntimeServices::start_with_microduck(&config, profile, path.clone()).await
-        }
-        (None, None) => RuntimeServices::start(&config, profile).await,
-        (None, Some(_)) => bail!("motion requires a health socket binding"),
-    };
+    let services_result = extension::assemble(
+        &config,
+        profile,
+        microduck_socket.clone(),
+        microduck_agent_socket.clone(),
+        allow_motion,
+    )
+    .await;
     let services = Arc::new(match services_result {
         Ok(services) => services,
         Err(failure @ claw_runtime::RuntimeServiceError::RecoveryRequired(_)) => {
@@ -331,7 +323,7 @@ pub(super) async fn serve(
     let facade = RuntimeFacade::new(controller, services);
     if microduck_agent_socket.is_some() {
         facade
-            .bind_microduck_operator(&thread_id, &principal, owner)
+            .bind_motion_operator(&thread_id, &principal, owner)
             .await?;
     }
     facade.initialize().await?;
@@ -740,7 +732,7 @@ impl Host {
             return Ok(Reply::Runtime(Box::new(RuntimeReply {
                 snapshot_fingerprint: runtime.fingerprint.clone(),
                 thread_id: &self.thread_id,
-                microduck: runtime.microduck_manifest().cloned(),
+                microduck: runtime.extension_manifest().cloned(),
                 resource_limits: Some(runtime.config.runtime.resources.clone()),
                 resource_status: self
                     .resource_status(peer_pid, peer_start_ticks, peer_profile, Some(peer_stream))

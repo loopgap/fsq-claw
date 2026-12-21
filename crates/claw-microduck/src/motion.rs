@@ -977,6 +977,10 @@ impl MicroduckMotionTool {
 }
 
 impl MotionReservation for MicroduckMotionTool {
+    fn motion_tool_name(&self) -> &str {
+        MOTION_TOOL
+    }
+
     fn reserve_stop_handoff(
         &self,
         scope: MotionScope,

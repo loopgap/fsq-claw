@@ -53,6 +53,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use claw_api::budget::TaskBudget;
+use claw_api::extension::ExtensionSockets;
 use claw_api::{
     ChatRequest, ClawError, CommandRequest, ExecutionState, FunctionCall, Provider, Response,
     RunLifecycleState, StreamChunk, Tool, ToolCall, ToolExecutionContext, ToolLimits, ToolOutput,
@@ -472,11 +473,17 @@ async fn facade_emergency_stop_is_not_queued_behind_ordinary_load() {
     })];
 
     let services = Arc::new(
-        RuntimeServices::start_with_microduck_motion_and_tools(
+        RuntimeServices::start_with_extension(
             &config,
             RuntimeProfile::PcAgent,
-            health_socket,
-            robot.socket.clone(),
+            Some(Arc::new(
+                claw_microduck::MicroduckExtensionImpl::health_and_motion().unwrap(),
+            )),
+            ExtensionSockets {
+                health: Some(health_socket),
+                agent: Some(robot.socket.clone()),
+            },
+            vec!["device-read".into(), "device-write".into()],
             tools,
         )
         .await

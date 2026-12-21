@@ -1,6 +1,8 @@
 //! Tool requests and image results retain the original durable request lifecycle.
 
 use async_trait::async_trait;
+#[cfg(all(feature = "robot", unix))]
+use claw_api::extension::ExtensionSockets;
 use claw_api::{
     ChatRequest, ClawError, CommandRequest, ContentPart, ExecutionState, FunctionCall,
     GovernanceDecision, Provider, ProviderCapabilities, Response, RunLifecycleState, RunSnapshot,
@@ -2821,11 +2823,18 @@ async fn stop_admission_exhaustion_does_not_release_live_worker() {
         })
     };
     let services = Arc::new(
-        RuntimeServices::start_with_microduck_motion(
+        RuntimeServices::start_with_extension(
             &config,
             RuntimeProfile::PcAgent,
-            health_socket,
-            agent_socket,
+            Some(Arc::new(
+                claw_microduck::MicroduckExtensionImpl::health_and_motion().unwrap(),
+            )),
+            ExtensionSockets {
+                health: Some(health_socket),
+                agent: Some(agent_socket),
+            },
+            vec!["device-read".into(), "device-write".into()],
+            Vec::new(),
         )
         .await
         .unwrap(),

@@ -1,10 +1,10 @@
-//! Host↔extension contract types for the Microduck domain.
+//! Host↔extension contract types (domain-agnostic).
 //!
-//! The extension crate (`claw-microduck`) owns the concrete tools and socket
-//! protocol; the host runtime assembles them through the traits declared here.
-//! The extension never depends on the runtime or on `claw-tools`, and must not
-//! hold a protected core component (`RuntimeController`, policy gate, graph
-//! runner, checkpoint, audit, recovery, event ledger, configuration store).
+//! The extension crate owns the concrete tools and socket protocol; the host
+//! runtime assembles them through the traits declared here. The extension
+//! never depends on the runtime or on `claw-tools`, and must not hold a
+//! protected core component (`RuntimeController`, policy gate, graph runner,
+//! checkpoint, audit, recovery, event ledger, configuration store).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,7 +12,6 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::budget::TaskBudget;
-pub use crate::microduck::MicroduckManifest;
 use crate::{ClawError, Result, Tool, ToolExecutionContext};
 
 /// A registration conflict with an already-registered tool name.
@@ -26,6 +25,8 @@ pub enum ToolRegistrationError {
         name: String,
         existing_source: String,
     },
+    #[error("extension tool registration rejected before policy engagement")]
+    PolicyNotEngaged,
 }
 
 /// Original motion scope resolved by the trusted host, never from tool-supplied
@@ -95,23 +96,27 @@ pub trait MotionScopeResolver: Send + Sync {
     ) -> Result<MotionScope>;
 }
 
-/// Which dedicated daemon channel a socket path belongs to.
+/// Dedicated daemon channel an extension asks a socket path for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MicroduckChannel {
-    /// Operator socket serving the health verdict (`robot.health`).
+pub enum Channel {
+    /// Operator socket serving the health verdict.
     Health,
-    /// Dedicated agent listener serving the motion channel (`agent.*`).
+    /// Dedicated agent listener serving the motion channel.
     Agent,
 }
 
 /// Host-selected daemon sockets, populated before extension installation.
 #[derive(Clone, Debug, Default)]
-pub struct MicroduckSockets {
+pub struct ExtensionSockets {
     /// Operator socket serving the health verdict.
     pub health: Option<PathBuf>,
     /// Dedicated agent listener serving the motion channel.
     pub agent: Option<PathBuf>,
 }
+
+/// Self-reported extension manifest, carried as erased JSON so the host never
+/// depends on the concrete manifest type.
+pub type ExtensionManifest = Value;
 
 /// The host side presented to an extension during installation.
 ///
@@ -129,7 +134,7 @@ pub trait ExtensionHost: Send + Sync {
     ) -> std::result::Result<(), ToolRegistrationError>;
 
     /// Resolve the host-selected socket path for a channel, if any.
-    fn socket_path(&self, channel: MicroduckChannel) -> Option<PathBuf>;
+    fn socket_path(&self, channel: Channel) -> Option<PathBuf>;
 
     /// Read the trusted host's original scope resolver. The host owns the
     /// resolver; the extension binds it into the motion tool before dispatch.
@@ -142,7 +147,7 @@ pub trait ExtensionHost: Send + Sync {
 /// Tools installed by an extension on the host.
 pub struct ExtensionInstall {
     /// Self-reported manifest; the extension never probes the device for it.
-    pub manifest: MicroduckManifest,
+    pub manifest: ExtensionManifest,
     /// Registered tools exposed to the policy gate and executor.
     pub tools: Vec<Arc<dyn Tool>>,
     /// Opaque motion reservation entry, present only when the agent socket
@@ -156,6 +161,11 @@ pub struct ExtensionInstall {
 /// The host calls it at admission without retaining the concrete extension
 /// tool type. Concrete reservation machinery lives in the extension.
 pub trait MotionReservation: Send + Sync {
+    /// Name of the registered motion tool this reservation backs. The host
+    /// matches original durable actions against this name instead of
+    /// hardcoding a domain tool name.
+    fn motion_tool_name(&self) -> &str;
+
     /// Reserve a fresh authenticated stop without socket I/O, before durable
     /// preparation.
     ///
@@ -169,10 +179,10 @@ pub trait MotionReservation: Send + Sync {
     ) -> Result<Option<Arc<dyn ExtensionStopHandle>>>;
 }
 
-/// Microduck extension contract assembled by the trusted host.
-pub trait MicroduckExtension: Send + Sync {
+/// Generic extension contract assembled by the trusted host.
+pub trait Extension: Send + Sync {
     /// Self-reported manifest; must not probe or change the device.
-    fn manifest(&self) -> &MicroduckManifest;
+    fn manifest(&self) -> &ExtensionManifest;
 
     /// Install the extension's tools through the host.
     ///
@@ -182,7 +192,7 @@ pub trait MicroduckExtension: Send + Sync {
     fn install(
         &self,
         host: &dyn ExtensionHost,
-        sockets: &MicroduckSockets,
+        sockets: &ExtensionSockets,
     ) -> Result<ExtensionInstall>;
 }
 

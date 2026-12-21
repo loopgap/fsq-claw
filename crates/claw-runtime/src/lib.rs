@@ -12,8 +12,6 @@ mod file_lock;
 pub mod intelligence;
 pub mod logging;
 mod media;
-#[cfg(all(feature = "robot", unix))]
-mod microduck_health;
 pub mod migration;
 pub mod orchestrator;
 pub mod projection;

@@ -6,19 +6,46 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use claw_api::extension::ExtensionSockets;
 use claw_api::{
     Action, ActionKind, ClawError, Tool, ToolCompletionEvidence, ToolLocalWorkLifetime,
     ToolPolicyHint, ToolRecoveryCapabilities, ToolRisk,
 };
+use claw_config::Config;
 use claw_device_bridge::microduck_agent::{AgentClient, AgentError, MoveAction};
 use claw_runtime::{
     CheckpointStore, ExecutionKernel, GraphCommand, GraphOutcome, GraphRunner, Interrupt,
-    SqliteCheckpointStore, ToolActionPhase,
+    RuntimeController, RuntimeFacade, RuntimeProfile, RuntimeServices, SqliteCheckpointStore,
+    ToolActionPhase,
 };
 use claw_tools::{PolicyGate, ToolRegistry};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
+
+/// Assemble the real Microduck extension through the generic runtime entry.
+async fn start_motion_services(
+    config: &Config,
+    health_socket: PathBuf,
+    agent_socket: PathBuf,
+) -> Arc<RuntimeServices> {
+    let extension = claw_microduck::MicroduckExtensionImpl::health_and_motion().unwrap();
+    Arc::new(
+        RuntimeServices::start_with_extension(
+            config,
+            RuntimeProfile::PcAgent,
+            Some(Arc::new(extension)),
+            ExtensionSockets {
+                health: Some(health_socket),
+                agent: Some(agent_socket),
+            },
+            vec!["device-read".into(), "device-write".into()],
+            Vec::new(),
+        )
+        .await
+        .unwrap(),
+    )
+}
 
 const RUN_ID: &str = "fake-microduck-run";
 const ACTION_ID: &str = "fake-microduck-move";
@@ -643,10 +670,7 @@ mod motion_owner_contract {
         ChatRequest, CommandRequest, FunctionCall, Provider, Response, RunLifecycleState,
         StreamChunk, ToolCall,
     };
-    use claw_config::Config;
-    use claw_runtime::{
-        RuntimeController, RuntimeFacade, RuntimeProfile, RuntimeServices, ToolActionRecord,
-    };
+    use claw_runtime::ToolActionRecord;
     use sqlx::Connection;
     use tokio::sync::oneshot;
 
@@ -891,16 +915,8 @@ mod motion_owner_contract {
         let agent_socket = root.join("agent.sock");
         let health_listener = UnixListener::bind(&health_socket).unwrap();
         let agent_listener = UnixListener::bind(&agent_socket).unwrap();
-        let services = Arc::new(
-            RuntimeServices::start_with_microduck_motion(
-                &config,
-                RuntimeProfile::PcAgent,
-                health_socket.clone(),
-                agent_socket.clone(),
-            )
-            .await
-            .unwrap(),
-        );
+        let services =
+            start_motion_services(&config, health_socket.clone(), agent_socket.clone()).await;
         services
             .session_manager()
             .ensure_session("verified-thread", "Verified operator")
@@ -926,13 +942,13 @@ mod motion_owner_contract {
         let facade = RuntimeFacade::new(controller, services.clone());
         if !matches!(scenario, Scenario::Unbound) {
             facade
-                .bind_microduck_operator("verified-thread", "verified-operator", 1000)
+                .bind_motion_operator("verified-thread", "verified-operator", 1000)
                 .await
                 .unwrap();
         }
         if matches!(scenario, Scenario::Bound) {
             facade
-                .bind_microduck_operator("verified-thread", "verified-operator", 1000)
+                .bind_motion_operator("verified-thread", "verified-operator", 1000)
                 .await
                 .unwrap();
             for (thread, principal, uid) in [
@@ -941,7 +957,7 @@ mod motion_owner_contract {
                 ("verified-thread", "verified-operator", 1001),
             ] {
                 assert!(matches!(
-                    facade.bind_microduck_operator(thread, principal, uid).await,
+                    facade.bind_motion_operator(thread, principal, uid).await,
                     Err(ClawError::PermissionDenied(_))
                 ));
             }
@@ -1157,7 +1173,7 @@ mod motion_owner_contract {
             ));
             assert!(matches!(
                 facade
-                    .bind_microduck_operator("verified-thread", "verified-operator", 1000)
+                    .bind_motion_operator("verified-thread", "verified-operator", 1000)
                     .await,
                 Err(ClawError::PermissionDenied(_))
             ));
@@ -1374,16 +1390,8 @@ mod motion_owner_contract {
         if matches!(scenario, Scenario::LostAck) {
             drop(facade);
             drop(services);
-            let reopened_services = Arc::new(
-                RuntimeServices::start_with_microduck_motion(
-                    &config,
-                    RuntimeProfile::PcAgent,
-                    health_socket,
-                    agent_socket,
-                )
-                .await
-                .unwrap(),
-            );
+            let reopened_services =
+                start_motion_services(&config, health_socket, agent_socket).await;
             let factory = provider.clone();
             let controller = Arc::new(
                 RuntimeController::new(
@@ -1397,7 +1405,7 @@ mod motion_owner_contract {
             );
             let reopened = RuntimeFacade::new(controller, reopened_services.clone());
             reopened
-                .bind_microduck_operator("verified-thread", "verified-operator", 1000)
+                .bind_motion_operator("verified-thread", "verified-operator", 1000)
                 .await
                 .unwrap();
             reopened.initialize().await.unwrap();
@@ -1609,16 +1617,7 @@ mod motion_owner_contract {
         config.workspace.temp_dir = root.join("tmp");
         config.memory.path = root.join("memory.db");
         config.agent.stream = false;
-        let services = Arc::new(
-            RuntimeServices::start_with_microduck_motion(
-                &config,
-                RuntimeProfile::PcAgent,
-                health,
-                agent.clone(),
-            )
-            .await
-            .unwrap(),
-        );
+        let services = start_motion_services(&config, health, agent.clone()).await;
         services
             .session_manager()
             .ensure_session("fakeio-thread", "FakeIo operator")
@@ -1638,7 +1637,7 @@ mod motion_owner_contract {
         );
         let facade = RuntimeFacade::new(controller, services.clone());
         facade
-            .bind_microduck_operator(
+            .bind_motion_operator(
                 "fakeio-thread",
                 "fakeio-operator",
                 std::fs::metadata(root).unwrap().uid(),

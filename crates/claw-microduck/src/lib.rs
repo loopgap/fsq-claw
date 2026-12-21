@@ -24,10 +24,11 @@ mod sealed {
     use std::sync::Arc;
 
     use claw_api::extension::{
-        ExtensionHost, ExtensionInstall, MicroduckExtension, MicroduckManifest, MicroduckSockets,
+        Extension, ExtensionHost, ExtensionInstall, ExtensionManifest, ExtensionSockets,
         MotionReservation,
     };
-    use claw_api::{ClawError, Tool};
+    use claw_api::microduck::MicroduckManifest;
+    use claw_api::{ClawError, Result, Tool};
 
     use super::health::MicroduckHealthTool;
     use super::motion::MicroduckMotionTool;
@@ -37,38 +38,40 @@ mod sealed {
     /// The installed manifest is derived from the host-selected sockets; the
     /// extension never probes the device to decide its capability set.
     pub struct MicroduckExtensionImpl {
-        manifest: MicroduckManifest,
+        manifest: ExtensionManifest,
+    }
+
+    fn manifest_value(manifest: &MicroduckManifest) -> Result<ExtensionManifest> {
+        serde_json::to_value(manifest).map_err(|error| ClawError::Serialization(error.to_string()))
     }
 
     impl MicroduckExtensionImpl {
         /// Health-only extension: the operator socket serves `robot.health`.
-        #[must_use]
-        pub fn health_only() -> Self {
-            Self {
-                manifest: MicroduckManifest::health_only(),
-            }
+        pub fn health_only() -> Result<Self> {
+            Ok(Self {
+                manifest: manifest_value(&MicroduckManifest::health_only())?,
+            })
         }
 
         /// Health + motion extension: the dedicated agent listener serves
         /// `agent.*` alongside the operator health socket.
-        #[must_use]
-        pub fn health_and_motion() -> Self {
-            Self {
-                manifest: MicroduckManifest::health_and_motion(),
-            }
+        pub fn health_and_motion() -> Result<Self> {
+            Ok(Self {
+                manifest: manifest_value(&MicroduckManifest::health_and_motion())?,
+            })
         }
     }
 
-    impl MicroduckExtension for MicroduckExtensionImpl {
-        fn manifest(&self) -> &MicroduckManifest {
+    impl Extension for MicroduckExtensionImpl {
+        fn manifest(&self) -> &ExtensionManifest {
             &self.manifest
         }
 
         fn install(
             &self,
             host: &dyn ExtensionHost,
-            sockets: &MicroduckSockets,
-        ) -> Result<ExtensionInstall, ClawError> {
+            sockets: &ExtensionSockets,
+        ) -> Result<ExtensionInstall> {
             let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
             let resolver = host.scope_resolver();
 
@@ -102,9 +105,9 @@ mod sealed {
             }
 
             let manifest = if sockets.agent.is_some() {
-                MicroduckManifest::health_and_motion()
+                manifest_value(&MicroduckManifest::health_and_motion())?
             } else {
-                MicroduckManifest::health_only()
+                manifest_value(&MicroduckManifest::health_only())?
             };
             let motion: Option<Arc<dyn MotionReservation>> =
                 motion.map(|tool| Arc::clone(&tool) as Arc<dyn MotionReservation>);
@@ -122,7 +125,6 @@ pub use sealed::MicroduckExtensionImpl;
 
 /// Default extension entry used by the host runtime.
 #[cfg(unix)]
-#[must_use]
-pub fn extension() -> MicroduckExtensionImpl {
+pub fn extension() -> claw_api::Result<MicroduckExtensionImpl> {
     MicroduckExtensionImpl::health_only()
 }

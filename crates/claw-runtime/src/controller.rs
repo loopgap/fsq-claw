@@ -37,8 +37,8 @@ pub struct RuntimeBindings {
     tool_profile: AgentToolProfile,
     workspace_root: Option<Arc<RwLock<PathBuf>>>,
     task_version_clock: Option<Arc<crate::TaskVersionClock>>,
-    microduck_socket: Option<PathBuf>,
-    microduck_manifest: Option<claw_api::microduck::MicroduckManifest>,
+    extension_socket: Option<PathBuf>,
+    extension_manifest: Option<claw_api::extension::ExtensionManifest>,
     media: Option<Arc<crate::media::MediaStore>>,
 }
 
@@ -62,8 +62,8 @@ impl RuntimeBindings {
             tool_profile: AgentToolProfile::all(),
             workspace_root: None,
             task_version_clock: None,
-            microduck_socket: None,
-            microduck_manifest: None,
+            extension_socket: None,
+            extension_manifest: None,
             media: None,
         }
     }
@@ -90,19 +90,19 @@ impl RuntimeBindings {
     }
 
     #[cfg(all(feature = "robot", unix))]
-    pub(crate) fn with_microduck_socket(mut self, socket: Option<PathBuf>) -> Self {
-        self.microduck_socket = socket;
+    pub(crate) fn with_extension_socket(mut self, socket: Option<PathBuf>) -> Self {
+        self.extension_socket = socket;
         self
     }
 
-    /// Attach the manifest self-reported by the installed microduck extension.
-    /// The host never infers health/motion capability from a registered tool.
+    /// Attach the manifest self-reported by the installed extension. The host
+    /// never infers health/motion capability from a registered tool.
     #[cfg(all(feature = "robot", unix))]
-    pub(crate) fn with_microduck_manifest(
+    pub(crate) fn with_extension_manifest(
         mut self,
-        manifest: Option<claw_api::microduck::MicroduckManifest>,
+        manifest: Option<claw_api::extension::ExtensionManifest>,
     ) -> Self {
-        self.microduck_manifest = manifest;
+        self.extension_manifest = manifest;
         self
     }
 
@@ -193,10 +193,10 @@ impl RuntimeSnapshot {
     pub(crate) fn skill_templates(&self) -> &[claw_api::SkillTemplate] {
         self.runtime_bindings.graph_runner.skill_templates()
     }
-    /// Describe the health integration configured for this immutable snapshot.
+    /// Describe the extension manifest self-reported for this immutable snapshot.
     #[must_use]
-    pub fn microduck_manifest(&self) -> Option<&claw_api::microduck::MicroduckManifest> {
-        self.runtime_bindings.microduck_manifest.as_ref()
+    pub fn extension_manifest(&self) -> Option<&claw_api::extension::ExtensionManifest> {
+        self.runtime_bindings.extension_manifest.as_ref()
     }
 
     fn new(
@@ -682,8 +682,8 @@ fn fingerprint_for(
         ),
     )
     .map_err(|error| ClawError::Config(format!("snapshot identity cannot be encoded: {error}")))?;
-    if let Some(socket) = &bindings.microduck_socket {
-        writer.update(b"\0microduck-health-socket\0");
+    if let Some(socket) = &bindings.extension_socket {
+        writer.update(b"\0extension-health-socket\0");
         writer.update(socket.as_os_str().as_encoded_bytes());
     }
     Ok(format!("sha256:{:x}", writer.finalize()))
@@ -1049,9 +1049,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unconfigured_snapshot_has_no_microduck_manifest() {
+    async fn unconfigured_snapshot_has_no_extension_manifest() {
         let (_temp, services, controller) = test_controller().await;
-        assert!(controller.current().microduck_manifest().is_none());
+        assert!(controller.current().extension_manifest().is_none());
         services.shutdown().await.unwrap();
     }
 
@@ -1130,17 +1130,17 @@ mod tests {
 
     #[cfg(all(feature = "robot", unix))]
     #[tokio::test]
-    async fn microduck_manifest_follows_bindings_and_legacy_identity_is_not_reused() {
+    async fn extension_manifest_follows_bindings_and_legacy_identity_is_not_reused() {
+        use serde_json::json;
         let (_temp, services, controller) = test_controller().await;
         let base = controller.current();
         let socket = PathBuf::from("/tmp/robotd-test.sock");
+        let manifest = json!({"health": {"tool": "microduck_health", "capability": "device-read"}});
         let bindings = Arc::new(
             (*base.runtime_bindings)
                 .clone()
-                .with_microduck_socket(Some(socket.clone()))
-                .with_microduck_manifest(Some(
-                    claw_api::microduck::MicroduckManifest::health_only(),
-                )),
+                .with_extension_socket(Some(socket.clone()))
+                .with_extension_manifest(Some(manifest)),
         );
         let snapshot = RuntimeSnapshot::new(
             0,
@@ -1149,8 +1149,8 @@ mod tests {
             bindings,
         )
         .unwrap();
-        assert!(snapshot.microduck_manifest().is_some());
-        assert!(base.microduck_manifest().is_none());
+        assert!(snapshot.extension_manifest().is_some());
+        assert!(base.extension_manifest().is_none());
         assert_ne!(snapshot.fingerprint, base.fingerprint);
 
         // Legacy hashes omitted host bindings and cannot attest a resumed execution.
@@ -1162,7 +1162,7 @@ mod tests {
         );
         hasher.update(base.provider.name().as_bytes());
         hasher.update(base.agent_config.max_context_tokens.to_le_bytes());
-        hasher.update(b"\0microduck-health-socket\0");
+        hasher.update(b"\0extension-health-socket\0");
         hasher.update(socket.as_os_str().as_encoded_bytes());
         assert_ne!(
             snapshot.fingerprint,
@@ -1172,10 +1172,8 @@ mod tests {
         let other_bindings = Arc::new(
             (*base.runtime_bindings)
                 .clone()
-                .with_microduck_socket(Some(PathBuf::from("/tmp/other-robotd.sock")))
-                .with_microduck_manifest(Some(
-                    claw_api::microduck::MicroduckManifest::health_only(),
-                )),
+                .with_extension_socket(Some(PathBuf::from("/tmp/other-robotd.sock")))
+                .with_extension_manifest(Some(json!({"health": {"tool": "microduck_health"}}))),
         );
         let other = RuntimeSnapshot::new(
             0,
@@ -1185,55 +1183,6 @@ mod tests {
         )
         .unwrap();
         assert_ne!(snapshot.fingerprint, other.fingerprint);
-        services.shutdown().await.unwrap();
-    }
-
-    #[cfg(all(feature = "robot", unix))]
-    #[tokio::test]
-    async fn microduck_service_registers_only_health_without_contacting_socket() {
-        let temp = tempfile::tempdir().unwrap();
-        let socket = temp.path().join("robotd.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let mut config = Config::default();
-        config.workspace.root = temp.path().to_path_buf();
-        config.workspace.memory_dir = temp.path().join("runtime");
-        config.workspace.logs_dir = temp.path().join("logs");
-        config.workspace.temp_dir = temp.path().join("tmp");
-        config.memory.path = temp.path().join("memory.db");
-        let baseline = RuntimeServices::start(&config, RuntimeProfile::PcAgent)
-            .await
-            .unwrap();
-        let baseline_names: std::collections::BTreeSet<_> =
-            baseline.kernel().tool_names().into_iter().collect();
-        baseline.shutdown().await.unwrap();
-        let services =
-            RuntimeServices::start_with_microduck(&config, RuntimeProfile::PcAgent, socket)
-                .await
-                .unwrap();
-        let bindings = services.runtime_bindings();
-        let snapshot = RuntimeSnapshot::new(0, config, Arc::new(TestProvider), bindings).unwrap();
-        let manifest = snapshot.microduck_manifest().unwrap();
-        let registered_names: std::collections::BTreeSet<_> =
-            services.kernel().tool_names().into_iter().collect();
-        assert_eq!(
-            registered_names
-                .difference(&baseline_names)
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            [manifest.health.tool]
-        );
-        assert!(baseline_names.is_subset(&registered_names));
-        let health_tool = services.kernel().get_tool(manifest.health.tool).unwrap();
-        assert_eq!(
-            health_tool.required_capabilities(),
-            [manifest.health.capability]
-        );
-        assert!(health_tool.semantics().read_only);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), listener.accept())
-                .await
-                .is_err()
-        );
         services.shutdown().await.unwrap();
     }
 

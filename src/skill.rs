@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use claw_api::{ChatRequest, ClawError, Provider, Response, SkillInvocation, StreamChunk};
-use claw_runtime::{RuntimeController, RuntimeFacade, RuntimeServices};
+#[cfg(not(all(unix, feature = "device-bridge")))]
+use claw_runtime::RuntimeServices;
+use claw_runtime::{RuntimeController, RuntimeFacade};
 
 use crate::cli::SkillAction;
 
@@ -110,16 +112,14 @@ pub(crate) async fn run(action: SkillAction) -> anyhow::Result<()> {
     let config = crate::commands::load_config()?;
     let profile = crate::commands::runtime_profile();
     #[cfg(all(unix, feature = "device-bridge"))]
-    let services = match (microduck_socket, microduck_agent_socket) {
-        (Some(health), Some(agent)) if allow_motion => {
-            RuntimeServices::start_with_microduck_motion(&config, profile, health, agent).await?
-        }
-        (Some(health), None) => {
-            RuntimeServices::start_with_microduck(&config, profile, health).await?
-        }
-        (None, None) => RuntimeServices::start(&config, profile).await?,
-        _ => anyhow::bail!("motion requires explicit opt-in and both Microduck sockets"),
-    };
+    let services = crate::host::extension::assemble(
+        &config,
+        profile,
+        microduck_socket,
+        microduck_agent_socket,
+        allow_motion,
+    )
+    .await?;
     #[cfg(not(all(unix, feature = "device-bridge")))]
     let services = RuntimeServices::start(&config, profile).await?;
     let services = Arc::new(services);

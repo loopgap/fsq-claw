@@ -1,10 +1,12 @@
 #![cfg(all(feature = "robot", unix))]
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use claw_api::extension::ExtensionSockets;
 use claw_api::{
     ChatRequest, ClawError, CommandRequest, FunctionCall, Provider, ProviderRequestContext,
     Response, Role, RuntimeEventKind, StreamChunk, ToolCall,
@@ -14,6 +16,51 @@ use claw_runtime::{RuntimeController, RuntimeFacade, RuntimeProfile, RuntimeServ
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
+
+/// Assemble a health-only Microduck extension through the generic runtime entry.
+async fn start_health(
+    config: &Config,
+    profile: RuntimeProfile,
+    socket: PathBuf,
+) -> RuntimeServices {
+    let extension = claw_microduck::MicroduckExtensionImpl::health_only().unwrap();
+    RuntimeServices::start_with_extension(
+        config,
+        profile,
+        Some(Arc::new(extension)),
+        ExtensionSockets {
+            health: Some(socket),
+            agent: None,
+        },
+        vec!["device-read".into()],
+        Vec::new(),
+    )
+    .await
+    .unwrap()
+}
+
+/// Assemble a health+motion Microduck extension through the generic runtime entry.
+async fn start_motion(
+    config: &Config,
+    profile: RuntimeProfile,
+    health_socket: PathBuf,
+    agent_socket: PathBuf,
+) -> RuntimeServices {
+    let extension = claw_microduck::MicroduckExtensionImpl::health_and_motion().unwrap();
+    RuntimeServices::start_with_extension(
+        config,
+        profile,
+        Some(Arc::new(extension)),
+        ExtensionSockets {
+            health: Some(health_socket),
+            agent: Some(agent_socket),
+        },
+        vec!["device-read".into(), "device-write".into()],
+        Vec::new(),
+    )
+    .await
+    .unwrap()
+}
 
 struct InspectProvider {
     calls: AtomicUsize,
@@ -161,47 +208,8 @@ async fn exercise_health_request(explicit: bool, healthy: bool) {
         config.agent.context_window = 4096;
         config.agent.max_tokens = 2048;
     }
-    let missing = RuntimeServices::start_with_microduck(
-        &config,
-        RuntimeProfile::EmbeddedAgent,
-        root.path().join("missing.sock"),
-    )
-    .await;
-    assert!(
-        matches!(missing, Err(claw_runtime::RuntimeServiceError::State(message)) if message.contains("cannot resolve Microduck socket"))
-    );
-    let mut robot_config = config.clone();
-    robot_config.robot = Some(claw_config::RobotConfig {
-        transport: claw_config::RobotTransportConfig::Tcp {
-            addr: "127.0.0.1:9".parse().unwrap(),
-        },
-        owner: "test".into(),
-        robot_id: None,
-        max_linear_mm_s: 1_000,
-        max_angular_mdeg_s: 180_000,
-        max_motion_duration_ms: 10_000,
-        lease_duration_ms: 5_000,
-        telemetry_timeout_ms: 10_000,
-        command_timeout_ms: 1_000,
-        assurance_mode: claw_api::RobotAssuranceMode::Legacy,
-        protocol_mode: claw_api::RobotProtocolMode::Auto,
-        max_acceleration_mm_s2: None,
-        max_deceleration_mm_s2: None,
-        max_jerk_mm_s3: None,
-        min_clearance_mm: None,
-        safety_margin_mm: None,
-        max_telemetry_age_ms: None,
-        max_device_timestamp_age_ms: None,
-    });
-    let conflict = RuntimeServices::start_with_microduck(
-        &robot_config,
-        RuntimeProfile::EmbeddedAgent,
-        socket.clone(),
-    )
-    .await;
-    assert!(
-        matches!(conflict, Err(claw_runtime::RuntimeServiceError::State(message)) if message.contains("cannot be combined"))
-    );
+    // Socket existence and robot-config combination are host assembly policy;
+    // the runtime registers the generic extension through `start_with_extension`.
     config.agent.stream = false;
     if !explicit {
         // A short model report does not need the default 2048-token answer reserve.
@@ -217,11 +225,7 @@ async fn exercise_health_request(explicit: bool, healthy: bool) {
             // 保持既有行为：技能模型调用仅由任务预算自身期限约束。
             timeout_ms: None,
         });
-    let services = Arc::new(
-        RuntimeServices::start_with_microduck(&config, RuntimeProfile::EmbeddedAgent, socket)
-            .await
-            .unwrap(),
-    );
+    let services = Arc::new(start_health(&config, RuntimeProfile::EmbeddedAgent, socket).await);
     assert_eq!(services.skills().len(), 1);
     assert_eq!(services.skills()[0].id, "microduck-health");
     let provider = Arc::new(InspectProvider {
@@ -379,13 +383,7 @@ async fn microduck_health_socket_changes_snapshot_and_default_is_disabled() {
     for socket in [None, Some(sockets[0].clone()), Some(sockets[1].clone())] {
         let enabled = socket.is_some();
         let services = match socket {
-            Some(socket) => RuntimeServices::start_with_microduck(
-                &config,
-                RuntimeProfile::EmbeddedAgent,
-                socket,
-            )
-            .await
-            .unwrap(),
+            Some(socket) => start_health(&config, RuntimeProfile::EmbeddedAgent, socket).await,
             None => RuntimeServices::start(&config, RuntimeProfile::EmbeddedAgent)
                 .await
                 .unwrap(),
@@ -556,16 +554,8 @@ async fn exercise_explicit_motion(include_stop: bool) {
                 timeout_ms: None,
             });
     }
-    let services = Arc::new(
-        RuntimeServices::start_with_microduck_motion(
-            &config,
-            RuntimeProfile::PcAgent,
-            health_socket,
-            socket,
-        )
-        .await
-        .unwrap(),
-    );
+    let services =
+        Arc::new(start_motion(&config, RuntimeProfile::PcAgent, health_socket, socket).await);
     let provider = Arc::new(InspectProvider {
         calls: AtomicUsize::new(0),
         observed: Mutex::new(None),
@@ -612,13 +602,9 @@ async fn exercise_explicit_motion(include_stop: bool) {
         })
         .await
         .unwrap();
-    assert!(
-        facade
-            .current_snapshot()
-            .microduck_manifest()
-            .unwrap()
-            .motion_available
-    );
+    let snapshot = facade.current_snapshot();
+    let manifest = snapshot.extension_manifest().unwrap();
+    assert_eq!(manifest["motion_available"], Value::Bool(true));
     let mut confirmations = 0;
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         loop {

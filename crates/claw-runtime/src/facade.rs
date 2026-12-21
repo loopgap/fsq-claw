@@ -1305,7 +1305,7 @@ impl RuntimeFacade {
     /// # Errors
     /// Rejects missing sessions, live tasks, or replacement of the original binding.
     #[cfg(all(feature = "robot", unix))]
-    pub async fn bind_microduck_operator(
+    pub async fn bind_motion_operator(
         &self,
         thread_id: &str,
         principal: &str,
@@ -1355,6 +1355,11 @@ impl RuntimeFacade {
         context: &claw_api::ToolExecutionContext,
         arguments: &serde_json::Value,
     ) -> Result<claw_api::extension::MotionScope, ClawError> {
+        let motion_tool = self
+            .services
+            .motion_reservation()
+            .map(|reservation| reservation.motion_tool_name().to_string())
+            .ok_or_else(|| ClawError::PermissionDenied("no motion reservation is bound".into()))?;
         let control = self
             .controls
             .read()
@@ -1375,9 +1380,7 @@ impl RuntimeFacade {
         }
         let fingerprint = control._lease.fingerprint().to_string();
         if context.snapshot_fingerprint.as_deref() != Some(fingerprint.as_str())
-            || !control
-                .visible_tool_names
-                .contains(claw_api::microduck::MOTION_TOOL)
+            || !control.visible_tool_names.contains(&motion_tool)
         {
             return Err(ClawError::PermissionDenied(
                 "motion original lease or tool profile does not match".into(),
@@ -1401,7 +1404,7 @@ impl RuntimeFacade {
         if checkpoint.owner.as_ref() != Some(&owner)
             || checkpoint.state.snapshot_fingerprint.as_deref() != Some(fingerprint.as_str())
             || checkpoint.state.action.id != context.action_id
-            || checkpoint.state.action.name != claw_api::microduck::MOTION_TOOL
+            || checkpoint.state.action.name != motion_tool
             || checkpoint.state.action.arguments != *arguments
         {
             return Err(ClawError::PermissionDenied(
@@ -1420,7 +1423,7 @@ impl RuntimeFacade {
         if record.run_id != run_id
             || record.action_id != context.action_id
             || record.phase != crate::ToolActionPhase::Prepared
-            || record.tool_name != claw_api::microduck::MOTION_TOOL
+            || record.tool_name != motion_tool
         {
             return Err(ClawError::PermissionDenied(
                 "motion action is outside its original Prepared boundary".into(),
@@ -2822,26 +2825,41 @@ impl RuntimeFacade {
     }
 
     fn single_tool_admission(&self, call: &ToolCall) -> RunAdmission {
-        if call.function.name == "microduck_motion"
-            && self
-                .services
-                .kernel()
-                .tool_registration_source(&call.function.name)
-                == Some("builtin")
-            && let Ok(arguments) =
-                serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-            && arguments.get("action").and_then(serde_json::Value::as_str) == Some("stop")
-            && self
-                .services
-                .kernel()
-                .recovery_snapshot_for(&call.function.name, &arguments)
-                .is_some_and(|snapshot| {
-                    snapshot.physical_resource.is_some() && snapshot.safety_action
-                })
+        #[cfg(not(all(feature = "robot", unix)))]
         {
-            return RunAdmission::Stop;
+            let _ = call;
+            RunAdmission::Ordinary
         }
-        RunAdmission::Ordinary
+        #[cfg(all(feature = "robot", unix))]
+        {
+            let Some(motion_tool) = self
+                .services
+                .motion_reservation()
+                .map(|reservation| reservation.motion_tool_name().to_string())
+            else {
+                return RunAdmission::Ordinary;
+            };
+            if call.function.name == motion_tool
+                && self
+                    .services
+                    .kernel()
+                    .tool_registration_source(&call.function.name)
+                    == Some("builtin")
+                && let Ok(arguments) =
+                    serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                && arguments.get("action").and_then(serde_json::Value::as_str) == Some("stop")
+                && self
+                    .services
+                    .kernel()
+                    .recovery_snapshot_for(&call.function.name, &arguments)
+                    .is_some_and(|snapshot| {
+                        snapshot.physical_resource.is_some() && snapshot.safety_action
+                    })
+            {
+                return RunAdmission::Stop;
+            }
+            RunAdmission::Ordinary
+        }
     }
 
     fn enter_admission(&self, mode: RunAdmission) -> Result<WaitingPermit, RuntimeFacadeError> {
@@ -3126,16 +3144,13 @@ impl RuntimeFacade {
                     return Err(ClawError::PermissionDenied(reason).into());
                 }
                 #[cfg(all(feature = "robot", unix))]
-                if let Some(motion) = self.services.microduck_motion()
+                if let Some(motion) = self.services.motion_reservation()
                     && self
                         .motion_operator
                         .get()
                         .is_none_or(|binding| binding.thread_id == request.thread_id)
                 {
-                    if !agent
-                        .visible_tool_names
-                        .contains(claw_api::microduck::MOTION_TOOL)
-                    {
+                    if !agent.visible_tool_names.contains(motion.motion_tool_name()) {
                         return Err(ClawError::PermissionDenied(
                             "stop tool is outside the original profile".into(),
                         )
