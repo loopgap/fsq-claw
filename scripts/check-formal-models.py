@@ -27,6 +27,18 @@ MODELS = (
     "SnapshotActivation",
 )
 
+# Advisory tier (B14.3, spec 13.9.1/13.9.5). These models are NOT required:
+# promoting them to MODELS depends on P0 approval (B14.4) and must not be
+# done in this advisory round. They only run when --include-advisory is
+# passed; the default gate still checks MODELS only.
+ADVISORY_MODELS = (
+    "PolicyFailClosed",
+    "AuditAppendOnly",
+    "CheckpointDurability",
+    "GovernanceFingerprint",
+    "ContextCompaction",
+)
+
 
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -44,6 +56,11 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help="new report directory under .tmp/formal-models",
     )
+    parser.add_argument(
+        "--include-advisory",
+        action="store_true",
+        help="also run the advisory-tier models (B14.3); required MODELS still run by default",
+    )
     return parser.parse_args()
 
 
@@ -59,7 +76,7 @@ def report_directory(requested: Path | None) -> Path:
     return destination
 
 
-def run_model(java: str, jar: Path, output_dir: Path, name: str) -> dict[str, object]:
+def run_model(java: str, jar: Path, output_dir: Path, name: str, tier: str) -> dict[str, object]:
     meta_dir = output_dir / name
     tla_path = FORMAL_DIR / (name + ".tla")
     cfg_path = FORMAL_DIR / (name + ".cfg")
@@ -97,6 +114,7 @@ def run_model(java: str, jar: Path, output_dir: Path, name: str) -> dict[str, ob
     passed = result.returncode == 0 and PASS_MARKER in result.stdout
     return {
         "model": name,
+        "tier": tier,
         "tlaSha256": tla_hash,
         "cfgSha256": cfg_hash,
         "passed": passed,
@@ -144,22 +162,44 @@ def main() -> int:
         print(head.stderr, file=sys.stderr)
         return 2
 
-    models = [run_model(java, jar, output_dir, name) for name in MODELS]
+    selected = list(MODELS)
+    if args.include_advisory:
+        selected += list(ADVISORY_MODELS)
+    models = [
+        run_model(java, jar, output_dir, name, "advisory" if name in ADVISORY_MODELS else "required")
+        for name in selected
+    ]
+    required_models = [model for model in models if model["tier"] == "required"]
+    advisory_models = [model for model in models if model["tier"] == "advisory"]
+    required_passed = all(model["passed"] for model in required_models)
+    advisory_passed = all(model["passed"] for model in advisory_models)
     report = {
         "schemaVersion": 1,
         "generatedUtc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "head": head.stdout.strip(),
         "toolSha256": jar_hash,
+        "includeAdvisory": args.include_advisory,
         "models": models,
-        "passed": all(model["passed"] for model in models),
+        "passed": required_passed,
+        "advisoryPassed": advisory_passed,
     }
     (output_dir / "report.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    passed_count = sum(model["passed"] for model in models)
-    print(f"Formal models passed {passed_count}/{len(models)}; report: {output_dir.relative_to(ROOT)}")
-    return 0 if report["passed"] else 1
+    required_count = sum(model["passed"] for model in required_models)
+    print(
+        f"Required formal models passed {required_count}/{len(required_models)}"
+    )
+    if args.include_advisory:
+        advisory_count = sum(model["passed"] for model in advisory_models)
+        print(
+            f"Advisory formal models passed {advisory_count}/{len(advisory_models)}"
+        )
+    print(f"Report: {output_dir.relative_to(ROOT)}")
+    # Required failures gate the run; advisory tier is non-blocking feedback
+    # until B14.4 promotes it (depends on P0 approval).
+    return 0 if required_passed else 1
 
 
 if __name__ == "__main__":
