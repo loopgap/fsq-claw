@@ -1,7 +1,7 @@
 # One verification image: modern native checks and isolated GLIBC <= 2.31 deployment SDK.
 # Build from the repository root; use an isolated DOCKER_CONFIG if the host credential helper is unavailable.
-# IMAGE-REF: fsq-claw-verify:20261213
-# IMAGE-ID-PIN: sha256:e0e3849288836485b58700cb9c364fee05828c399b5482ca8cc5755cd885b84c
+# IMAGE-REF: fsq-claw-verify:20261221
+# IMAGE-ID-PIN: sha256:0eb0fd5584dbaa064946ec206e2a4789b368b895f8d3b3953d477b33a8a643d9
 # The pin is updated only after the candidate image passes its real capability and deployment checks.
 FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS rust
 
@@ -13,7 +13,7 @@ RUN git init /audit-db \
 
 FROM debian@sha256:acc5810124f0929ab44fc7913c0ad936b074cbd3eadf094ac120190862ba36c4 AS deploy-sdk
 COPY --from=rust /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-RUN printf 'deb https://mirrors.aliyun.com/debian bullseye main\n' > /etc/apt/sources.list \
+RUN printf 'deb https://deb.debian.org/debian bullseye main\n' > /etc/apt/sources.list \
  && printf 'Acquire::Retries "2"; Acquire::http::Timeout "20"; Acquire::https::Timeout "20"; Acquire::http::Pipeline-Depth "0";\n' > /etc/apt/apt.conf.d/80-fsq-downloads \
  && apt-get update \
  && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
@@ -23,12 +23,11 @@ RUN printf 'deb https://mirrors.aliyun.com/debian bullseye main\n' > /etc/apt/so
 
 FROM debian@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 COPY --from=rust /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-RUN sed -i 's|http://deb.debian.org|https://mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
- && printf 'Acquire::Retries "2"; Acquire::http::Timeout "20"; Acquire::https::Timeout "20"; Acquire::http::Pipeline-Depth "0";\n' > /etc/apt/apt.conf.d/80-fsq-downloads \
+RUN printf 'Acquire::Retries "2"; Acquire::http::Timeout "20"; Acquire::https::Timeout "20"; Acquire::http::Pipeline-Depth "0";\n' > /etc/apt/apt.conf.d/80-fsq-downloads \
  && apt-get update \
  && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
       ca-certificates gcc g++ libc6-dev make pkg-config binutils file python3 \
-      patch wget xz-utils git ripgrep qemu-user libssl-dev patchelf \
+      libglib2.0-dev patch wget xz-utils git ripgrep qemu-user libssl-dev patchelf \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=rust /usr/local/rustup /usr/local/rustup
 COPY --from=rust /usr/local/cargo /usr/local/cargo
@@ -91,3 +90,12 @@ RUN chmod 755 /usr/local/bin/fsq-deploy-toolchain \
  && { rustc --version; cargo --version; rustfmt --version; \
       shellcheck --version; uv --version; qemu-aarch64 --version; \
       pkg-config --modversion glib-2.0 xkbcommon-x11 wayland-client; } > /opt/fsq-verification/versions.txt
+# Temurin JRE 17 backs the TLA+ formal-model gate without any host Java dependency.
+RUN wget -qO /tmp/jre17.tar.gz \
+      https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jre_x64_linux_hotspot_17.0.21.1_2.tar.gz \
+ && echo '5a092a0bc21de4c3d855480edd7945be9cfe157b38cdb84dac280511893bb009  /tmp/jre17.tar.gz' | sha256sum -c - \
+ && mkdir -p /opt/fsq-jre \
+ && tar -xzf /tmp/jre17.tar.gz -C /opt/fsq-jre --strip-components=1 \
+ && rm -f /tmp/jre17.tar.gz \
+ && /opt/fsq-jre/bin/java -version 2>&1 | grep -Fq 'openjdk version "17.0.21.1"'
+ENV PATH=/opt/fsq-jre/bin:$PATH

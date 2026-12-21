@@ -73,7 +73,7 @@
         "governance",
         "hygiene"
       ],
-      "description": "Every hard gate; the only stage eligible for VERIFIED status."
+      "description": "Every hard gate; the only stage eligible for VERIFIED status. Excludes quick and core: their steps are fast strict subsets superseded by check-workspace/clippy-workspace-strict/test-workspace, so under --stage all they appear as advisory NotRun by design, not as missing gates."
     }
   },
   "steps": [

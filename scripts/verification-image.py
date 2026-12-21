@@ -16,6 +16,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 CAPABILITY_PROBE = " && ".join((
     "shellcheck --version | sed -n 2p | grep -Fqx 'version: 0.10.0'",
+    r"""java -version 2>&1 | grep -Fq 'openjdk version "17.0.21.1"'""",
     "qemu-aarch64 --version | grep -q 'qemu-aarch64'",
     "fsq-deploy-aarch64-cc -dumpmachine | grep -qx aarch64-linux-gnu",
     "fsq-deploy-x86_64-cc -dumpmachine | grep -qx x86_64-linux-gnu",

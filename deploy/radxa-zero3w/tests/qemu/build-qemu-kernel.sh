@@ -4,8 +4,6 @@
 # is NOT baked into the image and does not replace the vendor kernel.
 set -euo pipefail
 
-HERE=$(cd -- "$(dirname -- "$0")" && pwd)
-REPO_ROOT=$(cd -- "$HERE/../../../.." && pwd)
 KERNEL_VERSION=${KERNEL_VERSION:-6.1.84}
 WORKDIR=${WORKDIR:-/home/radxa/radxa/qemu-kernel}
 OUT=${OUT:-$WORKDIR/out}

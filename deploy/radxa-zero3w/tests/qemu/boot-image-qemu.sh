@@ -3,8 +3,6 @@
 # The raw image is used as a qcow2 backing file and is never written.
 set -euo pipefail
 
-HERE=$(cd -- "$(dirname -- "$0")" && pwd)
-REPO_ROOT=$(cd -- "$HERE/../../../.." && pwd)
 IMAGE=""
 KERNEL=""
 OUT=""
@@ -48,14 +46,14 @@ if [ "$NETWORK" -eq 1 ]; then
   APPEND="$APPEND ip=dhcp"
 fi
 QEMU_ARGS=(
-  -machine virt,accel=tcg
+  -machine "virt,accel=tcg"
   -cpu max
   -smp 4
   -m 2048
   -kernel "$KERNEL"
   -append "$APPEND"
   -drive "if=none,file=$OVERLAY,format=qcow2,id=hd0"
-  -device virtio-blk-device,drive=hd0
+  -device "virtio-blk-device,drive=hd0"
   -display none
   -monitor none
   -serial "file:$SERIAL"

@@ -30,7 +30,7 @@ cleanup(){
   done
 }
 trap cleanup EXIT HUP INT TERM
-rm -rf "$ROOT/run" "$ROOT/run2" "$ROOT/runtime" "$ROOT/home"
+rm -rf "$ROOT/run" "$ROOT/run2" "$ROOT/runtime" "${ROOT:?}/home"
 mkdir -p "$ROOT/run" "$ROOT/runtime" "$ROOT/home/.config"
 chmod 700 "$ROOT/run"
 cat > "$ROOT/runtime/config.toml" <<EOF

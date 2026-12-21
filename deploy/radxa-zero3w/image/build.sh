@@ -83,7 +83,7 @@ set +a
 : "${AGENT_BASE_URL:?AGENT_BASE_URL is required}"
 : "${AGENT_API_KEY:?AGENT_API_KEY is required}"
 : "${GATEWAY_TOKEN:?GATEWAY_TOKEN is required}"
-GATEWAY_LISTEN=127.0.0.1:49271
+export GATEWAY_LISTEN=127.0.0.1:49271
 : "${FSQ_RESOURCE_PROFILE:?FSQ_RESOURCE_PROFILE is required}"
 case "$FSQ_RESOURCE_PROFILE" in
     diagnostic|full|restricted) ;;

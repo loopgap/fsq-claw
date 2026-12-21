@@ -4,7 +4,6 @@
 # and reads a known file. Uses a qcow2 overlay; base raw is never written.
 set -euo pipefail
 
-HERE=$(cd -- "$(dirname -- "$0")" && pwd)
 IMAGE=""
 KERNEL=""
 OUT=""
