@@ -13,7 +13,6 @@ pub mod intelligence;
 pub mod logging;
 mod media;
 pub mod migration;
-pub mod orchestrator;
 pub mod projection;
 pub mod restart;
 pub mod scheduler;
@@ -51,7 +50,6 @@ pub use intelligence::*;
 pub use logging::{RuntimeLogEntry, RuntimeLogManager, RuntimeLogStatus};
 pub use media::MediaGcReport;
 pub use migration::{StorageMigrationReport, prepare_storage_migration};
-pub use orchestrator::*;
 pub use projection::*;
 pub use scheduler::*;
 

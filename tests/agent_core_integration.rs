@@ -1,7 +1,7 @@
 //! Agent Core Integration Tests
 //!
 //! End-to-end validation of the full agent stack:
-//! Context management → Checkpoint persistence → Orchestrator → Recovery
+//! Context management → Checkpoint persistence → Recovery
 
 use std::sync::{Arc, Mutex};
 
@@ -15,7 +15,6 @@ use claw_runtime::checkpoint::{
     AGENT_CHECKPOINT_VERSION, AgentCheckpoint, AgentCheckpointPhase, CheckpointManager,
 };
 use claw_runtime::context::Context;
-use claw_runtime::orchestrator::{AgentPool, ConversationManager, PoolConfig, SharedResources};
 
 // ── Mock Provider ──
 
@@ -410,84 +409,6 @@ async fn agent_process_with_trace_rejects_mismatched_checkpoint_message() {
     );
     assert!(mgr.has_checkpoint(trace_id).await.unwrap());
     assert!(agent.messages().is_empty());
-}
-
-// ── Orchestrator Integration ──
-
-#[tokio::test]
-async fn orchestrator_multi_agent_multi_session() {
-    let resources = SharedResources {
-        provider: Arc::new(MockProvider::new("hello from agent")),
-        tools: vec![],
-        memory: None,
-        graph_runner: None,
-        checkpoint_manager: None,
-        session_manager: None,
-    };
-    let config = PoolConfig {
-        max_agents: 3,
-        max_concurrent_ops: 8,
-        enable_supervision: false,
-        ..Default::default()
-    };
-    let pool = AgentPool::new(config, resources, AgentConfig::default());
-
-    // Spawn multiple agents
-    pool.spawn("agent-1").await.unwrap();
-    pool.spawn("agent-2").await.unwrap();
-    assert_eq!(pool.active_count().await, 2);
-
-    // Chat with different agents in different sessions
-    let r1 = pool
-        .chat("agent-1", "session-a", "request-1", "hi")
-        .await
-        .unwrap();
-    let r2 = pool
-        .chat("agent-2", "session-b", "request-2", "hello")
-        .await
-        .unwrap();
-    assert_eq!(r1.content, "hello from agent");
-    assert_eq!(r2.content, "hello from agent");
-
-    // Status check — messages_processed counts agent.messages().len()
-    // which is 2 after one chat (user + assistant)
-    let status = pool.status("agent-1").await.unwrap();
-    assert_eq!(status.messages_processed, 2);
-
-    // Remove one agent
-    pool.remove("agent-1").await.unwrap();
-    assert_eq!(pool.active_count().await, 1);
-
-    // Remaining agent still works
-    let r3 = pool
-        .chat("agent-2", "session-b", "request-3", "again")
-        .await
-        .unwrap();
-    assert_eq!(r3.content, "hello from agent");
-
-    pool.shutdown_all().await;
-    assert_eq!(pool.active_count().await, 0);
-}
-
-#[tokio::test]
-async fn conversation_manager_lifecycle() {
-    let mgr = ConversationManager::new("sqlite::memory:").await.unwrap();
-
-    // Create conversations
-    let c1 = mgr.create_conversation("chat-1").await.unwrap();
-    let c2 = mgr.create_conversation("chat-2").await.unwrap();
-    assert_eq!(mgr.list().await.len(), 2);
-
-    // Session IDs are different
-    let s1 = mgr.session_id(&c1).await.unwrap();
-    let s2 = mgr.session_id(&c2).await.unwrap();
-    assert_ne!(s1, s2);
-
-    // Delete one
-    mgr.delete(&c1).await.unwrap();
-    assert!(mgr.session_id(&c1).await.is_none());
-    assert!(mgr.session_id(&c2).await.is_some());
-    assert_eq!(mgr.list().await.len(), 1);
 }
 
 // ── Agent Process Integration ──
