@@ -1,0 +1,118 @@
+#!/bin/sh
+# Select a directly-connected private IPv4 and atomically activate its TLS profile.
+set -eu
+refresh=0
+[ "${1:-}" = "--refresh" ] && refresh=1
+wait_seconds=${FSQ_LAN_WAIT_SECONDS:-60}
+[ "$refresh" -eq 1 ] && wait_seconds=0
+config_dir=${FSQ_LAN_CONFIG_DIR:-/etc/fsq-claw}
+umask 077
+exec 9> "${FSQ_LAN_LOCK_FILE:-/run/fsq-lan-gateway.lock}"
+flock -x 9
+work=$(mktemp -d "$config_dir/.lan-setup.XXXXXX")
+cleanup() {
+  rc=$?
+  trap - EXIT INT TERM
+  rm -rf "$work"
+  exit "$rc"
+}
+trap cleanup EXIT INT TERM
+address=
+i=0
+while :; do
+  # Use each interface's own source route, never a virtual bridge, tunnel or
+  # unrelated default gateway. Multi-address physical links remain unsupported.
+  if ! addresses=$(ip -4 -o address show scope global); then
+    echo 'Cannot inspect IPv4 addresses' >&2
+    exit 1
+  fi
+  address=$(
+    printf '%s\n' "$addresses" | awk '
+      $2 !~ /^(lo|docker[0-9]*|br-[0-9a-f]+|virbr[0-9]*|veth[0-9a-f]+|tailscale[0-9]*|zt[0-9a-z]+|tun[0-9]*|tap[0-9]*|wg[0-9]*)$/ {
+        print $2, $4
+      }' | while read -r interface cidr; do
+      candidate=${cidr%/*}
+      case "$candidate" in
+        10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) ;;
+        *) continue ;;
+      esac
+      if ip -4 route show dev "$interface" | awk -v address="$candidate" '
+        $0 ~ / scope link / && $0 ~ ("(^|[[:space:]])src " address "($|[[:space:]])") { found=1 }
+        END { exit !found }
+      '; then
+        printf '%s\n' "$candidate"
+      fi
+    done | awk 'NR == 1 { first=$0 } END { if (NR == 1) print first }'
+  )
+  [ -n "$address" ] && break
+  [ "$i" -lt "$wait_seconds" ] || { echo 'No private LAN IPv4 address available' >&2; exit 1; }
+  i=$((i + 1))
+  sleep 1
+done
+
+env_file=$config_dir/gateway.env
+old_address=$(sed -n 's|^FSQ_GATEWAY_LISTEN=\([^:]*\):.*|\1|p' "$env_file")
+current_key=$(sed -n 's|^FSQ_GATEWAY_TLS_KEY=||p' "$env_file")
+current_cert=$(sed -n 's|^FSQ_GATEWAY_TLS_CERT=||p' "$env_file")
+needs_cert=1
+if [ "$old_address" = "$address" ] && [ "$refresh" -eq 1 ] && [ "${FSQ_TEST_FORCE_RENEW:-0}" != 1 ] \
+  && [ -s "$current_key" ] && [ -s "$current_cert" ] \
+  && openssl x509 -noout -checkend 1209600 -in "$current_cert"; then
+  needs_cert=0
+fi
+if [ "$refresh" -eq 1 ] && [ "$needs_cert" -eq 0 ]; then
+  exit 0
+fi
+
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+  -subj '/CN=fsq-test.local' \
+  -addext "subjectAltName=DNS:fsq-test.local,IP:${address}" \
+  -keyout "$work/key" -out "$work/cert" >/dev/null 2>&1
+openssl x509 -noout -checkend 0 -in "$work/cert" >/dev/null
+key=$config_dir/gateway.key
+cert=$config_dir/gateway.crt
+new_key=$work/gateway.key
+new_cert=$work/gateway.crt
+install -o claw -g claw -m 0600 "$work/key" "$new_key"
+install -o claw -g claw -m 0644 "$work/cert" "$new_cert"
+sed \
+  -e "s|^FSQ_GATEWAY_LISTEN=.*|FSQ_GATEWAY_LISTEN=${address}:8443|" \
+  -e "s|^FSQ_GATEWAY_TLS_CERT=.*|FSQ_GATEWAY_TLS_CERT=${cert}|" \
+  -e "s|^FSQ_GATEWAY_TLS_KEY=.*|FSQ_GATEWAY_TLS_KEY=${key}|" \
+  "$env_file" > "$work/gateway.env"
+chown --reference="$env_file" "$work/gateway.env"
+chmod --reference="$env_file" "$work/gateway.env"
+
+# Back up before stopping an active listener. Once stopped, every failure
+# restores the old profile and attempts one service restart.
+[ ! -e "$key" ] || cp -a "$key" "$work/old-key"
+[ ! -e "$cert" ] || cp -a "$cert" "$work/old-cert"
+cp -a "$env_file" "$work/old-env"
+restore() {
+  trap - INT TERM
+  set +e
+  [ ! -e "$work/old-key" ] || mv "$work/old-key" "$key"
+  [ ! -e "$work/old-cert" ] || mv "$work/old-cert" "$cert"
+  [ ! -e "$work/old-env" ] || mv "$work/old-env" "$env_file"
+  if [ "$stopped" -eq 1 ]; then systemctl start claw-gateway.service; fi
+}
+if [ "$refresh" -eq 1 ] && [ -n "$old_address" ]; then
+  stopped=1
+  trap 'rc=$?; restore; exit "$rc"' INT TERM
+  systemctl stop claw-gateway.service
+else
+  stopped=0
+fi
+if ! mv "$new_key" "$key" || ! mv "$new_cert" "$cert" || ! mv "$work/gateway.env" "$env_file"; then
+  restore
+  echo 'Failed to activate LAN Gateway profile' >&2
+  exit 1
+fi
+if [ "$stopped" -eq 1 ]; then
+  if ! systemctl start claw-gateway.service; then
+    restore
+    echo 'LAN profile activation failed; old profile restored' >&2
+    exit 1
+  fi
+fi
+printf 'LAN_GATEWAY_CONFIGURED=%s:8443\n' "$address"

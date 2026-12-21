@@ -1,0 +1,10 @@
+[Unit]
+Description=Check LAN Gateway certificate renewal daily
+
+[Timer]
+# Retry transient renewal failures before the 14-day safety window closes.
+OnCalendar=*-*-* 00/6:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

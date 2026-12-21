@@ -3,6 +3,7 @@ Description=Claw HTTP gateway (Radxa Zero 3W test image)
 Requires=claw-host.service
 After=claw-host.service
 PartOf=claw-host.service
+After=fsq-lan-gateway-setup.service
 
 [Service]
 Type=exec
@@ -15,7 +16,9 @@ OOMPolicy=kill
 Restart=on-failure
 RestartSec=2s
 # claw-host is Type=exec; wait for its private socket before dialing.
+ExecStartPre=/usr/local/sbin/fsq-gateway-wait-address
 ExecStartPre=/usr/bin/timeout 10 /bin/sh -c 'until [ -S /run/claw-agent/runtime.sock ]; do sleep 0.1; done'
+ExecStartPre=/bin/rm -f /run/claw-agent/gateway-listen
 ExecStart=/opt/fsq-claw/bin/claw-gateway
 
 [Install]

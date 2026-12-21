@@ -12,10 +12,12 @@ StateDirectory=claw-agent
 StateDirectoryMode=0700
 RuntimeDirectory=claw-agent
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 WorkingDirectory=/var/lib/claw-agent
 LimitNOFILE=1024:4096
 OOMPolicy=kill
-Restart=no
+Restart=on-failure
+RestartSec=5s
 Environment=RUST_LOG=info
 # The host registers itself on first start. Do not pre-seed restart-permit in the image.
 # ExecStartPre=/opt/fsq-claw/bin/claw restart-permit

@@ -36,7 +36,7 @@ journalctl -b -o short-precise --no-pager > /tmp/boot.log
 | 登录后根分区仍 7.2 GiB | `df -h /`、`journalctl -u rsetup` | 首启 resize 未完成/失败 |
 | `claw-host` 红字/重启 | `journalctl -u claw-host` | API key 占位符；配置/权限问题 |
 | `robotd` 起不来 | `ldd`、`journalctl -u robotd` | 构建 glibc 过新；二进制缺失/权限 |
-| 8080 不通 | `ss -lntp`、`systemctl status claw-gateway` | gateway 未起；token/env 文件错误 |
+| Gateway 端口不通 | `cat /run/claw-agent/gateway-listen`、`ss -lntp`、`systemctl status claw-gateway` | gateway 未起；实际端口漂移；token/env 文件错误 |
 | 内存吃紧/OOM | `free -m`、`systemd-cgtop` | 1 GiB 上跑本地视觉；slice 限制被改动 |
 | Wi-Fi 很慢/断 | `iw reg get`、`nmcli` | 监管域、2.4/5 GHz、热点省电 |
 
@@ -49,7 +49,7 @@ journalctl -b -o short-precise --no-pager > /tmp/boot.log
 3. 重新校验镜像：
 
    ```text
-   python -B deploy/radxa-zero3w/tools/check-image.py --image "D:/Radxa/final/fsq-test-1gb-tools.img.xz"
+   python -B deploy/radxa-zero3w/tools/check-image.py --image "D:/Radxa/final/fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img.xz"
    ```
 
 4. 换卡、换读卡器、换 USB-C 线/电源；不要用仅数据线或劣质供电。
@@ -207,11 +207,12 @@ ls -ld /var/lib/claw-agent /run/claw-agent
 ```sh
 systemctl cat claw-gateway
 cat /etc/fsq-claw/gateway.env
-ss -lntp | grep :8080
+cat /run/claw-agent/gateway-listen
+ss -lntp | grep -E ':492[7-9][0-9]|:493[0-6][0-9]'
 journalctl -u claw-gateway -b --no-pager | tail -120
 ```
 
-`gateway.env` 权限是 `0640 root:claw`。当前 `FSQ_GATEWAY_TOKEN` 是占位符；测试 HTTP 时用文件里的值，不要把真实 token 写进 shell history。
+`gateway.env` 权限是 `0640 root:claw`。首选 `127.0.0.1:49271`，占用时回退到 `49272-49367`，实际地址写在 `/run/claw-agent/gateway-listen`。不要用固定 `8080` 判断 Gateway 是否工作。当前 `FSQ_GATEWAY_TOKEN` 是测试占位符；测试 HTTP 时用文件里的值，不要把真实 token 写进 shell history。
 
 ### 5.4 `robotd`
 

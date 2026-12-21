@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -96,23 +97,28 @@ def ensure_user(passwd: Path, shadow: Path, name: str, uid: int, gid: int, home:
         while actual_uid in used_uids:
             actual_uid += 1
         with passwd.open("a", encoding="utf-8") as handle:
-            handle.write(f"{name}:x:{actual_uid}:{gid}:{home}:{shell}\n")
+            handle.write(f"{name}:x:{actual_uid}:{gid}::{home}:{shell}\n")
     else:
         actual_uid = int(entry[2])
     shadow_lines = read_lines(shadow)
     digest = "!" if password == "!" else crypt.crypt(password, crypt.mksalt(crypt.METHOD_SHA512))
+    # lastchg must be the current day, not epoch 0; otherwise PAM forces a
+    # password change before SSH can open a session.
+    last_change = str(int(time.time() // 86400))
     replaced = False
     for index, line in enumerate(shadow_lines):
         parts = line.split(":")
         if parts and parts[0] == name:
             parts[1] = digest
             if len(parts) >= 5:
-                parts[3:5] = ["0", "99999"]
+                parts[2] = last_change
+                parts[3] = "0"
+                parts[4] = "99999"
             shadow_lines[index] = ":".join(parts)
             replaced = True
             break
     if not replaced:
-        shadow_lines.append(f"{name}:{digest}:0:0:99999:7:::")
+        shadow_lines.append(f"{name}:{digest}:{last_change}:0:99999:7:::")
     write_lines(shadow, shadow_lines, 0o640)
     return actual_uid
 
@@ -241,6 +247,57 @@ def enable(root: Path, unit: str) -> None:
     link(target, wants / unit)
 
 
+def enable_user(root: Path, unit: str) -> None:
+    """Enable a user-session unit without assuming a live user manager.
+
+    Audio is a user-session capability on this image. The base B1 rootfs
+    ships the units but no global wants links; create the same links that
+    systemctl --global enable would create so an SSH login can start
+    PipeWire. Missing units are skipped so an older rootfs still builds.
+    """
+    target = None
+    for base in (root / "usr/lib/systemd/user", root / "lib/systemd/user"):
+        if (base / unit).is_file():
+            target = (Path("/usr/lib/systemd/user") if base.name == "usr" else Path("/lib/systemd/user")) / unit
+            break
+    if target is None:
+        return
+    if unit.endswith(".socket"):
+        wants = root / "etc/systemd/user/sockets.target.wants"
+    else:
+        wants = root / "etc/systemd/user/default.target.wants"
+    wants.mkdir(parents=True, exist_ok=True)
+    link(target, wants / unit)
+
+
+def enable_capability_service(root: Path, unit: str) -> None:
+    """Enable a system unit in the target that its package normally owns.
+
+    This backs the general-purpose capability profile (Samba file sharing,
+    fwupd refresh). Missing units are skipped so an older base rootfs
+    still builds; the static verifier asserts the expected links later.
+    """
+    target = None
+    for base, absolute in (
+        (root / "lib/systemd/system", Path("/lib/systemd/system")),
+        (root / "usr/lib/systemd/system", Path("/usr/lib/systemd/system")),
+    ):
+        if (base / unit).is_file():
+            target = absolute / unit
+            break
+    if target is None:
+        return
+    if unit.endswith(".socket"):
+        wants_name = "sockets.target.wants"
+    elif unit.endswith(".timer"):
+        wants_name = "timers.target.wants"
+    else:
+        wants_name = "multi-user.target.wants"
+    wants = root / "etc/systemd/system" / wants_name
+    wants.mkdir(parents=True, exist_ok=True)
+    link(target, wants / unit)
+
+
 def mask(root: Path, unit: str) -> None:
     link(Path("/dev/null"), root / "etc/systemd/system" / unit)
 
@@ -298,6 +355,29 @@ def mask_from_file(root: Path, path: Path) -> None:
             mask(root, unit)
 
 
+def refresh_claw_manifest(root: Path) -> None:
+    claw = root / "opt/fsq-claw"
+    if not claw.is_dir():
+        return
+    excluded = {"FILE-COUNT.txt", "MANIFEST-sha256.txt"}
+    for stale in (claw / "tests" / "__pycache__", claw / "__pycache__"):
+        if stale.exists():
+            shutil.rmtree(stale)
+    files = sorted(
+        path for path in claw.rglob("*") if path.is_file() and path.name not in excluded
+    )
+    (claw / "FILE-COUNT.txt").write_text(f"{len(files)}\n", encoding="utf-8")
+    rows: list[str] = []
+    for path in [claw / "FILE-COUNT.txt", *files]:
+        relative = path.relative_to(claw).as_posix()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        rows.append(f"{digest}  {relative}")
+    (claw / "MANIFEST-sha256.txt").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    (claw / "FILE-COUNT.txt").chmod(0o644)
+    (claw / "MANIFEST-sha256.txt").chmod(0o644)
+    print(f"claw manifest refreshed: count={len(files)} lines={len(rows)}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True, type=Path)
@@ -332,8 +412,10 @@ def main() -> int:
     add_member(group, "robot", "claw")
 
     copy_overlay(args.overlay, root, {"usr/lib/fsq-test-image/provision.env"})
+    capability_enabled = env.get("CAPABILITY_ENABLED", "1") == "1"
+    npu_enabled = env.get("NPU_ENABLED", "1" if capability_enabled else "0") != "0"
+    audio_enabled = env.get("AUDIO_ENABLED", "1" if capability_enabled else "0") != "0"
     enable_camera_overlay(root)
-    npu_enabled = env.get("NPU_ENABLED", "1") != "0"
     if npu_enabled:
         enable_npu_overlay(root)
 
@@ -369,6 +451,27 @@ def main() -> int:
     conflict = root / "usr/local/sbin/fsq-avahi-conflict-check"
     if conflict.is_file():
         os.chmod(conflict, 0o755)
+    tunnel = root / "usr/local/bin/fsq-gateway-tunnel"
+    if tunnel.is_file():
+        os.chmod(tunnel, 0o755)
+    for helper in (
+        "usr/local/sbin/fsq-gateway-wait-address",
+        "usr/local/sbin/fsq-lan-gateway-setup",
+        "usr/local/sbin/fsq-network-watchdog",
+        "usr/local/bin/fsq-camera-snapshot",
+        "etc/NetworkManager/dispatcher.d/90-fsq-lan-gateway",
+    ):
+        path = root / helper
+        if path.is_file():
+            os.chmod(path, 0o755)
+    # Runtime sockets and selected ports must never be baked into an image.
+    runtime = root / "run/claw-agent"
+    runtime.mkdir(parents=True, exist_ok=True)
+    os.chown(runtime, claw_uid, claw_gid)
+    os.chmod(runtime, 0o700)
+    for stale in runtime.glob("gateway-listen*"):
+        if stale.is_file() and not stale.is_symlink():
+            stale.unlink()
 
     home = root / "home" / ssh_user
     home.mkdir(parents=True, exist_ok=True)
@@ -393,6 +496,18 @@ def main() -> int:
         if path.is_file():
             os.chown(path, 0, claw_gid)
             os.chmod(path, 0o640)
+    state_config_dir = state / ".config" / "claw"
+    state_config = state_config_dir / "config.toml"
+    source_config = root / "opt" / "fsq-claw" / "config" / "config.toml"
+    if source_config.is_file():
+        state_config_dir.mkdir(parents=True, exist_ok=True)
+        os.chown(state_config_dir, claw_uid, claw_gid)
+        os.chmod(state_config_dir, 0o700)
+        os.chown(state_config_dir.parent, claw_uid, claw_gid)
+        os.chmod(state_config_dir.parent, 0o700)
+        shutil.copyfile(source_config, state_config)
+        os.chown(state_config, claw_uid, claw_gid)
+        os.chmod(state_config, 0o600)
 
     (root / "etc/hostname").write_text(hostname + "\n", encoding="utf-8")
     hosts = root / "etc/hosts"
@@ -419,8 +534,14 @@ def main() -> int:
         disable(root, unit)
     if (root / "lib/systemd/system/rsetup-aic8800-reset@.service").exists() or \
        (root / "usr/lib/systemd/system/rsetup-aic8800-reset@.service").exists():
-        # The reset oneshot races hciattach on this board; keep hciattach.
-        disable(root, "rsetup-aic8800-reset@ttyS1.service")
+        # AIC8800 must be reset before hciattach claims the UART on cold boot.
+        dropin = root / "etc/systemd/system/rsetup-hciattach@ttyS1.service.d/50-aic8800-order.conf"
+        dropin.parent.mkdir(parents=True, exist_ok=True)
+        dropin.write_text(
+            "[Unit]\nWants=rsetup-aic8800-reset@ttyS1.service\nAfter=rsetup-aic8800-reset@ttyS1.service\n",
+            encoding="utf-8",
+        )
+        enable(root, "rsetup-aic8800-reset@ttyS1.service")
     for unit in ("apt-daily.timer", "apt-daily-upgrade.timer", "unattended-upgrades.service"):
         if (root / "lib/systemd/system" / unit).exists() or (root / "usr/lib/systemd/system" / unit).exists():
             disable(root, unit)
@@ -438,10 +559,49 @@ def main() -> int:
     disable_from_file(root, disable_list)
     disable_from_file(root, disable_user_list, user=True)
 
+    # Capability image: the strict headless policy above is intentionally
+    # conservative. Re-enable only the hardware/media user stack here, after
+    # the disable pass, so old images keep their exact headless behavior.
+    if audio_enabled:
+        for unit in ("pipewire.socket", "pipewire-pulse.socket",
+                     "pipewire.service", "wireplumber.service"):
+            enable_user(root, unit)
+    if capability_enabled:
+        # Samba sharing and firmware refresh are needed for this capability
+        # image. Printing remains disabled by the conservative headless policy.
+        for unit in ("smbd.service", "nmbd.service", "fwupd-refresh.timer"):
+            enable_capability_service(root, unit)
+        # Debian ships nmbd/smbd as Type=notify, but this image's Samba
+        # binaries do not link libsystemd and never send READY=1; nmbd also
+        # needs /run/samba before it can publish its PID. Use simple
+        # activation and a systemd-managed runtime directory so Samba can
+        # actually become active instead of sitting in "activating".
+        for unit in ("smbd.service", "nmbd.service"):
+            dropin = root / "etc/systemd/system" / f"{unit}.d" / "50-activation.conf"
+            dropin.parent.mkdir(parents=True, exist_ok=True)
+            dropin.write_text(
+                "[Service]\n"
+                "Type=simple\n"
+                "RuntimeDirectory=samba\n"
+                "RuntimeDirectoryMode=0755\n",
+                encoding="utf-8",
+            )
+        # Standalone Samba only. The base image enables samba-ad-dc; turn it
+        # off after the enable pass so CAPABILITY_ENABLED=0 keeps its old
+        # headless policy exactly (and never inherits this override).
+        disable(root, "samba-ad-dc.service")
+
+    for model in ("pickup_detector.onnx", "pet_detect.onnx"):
+        model_dir = root / "opt/robot/daemon/current/models"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        link(Path(f"/opt/fsq-claw/models/{model}"), model_dir / model)
+
     for unit in ("ssh.service", "NetworkManager.service", "systemd-timesyncd.service",
                  "avahi-daemon.service", "avahi-conflict-check.service",
                  "rsetup-hciattach@ttyS1.service",
-                 "claw-host.service", "claw-gateway.service", "wifi-country.service"):
+                 "claw-host.service", "claw-gateway.service", "wifi-country.service",
+                 "fsq-lan-gateway-setup.service", "fsq-lan-gateway-refresh.timer",
+                 "fsq-network-watchdog.timer"):
         enable(root, unit)
     if npu_enabled:
         enable(root, "rknpu2.service")
@@ -463,6 +623,7 @@ def main() -> int:
         if candidate.exists():
             candidate.unlink()
     shutil.copyfile(args.before, args.config / "before.txt")
+    refresh_claw_manifest(root)
 
     print(f"provisioned {root}")
     print(f"user={ssh_user} uid={radxa_uid} gid={radxa_gid}")

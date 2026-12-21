@@ -25,7 +25,7 @@ python -B deploy/radxa-zero3w/tools/check-image.py --image "D:/Radxa/final/fsq-t
 
 `--image` 必须显式指定镜像路径。脚本会读取同目录、同文件名加 `.sha256` 的校验文件，比对 SHA256；不匹配直接非零退出。
 
-当前最终候选：1,622,759,072 bytes，SHA256 `0a0c253c74b0fc148ac4fcffe5c6bc2f20ff868d36fe7bee7d76ca2835c81e03`。最后验证：`OK: SHA256 matches`。
+当前最终镜像：1,551,380,940 bytes，SHA256 `c1c24ce986c803f30f3d9abc81049bf5d78212e0073b53e55c773f101cf8a078`。最后验证：`OK: SHA256 matches`。
 
 ## 3. 打开 Rufus 并保留校验
 
@@ -39,7 +39,24 @@ python -B deploy/radxa-zero3w/tools/open-rufus.py --image "D:/Radxa/final/fsq-te
 
 自动写盘需要枚举物理磁盘并调用 `dd`/`Clear-Disk`，一旦盘符或磁盘编号变化就会误伤系统盘或移动硬盘。Rufus 的 GUI 会明确显示目标设备和容量，测试镜像阶段保留人工确认更安全。
 
-## 5. 相关文档
+## 5. 1G 网盘包
+
+大文件放网盘时用 `package-cloud.py`；文档和构建代码留在 GitHub。输出目录只保留三类：`README.md`、zip 分片、工具压缩包。
+
+```powershell
+python deploy/radxa-zero3w/tools/package-cloud.py --image "D:/Radxa/final/fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img.xz" --out "D:/Radxa/upload/fsq-r5-1g" --name fsq-r5-1g
+```
+
+- 默认 95 MiB 分片，避免常见 100 MB 单文件限制；`--part-size-mb` 可调。
+- 生成 `README.md`、`fsq-r5-1g.part01..16.zip`、`fsq-r5-1g-tools.zip`。
+- 每个 part 先打成 zip，云盘只接收 zip；合并工具直接读取 zip 内条目，不展开全部分片到磁盘。
+- `tools.zip` 内含 `merge.cmd`、`merge.ps1`、`merge.sh`、`fsq-r5-1g.sha256`、manifest、tools、package.json。
+- Windows：解压 tools 压缩包后双击 `merge.cmd`。
+- macOS/Linux：`unzip fsq-r5-1g-tools.zip && sh merge.sh`。
+- `image-parts.py` 仍保留为维护者/跨平台备用：`split`、`merge`、`verify`，带逐片和整文件校验。
+- 详细流程见 [../DISTRIBUTION.md](../DISTRIBUTION.md)。
+
+## 6. 相关文档
 
 - [刷写指南](../FLASHING.md)
 - [故障排查](../TROUBLESHOOTING.md)

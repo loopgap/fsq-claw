@@ -1,0 +1,9 @@
+#!/bin/sh
+# Deterministic IMX219 snapshot: fixed exposure/gain avoids dark AEC startup.
+set -eu
+dev=${1:-/dev/video0}
+out=${2:-/tmp/fsq-camera.jpg}
+exposure=${FSQ_CAMERA_EXPOSURE:-4095}
+gain=${FSQ_CAMERA_GAIN:-8192}
+exec gst-launch-1.0 -q v4l2src device="$dev" extra-controls="controls,exposure=${exposure},gain=${gain}" \
+    num-buffers=1 ! video/x-raw,format=NV12,width=3280,height=2464 ! jpegenc ! filesink location="$out"

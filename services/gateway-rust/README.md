@@ -2,7 +2,15 @@
 
 网关是 Linux 上的可选进程。它把 HTTP 和 SSE 请求转给同一用户运行的 `claw serve`。Rust 宿主负责运行状态、权限、确认、审计和恢复。网关通过配置绑定一个宿主和操作者。
 
-在仓库根构建并运行 `cargo run --locked -p claw-gateway`。先设置 `FSQ_GATEWAY_SOCKET` 为宿主 socket 路径，`FSQ_GATEWAY_PRINCIPAL` 为宿主的 `--principal`，再设置 `FSQ_GATEWAY_TOKEN`。HTTP 客户端发送 `Authorization: Bearer <token>`。服务默认监听 `127.0.0.1:8080`。使用 `FSQ_GATEWAY_LISTEN` 改变监听地址时，由部署端提供 HTTPS 和访问限制。
+在仓库根构建并运行 `cargo run --locked -p claw-gateway`。先设置 `FSQ_GATEWAY_SOCKET` 为宿主 socket 路径，`FSQ_GATEWAY_PRINCIPAL` 为宿主的 `--principal`，再设置 `FSQ_GATEWAY_TOKEN`。API 客户端发送 `Authorization: Bearer <token>`。服务默认监听 `127.0.0.1:49271`；Radxa 局域网访问必须将 `FSQ_GATEWAY_LISTEN` 设为明确的 RFC1918 IPv4 或 IPv6 ULA 地址，不能使用 `0.0.0.0`、`::` 或公网地址。非 loopback 监听必须同时设置 `FSQ_GATEWAY_TLS_CERT` 与 `FSQ_GATEWAY_TLS_KEY`，由 Gateway 本进程提供 HTTPS；证书 SAN 要匹配 Mac 使用的 Radxa IP 或主机名，且 Mac 必须信任签发 CA。私钥必须是常规文件且组/其他用户无权限。缺少 TLS 或监听地址越界时 Gateway 会拒绝启动。
+
+设置 `FSQ_GATEWAY_LISTEN_STATE` 才启用端口回退；Radxa 使用 `/run/claw-agent/gateway-listen`。同一 IP 先尝试配置端口，再尝试状态文件里上次成功的端口，然后顺序扫描 `49272-49367`。端口占用时按 0.2、0.4、0.8、1.6 秒退避，其他绑定错误立即失败；不使用随机端口或 OS 分配端口。绑定成功后，以原子替换方式写入实际地址，文件权限为 0600，并同步文件及父目录，然后才接受连接。调用方必须读取该状态文件而不是固定旧端口。状态文件需位于可信私有目录；未设置此变量时保持单地址绑定，不做回退。
+
+浏览器打开 `https://<Radxa 局域网地址>:<端口>/` 后使用原生 Basic challenge：用户名为 `FSQ_GATEWAY_PRINCIPAL`，密码为 `FSQ_GATEWAY_TOKEN`。页面脚本不接触凭据；API Bearer 客户端保持原接口。Gateway 不开放 CORS，浏览器 Basic 写请求还必须来自同源并包含 `X-Claw-Console: 1` 和 JSON Content-Type。TLS 在 loopback 上可选，方便本机开发。
+
+页面由同一个 Gateway 进程内嵌提供，不增加文件服务或代理。它复用既有 `/v1/runtime`、`/v1/runs`、快照、SSE、确认、取消和 ACK 路由。`GET /v1/runtime` 的 `microduck` 是配置清单；真实硬件健康要通过 `microduck health` 查询。Gateway 目前不提供机器人视频或音频输入接口，页面会显示 `Unavailable`；本地附加图像只表示操作员输入。取消 Agent run 不表示 Microduck 已物理停止。HTTP 请求和序列化 Host 帧均受 256 KiB 上限约束，图片请求必须留出 envelope 空间。
+
+控制台没有另建一套 `/v1/console/state`、通用 `/v1/actions/*`、`/v1/stop` 或 `/v1/media/capabilities` 事实源。需要展示运行状态时读取 `/v1/runtime`，需要运行详情和事件时使用 `/v1/runs/{run_id}`、`/events` 与 `/diagnostics`，动作预览使用 `/v1/skills/preview`；策略、权限、确认、审计和恢复仍由宿主 `RuntimeFacade` 统一处理。物理急停和媒体能力未接通时必须保持 `Unavailable`，不能用网关响应合成成功或安全静止状态。
 
 宿主会在同一私有目录为 `runtime.sock` 创建 `runtime.control.sock`；网关从 `FSQ_GATEWAY_SOCKET` 自动推导该路径。控制 socket 接受查询、事件、确认、取消和 ACK，不接受新任务。两条 socket 均限制连接数并校验本地用户。启动失败时先确认旧进程已经停止，再检查是否存在遗留 socket；程序不会覆盖已有路径。
 
@@ -35,3 +43,5 @@
 上游连接关闭只表示本地请求停止，不能证明远端模型计算已经结束。结果不明时请保留原 `request_id`，查询原运行；不要通过创建新请求绕过隔离。模型接口是否支持查询或确认取消，必须由接入方提供证据。
 
 在 Linux 运行 `cargo test --locked -p claw-gateway` 和 `cargo clippy --locked -p claw-gateway --all-targets -- -D warnings`。使用 [离线联调脚本](../../tools/embodied/README.md) 验证网关、宿主和固定 Microduck FakeIo。
+
+Radxa 局域网操作台配置步骤见 [Skydive 控制台部署说明](../../deploy/radxa-zero3w/SKYDIVE-CONSOLE.md)。

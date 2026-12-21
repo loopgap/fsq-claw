@@ -1,0 +1,12 @@
+[Unit]
+Description=Render test LAN Gateway address and certificate
+After=network.target
+Before=claw-gateway.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/fsq-lan-gateway-setup
+
+[Install]
+WantedBy=multi-user.target

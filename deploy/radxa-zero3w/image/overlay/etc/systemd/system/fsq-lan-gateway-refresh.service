@@ -1,0 +1,7 @@
+[Unit]
+Description=Refresh LAN Gateway address and certificate after network changes
+After=network.target claw-gateway.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fsq-lan-gateway-setup --refresh

@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic Wi-Fi reconnection watchdog
+
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=30
+Unit=fsq-network-watchdog.service
+
+[Install]
+WantedBy=timers.target

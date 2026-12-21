@@ -12,31 +12,28 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| D:\Radxa\final\fsq-test-1gb-tools.img.xz | 最终 TF 卡镜像 |
-| D:\Radxa\final\fsq-test-1gb-tools.img.xz.sha256 | SHA256 校验 |
-| D:\Radxa\final\fsq-test-1gb-tools.manifest.json | 构建清单 |
+| D:\Radxa\final\fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img.xz | 当前最终 TF 卡镜像 |
+| D:\Radxa\final\fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img.xz.sha256 | SHA-256 校验 |
+| D:\Radxa\final\fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.manifest.json | 来源、service profile 和验证清单 |
+| D:\Radxa\final\fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.tools.txt | 调试工具包清单 |
 | deploy/radxa-zero3w/tools/rufus-4.16.exe | 本机 Rufus，二进制不入 git |
 | deploy/radxa-zero3w/tools/check-image.py | 刷前校验 |
 | deploy/radxa-zero3w/tools/open-rufus.py | 校验后打开 Rufus |
 
-当前最终候选 SHA256：
-
-0a0c253c74b0fc148ac4fcffe5c6bc2f20ff868d36fe7bee7d76ca2835c81e03
-
-文件大小：1,622,759,072 bytes。已通过 xz -t、解压 SHA256 对账和 tools/check-image.py。
+当前压缩镜像 1,551,380,940 bytes；SHA-256 `c1c24ce986c803f30f3d9abc81049bf5d78212e0073b53e55c773f101cf8a078`。这是 lean 变体：仅不烘焙 tests/board 诊断脚本；Microduck/robotd/ONNX/模型保留，测试资产经 SSH 注入。实板已重刷上一版 lean final（`77b94914…`）并逐字节验证；当前 netwatch final 新增的 watchdog/camera helper 与 unit 已在 `192.168.137.86` 安装并哈希一致，整盘尚未重刷 `c1c24…`。`D:/Radxa/final` 只有 headless 精简镜像及三个 sidecar。旧镜像已删除，不在本机 final 保留归档。当前来源、哈希和测试边界见 [R5-HEADLESS-ARTIFACT.md](R5-HEADLESS-ARTIFACT.md)。
 
 ## 2. 刷前校验（必做）
 
 在仓库根目录：
 
-    python -B deploy/radxa-zero3w/tools/check-image.py --image "D:/Radxa/final/fsq-test-1gb-tools.img.xz"
+    python -B deploy/radxa-zero3w/tools/check-image.py --image "D:/Radxa/final/fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img.xz"
 
 期望最后一行是 OK: SHA256 matches。如果报 SHA256 mismatch，不要刷，重新下载/重新构建。
 
 也可以手工：
 
-    Get-FileHash D:\Radxa\final\fsq-test-1gb-tools.img.xz -Algorithm SHA256
-    Get-Content D:\Radxa\final\fsq-test-1gb-tools.img.xz.sha256
+    Get-FileHash D:\Radxa\final\fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img.xz -Algorithm SHA256
+    Get-Content D:\Radxa\final\fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img.xz.sha256
 
 两者必须一致。
 
@@ -61,7 +58,7 @@
 
 ### 4.1 打开 Rufus
 
-    python -B deploy/radxa-zero3w/tools/open-rufus.py --image "D:/Radxa/final/fsq-test-1gb-tools.img.xz"
+    python -B deploy/radxa-zero3w/tools/open-rufus.py --image "D:/Radxa/final/fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img.xz"
 
 它会先跑 SHA256 校验，再打开 Rufus；不会自动选盘、不会自动开始写。手工启动也可以：
 
@@ -72,7 +69,7 @@
 ### 4.2 Rufus 参数
 
 1. **设备/Device**：选 TF 卡读卡器。核对容量；不要选系统盘、移动硬盘或 USB 安装盘。
-2. **引导类型/Boot selection**：选 D:\Radxa\final\fsq-test-1gb-tools.img.xz。Rufus 支持压缩磁盘镜像；如弹出 ISO/DD 模式，选 DD/raw。
+2. **引导类型/Boot selection**：选 D:\Radxa\final\fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img.xz。Rufus 支持压缩磁盘镜像；如弹出 ISO/DD 模式，选 DD/raw。
 3. 如果 Rufus 仍显示分区类型/目标系统（通常只在 ISO 模式出现），选 GPT + UEFI；DD/raw 模式下这些项灰显是正常的。
 4. 文件系统/簇大小保持自动值；这是整盘 raw 写入，不是普通文件复制。
 5. START → 确认清空该设备 → 等待完成。
@@ -82,7 +79,7 @@
 
 如果 Rufus 版本无法识别 .xz，先在 WSL 解压成 raw .img，再选 .img 写入；解压会产生约 7.5 GiB 临时文件，写完后删除：
 
-    xz -dc /mnt/d/Radxa/final/fsq-test-1gb-tools.img.xz > /mnt/d/Radxa/final/fsq-test-1gb-tools.img
+    xz -dc /mnt/d/Radxa/final/fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img.xz > /mnt/d/Radxa/final/fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img
 
 不要同时长期保留 .img 和 .xz。
 
@@ -114,9 +111,17 @@ Windows 移动热点页面或路由器客户端列表应能看到板子。板子
 Windows 上：
 
     Test-NetConnection fsq-test.local -Port 22
-    ssh zero3
+    ssh radxa@fsq-test.local
 
-ssh zero3 的配置模板见 [ssh/config.snippet](ssh/config.snippet)。密码默认 radxa。
+当前 headless final 继承 pwfix2 账户修复：账号密码仍为 `radxa`，`/etc/shadow` 的 `lastchg=20805`、`min=0`、`max=99999`，不会再强制首次改密；`/etc/passwd` 的 GECOS 已修正，`radxa` home 为 `/home/radxa`。QEMU 内已实际用 `radxa/radxa` SSH 登录通过。**已烧录的旧 r5 必须重刷当前 final**；旧板上的在线改密会失败（`Authentication token manipulation error`）。重刷后直接登录，不需要再执行 `passwd`。
+
+Gateway 首启按板子实际 DHCP 私有地址生成 HTTPS 配置和板端证书，不绑定 `.25` 等固定地址。电脑访问 `https://fsq-test.local:8443`；mDNS 不可用时使用 `https://<实际DHCP地址>:8443`。浏览器会提示自签证书，应只在此前核对该板证书指纹后信任，不能信任来自其他板子的同名证书。
+
+可用 `sudo cat /run/claw-agent/gateway-listen` 核对当前监听。DHCP 地址变化时 dispatcher 会停止旧 Gateway、更新地址及证书，再启动新 Gateway；到期前由每日 timer 续期。不要手工复制证书、修改固定地址或删除 Host 运行状态。
+
+旧 loopback 隧道工具不用于当前 LAN HTTPS 访问；不要用它绕过证书和地址校验。
+
+SSH 别名模板见 [ssh/config.snippet](ssh/config.snippet)。
 
 如果 .local 解析失败：
 
@@ -141,6 +146,18 @@ ssh zero3 的配置模板见 [ssh/config.snippet](ssh/config.snippet)。密码�
     journalctl -u NetworkManager -u avahi-daemon -b --no-pager | tail -100
 
 不要在板上长期手改 profile；要改 SSID/PSK 就改 secrets/networks.json 后重建，否则镜像不再是可复现基线。
+
+### 6.3 SSH 不通：先排除主机 Mobile Hotspot 客户端丢失
+
+2026-12-12 凌晨实测：板子持续供电、未重启（SSH 恢复后 `uptime=9:13` 连续），但 Windows 事件日志出现 `WLAN-AutoConfig` Id=11004、`Microsoft Wi-Fi Direct Virtual Adapter #2`、SSID `radxa-test` 的“无线安全功能已停止”；随后板子 `ping` 100% loss、SSH 超时，而 Windows 热点仍显示 `On`、`clients=0`。在主机侧停止/启动 Mobile Hotspot 后，ping 3/3、SSH 恢复，三个服务仍 active。
+
+排查顺序：
+
+1. 先看 Windows 移动热点页面的客户端数；若 `clients=0` 但热点为 `On`，优先在主机侧关闭再打开热点，不要在板上改 NetworkManager。
+2. 可用 `deploy/radxa-zero3w/tests/host/recover-mobile-hotspot.ps1`（Windows PowerShell 5.1）循环热点；脚本只在 `clients=0` 时动作，不会重启板子。
+3. 只有热点恢复后仍不通，才按 6.1/6.2 检查 IP、SSH 服务与串口；不要把这次事件记为板端 SSH 故障，也不要因此重烧镜像。
+
+本机热点 SSID/PSK、板端镜像的固定测试网络见 6.1；该恢复动作不改变板端网络配置，也不属于“网络加固”。
 
 ## 7. 上板验收
 
@@ -170,11 +187,7 @@ SSH 登录后：
 
 ### 7.1 MIPI 摄像头（Radxa 8M 219 / IMX219）
 
-当前已烧录的 0a0c 镜像**没有预启用**摄像头 overlay；直接接 MIPI 摄像头时 `mipi-csi2`、`rkisp` 仍是 disabled，`/dev/video*` 不会出现。若使用新的 `fsq-test-1gb-camera.img.xz`，该候选已烘焙 overlay，但仍需首次启动验证；0a0c 板则先启用 Radxa 8M 219 overlay：
-
-    printf 'radxa\n' | sudo -S -p '' rsetup enable_overlays \
-      /boot/dtbo/radxa-zero3-radxa-camera-8m.dtbo.disabled
-    sudo reboot
+r5 已烘焙摄像头和 NPU overlay，启动配置中的 `fdtoverlays` 指向 `radxa-zero3-radxa-camera-8m.dtbo` 与 `rk3568-npu.dtbo`。直接接 MIPI 摄像头后不要再手工 `rsetup enable_overlays`；先确认 `/boot/extlinux/extlinux.conf` 的 `fdtoverlays` 行存在。若使用更早的 0a0c 基线，才需要手工启用 Radxa 8M 219 overlay。
 
 重启后确认：
 
@@ -188,9 +201,7 @@ SSH 登录后：
 
 `lsusb` 只有 root hub 是正常的，MIPI 摄像头不是 USB 设备。USB 摄像头才需要检查 USB-A/数据线/有源 hub。
 
-NPU 当前不可用：设备树 `npu@fde40000` 为 `disabled`，/dev/rknpu 不存在；不要用 CPU ONNX 结果冒充 NPU。
-
-NPU 当前不可用：设备树 `npu@fde40000` 为 `disabled`，/dev/rknpu 不存在；不要用 CPU ONNX 结果冒充 NPU。
+NPU/通用服务边界：历史 0a0c/r2 镜像的 `npu@fde40000` 为 `disabled`，`/dev/rknpu` 不存在，不能用 CPU ONNX 结果冒充 NPU。历史 2026-12-12 的 `fsq-camera-20261212-general-r2.img` 已删除；它只做过静态验证，不能当作 r5 实板 NPU 结果。r5 已烘焙 `rk3568-npu.dtbo` 与 camera overlay，并静态启用 `rknpu2.service`、PipeWire/wireplumber 用户 wants、CUPS/Samba/fwupd-refresh；上电后需用 `dmesg | grep -i rknpu`、`systemctl status rknpu2`、`rknn_server` 版本和一次显式推理确认，另测 `systemctl status cups smbd nmbd`、`samba-ad-dc inactive` 与 `fwupdmgr get-devices`；NPU+全相机+agent 全速并发仍有 2026-11-24 的 803.7 MiB/93.1°C 失败记录，不能默认全速。
 
 ## 8. 服务与端口
 
@@ -203,7 +214,7 @@ NPU 当前不可用：设备树 `npu@fde40000` 为 `disabled`，/dev/rknpu 不�
 | wifi-country.service | iw reg set CN | systemctl status wifi-country |
 | robotd.service | Microduck fake daemon | systemctl status robotd |
 | claw-host.service | Claw headless host | systemctl status claw-host |
-| claw-gateway.service | HTTP gateway，8080/tcp | ss -lntp | grep :8080 |
+| claw-gateway.service | LAN HTTPS Gateway，实际 DHCP 地址的 8443 端口 | cat /run/claw-agent/gateway-listen |
 
 gateway 的 `/v1/runtime` 需要 `Authorization: Bearer <FSQ_GATEWAY_TOKEN>`；无 token 返回 401 是正常的鉴权拒绝，不是服务故障。token 在 `/etc/fsq-claw/gateway.env`，不要把它写进命令历史或截图。
 
@@ -261,7 +272,7 @@ B1 是 glibc 2.36；robotd 必须用 glibc <= 2.31 的构建环境产出。GLIBC
 ## 10. 重刷与回滚
 
 - 重刷：Rufus 重新选同一镜像，确认清空卡；不需要先格式化。
-- 回滚：保留上一版 .img.xz 和对应 .sha256；本仓库交付目录只保留当前候选，历史镜像放独立归档盘，不要塞回 deploy/。
+- 回滚：本机旧压缩镜像已永久删除，当前没有可直接回刷的上一版文件。需要回滚时从父 raw 或对应 stage 重建，并使用该版本的 `.deb`、manifest 和哈希；不要伪造成当前 r5 哈希。分发归档见 [DISTRIBUTION.md](DISTRIBUTION.md)。
 - 不要用 dd 直接写 Windows 物理盘；不要按盘符猜 PhysicalDriveN。
 
 ## 11. 构建与改配置

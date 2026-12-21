@@ -10,7 +10,7 @@ if [ -r "/boot/config-$(uname -r)" ]; then
         "/boot/config-$(uname -r)" || true
 fi
 printf '%s\n' '== usb =='
-if command -v lsusb >/dev/null 2>&1; then lsusb; fi
+if command -v lsusb >/dev/null 2>&1; then lsusb || true; fi
 printf '%s\n' '== devices =='
 if ! command -v v4l2-ctl >/dev/null 2>&1; then
     echo 'v4l2-ctl is missing' >&2
@@ -31,6 +31,13 @@ done
 
 capture_dev=/dev/video0
 [ -e "$capture_dev" ] || capture_dev=$1
+# IMX219 auto exposure converges too dark indoors. Use fixed sensor exposure
+# and a moderate digital gain for repeatable captures.
+if v4l2-ctl --device "$capture_dev" -c exposure=4095,gain=8192 >/dev/null 2>&1; then
+    echo 'EXPOSURE=4095:8192'
+else
+    echo 'EXPOSURE=auto'
+fi
 out=/tmp/fsq-camera-$(date +%s).raw
 rm -f "$out"
 echo "== capture 30 frames from $capture_dev =="
@@ -45,7 +52,7 @@ rm -f "$out"
 
 if command -v gst-launch-1.0 >/dev/null 2>&1; then
     echo '== gstreamer 30 buffers =='
-    timeout 45 gst-launch-1.0 -q v4l2src device="$capture_dev" num-buffers=30 ! fakesink 2>&1 || {
+    timeout 45 gst-launch-1.0 -q v4l2src device="$capture_dev" extra-controls="controls,exposure=4095,gain=8192" num-buffers=30 ! fakesink 2>&1 || {
         echo 'GSTREAMER_CAPTURE_FAILED' >&2
         exit 1
     }

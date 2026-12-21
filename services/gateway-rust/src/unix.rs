@@ -1,7 +1,8 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -27,14 +28,15 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{Value, json};
-use subtle::ConstantTimeEq;
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
 };
-use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
+
+use super::transport::{self, Authentication};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,6 +45,8 @@ const TASK_TIMEOUT_MS: u64 = 35_000;
 const ORDINARY_TIMEOUT_MS: u64 = 30_000;
 const ORDINARY_TIMEOUT: Duration = Duration::from_millis(ORDINARY_TIMEOUT_MS);
 const HTTP_START_CONNECTIONS: usize = 32;
+const DEFAULT_LISTEN: SocketAddr =
+    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 49271);
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 
 #[derive(Clone, Copy)]
@@ -114,6 +118,56 @@ fn failure(status: StatusCode, code: &str, message: &str) -> Response<Body> {
         status,
         json!({"code": code, "message": message, "retryable": false, "recovery_required": false, "audit_reference": null}),
     )
+}
+
+fn console_asset(method: &Method, path: &str) -> Option<(&'static str, &'static str)> {
+    if method != Method::GET {
+        return None;
+    }
+    match path {
+        "/" | "/index.html" => Some(("text/html; charset=utf-8", include_str!("../ui/index.html"))),
+        "/app.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("../ui/app.js"),
+        )),
+        "/styles.css" => Some(("text/css; charset=utf-8", include_str!("../ui/styles.css"))),
+        _ => None,
+    }
+}
+
+fn is_console_document(method: &Method, path: &str) -> bool {
+    method == Method::GET && matches!(path, "/" | "/index.html" | "/app.js" | "/styles.css")
+}
+
+fn console_asset_response(content_type: &'static str, content: &'static str) -> Response<Body> {
+    let mut reply = Response::new(full(content));
+    reply.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static(content_type),
+    );
+    reply.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        hyper::header::HeaderValue::from_static("no-store"),
+    );
+    reply.headers_mut().insert(
+        hyper::header::CONTENT_SECURITY_POLICY,
+        hyper::header::HeaderValue::from_static(
+            "default-src 'none'; base-uri 'none'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; script-src 'self'; style-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
+    reply.headers_mut().insert(
+        hyper::header::X_CONTENT_TYPE_OPTIONS,
+        hyper::header::HeaderValue::from_static("nosniff"),
+    );
+    reply.headers_mut().insert(
+        hyper::header::REFERRER_POLICY,
+        hyper::header::HeaderValue::from_static("no-referrer"),
+    );
+    reply.headers_mut().insert(
+        hyper::header::X_FRAME_OPTIONS,
+        hyper::header::HeaderValue::from_static("DENY"),
+    );
+    reply
 }
 
 fn payload_too_large(layer: &str, encoded_bytes: Option<usize>) -> Response<Body> {
@@ -294,28 +348,52 @@ impl Gateway {
         .await?
     }
 
+    #[cfg(test)]
     async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
-        Ok(self.handle_inner(req).await)
+        self.handle_with_transport(req, false).await
     }
 
-    async fn handle_inner(self: Arc<Self>, req: Request<Incoming>) -> Response<Body> {
-        let auth = req
-            .headers()
-            .get(hyper::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split_once(' '))
-            .and_then(|(scheme, token)| {
-                (scheme.eq_ignore_ascii_case("bearer")
-                    && !token.is_empty()
-                    && !token.starts_with(' '))
-                .then_some(token)
-            });
-        if !auth.is_some_and(|token| bool::from(token.as_bytes().ct_eq(self.token.as_bytes()))) {
-            return failure(
+    async fn handle_with_transport(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+        tls_enabled: bool,
+    ) -> Result<Response<Body>, Infallible> {
+        Ok(self.handle_inner(req, tls_enabled).await)
+    }
+
+    async fn handle_inner(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+        tls_enabled: bool,
+    ) -> Response<Body> {
+        let authentication = transport::authenticate(req.headers(), &self.principal, &self.token);
+        let Some(authentication) = authentication else {
+            let mut reply = failure(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
-                "invalid bearer token",
+                "invalid gateway credentials",
             );
+            if is_console_document(req.method(), req.uri().path()) {
+                reply.headers_mut().insert(
+                    hyper::header::WWW_AUTHENTICATE,
+                    hyper::header::HeaderValue::from_static(
+                        "Basic realm=\"claw-gateway\", charset=\"UTF-8\"",
+                    ),
+                );
+            }
+            return reply;
+        };
+        if authentication == Authentication::Browser
+            && !transport::browser_request_allowed(req.method(), req.headers(), tls_enabled)
+        {
+            return failure(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "cross-origin or unmarked browser mutation rejected",
+            );
+        }
+        if let Some((content_type, content)) = console_asset(req.method(), req.uri().path()) {
+            return console_asset_response(content_type, content);
         }
         let Some((op, run_id)) = route(req.method(), req.uri().path()) else {
             return failure(StatusCode::NOT_FOUND, "not_found", "unknown endpoint");
@@ -818,6 +896,163 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<T> {
     }
 }
 
+async fn serve_http<S>(
+    socket: S,
+    gateway: Arc<Gateway>,
+    tls_enabled: bool,
+    mut stop: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(2))
+        .max_buf_size(16 * 1024);
+    let connection = builder.serve_connection(
+        TokioIo::new(WriteDeadline::new(socket, WRITE_TIMEOUT)),
+        service_fn(move |req| Arc::clone(&gateway).handle_with_transport(req, tls_enabled)),
+    );
+    tokio::pin!(connection);
+    tokio::select! {
+        _ = &mut connection => {},
+        _ = stop.changed() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+    }
+}
+
+async fn serve_tcp(
+    socket: TcpStream,
+    gateway: Arc<Gateway>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    stop: watch::Receiver<bool>,
+) {
+    if let Some(acceptor) = tls {
+        if let Ok(Ok(socket)) = timeout(Duration::from_secs(5), acceptor.accept(socket)).await {
+            serve_http(socket, gateway, true, stop).await;
+        }
+    } else {
+        serve_http(socket, gateway, false, stop).await;
+    }
+}
+
+async fn bind_resilient(
+    addr: SocketAddr,
+    state_path: &Path,
+    tls: bool,
+    delays: &[Duration],
+) -> anyhow::Result<TcpListener> {
+    transport::validate_listener(addr, tls)?;
+    if addr.ip().is_unspecified() || addr.port() == 0 {
+        bail!("FSQ_GATEWAY_LISTEN requires an explicit IP and non-zero port");
+    }
+    let previous = match std::fs::read_to_string(state_path) {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .ok()
+            .filter(|address: &SocketAddr| address.ip() == addr.ip()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read gateway listen state {}", state_path.display()));
+        }
+    };
+    if delays.is_empty() {
+        bail!("listener retry delays must not be empty");
+    }
+    let parent = state_path
+        .parent()
+        .context("listen state requires a parent")?;
+    let metadata = std::fs::metadata(parent)
+        .with_context(|| format!("inspect gateway listen state parent {}", parent.display()))?;
+    if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+        bail!("gateway listen state directory must be private (mode 0700)");
+    }
+    match std::fs::symlink_metadata(state_path) {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            bail!("FSQ_GATEWAY_LISTEN_STATE must be a regular file");
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspect gateway listen state {}", state_path.display()));
+        }
+    }
+    const LAST_FALLBACK_PORT: u16 = 49367;
+    let ports = std::iter::once(addr.port())
+        .chain(previous.map(|address| address.port()))
+        .chain(DEFAULT_LISTEN.port().saturating_add(1)..=LAST_FALLBACK_PORT);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut conflicts = 0;
+    for port in ports.filter(|port| seen.insert(*port)) {
+        match TcpListener::bind(SocketAddr::new(addr.ip(), port)).await {
+            Ok(listener) => {
+                let address = listener.local_addr()?;
+                transport::validate_listener(address, tls)?;
+                write_listen_state(state_path, address)?;
+                return Ok(listener);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                tokio::time::sleep(delays[conflicts.min(delays.len() - 1)]).await;
+                conflicts += 1;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("bind gateway {}", SocketAddr::new(addr.ip(), port)));
+            }
+        }
+    }
+    bail!(
+        "no gateway port available in {}-{LAST_FALLBACK_PORT}",
+        DEFAULT_LISTEN.port()
+    )
+}
+
+fn write_listen_state(path: &Path, address: SocketAddr) -> anyhow::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .context("FSQ_GATEWAY_LISTEN_STATE requires an absolute path")?;
+    if !parent.is_absolute() {
+        bail!("FSQ_GATEWAY_LISTEN_STATE requires an absolute path");
+    }
+    let name = path
+        .file_name()
+        .context("listen state path needs a file name")?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("listen state clock precedes Unix epoch")?
+        .as_nanos();
+    let temporary = parent.join(format!(
+        ".{}.{}.{nonce}.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(format!("{address}\n").as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::File::open(parent)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result.with_context(|| format!("publish gateway listen state {}", path.display()))
+}
+
 pub async fn run() -> anyhow::Result<()> {
     let profile = ResourceProfile::from_environment().map_err(anyhow::Error::msg)?;
     let socket = required("FSQ_GATEWAY_SOCKET")?;
@@ -859,8 +1094,31 @@ pub async fn run() -> anyhow::Result<()> {
             }
         });
     }
-    let addr = std::env::var("FSQ_GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
-    let listener = TcpListener::bind(addr).await?;
+    let addr = std::env::var("FSQ_GATEWAY_LISTEN").unwrap_or_else(|_| DEFAULT_LISTEN.to_string());
+    let cert = std::env::var("FSQ_GATEWAY_TLS_CERT").ok();
+    let key = std::env::var("FSQ_GATEWAY_TLS_KEY").ok();
+    let tls = transport::load_tls(cert.as_deref(), key.as_deref())?;
+    let listener = match std::env::var_os("FSQ_GATEWAY_LISTEN_STATE") {
+        Some(path) => {
+            bind_resilient(
+                addr.parse().context("invalid FSQ_GATEWAY_LISTEN")?,
+                Path::new(&path),
+                tls.is_some(),
+                &[
+                    Duration::from_millis(200),
+                    Duration::from_millis(400),
+                    Duration::from_millis(800),
+                    Duration::from_millis(1600),
+                ],
+            )
+            .await?
+        }
+        None => {
+            let address = addr.parse().context("invalid FSQ_GATEWAY_LISTEN")?;
+            transport::validate_listener(address, tls.is_some())?;
+            TcpListener::bind(address).await?
+        }
+    };
     let capacity = Arc::new(Semaphore::new(64));
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let result = loop {
@@ -872,17 +1130,11 @@ pub async fn run() -> anyhow::Result<()> {
                 let (socket, _) = match accepted { Ok(value) => value, Err(error) => break Err(error.into()) };
                 if let Ok(permit) = Arc::clone(&capacity).try_acquire_owned() {
                     let gateway = Arc::clone(&gateway);
-                    let mut stop = shutdown.subscribe();
+                    let tls = tls.clone();
+                    let stop = shutdown.subscribe();
                     tasks.spawn(async move {
                         let _permit = permit;
-                        let mut builder = http1::Builder::new();
-                        builder.timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(2)).max_buf_size(16 * 1024);
-                        let connection = builder.serve_connection(TokioIo::new(WriteDeadline::new(socket, WRITE_TIMEOUT)), service_fn(move |req| Arc::clone(&gateway).handle(req)));
-                        tokio::pin!(connection);
-                        tokio::select! {
-                            _ = &mut connection => {},
-                            _ = stop.changed() => { connection.as_mut().graceful_shutdown(); let _ = connection.await; }
-                        }
+                        serve_tcp(socket, gateway, tls, stop).await;
                     });
                 }
             }
@@ -1369,6 +1621,232 @@ async fn model_request_prefixed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn listener_fixture() -> (tokio::sync::MutexGuard<'static, ()>, PathBuf, PathBuf) {
+        static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let guard = TEST_LOCK.lock().await;
+        let directory = std::env::temp_dir().join(format!(
+            "claw-listener-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = directory.join("listen");
+        (guard, directory, state)
+    }
+
+    #[tokio::test]
+    async fn listener_falls_back_and_publishes_actual_private_address() {
+        let (_guard, directory, state) = listener_fixture().await;
+        let occupied = TcpListener::bind(DEFAULT_LISTEN).await.unwrap();
+        let listener = bind_resilient(DEFAULT_LISTEN, &state, false, &[Duration::ZERO])
+            .await
+            .unwrap();
+        assert_eq!(
+            listener.local_addr().unwrap(),
+            SocketAddr::new(DEFAULT_LISTEN.ip(), 49272)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&state).unwrap().trim(),
+            listener.local_addr().unwrap().to_string()
+        );
+        assert_eq!(
+            std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            std::fs::read_dir(&directory)
+                .unwrap()
+                .all(|entry| entry.unwrap().file_name() == "listen")
+        );
+        drop(occupied);
+        drop(listener);
+        std::fs::remove_file(&state).unwrap();
+        std::fs::remove_dir(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn listener_reuses_last_successful_port() {
+        let (_guard, directory, state) = listener_fixture().await;
+        let previous = SocketAddr::new(DEFAULT_LISTEN.ip(), 49274);
+        std::fs::write(&state, format!("{previous}\n")).unwrap();
+        let configured = SocketAddr::new(DEFAULT_LISTEN.ip(), 49273);
+        let occupied = TcpListener::bind(configured).await.unwrap();
+        let listener = bind_resilient(configured, &state, false, &[Duration::ZERO])
+            .await
+            .unwrap();
+        assert_eq!(listener.local_addr().unwrap(), previous);
+        drop(occupied);
+        drop(listener);
+        std::fs::remove_file(&state).unwrap();
+        std::fs::remove_dir(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn listener_reports_exhausted_port_range() {
+        let (_guard, directory, state) = listener_fixture().await;
+        let mut occupied = Vec::new();
+        for port in DEFAULT_LISTEN.port()..=49367 {
+            match TcpListener::bind((DEFAULT_LISTEN.ip(), port)).await {
+                Ok(listener) => occupied.push(listener),
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+                Err(error) => panic!("listener fixture failed: {error}"),
+            }
+        }
+        let error = bind_resilient(DEFAULT_LISTEN, &state, false, &[Duration::ZERO])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("no gateway port available"));
+        assert!(!state.exists());
+        drop(occupied);
+        std::fs::remove_dir(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn listener_rejects_invalid_address_without_scanning() {
+        let (_guard, directory, state) = listener_fixture().await;
+        let error = bind_resilient(
+            "192.0.2.1:49271".parse().unwrap(),
+            &state,
+            false,
+            &[Duration::ZERO],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("loopback"));
+        assert!(!state.exists());
+        std::fs::remove_dir(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn listener_does_not_retry_non_conflict_bind_errors() {
+        let (_guard, directory, state) = listener_fixture().await;
+        let error = bind_resilient("192.0.2.1:49271".parse().unwrap(), &state, false, &[])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("loopback"));
+        assert!(!state.exists());
+        let error = bind_resilient(
+            "192.168.1.20:49271".parse().unwrap(),
+            &state,
+            true,
+            &[Duration::ZERO],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("bind gateway 192.168.1.20:49271")
+        );
+        assert!(!state.exists());
+        let error =
+            write_listen_state(&directory.join("missing/listen"), DEFAULT_LISTEN).unwrap_err();
+        assert!(error.to_string().contains("publish gateway listen state"));
+        std::fs::remove_dir(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn listener_rejects_non_regular_state_without_overwriting_it() {
+        let (_guard, directory, state) = listener_fixture().await;
+        let target = directory.join("target");
+        std::fs::write(&target, "keep\n").unwrap();
+        std::os::unix::fs::symlink(&target, &state).unwrap();
+        let error = bind_resilient(DEFAULT_LISTEN, &state, false, &[Duration::ZERO])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("must be a regular file"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+        std::fs::remove_file(&state).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        std::fs::remove_dir(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn listener_rejects_public_state_directory() {
+        let (_guard, directory, state) = listener_fixture().await;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = bind_resilient(DEFAULT_LISTEN, &state, false, &[Duration::ZERO])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("must be private"));
+        assert!(!state.exists());
+        std::fs::remove_dir(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bundled_console_requires_basic_and_sets_browser_security_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let gateway = Arc::new(Gateway {
+            socket: PathBuf::from("/tmp/claw-gateway-console-test.sock"),
+            principal: "trusted".into(),
+            token: "secret".into(),
+            profile: ResourceProfile::Diagnostic,
+            starts: Arc::new(Semaphore::new(HTTP_START_CONNECTIONS)),
+        });
+        let server_gateway = Arc::clone(&gateway);
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let gateway = Arc::clone(&server_gateway);
+                http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(socket),
+                        service_fn(move |request| Arc::clone(&gateway).handle(request)),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{address}");
+        let unauthorized = client
+            .get(format!("{base}/"))
+            .header(hyper::header::CONNECTION, "close")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauthorized.headers()[hyper::header::WWW_AUTHENTICATE],
+            "Basic realm=\"claw-gateway\", charset=\"UTF-8\""
+        );
+
+        for (path, content_type, marker) in [
+            ("/", "text/html; charset=utf-8", "Microduck 控制台"),
+            (
+                "/app.js",
+                "text/javascript; charset=utf-8",
+                "microduck health",
+            ),
+            ("/styles.css", "text/css; charset=utf-8", "--background"),
+        ] {
+            let response = client
+                .get(format!("{base}{path}"))
+                .basic_auth("trusted", Some("secret"))
+                .header(hyper::header::CONNECTION, "close")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[hyper::header::CONTENT_TYPE],
+                content_type
+            );
+            assert_eq!(response.headers()[hyper::header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                response.headers()[hyper::header::CONTENT_SECURITY_POLICY],
+                "default-src 'none'; base-uri 'none'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; script-src 'self'; style-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'"
+            );
+            assert!(response.text().await.unwrap().contains(marker));
+        }
+        server.await.unwrap();
+    }
 
     #[test]
     fn retry_after_is_only_present_for_retryable_429() {
@@ -3456,10 +3934,45 @@ mod tests {
     #[test]
     fn routes_and_bodies() {
         assert_eq!(
+            route(&Method::GET, "/v1/runtime"),
+            Some((HostOperation::Runtime, String::new()))
+        );
+        assert_eq!(
+            route(&Method::POST, "/v1/runs"),
+            Some((HostOperation::Start, String::new()))
+        );
+        assert_eq!(
             route(&Method::POST, "/v1/skills/preview"),
             Some((HostOperation::SkillPreview, String::new()))
         );
         assert!(route(&Method::GET, "/v1/skills/preview").is_none());
+        assert_eq!(
+            route(&Method::GET, "/v1/runs/run-1"),
+            Some((HostOperation::Snapshot, "run-1".into()))
+        );
+        assert_eq!(
+            route(&Method::GET, "/v1/runs/run-1/events"),
+            Some((HostOperation::Events, "run-1".into()))
+        );
+        assert_eq!(
+            route(&Method::GET, "/v1/runs/run-1/diagnostics"),
+            Some((HostOperation::RunDiagnostics, "run-1".into()))
+        );
+        assert_eq!(
+            route(&Method::POST, "/v1/runs/run-1/confirm"),
+            Some((HostOperation::Confirm, "run-1".into()))
+        );
+        assert_eq!(
+            route(&Method::POST, "/v1/runs/run-1/cancel"),
+            Some((HostOperation::Cancel, "run-1".into()))
+        );
+        assert_eq!(
+            route(&Method::POST, "/v1/runs/run-1/ack"),
+            Some((HostOperation::Ack, "run-1".into()))
+        );
+        assert!(route(&Method::GET, "/v1/console/capabilities").is_none());
+        assert!(route(&Method::POST, "/v1/actions/execute").is_none());
+        assert!(route(&Method::POST, "/v1/robot/stop").is_none());
         assert!(valid_body(
             HostOperation::SkillPreview,
             &json!({"agent_id":"default-agent","invocations":[{"skill":"inspect","arguments":{}}]})

@@ -1,0 +1,16 @@
+#!/bin/sh
+# Recover a Wi-Fi drop when NetworkManager stops retrying. Runs from a timer;
+# never restarts the host or forces a new address while association is active.
+set -u
+state=$(nmcli -t -f STATE general 2>/dev/null || true)
+case "$state" in
+    disconnected|unavailable|unknown|asleep) ;;
+    *) exit 0 ;;
+esac
+nmcli radio wifi on >/dev/null 2>&1 || true
+nmcli device wifi rescan >/dev/null 2>&1 || true
+name=$(nmcli -t -f NAME,TYPE connection show 2>/dev/null | awk -F: '$2=="802-11-wireless"{print $1; exit}')
+if [ -n "${name:-}" ]; then
+    timeout 20 nmcli connection up id "$name" >/dev/null 2>&1 || true
+fi
+logger -t fsq-network-watchdog "state=$state connection=${name:-none}"

@@ -1,3 +1,50 @@
+[runtime]
+max_outstanding_runs = 256
+terminal_retention_days = 30
+max_terminal_requests = 10000
+
+[runtime.resources]
+active_tasks = 8
+waiting_tasks = 16
+recovery_reserved_ms = 5000
+recovery_reserved_tools = 2
+max_item_bytes = 262144
+max_retained_bytes = 2097152
+event_page_rows = 64
+event_page_bytes = 524288
+
+[runtime.resources.run]
+max_provider_calls = 2
+max_tool_calls = 12
+max_tool_output_bytes = 262144
+max_concurrent_tools = 4
+max_reflection_rounds = 8
+max_compactions = 8
+max_duration_ms = 35000
+
+[runtime.resources.storage]
+volume_bytes = 1073741824
+memory_db_bytes = 134217728
+graph_db_bytes = 134217728
+wal_soft_bytes = 33554432
+wal_reserve_bytes = 33554432
+wal_per_database_soft_bytes = 25165824
+wal_per_database_hard_bytes = 33554432
+wal_transaction_growth_bytes = 2097152
+backup_temp_bytes = 536870912
+backup_read_bytes_per_second = 4194304
+backup_write_bytes_per_second = 4194304
+backup_deadline_ms = 60000
+backup_burst_bytes = 262144
+logs_bytes = 67108864
+reserve_bytes = 134217728
+max_dedup_entries = 65536
+
+[runtime.resources.os_memory]
+full_group_bytes = 268435456
+limited_group_bytes = 134217728
+system_reserve_bytes = 134217728
+
 [agent]
 name = "Claw"
 model = "${AGENT_MODEL}"
@@ -5,6 +52,81 @@ temperature = 0.7
 max_tokens = 4096
 system_prompt = ""
 stream = true
+[providers]
+custom = []
+
+[providers.ollama]
+base_url = "http://localhost:11434"
+model = "llama3.2:latest"
+enabled = true
+api_format = "ollama"
+
+[memory]
+backend = "sqlite"
+path = "/var/lib/claw-agent/memory.db"
+max_entries = 10000
+[security]
+allowed_commands = [
+    "ls",
+    "cat",
+    "grep",
+    "find",
+]
+blocked_commands = [
+    "rm -rf /",
+    "mkfs",
+    "dd",
+]
+allowed_paths = []
+blocked_paths = [
+    "/etc",
+    "/sys",
+    "/proc",
+]
+sandbox_enabled = true
+policy_mode = "whitelist_auto"
+allowed_domains = []
+allowed_methods = ["GET"]
+
+[tools]
+default_timeout_ms = 15000
+max_output_bytes = 1048576
+max_concurrency = 2
+
+[extensions]
+
+[[extensions.skills]]
+path = "/opt/fsq-claw/skills"
+required = false
+[workspace]
+root = "/var/lib/claw-agent"
+managed_roots = ["/var/lib/claw-agent"]
+memory_dir = "memory"
+logs_dir = "logs"
+temp_dir = "tmp"
+[tui]
+theme = "catppuccin_mocha"
+sidebar_visible = false
+sidebar_width = 20
+header_height = 3
+show_welcome = true
+mouse_enabled = true
+split_mode = "single"
+active_panel = "chat"
+tick_rate_ms = 50
+code_line_numbers = true
+word_wrap = true
+max_chat_lines = 0
+smooth_scroll = false
+show_timestamps = false
+compact_mode = true
+notification_sound = false
+
+[tui.keybindings]
+
+[gui]
+font_size = 14
+sidebar_width = 256
 
 [providers.deepseek]
 api_key = "${AGENT_API_KEY}"
@@ -12,17 +134,3 @@ model = "${AGENT_MODEL}"
 base_url = "${AGENT_BASE_URL}"
 api_format = "openai"
 enabled = true
-
-[workspace]
-root = "/var/lib/claw-agent"
-managed_roots = ["/var/lib/claw-agent"]
-memory_dir = "memory"
-logs_dir = "logs"
-temp_dir = "tmp"
-
-[memory]
-path = "/var/lib/claw-agent/memory.db"
-
-[[extensions.skills]]
-path = "/opt/fsq-claw/skills"
-required = false

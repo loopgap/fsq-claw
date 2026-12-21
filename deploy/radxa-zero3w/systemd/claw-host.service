@@ -11,6 +11,7 @@ StateDirectory=claw-agent
 StateDirectoryMode=0700
 RuntimeDirectory=claw-agent
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 WorkingDirectory=/opt/fsq-claw
 LimitNOFILE=256:256
 OOMPolicy=kill

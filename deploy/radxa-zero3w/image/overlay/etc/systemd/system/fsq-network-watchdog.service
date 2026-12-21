@@ -1,0 +1,8 @@
+[Unit]
+Description=Recover Wi-Fi after NetworkManager gives up
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fsq-network-watchdog

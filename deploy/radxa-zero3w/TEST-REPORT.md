@@ -270,7 +270,7 @@
 - agent planning/context/413/storage 是 runtime 配置或实现问题，**不能只靠重打镜像修**；
 - 镜像修复顺序：先验证 camera 候选 -> 修 agent runtime -> 再重打 payload/镜像；
 - 详细判断见 [image/IMAGE-FIX-PLAN.md](image/IMAGE-FIX-PLAN.md)；P0 是镜像交付门（相机首启/持久），P1 是 agent 功能门（storage/context/413），两者独立。
-- **当前 0a0c 默认不开启 NPU；NPU test image 可开启**：烘焙修正 overlay、启用 rknpu2.service，保留 128 MiB CMA；**但不默认开全速 YOLO**。
+- **历史 0a0c 默认不开启 NPU；NPU test image 可开启**：烘焙修正 overlay、启用 rknpu2.service，保留 128 MiB CMA；**但不默认开全速 YOLO**。2026-12-12 起新构建默认 `CAPABILITY_ENABLED=1`，能力型候选只静态启用 NPU 硬件栈，见 §21.16.8。
 - 2026-11-24 NPU test image 实机：overlay 与驱动 probe 通过，RKNPU v0.9.8 初始化，rknn_server 2.3.0 active，devfreq 600 MHz；`/dev/rknpu` 不存在但该版走 DRM renderD129。YOLOv8n 已转成 7.4 MiB `.rknn`；`rknnlite` load/init=0，20 次推理 189.33/198.62/206.14 ms，输出 (1,84,8400)；300 次压力 avg 200.33 ms、max 311.13 ms、峰值 73.3 °C、MemAvailable 最低 377 MiB，无 OOM/NPU fault。**NPU 单独模型 PASS**；enable rknpu2.service 后 reboot，service enabled/active，重启后 202.07 ms。
 - **camera + NPU YOLO + agent + Microduck + CPU ONNX + gateway 全开（2026-11-24）不是全 PASS**：5 min 峰值 **803.7 MiB used / 169.9 MiB available / 93.1 °C**；NPU 只有 **1.61 fps（621 ms）**、camera **4.91 fps**；3 min Microduck 加测为 **7,082/7,097 accepted、15 busy、39.4 Hz**，camera 4.83 fps，NPU 1.59 fps，93.8 °C；gateway 18,201/300 s 0 错误；无 OOM。结论是 **NPU 自身正确，1 GiB 全功能并发不可持续**；必须限速/调度，不能把“NPU 模型 PASS”写成“全功能 PASS”。
 - 下一版镜像的 A/B/C 全量归类见 [image/IMAGE-FIX-PLAN.md](image/IMAGE-FIX-PLAN.md) 第 6 节。
@@ -603,7 +603,7 @@ rknn `init_runtime=-1`，不要把这个当成设备故障。
 
 ### 16.8 链接与证据
 
-- 参数逐项矩阵与证据索引：[PARAMETER-MATRIX.md](tests/PARAMETER-MATRIX.md)。
+- 参数逐项矩阵与证据索引：[历史参数矩阵（2026-11-29）](tests/history/PARAMETER-MATRIX-2026-11-29.md)。
 - 规范：[config-parameters.md](specs/config-parameters.md)、[cli-parameters.md](specs/cli-parameters.md)、[http-api.md](specs/http-api.md)、[microduck-protocol.md](specs/microduck-protocol.md)。
 - 板端复测脚本：[board_matrix.py](tests/param-matrix/board_matrix.py)。
 - 证据目录：`.sisyphus/evidence/npu-20261129-param-matrix/`（gitignored，不在 Git）。持久化部署证据：`deploy-evidence.tgz`（迁移报告、unit 快照）、`deploy-evidence-post-reboot.tgz`（重启后矩阵/HTTP/CLI/许可）、`deployed-matrix.json`、`deployed-matrix.log`；canonical 全量部署证据：`canonical-evidence.tgz`（`matrix-canonical.json/log`、`matrix-postreboot.json/log`、`runtime-final.json`、`canonical-state.txt`）、`canonical-evidence-2.tgz`（`health-run.json`/`health-run-2.json`、`installed-tree.txt`、`restart-budget.txt`、`probe.txt`、`runtime-code.txt`）、`canonical-evidence-3.tgz`（`cli.txt`、`http-edge.txt`）；前序证据：`board-matrix-v4.json`、`board-matrix-v4.log`、`runtime-v4-board.json`、`runtime-v4-after-restart.json`、`board-restart-permit.txt`、`board-final-verify.txt`、`agent-probe-v4.json`、`board-retest-summary.md`、`runtime-full-777c4bf.json`、`probe-health-1.json`、`matrix-results-qemu.json`、`matrix2-results-qemu.json`、`matrix3-results-qemu.json`、`cli-matrix-qemu.log`、`retry-after-and-preview-qemu.md`。
@@ -688,13 +688,13 @@ rknn `init_runtime=-1`，不要把这个当成设备故障。
 | HTTP | 9 端点错误边界 + runtime/run/ack/429/Retry-After | 主链路与错误码 PASS；合法路径广度未测 | A/PARTIAL |
 | Microduck/robotd | 12 常量、manifest、health 20/20、租约 | 契约 PASS；motion/真实硬件 BLOCKED | A/BLOCKED |
 | 负载/长稳 | 11-23 10 min 混合、50 Hz、相机、ONNX；11-26 预算复测 | 历史 PARTIAL/PASS，不能外推到 canonical | B |
-| 恢复/重启 | 首启/restart/reboot 许可；11-26 迁移 | PASS；回滚演练/断电/磁盘满未测 | A/B |
+| 恢复/重启 | 首启/restart/reboot 许可；11-26 迁移 | PASS；回滚演练/断电未测；磁盘满已做启动 fail-closed（诊断显式，见 §21.16.7） | A/B |
 | GUI/TUI | 未在板端验证 | NOT_TESTED | D |
 
 ### 17.2 未覆盖清单（P0/P1/P2）
 
-- **P0**：U1 D1 修复后复测（2026-11-30 已完成，见 §18）；U2 canonical 10 min 满负载 + 温度/内存曲线；U3 回滚演练；U4 连续 reboot ≥3 与许可耗尽；U5 真实电机 motion/停止/急停；U6 当前构建相机/ONNX/NPU；U7 HTTP 合法路径全矩阵（events/confirm/cancel、preview 200、healthz、profile 不一致）。
-- **P1**：U8 8 h/24 h soak 与内存/WAL 增长；U9 磁盘满/只读/DB 损坏恢复；U10 security/tools/workspace 全键行为矩阵；U11 CLI 全子命令退出码矩阵；U12 网络丢包/断网/重连与真实 provider；U13 多客户端并发与 GUI/TUI E2E。
+- **P0**：U1 D1 修复后复测（2026-11-30 已完成，见 §18）；U2 canonical 10 min 满负载 + 温度/内存曲线；U3 回滚演练；U4 连续 reboot ≥3 与许可耗尽；U5 真实电机 motion/停止/急停；U6 当前构建相机/ONNX/NPU；U7 HTTP 合法路径全矩阵（2026-12-12 §21.16.5 已覆盖 auth/routing/start/replay/ack/SSE/confirm/cancel/preview/413/429；idempotency_conflict 与 waiting_confirmation 成功路径仍 SKIP）。
+- **P1**：U8 8 h/24 h soak 与内存/WAL 增长；U9 磁盘满已做 8 MiB tmpfs 填满启动：fail-closed `SERVE_RC=1`，stderr 显式 `No space left on device`（满盘内日志为空是重定向 ENOSPC 预期，见 §21.16.7）；只读 audit 与 DB 损坏自动恢复/降级亦见该节；U10 security/tools/workspace 全键行为矩阵；U11 CLI 全子命令退出码矩阵；U12 网络丢包/断网/重连与真实 provider（热点客户端丢失已见 §21.16.1）；U13 多客户端并发与 GUI/TUI E2E。
 - **P2**：U14 多板/OTA/TLS/看门狗；U15 robotd 源码级重建；U16 安全审计（token/权限/审计失败）。
 
 ### 17.3 结论边界
@@ -811,7 +811,7 @@ rknn `init_runtime=-1`，不要把这个当成设备故障。
 
 - 基线：`22d01d56d7441603f389b7166bf046be81569f63`（`codex/workspace-closure-20261127`）；开始时工作树干净。
 - candidate bundle：`.tmp/deploy-candidate-22d01d5/bundle`。`claw` 6,640,704 B sha256 `57bd1c6c…b418cee`；`claw-gateway` 2,045,808 B sha256 `e1da95c1…0d7c40aa`；`robotd` 10,029,456 B sha256 `cac6a8e2…f2f572d`。
-- payload：`deploy/radxa-zero3w/payload/SHA256-INDEX.txt` sha256 `4b734a8f…0e4799682`，17 文件、约 20 MiB；旧 payload 归档在 `payload/previous-20261210-183511`。
+- payload：`deploy/radxa-zero3w/payload/SHA256-INDEX.txt` 历史上为 `4b734a8f…0e4799682`，17 文件、约 20 MiB；**2026-12-11 16:50 重新 staging 后为 `39cf75addc8ccebb4e0e5266a3fa48c9aaa095a4822231dad5993ff25568ffb7`，20,120,147 B；2026-12-12 P0 探针更新后当前值为 `e6a42cb6327068da64bbed06600f3645fd4d4ded9493a6ac06468df589281094`，20,124,404 B**；旧值只作历史对照。旧 payload 归档在 `payload/previous-20261210-183511`。
 - robotd 的 `build.json` 记录 `sourceCommit d13be2c1a2f4b1e0b0e499b08b92f870518b1384`、`agentPatchSha256 5b57379a…8efb`；这是外部 agent 补丁构建，**不是本仓库 HEAD 的直接编译产物**。claw/claw-gateway 来自 `.tmp/microduck-linux-build-22d01d5`。三者的来源差异必须保留，不能合并成“全部由 22d01d5 构建”。
 - 安装前 canonical 为旧包（`a3bc…/ff25…/d670…`，file-count 30，旧 `preflight-board.sh` 报 3 项误判 FAIL）；安装后 canonical 为 candidate 哈希，`preflight-board.sh` PASS（通用 4 + 板卡 4），`claw deploy verify --bundle-dir /opt/fsq-claw` PASS（file-count=30；shared-libs `libgcc_s.so.1`/`libsqlite3.so.0`；glibc 家族按宿主解析）。
 - 板端备份：`/root/backups/opt-fsq-claw-20261210T183745Z.tgz` sha256 `3e181918…d68b1b`；`/root/backups/systemd-claw-20261210T183745Z.tgz` sha256 `975ca951…28c8`。
@@ -852,9 +852,9 @@ rknn `init_runtime=-1`，不要把这个当成设备故障。
 
 - 5 分钟完整全功能压测、TLS/OTA/health 端点与回滚恢复已由 §20 补测；NPU/YOLO、8/24 h、真实电机/HIL、真实 LLM provider 本轮未执行；在线回滚未执行。
 - `full_load.py` camera worker 此前 60 s 报 `FileNotFoundError`；重新上传完整 harness 后 5 min 复跑 normal（5,810 帧/19.36 fps/exit 0），确认是 harness 环境问题，不是本板 Python GStreamer 绑定缺失。camera-preflight 的 GStreamer CLI 路径与 full_load 的 appsink 路径是两条路径，均已实测。
-- `stage-payload.sh` 先归档旧 payload 再打包，打包失败会留下没有 `bundle/` 的 payload（本轮绕过，未修脚本）；修复需人审。
-- `install-board.sh` 只投放 bin/lib/config/docs，不复制 `board/`、不刷新 canonical `FILE-COUNT/MANIFEST`；本轮用 `.tmp/radxa-ssh/refresh-manifest.sh` 手工刷新，属于部署工具缺口。
-- 本次 bundle 未携带 `test_api47_seeded.py`/`test_fake_socket.py`；板端使用既有副本，未记录板端脚本哈希与仓库版本的对应关系。仓库副本位于 `integrations/microduck/`，不能据此认定板端执行的文件与当前仓库版本一致。
+- `stage-payload.sh` 先归档旧 payload 再打包，打包失败会留下没有 `bundle/` 的 payload（本轮绕过，未修脚本）；**§21.2 已修复并做失败注入验证**，本条只保留为历史记录。
+- `install-board.sh` 只投放 bin/lib/config/docs，不复制 `board/`、不刷新 canonical `FILE-COUNT/MANIFEST`；本轮用 `.tmp/radxa-ssh/refresh-manifest.sh` 手工刷新，属于部署工具缺口。**§21.2 已修复：支持 `--board`、投放 `board/`、原子替换 bin/lib 并重建清单**；本条只保留为历史记录。
+- 本次 bundle 未携带 `test_api47_seeded.py`/`test_fake_socket.py`；本轮板端使用既有副本。板端 `test_api47_seeded.py` 与仓库 canonical 源 `integrations/microduck/test_api47_seeded.py` 同 sha256 `0434…`；板端 `test_fake_socket.py` 为 sha256 `2f3a…`，与仓库 canonical 源 `integrations/microduck/test_fake_socket.py` 的 `71d2…` 不同。漂移副本未纳入当前仓库，因此 fake-socket 结果不能作为当前仓库脚本的等价验证。**§21.3 的新 work image 已包含 `71d2…` 的 canonical 测试文件；板端 canonical 若要同步，仍需安装/刷新测试资产，不能仅凭镜像内文件宣称板端已跑新脚本。**
 - `/healthz`、`/v1/health` 仍为 404；D6/D7 等旧缺陷未被本轮部署修复。
 - 本报告没有同提交完整门禁和干净树证明，只能作为**板端部署/实机测试记录**，不得写 `VERIFIED` 或“全栈验证通过”。
 
@@ -866,7 +866,7 @@ rknn `init_runtime=-1`，不要把这个当成设备故障。
 
 ### 20.1 范围与判定
 
-本批只补测此前未完成的实机项：正常 cold boot、5 分钟混合负载、30 次串行 ACK、`/healthz`/`/v1/health` 端点、TLS、OTA/系统更新面、非在线回滚恢复演练。NPU/YOLO、8/24 h 长稳、真实电机/HIL、真实 LLM provider 不在本批执行范围内，因此不进入本轮 PASS/FAIL 计算。
+本批只补测此前未完成的实机项：正常 cold boot、5 分钟混合负载、30 次串行 ACK、`/healthz`/`/v1/health` 端点、TLS、OTA/系统更新面、非在线回滚恢复演练。NPU/YOLO、8/24 h 长稳、真实电机/HIL、真实 LLM provider 本轮未执行，因此不进入本轮 PASS/FAIL 计算。
 
 ### 20.2 正常 cold boot（预算已清空）
 
@@ -888,9 +888,9 @@ rknn `init_runtime=-1`，不要把这个当成设备故障。
 | gateway | 38,721 请求，全部 200；129.05 req/s；0 error |
 | microduck | 14,999 sent / 14,997 accepted / 2 busy / 0 rejected；50.0 Hz；health 60/0 |
 | 资源峰值 | used 489.2 MiB、min available 484.5 MiB、85.6°C、load 10.06、claw PSS 15.1 MiB |
-| agent | 每 burst 1×200 `completed_pending_ack` + 3×429 `busy` + 4×503 `unavailable`（`hello` 在 diagnostic profile 下不接受，属预期） |
+| agent | 每 burst 1×200 `completed_pending_ack` + 3×429 `busy` + 4×503 `unavailable`（diagnostic/offline profile 不接受 `hello`；该轮 agent 仅算 PARTIAL） |
 
-结论：**资源/吞吐/摄像头/ONNX/gateway/microduck 全部通过 5 分钟观察；agent 的 `hello` 503 是离线 profile 语义，agent 部分只能算 PARTIAL。** 此前 60 s 的 camera `FileNotFoundError` 未重现；重新上传完整 harness 后 camera worker 正常，按 harness 环境问题记录。证据：`board-full-load-5min-summary.json`（sha256 `1b9149ca…86b9`）、`board-full-load-5min-samples.csv`。
+结论：**资源/吞吐/摄像头/ONNX/gateway/microduck 在本次 5 分钟观测中无错误；agent 的 `hello` 503 反映 diagnostic/offline profile 拒绝该消息，agent 部分只能算 PARTIAL，不能证明在线模型路径。** 此前 60 s 的 camera `FileNotFoundError` 未重现；重新上传完整 harness 后 camera worker 正常，按 harness 环境问题记录。证据：`board-full-load-5min-summary.json`（sha256 `1b9149ca…86b9`）、`board-full-load-5min-samples.csv`。
 
 补充：尝试第二轮 `--agent-messages health` 的 5 分钟复跑时（约 13:02–13:03），SSH 在运行中 `Connection reset`，随后板卡 ping/22 不可达（原因未定，不能归因为 Wi-Fi 或产品失败）；没有 summary，不能算 PASS，见 §20.9。
 
@@ -938,10 +938,318 @@ rknn `init_runtime=-1`，不要把这个当成设备故障。
 - 5 分钟第一轮的 agent `hello` 503 是 diagnostic/offline profile 的预期语义，不是在线模型路径通过。
 - 未执行项：NPU/YOLO、8/24 h、真实电机/HIL、真实 LLM provider；均未测试，不能外推。
 - 在线回滚未执行；TLS/OTA/health 端点是能力缺失/边界，不是功能 PASS。
-- 板端 `test_api47_seeded.py` 与仓库 `integrations/microduck/test_api47_seeded.py` 同 sha256 `0434…`；板端 `test_fake_socket.py`（`2f3a…`）与仓库当前版本（`71d2…`）不同。本轮实机运行使用了板端副本，但没有把漂移版本加入仓库，避免形成第二个事实源；该项只能作为板端历史证据，不能作为当前仓库脚本的等价验证。
+- 本轮两项 Microduck Python 测试在当前仓库中的对照源分别是 `integrations/microduck/test_api47_seeded.py`（sha256 `0434…`）和 `integrations/microduck/test_fake_socket.py`（sha256 `71d2…`）。板端 API 47 副本与前者同 sha256；板端 `test_fake_socket.py` 为 sha256 `2f3a…` 的漂移副本，未纳入当前仓库，因此该 fake-socket 结果只能作为本轮板端实测记录，不能作为仓库对照脚本的等价验证。
 - `stage-payload.sh` 归档顺序、`install-board.sh` board/manifest 缺口仍在，见 §19.4。
 - 本轮不是同提交完整门禁、干净树验证；总体仍为 **UNVERIFIED**。
 
 ### 20.10 结论
 
 22d01d5 在预算清空后的正常 cold boot 通过；5 分钟混合负载的 camera、ONNX、gateway、microduck、资源曲线通过，agent 仅离线 health 路径通过、`hello` 503 为预期；30 次串行 ACK 全通过；`/healthz`、`/v1/health`、TLS、OTA 的能力边界已实测并记录；回滚只完成非在线恢复演练。整体仍不能标 VERIFIED。
+
+
+## 21. 2026-12-11 晚间：部署工具修复、相机镜像固化与连续测试
+
+### 21.1 本批范围
+
+本批继续在 22d01d5 的板端/镜像测试基础上推进，目标是把上一轮发现的**部署工具缺口**和**镜像固化缺口**修掉，并用可重复的宿主/镜像/板端测试复核。范围只覆盖 `deploy/radxa-zero3w/` 下的部署脚本、镜像 staging 与文档；**没有修改 `crates/`、`services/`、`integrations/`、`src/` 等核心源码**，没有触碰 agent 主线（D2/D3）。NPU/YOLO、8/24 h、真实电机/HIL、真实 LLM provider 仍不在本批范围。
+
+### 21.2 部署工具修复（本批实际修改）
+
+| 文件 | 修复 | 验证 |
+|---|---|---|
+| `deploy/radxa-zero3w/stage-payload.sh` | 先构建到 `mktemp -d "$payload/.stage.XXXXXX"`（bundle/board 各一个临时目录），成功后才把旧的 `bundle`/`board` 归档到 `previous-<ts>/` 并原子 `mv` 进位；失败时 `trap cleanup EXIT` 清理临时目录，旧 payload 不动 | 故意让打包失败：RC=1，旧 `bundle/bin/claw` sha256 不变、`previous-*` 数量不变（`FAIL_CLOSED_OK`）；成功构建后 `SHA256-INDEX.txt` 17 文件、20,120,147 B、sha256 `39cf75addc8ccebb4e0e5266a3fa48c9aaa095a4822231dad5993ff25568ffb7` |
+| `deploy/radxa-zero3w/install-board.sh` | 新增 `--board <dir>` 与 `--unit-dir <dir>`；把 `board/` 复制到 `$data_root/board/`（脚本 0755）；`bin/`+`lib/` 逐文件 `cp → chmod 0755 → mv -f` 原子替换，避免运行中 `ETXTBSY`；安装后重新生成 canonical `FILE-COUNT.txt` 与 `MANIFEST-sha256.txt` 并用 `sha256sum --check --strict` 自校验 | 板端覆盖安装成功：`已原子替换 bin/`、`已原子替换 lib/`、`已投放 board/`、`已刷新 FILE-COUNT.txt=30，MANIFEST=31 行`；`sudo /opt/fsq-claw/bin/claw deploy verify --bundle-dir /opt/fsq-claw` **PASS**，`sha256sum -c --strict MANIFEST-sha256.txt` RC=0 |
+| `deploy/radxa-zero3w/image/provision_image.py` | 在 overlay 应用完成后、provision 结束前重新生成 `/opt/fsq-claw/FILE-COUNT.txt` 与 `MANIFEST-sha256.txt`（覆盖 bundle 自带的 7 文件清单）；同时删除旧 work image 可能残留的 `tests/__pycache__` 和 `__pycache__`，避免把历史生成物算进镜像清单 | 新 work image 静态检查：`FILE-COUNT.txt=29`、MANIFEST 30 行、`sha256sum -c --strict` 全 OK；`claw deploy verify --bundle-dir /opt/fsq-claw` **PASS**（已清除旧 work image 的 `tests/__pycache__`） |
+| `deploy/radxa-zero3w/image/apply-image.sh` | 修复 `losetup -P` 后 `/dev/loopNp3` 异步出现导致的首次 mount 竞态：等待 p1/p3 最多 5 s，并对 root/config mount 做 20×100 ms 重试，失败才 `die`（此前一次真实 apply 以 RC=32 失败） | 修复后同一 `--reset` 应用 RC=0；新镜像 `FILE-COUNT=29`、`MANIFEST` 30 行、`PYCACHE=0` |
+
+上述四项是**部署/镜像工具修复**，不是核心运行时修改；均通过命令级验证。`stage-payload.sh` 的失败路径此前会留下无 `bundle/` 的 payload，本次已用真实失败注入证明 fail-closed。
+
+### 21.3 相机镜像固化与静态验证
+
+- staging：`/home/radxa/radxa/image-out/candidate-20261211-22d01d5`；`bash image/verify.sh --out ...` → `verify.sh: static checks passed`（RC=0）。
+- 本批重新以 `fsq-camera.img` 为源、用 `test-image-camera.env`（`NPU_ENABLED=0`）应用：
+  `bash image/apply-image.sh --reset --workdir /home/radxa/radxa --image .../fsq-camera.img --work-image .../fsq-camera-20261211-camera.img --env .../secrets/test-image-camera.env --overlay .../candidate-20261211-22d01d5/overlay --no-compress` → RC=0。
+- 结果：`fsq-camera-20261211-camera.img`，raw **8,074,662,912 B**，raw sha256 `e63b067e86dfc2d234363dee5e28fe74d01b2d09958ff1b8b8b514e7b9af0158`；hostname `fsq-test`；`user=radxa uid=1000 gid=1000`、`claw gid=994`、`robot gid=993`、`robotd_required=1`。
+- 静态检查（loop mount p3，只读）：
+  - `/opt/fsq-claw/FILE-COUNT.txt=29`，`MANIFEST-sha256.txt` 30 行，`sha256sum -c --strict` **全部 OK**；`claw deploy verify --bundle-dir .../opt/fsq-claw` **PASS**（shared-libs `libgcc_s.so.1`/`libsqlite3.so.0`，glibc 家族按宿主解析）。
+  - `/boot/extlinux/extlinux.conf:19` 仅 `fdtoverlays /boot/dtbo/radxa-zero3-radxa-camera-8m.dtbo`；`radxa-zero3-radxa-camera-8m.dtbo` 存在。
+  - NPU：`rk3568-npu*.dtbo` 文件存在但均为 disabled，未 enable `rknpu2.service`（与“本轮不需要 NPU/YOLO”一致）。2026-12-12 另建能力型静态候选（§21.16.8），不改变本节旧 raw 的上述事实。
+  - 配置 `config/config.toml`、`/etc/fsq-claw/gateway.env` 为 0640 root:claw；`FILE-COUNT/MANIFEST` 为 0644 root:root。
+  - 工具：`gdb`、`strace`、`iperf3`、`tcpdump`、`sqlite3` 均存在；本批**没有重跑** `install-tools.sh`，因为源 `fsq-camera.img` 已带 toolbox；只做了“存在性”静态核对，不能写成“本批新安装”。
+  - `board/install-board.sh` sha256 `d3df92e0c4ac037d54ba652ac511ef079a4f4989f19e9cdc9944ff77ee9d86f3`；镜像内 `tests/test_fake_socket.py` sha256 `71d201ecae779fd747a223b1276667c3677a441b4211bc11032f267f0a4ecc6e`（与仓库 `integrations/microduck/test_fake_socket.py` 同源）。
+- 最终压缩：`image/pack-image.sh --work-image ... --out .../fsq-test-1gb-camera-20261211.img.xz` → **1,624,223,324 B**，sha256 `20a2bb38d317ccef290d43b5884a2c8051e176553bdfb9ce21a0cd1490b0ae4b`；内建 `xz -t` PASS。产物位于 `D:\Radxa\final\fsq-test-1gb-camera-20261211.img.xz`，同名 `.sha256` 与 `.manifest.json` 一并生成；旧 `fsq-test-1gb-camera.img.xz` 保留不覆盖。
+- 边界：这是**镜像静态验证**；新 work image **没有烧录、没有启动**，不能称为“新镜像实机通过”。board 当前仍是从老镜像启动后做 payload 覆盖安装的板子。
+
+### 21.4 板端安装后复核（安装工具修复后）
+
+- 安装来源：刷新后的 `payload`（17 文件，SHA256-INDEX sha256 `39cf75…68ffb7`）；命令 `sudo bash .../board/install-board.sh --bundle .../bundle --data-root /opt/fsq-claw --apply`。
+- 安装后：`bin/`、`lib/` 原子替换；`board/` 投放；units 安装；`FILE-COUNT.txt=30`、`MANIFEST-sha256.txt`=31 行（含板端既有 `tests/__pycache__`；镜像已清理为 29/30）。
+- `claw deploy verify --bundle-dir /opt/fsq-claw`：**PASS**（file-count=30；shared-libs `libgcc_s.so.1`/`libsqlite3.so.0`；host-provided glibc 家族）。
+- `sha256sum -c --strict MANIFEST-sha256.txt`：RC=0。
+- `systemctl is-active claw-host claw-gateway robotd`：全部 `active`；`systemctl --failed`：空。
+- canonical health probe（`--json --claw /opt/fsq-claw/bin/claw` + `CLAW_PROBE_BIN`）：**6 pass / 1 unavailable**；`binary_alive`、`gateway_tcp`、`agent_socket_observe`、`storage_ledger`、`wal_db_sizes`、`disk_free` PASS；`log_tail` unavailable，原因是 `memory/logs/audit.jsonl` 尚不存在（不是探针解析失败，也不是产品通过）。health RC=2。
+- 板端相机 preflight：**PASS**；`/dev/video0` 30 帧、19.39 fps、`captured_bytes=363686400`、GStreamer 30 buffers、`CAMERA_PREFLIGHT_PASS`。
+
+### 21.5 5 分钟混合负载尝试（本批未完成）
+
+命令与 §20.3 同口径（camera + 4×ONNX + 8×gateway + microduck + agent health-only），从 `/tmp/fsq-tests-20261211/full-load` 启动：
+
+- SSH 在压测开始后报 `client_loop: send disconnect: Connection reset`（后台 job exit 1）；随后 `192.168.137.181` ping/22 均不可达。
+- 主机 WLAN 事件：`2026-12-11 16:38:49 id=11004 无线安全功能已停止`；没有同时出现 8008/8003 的承载网络停止事件。主机侧只能确认这个 11004 事件，不能把它直接写成板端 Wi-Fi 驱动故障。
+- 板端没有取回 `summary.json`/`samples.csv`，因此 **5 分钟本轮没有结果，不能算 PASS/FAIL，只能标 BLOCKED（网络/供电待人工检查）**。这不是 §20.3 第一轮结果的替代，也不能用第一轮 316.63 s 的结果外推本轮。
+
+> 后续更新：2026-12-11 晚 §21.14 已通过密码 SSH 重跑并成功（315.13 s、所有 worker exit 0）；本节保留为当时 BLOCKED 历史，不与 §21.14 结果混合。
+- 与 13:02 的第二轮 health-only 尝试相同症状（SSH reset → 板卡不可达）；连续两次都发生在开始压测后，优先检查板子供电/LED（充电宝低电流模式是否仍开启）和主机 Mobile Hotspot/WLAN 状态，再决定是否重跑。物理原因未确认前不得归因为产品缺陷或 Wi-Fi 驱动缺陷。
+- 原始输出：后台 job `pwsh-18b0b6679fc94d9b` 的 `client_loop: send disconnect: Connection reset`；主机 WLAN 事件见本批证据 `host-wlan-events.log`。
+
+### 21.6 宿主/镜像回归（不属于板端结果）
+
+| 测试 | 结果 | 证据 |
+|---|---|---|
+| `python3 -m unittest -v deploy/radxa-zero3w/tests/test_network_render.py` | **7/7 PASS** | `host-network-render.log` |
+| `bash deploy/radxa-zero3w/tests/test-network-contract.sh` | **PASS**：1 个 profile、重复 SSID/XML/firstboot 契约通过（无 radio） | `host-network-contract.log` |
+| `bash scripts/deploy/test-deploy-bundle.sh`（`CLAW_XTASK_BIN=target/release/xtask`，`DEPLOY_BUNDLE_TEST_QEMU=/usr/bin/qemu-aarch64-static`） | **6 PASS / 0 FAIL**：打包退出 0、私有库在 `lib/claw/`、未摊平、MANIFEST 记录、无 LD_LIBRARY_PATH 可运行、无 RUNPATH 不携带 glibc | `host-deploy-bundle.log` |
+| `bash scripts/deploy/test-health-probe.sh`（`CLAW_PROBE_BIN=.tmp/radxa-ssh/qemu-claw-aarch64.sh`，qemu-aarch64-static + candidate `bin/claw`） | **95 PASS / 0 FAIL** | `host-health-probe-20261211b.log` |
+| `bash deploy/radxa-zero3w/image/verify.sh --out candidate-20261211-22d01d5` | **PASS**：`verify.sh: static checks passed` | `image-verify.log` |
+| 镜像静态检查 | **PASS**：29/30 清单、deploy verify、camera overlay、NPU disabled、toolbox 存在 | `image-static-verify.log` |
+| 全量宿主批次（2026-12-11 晚复跑） | **PASS**：shell 语法全部 OK、Python 编译 OK、network render 7/7、network contract PASS、deploy-bundle 6/6、health-probe 95/0、gateway live E2E PASS、image verify PASS、image static security PASS、cross-validate 183/0/1 WARN | `host-comprehensive-20261211.log` |
+| 交叉验证审计 | **183 PASS / 0 FAIL / 1 WARN**：artifact `git_head` 一致、payload→stage→image→pack→文档链；1 WARN 是 artifact `34f0545` 与当前 HEAD `f85e6d9` 的 CI-only 漂移；板端 JSON 指标与报告一致 | `cross-validation.md` / `cross-validation.log` |
+| 镜像 rootfs 内测试（chroot+qemu user） | **PASS（有边界）**：manifest 29/29、deploy verify 正 PASS/负 RC1、CLI help 12/12、ONNX/FakeIo/API47 RC=0、dependency preflight PASS、gateway `/v1/runtime` 无/错 token 401/正确 200、health `/healthz`+`/v1/health` 401→404、fsck 干净；health 的 storage/WAL 因首启未产生数据不可用，camera 旧脚本在无 USB 总线 chroot RC=1（仓库修复源 RC=2） | `round-20261211-image/image-rootfs/` |
+| Gateway → live claw E2E（宿主 qemu） | **PASS**：真实 `claw serve` socket ready + gateway ready；`/v1/runtime` 无/错 token 401、正确 token **200**；`/healthz`、`/v1/health`、`/health` 404 | `host-claw-gateway-e2e.log` |
+| 镜像安全校验器负测（宿主） | **PASS**：`EXPECTED_FILE_COUNT=28` 时 RC=1、`VERIFY_SECURITY_FAIL`；正确 29 时 `VERIFY_SECURITY_PASS`、RC=0 | `image-static-security-negative.log` |
+| 新镜像静态安全面 | **PASS（静态）**：`FILE_COUNT=29`；无 `rauc/swupdate/ostree/rpm-ostree/mender`；无 TLS PEM；`fwupd` 存在但无设备；服务 enabled；camera overlay 存在；`memory/logs/tmp` 预建但为空、restart budget 未生成（首启创建）；baked fake/API47/ONNX 测试哈希与仓库一致 | `image-static-security-surface.log` |
+| 首次启动数据布局（宿主 qemu 模拟） | **PASS**：无预置 data root/restart record 时，首次 `claw serve` 创建 `memory/control/restart-budget.json`；gateway `/v1/runtime` 200 | `host-claw-freshstart-e2e.log` |
+| 重启许可 fail-closed（宿主 qemu 模拟镜像布局） | **PASS**：首启登记；`restart-permit` RC=0、`permit_pending=true`；第二启成功；无 permit 第三启被拒绝（`restart permit has not been granted`），最终 `permit_pending=false` | `host-restart-simulation.log` |
+| Gateway 宿主 qemu | **PASS（auth/路由面）**：`/healthz`、`/v1/health`、`/` 无 token 401、带 token 404；`/v1/runtime` 无 token 401、无宿主 502；TLS 000 | `host-gateway-http.log` |
+| CLI 帮助/版本面 | **PASS**：14 个 `claw` 子命令 help + version + gateway/robotd help，全部 RC=0 | `host-cli-smoke-20261211.log` |
+| Microduck 宿主 qemu | **PASS**：fake socket integration passed；API 47 seeds 47/4701/4702 passed | `host-fake-socket.log`、`host-api47.log` |
+| CPU ONNX 宿主尝试 | **BLOCKED**：WSL 无 onnxruntime；板端历史 `board-test-onnx.log` 仍为模型级 PASS | `host-onnx-smoke.log` |
+
+- 2026-12-11 18:54 后其他会话把当前 HEAD 推进到 `f85e6d9`（仅 `.github/workflows/quality.yml`、`scripts/quality-ci.py`、`tools/embodied/tests/test_quality_ci.py`），**artifact 仍是 `34f0545`**；交叉验证因此产生 1 WARN，不是 artifact 链失败，也不能把当前 HEAD 写成 artifact HEAD。
+
+本批修正了 §19.2 的 `test-deploy-bundle.sh` ENV-BLOCKED 结论：使用 22d01d5 构建的 `target/release/xtask` 与 qemu-aarch64-static 后 **6/6 PASS**；此前 5 PASS/1 FAIL 是旧 xtask 的环境问题，不是当前源码失败。
+
+首次无包装运行 `test-health-probe.sh` 得到 70/25，是因为未设置 `CLAW_PROBE_BIN`/`CLAW_BIN`，探针退回到不可用的默认路径；加上 qemu 包装后复跑为 **95/0**。这是环境错误，不是契约回归，证据中保留 `host-comprehensive` 复跑结果。
+
+### 21.7 结论与边界
+
+- **可宣称**：部署/镜像工具的四项 fail-closed 缺口已修复并有失败路径/安装路径证据；宿主回归 95/0 health、6/6 deploy-bundle、7/7 network-render、network-contract PASS；gateway→live claw 宿主 qemu E2E `/v1/runtime` 200；首次启动数据布局宿主模拟 PASS；重启许可 fail-closed 宿主模拟 PASS（首启登记 → permit 二启 → 无 permit 拒绝）；新镜像静态安全面 PASS（无 TLS/OTA、服务 enabled、camera overlay 存在、boot-permit drop-in 指向 `memory`；baked fake/API47/ONNX 测试哈希与仓库一致）；安全校验器负测 PASS（错误期望值 RC=1）；交叉验证 **183/0/1 WARN**（artifact 链通过；1 WARN 为 current HEAD 漂移且仅 CI 文件）；宿主 qemu 下 gateway 的 `/healthz`/`/v1/health` 401/404 与板端历史记录一致，CLI/FakeIo/API47 面 PASS；相机镜像 staging 与静态固化清单 PASS；板端安装后 verify/服务/相机 preflight PASS；随后通过密码 SSH 完成板端 live 复核：health 7/7、gateway 401/200/404、camera/网络、参数矩阵 30/30 ACK + 8/8、5 分钟混合负载（所有 worker exit 0）均 PASS；r2 镜像仍未烧录/首启。
+- **不可宣称**：新 work image 已烧录/启动；首次启动布局的宿主模拟等于镜像实机首启；板端 live 5 分钟/30 次 ACK/HTTP/TLS/OTA/回滚覆盖的是 22d01d5 运行环境而非 r2 镜像首启；NPU/YOLO/8-24 h/真实电机/HIL/真实 LLM 已通过；总体 VERIFIED。上述项目要么未做，要么结果来自历史轮次或宿主 qemu，不能回填本批板端结论。
+- 本批仍未运行同提交完整门禁，且工作树含其他会话改动；因此报告只能作为**部署/镜像/宿主回归记录**，不能写 VERIFIED。
+
+### 21.8 证据
+
+本批证据目录：`.sisyphus/evidence/deploy-22d01d5-20261211/round-20261211-image/`，含 `image-verify.log`、`image-static-verify.log`、`pack-20261211.log`、`final-image.sha256`、`final-manifest.json`、`image-apply-race.log`、`stage-payload-atomic.log`、`host-network-render.log`、`host-network-contract.log`、`host-deploy-bundle.log`、`host-health-probe-20261211b.log`、`host-comprehensive-20261211.log`、`cross-validation.md`、`cross-validation.log`、`host-gateway-http.log`、`host-cli-smoke-20261211.log`、`host-fake-socket.log`、`host-api47.log`、`host-onnx-smoke.log`、`host-claw-gateway-e2e.log`、`host-claw-freshstart-e2e.log`、`host-restart-simulation.log`、`image-static-security-surface.log`、`image-static-security-negative.log`、`image-xz-test-20261211.log`、`board-probe-final.ndjson`、`image-rootfs/`（run-all、assets、cli、config、e2e、health、manifest、fsck）。可复跑入口：`deploy/radxa-zero3w/tests/host/run-all.sh`（宿主批次）与 `deploy/radxa-zero3w/image/verify-security.sh`（镜像只读安全面）。板端安装日志见本轮 `board-postinstall-final.log`（转录：install-board、deploy verify、sha256sum、systemctl、health 6/7）；相机 preflight 与 5 分钟失败另见本轮 `board-camera-preflight.log`、`board-full-load-attempt.log`、`board-reachability-final.txt`（转录/实际输出）。
+
+### 21.9 能力覆盖与交叉验证索引
+
+- 逐能力状态、证据、宿主/板端层级别和未完成项见 [tests/CAPABILITY-MATRIX.md](tests/CAPABILITY-MATRIX.md)；本报告只保留批次结论，不重复维护一张会漂移的覆盖表。
+- 当前轮结论：宿主合同全绿（95/0、6/6、7/7、PASS）、gateway→live claw 宿主 E2E `/v1/runtime` 200；交叉验证 **183/0/1 WARN**（1 WARN 为当前 HEAD CI-only 漂移）；板端 live（22d01d5）已复跑 5 min、30 ACK、HTTP/TLS/OTA、相机/网络与备份恢复并 PASS；r2 镜像首启 **NOT_RUN**；NPU/YOLO、HIL、真实 LLM、长稳 **OUT_OF_SCOPE**。
+- 历史板端结果（§19/§20）与当前轮宿主结果分开引用；不得把宿主 qemu 的 401/404 写成“板端本轮已复跑”。
+
+### 21.10 当前镜像 rootfs 内测试（不依赖板卡）
+
+- **方法**：只读 loop 挂载 p3，在 WSL 的 `chroot` 内直接执行镜像自带 aarch64 二进制；WSL 已注册 `qemu-aarch64` binfmt，`/tmp`、`/run`、`/var/lib/claw-agent` 用 tmpfs，镜像文件本身不写入。入口 `deploy/radxa-zero3w/tests/image/run-all.sh`，证据 `round-20261211-image/image-rootfs/`。
+- **结果**：`IMAGE_ROOTFS_RUN_ALL_PASS`。manifest `MANIFEST_RC=0`（29 个数据文件）；`claw deploy verify` 正测 RC=0，负测（把 `/opt/fsq-claw/tests` 当 bundle）RC=1 fail-closed；CLI help 12/12 RC=0；`test_onnx_models.py`、`test_fake_socket.py`、`test_api47_seeded.py` 全部 RC=0；`preflight-dependencies.sh` **PASS**（toolbox、二进制链接、ONNX runtime/模型、用户/组、unit、服务状态均过）；`e2fsck -fn` RC=0。
+- **静态启动链**：`extlinux.conf` 的 `l0`/`l0r` 两标签、`fdtoverlays`、camera 8M dtbo、`root=UUID=` 与 `/etc/fstab` 根挂载均存在；`BOOT_STATIC_RC=0`。这只是启动配置存在性检查，不是启动测试。
+- **HTTP E2E（镜像内真实二进制）**：`claw serve` + `claw-gateway` 在 chroot 内启动；`/v1/runtime` 无 token 401、错 token 401、正确 token **200**；`/healthz`、`/v1/health`、`/health` 无 token 401、带 token 404。与宿主 qemu/历史板端一致，不能据此宣称“板端本轮已复跑”。
+- **health 探针（镜像自带）**：binary_alive、gateway_tcp、agent_socket_observe（接 robotd fake agent socket）、disk_free 4 点 PASS；storage_ledger/wal_db_sizes 因新数据根尚无 ledger/DB 而 `unavailable`，log_tail 因 audit.jsonl 为空而 `threshold`，整体 RC=2。该结果被记录为**首启空数据语义**，不是把 4/7 写成 7/7。
+- **配置与状态**：镜像内 `/opt/fsq-claw/config/config.toml` 必须放到 CLI 的 XDG 发现路径（`/var/lib/claw-agent/.config/claw/config.toml`）才会被加载；放到 data root 根目录不会生效。r2 已按 XDG 路径固化并验证 `CONFIG_BAKED=yes`/`CONFIG_IMAGE_LOADED=yes`/`CONFIG_LOADED=yes`（deepseek、workspace root，API key redact）。fresh data root 的 `restart-state` JSON 为未初始化，`restart-permit` 在首次登记前 RC=1 fail-closed。
+- **发现与修复**：当前镜像 baked 的 `camera-preflight.sh` 在无 USB 总线的 chroot 里因 `lsusb` 返回 1 提前退出（RC=1），仓库源已修为 `lsusb || true`，用修复源得到 `NO_CAMERA`/RC=2；r2 已将该修复固化进 p3（`CAMERA_IMAGE_RC=2` 与源文件一致）。`real-board-network.sh` 在 chroot 因无 NM/Avahi daemon 失败（RC=1），只能板端判。
+- **边界**：chroot 共用 WSL 内核（`uname` 报 WSL 内核、CPU/RAM 为宿主值），没有 systemd 运行时、journal、D-Bus、USB、`/dev/video*`、串口；本层只证明镜像内**二进制/脚本/配置/清单**，不证明启动、内核、U-Boot、相机/无线/NPU/HIL。板端在 2026-12-11 22:52 起通过密码 SSH 完成 live 复核（§21.13/§21.14），但该复核属于既有 SD 的 22d01d5 运行环境，不能证明 r2 镜像已烧录/首启。QEMU 全系统启动已补测：镜像 vendor 内核 `CONFIG_VIRTIO_BLK`/`CONFIG_VIRTIO_MMIO`/`CONFIG_SCSI_VIRTIO`/`CONFIG_SERIAL_AMBA_PL011`/`CONFIG_NET_9P` 均未启用，直接用其 vmlinuz 启动不可用；宿主用独立 test-only mainline 6.1.84 kernel（`tests/qemu/`）启动 general-r2 raw 的 qcow2 overlay，`QEMU_BOOT_PASS`（串口到 `ttyAMA0` login、`Startup finished ... 1min 42.160s`），PCI virtio-blk + 9P smoke 也通过；进一步用 `init=/bin/sh` guest suite 在真实 rootfs 内跑 manifest/deploy/CLI/config/camera/unit/robotd+claw+gateway/health/first-boot，得到 `QEMU_GUEST_SUITE_PASS`（`HEALTH_PASS=5`，手工 `smbd` 445/`cupsd`/`sshd` 22 可启动）。这些仍是 host kernel+rootfs 验证，不证明厂商内核、U-Boot、板端首启、systemd 依赖激活或 HIL，新镜像实机首启仍 **NOT_RUN**。
+### 21.11 镜像修复迭代 r2（config 与 camera 固化）
+
+- **根因**：`image/templates/config.toml.tmpl` 只包含 `[agent]`/`[providers.deepseek]`/`[workspace]`/`[memory].path`/skills，缺 `memory.backend`、`memory.max_entries` 和必填 `security` 等段，解析直接失败；即使补上也不能被 `claw` 发现，因为 CLI 读取 `$HOME/.config/claw/config.toml`（镜像 `HOME=/var/lib/claw-agent`），不是 data root 根目录。相机修复只存在于仓库源，p3 内仍是旧脚本。
+- **修复**：以镜像 `claw config show` 的完整默认配置为基底生成合法模板（保留 `${AGENT_MODEL}` 等占位符），补 `memory.backend=sqlite`、`max_entries=10000`，保留 `security` 等必填段；`provision_image.py` 把渲染后的 config 放到 `/var/lib/claw-agent/.config/claw/config.toml`（995:render、0600）；`camera-preflight.sh` 固化为仓库修复版；同步 `MANIFEST-sha256.txt`。同时把 E2E/health 启动前的 tmpfs data root 放入同一 XDG config，验证服务启动路径也能解析。
+- **验证**：r2 work image 的 `tests/image/run-all.sh` 全绿（27/27 `CHECK_OK`，含新增 `CONFIG_STAT=995:994 600` 权限/属主断言，`IMAGE_ROOTFS_RUN_ALL_PASS`）；`CAMERA_IMAGE_RC=2` 与 `CAMERA_FIXED_RC=2` 一致，`CONFIG_BAKED=yes`、`CONFIG_IMAGE_LOADED=yes`、`CONFIG_LOADED=yes`，E2E/health 在 config 加载下仍 PASS；`verify-security.sh` `VERIFY_SECURITY_PASS`（FILE_COUNT 29、MANIFEST 30、TLS/OTA absent、DATA_ROOT_LAYOUT 0）；`e2fsck -fn` RC=0。
+- **产物**：`D:\Radxa\final\fsq-test-1gb-camera-20261211-r2.img.xz`，**1,624,217,196 B**，sha256 `1205644517430926cf311ecaf0f03ccc21c60d3f6c8b47f94c50b197add1f205`；raw **8,074,662,912 B**，sha256 `114354c7556a11272e2e318b60c644aaac82a4c794448b2e51f8bb6f247ca327`；`xz -t` PASS，`.sha256` 与实测一致。旧 `fsq-test-1gb-camera-20261211.img.xz` 与 `round-20261211-image/` 保留为历史，不覆盖。
+- **边界**：r2 仍未烧录/未首启；板端 live 套件已在既有 SD（22d01d5）通过（§21.13/§21.14），不等同 r2 镜像首启；镜像 config 是测试占位配置，不等于板端 `/etc/fsq-claw/gateway.env` 与 `/var/lib/claw-agent-v5` 的真实运行配置。
+### 21.12 r2 产物身份与验签
+
+- 压缩镜像：`D:\Radxa\final\fsq-test-1gb-camera-20261211-r2.img.xz`；**1,624,217,196 B**；sha256 `1205644517430926cf311ecaf0f03ccc21c60d3f6c8b47f94c50b197add1f205`；`xz -t` PASS；同目录 `fsq-test-1gb-camera-20261211-r2.img.xz.sha256` 内容为同一哈希。
+- raw 镜像：`/home/radxa/radxa/work/fsq-camera-20261211-camera.img`；8,074,662,912 B；sha256 `114354c7556a11272e2e318b60c644aaac82a4c794448b2e51f8bb6f247ca327`。
+- manifest：`D:\Radxa\final\fsq-test-1gb-camera-20261211-r2.manifest.json`；`git_head` 仍为 artifact `34f0545`，`git_dirty_entries=29`；`image_manifest` 29/30、deploy verify PASS；NPU disabled；camera preflight 记录为固化的修复版。
+- 旧候选 `fsq-test-1gb-camera-20261211.img.xz`（1,624,223,324 B / `20a2bb38…`）与其 `round-20261211-image/` 证据保留，不被 r2 覆盖。
+
+### 21.13 2026-12-11 晚 r2 阶段板端 live 复核（22d01d5）
+
+**目标**：在真实 `fsq-test` 板卡上重新执行部署校验、health、gateway 路由、相机、网络、参数矩阵与备份恢复，确认“镜像 r2 修复”之外的板端部署资产仍然可用；不把本结果外推为 r2 镜像首启。
+
+**访问方式与边界**：通过 Windows OpenSSH 9.5 以 `radxa` 用户密码交互登录（临时 `SSH_ASKPASS` 文件，未落盘私钥、未输出 gateway token）；板卡为既有 SD 运行环境，`/opt/fsq-claw` 已安装 22d01d5 candidate，**不是** r2 镜像，镜像仍未烧录/未启动。
+
+| 项 | 命令/入口 | 结果 | 证据 |
+|---|---|---|---|
+| 部署身份 | `claw deploy verify --bundle-dir /opt/fsq-claw`；`sha256sum -c MANIFEST-sha256.txt` | PASS：file-count=30、MANIFEST 31 行自校验；`bin/claw=57bd…`、`claw-gateway=e1da…`、`robotd=cac6…` 与 candidate 一致 | `board-r2-suite.log`、`board-r2-manifest.log` |
+| 板卡前置 | `sudo /opt/fsq-claw/board/preflight-board.sh` | PASS：arch/cgroup/disk/runtime、board_model=`Radxa ZERO 3`、glibc 2.36、RAM 973 MiB 档 | `board-preflight-board.log` |
+| 依赖预检 | `preflight-dependencies.sh` | PASS：toolbox/base tools、binary linkage、ONNX runtime/models、files/users/group、service state；仅 WARN placeholder API key（真实 provider 未验证） | `board-r2-suite.log` |
+| health 7 点 | `health-probe.sh --json --data-root /var/lib/claw-agent-v5/runtime` | **PASS 7/7**：binary、gateway TCP、agent observe、storage ledger、WAL/DB、audit log tail、disk free；实际运行根是 `/var/lib/claw-agent-v5/runtime`，不是旧的 `/var/lib/claw-agent` | `board-r2-health.log` |
+| Gateway HTTP | `/v1/runtime`、`/healthz`、`/v1/health`、`/health` 带/不带 token | 无 token 与坏 token 均 401；正确 token `/v1/runtime` **200**；`/healthz`、`/v1/health`、`/health` 带 token 均 **404**（按设计） | `board-r2-http.log` |
+| 服务/TLS/OTA 静态面 | `systemctl`、`ss -lntp`、证书扫描 | `claw-host`/`claw-gateway`/`robotd` 均 enabled；仅 `0.0.0.0:8080` 监听；无 gateway TLS 监听；无 `rauc/swupdate/ostree/mender` 单元；`fwupd` 仅 static/inactive；证书为系统默认 snakeoil/LVFS，不是 gateway TLS | `board-r2-tls.log` |
+| 实机相机 | `camera-preflight.sh`（r2 修复版） | **PASS**：`/dev/video0` 30 帧、19.39 fps、425,088,000 B、GStreamer 30 buffers、60–62°C；本轮 raw 字节数与 2026-12-11 §19 的 363,686,400 B 不同，按不同取流/格式口径记录，不互相覆盖 | `board-r2-camera.log` |
+| 网络快照 | `real-board-network.sh` | PASS：wlan0 activated、192.168.137.181/24、Avahi `fsq-test.local`、SSH DNS-SD、NetworkManager/avahi/ssh active | `board-r2-network.log` |
+| 参数矩阵 | `board_matrix.py --seq-runs 30 --burst 3` | **8/8 PASS**：30/30 串行 `completed_pending_ack` 且 ACK 200；burst 3 得 1×200 + 2×429 且带 `Retry-After`；ack 后立即 200；storage/WAL probe 均 pass；runtime_contract/clamp_visible 通过 | `board-param-matrix-30.json`、`.log` |
+| 非 live 回滚恢复 | 从 `/root/backups/opt-fsq-claw-20261210T183745Z.tgz` 解到 `/tmp`，校验并 `claw deploy verify` | PASS：恢复 30 文件、MANIFEST 自校验 RC=0、deploy verify PASS；未触碰在线 `/opt` 和 systemd | `board-r2-rollback-verify.log` |
+
+**边界**：这是**板端 live 22d01d5 部署**的复核，不证明 r2 镜像首启、r2 镜像内 config/camera 或镜像 OTA；r2 镜像仍保持“未烧录/未启动”。参数矩阵更新了被测实例的持久运行记录，未替换 `/opt` 安装文件。 另：`D:\Radxa\final\…-r2.manifest.json` 的 `known_gaps`/`board_state_last_known` 是 2026-12-11 14:36 打包时的快照，仍写着“板端未复跑”；本节是其后 22:52 起的 live 结果，**不修改、不覆盖该不可变产物 manifest**，两者按时间并存。
+
+**证据目录**：`.sisyphus/evidence/deploy-22d01d5-20261211/round-20261211-image-r2/`（board-r2-suite.log、board-r2-health.log、board-r2-http.log、board-r2-tls.log、board-r2-camera.log、board-r2-network.log、board-r2-rollback-verify.log、board-param-matrix-30.json/.log）。5 分钟混合负载与恢复见 §21.14。
+
+### 21.14 2026-12-11 晚 5 分钟混合负载（板端 live，22d01d5）
+
+**范围**：相机 + 4×CPU ONNX + 8 路 gateway + agent 健康突发；**不含 NPU/YOLO**（本轮明确不需要）和真实电机/microduck 运动（HIL 不在本轮范围）。运行用户为 root（相机/ONNX 需要设备组权限），服务端 gateway 使用现场 `/etc/fsq-claw/gateway.env`。
+
+| 指标 | 结果 |
+|---|---|
+| 运行时长 | 315.13 s（worker 有效窗口 300 s） |
+| worker exit | camera=0、onnx-1..4=0、gateway=0、agent=0（`exit_codes` 全部 0） |
+| 相机 | 5,809 帧 / 300.011 s / **19.36 fps** / 0 错误 |
+| CPU ONNX（4） | 70,977 / 73,043 / 73,695 / 69,918 loops、0 错误；单 worker 236.59 loops/s 级别 |
+| Gateway | **41,132** 请求、**0 错误**、全部 200、137.09 req/s |
+| Agent 突发 | 5 轮、每轮 4 路 `microduck health`：3×429 busy + 1×200；5 个 200 均 `completed_pending_ack`（2.153–3.634 s），无 5xx |
+| 资源峰值 | max used **483.9 MiB**、min available **489.8 MiB**、max temp **85°C**、max load1 **9.63** |
+| 负载后 health | 再次 **7/7 PASS**（storage/WAL/log/disk/binary/gateway/agent 全 pass） |
+
+**边界**：这是既有 SD 的运行环境，不是 r2 镜像首启；负载期间 gateway 的 `context_window=0`/`max_tokens=2048` 是被测实例配置，不用于推断 r2 模板默认值。5 分钟结果只证明本轮混合负载与恢复，不代替 8/24 小时 soak（本轮未要求）。
+
+**证据**：`round-20261211-image-r2/board-full-load-5min/summary.json`、各 `worker-*.json`、`board-full-load-5min.log`、`board-r2-health-postload.log`；此外 `board-agent-probe.json` 显示 4 路并发准入 1×200（ACK 200）+3×429 `busy`，符合 `max_concurrent_runs=1`。
+
+### 21.15 2026-12-11 晚直接 SSH 复核（r3，22d01d5）
+
+**目的**：按用户要求不依赖此前排程结果，直接从 Windows 主机发起新的 SSH 会话，在板上现跑一遍验收面并取回原始输出。
+
+- 连接：`DIRECT_SSH_CONNECT_OK`，`fsq-test`，`2026-12-11T23:09:09+08:00`；以 `radxa` 用户、临时 askpass 密码认证；连接后临时密码文件删除。
+- 身份：`DEPLOY_RC=0`（file-count=30、MANIFEST 自校验）；`MANIFEST_RC=0`；三个二进制哈希 `57bd…`、`e1da…`、`cac6…`；`claw-host` WorkingDirectory=`/var/lib/claw-agent-v5`，三个服务均 active。
+- 健康/路由：health **7/7 PASS**（`HEALTH_RC=0`）；HTTP `HTTP_RC=0`，runtime 401/401/200，healthz/v1health/health 401/404。
+- 设备/网络：camera `CAMERA_RC=0`（`CAMERA_PREFLIGHT_PASS`，30 buffers，约 19.3 fps，温度约 61.7°C）；network `NETWORK_RC=0`（NM/avahi/ssh active，`RESULT=PASS`）；TLS/OTA `TLS_RC=0`（仅 8080，fwupd static/inactive，`/etc/fsq-claw` 只有 `gateway.env`）。
+- 准入：新跑矩阵 5/5 `completed_pending_ack` + ACK 200，burst `[200,429,429]` 带 `Retry-After`，`MATRIX_RC=0`；agent 4 路并发 1×200（ACK 200）+3×429，`AGENT_RC=0`。
+- 短负载：直接 SSH 运行 60 s full-load（无 NPU/电机）：duration 66.27 s、所有 worker exit 0；camera **1,157 帧/19.27 fps**；4×ONNX **20,179–20,694 loops/0 错误**；gateway **11,409 请求/0 错误/190.02 req/s**；agent 2 轮 3×429+1×200；峰值 **462.9 MiB used / 510.7 MiB avail / 83.9°C / load 6.76**。
+
+**边界**：仍是既有 SD 的 22d01d5 运行环境，不是 r2 镜像首启；60 s 结果不代替 §21.14 的 5 分钟结果。
+
+**证据**：`round-20261211-image-r2/board-direct-ssh.log`、`board-direct-full-load-60s/`、`board-direct-matrix-5.json`、`board-direct-agent-probe.json`。
+
+### 21.16 2026-12-12 直接 SSH 故障注入、隔离运行与 HTTP 矩阵（22d01d5）
+
+**目的**：在 2026-12-12 凌晨的同一块既有 SD 板（22d01d5 运行环境）上，继续补做不依赖重新烧录镜像的边界测试：SSH/热点掉线恢复、隔离实例 crash/restart、安装包损坏 fail-closed、存储损坏、audit 不可写、HTTP 合法路径与否定路径矩阵。镜像 r2 仍未烧录/未首启，本节不外推为镜像首启结论。
+
+#### 21.16.1 SSH/热点掉线事件与恢复
+
+- 2026-12-12T01:17:24+08:00，Windows 事件日志 `Microsoft-Windows-WLAN-AutoConfig/Operational` Id=11004 记录：`Microsoft Wi-Fi Direct Virtual Adapter #2`、SSID `radxa-test`、`无线安全功能已停止`。随后 `ping 192.168.137.181` 100% loss，SSH `Connection timed out`（RC=255）；Windows 热点本身仍为 `On`、`clients=0`。
+- 板子没有重启：热点恢复后 SSH 输出 `uptime=9:13`，与掉线前的运行时间连续；`systemctl is-active claw-host claw-gateway robotd` 仍为 `active active active`。
+- 01:25 由 Windows 主机执行 Mobile Hotspot `StopTetheringAsync`/`StartTetheringAsync` 循环（脚本入口 `tests/host/recover-mobile-hotspot.ps1`；本次先手工验证再脚本化），热点恢复 `On`；ping 3/3（49/251/80 ms），SSH `SSH_OK`。结论：本次是**主机 Mobile Hotspot 的 Wi-Fi Direct 客户端关联丢失**，不是板端 SSH 服务或板端网络配置损坏；恢复应优先在主机侧重启热点，不得因此重烧镜像或放宽 sshd 鉴权。
+- 脚本 no-op 复验：`BEFORE=On clients=1`、`ACTION=NOOP`、退出 0；只有 `clients=0` 才执行循环。证据：`board-hotspot-recovery.log`。
+
+#### 21.16.2 隔离运行/重启（永久测试资产）
+
+- 入口：`deploy/radxa-zero3w/tests/board-isolated-runtime.sh`（板端 root；独立 socket/data root/端口 18080；不触碰 live /opt、/var/lib/claw-agent-v5、8080）。
+- 结果：`ISO_RUNTIME_PASS`；`SOCKET_READY=1`、`GATEWAY_READY=1 HTTP_CODE=401`、`START_CODE=200`、轮询到 `completed_pending_ack`、`ACK_CODE=200`、硬杀后 `RESTART_PERMIT_RC=0`、重启后 `HEALTH2_RC=0` 且 `ISO_RUNTIME_PASS`。首跑前 health 的 `log_tail` 为 `threshold`（audit.jsonl 空文件）属首启空数据语义，不是 7/7。
+- 证据：`board-iso-runtime-test.log`；脚本语法 `bash -n` RC=0。
+
+#### 21.16.3 安装/回滚失败注入（永久测试资产）
+
+- 入口：`deploy/radxa-zero3w/tests/board-isolated-install.sh`（`BUNDLE`/`BOARD` 必填；安装到 /tmp 隔离根）。
+- 结果：`ISOLATED_INSTALL_PASS`；正测 `APPLY_RC=0`、`VERIFY_RC=0`（file-count=15）、`MANIFEST_RC=0`；损坏 bundle（追加字节）`CORRUPT_BUNDLE_RC=1` 且 `CORRUPT_BUNDLE_FAIL_CLOSED=1`；缺文件 bundle `MISSING_FILE_RC=1` 且 `MISSING_FILE_FAIL_CLOSED=1`；两次失败后安装根 manifest 前后 hash 不变（`ROLLBACK_UNCHANGED=1`）。
+- 说明：这补的是安装器对损坏/缺失包 fail-closed 与原子性证据；不是在线替换 `/opt` 的演练。
+
+#### 21.16.4 存储损坏与审计不可写
+
+| 场景 | 实际结果 | 判定 |
+|---|---|---|
+| 主 `memory.db` 前 8 KiB 随机破坏，保留 paired backup + WAL | 启动日志 `paired startup backup published`；`GET /v1/runtime` 200；提交 `microduck health` `START_CODE=200`，轮询到 `completed_pending_ack`；之后恢复临时数据根 `RESTORED=1` | **PASS（自动恢复）**；证据 `board-corrupt-db-run.log` |
+| 主库破坏 + 删除全部 backup sqlite3 + 删除 memory/graph WAL | `GET /v1/runtime` **200**，body 为 `{"mode":"storage_recovery","reconciliation_required":true,"startup_error":"storage recovery requires attention: paired recovery failed: IO error: inspect paired database: No such file or directory (os error 2)"}`；提交因无 thread/snapshot 字段返回 400；**旧 health-probe 7/7 RC=0（历史盲区）** | **PASS（已修复，见 §21.16.6）**：新增 `runtime_recovery` 探针对同形 `storage_recovery` body 判 `threshold` RC=1，live 8/8 PASS；旧 7/7 只证明历史七点不检查该字段，不再作为当前健康结论；证据 `board-corrupt-db-run-nobackup.log`、`board-runtime-recovery.log`、`board-health-8probe.log` |
+| `logs/` 目录 root:root 0555，host 以 claw 用户启动 | 无 socket；stderr：`Error: audit logger initialization failed: IO error: 无法打开审计日志文件: .../audit.jsonl: Permission denied (os error 13)` | **PASS（初始化 fail-closed）**；证据 `board-audit-readonly.log` |
+| tmpfs 8 MiB 填满后启动 host（stderr 写到满盘外） | `SOCKET_READY=0`、`SERVE_RC=1`、`OUTSIDE_LOG_SIZE=251`；stderr 为 `Error: 重启登记失败；请确认旧宿主已停止，并查看 claw restart-state 获取说明`，`Caused by: restart budget I/O error: serialize restart record: No space left on device (os error 28)`；`serve.log` 在满盘内时 0 字节是 ENOSPC 重定向预期，不是产品静默 | **PASS（fail-closed，显式诊断）**；证据 `board-diskfull.log`；复核见 §21.16.7 |
+
+- 前两项均在隔离 data root 上做，测试前复制、测试后恢复；未改 live 数据。磁盘满场景用 8 MiB tmpfs 填满后启动 host；`SERVE_RC=1`，stderr 有显式 `No space left on device`，fail-closed 与诊断均成立（见 §21.16.7）。
+- **本轮 P0 处置**：health-probe 的 storage_recovery 漏报已由新增 `runtime_recovery` 探针修复（§21.16.6）；磁盘满“静默退出”是第一次把 stderr 重定向到满盘造成的观测假象，复核后撤销该 P0（§21.16.7）。未修改核心源码。
+
+#### 21.16.5 HTTP API 合法/否定路径矩阵
+
+- 入口：`deploy/radxa-zero3w/tests/board-isolated-http.sh` + `http-api-matrix.py`；隔离 host+gateway：独立 socket/data root、127.0.0.1:18084、临时 token；不触碰 live 8080。
+- 结果：`HTTP_MATRIX_PASS`（RC=0）。覆盖：无 token/坏 token 401、runtime 200 + storage=1、`/healthz` 与 `/v1/health` 带 token 404、未知路径/错误方法 404、坏 JSON/缺字段 400、错 thread 403、坏 fingerprint 502、首次提交 200、busy 429 + `Retry-After: 1`、快照/诊断/SSE 200、completed run 上 confirm 409 `conflict`、cancel 502 `config`、ack 200、ack 无 token 401、replay 200 `replay:true`、preview 200（`microduck_health` step）、空/未知 preview 400/502、300 KB body 413 + `payload_limit.layer`。
+- **SKIP**：同一 request_id 改内容触发 idempotency_conflict 在 diagnostic profile 下被 503 `unavailable`（诊断模式先拒绝非固定消息），本矩阵记为 SKIP，不伪称已测 409；这是 profile 限制，不是接口通过。`/healthz` 与 `/v1/health` 的 404 是仓库既定设计（非 200）。
+- 证据：`board-http-matrix.log`。
+
+#### 21.16.6 P0 修复：health-probe 运行时恢复状态（2026-12-12）
+
+- 入口：`deploy/radxa-zero3w/payload/board/health-probe.sh`（与事实源 `scripts/deploy/health-probe.sh` 同内容）新增 `runtime_recovery` 探针；token 来源 `CLAW_GATEWAY_TOKEN` / `--gateway-token` / `--gateway-token-file`，缺省只在 `/etc/fsq-claw/gateway.env` 可读时读取，不打印 token。
+- 判据：`GET /v1/runtime` 200 且 `mode != storage_recovery`、`reconciliation_required != true` 才 PASS；`storage_recovery` 或 `reconciliation_required=true` 判 **threshold RC=1**；401/连接失败/非 JSON 判 **unavailable RC=2**。默认无 token 时仍保持原七点，不改变旧巡检口径；有 token 时自动追加为第八点。
+- 宿主回归：`scripts/deploy/test-health-probe.sh` **95 通过 / 0 失败**（`CLAW_PROBE_BIN=deploy/radxa-zero3w/tests/host/qemu-claw.sh`）。
+- 板端回归：`tests/board-runtime-recovery.sh` 用 loopback fake `/v1/runtime` 覆盖四态，`CASE=ok RC=0`、`CASE=recovery RC=1`、`CASE=unauth RC=2`、`CASE=missing_token RC=2`，`RUNTIME_RECOVERY_PROBE_PASS`。
+- 板端 live：`board-health-8probe.log` 为 **8/8 PASS**（`runtime mode=ok`）；新脚本已安装到 `/opt/fsq-claw/board/health-probe.sh`（sha256 `d1ee8759…df6e`，备份 `/root/backups/health-probe-20261212.sh`），`claw deploy verify` **PASS（file-count=30）**。
+- 镜像 stage：从 artifact `34f0545` 的 `candidate-20261211-22d01d5.pre-p0` 恢复 stage，替换 `overlay/opt/fsq-claw/board/health-probe.sh` 与 `pkgroot` 同名文件并重建 `fsq-test-image_0.1.0_arm64.deb`，保持 stage manifest 的 artifact HEAD；`image/verify.sh` PASS，交叉验证 **183 PASS / 0 FAIL / 1 WARN**（1 WARN 仍是 artifact 与实际 HEAD 漂移）。
+- 镜像边界：既有 `fsq-test-1gb-camera-20261211-r2.img.xz` **没有重打**，raw/xz 与 manifest 哈希未变；下一次 `apply-image.sh` 使用该 stage overlay 才会把新探针固化进镜像，不能宣称 r2 镜像已包含此修复。
+- 现场状态（2026-12-12 12:00）：上述板端证据取回后，板子失去 Wi-Fi 关联（`ping 192.168.137.181` 100% loss、TCP 22 timeout、热点客户端 0）；本轮不再重试改网/重启，后续 live 复跑受此物理链路阻塞。
+- 边界：实际“主库破坏且无 backup/WAL”的新探针复跑未重新执行；该场景的旧 `board-corrupt-db-run-nobackup.log` 仅保留历史 7/7 事实，修复验证以同形 fake + live 8/8 为准，不能把它写成对实际损坏库的新探针复跑。
+
+#### 21.16.7 磁盘满启动证据复核（2026-12-12）
+
+- 第一次 8 MiB tmpfs 测试把 host 的 stderr 重定向到**同一满盘**上的 `serve.log`；文件写入本身 ENOSPC，所以 `serve.log` 0 字节是测试装置预期，不能据此判定产品静默退出。
+- 复核把 stderr 输出到满盘外的 `/tmp/claw-diskfull-serve.log`：`SERVE_RC=1`、`SOCKET_READY=0`、`OUTSIDE_LOG_SIZE=251`，内容明确为 `restart budget I/O error: serialize restart record: No space left on device (os error 28)`。结论改为 **PASS（fail-closed 且显式诊断）**，撤销原 P0 诊断缺口。
+
+#### 21.16.8 能力型镜像非 HIL 静态准备（2026-12-12，历史：旧 artifact 已被 §21.16.9 in-place 覆盖）
+
+- 目标：把“桌面以外的硬件/媒体能力及通用打印/文件共享/固件刷新尽量打开”落成可审计的镜像 profile，不修改 agent 主线和核心源码。
+- 实现：新增 `CAPABILITY_ENABLED`（默认 1）。`provision_image.py` 在既有保守 disable 清单之后显式重开 `rknpu2.service`、PipeWire/wireplumber 用户 wants，以及 CUPS（`cups.service`/`cups.socket`/`cups.path`）、Samba 文件共享（`smbd.service`/`nmbd.service`，`samba-ad-dc` 显式关闭）、fwupd 刷新（`fwupd-refresh.timer`）；`postinst` 以同一开关重做这些启用，旧 .deb 缺省为 0 保持原行为。NPU overlay 追加到 camera 的同一 `fdtoverlays` 行，overlay 自带的 128 MiB shared DMA reserved memory 不依赖 `cma=`。`CAPABILITY_ENABLED=0` 仍回到旧 headless 行为，不启用 CUPS/Samba/fwupd。
+- 阶段构建：`candidate-20261212-general-r2`，`git_head=9cef2bb3f11a99a8aaa2ff50394e7ae9eb02455d`、构建时 `git_dirty_entries=37`（2026-12-12 16:42 起收口核对期间工作树 40+（并行会话持续新增 deploy-contracts.yml/QUALITY_GATES/test_quality_ci 等；本批新增 UPGRADE 文档；artifact 仍按 37 记录）；r1 general 构建时为 ef840b8/36，保留为历史）、`capability_enabled=1`、`.deb` sha256 `78b1daa60f35c22c67fa9632d40ed2e9c1441c267a21626b822d7961379ac1be`；`image/verify.sh` 输出 `verify.sh: static checks passed`（RC=0）。前一个 `candidate-20261212-capability` 只含 NPU/音频，保留为更早静态候选。2026-12-12 17:06 复核时当前 HEAD 已由并行会话推进到 `3a4519b7fc474202cbb5c472423163244fb0b212`（dirty=38；`ci: isolate optional deployment contracts`），但 artifact 仍是 `9cef2bb3`/dirty=37；因此本轮重跑 `cross_validate.py` 为 **183 PASS / 0 FAIL / 1 WARN**，唯一 WARN 是 artifact HEAD 与 current HEAD 漂移；结果存 `round-20261212-general-r2/cross-validation-general-r2-qemu.md`，历史 `cross-validation-general-r2.md` 的 184/0/0 仍是该 artifact 当时的证据，不回写成当前。
+- 开关回归：`CAPABILITY_ENABLED=0` 构建 `candidate-20261212-cap0-test` RC=0，manifest `capability_enabled=0`，`verify.sh` PASS；通用代码重建 `candidate-20261212-cap0-general-test` 同样 RC=0/PASS；`CAPABILITY_ENABLED=2` 被 `build.sh` fail-closed 拒绝（RC=1，`CAPABILITY_ENABLED must be 0 or 1`）。证据 `capability-zero-build.log`、`capability-zero-manifest.json`；2026-12-12 16:40 在 `samba-ad-dc` 收口改动后再次重建 `candidate-20261212-general-r2-cap0`（`capability_enabled=0`，dirty=38，`verify.sh` PASS），见 `capability-zero-regression-r2.log`。
+- raw 应用：`fsq-camera-20261212-general-r2.img`，8,074,662,912 B，sha256 `f1e99c9c1c2342000a0e5ed6c115bbeca015c6c08ee2bf2602eda062e2c62a79`；基于 `fsq-camera-20261211-camera.img` + general overlay，未覆盖旧 raw/camera 输入。
+- QEMU 全系统 rootfs 启动（host-only 补测）：vendor kernel 的 `CONFIG_VIRTIO_BLK`/`CONFIG_VIRTIO_MMIO`/`CONFIG_VIRTIO_PCI`/`CONFIG_SERIAL_AMBA_PL011`/`CONFIG_NET_9P` 均未启用，直接用其 vmlinuz 启动不可用；用 `tests/qemu/` 构建的独立 test-only mainline 6.1.84 kernel 启动 `fsq-camera-20261212-general-r2.img` 的 qcow2 overlay。第一版内核 `CONFIG_IPV6=m`（Image sha256 `bc31c4987d4c47f6781774ce805b61b58902c6452e22e9b62b17eef7cef22631`）得到 `QEMU_BOOT_PASS`、userspace 1min 36.511s，但 `nmbd`/`smbd`/`claw-gateway` 停在 activating；重建 `CONFIG_IPV6=y` 内核（Image sha256 `ffa460c01c374f87d121b6922b476f77ff94f9b3a53df002d7ff3c9c4093c19f`、config `06c2368ccfd226d0d3f8a951ecef8a893b68ae75177c0aed41345c24701f0ebb`、built `2026-12-12T12:39:50Z`）后重跑 fullboot + `--network`：`QEMU_BOOT_PASS`、serial `Startup finished in 6.034s (kernel) + 1min 36.600s (userspace) = 1min 42.634s`、`Reached target network-online.target`、`Started claw-gateway.service`、`Started cups.service`，证明旧内核的 gateway activating 是 IPv6 模块缺失而非 gateway 逻辑缺陷；`nmbd` 仍只到 `Starting`、`smbd` 未启动（同内核/rootfs 的 guest suite 手工 smoke 两者均可运行，判断为 Samba `Type=notify`/`/run/samba` 的系统激活缺陷，不是 IPv6）。PCI `virtio-blk-pci` + `virtio-9p-pci` smoke 仍为 `QEMU_PCI_BLK_PASS`/`QEMU_9P_MOUNT_PASS`/`QEMU_9P_FILE_PASS`。原始 raw 未被写入（sha256 仍 `f1e99c9c…c62a79`）。这是 host kernel/rootfs/systemd 验证，不证明厂商内核、U-Boot、板端首启、NPU/摄像头/音频/无线运行时或 HIL。serial 中 `ttyFIQ0`/`ttyS1`、`wifi-country`、`zramswap` 失败是 QEMU 没有对应硬件，不能当产品 PASS；`claw-host`/`cups` 的启动动作不等于硬件能力。
+- QEMU guest 运行时套件（`init=/bin/sh` + 9P，host-only）：`QEMU_GUEST_SUITE_PASS`、`GUEST_SUITE_RC=0`；真实镜像 rootfs 下 kernel 6.1.84/root p3/静态启动链/`MANIFEST_RC=0`/`DEPLOY_VERIFY_RC=0`/CLI 12/12/baked config/camera `NO_CAMERA` RC=2/unit 静态验证/robotd+claw socket/gateway `401`+`200`+`404` 全过；`HEALTH_RC=2 HEALTH_PASS=5`（ledger/WAL/audit 是首启 unavailable，不伪造成 7/7）；`FIRSTBOOT_STATUS_RC=0`、`FIRSTBOOT_PERMIT_RC=1` fail-closed；IPv6 复跑新增 service-user probe：以 uid/gid `claw` + 补充组 `robot` + 私有 0700 目录运行 `claw serve`，得到 `CLAW_USER_SOCKET=1`。手工 service smoke：`testparm` RC=0、`smbd` 进程启动并监听 TCP 445（`SMBD_PORT=1`）、`nmbd` 启动并监听 UDP 137/138（`NMBD_START=1 NMB_PORT=1`）、`cupsd` 进程启动、`sshd` 监听 `0.0.0.0:22`；镜像无 `smbclient`，客户端列举仅记为 informational。它仍不证明 systemd 依赖激活、板端首启、相机/音频/NPU/无线或 HIL。证据 `qemu-guest/`、`qemu-guest-ipv6/`（8 个）、`qemu-fullboot-net-ipv6/`、`qemu-simulation-summary.md`；原始 raw sha256 未变。
+- 历史最终打包（旧 artifact，已被 §21.16.9 覆盖）：`D:\Radxa\final\fsq-test-1gb-camera-20261212-general-r2.img.xz`，1,622,626,744 B，sha256 `3815a0a017fb55830494459aa74916781a102e22a84521693c81948a07690f27`；`xz -t` PASS；manifest `fsq-test-1gb-camera-20261212-general-r2.manifest.json`；`tools/check-image.py` SHA256 复核 OK。未覆盖旧 r1 general xz/manifest（保留为历史）。
+- r1 general 历史：`candidate-20261212-general`（`ef840b8`/dirty 36，deb `c2745828…2276`，raw sha256 `85578e0a…8cd6`，xz sha256 `f7fb55df…25fb6`）已被本 r2 取代，不作为当前候选；证据仍在 `round-20261212-general/`，用于追溯。
+- 通用交叉验证：以 general stage + general final manifest/xz 运行 `cross_validate.py`，结果 `184 PASS / 0 FAIL / 0 WARN`，证据 `cross-validation-general-r2.md`；默认 r2 历史链路仍是 `183 PASS / 0 FAIL / 1 WARN`。
+- 镜像 rootfs 全量套件（general raw）：`tests/image/run-all.sh` 输出 `IMAGE_ROOTFS_RUN_ALL_PASS`（assets/cli/config/e2e 全 PASS；health 的 binary/gateway/agent/disk 指标 PASS；`HEALTH_RC=2` 是已知 chroot 无运行时，不等于 health 全量通过）。证据 `round-20261212-general-r2/image-rootfs/run-all.log`。
+- 总核对：`final-verification.log` 汇总 `FSCK_RC=0`、`FILE_COUNT=29`、`MANIFEST_LINES=30`、六项服务 link、`SERVICE_SAMBA_AD_DC absent`、`DNSMASQ/UPOWER absent`、`CUPS_ALSO present`、`CUPS_BROWSED absent`、`FWUPD_INSTALL absent`、`XZ_T_RC=0`、`CHECK_IMAGE_RC=0`、`POSTINST_CMP_RC=0`、`SHELL_SYNTAX_FAIL=0`、`PYTHON_COMPILE_FAIL=0`、`CROSS_VALIDATION=184 PASS / 0 FAIL / 0 WARN` 和 `FINAL_VERIFICATION_PASS`。
+- 静态安全面：`verify-security.sh` 输出 `VERIFY_SECURITY_PASS`（RC=0）：`FILE_COUNT 29`、`MANIFEST_LINES 30`、`CAMERA_OVERLAY 1`、`NPU_OVERLAY 1`、`NPU_RKNPU2_SERVICE enabled`、`SERVICE_CUPS_SERVICE/SOCKET/PATH enabled`、`SERVICE_SMBD_SERVICE enabled`、`SERVICE_NMBD_SERVICE enabled`、`SERVICE_FWUPD_REFRESH_TIMER enabled`、`SERVICE_SAMBA_AD_DC absent`、`DNSMASQ_WANTS absent`、`UPOWER_WANTS absent`、`PERMIT_DROPIN_PATH 1`、`RESTART_BUDGET absent`、`DATA_ROOT_LAYOUT 0`；`default.target -> multi-user.target` 且无 `display-manager.service`；该次 PASS 早于新增 Samba activation drop-in 校验，当前 artifact 早于源修复，新的 `verify-security.sh` 会要求该 drop-in，不能把旧 PASS 当作包含修复。
+- 镜像内 bundle 自校验：`qemu-aarch64-static -L <rootfs> .../bin/claw deploy verify --bundle-dir .../opt/fsq-claw` → `deploy-verify: PASS`（file-count=29，MANIFEST 自校验 OK）。
+- 音频/通用服务静态面：raw 内存在 `/etc/systemd/user/sockets.target.wants/pipewire.socket`、`pipewire-pulse.socket` 和 `/etc/systemd/user/default.target.wants/pipewire.service`、`wireplumber.service`；verify-security 逐项输出 `AUDIO_USER_* enabled`。raw 内还存在 `/etc/systemd/system/multi-user.target.wants/{cups.service,cups.path,smbd.service,nmbd.service}`，且 `samba-ad-dc.service` 不在 wants 中、`/etc/systemd/system/sockets.target.wants/cups.socket`、`/etc/systemd/system/timers.target.wants/fwupd-refresh.timer`；仅证明 wants 已建立，不证明 CUPS/Samba/fwupd 可运行或 PipeWire 有输出。
+- Samba activation 残留与源修复：IPv6 fullboot 中 `nmbd` 停在 `Starting`、`smbd` 未启动；而同一镜像 guest suite 手工 `smbd`/`nmbd` 都能启动并监听。用复制 raw（非基 raw、非交付 artifact）手工注入 `Type=simple` + `RuntimeDirectory=samba` 后，serial 出现 `NMBD_OVERRIDE_APPLIED` 与 `SMBD_OVERRIDE_APPLIED`，证明 nmbd 已激活且 `smbd` 执行到 `ExecStartPre`（`After=nmbd`），根因是 Debian Samba 4.17.12 的 `Type=notify` 二进制不发送 `READY=1` 且 unit 未创建 `/run/samba`。源修复已写入 `deploy/radxa-zero3w/image/provision_image.py`、`.../DEBIAN/postinst`、`.../verify.sh`、`.../verify-security.sh`；**当前 general-r2 artifact 早于该修复**，不能把这次诊断当成 artifact 已修复；下次重建才可烧录验证。
+- 明确未做：板端未烧录/未启动（QEMU host-only 测试内核启动与 guest suite 已通过，见上，不等于板端启动/HIL）、未跑 NPU 推理/温度/内存准入、未跑 PipeWire 音频、未跑板端 CUPS/Samba/fwupd 运行时（QEMU guest 仅用手工 smoke 证明二进制/配置/监听）、未跑相机/Wi-Fi/BT 实机回归；`image/run-all.sh` 的 aarch64 chroot 仍受宿主环境限制。历史 r2 镜像和旧 raw 未重打，不能宣称它们包含本通用 profile。
+- 证据：`round-20261212-general-r2/capability-security.log`、`general-verify.log`、`capability-stage-manifest.json`、`apply-image.log`、`provision.env`、`deploy-verify.log`、`fsq-camera-20261212-general-r2.img.sha256`、`final-general-r2.manifest.json`、`final-general-r2.img.xz.sha256`、`pack-general-r2.log`、`cross-validation-general-r2.md`、`image-rootfs/run-all.log`、`final-verification.log`、`fsck-r2.log`、`final-xz-r2.log`、`final-check-image-r2.log`、`host-comprehensive-20261212.log`（host batch RC=0，184/0/0）、`cross-validation.md`、`capability-zero-regression-r2.log`（cap0 重建 verify PASS）、`qemu-fullboot/README.md`、`qemu-fullboot/boot-check.log`、`qemu-fullboot/serial.log`、`qemu-fullboot/pci-9p-check.log`、`qemu-fullboot/kernel-identity.txt`、`qemu-fullboot/vendor-kernel-config-excerpt.txt`、`qemu-fullboot/harness-output.log`、`qemu-fullboot-net-dhcp/boot-check.log`、`qemu-fullboot-net-dhcp/serial.log`、`qemu-fullboot-net-ipv6/boot-check.log`、`qemu-fullboot-net-ipv6/serial.log`、`qemu-fullboot-net-ipv6/kernel-identity.txt`、`qemu-fullboot-net-ipv6/kernel.config`、`qemu-guest/guest-suite.log`、`qemu-guest/guest-suite-check.log`、`qemu-guest/guest-suite-console.log`、`qemu-guest-ipv6/guest-suite.log`、`qemu-guest-ipv6/guest-suite-check.log`、`qemu-fullboot-samba-runtime/README.md`、`qemu-fullboot-samba-runtime/serial.log`、`qemu-simulation-summary.md`、`samba-source-rebuild/README.md`、`samba-source-rebuild/build.log`、`samba-source-rebuild/verify.log`、`samba-source-rebuild/cap0-build.log`、`samba-source-rebuild/cap0-verify.log`、`samba-source-rebuild/manifest.json`、`final-audit/audit.py`、`final-audit/audit.out`、`cross-validation-general-r2-qemu.md`（当前 HEAD 漂移下的 183/0/1 WARN）；阶段 .deb 同目录。历史记录时证据根共 320 个文件、当前 r2 轮 120 个（fixed artifact 全部证据及 2026-12-13 板端只读基线、fixed stage 包原地升级/服务补测合入后为 393/150）；`samba-source-rebuild/` 记录源修复 stage 构建 `BUILD_RC=0`/`VERIFY_RC=0` 和 `CAPABILITY_ENABLED=0` 回归 `BUILD_RC=0`/`VERIFY_RC=0`（仅 stage，不是交付 artifact）；`final-audit/` 记录 82 PASS / 0 FAIL / 0 ISSUES 的最终证据审计（`AUDIT_RC=0`）。
+
+**历史收口结论（2026-12-12 16:35 +08，旧 artifact 已被 §21.16.9 覆盖）**：旧候选曾收口到 `general-r2`：stage/raw/final 身份分别为 `78b1daa6…9ac1be`/`f1e99c9c…c62a79`/`3815a0a0…90f27`，`VERIFY_SECURITY_PASS`、镜像 rootfs 套件 `IMAGE_ROOTFS_RUN_ALL_PASS`、交叉验证 `184 PASS / 0 FAIL / 0 WARN`、总核对 `FINAL_VERIFICATION_PASS`；最终 xz 1,622,626,744 B。`samba-ad-dc` 只在能力型 profile 关闭，`CAPABILITY_ENABLED=0` 仍保持旧 headless 清单。**不标 VERIFIED**：artifact 构建时 dirty=37，收口期间工作树 dirty=40+（并行会话新增 deploy-contracts/QUALITY_GATES/test_quality_ci；本批新增收口文档；artifact HEAD `9cef2bb3`，2026-12-12 17:06 current HEAD `3a4519b7`/dirty=38）；未烧录/未启动/HIL 未跑；板子离线；QEMU host-only 测试内核已启动真实 rootfs（`QEMU_BOOT_PASS`）并通过 guest 运行时套件（`QEMU_GUEST_SUITE_PASS`）；IPv6 内核复跑后 `claw-gateway` 已到 `Started`。但 `nmbd`/`smbd` 在 systemd 下仍未激活（Samba `Type=notify`/`/run/samba` 缺陷），源修复只在工作树、当前 artifact 早于修复，且 QEMU 仍非板端/厂商内核，不证明 HIL。故本轮状态是 `BLOCKED/未烧录`，不是“已完成实机验证”。2026-12-12 21:10 复核 current HEAD `9c15e118`/dirty=38；源修复 stage 重建 `BUILD_RC=0`/`VERIFY_RC=0`，artifact 不变。
+
+**边界**：本节所有板端结果来自既有 SD 的 22d01d5 运行环境；隔离实例用临时 data root/socket/端口，不能代表 live 8080 或 r2 镜像首启。HTTP 矩阵的 413/429/409 是隔离实例上的真实二进制行为，不是 mock；idempotency conflict 与 waiting_confirmation 成功路径仍未在 diagnostic profile 覆盖。r2 镜像仍未烧录/未启动；NPU/YOLO 业务运行、真实电机/HIL、真实 LLM provider、8/24 h soak 仍不在本轮范围。通用能力型候选只完成静态准备，见 §21.16.8。
+
+**证据汇总**：`board-hotspot-recovery.log`、`board-iso-runtime-test.log`、`board-isolated-install.log`、`board-corrupt-db-run.log`、`board-corrupt-db-run-nobackup.log`、`board-audit-readonly.log`、`board-diskfull.log`、`board-http-matrix.log`、`board-runtime-recovery.log`、`board-health-8probe.log`、`board-health-probe-install.log`；当前通用能力型静态候选见 `round-20261212-general-r2/capability-security.log`、`general-verify.log`、`capability-stage-manifest.json`、`apply-image.log`、`provision.env`、`deploy-verify.log`、`fsq-camera-20261212-general-r2.img.sha256`、`final-general-r2.manifest.json`、`final-general-r2.img.xz.sha256`、`cross-validation-general-r2.md`、`image-rootfs/run-all.log`、`final-verification.log`；更早的 `round-20261212-capability/`（仅 NPU/音频）保留为历史。
+
+## 21.16.9 general-r2 source-fixed artifact（2026-12-12）
+
+- 目标：把 Samba systemd 激活修复（Type=simple + RuntimeDirectory=samba drop-in）真正烘焙进 general capability raw，并把同一 raw 打包为 final xz；不改变 cap0 回归。
+- stage：candidate-20261212-general-r2-samba-src-test；git_head=9c15e1183a8f220fb2e4a22416d3a0d6c4778861，dirty=38，capability_enabled=1，deb sha256=b7baf33acf264f8c9713b68cafafd087f5dc89eb38a3a276ab7b172f6488fc65。
+- raw：fsq-camera-20261212-general-r2.img，8,074,662,912 B，sha256=f2ca151917a6bf14e539be0c46f565fcf5dc095b79c054d481cd1d68c7b0a989。
+- final xz：D:/Radxa/final/fsq-test-1gb-camera-20261212-general-r2.img.xz，1,625,129,784 B，sha256=37dcbb1f83656033a698322090553058c9bf39536302727c2eb45684b9fbeb4c；manifest 同目录。
+- 验证：stage BUILD_RC=0/VERIFY_RC=0；apply APPLY_RC=0；verify-security VERIFY_SECURITY_PASS + SAMBA_ACTIVATION_SMBD_SERVICE=dropin + SAMBA_ACTIVATION_NMBD_SERVICE=dropin；image rootfs suite IMAGE_ROOTFS_RUN_ALL_PASS；QEMU fullboot 判定 PASS（BOOT_MARKER=1/PANIC_MARKER=0）；QEMU Samba state probe Type=simple/ActiveState=active/SubState=running，nmbd/smbd main PID 均存在；fsck FSCK_RC=0；xz -t/check-image XZ_T_RC=0/CHECK_IMAGE_RC=0；final audit 30 PASS / 0 FAIL；cross validation 见 samba-fixed-artifact/cross-validation-general-r2-fixed.md。
+- 证据：.sisyphus/evidence/deploy-22d01d5-20261211/round-20261212-general-r2/samba-fixed-artifact/。
+- 边界：这是 host-only QEMU/rootfs 证据，不是板端/厂商内核/U-Boot/HIL；板子 192.168.137.181 已于 2026-12-13 上电、SSH 可达，并在旧 22d01d5 上原地安装 fixed stage `.deb` 后重启（见 §21.16.11），但这不是 fresh fixed-image 首启；final xz 仍未烧录、未首启，整体仍 BLOCKED/未烧录，不能标 VERIFIED。旧 general-r2 artifact（9cef2bb3/dirty37，旧 final sha256 3815a0a0...）已被本次 in-place 覆盖，仅作历史。
+
+## 21.16.10 2026-12-13 板端上电与旧镜像只读基线
+
+- 板端：192.168.137.181 密码认证 SSH 可达；运行旧 22d01d5 镜像（`/opt/fsq-claw/FILE-COUNT.txt`=30），不是 fixed general-r2 首启。
+- 只读检查：`preflight-board.sh` PASS（4 通用 + 4 板卡检查点）；health 当时误用 `--data-root /var/lib/claw-agent`（该板实际 claw-host WorkingDirectory=`/var/lib/claw-agent-v5`，runtime 根 `.../v5/runtime`），得到 `binary_alive`/`gateway_tcp`/`agent_socket_observe`/`runtime_recovery`/`disk_free` 5 PASS、`storage_ledger`/`wal_db_sizes` UNAVAILABLE、`log_tail` THRESHOLD；这三项不是有效运行时结论，升级后用正确根为 8/8 PASS（§21.16.11）。
+- 硬件基线：camera `/dev/video0` 直接 V4L2 640x480 NV12 5 帧 PASS（`CAMERA_BYTES=2304000`）；NPU `RKNPU driver v0.9.8`、`rknpu2.service` active；CUPS `cupsd -t` OK；Samba `testparm` standalone OK，且用 `systemd-run` 瞬态验证 `Type=simple` + `RuntimeDirectory=samba`：smbd/nmbd `ActiveState=active`、smbd TCP 445 开放；CUPS 瞬态 `Type=simple`/active、TCP 631 开放；均验证后停止并清理；音频仅 HDMI card，PipeWire 用户单元旧镜像 disabled。
+- 证据：`round-20261212-general-r2/board-online-20261213/`（README + baseline + camera + hardware + Samba/CUPS 瞬态 + ssh probe，共 8 个文件）。
+- 结论：这是旧镜像只读基线，不替代 fixed artifact 首启/HIL；该阶段板端未改 `/etc`、未装包、未重启。后续已单独执行 fixed stage 包原地升级，见 §21.16.11；fixed 首启仍需刷 `D:/Radxa/final/fsq-test-1gb-camera-20261212-general-r2.img.xz`。
+
+## 21.16.11 2026-12-13 板端 fixed stage 包原地升级与 HIL
+
+- 前置：板子已上电，但仍是旧 22d01d5（FILE-COUNT=30，无 Samba drop-in）；Windows 无读卡器，final xz 不能刷写。
+- 备份：/root/backups/opt-fsq-claw-20261212T170744Z.tgz（sha256 00f7ed56...）、systemd-20261212T170744Z.tgz（85df7329...）、boot-overlays-20261212T170744Z.tgz（58ac1344...）、samba-cups-etc-20261212T170744Z.tgz（8cab6c86...）。
+- 安装：scp fixed stage fsq-test-image_0.1.0_arm64.deb（sha256 b7baf33a...）→ dpkg -i（CAPABILITY_ENABLED=1，DEBIAN_FRONTEND=noninteractive），DPKG_RC=0；板端 `/opt/fsq-claw/bin/claw` sha256 `57bd1c6c...`、`claw-gateway` `e1da95c1...`、`robotd` `cac6a8e2...` 与 stage `pkgroot/opt/fsq-claw` 完全一致，证明安装的是 fixed payload 而非仅配置包；随后从 /boot/extlinux/extlinux.conf 的 fdtoverlays 行移除旧 rk3568-npu-test.dtbo，保留 camera + rk3568-npu.dtbo。
+- 重启：systemctl reboot；SSH 约 1 分钟内恢复，新 boot_id 1da72d4b-7028-4c53-ba3f-aebfc7572bb5。
+- 服务：smbd/nmbd/cups/cups.socket/cups.path/fwupd-refresh.timer/rknpu2 全部 enabled+active；smbd/nmbd Type=simple；445/139 TCP 与 137/138 UDP 监听；CUPS 631 HTTP 200；systemctl --failed 空。
+- 健康：--data-root /var/lib/claw-agent-v5/runtime（实际 claw-host WorkingDirectory=/var/lib/claw-agent-v5，runtime 根为 .../runtime）→ 8/8 PASS，HEALTH_RC=0（storage_ledger/wal_db_sizes/log_tail 均 PASS）。
+- 硬件：camera 640x480 NV12 5 帧 PASS（CAMERA_BYTES=2304000）；PipeWire/WirePlumber 用户单元 active、pipewire-pulse.socket listening；初始无 sink/source（仅 HDMI card），手动 `wpctl set-profile 38 1` 可生成 HDMI/Display Stereo sink，但该选择为会话级、未持久化，实际可听播放未验证；Wi-Fi wlan0 connected radxa-test；BT bluetooth.service active+enabled 但 hci0 DOWN/全零地址；fwupd-refresh.timer active，fwupdmgr 无固件更新硬件；NPU driver v0.9.8、rknpu2 active，无 /dev/rknpu*，未跑推理。
+- 证据：round-20261212-general-r2/board-fixed-install-20261213/（README + backup/install/pre-install/pre-reboot/post-reboot/post-hil/health/samba-cups/hardware/smb-windows/service-restart/payload-identity，共 13 个文件）。
+- 边界：这是旧镜像上的 in-place package upgrade，不是 fresh fixed-image first boot；旧 v5 数据根/drop-in 仍在，不能作为 fixed artifact 首启或 FLASH/HIL 完成证据；final xz 仍未烧录，整体仍 BLOCKED/未烧录，不能标 VERIFIED。
+
+## 21.16.12 2026-12-13 板端服务补测：Samba 认证共享、音频持久化、BT hci0
+
+- 前提：仍为旧 22d01d5 上原地安装 fixed stage .deb 的板端状态；未刷 final xz、未重建镜像。本轮只做板端服务探针和可逆配置，不替代 fresh fixed-image first boot。
+- Samba 认证共享：先备份 /var/lib/samba -> /root/backups/samba-state-20261212T180630Z.tgz；`smbpasswd -a -s radxa` -> Added user radxa，`pdbedit -L` -> `radxa:1000:`。原始 `[homes]` 为 `read only = yes`（Debian 默认），认证 LIST 成功但 WRITE 被拒；备份 /etc/samba/smb.conf 到 /root/backups/smb.conf.pre-write-test-20261212T180840Z，将第 175 行改为 `read only = no`，`testparm -s --section-name=homes` 显示 `read only = No` / `valid users = %S`；`systemctl reload smbd` 对已有 Windows SMB 会话不足，`systemctl restart smbd` 后 Windows `net use \\192.168.137.181\radxa radxa /user:radxa` -> NET_USE_RC=0，写 `fsq-smb-test.txt` -> WRITE_RC=0，读回 FSQ_SMB_WRITE_OK；板端文件 `-rwx------ radxa:radxa` 18 B 并已清理。两次重启后 `[homes] read only=No`、pdbedit radxa、445/139/137/138 仍正常，第一次重启后的 WRITE/READ PASS（FSQ_SMB_POSTREBOOT_OK），第二次重启后的 WRITE/READ 也 PASS（FSQ_SMB_POSTREBOOT2_OK，`samba-post-reboot2.log`）。
+- 音频：PipeWire 0.3.65 / WirePlumber 0.4.13；初始无 sink。`wpctl set-profile` 仅会话级；`pw-cli set-param <device-id> Profile '{ index: 1, save: true }'` 会写入 `~/.local/state/wireplumber/default-profile`（`alsa_card.platform-hdmi-sound=HDMI`），但仅靠 WirePlumber 恢复会被 `policy-device-profile.lua` 以 `available=no` 拒绝。板端增加 `/home/radxa/.local/bin/fsq-hdmi-profile.sh`（最长 30 s 等待 ALSA card，重试 `pw-cli set-param ... save:true` 并设默认 sink）和 `/home/radxa/.config/systemd/user/fsq-hdmi-profile.service`（`PartOf=pipewire.service wireplumber.service`，enabled），并 `loginctl enable-linger radxa`。第一次服务重启 boot_id `303bb08d-a9b5-4135-8e67-17dc7c3a2050` 时首版脚本早于 ALSA device，sink 未出现；加入重试后第二次重启 boot_id `fd941d35-0960-4b9d-8ec7-7fa8390220da` 上 `fsq-hdmi-profile.service` active 且 `Built-in Audio HDMI/Display Stereo` sink 存在。`speaker-test -D default` 能打开 PipeWire ALSA 播放流（status 显示 `PipeWire ALSA [speaker-test]`），但 `pw-cat` 默认/target 均报 `no node available`；实际可听播放未验证（无 HDMI speaker/monitor）。
+- 蓝牙：初始 `bt_default: Soft blocked: yes`、hci0 DOWN/00:00...；`rfkill unblock bluetooth` 后第一次 `hciconfig hci0 up` 超时、第二次成功（AIC8820，BD 7C:E7:12:05:F7:85，UP RUNNING）。此时 `btmgmt info` 仍 `Index list with 0 items`、bluetoothctl `No default controller available`；根因是 stale `rsetup-hciattach@ttyS1.service`，`systemctl restart rsetup-hciattach@ttyS1.service` 后 mgmt `Index list with 1 item`，`bluetoothctl show` 识别 controller；8 s `bluetoothctl scan on` 发现多个 midea / P20PS-C03F 设备，scan PASS。板端新增并 enable `/usr/local/sbin/fsq-bt-init.sh` + `/etc/systemd/system/fsq-bt-init.service`（unblock rfkill、restart hciattach/bluetooth、重试 hciconfig up）；第二次重启后该服务 active，btmgmt 1 controller，bluetoothctl Powered: yes。pairing/连接未测（未选目标设备）。
+- 重启与服务：两次 systemctl reboot 均约 1 分钟内 SSH 恢复；第二次 boot_id `fd941d35-0960-4b9d-8ec7-7fa8390220da`，`systemctl is-system-running=running`、`systemctl --failed` 0 units，smbd/nmbd/cups/bluetooth/fsq-bt-init active，445/139/TCP 与 137/138/UDP、631/HTTP 监听；第二次重启后 health 8/8 PASS（`--data-root /var/lib/claw-agent-v5/runtime`，`CLAW_PROBE_BIN=/opt/fsq-claw/bin/claw`），HEALTH_RC=0；配置备份 `/root/backups/fsq-board-service-test-20261212T182023Z.tgz` sha256 `807c82e5...`。
+- 证据：round-20261212-general-r2/board-service-probes-20261213/（README + 认证/写测试/音频服务/蓝牙/两次重启日志，共 29 个文件；首次 fixed-install 13 文件仍独立）。
+- 边界：以上是旧镜像 in-place 板端补测，不是 fresh fixed-image first boot；音频可听输出、BT pairing、final xz FLASH 均 NOT_RUN；板端 Samba/音频/BT 配置属于可逆测试改动，固定镜像尚未把这三个补丁纳入构建。

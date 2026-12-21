@@ -1,0 +1,8 @@
+#!/bin/sh
+# Address changes require a fresh listener; unrelated events do no work.
+case "$2" in
+  up|dhcp4-change|dhcp6-change|reapply)
+    /usr/local/sbin/fsq-lan-gateway-setup --refresh || true
+    ;;
+esac
+exit 0

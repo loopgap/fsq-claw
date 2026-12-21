@@ -66,15 +66,19 @@ for dir in /var/lib/claw-agent /var/lib/claw-agent/memory \
     runuser -u claw -- test -w "$dir" ||
         fail "claw cannot write state directory: $dir"
 done
-for script in test_fake_socket.py test_api47_seeded.py real-board-network.sh \
-              test_onnx_models.py; do
-    [ -r "/opt/fsq-claw/tests/$script" ] || fail "missing board test: $script"
-done
+if [ -d /opt/fsq-claw/tests ]; then
+    for script in test_fake_socket.py test_api47_seeded.py real-board-network.sh \
+                  test_onnx_models.py; do
+        [ -r "/opt/fsq-claw/tests/$script" ] || fail "missing board test: $script"
+    done
+    [ -r /opt/fsq-claw/tests/fixtures/pickup_windows.json ] ||
+        fail "missing pickup fixture"
+else
+    note "tests not baked (lean image); injected over SSH"
+fi
 for model in pickup_detector.onnx pet_detect.onnx; do
     [ -r "/opt/fsq-claw/models/$model" ] || fail "missing ONNX model: $model"
 done
-[ -r /opt/fsq-claw/tests/fixtures/pickup_windows.json ] ||
-    fail "missing pickup fixture"
 python3 -B -c 'import onnxruntime as ort; assert tuple(map(int, ort.__version__.split(".")[:2])) >= (1, 23)' ||
     fail "onnxruntime missing or below 1.23"
 python3 -B -c 'import numpy, json, onnxruntime as ort' ||

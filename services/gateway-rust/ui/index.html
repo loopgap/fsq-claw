@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>Microduck 控制台</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">跳到操作区</a>
+    <header class="topbar">
+      <div class="identity">
+        <span class="eyebrow">RADXA / RESEARCH CONSOLE</span>
+        <h1>Microduck 控制台</h1>
+      </div>
+      <div class="mode-block">
+        <span class="field-label">设备模式</span>
+        <strong id="device-mode" class="badge" data-tone="muted">UNAVAILABLE</strong>
+        <span class="hint">尚无可信的实时设备状态</span>
+      </div>
+      <div class="stop-block">
+        <button id="hardware-stop" class="stop-button" type="button" disabled aria-describedby="stop-reason">硬件 STOP · Unavailable</button>
+        <span id="stop-reason" class="hint">未接入已验证的硬件停止接口</span>
+      </div>
+    </header>
+
+    <main id="main" tabindex="-1">
+      <section class="statusbar" aria-label="宿主连接状态">
+        <div><span class="field-label">Gateway / Host</span><strong id="host-status" data-tone="muted">连接中</strong></div>
+        <div><span class="field-label">配置快照新鲜度</span><strong id="freshness">尚未读取</strong></div>
+        <div><span class="field-label">在线请求</span><strong id="online-status">Unknown</strong></div>
+        <button id="refresh-state" class="secondary" type="button">刷新状态</button>
+      </section>
+      <p id="connection-message" class="notice" role="status" aria-live="polite">正在读取宿主配置与请求准入状态。</p>
+
+      <div class="console-grid">
+        <section class="panel observation" aria-labelledby="observation-title">
+          <div class="panel-heading"><h2 id="observation-title">机器人观测</h2><span class="badge" data-tone="muted">Unavailable</span></div>
+          <div class="camera-empty" role="img" aria-label="机器人主相机不可用，没有实时视频">
+            <svg aria-hidden="true" viewBox="0 0 48 48" width="48" height="48"><rect x="6" y="14" width="25" height="21" rx="3"/><path d="m31 21 11-6v20l-11-6M9 8l30 33"/></svg>
+            <strong>主相机 · Unavailable</strong>
+            <span>当前 Gateway 未提供实时视频接口</span>
+          </div>
+          <dl class="capability-list">
+            <div><dt>硬件反馈</dt><dd><strong>Unavailable</strong><span>配置清单不代表设备在线或物理动作完成。</span></dd></div>
+            <div><dt>机器人音频</dt><dd><strong>Unavailable</strong><span>当前没有麦克风、ASR 或向 GPT 传递音频的链路。</span></dd></div>
+          </dl>
+          <p class="hint">此页面展示运行时回执。判断物理状态需要独立的实时观测证据。</p>
+        </section>
+
+        <section class="panel request-panel" aria-labelledby="request-title">
+          <div class="panel-heading"><h2 id="request-title">提交请求</h2><span class="hint">共享 RuntimeFacade</span></div>
+          <form id="request-form">
+            <label for="user-message">给 Agent 的请求</label>
+            <textarea id="user-message" name="message" rows="4" maxlength="12000" placeholder="描述要验证的任务；请求继续受宿主策略与确认约束。" disabled aria-describedby="request-hint"></textarea>
+            <p id="request-hint" class="hint">等待宿主报告在线请求准入状态。</p>
+            <div class="attachment-row">
+              <label class="file-label secondary" for="operator-image">附加操作员图像</label>
+              <input id="operator-image" type="file" accept="image/jpeg,image/png,image/webp" disabled aria-describedby="image-hint">
+              <button id="remove-image" class="text-button" type="button" hidden>移除图像</button>
+            </div>
+            <p id="image-hint" class="hint">仅附加本机图片；它不是机器人相机画面。图片在浏览器中压缩，整份请求须小于 240 KiB。</p>
+            <figure id="operator-preview" class="image-preview" hidden><img id="preview-image" alt="操作员附加图像预览"><figcaption id="preview-caption"></figcaption></figure>
+            <div class="request-actions">
+              <button id="submit-request" class="primary" type="submit" disabled>提交 Agent 请求</button>
+              <button id="inspect-health" class="secondary" type="button" disabled>只读健康巡检</button>
+            </div>
+          </form>
+          <p id="request-message" class="notice compact" role="status" aria-live="polite">尚未提交请求。</p>
+          <button id="resolve-request" class="secondary" type="button" hidden>使用原 request_id 解析提交结果</button>
+        </section>
+
+        <section class="panel receipt-panel" aria-labelledby="receipt-title">
+          <div class="panel-heading"><h2 id="receipt-title">运行回执</h2><strong id="run-state" class="badge" data-tone="muted" role="status" aria-live="polite">尚无运行</strong></div>
+          <form id="lookup-form" class="lookup-form"><label for="lookup-run">恢复已有 run_id</label><div><input id="lookup-run" type="text" maxlength="96" autocomplete="off" spellcheck="false" placeholder="输入 run_id"><button id="lookup-button" class="secondary" type="submit">查询</button></div></form>
+          <dl class="run-identity">
+            <div><dt>run_id</dt><dd id="run-id">—</dd></div>
+            <div><dt>request_id</dt><dd id="request-id">—</dd></div>
+            <div><dt>已提交请求</dt><dd id="run-request">—</dd></div>
+            <div><dt>事件序号 / 连接</dt><dd><span id="run-sequence">—</span> / <span id="stream-status">未订阅</span></dd></div>
+          </dl>
+          <p id="run-message" class="hint">Accepted 只表示已受理；运行完成也不证明机器人已完成物理动作。</p>
+          <div id="pending-confirmation" class="confirmation" hidden>
+            <h3>等待原运行确认</h3><pre id="pending-action"></pre>
+            <div class="button-row"><button id="approve-action" class="primary" type="button">批准所显示动作</button><button id="reject-action" class="secondary" type="button">拒绝动作</button></div>
+          </div>
+          <div class="button-row"><button id="refresh-run" class="secondary" type="button" disabled>刷新原运行</button><button id="cancel-run" class="danger-outline" type="button" disabled>取消 Agent 运行</button><button id="ack-run" class="secondary" type="button" hidden>确认收到结果 ACK</button></div>
+          <p class="hint">取消 Agent 运行不是物理急停。</p>
+          <details id="timeline-details" open>
+            <summary>运行事件</summary>
+            <p id="timeline-status" class="hint" role="status" aria-live="polite">等待运行事件。</p>
+            <p class="hint">按宿主事件序号排列，最多保留 100 条；不包含 token 流。事件没有时间戳，因此不显示时间或耗时。</p>
+            <ol id="event-timeline" class="event-timeline" aria-label="本页接收的运行事件" aria-describedby="timeline-status"></ol>
+          </details>
+          <details id="diagnostics-details">
+            <summary>原 run 诊断 · 只读</summary>
+            <button id="refresh-diagnostics" class="secondary" type="button" disabled>刷新只读诊断</button>
+            <p id="diagnostics-status" class="notice compact" role="status" aria-live="polite">尚无运行，诊断为 Unavailable。</p>
+            <dl id="diagnostics-summary" class="diagnostics-summary" aria-label="原 run 诊断字段" aria-busy="false"></dl>
+            <p class="hint">这是手动读取的宿主投影；预算、graph writes 与 actions 不代表机器人实时状态。缺失字段显示 Unavailable。</p>
+            <details><summary>返回数据（有长度上限）</summary><pre id="diagnostics-output" class="run-output">Unavailable</pre></details>
+          </details>
+          <details id="output-details" open><summary>宿主输出</summary><pre id="run-output" class="run-output">等待运行回执。</pre></details>
+        </section>
+      </div>
+      <footer><span id="transport-status">正在检查同源连接</span><span>无外部资源 · 不保存凭据 · 不自动重试动作</span></footer>
+    </main>
+    <noscript><p class="notice">此操作台需要 JavaScript 才能读取真实宿主状态；当前所有控制均不可用。</p></noscript>
+  </body>
+</html>

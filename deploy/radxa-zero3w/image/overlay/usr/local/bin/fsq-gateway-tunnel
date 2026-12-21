@@ -1,0 +1,21 @@
+#!/bin/sh
+# Run on the board: discover the actual local port before forwarding it.
+set -eu
+state=${FSQ_GATEWAY_LISTEN_STATE:-/run/claw-agent/gateway-listen}
+[ "$(id -u)" -eq 0 ] || { echo "run with sudo -n" >&2; exit 2; }
+addr=$(cat "$state")
+case $addr in
+  127.0.0.1:*|'[::1]':*) ;;
+  *) echo "refusing non-loopback gateway address" >&2; exit 2 ;;
+esac
+port=${addr##*:}
+case $port in
+  ''|*[!0-9]*) echo "invalid gateway address" >&2; exit 2 ;;
+esac
+[ "$port" -gt 0 ] && [ "$port" -le 65535 ] || { echo "invalid gateway port" >&2; exit 2; }
+local_port=${LOCAL_PORT:-49271}
+case $local_port in
+  ''|*[!0-9]*) echo "invalid local port" >&2; exit 2 ;;
+esac
+[ "$local_port" -gt 0 ] && [ "$local_port" -le 65535 ] || { echo "invalid local port" >&2; exit 2; }
+exec socat "TCP-LISTEN:${local_port},bind=127.0.0.1,reuseaddr,fork" "TCP:$addr"

@@ -3,7 +3,7 @@
 # stage-payload.sh —— 把"要部署到板上的全部产物"归拢进 deploy/radxa-zero3w/payload/
 #
 # 做四件事，任一步失败即停（fail-closed）：
-#   1. 旧产物整体移到 payload/previous-<时间戳>/（**不删除**，可回滚）
+#   1. 旧 bundle/board/index 复制到 payload/previous-<时间戳>/ 并校验后才提交
 #   2. 调通用打包器 scripts/deploy/deploy-bundle.sh 产出 payload/bundle/
 #      （内含 ELF 身份、RUNPATH 布局、启动检查；不通过就不产出）
 #   3. 把板端脚本与单元复制到 payload/board/（board.env、preflight-board.sh、
@@ -47,7 +47,13 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-fail() { printf 'FAIL %s\n' "$1" >&2; exit 1; }
+fail() {
+    printf 'FAIL %s\n' "$1" >&2
+    if [ -n "${previous:-}" ] && [ "${preserve_previous:-0}" -eq 1 ]; then
+        printf '恢复用的完整旧 payload: %s\n' "$previous" >&2
+    fi
+    exit 1
+}
 
 [ -n "$bin_dir" ] || { usage; exit 64; }
 [ -d "$bin_dir" ] || fail "bin 目录不存在: $bin_dir"
@@ -55,48 +61,96 @@ fail() { printf 'FAIL %s\n' "$1" >&2; exit 1; }
 [ -f "$bin_dir/claw-gateway" ] || fail "bin 目录缺少 claw-gateway: $bin_dir"
 [ -f "$deploy_bundle" ] || fail "找不到通用打包器: $deploy_bundle"
 
-# ---- 1. 归档旧产物（不删除，可回滚）------------------------------------------
-previous=
-if [ -d "$bundle_out" ] || [ -d "$board_copy" ]; then
-    previous="$payload/previous-$(date +%Y%m%d-%H%M%S)"
-    mkdir -p "$previous" || fail "无法创建归档目录: $previous"
-    if [ -d "$bundle_out" ]; then mv "$bundle_out" "$previous/bundle" || fail "归档旧 bundle 失败"; fi
-    if [ -d "$board_copy" ]; then mv "$board_copy" "$previous/board" || fail "归档旧 board 失败"; fi
-    printf '已归档旧产物 → %s\n' "$previous"
+[ ! -L "$payload" ] || fail "payload 必须是普通目录: $payload"
+[ -d "$payload" ] || fail "payload 目录不存在: $payload"
+old_payload=0
+for artifact in "$bundle_out" "$board_copy" "$payload/SHA256-INDEX.txt"; do
+    if [ -e "$artifact" ] || [ -L "$artifact" ]; then old_payload=1; fi
+done
+if [ "$old_payload" -eq 1 ]; then
+    [ -d "$bundle_out" ] && [ ! -L "$bundle_out" ] || fail "现有 payload/bundle 不完整或不是普通目录；先从 previous 恢复"
+    [ -d "$board_copy" ] && [ ! -L "$board_copy" ] || fail "现有 payload/board 不完整或不是普通目录；先从 previous 恢复"
+    [ -f "$payload/SHA256-INDEX.txt" ] && [ ! -L "$payload/SHA256-INDEX.txt" ] || fail "现有 payload 缺少普通 SHA256-INDEX.txt；先从 previous 恢复"
+    ( cd "$payload" && sha256sum --check --strict SHA256-INDEX.txt >/dev/null 2>&1 ) \
+        || fail "现有 payload 索引不匹配；拒绝覆盖，先从 previous 恢复"
 fi
-rm -f "$payload/SHA256-INDEX.txt"
 
-# ---- 2. 通用打包（fail-closed）-----------------------------------------------
+# ---- 1. 新建临时 staging；提交前不改动旧产物 -------------------------------
+previous=
+# A partial archive is removed on handled failure; a verified copy is kept
+# before the active marker is invalidated.
+previous_created=0
+preserve_previous=0
+workdir=$(mktemp -d "$payload/.stage.XXXXXX") || fail "无法创建临时 staging 目录"
+cleanup() {
+    [ -n "${workdir:-}" ] && rm -rf -- "$workdir"
+    if [ -n "${previous:-}" ] && [ "$previous_created" -eq 1 ] && [ "$preserve_previous" -eq 0 ]; then
+        rm -rf -- "$previous"
+    fi
+}
+trap cleanup EXIT
+bundle_stage="$workdir/bundle"
+board_stage="$workdir/board"
+
+# ---- 2. 通用打包（fail-closed，先写到临时目录）-------------------------------
 printf '== 打包 bundle ==\n'
-bundle_args=(--bin-dir "$bin_dir" --out "$bundle_out" --repo-root "$repo_root")
+bundle_args=(--bin-dir "$bin_dir" --out "$bundle_stage" --repo-root "$repo_root")
 for d in "${lib_srcs[@]+"${lib_srcs[@]}"}"; do bundle_args+=(--lib-src "$d"); done
 [ -n "$robotd" ] && bundle_args+=(--robotd "$robotd")
 [ -n "$sysroot" ] && bundle_args+=(--sysroot "$sysroot")
 [ -n "$qemu" ] && bundle_args+=(--qemu "$qemu")
 if ! bash "$deploy_bundle" "${bundle_args[@]}"; then
-    printf 'FAIL 打包未通过，未产出新的 payload/bundle\n' >&2
-    [ -n "$previous" ] && printf '     旧产物仍完整保留在 %s\n' "$previous" >&2
+    printf 'FAIL 打包未通过，旧 payload/bundle 未被替换\n' >&2
     exit 1
 fi
 
-# ---- 3. 板端脚本与单元归拢 -----------------------------------------------------
+# ---- 3. 板端脚本与单元归拢（先写到临时目录）----------------------------------
 printf '== 归拢板端脚本 board ==\n'
-mkdir -p "$board_copy" || fail "无法创建 $board_copy"
+mkdir -p "$board_stage" || fail "无法创建临时 board staging"
 for item in board.env preflight-board.sh install-board.sh systemd README.md; do
     [ -e "$board_dir/$item" ] || fail "板卡目录缺少 $item"
-    cp -R "$board_dir/$item" "$board_copy/" || fail "复制 $item 失败"
+    cp -R "$board_dir/$item" "$board_stage/" || fail "复制 $item 失败"
 done
 # 板上要自足：通用 preflight 与健康探测随 board/ 一起走（board/ 内自成一体，不依赖仓库）
 for item in preflight.sh health-probe.sh; do
     src="$repo_root/scripts/deploy/$item"
     [ -f "$src" ] || fail "通用层缺少 $item: $src"
-    cp "$src" "$board_copy/" || fail "复制 $item 失败"
+    cp "$src" "$board_stage/" || fail "复制 $item 失败"
 done
-chmod +x "$board_copy"/*.sh 2>/dev/null || true
+chmod +x "$board_stage"/*.sh 2>/dev/null || true
 
-# ---- 4. 整体校验清单 -----------------------------------------------------------
-( cd "$payload" && find bundle board -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum ) \
-    > "$payload/SHA256-INDEX.txt" || fail "生成 SHA256-INDEX.txt 失败"
+# ---- 3b. 暂存清单也先写到临时目录；全部成功后才归档旧产物并替换 ---------------
+( cd "$workdir" && find bundle board -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum ) \
+    > "$workdir/SHA256-INDEX.txt" || fail "生成临时 SHA256-INDEX.txt 失败"
+( cd "$workdir" && sha256sum --check --strict SHA256-INDEX.txt >/dev/null 2>&1 ) \
+    || fail "暂存 payload 索引自校验失败"
+sync || fail "暂存 payload 未能同步到存储"
+
+if [ "$old_payload" -eq 1 ]; then
+    previous="$payload/previous-$(date +%Y%m%d-%H%M%S)-$$"
+    mkdir "$previous" || fail "无法创建回滚目录: $previous"
+    previous_created=1
+    cp -a "$bundle_out" "$board_copy" "$previous/" || fail "复制旧 payload 到回滚目录失败"
+    cp "$payload/SHA256-INDEX.txt" "$previous/SHA256-INDEX.txt" || fail "复制旧 payload 索引失败"
+    ( cd "$previous" && sha256sum --check --strict SHA256-INDEX.txt >/dev/null 2>&1 ) \
+        || fail "旧 payload 回滚副本校验失败"
+    sync || fail "旧 payload 回滚副本未能同步到存储"
+    preserve_previous=1
+    printf '已校验并保留旧 payload → %s\n' "$previous"
+    rm -f "$payload/SHA256-INDEX.txt" || fail "无法失效旧 payload 索引"
+    sync || fail "无法同步旧 payload 索引失效状态"
+    rm -rf -- "$bundle_out" "$board_copy" || fail "无法移除已备份的旧 payload"
+fi
+mv "$bundle_stage" "$bundle_out" || fail "替换 bundle 失败"
+mv "$board_stage" "$board_copy" || fail "替换 board 失败"
+sync || fail "新 payload 数据未能同步到存储"
+mv "$workdir/SHA256-INDEX.txt" "$payload/SHA256-INDEX.txt" || fail "写入 SHA256-INDEX.txt 失败"
+( cd "$payload" && sha256sum --check --strict SHA256-INDEX.txt >/dev/null 2>&1 ) \
+    || fail "发布后的 payload 索引校验失败"
+sync || fail "新 payload 索引未能同步到存储"
+rmdir -- "$workdir" || fail "提交完成但无法清理空 staging 目录: $workdir"
+workdir=
+trap - EXIT
 
 file_count=$(wc -l < "$payload/SHA256-INDEX.txt")
 total_bytes=$(find "$payload/bundle" "$payload/board" -type f -exec cat {} + | wc -c)

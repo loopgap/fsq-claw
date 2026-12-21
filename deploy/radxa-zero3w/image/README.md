@@ -1,8 +1,8 @@
 # Radxa Zero 3W 测试镜像构建层
 
-> 刷写、首启、SSH/串口验收见 [../FLASHING.md](../FLASHING.md)；总览和当前交付物见 [../README.md](../README.md)；跨平台网络见 [../NETWORKING.md](../NETWORKING.md)。
+> 刷写、首启、SSH/串口验收见 [../FLASHING.md](../FLASHING.md)；总览和当前交付物见 [../README.md](../README.md)；跨平台网络见 [../NETWORKING.md](../NETWORKING.md)；能力覆盖与未完成项见 [../tests/CAPABILITY-MATRIX.md](../tests/CAPABILITY-MATRIX.md)。
 
-本目录负责测试镜像的静态配置、包内容和构建入口。目标不是量产安全基线，而是把所有能静态写死的配置烘焙进 img，并让构建失败时明确失败。
+本目录负责测试镜像的静态配置、包内容和构建入口。目标不是量产安全基线，而是把可确定的配置烘焙进 img，让首启网络与密钥在板端生成，并让构建失败时明确失败。
 
 ## 1. 边界
 
@@ -78,7 +78,7 @@ B1 自带 avahi-daemon，但没有 avahi-utils。为避免板端联网下载：
 - postinst enable avahi-daemon 和 avahi-conflict-check；
 - NetworkManager-wait-online.service 被 disable（不 mask），网络不可用不阻塞 Linux 启动。
 
-Avahi 只发布 wlan0（AVAHI_INTERFACES）；不发布 gateway 的 8080，因为该服务仍使用测试 token 且没有对外认证承诺。
+Avahi 只发布 wlan0（AVAHI_INTERFACES）；Gateway 在首启选择一块具有直连 RFC1918 地址的物理接口，使用 `8443` HTTPS。实际地址记录在 `/run/claw-agent/gateway-listen`。`fsq-lan-gateway-setup.service` 在 Gateway 前生成板端证书，NetworkManager dispatcher 在地址变化时重绑；每日 refresh timer 在到期前续期。共享 raw 不包含 TLS 私钥或固定 DHCP 地址。
 
 ## 5. SSH
 
@@ -124,25 +124,31 @@ FakeIo 测试可在板上直接运行：
 
     python3 -B /opt/fsq-claw/tests/test_fake_socket.py /opt/fsq-claw/bin/robotd
 
-CPU ONNX 运行时使用真实的 aarch64 ONNX Runtime 1.32.0，模型测试使用上游 pickup fixture 的 50x63 输入；它不包含摄像头、YOLO duck_detect、RKNN 模型或 mediad。基础镜像已带 rknn runtime/librknnrt/rknn_server；NPU test image 已通过 driver v0.9.8、rknn_server 2.3.0 和 rknnlite 推理（20 次 198.62 ms），但默认 0a0c 镜像未启用 NPU：
+CPU ONNX 运行时使用真实的 aarch64 ONNX Runtime 1.32.0，模型测试使用上游 pickup fixture 的 50x63 输入；它不包含摄像头、YOLO duck_detect、RKNN 模型或 mediad。基础镜像已带 rknn runtime/librknnrt/rknn_server；NPU test image 已通过 driver v0.9.8、rknn_server 2.3.0 和 rknnlite 推理（20 次 198.62 ms）。历史 0a0c 镜像未启用 NPU；2026-12-12 起新构建默认使用能力型 profile（见 [CAPABILITY-PROFILE.md](CAPABILITY-PROFILE.md)），NPU overlay 与 rknpu2.service 会启用，但不内置业务 RKNN/YOLO 模型：
 
     python3 -B /opt/fsq-claw/tests/test_onnx_models.py
 
-## 6.1 Headless 服务裁剪
+## 6.1 能力型镜像与 headless 兼容策略
 
 严格安全集只 mask：
 
     accounts-daemon.service
     drkonqi-coredump-processor@.service
 
-disable-units.txt、unmask-units.txt、disable-services.txt 和 disable-user-services.txt 是 postinst 与 provision_image.py 共用的清单。
+disable-units.txt、unmask-units.txt、disable-services.txt 和 disable-user-services.txt 仍是 postinst 与 provision_image.py 共用的保守基线清单。
 
-- disable-units.txt：只 mask accounts-daemon.service 和 drkonqi-coredump-processor@.service；
-- disable-services.txt：只 disable、不 mask fwupd/fwupd-refresh、smbd/nmbd、cups/cups.socket/cups.path/cups-browsed、dnsmasq、upower、rknpu2；
-- disable-user-services.txt：移除 pipewire/wireplumber/pulse 的用户 wants 链接；新最终镜像本次实机两次启动/SSH 登录后未见这些进程，但旧 rootfs 曾出现约 13 MiB 音频栈，不能把单次观察当成永久保证；
-- 核心 NetworkManager、wpa_supplicant、avahi、ssh、claw-host、claw-gateway、robotd、wifi-country、zramswap、hciattach 保持 enabled；Bluetooth/udisks2/rkaiq 保留。
+`CAPABILITY_ENABLED=1`（当前默认）时，provision_image.py 在保守 disable 之后重新启用非桌面硬件/媒体/通用服务能力：
 
-gdm3/sddm/lightdm、apt-daily 定时器和 NetworkManager-wait-online 只 disable、不 mask。unmask-units.txt 会先修复旧版激进 mask，确保重新安装后不会残留。unit mask 不是删包；资源收益以实机 RSS/available 为准，不能用 unit 数推算。
+- NPU：保持 `rk3568-npu.dtbo` 与 camera overlay 同一 `fdtoverlays` 行，启用 `rknpu2.service`；overlay 自带 128 MiB shared DMA reserved memory；
+- 音频：建立 `pipewire.socket`、`pipewire-pulse.socket`、`pipewire.service`、`wireplumber.service` 的全局 user wants，不依赖图形会话；
+- 保留 NetworkManager/wpa_supplicant、Bluetooth/hciattach、Avahi、SSH、claw-host、claw-gateway、robotd、wifi-country、zramswap、udisks2、rkaiq、串口控制台；
+- 通用能力：重开 Samba 文件共享（`smbd.service`、`nmbd.service`；`samba-ad-dc` 关闭，避免 standalone 与 AD DC 端口竞争）及 fwupd 刷新（`fwupd-refresh.timer`；`fwupd.service` 无 `[Install]`，由 D-Bus 激活）；CUPS 打印服务保持关闭，不创建 `cups.service`、`cups.socket`、`cups.path` 或 `cups-browsed.service` 的启动链接。并为 `smbd`/`nmbd` 写入 `50-activation.conf`（`Type=simple` + `RuntimeDirectory=samba`），因为 Debian Samba 4.17.12 不发送 systemd `READY=1` 且 unit 不创建 `/run/samba`。
+
+`CAPABILITY_ENABLED=0` 时回到旧 headless 行为：`rknpu2.service` 保持 disabled，PipeWire/wireplumber 用户 wants 被移除，Samba/fwupd 也保持 disabled；`samba-ad-dc` 按旧策略保留 base enabled，只有能力型 profile 会显式移除它。`disable-services.txt` 仍包含 `rknpu2`、音频、打印和这些通用服务，目的是让 postinst/provision 的保守基线可审计；能力型 profile 在 disable 之后只显式重开 NPU、音频、Samba 和 fwupd，不启用 CUPS。
+
+只保留 dnsmasq、upower 关闭：dnsmasq 在没有 AP/DHCP 配置时会与 NetworkManager 的 DNS 语义冲突，需先做网络 HIL；upower 对应无电池设备。桌面 GDM/Plasma/SDDM 始终关闭，`default.target=multi-user.target`，没有 `display-manager.service`。
+
+gdm3/sddm/lightdm、apt-daily 定时器和 NetworkManager-wait-online 只 disable、不 mask。unmask-units.txt 会先修复旧版激进 mask，确保重新安装后不会残留。unit mask 不是删包；资源收益以实机 RSS/available 为准，不能用 unit 数推算。能力型边界和未验证项见 [CAPABILITY-PROFILE.md](CAPABILITY-PROFILE.md)。
 
 ## 7. 构建流程
 
@@ -158,9 +164,11 @@ build.sh 只做 staging：
 8. dpkg-deb --root-owner-group 打 arm64 .deb；
 9. 写 manifest.json。
 
-`apply-image.sh` 的 `provision_image.py` 路径和 `rsdk install` 的 postinst 都会启用 `radxa-zero3-radxa-camera-8m.dtbo`（Radxa 8M 219 / IMX219）：把 `.dtbo.disabled` 改名，并在 `/boot/extlinux/extlinux.conf` 的 `fdtdir` 后插入 `fdtoverlays`。这一步只新增 overlay，不启用 NPU，也不改内核。
+`apply-image.sh` 的 `provision_image.py` 路径和 `rsdk install` 的 postinst 都会启用 `radxa-zero3-radxa-camera-8m.dtbo`（Radxa 8M 219 / IMX219）：把 `.dtbo.disabled` 改名，并在 `/boot/extlinux/extlinux.conf` 的 `fdtdir` 后插入 `fdtoverlays`。`CAPABILITY_ENABLED=1` 时还会把 `rk3568-npu.dtbo` 追加到同一行并启用 `rknpu2.service`；`CAPABILITY_ENABLED=0` 时只新增 camera overlay。两者都不改内核。provision 末尾还会重建 `/opt/fsq-claw/FILE-COUNT.txt` 与 `MANIFEST-sha256.txt`（overlay 可能带 bundle 的 7 文件清单），并删除旧 work image 残留的 `tests/__pycache__`，否则会得到“清单条数与实际文件数不一致”的假失败。
 
-已基于 0a0c 生成 `fsq-test-1gb-camera.img.xz`，静态核对 overlay 行、dtbo、工具和 camera-preflight 均存在；**未烧录/未启动**。当前 0a0c 板的摄像头仍是手工 `rsetup enable_overlays` 后验证的。镜像是否需要修、先修哪一层，见 [IMAGE-FIX-PLAN.md](IMAGE-FIX-PLAN.md)：先验证 camera 候选，不要先为 agent 问题重打镜像。
+当前 headless 精简交付基于已验证 r5（2026-12-18）；它烘焙摄像头与 NPU overlay，并重新构建 Gateway、stage 和 `.deb`。静态检查、QEMU guest suite、真实 systemd 和最终镜像哈希通过；实板 HIL 已于 2026-12-20 通过。完整交付事实见 [../R5-HEADLESS-ARTIFACT.md](../R5-HEADLESS-ARTIFACT.md)。以下早期 camera/general-r2 记录仅作历史，不是当前候选。
+
+历史：2026-12-12 通用能力型 fixed 静态候选 fsq-camera-20261212-general-r2.img（8,074,662,912 B，sha256 f2ca151917a6bf14e539be0c46f565fcf5dc095b79c054d481cd1d68c7b0a989）使用同一 camera raw 重新 apply `CAPABILITY_ENABLED=1` stage；宿主 QEMU fullboot 与 Samba state probe 通过，但实板未烧录/未启动，对应 final 已删除。能力边界见 [CAPABILITY-PROFILE.md](CAPABILITY-PROFILE.md) 和 [../R2-FIXED-ARTIFACT.md](../R2-FIXED-ARTIFACT.md)。
 
 它不修改 B1 镜像。写入镜像后再安装运行时/调试工具层：
 
@@ -189,7 +197,26 @@ build.sh 只做 staging：
 
 固定 `image-out/current` 和最终镜像路径，使用 `--force` 覆盖；不要为每次构建保留时间戳副本。未加 `--force` 时脚本仍 fail-closed，避免误覆盖。
 
+默认构建是 lean 测试镜像：`ROBOTD_REQUIRED=1`、`BAKE_TEST_ASSETS=0`，保留 Microduck/robotd、models、ONNX wheel、skills；不携带 tests/board 诊断脚本。测试脚本通过 SSH 从仓库注入；需要复现完整诊断镜像时显式传 `BAKE_TEST_ASSETS=1`。镜像还包含 `fsq-network-watchdog.timer`（30 秒周期；仅在 `disconnected/unavailable/unknown/asleep` 时尝试恢复，`connected/connecting` 不动作；未做真实断网注入，避免验证时丢失 SSH）和 `fsq-camera-snapshot`（IMX219 `exposure=4095,gain=8192` 抓拍）。边界见 [../AGENT-IMAGE-BOUNDARY.md](../AGENT-IMAGE-BOUNDARY.md)。
+
 后续只改配置时，复用 work image；只有候选通过静态检查后才 pack-image.sh。apply-image.sh 会把 before.txt 复制到 config 分区，并解包 avahi-utils、复制 Avahi 配置、enable 单元；它不自动安装工具层，使用它时仍需在之后运行 `sudo image/install-tools.sh --image <work.img>`。
+
+## 7.1 保守 headless 精简
+
+`apply-headless-slim.sh --image <work.img>` 对已应用完整 overlay 的**工作副本**执行保守精简，不修改输入基础镜像。它只处理 `headless-slim-packages.list` 中经过依赖闭包审计的桌面/浏览器包，以及 `/usr/share/locale` 中非中英文目录。`headless-slim-expected.list` 记录 apt 应移除的完整集合，`verify-headless-slim.sh` 逐项验证，禁止用 autoremove 扩大删除范围。
+
+```bash
+cp --reflink=auto <verified-base.img> <work.img>
+image/apply-headless-slim.sh --image <work.img>
+image/verify-headless-slim.sh <work.img>
+image/verify-security.sh --image <work.img> --out <security.log>
+# lean 镜像（不烘焙 tests/robotd）：
+IMAGE_VARIANT=lean image/verify-security.sh --image <work.img> --out <security.log>
+```
+
+保留编译器、内核头文件/DKMS、固件、工具箱、文档、ONNX/GStreamer 系统依赖、相机/NPU、PipeWire/WirePlumber、OpenCV/VTK、CUPS 包和字体；ONNX Python wheel、模型和 fixture 属于测试资产，默认走 SSH 注入。CUPS 仍不启用。删除 Chromium/Firefox 不影响远程浏览器访问 Gateway 前端、SSH/串口或常规命令行调试；仅失去板端本地浏览器、GUI 和 Chromium 自动化/硬件解码测试，必要时可重新安装。共享 Qt/GStreamer/WebKit 运行库只要仍被保留组件依赖，就不因桌面删除而扩大移除。
+
+网站托管不依赖桌面：`claw-gateway` 内嵌 Skydive 静态页；也可运行 `python3 -m http.server <port> --bind <LAN_IP>` 提供纯静态站点。非 loopback 的 Gateway 监听必须配置带访问 IP/主机名 SAN 的 HTTPS 证书，详见 [../SKYDIVE-CONSOLE.md](../SKYDIVE-CONSOLE.md)。
 
 ## 8. 验证
 
@@ -199,7 +226,19 @@ build.sh 只做 staging：
 
 verify.sh 检查：profile 0600、id/uuid/ssid/psk、优先级、重复 SSID、Avahi XML、冲突单元、SSH 策略、firstboot 文本、包内容、shell/Python 语法。它不挂载镜像，也不声称启动或无线成功。
 
+### `verify-security.sh`
+
+`verify-security.sh` 是只读的**原始镜像安全面**检查，需要 root 和 loop 设备；它挂载 p3，不写镜像：
+
+```bash
+sudo image/verify-security.sh --image /path/to/work.img --out /tmp/image-security.log
+```
+
+检查 FILE-COUNT/MANIFEST、claw-host/gateway/robotd enabled、camera overlay、NPU overlay 与 `rknpu2.service` 的一致性（有 NPU overlay 时 service 必须 enabled；无 overlay 时 unit 必须不存在）、capability 镜像的 PipeWire/wireplumber user wants、CUPS 启动链接缺席、Samba/fwupd 启动链接、`default.target=multi-user.target` 且无 display-manager、`30-boot-permit.conf` 的 `memory` 路径、无 TLS PEM、无 RAUC/SWUpdate/OSTree/RPM-OSTree/Mender、`memory/logs/tmp` 为空且 `restart-budget.json` 未生成。输出 `VERIFY_SECURITY_PASS` 才返回 0；`fwupd` 存在但无设备是当前镜像的静态事实，不算失败。该脚本同样**不证明镜像可启动、NPU probe 或音频输出**。
+
 本轮额外校验：`FSQ_RESOURCE_PROFILE` 只允许 `diagnostic`、`full`、`restricted`；`claw-host.service.d/30-boot-permit.conf` 必须存在并指向 `/var/lib/claw-agent/memory`；`rsetup-aic8800-reset@ttyS1.service` 的 status 2 容错和 rsetup 后移除 instance 的 drop-in 必须存在；`rsetup-hciattach@ttyS1.service` 必须独立 enable，不能只依赖 reset 的 Wants（否则第二启动 hci0 不启动）。`build.sh` 对非法值 fail-closed，避免再次把 `minimal` 写进 gateway。
+
+`claw` 必须以 `--features headless` 构建；不带该 feature 的 CLI 没有 `serve`，即使 restart-permit 正常也不能作为 Host。发布前须在目标环境运行 `claw serve --help`，并保留兼容 glibc 的 sysroot。当前实板修复使用 `8a2888d` 快照与 headless feature，含跨启动 wall-clock 预算计算。
 
 ## 9. 运行产物清单
 

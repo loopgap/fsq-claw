@@ -83,14 +83,26 @@ set +a
 : "${AGENT_BASE_URL:?AGENT_BASE_URL is required}"
 : "${AGENT_API_KEY:?AGENT_API_KEY is required}"
 : "${GATEWAY_TOKEN:?GATEWAY_TOKEN is required}"
-: "${GATEWAY_LISTEN:?GATEWAY_LISTEN is required}"
+GATEWAY_LISTEN=127.0.0.1:49271
 : "${FSQ_RESOURCE_PROFILE:?FSQ_RESOURCE_PROFILE is required}"
 case "$FSQ_RESOURCE_PROFILE" in
     diagnostic|full|restricted) ;;
     *) die "FSQ_RESOURCE_PROFILE must be diagnostic, full, or restricted" ;;
 esac
 
-ROBOTD_REQUIRED="${ROBOTD_REQUIRED:-0}"
+ROBOTD_REQUIRED="${ROBOTD_REQUIRED:-1}"
+# Diagnosis-only test/board scripts are injected over SSH by default. Microduck
+# runtime, models and ONNX stay baked because they are product surface.
+BAKE_TEST_ASSETS="${BAKE_TEST_ASSETS:-0}"
+case "$BAKE_TEST_ASSETS" in
+    0|1) ;;
+    *) die "BAKE_TEST_ASSETS must be 0 or 1" ;;
+esac
+CAPABILITY_ENABLED="${CAPABILITY_ENABLED:-1}"
+case "$CAPABILITY_ENABLED" in
+    0|1) ;;
+    *) die "CAPABILITY_ENABLED must be 0 or 1" ;;
+esac
 VISION_MODE="${VISION_MODE:-none}"
 REQUESTED_SSH_PASSWORD_AUTH="${SSH_PASSWORD_AUTH:-yes}"
 SSH_PASSWORD_AUTH=yes
@@ -157,8 +169,7 @@ cp -a "$IMAGE_DIR/overlay/." "$OUT/overlay/"
 install -d -m 0755 "$OUT/overlay/opt/fsq-claw"
 cp -a "$PAYLOAD/bundle/." "$OUT/overlay/opt/fsq-claw/"
 
-# CPU ONNX assets: the real runtime wheel and the model/fixture bytes.  The
-# wheel is extracted at build time so the image does not need pip or network.
+# CPU ONNX runtime and models are product surface (Microduck vision).
 for asset in \
     "$ONNX_WHEEL" \
     "$ASSETS/pickup_detector.onnx" \
@@ -172,8 +183,10 @@ python3 -m zipfile -e "$ONNX_WHEEL" "$ORT_SITE"
 install -d -m 0755 "$OUT/overlay/opt/fsq-claw/models"
 install -m 0644 "$ASSETS/pickup_detector.onnx" "$OUT/overlay/opt/fsq-claw/models/"
 install -m 0644 "$ASSETS/pet_detect.onnx" "$OUT/overlay/opt/fsq-claw/models/"
-install -d -m 0755 "$OUT/overlay/opt/fsq-claw/tests/fixtures"
-install -m 0644 "$ASSETS/pickup_windows.json" "$OUT/overlay/opt/fsq-claw/tests/fixtures/"
+if [ "$BAKE_TEST_ASSETS" = 1 ]; then
+    install -d -m 0755 "$OUT/overlay/opt/fsq-claw/tests/fixtures"
+    install -m 0644 "$ASSETS/pickup_windows.json" "$OUT/overlay/opt/fsq-claw/tests/fixtures/"
+fi
 
 install -d -m 0755 "$OUT/overlay/usr/lib/fsq-test-image/offline"
 cp -a "$IMAGE_DIR/offline/." "$OUT/overlay/usr/lib/fsq-test-image/offline/"
@@ -190,43 +203,46 @@ find "$OUT/overlay/opt/fsq-claw/lib" -type f \
     \( -name 'libc.so.6' -o -name 'libdl.so.2' -o -name 'libpthread.so.0' -o -name 'libm.so.6' \) \
     -delete 2>/dev/null || true
 
+install -d -m 0755 "$OUT/overlay/opt/fsq-claw/skills"
 if [ -d "$REPO_ROOT/skills" ]; then
-    install -d -m 0755 "$OUT/overlay/opt/fsq-claw/skills"
     cp -a "$REPO_ROOT/skills/." "$OUT/overlay/opt/fsq-claw/skills/"
 fi
-if [ -d "$PAYLOAD/board" ]; then
-    install -d -m 0755 "$OUT/overlay/opt/fsq-claw/board"
-    cp -a "$PAYLOAD/board/." "$OUT/overlay/opt/fsq-claw/board/"
-fi
-# Keep the fake-only Microduck tests on the board so the same scripts can be
-# run over SSH without copying them from a workstation.
-if [ -d "$REPO_ROOT/integrations/microduck" ]; then
-    install -d -m 0755 "$OUT/overlay/opt/fsq-claw/tests"
-    for test_file in test_fake_socket.py test_api47_seeded.py README.md; do
-        if [ -f "$REPO_ROOT/integrations/microduck/$test_file" ]; then
-            install -m 0644 "$REPO_ROOT/integrations/microduck/$test_file" \
-                "$OUT/overlay/opt/fsq-claw/tests/$test_file"
-        fi
-    done
-fi
-if [ -f "$DEPLOY_DIR/tests/real-board-network.sh" ]; then
-    install -D -m 0755 "$DEPLOY_DIR/tests/real-board-network.sh" \
-        "$OUT/overlay/opt/fsq-claw/tests/real-board-network.sh"
-fi
-if [ -f "$DEPLOY_DIR/tests/preflight-dependencies.sh" ]; then
-    install -D -m 0755 "$DEPLOY_DIR/tests/preflight-dependencies.sh" \
-        "$OUT/overlay/opt/fsq-claw/tests/preflight-dependencies.sh"
-fi
-if [ -f "$DEPLOY_DIR/tests/test_onnx_models.py" ]; then
-    install -D -m 0755 "$DEPLOY_DIR/tests/test_onnx_models.py" \
-        "$OUT/overlay/opt/fsq-claw/tests/test_onnx_models.py"
-fi
-if [ -f "$DEPLOY_DIR/tests/camera-preflight.sh" ]; then
-    install -D -m 0755 "$DEPLOY_DIR/tests/camera-preflight.sh" \
-        "$OUT/overlay/opt/fsq-claw/tests/camera-preflight.sh"
+if [ "$BAKE_TEST_ASSETS" = 1 ]; then
+    if [ -d "$PAYLOAD/board" ]; then
+        install -d -m 0755 "$OUT/overlay/opt/fsq-claw/board"
+        cp -a "$PAYLOAD/board/." "$OUT/overlay/opt/fsq-claw/board/"
+    fi
+    # Fake-only Microduck tests stay opt-in; run them over SSH from the repo.
+    if [ -d "$REPO_ROOT/integrations/microduck" ]; then
+        install -d -m 0755 "$OUT/overlay/opt/fsq-claw/tests"
+        for test_file in test_fake_socket.py test_api47_seeded.py README.md; do
+            if [ -f "$REPO_ROOT/integrations/microduck/$test_file" ]; then
+                install -m 0644 "$REPO_ROOT/integrations/microduck/$test_file" \
+                    "$OUT/overlay/opt/fsq-claw/tests/$test_file"
+            fi
+        done
+    fi
+    if [ -f "$DEPLOY_DIR/tests/real-board-network.sh" ]; then
+        install -D -m 0755 "$DEPLOY_DIR/tests/real-board-network.sh" \
+            "$OUT/overlay/opt/fsq-claw/tests/real-board-network.sh"
+    fi
+    if [ -f "$DEPLOY_DIR/tests/preflight-dependencies.sh" ]; then
+        install -D -m 0755 "$DEPLOY_DIR/tests/preflight-dependencies.sh" \
+            "$OUT/overlay/opt/fsq-claw/tests/preflight-dependencies.sh"
+    fi
+    if [ -f "$DEPLOY_DIR/tests/test_onnx_models.py" ]; then
+        install -D -m 0755 "$DEPLOY_DIR/tests/test_onnx_models.py" \
+            "$OUT/overlay/opt/fsq-claw/tests/test_onnx_models.py"
+    fi
+    if [ -f "$DEPLOY_DIR/tests/camera-preflight.sh" ]; then
+        install -D -m 0755 "$DEPLOY_DIR/tests/camera-preflight.sh" \
+            "$OUT/overlay/opt/fsq-claw/tests/camera-preflight.sh"
+    fi
 fi
 install -D -m 0644 "$IMAGE_DIR/tools.list" \
     "$OUT/overlay/usr/lib/fsq-test-image/tools.list"
+install -D -m 0644 "$IMAGE_DIR/service-profile.env" \
+    "$OUT/overlay/usr/lib/fsq-test-image/service-profile.env"
 install -D -m 0644 "$IMAGE_DIR/disable-units.txt" \
     "$OUT/overlay/usr/lib/fsq-test-image/disable-units.txt"
 install -D -m 0644 "$IMAGE_DIR/unmask-units.txt" \
@@ -254,6 +270,10 @@ fi
 # The extraction above happens before the global 0644 normalization.
 find "$OUT/overlay/usr/bin" -maxdepth 1 -type f -name 'avahi-*' -exec chmod 0755 {} +
 chmod 0755 "$OUT/overlay/usr/local/sbin/fsq-avahi-conflict-check"
+chmod 0755 "$OUT/overlay/usr/local/bin/fsq-gateway-tunnel"
+chmod 0755 "$OUT/overlay/usr/local/sbin/fsq-gateway-wait-address"
+chmod 0755 "$OUT/overlay/usr/local/sbin/fsq-lan-gateway-setup"
+chmod 0755 "$OUT/overlay/etc/NetworkManager/dispatcher.d/90-fsq-lan-gateway"
 if [ -f "$OUT/overlay/opt/fsq-claw/tests/real-board-network.sh" ]; then
     chmod 0755 "$OUT/overlay/opt/fsq-claw/tests/real-board-network.sh"
 fi
@@ -306,9 +326,29 @@ PROVISION="$OUT/overlay/usr/lib/fsq-test-image/provision.env"
     printf 'HOSTNAME=%q\n' "$BOARD_HOSTNAME"
     printf 'AVAHI_INTERFACES=%q\n' "$AVAHI_INTERFACES"
     printf 'ROBOTD_REQUIRED=%q\n' "$ROBOTD_REQUIRED"
+    printf 'CAPABILITY_ENABLED=%q\n' "$CAPABILITY_ENABLED"
 } > "$PROVISION"
 chmod 0600 "$PROVISION"
 
+if [ "$ROBOTD_REQUIRED" = 0 ]; then
+    rm -f "$OUT/overlay/opt/fsq-claw/bin/robotd" \
+          "$OUT/overlay/etc/systemd/system/robotd.service" \
+          "$OUT/overlay/etc/systemd/system/claw-host.service.d/20-microduck.conf"
+fi
+# Rebuild the payload manifest from the final overlay; optional test assets and
+# robotd are absent in lean images and must not leave stale hashes behind.
+python3 - "$OUT/overlay/opt/fsq-claw" <<'PY'
+from pathlib import Path
+import hashlib, sys
+payload = Path(sys.argv[1])
+manifest = payload / 'MANIFEST-sha256.txt'
+if manifest.is_file():
+    files = [p.relative_to(payload).as_posix() for p in sorted(payload.rglob('*'))
+             if p.is_file() and p.name != manifest.name]
+    (payload / 'FILE-COUNT.txt').write_text(f'{len(files)-1}\n', encoding='utf-8')
+    lines = [f'{hashlib.sha256((payload / rel).read_bytes()).hexdigest()}  {rel}' for rel in files]
+    manifest.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+PY
 cp -a "$OUT/overlay/." "$OUT/pkgroot/"
 chmod 0755 "$OUT/pkgroot"
 find "$OUT/pkgroot" -type d -exec chmod 0755 {} +
@@ -332,6 +372,7 @@ UNMASK_SHA=$(sha256sum "$IMAGE_DIR/unmask-units.txt" | awk '{print $1}')
 ONNX_SHA=$(sha256sum "$ONNX_WHEEL" | awk '{print $1}')
 PICKUP_SHA=$(sha256sum "$ASSETS/pickup_detector.onnx" | awk '{print $1}')
 PICKUP_FIXTURE_SHA=$(sha256sum "$ASSETS/pickup_windows.json" | awk '{print $1}')
+SERVICE_PROFILE_SHA=$(sha256sum "$IMAGE_DIR/service-profile.env" | awk '{print $1}')
 DEB_SHA=$(sha256sum "$DEB" | awk '{print $1}')
 GIT_HEAD=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || printf 'unknown')
 GIT_DIRTY=$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
@@ -349,7 +390,13 @@ cat > "$OUT/manifest.json" <<EOF
   "network_count": $NETWORK_COUNT,
   "ssh_password_auth": "$SSH_PASSWORD_AUTH",
   "robotd_required": $ROBOTD_REQUIRED,
+  "test_assets_baked": $BAKE_TEST_ASSETS,
+  "onnx_runtime_baked": true,
+  "microduck_skills_baked": true,
+  "capability_enabled": $CAPABILITY_ENABLED,
   "vision_mode": "$VISION_MODE",
+  "service_profile": "radxa-zero3w-test",
+  "service_profile_sha256": "$SERVICE_PROFILE_SHA",
   "env_sha256": "$ENV_SHA",
   "networks_sha256": "$NETWORKS_SHA",
   "payload_manifest_sha256": "$PAYLOAD_SHA",

@@ -1,0 +1,25 @@
+#!/bin/sh
+# Wait only for an explicitly configured non-loopback Gateway address.
+# Loopback configurations need no network address and return immediately.
+set -eu
+listen=$(sed -n 's/^FSQ_GATEWAY_LISTEN=//p' "${FSQ_LAN_CONFIG_DIR:-/etc/fsq-claw}/gateway.env")
+case "$listen" in
+  127.*|"["*) exit 0 ;;
+esac
+address=${listen%:*}
+i=0
+wait_seconds=${FSQ_LAN_WAIT_SECONDS:-60}
+while :; do
+  # An assigned address can legitimately coexist with UNKNOWN carrier state.
+  if ip -4 -o address show scope global | awk -v address="$address" '
+    { prefix=$4; sub("/.*", "", prefix); if (prefix == address) found=1 }
+    END { exit !found }
+  '; then
+    exit 0
+  fi
+  [ "$i" -lt "$wait_seconds" ] || break
+  i=$((i + 1))
+  sleep 1
+done
+printf 'Gateway listen address did not become available: %s\n' "$address" >&2
+exit 1

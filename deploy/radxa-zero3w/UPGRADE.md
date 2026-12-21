@@ -522,7 +522,7 @@ canonical 全量部署已关闭 D9：HEAD 38ceb4c 全量安装到 `/opt/fsq-claw
 | 项 | 状态 | 本轮现状 | 复测命令 |
 |---|---|---|---|
 | Microduck 物理运动/停止 | BLOCKED | 47.6 Hz 级租约上限已用 fake robotd 复现（`board-retest-summary.md:21`）；v5 健康查询有真实温度，但物理速度、停止和运动链路未验证 | 按 `deploy/radxa-zero3w/tests/full-load/README.md` 的 Microduck 两条路径脚本，在真实 robotd/电机上执行并记录租约与停止 |
-| NPU / 摄像头 | BLOCKED | 本轮未跑；11-24 结果是旧构建，不能套到 38ceb4c/777c4bf | 摄像头：`sh /opt/fsq-claw/tests/camera-preflight.sh`；NPU：按 `tests/TEST-MATRIX.md` 的 NPU 步骤重跑 rknnlite/负载；两者均需在新构建上重测 |
+| NPU / 摄像头 | BLOCKED | 本轮未跑；11-24 结果是旧构建，不能套到 38ceb4c/777c4bf | 摄像头：`sh /opt/fsq-claw/tests/camera-preflight.sh`；NPU：按 `tests/history/TEST-MATRIX-2026-11-23-26.md` 的 NPU 步骤重跑 rknnlite/负载；两者均需在新构建上重测 |
 | 温度 / 内存（full-load） | BLOCKED | canonical 仅采到两次健康查询的 `cpu_temp_c=66.25/66.875`；没有 full-load 温度/内存曲线 | `ssh radxa@<BOARD_IP> 'cat /sys/class/thermal/thermal_zone0/temp; free -m; ps -eo pid,rss,comm --sort=-rss \| head'`，在 full-load 期间连续采样 |
 | D1 `probe_storage_ledger` | **已修复（2026-11-30）** | 探针接受 ledger version 2/3；板端 canonical 8/8 矩阵中 `probe_storage_ledger` PASS（§1.10） | `claw probe --json --only storage_ledger --data-root /var/lib/claw-agent-v5/runtime` 期望 rc=0 |
 | D14 CLI cwd 副作用 | PARTIAL | `tool list`/`memory list` 以 cwd 为数据根，创建 `<cwd>/memory/backups`；canonical CLI 复测见 `deploy-canonical-facts.md` §7 | 在空目录分别运行 `claw tool list`、`claw memory list`，检查 cwd 下新增目录；生产固定 cwd 或加 `--data-dir` |
@@ -743,3 +743,13 @@ canonical 部署只覆盖 `/opt/fsq-claw` 与 systemd drop-in，数据根 `/var/
 - 切换前先 `systemctl stop claw-host claw-gateway` 并 `ss -xl | grep claw-agent` 确认没有监听；
 - 不要用 `pkill` + 立刻 `systemctl start` 的方式抢 socket；
 - 手动起宿主时，先把 `/run/claw-agent/runtime.sock` 所属实例确认已退出。
+
+## 3. 通用能力型镜像回滚边界（2026-12-12）
+
+当前通用候选 `fsq-test-1gb-camera-20261212-general-r2.img.xz` **未烧录/未启动**；本节只约定烧录到备用 SD 后的回滚边界：
+
+- 不动原 SD、`/opt/fsq-claw`、`/var/lib/claw-agent-v5` 和任何 `restart-budget.json`；备用 SD 失败时换回原 SD 即可，原板状态不经过本镜像。
+- 若已写入备用 SD 并首次启动，回滚 = 断电换回原 SD；不要在原 SD 上执行本镜像的 `apply-image`/`pack-image`。
+- 若在通用镜像上另做运行时部署（bundle/二进制），沿用 §1.5.3 的 `/root/backups/*.tgz` 备份和 `claw deploy verify`；不要用本镜像的回滚代替运行时回滚。
+- 本镜像的 `samba-ad-dc.service` 在能力型 profile 中被显式移除 wants，回滚/重配 Samba 时先确认 `smbd`/`nmbd` 端口占用，不要直接把 AD DC 链接加回。Debian Samba 4.17.12 的 `smbd`/`nmbd` 不发送 systemd `READY=1`，能力型 profile 需保留 `etc/systemd/system/{smbd,nmbd}.service.d/50-activation.conf`（`Type=simple`、`RuntimeDirectory=samba`）；当前 source-fixed `general-r2` artifact 已包含该修复（QEMU state probe 实测 nmbd/smbd active）；旧 general-r2 artifact 早于修复，仅作历史。
+- 旧 r1 general 镜像仅作历史追溯；当前候选的 sha256/字节数见 [TEST-REPORT.md §21.16.8](TEST-REPORT.md)，不以文件名猜身份。

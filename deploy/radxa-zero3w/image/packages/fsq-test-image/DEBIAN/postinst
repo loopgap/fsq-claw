@@ -11,6 +11,7 @@ fi
 . "$PROVISION"
 BOARD_HOSTNAME=${BOARD_HOSTNAME:-${HOSTNAME:-fsq-test}}
 ROBOTD_REQUIRED=${ROBOTD_REQUIRED:-0}
+CAPABILITY_ENABLED=${CAPABILITY_ENABLED:-0}
 cleanup() { rm -f "$PROVISION"; }
 trap cleanup EXIT
 
@@ -125,14 +126,16 @@ for unit in sddm.service lightdm.service gdm3.service; do
 done
 rm -f /etc/systemd/system/display-manager.service
 
-# The B1 AIC8800 reset oneshot races the hciattach unit on this board and
-# leaves a failed unit on cold boot.  hciattach is the unit that actually
-# brings hci0 up; disable only the failing reset instance, not the template.
-if [ -e /lib/systemd/system/rsetup-aic8800-reset@.service ] ||
-   [ -e /usr/lib/systemd/system/rsetup-aic8800-reset@.service ]; then
-    systemctl --root=/ disable 'rsetup-aic8800-reset@ttyS1.service' 2>/dev/null || true
-    rm -f /etc/systemd/system/multi-user.target.wants/rsetup-aic8800-reset@ttyS1.service
-fi
+# Runtime ownership and address waiting are defined by the overlay units.
+chmod 0755 /usr/local/sbin/fsq-gateway-wait-address /usr/local/sbin/fsq-lan-gateway-setup
+chmod 0755 /etc/NetworkManager/dispatcher.d/90-fsq-lan-gateway
+
+# robotd expects this canonical model directory even in fake/no-policy mode.
+install -d -m 0755 /opt/robot/daemon/current/models
+ln -sfn /opt/fsq-claw/models/pickup_detector.onnx /opt/robot/daemon/current/models/pickup_detector.onnx
+ln -sfn /opt/fsq-claw/models/pet_detect.onnx /opt/robot/daemon/current/models/pet_detect.onnx
+
+# AIC8800 reset is ordered before hciattach by the overlay drop-in.
 
 for timer in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
     if [ -e "/lib/systemd/system/$timer" ] || [ -e "/usr/lib/systemd/system/$timer" ]; then
@@ -176,12 +179,12 @@ systemctl --root=/ unmask NetworkManager-wait-online.service 2>/dev/null || true
 systemctl --root=/ disable NetworkManager-wait-online.service 2>/dev/null || true
 systemctl --root=/ enable avahi-daemon.service avahi-conflict-check.service
 systemctl --root=/ enable wifi-country.service
-# hciattach owns hci0; reset is tolerated separately and its instance is
-# removed after first boot, so hciattach must also be enabled on its own.
+# Reset is pulled into the hciattach transaction by its Wants= dependency.
 if [ -e /lib/systemd/system/rsetup-hciattach@.service ] || [ -e /usr/lib/systemd/system/rsetup-hciattach@.service ]; then
     systemctl --root=/ enable rsetup-hciattach@ttyS1.service 2>/dev/null || true
 fi
 systemctl --root=/ enable claw-host.service claw-gateway.service
+systemctl --root=/ enable fsq-lan-gateway-setup.service fsq-lan-gateway-refresh.timer
 if [ "$ROBOTD_REQUIRED" = 1 ]; then
     systemctl --root=/ enable robotd.service
 fi
@@ -216,6 +219,65 @@ if [ -r "$DISABLE_USER_SERVICES" ]; then
     done < "$DISABLE_USER_SERVICES"
 fi
 
+# Capability image: restore the non-desktop hardware/media stack after the
+# conservative headless policy above. Desktop/GUI remains disabled.
+if [ "$CAPABILITY_ENABLED" = 1 ]; then
+    # Write the user wants links directly. systemctl --root + --global is not
+    # portable across systemd versions for user units, and a silent failure
+    # here would ship an image with PipeWire installed but never started.
+    for unit in pipewire.socket pipewire-pulse.socket pipewire.service wireplumber.service; do
+        case "$unit" in
+            *.socket) wants=sockets.target.wants ;;
+            *) wants=default.target.wants ;;
+        esac
+        target=/lib/systemd/user/$unit
+        if [ -f /usr/lib/systemd/user/$unit ]; then target=/usr/lib/systemd/user/$unit; fi
+        if [ -f "$target" ]; then
+            install -d -m 0755 "/etc/systemd/user/$wants"
+            ln -sf "$target" "/etc/systemd/user/$wants/$unit"
+        fi
+    done
+    # Samba sharing and firmware refresh are needed for this capability image.
+    # Printing stays disabled by the conservative headless policy.
+    for unit in smbd.service nmbd.service fwupd-refresh.timer; do
+        case "$unit" in
+            *.socket) syswants=sockets.target.wants ;;
+            *.timer) syswants=timers.target.wants ;;
+            *) syswants=multi-user.target.wants ;;
+        esac
+        target=/lib/systemd/system/$unit
+        if [ -f /usr/lib/systemd/system/$unit ]; then target=/usr/lib/systemd/system/$unit; fi
+        if [ -f "$target" ]; then
+            install -d -m 0755 "/etc/systemd/system/$syswants"
+            ln -sf "$target" "/etc/systemd/system/$syswants/$unit"
+        fi
+    done
+    # Debian's nmbd/smbd units are Type=notify, but the image's Samba
+    # binaries are not linked to libsystemd and never send READY=1; nmbd
+    # also needs /run/samba before it can publish its PID. Use simple
+    # activation and a managed runtime directory so both services become
+    # active instead of remaining in "activating".
+    for unit in smbd.service nmbd.service; do
+        install -d -m 0755 "/etc/systemd/system/$unit.d"
+        cat > "/etc/systemd/system/$unit.d/50-activation.conf" <<'EOF'
+[Service]
+Type=simple
+RuntimeDirectory=samba
+RuntimeDirectoryMode=0755
+EOF
+    done
+    # Standalone Samba only: the base image enables samba-ad-dc, which would
+    # race with smbd/nmbd for the same ports. Remove that base link only for
+    # the capability profile; CAPABILITY_ENABLED=0 keeps the old policy.
+    rm -f /etc/systemd/system/multi-user.target.wants/samba-ad-dc.service
+    target=/lib/systemd/system/rknpu2.service
+    if [ -f /usr/lib/systemd/system/rknpu2.service ]; then target=/usr/lib/systemd/system/rknpu2.service; fi
+    if [ -f "$target" ]; then
+        install -d -m 0755 /etc/systemd/system/multi-user.target.wants
+        ln -sf "$target" /etc/systemd/system/multi-user.target.wants/rknpu2.service
+    fi
+fi
+
 # Enable the Radxa 8M 219 (IMX219) CSI camera overlay.  The B1 image ships
 # it as .dtbo.disabled; camera capture needs both the overlay in the U-Boot
 # config and the IMX219/RKISP stack that is already built into the kernel.
@@ -231,6 +293,25 @@ if [ -f "$CAMERA_OVERLAY" ] && [ -f /boot/extlinux/extlinux.conf ]; then
              !done && /^[[:space:]]*fdtdir / { printf "\tfdtoverlays  /boot/dtbo/radxa-zero3-radxa-camera-8m.dtbo\n"; done=1 }
         ' /boot/extlinux/extlinux.conf > "$tmp"
         mv -- "$tmp" /boot/extlinux/extlinux.conf
+    fi
+fi
+
+# Capability image: enable the RK3568 NPU overlay after the camera overlay so
+# both live on the same fdtoverlays line. The overlay reserves 128 MiB shared
+# DMA memory; no extra cma= kernel argument is needed.
+NPU_OVERLAY=/boot/dtbo/rk3568-npu.dtbo
+if [ "$CAPABILITY_ENABLED" = 1 ] && [ -f "$NPU_OVERLAY" ] && [ -f /boot/extlinux/extlinux.conf ]; then
+    if ! grep -q "fdtoverlays.*rk3568-npu.dtbo" /boot/extlinux/extlinux.conf; then
+        if grep -q "fdtoverlays" /boot/extlinux/extlinux.conf; then
+            sed -i 's|^\([[:space:]]*fdtoverlays.*\)$|\1 /boot/dtbo/rk3568-npu.dtbo|' /boot/extlinux/extlinux.conf
+        else
+            tmp=/boot/extlinux/extlinux.conf.fsq.$$
+            awk 'BEGIN { done=0 }
+                 { print }
+                 !done && /^[[:space:]]*fdtdir / { printf "\tfdtoverlays  /boot/dtbo/rk3568-npu.dtbo\n"; done=1 }
+            ' /boot/extlinux/extlinux.conf > "$tmp"
+            mv -- "$tmp" /boot/extlinux/extlinux.conf
+        fi
     fi
 fi
 

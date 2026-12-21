@@ -3,11 +3,14 @@
   "info": {
     "title": "Claw task HTTP API",
     "version": "1.0.0",
-    "description": "Gateway for a configured headless host. Mutations apply to that host and its authenticated principal. The device and provider sockets are private."
+    "description": "Gateway for a configured headless host. Mutations apply to that host and its authenticated principal. The device and provider sockets are private. API clients use Bearer authentication. The same-origin browser console may use HTTP Basic over TLS; Basic mutations require X-Claw-Console: 1 and application/json. Non-loopback listeners are limited to explicit private LAN addresses and require TLS."
   },
   "security": [
     {
       "Bearer": []
+    },
+    {
+      "ConsoleBasic": []
     }
   ],
   "paths": {
@@ -52,6 +55,9 @@
     "/v1/runs": {
       "post": {
         "summary": "Submit or replay one run request",
+        "parameters": [
+          { "$ref": "#/components/parameters/ConsoleMutation" }
+        ],
         "responses": {
           "200": {
             "description": "Submit or replay one run request",
@@ -113,6 +119,9 @@
       ],
       "post": {
         "summary": "Resolve the pending confirmation on the original run",
+        "parameters": [
+          { "$ref": "#/components/parameters/ConsoleMutation" }
+        ],
         "responses": {
           "200": {
             "description": "Resolve the pending confirmation on the original run",
@@ -149,6 +158,9 @@
       ],
       "post": {
         "summary": "Request cancellation",
+        "parameters": [
+          { "$ref": "#/components/parameters/ConsoleMutation" }
+        ],
         "responses": {
           "200": {
             "description": "Request cancellation",
@@ -185,6 +197,9 @@
       ],
       "post": {
         "summary": "Acknowledge the terminal run result",
+        "parameters": [
+          { "$ref": "#/components/parameters/ConsoleMutation" }
+        ],
         "responses": {
           "200": {
             "description": "Acknowledge the terminal run result",
@@ -256,6 +271,9 @@
         },
         "description": "Uses the authenticated host registry and current snapshot. No provider, device or task execution occurs. Prior-step result bindings remain unresolved. The ordinary private socket carries this operation; the control socket rejects it.",
         "summary": "Validate and preview a fixed skill plan without executing it",
+        "parameters": [
+          { "$ref": "#/components/parameters/ConsoleMutation" }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -274,6 +292,11 @@
       "Bearer": {
         "type": "http",
         "scheme": "bearer"
+      },
+      "ConsoleBasic": {
+        "type": "http",
+        "scheme": "basic",
+        "description": "Use FSQ_GATEWAY_PRINCIPAL as the username and FSQ_GATEWAY_TOKEN as the password. Intended for the bundled browser console on the same HTTPS origin; browser Basic mutations must send X-Claw-Console: 1."
       }
     },
     "parameters": {
@@ -284,6 +307,16 @@
         "schema": {
           "type": "string"
         }
+      },
+      "ConsoleMutation": {
+        "name": "X-Claw-Console",
+        "in": "header",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "const": "1"
+        },
+        "description": "Required for browser Basic-authenticated mutations. Bearer clients omit it."
       }
     },
     "responses": {

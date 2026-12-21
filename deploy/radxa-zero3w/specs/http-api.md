@@ -4,7 +4,7 @@
 - 采集对象：**services/gateway-rust**（hyper 1.x HTTP/1 网关）及其宿主 **src/host.rs**（**claw serve**）
 - 采集基线：**git rev-parse --short HEAD** = **38ceb4c**；任务书写作 **777c4bf**，未做任何重置。dirty 状态保持用户原有：**D  integrations/microduck/embedded-builder.Dockerfile**（staged delete）、未跟踪 **deploy/**。
 - 写入范围：仅本文件（新建）与其父目录 **deploy/radxa-zero3w/specs/**。未修改源码、配置、测试或 **deploy/** 下的其他文件。
-- 证据优先级：源码 > 仓库既有实机报告（**deploy/radxa-zero3w/TEST-REPORT.md**、**deploy/radxa-zero3w/tests/TEST-MATRIX.md**）> 接口文档（**docs/specs/claw-http-v1.openapi.json**）。冲突与缺口集中在 §9。
+- 证据优先级：源码 > 仓库既有实机报告（**deploy/radxa-zero3w/TEST-REPORT.md**、**deploy/radxa-zero3w/tests/history/TEST-MATRIX-2026-11-23-26.md**）> 接口文档（**docs/specs/claw-http-v1.openapi.json**）。冲突与缺口集中在 §9。
 
 ## 0. 阅读约定
 
@@ -375,7 +375,7 @@ H23（200 路径）：Start 后立即取消一个仍 running 的 run；期望 20
 
 语义（全部按源码顺序，**facade.rs:4501-4617**）：
 
-- ack_required 在 Completed 事件持久化时置 true（**facade.rs:7289-7293**）；completed_pending_ack 是终态但**继续占用准入槽**，ack 后才释放（板上 T20：不 ack 20×200+10×429，逐次 ack 30×200，**TEST-MATRIX.md:75**）。
+- ack_required 在 Completed 事件持久化时置 true（**facade.rs:7289-7293**）；completed_pending_ack 是终态但**继续占用准入槽**，ack 后才释放（板上 T20：不 ack 20×200+10×429，逐次 ack 30×200，**TEST-MATRIX-2026-11-23-26.md:75**）。
 - 前置：生命周期 phase 必须是 Running 或 Quiescing，否则 502 **not_accepting**（retryable:true）。
 - 先等待事件 worker/agent worker flush；flush 超时 → 502 execution / **runtime event flush timed out before acknowledgement**。
 - 状态必须是 completed_pending_ack 或 completed，否则 502 config / **run '<id>' is not awaiting acknowledgment**（**先判状态**，所以 recovery_required run ack 得到的是 config 而不是 execution）；状态通过后，若 pending_action 或 recovery_required 仍在 → 502 execution / **request still requires recovery; acknowledgment is unavailable**；若原任务仍有已保留预算工作 → 502 execution / **original task still has retained work; acknowledgment is unavailable**。
@@ -583,7 +583,7 @@ PY
 | Completed 事件持久化时把 ack_required 置 true | **facade.rs:7289-7293** |
 | 生命周期映射为 Completed→CompletedPendingAck，并产生 ack_required 事件 | **facade.rs:8079-8099**；**runtime.rs:185-198** |
 | completed_pending_ack 属于 is_terminal()（不能 cancel，不能再执行） | **runtime.rs:218-225** |
-| 但它**仍占准入槽**：板上单槽时不 ack 会出现周期性 429 | **TEST-MATRIX.md:75**；**TEST-REPORT.md:422-437** |
+| 但它**仍占准入槽**：板上单槽时不 ack 会出现周期性 429 | **TEST-MATRIX-2026-11-23-26.md:75**；**TEST-REPORT.md:422-437** |
 | ack 后 state=completed、ack_required=false，并删除事件明细 | **facade.rs:4578-4610** |
 | ack 前置：phase 必须 Running/Quiescing，且等待事件/代理 flush；phase 不符 → 502 not_accepting | **facade.rs:4501-4530** |
 | 先判状态：不符 → 502 config；状态通过后 pending_action/recovery 或保留工作 → 502 execution | **facade.rs:4543-4565** |
@@ -726,7 +726,7 @@ PY
 | docs/specs/claw-http-v1.openapi.json | 公开契约对照（缺 diagnostics） | 13-271, 733-864, 1035-1104 |
 | docs/CLAW_RUNTIME_ARCHITECTURE.md | 413 规则、durable identity、确认/事件语义、diagnostics 文档缺口 | 57-83, 73-77 |
 | deploy/radxa-zero3w/TEST-REPORT.md | 实机 503/429/ack 证据 | 366-371, 422-437 |
-| deploy/radxa-zero3w/tests/TEST-MATRIX.md | T18/T20 实机结论 | 71, 73, 75 |
+| deploy/radxa-zero3w/tests/history/TEST-MATRIX-2026-11-23-26.md | T18/T20 实机结论 | 71, 73, 75 |
 | .sisyphus/evidence/npu-20261123/full-load-20261126b/probe-hello.json | 诊断 profile 响应实测 | 全文件 |
 | skills/microduck-health/SKILL.md | preview 探针的合法技能 | 1-27 |
 

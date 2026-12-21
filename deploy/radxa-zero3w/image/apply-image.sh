@@ -127,7 +127,15 @@ trap cleanup EXIT
 
 if losetup -P -f --show "$WORK_IMAGE" >/tmp/fsq-loop 2>/dev/null; then
     LOOP=$(cat /tmp/fsq-loop)
-    if [ ! -b "${LOOP}p3" ]; then
+    # Partition nodes are created asynchronously by udev.  A bare -b test can
+    # race with the first mount (observed as "special device loop0p3 does not
+    # exist" on a fast WSL host), so wait for the two required partitions
+    # before accepting the losetup path.
+    for _ in $(seq 1 100); do
+        [ -b "${LOOP}p3" ] && [ -b "${LOOP}p1" ] && break
+        sleep 0.05
+    done
+    if [ ! -b "${LOOP}p3" ] || [ ! -b "${LOOP}p1" ]; then
         losetup -d "$LOOP" 2>/dev/null || true
         LOOP=""
     fi
@@ -151,8 +159,19 @@ fi
 
 MOUNT_ROOT=$(mktemp -d "$WORKDIR/work/mnt.XXXXXX")
 mkdir -p "$MOUNT_ROOT/root" "$MOUNT_ROOT/config" "$MOUNT_ROOT/efi"
-mount "$ROOT_PART" "$MOUNT_ROOT/root"
-mount "$CONFIG_PART" "$MOUNT_ROOT/config"
+# Retry mounts after the partition wait: udev may still be settling even
+# after the block node exists.  Fail closed if the root/config mount does not
+# become a mountpoint.
+for _ in $(seq 1 20); do
+    mount "$ROOT_PART" "$MOUNT_ROOT/root" 2>/dev/null && break
+    sleep 0.1
+done
+mountpoint -q "$MOUNT_ROOT/root" || die "failed to mount root partition: $ROOT_PART"
+for _ in $(seq 1 20); do
+    mount "$CONFIG_PART" "$MOUNT_ROOT/config" 2>/dev/null && break
+    sleep 0.1
+done
+mountpoint -q "$MOUNT_ROOT/config" || die "failed to mount config partition: $CONFIG_PART"
 mount -o ro "$EFI_PART" "$MOUNT_ROOT/efi" 2>/dev/null || true
 
 python3 "$IMAGE_DIR/provision_image.py" \

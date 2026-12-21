@@ -1,5 +1,7 @@
 # 镜像修复判断（Radxa Zero 3W）
 
+> **已被 general-r5 取代（2026-12-19）。** 当前镜像、哈希和验证结果见 [../R5-SSH-ARTIFACT.md](../R5-SSH-ARTIFACT.md)；烧录见 [../FLASHING.md](../FLASHING.md)。本文是 2026-11-23 的历史修复判断，不对应 r5 交付状态。
+>
 > 历史判断记录，基线日期 2026-11-23，包含后续注明日期的补充。本文不表示当前工作区的设备或镜像验收状态；最新工作区进度见[主线任务看板](../../../docs/specs/2026-12-04-mainline-task-board.md)。
 
 - 日期：2026-11-23
@@ -74,7 +76,7 @@ P0 与 P1 可以并行；不要等 P1 才验证相机，也不要用 P0 的镜�
 
 ### P2：可复现性
 
-- 当前 candidate 来自 dirty 树 167 项；
+- 历史 0a0c candidate 来自 dirty 树 167 项；2026-12-11 当前 candidate 为 dirty 14 项（其他会话文件，未纳入本批）。
 - 下一版镜像应从明确提交构建，并在 manifest 记录 clean/dirty、payload SHA、测试证据；
 - 不在镜像里放临时 harness、fake provider 或测试 token 以外的秘密。
 
@@ -111,11 +113,13 @@ P0 与 P1 可以并行；不要等 P1 才验证相机，也不要用 P0 的镜�
 | claw / claw-gateway / robotd | 放入**修复后的** aarch64 二进制，glibc 兼容 B1 | 版本/哈希与本轮修复一致 |
 | agent 稳定默认值 | 修复后的 context/max_tokens/body/storage 策略默认值 | 不再出现 2,742/3,733、413、8 并发 storage 满 |
 | storage 目录/权限 | 预创建数据根、ledger 目录、正确 owner/mode；不预置运行状态 | 首启可写，ledger 可回落 |
-| systemd units/profile | full profile、slice 256M、host/gateway/robotd 启动顺序和 restart 策略 | failed 为空；重启后仍 active |
+| systemd units/profile | full profile、slice 512M（当前 test-only profile）、host/gateway/robotd 启动顺序和 restart 策略 | failed 为空；重启后仍 active |
 | SSH/Wi-Fi/Avahi/hostname | 测试镜像的固定基线；测试 token/PSK 只允许隔离环境 | 首启 SSH、mDNS、Wi-Fi 可用 |
 | 工具与自检 | gdb/strace/tcpdump/iperf3/sqlite3 等；preflight 脚本 | 板端可执行，无需联网安装 |
-| NPU 默认 | **烘焙修正 overlay + enable rknpu2.service + 128 MiB CMA；不默认启动全速 YOLO** | 首启 driver v0.9.8、rknnlite load/init=0；全功能并发必须限速/调度，验收见下 |
+| NPU 默认 | **本批不纳入**；保持 NPU disabled、不 enable `rknpu2.service`；未来若要 NPU 再单独评审 | 当前镜像无 rknpu2 enable 链接；camera-only 基线 |
 | 构建元数据 | clean commit、payload/config/manifest SHA、镜像 SHA | manifest 可追溯，不再 dirty 167 |
+
+2026-12-12 通用能力型 profile 对 NPU 行的更新：`CAPABILITY_ENABLED=1` 时烘焙 `rk3568-npu.dtbo` + `rknpu2.service`（仍不烘焙业务 RKNN/YOLO 模型），并重开 CUPS/Samba 文件共享/fwupd-refresh（`samba-ad-dc` 明确关闭，只保留 standalone smbd/nmbd）；这只是静态候选，HIL 见 [CAPABILITY-PROFILE.md](CAPABILITY-PROFILE.md)。当前 source-fixed `general-r2`（stage `candidate-20261212-general-r2-samba-src-test`，raw `f2ca1519…`，final xz `37dcbb1f…`，1,625,129,784 B）已完成 stage/raw/final/xz 静态复核、image rootfs suite、host-only QEMU 与交叉验证 184/0/0；未烧录、未启动，HIL 未跑。
 
 ### B. 只通过 SSH/运行时部署，不烘焙
 
@@ -161,11 +165,11 @@ P0 与 P1 可以并行；不要等 P1 才验证相机，也不要用 P0 的镜�
 
 ## 9. 本次没有做的事
 
-- 没有重打最终发布 img；只生成并烧录 NPU test image 做验证；
+- 没有重打最终发布 img；只生成并烧录 NPU test image 做验证（2026-12-11 晚另生成 camera-only 测试候选，未烧录）；
 - 没有把六 policy、曝光值、测试 harness、通用 yolov8n.rknn 或运行态 ledger 写入默认镜像；
 - 没有把 static-only candidate 称为板上通过。
 
-## 10. NPU 现在为什么可以进入下一版
+## 10. NPU 历史记录（本批不纳入）
 
 NPU 已经在 test image 上走完整条链路，不再是“只有 runtime、没有模型”的状态：
 
@@ -175,13 +179,13 @@ NPU 已经在 test image 上走完整条链路，不再是“只有 runtime、�
 4. 本地 yolov8n.onnx 转成 `.rknn`，板上 20 次推理 198.62 ms，输出 (1,84,8400)。
 5. 300 次压力 avg 200.33 ms、max 311.13 ms、峰值 73.3 °C、MemAvailable 最低 377 MiB，无 OOM、无 NPU fault。
 
-因此下一版把 NPU 硬件栈作为 **A 类镜像项**：overlay + rknpu2.service + 128 MiB CMA；通用 yolov8n.rknn 只是验证模型，不硬编码成业务模型。
+因此下一版把 NPU 硬件栈作为 **A 类镜像项**：overlay + rknpu2.service + 128 MiB CMA；通用 yolov8n.rknn 只是验证模型，不硬编码成业务模型。2026-12-12 的通用能力型静态候选已按此烘焙（`CAPABILITY_ENABLED=1`，见 [CAPABILITY-PROFILE.md](CAPABILITY-PROFILE.md)），但仍不包含业务 RKNN/YOLO 模型，也不代表 HIL 通过。
 
 但 2026-11-24 的全功能并发压测 **FAIL**：5 min 峰值 803.7 MiB used / 169.9 MiB available / 93.1 °C，NPU 1.61 fps、camera 4.91 fps；3 min Microduck 7,082/7,097、15 busy、39.4 Hz。结论：**NPU 自身正确，但 1 GiB 板不能同时全速跑 camera + NPU YOLO + agent + Microduck + CPU ONNX + gateway**。因此下一版可以烘焙 NPU 驱动/服务，但必须限速或加 admission；不能默认全速视觉。
 
 ## 11. 相关文档
 
 - ../TEST-REPORT.md
-- ../tests/TEST-MATRIX.md
+- ../tests/history/TEST-MATRIX-2026-11-23-26.md
 - README.md
 - ../../../.sisyphus/evidence/full-stack-20261122/TEST-REPORT.md

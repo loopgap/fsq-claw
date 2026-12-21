@@ -1,4 +1,8 @@
-# Non-core services disabled (not masked) for the headless test image.
+# Non-core services disabled (not masked) for the conservative test-image
+# baseline. Capability images re-enable only the units listed in
+# provision_image.py and separately disable samba-ad-dc.service (standalone
+# Samba server, not an AD domain controller). CAPABILITY_ENABLED=0 keeps this
+# exact list to preserve the old headless policy.
 # Strict /dev/null mask policy remains limited to disable-units.txt.
 fwupd.service
 fwupd-refresh.timer
