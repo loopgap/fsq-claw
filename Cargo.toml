@@ -224,7 +224,6 @@ claw-microduck = { path = "crates/claw-microduck", optional = true }
 claw-sandbox = { path = "crates/claw-sandbox", optional = true }
 claw-memory = { path = "crates/claw-memory", default-features = false, features = ["sqlite"] }
 claw-tui = { path = "crates/claw-tui", optional = true }
-# claw-gui = { path = "crates/claw-gui", optional = true }
 ratatui = { workspace = true, optional = true }
 crossterm = { workspace = true, optional = true }
 toml = { workspace = true }
