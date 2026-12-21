@@ -460,8 +460,10 @@ impl NativeChat {
             window.focus(&self.diagnostics_close_focus, cx);
         } else if let Some(agents) = &self.agents {
             window.focus(&agents.input.read(cx).focus_handle(cx), cx);
-        } else if let Some(settings) = &self.settings {
-            window.focus(&settings.input.read(cx).focus_handle(cx), cx);
+        } else if self.settings.is_some() {
+            // Open on the visible close control at the top of the panel; on a
+            // short/high-DPI window the model input card can sit below the fold.
+            window.focus(&self.settings_close_focus, cx);
         } else if self.workspace_panel.is_some() {
             window.focus(&self.workspace_close_focus, cx);
         } else if let Some(browser) = &self.memory_search {

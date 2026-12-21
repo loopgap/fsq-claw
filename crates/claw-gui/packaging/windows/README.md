@@ -10,11 +10,13 @@ alongside the GPUI main window. Debug builds keep the console for diagnostics;
 
 ## Icon
 
-`build.rs` compiles `src/native/icon.rc`, which embeds
-`src/native/icons/icon.ico` into the native binary. Verify with
-`dumpbin /headers target/release/claw-gpui.exe`: the optional header shows
-subsystem `Windows GUI` (subsystem value 2) and the icon resource group is
-present.
+`build.rs` generates a Windows resource file in `OUT_DIR` containing both the
+icon (`src/native/icons/icon.ico`) and a `VERSIONINFO` table whose
+`FileVersion`/`ProductVersion` strings and numeric fields come from the Cargo
+package version. Verify with `dumpbin /headers target/release/claw-gpui.exe`:
+the optional header shows subsystem `Windows GUI` (subsystem value 2), and
+`(Get-Item target/release/claw-gpui.exe).VersionInfo` reports the package
+version in `FileVersion` and `ProductVersion`.
 
 ## Beta boundary
 

@@ -2234,7 +2234,10 @@ impl NativeChat {
                 theme,
             )));
         }
-        if run.state.is_terminal() || run.state == RunLifecycleState::Cancelling {
+        // Recovery-gated runs reject cancel in the facade (the uncertain side
+        // effect needs an operator recovery decision), so do not surface a
+        // Cancel run control that can never succeed in that state.
+        if !Session::cancelable(run) {
             return None;
         }
         let mut buttons = div().flex().flex_none().items_center().flex_wrap().gap_2();

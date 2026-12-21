@@ -32,7 +32,7 @@ CAPABILITY_PROBE = " && ".join((
     "patch --version | grep -q 'GNU patch'",
     r"uv --version | grep -Eq '^uv 0\.13\.15( |$)'",
     "uv run --no-project --offline --no-python-downloads --managed-python --python 3.15.3 python --version | grep -Fqx 'Python 3.15.3'",
-    "pkg-config --atleast-version=2.70 glib-2.0 && pkg-config --exists gobject-2.0 gio-2.0",
+    "pkg-config --atleast-version=2.70 glib-2.0 && pkg-config --exists gobject-2.0 gio-2.0 fontconfig",
     # GPUI needs the linkable development libraries even on headless test hosts.
     "printf '%s\\n' '#include <xkbcommon/xkbcommon-x11.h>' '#include <wayland-client.h>' "
     "'int main(void) { return 0; }' | cc -x c - -o /dev/null -lxkbcommon-x11 -lxkbcommon -lxcb -lwayland-client",

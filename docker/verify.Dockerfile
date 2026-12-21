@@ -1,7 +1,7 @@
 # One verification image: modern native checks and isolated GLIBC <= 2.31 deployment SDK.
 # Build from the repository root; use an isolated DOCKER_CONFIG if the host credential helper is unavailable.
 # IMAGE-REF: fsq-claw-verify:20261221
-# IMAGE-ID-PIN: sha256:0eb0fd5584dbaa064946ec206e2a4789b368b895f8d3b3953d477b33a8a643d9
+# IMAGE-ID-PIN: sha256:092fdac3ad277a64066a610f088dd4a55606db67bc887ceeb5fa104411cf77dd
 # The pin is updated only after the candidate image passes its real capability and deployment checks.
 FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS rust
 
@@ -27,7 +27,7 @@ RUN printf 'Acquire::Retries "2"; Acquire::http::Timeout "20"; Acquire::https::T
  && apt-get update \
  && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
       ca-certificates gcc g++ libc6-dev make pkg-config binutils file python3 \
-      libglib2.0-dev patch wget xz-utils git ripgrep qemu-user libssl-dev patchelf \
+      libglib2.0-dev libfontconfig1-dev patch wget xz-utils git ripgrep qemu-user libssl-dev patchelf \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=rust /usr/local/rustup /usr/local/rustup
 COPY --from=rust /usr/local/cargo /usr/local/cargo

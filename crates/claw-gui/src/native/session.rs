@@ -242,6 +242,13 @@ impl Session {
             })
     }
 
+    pub(super) fn cancelable(run: &RunSnapshot) -> bool {
+        !run.state.is_terminal()
+            && run.state != RunLifecycleState::Cancelling
+            && run.state != RunLifecycleState::RecoveryRequired
+            && !run.recovery_required
+    }
+
     pub(super) fn can_send(&self) -> bool {
         !self.thread_id.is_empty()
             && !self.busy
@@ -3288,6 +3295,26 @@ mod tests {
         assert!(session.check_action(&shown, &changed).is_err());
         session.thread_id = "switched".into();
         assert!(session.check_action(&shown, &shown).is_err());
+    }
+
+    #[test]
+    fn cancel_control_is_hidden_for_recovery_gated_or_settled_runs() {
+        assert!(!Session::cancelable(&snapshot(
+            RunLifecycleState::RecoveryRequired
+        )));
+        let mut recovering = snapshot(RunLifecycleState::Running);
+        recovering.recovery_required = true;
+        assert!(!Session::cancelable(&recovering));
+        assert!(!Session::cancelable(&snapshot(
+            RunLifecycleState::Cancelling
+        )));
+        assert!(!Session::cancelable(&snapshot(
+            RunLifecycleState::Completed
+        )));
+        assert!(Session::cancelable(&snapshot(RunLifecycleState::Running)));
+        assert!(Session::cancelable(&snapshot(
+            RunLifecycleState::WaitingConfirmation
+        )));
     }
 
     #[test]
