@@ -189,6 +189,26 @@ tests/test_gated_inputs.py
 
 可能联动（不在本 manifest 内，实施时若需触碰须补充审批）：`tests/test_mainline_run.py`、`tools/embodied/tests/test_quality_check.py`、`scripts/runtime-contracts.json`、`scripts/quality-budgets.py`、`scripts/verification-image.py`、`scripts/quality-container.py`。
 
+#### 8.3.1 修订 1（2026-12-22，B8 DECISION_REQUEST → Organizer 裁决 A；待 §8.3 人工补充审批生效）
+
+- **理由**：实施按已批准 §5.1 在报告 repository 平铺新增 7 个绑定字段（gatedFingerprint/finalGatedFingerprint/gatedFingerprintStable/gatedInputs/gatedDirtyPaths/lockfileHash/imageToolchainPin）；联动测试 `tools/embodied/tests/test_quality_check.py` 的 schema2 用例锁定 repository 平铺键集合，1 FAIL（其余 36 过 1 跳过，日志 `.tmp/linked_qc.log`）。**裁决 A**：将该联动测试补入 manifest，仅在其 repository additions 集合登记上述 7 个已批准新键；批准设计不变（body fingerprint `e46742f0…51813` 不变）。选项 B（嵌套 gatedBinding 子对象）改变已批准报告形状、须重出 proposal，否决。
+- **修订后 manifest（8 文件，§8.3 枚举序 + 新增行）**：
+
+```
+scripts/quality-check.py
+scripts/mainline-required-progress.py
+scripts/mainline-workflow.py
+scripts/quality-gates.json
+tests/test_mainline_workflow.py
+tests/test_mainline_required_progress.py
+tests/test_gated_inputs.py
+tools/embodied/tests/test_quality_check.py
+```
+
+- **修订 manifest SHA-256**：`c53d4ffafaaa4216dbcf3ec7c0b12f3c9db87cd28329331ad9bd5d4e2afb5e39`。
+- **指纹口径澄清（Organizer 独立复算）**：已批准值 `c120f924…d9cb2` 实际按「§8.3 枚举序 + 每行 LF 结尾 + UTF-8」复现一致；§8.1 的「sorted」措辞与实际计算不符（sorted+LF 口径 7 文件为 `6f134194dc9495946b6c3c8b150cbb98a1ea3183c9785e09074bd8eeb7817c07`）。本修订以可复现的枚举序口径为准；8 文件 sorted+LF 变体 `f7bee499ba47029df454d60c2dc9d540fec53893cab4b90d91c09d4b0cdfec02` 一并登记备查。复算脚本 `.tmp/b8-manifest-hash.py`。
+- **约束**：新增文件仅允许改 schema2 repository additions 键集合登记；若需改 fixture `tests/fixtures/quality-report-schema2.json`（第 9 文件）→ 重新 DECISION_REQUEST。**补充批准生效前 B8 不得改动该联动文件**（可准备 patch + 只读核实 fixture requiredObjectKeys 为子集）；8 文件批次 commit 以补充批准为前置。原 7 文件批准继续有效，body/有效期/回滚不变。
+
 ## 9. 有效期
 
 - 本审批 fingerprint 有效期至**下一次全量门收口完成**，或自审批日起 **30 天**（以先到者为准）。
