@@ -41,15 +41,15 @@ python -B deploy/radxa-zero3w/tools/open-rufus.py --image "D:/Radxa/final/fsq-te
 
 ## 5. 1G 网盘包
 
-大文件放网盘时用 `package-cloud.py`；文档和构建代码留在 GitHub。输出目录只保留三类：`README.md`、zip 分片、工具压缩包。
+大文件放网盘时用 `package-cloud.py`；文档和构建代码留在 GitHub。输出目录只保留三类：`README.pdf`、zip 分片、工具压缩包。
 
 ```powershell
-python deploy/radxa-zero3w/tools/package-cloud.py --image "D:/Radxa/final/fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img.xz" --out "D:/Radxa/upload/fsq-r5-1g" --name fsq-r5-1g
+python deploy/radxa-zero3w/tools/package-cloud.py --image "D:/Radxa/final/fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img.xz" --out "D:/Radxa/upload/fsq-r5-1g" --name fsq-r5-1g --parts 20
 ```
 
-- 默认 95 MiB 分片，避免常见 100 MB 单文件限制；`--part-size-mb` 可调。
-- 生成 `README.md`、`fsq-r5-1g.part01..16.zip`、`fsq-r5-1g-tools.zip`。
-- 每个 part 先打成 zip，云盘只接收 zip；合并工具直接读取 zip 内条目，不展开全部分片到磁盘。
+- 默认 90 MiB 分片；当前 1G 包固定 20 片（约 74 MB/片），留足常见 100 MB 限制余量。
+- 生成 `README.pdf`、`fsq-r5-1g-01..20.zip`、`fsq-r5-1g-tools.zip`。
+- 每个分片先打成 zip；合并工具直接读取 zip 内条目，不展开全部分片到磁盘。
 - `tools.zip` 内含 `merge.cmd`、`merge.ps1`、`merge.sh`、`fsq-r5-1g.sha256`、manifest、tools、package.json。
 - Windows：解压 tools 压缩包后双击 `merge.cmd`。
 - macOS/Linux：`unzip fsq-r5-1g-tools.zip && sh merge.sh`。

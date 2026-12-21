@@ -1,6 +1,6 @@
 # 镜像分发、切片与云盘上传
 
-本文只描述 **general-r5 / 1G 版本** 的本地产物和后续分发规则。当前已生成 `D:/Radxa/upload/fsq-r5-1g/` 网盘包（16 片，95 MiB/片），尚未上传任何云盘。
+本文只描述 **general-r5 / 1G 版本** 的本地产物和后续分发规则。当前已生成 `D:/Radxa/upload/fsq-r5-1g/` 网盘包（20 片，约 74 MB/片），已上传蓝奏云：[发布目录](https://wwbmu.lanzoue.com/b01giko03e)（密码 `gufq`）。
 
 ## 1. 当前状态
 
@@ -10,7 +10,7 @@
 - raw 大小：8,074,662,912 bytes
 - raw SHA-256：`877c757cdfe05f64e774532a124890192d706301d6049ee2dcb1c49a652cee67`
 - 同目录 sidecar：`.sha256`、`.manifest.json`、`.tools.txt`
-- 分发状态：**LOCAL ONLY / NOT UPLOADED**
+- 分发状态：**已上传蓝奏云**：`https://wwbmu.lanzoue.com/b01giko03e`，密码 `gufq`；云盘目录 22 项（`README.pdf` + 20 个分片 + `fsq-r5-1g-tools.zip`）
 - 2026-12-21 第二块实板（`192.168.137.86`）重刷上一版 lean final（`77b94914…`；非当前 `c1c24…` 整盘）：IMX219、Microduck、ONNX、NPU、LAN 与 preflight 通过；证据 `.sisyphus/evidence/radxa-image-20261221-new-board/`。
 - 烧录边界：2026-12-20 实板已重刷 lean final，HIL 在实板通过 LAN 首启、HTTPS、Host/Gateway、蓝牙、相机采集、ONNX、NPU 推理和真实 DHCP 漂移 `.80→.97→.80`。当前 final 已切到 lean 变体（仅移除 tests/board 诊断脚本，保留 Microduck/robotd/ONNX/模型，补 `claw` RUNPATH），运行时代码未变。实板重刷并逐字节验证的是上一版 lean final（`77b94914…`）；当前 netwatch final 新增的 watchdog/camera helper 与 unit 已在 `192.168.137.86` 安装并哈希一致，整盘尚未重刷 `c1c24…`。相机近黑原因为设备外壳未开，优化曝光/增益后抓图可见，非相机故障。真实机器人运动、真实 provider 和浏览器人工交互仍未验收。
 - SSH：**BOARD VERIFIED on `77b94914…` / `c1c24…` FULL REFLASH PENDING**。当前 final 的 `radxa` shadow `lastchg=20805`、`min=0`、`max=99999`，密码为 `radxa`，home 为 `/home/radxa`；QEMU 内 `radxa/radxa` 登录通过，实板 `192.168.137.86` SSH 也已通过。当前 `c1c24…` 仅通过 SSH 安装同等 watchdog/camera 资产，未整盘重刷。
@@ -32,22 +32,22 @@
 
 ## 3. 网盘与 GitHub 分工
 
-- 网盘目录只放三类：`README.md`、`fsq-r5-1g.part01..16.zip`、`fsq-r5-1g-tools.zip`（内含 `merge.cmd`、`merge.ps1`、`merge.sh`、`fsq-r5-1g.sha256`、manifest、tools、package.json）。
+- 网盘目录只放三类：`README.pdf`、`fsq-r5-1g-01..20.zip`、`fsq-r5-1g-tools.zip`（内含 `merge.cmd`、`merge.ps1`、`merge.sh`、`fsq-r5-1g.sha256`、manifest、tools、package.json）。
 - GitHub 放**文档、构建脚本、测试代码**：`deploy/radxa-zero3w/` 下的说明、构建与验证脚本。不要把 8 GB raw 或 1.5 GB `.img.xz` 提交进仓库。
 - 每个版本使用独立目录，例如 `fsq-r5-1g/`。不要覆盖上一版同名文件。
 - 上传完成后先自行下载一次，按第 4 节完整校验，再把链接发给测试者。
 
 ## 4. 切片与自动合并
 
-默认按 **95 MiB** 分片，低于常见网盘 100 MB 单文件限制；也支持 `--part-size-mb` 调整。
+默认按 **90 MiB** 分片；当前 1G 包固定切成 **20 片**（约 74 MB/片），留足常见网盘 100 MB 限制余量。
 
 生成 1G 网盘目录：
 
 ```powershell
-python deploy/radxa-zero3w/tools/package-cloud.py --image "D:/Radxa/final/fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img.xz" --out "D:/Radxa/upload/fsq-r5-1g" --name fsq-r5-1g
+python deploy/radxa-zero3w/tools/package-cloud.py --image "D:/Radxa/final/fsq-test-1gb-camera-20261218-general-r5-ssh-headless-consistent.img.xz" --out "D:/Radxa/upload/fsq-r5-1g" --name fsq-r5-1g --parts 20
 ```
 
-输出目录只有三类：`README.md`、16 个 zip 分片 `fsq-r5-1g.part01..16.zip`、`fsq-r5-1g-tools.zip`。每个分片 zip 内含同名 part 文件；合并工具直接读取 zip，不先落盘展开全部分片。生成时先校验原镜像 SHA-256；不一致直接失败。
+输出目录只有三类：`README.pdf`、20 个 zip 分片 `fsq-r5-1g-01..20.zip`、`fsq-r5-1g-tools.zip`。每个分片 zip 内含同名分片文件；合并工具直接读取 zip，不先落盘展开全部分片。生成时先校验原镜像 SHA-256；不一致直接失败。
 
 合并：
 
@@ -58,7 +58,7 @@ python deploy/radxa-zero3w/tools/package-cloud.py --image "D:/Radxa/final/fsq-te
 
 `c1c24ce986c803f30f3d9abc81049bf5d78212e0073b53e55c773f101cf8a078`
 
-本次已实测：16 片经 `merge.cmd` 与 `merge.sh` 合并，SHA-256 均为 `c1c24…a078`；`xz -t` 通过。
+本次已实测：20 片经 `merge.cmd` 与 `merge.sh` 合并，SHA-256 均为 `c1c24…a078`；`xz -t` 通过。
 
 ## 5. 解压与烧录
 
@@ -74,7 +74,7 @@ python -B deploy/radxa-zero3w/tools/check-image.py --image "D:/Radxa/download/fs
 
 - [ ] `IMG_XZ_COUNT=1`
 - [ ] `.img.xz`、`.sha256`、`.manifest.json`、`.tools.txt` 全部存在
-- [ ] 网盘目录有 `README.md`、16 个 `.partNN.zip` 分片、`fsq-r5-1g-tools.zip`
+- [ ] 网盘目录有 `README.pdf`、20 个 `fsq-r5-1g-NN.zip` 分片、`fsq-r5-1g-tools.zip`
 - [ ] `sha256sum -c` 或 Windows `Get-FileHash` 通过
 - [ ] `xz -t` 通过
 - [ ] manifest 的 `image.sha256` 与实际文件一致

@@ -2,9 +2,11 @@
 
 本目录是 Radxa Zero 3W（RK3566 / aarch64 / 1 GiB RAM）测试镜像的板卡专属交付层：镜像构建、Windows 刷写、首次启动、SSH/串口验收、故障排查、本机 WSL 环境和 Wi-Fi/mDNS 说明都在这里。
 
-> 当前唯一交付（2026-12-20）：[general-r5 SSH headless 一致镜像](R5-CONSISTENCY-COMPARISON.md)。已纳入 Host、模型、服务、locale 和 LAN 修复。LAN 首启自动选择实际私有地址并生成板端证书，无固定 DHCP 地址或共享私钥。它从已验证的 pwfix2 派生，保守移除桌面/浏览器和非中英文 locale，保留硬件、媒体、开发工具与通用能力。最终哈希以 `D:/Radxa/final/` 的 `.sha256` 为准。2026-12-20 已重刷实板，LAN 首启、HTTPS 页面与运行时、蓝牙、相机采集、ONNX 和 NPU 推理通过；真实 DHCP 漂移 `.80→.97→.80` 已验证。相机近黑因外壳未开，优化 `exposure=4095,gain=8192` 后实板抓图可见，链路正常。当前 `c1c24…` netwatch final 尚未整盘重刷，实板验证对象为上一版 `77b94914…` 加同等 helper 资产哈希一致。证据见 `.sisyphus/evidence/radxa-image-20261220-board-verify/` 和 `.sisyphus/evidence/radxa-image-20261221-new-board/`。
+> 当前唯一交付（2026-12-21）：[general-r5 SSH headless 一致镜像](R5-CONSISTENCY-COMPARISON.md)，网盘发布层见 [releases/2026-12-21-1g/](releases/2026-12-21-1g/README.md)。已纳入 Host、模型、服务、locale 和 LAN 修复。LAN 首启自动选择实际私有地址并生成板端证书，无固定 DHCP 地址或共享私钥。它从已验证的 pwfix2 派生，保守移除桌面/浏览器和非中英文 locale，保留硬件、媒体、开发工具与通用能力。最终哈希以 `D:/Radxa/final/` 的 `.sha256` 为准。2026-12-20 已重刷实板，LAN 首启、HTTPS 页面与运行时、蓝牙、相机采集、ONNX 和 NPU 推理通过；真实 DHCP 漂移 `.80→.97→.80` 已验证。相机近黑因外壳未开，优化 `exposure=4095,gain=8192` 后实板抓图可见，链路正常。当前 `c1c24…` netwatch final 尚未整盘重刷，实板验证对象为上一版 `77b94914…` 加同等 helper 资产哈希一致。证据见 `.sisyphus/evidence/radxa-image-20261220-board-verify/` 和 `.sisyphus/evidence/radxa-image-20261221-new-board/`。
 
-> 文档分层：当前镜像事实与验证结果以 [R5-CONSISTENCY-COMPARISON.md](R5-CONSISTENCY-COMPARISON.md) 为准；操作步骤以 [FLASHING.md](FLASHING.md) 为准；本文件提供概览和入口；`tests/`、`TEST-REPORT.md`、`R2/R3/R4-*.md` 与 `image/IMAGE-FIX-PLAN.md` 是历史记录，不覆盖当前镜像结论。镜像哈希冲突时以 `.sha256` 和实测值为准。
+> 文档分层：当前镜像事实与验证结果以 [R5-CONSISTENCY-COMPARISON.md](R5-CONSISTENCY-COMPARISON.md) 为准；操作步骤以 [FLASHING.md](FLASHING.md) 为准；本文件提供概览和入口；`tests/`、`TEST-REPORT.md`、`R2/R3/R4-*.md` 与 `image/IMAGE-FIX-PLAN.md` 是历史记录，不覆盖当前镜像结论；发布事实按版本放 [releases/](releases/README.md)。镜像哈希冲突时以 `.sha256` 和实测值为准。
+
+> 当前网盘发布层：[2026-12-21-1g — Radxa Zero 3W 1G + Microduck](releases/2026-12-21-1g/README.md)，20 个 zip 分片，蓝奏云 [发布目录](https://wwbmu.lanzoue.com/b01giko03e) / 密码 `gufq`。
 
 > 历史快照：本文既有镜像与板端结果记录于 2026-11-21—2026-11-30，保留原构建与配置身份，不证明后续提交；2026-12-11 的部署、实机与镜像固化测试作为独立附录记录在 [TEST-REPORT.md §19–§21](TEST-REPORT.md)。工作区进度见[主线任务看板](../../docs/specs/2026-12-04-mainline-task-board.md)。**以下历史段落中列出的 `D:/Radxa/final` 旧文件均已删除；只保留测试结论和哈希审计，不代表当前可下载文件。**
 
@@ -24,6 +26,7 @@
 | --- | --- |
 | 把镜像写到 TF 卡、首次启动、SSH/串口连接 | [FLASHING.md](FLASHING.md) |
 | 本地产物、切片、云盘上传和下载校验 | [DISTRIBUTION.md](DISTRIBUTION.md) |
+| 当前网盘发布（Radxa 1G + Microduck） | [releases/2026-12-21-1g/README.md](releases/2026-12-21-1g/README.md) |
 | 单测试 Wi-Fi、mDNS、Windows/Android/iPhone 接入 | [NETWORKING.md](NETWORKING.md) |
 | 起不来、没 IP、服务红字、OOM、日志收集 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
 | 改配置、重新 staging、RSDK 写入、压缩 | [image/README.md](image/README.md) |
