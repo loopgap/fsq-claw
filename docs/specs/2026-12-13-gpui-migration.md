@@ -121,6 +121,9 @@ The proposed OSV replacement must pin the scanner and locally mounted database b
 
 These are tracked as follow-ups, not implemented in the beta slice. Direction note: opencode v2.6 has moved from Electron to a native Rust UI, which corroborates the Q3=B native-direction choice.
 
+> 2026-12-22 设计裁决登记（单一事实源）：Q1=A 扩展边界硬化、Q3=A+DIY schema-driven 设置与面板注册化、Q4 残留清理结果、Q2/Q5/Q6/Q7 推荐，统一见
+> `docs/specs/2026-12-21-0.0.1-beta-final-spec.md` §13「Post-beta 设计裁决登记」。本节 1–6 条保留为具体 GUI backlog，与该节 Q3 条目一致，不另立第二套结论。
+
 1. **Settings partitioning and search.** Split the settings card into grouped sections; add an in-panel search/filter. Extend the theme token set and run a WCAG 2.2 contrast calibration for light and dark themes (text, focus, warning/danger on tinted surfaces).
 2. **Configurable key bindings.** The current `bind_keys` mapping is static; make shortcuts user-configurable through settings, with conflicts resolved deterministically.
 3. **Unified Command Palette.** Merge session search, panel switching and actions into a single Ctrl/Cmd+K palette (the current search and panel buttons are separate entry points).
