@@ -344,6 +344,16 @@ pub struct GuiConfig {
     /// UI locale: `"en"` or `"zh-CN"`. Defaults to `"en"`.
     #[serde(default = "default_gui_locale")]
     pub locale: String,
+    /// Appearance theme: `"light"`, `"dark"`, or `"system"` (follow the OS
+    /// appearance). Aligned with the TUI `theme` preference.
+    #[serde(default = "default_gui_theme")]
+    pub theme: String,
+    /// Show timestamps in chat messages.
+    #[serde(default)]
+    pub show_timestamps: bool,
+    /// Compact mode: reduce padding and spacing.
+    #[serde(default)]
+    pub compact_mode: bool,
 }
 
 impl Default for GuiConfig {
@@ -352,6 +362,9 @@ impl Default for GuiConfig {
             font_size: default_gui_font_size(),
             sidebar_width: default_gui_sidebar_width(),
             locale: default_gui_locale(),
+            theme: default_gui_theme(),
+            show_timestamps: false,
+            compact_mode: false,
         }
     }
 }
@@ -457,6 +470,12 @@ pub struct GuiConfigPatch {
     pub sidebar_width: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_timestamps: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_mode: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -610,6 +629,20 @@ impl ConfigPatch {
                 }
                 config.gui.locale = locale.to_string();
             }
+            if let Some(theme) = gui.theme.as_deref().map(str::trim) {
+                if !matches!(theme, "light" | "dark" | "system") {
+                    return Err(claw_api::ClawError::Config(
+                        "GUI theme must be \"light\", \"dark\", or \"system\"".to_string(),
+                    ));
+                }
+                config.gui.theme = theme.to_string();
+            }
+            if let Some(show_timestamps) = gui.show_timestamps {
+                config.gui.show_timestamps = show_timestamps;
+            }
+            if let Some(compact_mode) = gui.compact_mode {
+                config.gui.compact_mode = compact_mode;
+            }
         }
         if let Some(workspace) = &self.workspace {
             let root_changed = workspace.root.is_some();
@@ -704,6 +737,10 @@ fn default_gui_sidebar_width() -> u16 {
 
 fn default_gui_locale() -> String {
     "en".to_string()
+}
+
+fn default_gui_theme() -> String {
+    "system".to_string()
 }
 
 fn default_log_retention_days() -> u32 {
@@ -2483,6 +2520,9 @@ temperature = 0.99
                 font_size: Some(16),
                 sidebar_width: Some(300),
                 locale: None,
+                theme: None,
+                show_timestamps: None,
+                compact_mode: None,
             }),
             ..Default::default()
         };
@@ -2513,6 +2553,9 @@ temperature = 0.99
                     font_size: Some(17),
                     sidebar_width: None,
                     locale: None,
+                    theme: None,
+                    show_timestamps: None,
+                    compact_mode: None,
                 }),
                 ..Default::default()
             },
@@ -2551,6 +2594,9 @@ temperature = 0.99
                         font_size: Some(25),
                         sidebar_width: None,
                         locale: None,
+                        theme: None,
+                        show_timestamps: None,
+                        compact_mode: None,
                     }),
                     ..Default::default()
                 })

@@ -2742,7 +2742,7 @@ impl Render for NativeChat {
                 self.restore_focus(window, cx);
             }
         }
-        let theme = Theme::for_window(window);
+        let theme = Theme::for_preference(window, self.theme_preference);
         let compact = window.viewport_size().width < px(COMPACT_WIDTH);
         let short = window.viewport_size().height < px(SHORT_HEIGHT);
         if let Some(search) = &mut self.search {

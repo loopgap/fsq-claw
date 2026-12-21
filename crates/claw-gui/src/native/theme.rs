@@ -24,6 +24,35 @@ pub(super) fn reading_font() -> gpui::Font {
     FONT.clone()
 }
 
+/// Appearance preference resolved from `config.gui.theme`.
+///
+/// `System` follows the OS window appearance; `Light`/`Dark` force a scheme.
+/// All surface colors in the render tree resolve through the semantic tokens
+/// on [`Theme`]; components must not reference raw color literals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    /// Resolve a raw `config.gui.theme` value. Unknown/empty values fall back
+    /// to [`ThemePreference::System`].
+    pub(super) fn from_config(value: &str) -> Self {
+        match value.trim() {
+            "light" => ThemePreference::Light,
+            "dark" => ThemePreference::Dark,
+            "system" | "" => ThemePreference::System,
+            _ => ThemePreference::System,
+        }
+    }
+}
+
+/// Semantic color roles for the native surface. Every role is mapped to a
+/// concrete palette by the active scheme; render code reads the role, never
+/// a hex literal.
 #[derive(Clone, Copy)]
 pub(super) struct Theme {
     pub canvas: u32,
@@ -46,46 +75,66 @@ pub(super) struct Theme {
 }
 
 impl Theme {
+    /// Light scheme palette mapped onto the semantic tokens.
+    fn light() -> Self {
+        Self {
+            canvas: 0xfbfcff,
+            sidebar: 0xeff1f8,
+            surface: 0xffffff,
+            hover: 0xe1e5f1,
+            line: 0xdfe2ef,
+            text: 0x222537,
+            secondary: 0x60677c,
+            accent: 0x5454c6,
+            on_accent: 0xffffff,
+            bubble: 0xebedfc,
+            selection: 0xccd2ff,
+            online: 0x22755d,
+            warning: 0xfff3df,
+            on_warning: 0x78410f,
+            danger: 0xffebef,
+            on_danger: 0xa52943,
+            shadow: 0x202b5310,
+        }
+    }
+
+    /// Dark scheme palette mapped onto the semantic tokens.
+    fn dark() -> Self {
+        Self {
+            canvas: 0x141620,
+            sidebar: 0x1c1f2d,
+            surface: 0x272b3b,
+            hover: 0x393d50,
+            line: 0x34394c,
+            text: 0xf1f3ff,
+            secondary: 0xb1b7cd,
+            accent: 0xafb2ff,
+            on_accent: 0x1c1b43,
+            bubble: 0x303455,
+            selection: 0x464e8b,
+            online: 0x73d8b2,
+            warning: 0x423323,
+            on_warning: 0xffcf8d,
+            danger: 0x482932,
+            on_danger: 0xffafbb,
+            shadow: 0x02030b33,
+        }
+    }
+
     pub fn for_window(window: &Window) -> Self {
         match window.appearance() {
-            WindowAppearance::Light | WindowAppearance::VibrantLight => Self {
-                canvas: 0xfbfcff,
-                sidebar: 0xeff1f8,
-                surface: 0xffffff,
-                hover: 0xe1e5f1,
-                line: 0xdfe2ef,
-                text: 0x222537,
-                secondary: 0x60677c,
-                accent: 0x5454c6,
-                on_accent: 0xffffff,
-                bubble: 0xebedfc,
-                selection: 0xccd2ff,
-                online: 0x22755d,
-                warning: 0xfff3df,
-                on_warning: 0x78410f,
-                danger: 0xffebef,
-                on_danger: 0xa52943,
-                shadow: 0x202b5310,
-            },
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self {
-                canvas: 0x141620,
-                sidebar: 0x1c1f2d,
-                surface: 0x272b3b,
-                hover: 0x393d50,
-                line: 0x34394c,
-                text: 0xf1f3ff,
-                secondary: 0xb1b7cd,
-                accent: 0xafb2ff,
-                on_accent: 0x1c1b43,
-                bubble: 0x303455,
-                selection: 0x464e8b,
-                online: 0x73d8b2,
-                warning: 0x423323,
-                on_warning: 0xffcf8d,
-                danger: 0x482932,
-                on_danger: 0xffafbb,
-                shadow: 0x02030b33,
-            },
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::light(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::dark(),
+        }
+    }
+
+    /// Resolve the active scheme from the configured preference. `System`
+    /// defers to the window appearance; `Light`/`Dark` force the scheme.
+    pub fn for_preference(window: &Window, preference: ThemePreference) -> Self {
+        match preference {
+            ThemePreference::Light => Self::light(),
+            ThemePreference::Dark => Self::dark(),
+            ThemePreference::System => Self::for_window(window),
         }
     }
 

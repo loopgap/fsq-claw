@@ -2,13 +2,13 @@
 //! changes through the governance chain, backed by the shared facade.
 
 use super::i18n::{Locale, Notice, render, translate, translate_args};
-use super::theme::{Icon, TARGET, Theme, icon_button};
+use super::theme::{Icon, TARGET, Theme, ThemePreference, icon_button};
 use super::*;
 use claw_api::{
     EccCycleProjection, EccReviewDecision, EccReviewStatus, GovernanceDecision, GovernanceDomain,
     GovernanceProposal, GovernanceStatus, ProviderCapabilities,
 };
-use claw_config::{AgentConfigPatch, ConfigPatch, GuiConfigPatch};
+use claw_config::{AgentConfigPatch, ConfigPatch, GuiConfig, GuiConfigPatch};
 use gpui::{Div, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle, Stateful, transparent_black};
 
 const REQUESTER: &str = "gpui-settings";
@@ -34,6 +34,15 @@ pub(super) enum SettingsAction {
     },
     SetLocale {
         locale: Locale,
+    },
+    SetTheme {
+        theme: String,
+    },
+    SetShowTimestamps {
+        enabled: bool,
+    },
+    SetCompactMode {
+        enabled: bool,
     },
     /// Record the human review decision for one reviewable ECC cycle. The
     /// backend limits this to review status and audit data; it never activates
@@ -205,6 +214,22 @@ pub(super) async fn execute(runtime: &GuiRuntime, action: SettingsAction) -> Set
             Ok(()) => notice = Some(Notice::key("settings.locale")),
             Err(message) => error = Some(message),
         },
+        SettingsAction::SetTheme { theme } => match set_theme(runtime, theme).await {
+            Ok(()) => notice = Some(Notice::key("settings.themeApplied")),
+            Err(message) => error = Some(message),
+        },
+        SettingsAction::SetShowTimestamps { enabled } => {
+            match set_show_timestamps(runtime, enabled).await {
+                Ok(()) => notice = Some(Notice::key("settings.timestampsApplied")),
+                Err(message) => error = Some(message),
+            }
+        }
+        SettingsAction::SetCompactMode { enabled } => {
+            match set_compact_mode(runtime, enabled).await {
+                Ok(()) => notice = Some(Notice::key("settings.compactApplied")),
+                Err(message) => error = Some(message),
+            }
+        }
         SettingsAction::ReviewEcc { cycle_id, decision } => {
             let facade = runtime.facade();
             match facade.review_ecc_cycle(&cycle_id, decision).await {
@@ -300,6 +325,9 @@ fn locale_patch(locale: Locale) -> ConfigPatch {
             font_size: None,
             sidebar_width: None,
             locale: Some(locale.code().to_owned()),
+            theme: None,
+            show_timestamps: None,
+            compact_mode: None,
         }),
         ..Default::default()
     }
@@ -338,6 +366,81 @@ fn confirm_locale(
         return Err(Notice::key("settings.localeReadbackMismatch"));
     }
     Ok(())
+}
+
+fn confirm_gui(
+    runtime: &GuiRuntime,
+    result: &claw_api::ConfigUpdateResult,
+    path: &str,
+    matches: &dyn Fn(&GuiConfig) -> bool,
+) -> Result<(), Notice> {
+    let snapshot = runtime.facade().current_snapshot();
+    if result.changed_fields != [path] || !result.active_for_new_requests || result.restart_required
+    {
+        return Err(Notice::key("settings.receiptMismatch"));
+    }
+    if result.fingerprint != snapshot.fingerprint || result.generation != snapshot.generation {
+        return Err(Notice::key("settings.readbackMismatch"));
+    }
+    if !matches(&snapshot.config.gui) {
+        return Err(Notice::key("settings.guiReadbackMismatch"));
+    }
+    Ok(())
+}
+
+fn gui_patch(
+    theme: Option<String>,
+    show_timestamps: Option<bool>,
+    compact_mode: Option<bool>,
+) -> ConfigPatch {
+    ConfigPatch {
+        gui: Some(GuiConfigPatch {
+            font_size: None,
+            sidebar_width: None,
+            locale: None,
+            theme,
+            show_timestamps,
+            compact_mode,
+        }),
+        ..Default::default()
+    }
+}
+
+async fn set_theme(runtime: &GuiRuntime, theme: String) -> Result<(), Notice> {
+    let facade = runtime.facade();
+    let result = facade
+        .update_config(gui_patch(Some(theme.clone()), None, None))
+        .await
+        .map_err(|failure| {
+            Notice::key_args("settings.saveFailed", vec![("error", failure.to_string())])
+        })?;
+    confirm_gui(runtime, &result, "gui.theme", &|gui| gui.theme == theme)
+}
+
+async fn set_show_timestamps(runtime: &GuiRuntime, enabled: bool) -> Result<(), Notice> {
+    let facade = runtime.facade();
+    let result = facade
+        .update_config(gui_patch(None, Some(enabled), None))
+        .await
+        .map_err(|failure| {
+            Notice::key_args("settings.saveFailed", vec![("error", failure.to_string())])
+        })?;
+    confirm_gui(runtime, &result, "gui.show_timestamps", &|gui| {
+        gui.show_timestamps == enabled
+    })
+}
+
+async fn set_compact_mode(runtime: &GuiRuntime, enabled: bool) -> Result<(), Notice> {
+    let facade = runtime.facade();
+    let result = facade
+        .update_config(gui_patch(None, None, Some(enabled)))
+        .await
+        .map_err(|failure| {
+            Notice::key_args("settings.saveFailed", vec![("error", failure.to_string())])
+        })?;
+    confirm_gui(runtime, &result, "gui.compact_mode", &|gui| {
+        gui.compact_mode == enabled
+    })
 }
 
 async fn apply_model(
@@ -414,11 +517,11 @@ async fn read_snapshot(runtime: &GuiRuntime) -> Result<SettingsSnapshot, Notice>
             .list_governance_proposals()
             .await
             .map_err(|failure| failure.to_string()),
-        theme: before.config.tui.theme.clone(),
+        theme: before.config.gui.theme.clone(),
         font_size: before.config.gui.font_size,
         sidebar_width: before.config.gui.sidebar_width,
-        show_timestamps: before.config.tui.show_timestamps,
-        compact_mode: before.config.tui.compact_mode,
+        show_timestamps: before.config.gui.show_timestamps,
+        compact_mode: before.config.gui.compact_mode,
         workspace_root: before.config.workspace.root.display().to_string(),
         managed_roots: before
             .config
@@ -554,6 +657,9 @@ enum SettingsButtonAction {
     Reject(String),
     Apply(String),
     SetLocale(Locale),
+    SetTheme(String),
+    SetShowTimestamps(bool),
+    SetCompactMode(bool),
     CancelConfirm,
     ApproveEcc(String),
     RejectEcc(String),
@@ -781,6 +887,7 @@ impl NativeChat {
         panel.state = match response.snapshot {
             Ok(snapshot) => {
                 panel.locale = snapshot.locale;
+                self.theme_preference = ThemePreference::from_config(&snapshot.theme);
                 SettingsState::Ready(Box::new(snapshot))
             }
             Err(error) => SettingsState::Unavailable(error),
@@ -900,6 +1007,15 @@ impl NativeChat {
             SettingsButtonAction::SetLocale(locale) => {
                 self.dispatch_settings(SettingsAction::SetLocale { locale }, cx)
             }
+            SettingsButtonAction::SetTheme(theme) => {
+                self.dispatch_settings(SettingsAction::SetTheme { theme }, cx)
+            }
+            SettingsButtonAction::SetShowTimestamps(enabled) => {
+                self.dispatch_settings(SettingsAction::SetShowTimestamps { enabled }, cx)
+            }
+            SettingsButtonAction::SetCompactMode(enabled) => {
+                self.dispatch_settings(SettingsAction::SetCompactMode { enabled }, cx)
+            }
         }
     }
 
@@ -953,7 +1069,13 @@ impl NativeChat {
             return;
         }
         if event.keystroke.key == "escape" {
-            self.close_settings(window, cx);
+            let closes_on_escape = self
+                .active_panel_descriptor()
+                .map(|descriptor| descriptor.escape_closes)
+                .unwrap_or(true);
+            if closes_on_escape {
+                self.close_settings(window, cx);
+            }
             cx.stop_propagation();
         } else if event.keystroke.key == "enter" && input.focus_handle(cx).is_focused(window) {
             self.propose_model(window, cx);
@@ -1205,76 +1327,29 @@ impl NativeChat {
                 }
                 body = body.child(models_card);
 
-                let appearance = card(theme)
-                    .child(card_title(translate(
-                        snapshot.locale,
-                        "settings.appearance",
-                    )))
-                    .child(info_row(
-                        translate(snapshot.locale, "settings.theme"),
-                        snapshot.theme.clone(),
-                        theme,
-                    ))
-                    .child(info_row(
-                        translate(snapshot.locale, "settings.fontSize"),
-                        translate_args(
-                            snapshot.locale,
-                            "settings.pixels",
-                            &[("value", snapshot.font_size.to_string())],
-                        ),
-                        theme,
-                    ))
-                    .child(info_row(
-                        translate(snapshot.locale, "settings.sidebarWidth"),
-                        translate_args(
-                            snapshot.locale,
-                            "settings.pixels",
-                            &[("value", snapshot.sidebar_width.to_string())],
-                        ),
-                        theme,
-                    ))
-                    .child(info_row(
-                        translate(snapshot.locale, "settings.timestamps"),
-                        if snapshot.show_timestamps {
-                            translate(snapshot.locale, "settings.streamOn")
-                        } else {
-                            translate(snapshot.locale, "settings.streamOff")
-                        }
-                        .into(),
-                        theme,
-                    ))
-                    .child(info_row(
-                        translate(snapshot.locale, "settings.compact"),
-                        if snapshot.compact_mode {
-                            translate(snapshot.locale, "settings.streamOn")
-                        } else {
-                            translate(snapshot.locale, "settings.streamOff")
-                        }
-                        .into(),
-                        theme,
-                    ))
-                    .child(info_row(
-                        translate(snapshot.locale, "settings.workspaceRoot"),
-                        snapshot.workspace_root.clone(),
-                        theme,
-                    ))
-                    .child(info_row(
-                        translate(snapshot.locale, "settings.managedRoots"),
-                        if snapshot.managed_roots.is_empty() {
-                            translate(snapshot.locale, "settings.capNone").into()
-                        } else {
-                            snapshot.managed_roots.join("、")
-                        },
-                        theme,
-                    ))
-                    .child(locale_row(cx, snapshot.locale, busy, theme))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(rgb(theme.secondary))
-                            .child(translate(snapshot.locale, "settings.treeNote")),
-                    );
+                let mut appearance = card(theme).child(card_title(translate(
+                    snapshot.locale,
+                    "settings.appearance",
+                )));
+                for descriptor in
+                    settings_schema::fields_in_section(settings_schema::FieldSection::Appearance)
+                {
+                    appearance = appearance
+                        .child(self.descriptor_row(cx, descriptor, snapshot, busy, theme));
+                }
+                for descriptor in
+                    settings_schema::fields_in_section(settings_schema::FieldSection::Workspace)
+                {
+                    appearance = appearance
+                        .child(self.descriptor_row(cx, descriptor, snapshot, busy, theme));
+                }
+                let appearance = appearance.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(rgb(theme.secondary))
+                        .child(translate(snapshot.locale, "settings.treeNote")),
+                );
                 body = body.child(appearance);
 
                 let input_row = div()
@@ -1420,9 +1495,13 @@ impl NativeChat {
                 cx.stop_propagation();
             }
         }));
+        let panel_title_key = self
+            .active_panel_descriptor()
+            .and_then(|descriptor| descriptor.title_key)
+            .unwrap_or("settings.title");
         div()
             .id("settings-panel")
-            .aria_label(translate(self.locale, "settings.title"))
+            .aria_label(translate(self.locale, panel_title_key))
             .flex()
             .flex_col()
             .flex_1()
@@ -1447,12 +1526,109 @@ impl NativeChat {
                             .flex_1()
                             .min_w_0()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(translate(panel.locale, "settings.title")),
+                            .child(translate(panel.locale, panel_title_key)),
                     )
                     .child(refresh)
                     .child(close),
             )
             .child(body)
+    }
+
+    /// Render one schema descriptor row for the settings form. Editable
+    /// fields mount a patch control; read-only fields render the runtime
+    /// projection without a control.
+    fn descriptor_row(
+        &self,
+        cx: &mut Context<NativeChat>,
+        descriptor: &settings_schema::FieldDescriptor,
+        snapshot: &SettingsSnapshot,
+        busy: bool,
+        theme: Theme,
+    ) -> Div {
+        let label = translate(snapshot.locale, descriptor.label_key);
+        let lane_label = match descriptor.lane {
+            settings_schema::FieldLane::Editable => "settings.laneEdit",
+            settings_schema::FieldLane::ReadOnly => "settings.laneReadOnly",
+        };
+        let restart_label = descriptor
+            .restart_required
+            .then(|| translate(snapshot.locale, "settings.restartRequired"));
+        match descriptor.kind {
+            settings_schema::FieldKind::ThemeChoice => {
+                let choices = [
+                    ("system", "settings.themeSystem"),
+                    ("light", "settings.themeLight"),
+                    ("dark", "settings.themeDark"),
+                ];
+                let mut buttons = div().flex().flex_wrap().gap(px(8.));
+                for (value, label_key) in choices {
+                    let active = snapshot.theme == value;
+                    buttons = buttons.child(action_button(
+                        cx,
+                        format!("settings-theme-{value}"),
+                        translate(snapshot.locale, label_key).into(),
+                        SettingsButtonAction::SetTheme(value.to_owned()),
+                        if active {
+                            SettingsButtonStyle::Primary
+                        } else {
+                            SettingsButtonStyle::Plain
+                        },
+                        busy,
+                        theme,
+                    ));
+                }
+                label_control_row(label, lane_label, restart_label, buttons, theme)
+            }
+            settings_schema::FieldKind::Bool => {
+                let enabled = descriptor.path == "gui.show_timestamps" && snapshot.show_timestamps
+                    || descriptor.path == "gui.compact_mode" && snapshot.compact_mode;
+                let action = if descriptor.path == "gui.show_timestamps" {
+                    SettingsButtonAction::SetShowTimestamps(!enabled)
+                } else {
+                    SettingsButtonAction::SetCompactMode(!enabled)
+                };
+                let state_label = if enabled {
+                    translate(snapshot.locale, "settings.streamOn")
+                } else {
+                    translate(snapshot.locale, "settings.streamOff")
+                };
+                let buttons = div().flex().flex_wrap().gap(px(8.)).child(action_button(
+                    cx,
+                    format!("settings-bool-{}", descriptor.path),
+                    state_label.into(),
+                    action,
+                    SettingsButtonStyle::Plain,
+                    busy,
+                    theme,
+                ));
+                label_control_row(label, lane_label, restart_label, buttons, theme)
+            }
+            settings_schema::FieldKind::LocaleChoice => {
+                locale_row(cx, snapshot.locale, busy, theme)
+            }
+            settings_schema::FieldKind::Number => {
+                let value = if descriptor.path == "gui.font_size" {
+                    snapshot.font_size.to_string()
+                } else {
+                    snapshot.sidebar_width.to_string()
+                };
+                let text = translate_args(snapshot.locale, "settings.pixels", &[("value", value)]);
+                info_row(label, text, theme)
+            }
+            settings_schema::FieldKind::Text => {
+                let value = match descriptor.path {
+                    "workspace.root" => snapshot.workspace_root.clone(),
+                    _ => {
+                        if snapshot.managed_roots.is_empty() {
+                            translate(snapshot.locale, "settings.capNone").into()
+                        } else {
+                            snapshot.managed_roots.join("、")
+                        }
+                    }
+                };
+                info_row(label, value, theme)
+            }
+        }
     }
 }
 
@@ -1487,6 +1663,53 @@ fn info_row(label: &'static str, value: String, theme: Theme) -> Div {
                 .child(label),
         )
         .child(div().min_w_0().truncate().child(value))
+}
+
+/// Label + lane badge on the left, descriptor control on the right.
+fn label_control_row(
+    label: &'static str,
+    lane_label: &'static str,
+    restart_label: Option<&'static str>,
+    control: Div,
+    theme: Theme,
+) -> Div {
+    let mut badges = div().flex().flex_none().items_center().gap(px(6.));
+    badges = badges.child(
+        div()
+            .rounded(px(8.))
+            .px_2()
+            .text_size(px(11.))
+            .bg(rgb(theme.sidebar))
+            .text_color(rgb(theme.secondary))
+            .child(lane_label),
+    );
+    if let Some(restart_label) = restart_label {
+        badges = badges.child(
+            div()
+                .rounded(px(8.))
+                .px_2()
+                .text_size(px(11.))
+                .bg(rgb(theme.warning))
+                .text_color(rgb(theme.on_warning))
+                .child(restart_label),
+        );
+    }
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .child(div().text_color(rgb(theme.secondary)).child(label))
+                .child(badges),
+        )
+        .child(control)
 }
 
 fn locale_row(cx: &mut Context<NativeChat>, locale: Locale, busy: bool, theme: Theme) -> Div {
@@ -2044,6 +2267,7 @@ mod tests {
         config.agent.stream = false;
         config.agent.context_window = 16_384;
         config.agent.max_tokens = 512;
+        config.gui.theme = "dark".to_owned();
         config.providers.openai = Some(ProviderConfig {
             api_key: Some("test-only".into()),
             base_url: Some("http://127.0.0.1:1/v1".into()),
@@ -2082,7 +2306,7 @@ mod tests {
         assert!(!snapshot.streaming);
         assert!(snapshot.proposals.as_ref().is_ok_and(Vec::is_empty));
         // Appearance and workspace projection mirrors the durable config readback.
-        assert_eq!(snapshot.theme, "catppuccin_mocha");
+        assert_eq!(snapshot.theme, "dark");
         assert_eq!(snapshot.font_size, 14);
         assert_eq!(snapshot.sidebar_width, 256);
         assert!(!snapshot.show_timestamps);
