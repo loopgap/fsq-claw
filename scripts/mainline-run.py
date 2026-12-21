@@ -21,9 +21,17 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BOARD = '.sisyphus/evidence/mainline-20261130-session/space-management-r3/board.json'
-BUDGET = 8 * 1024**3
+CACHE_GUARD = runpy.run_path(str(ROOT / 'scripts/verification-cache.py'))
+BUDGET = CACHE_GUARD['BUDGET']
 STOP = BUDGET - 64 * 1024**2
-IMAGE = 'sha256:50db031416dd304408002449861fb518f4b7b79560c8f8d7e6342849e0b261a8'
+
+
+def pinned_image_id(root=ROOT):
+    verifier = runpy.run_path(str(root / 'scripts/verification-image.py'))
+    return verifier['image_contract'](root)[1]
+
+
+IMAGE = pinned_image_id()
 OWNER_LABEL = 'fsq-claw.mainline-run'
 SAMPLE_CODE = "import runpy; runpy.run_path('/repo/scripts/mainline-run.py')['sample_cache']()"
 
@@ -170,10 +178,7 @@ def execution_argv(root, out, prefix, plan, spec, owner, new_baseline=False):
         allowed_mounts = {'type=bind,src=' + (root / source).as_posix() + ',dst=' + destination
             for source, destination in (
                 ('.tmp', '/repo/.tmp'),
-                ('.sisyphus/evidence', '/repo/.sisyphus/evidence'),
-                ('.tmp/container-gui/node_modules', '/repo/crates/claw-gui/node_modules'),
-                ('.tmp/container-gui/dist', '/repo/crates/claw-gui/dist'),
-                ('.tmp/container-gui/gen', '/repo/crates/claw-gui/src-tauri/gen'))}
+                ('.sisyphus/evidence', '/repo/.sisyphus/evidence'))}
         if (not isinstance(mounts, list) or any(mount not in allowed_mounts for mount in mounts)
                 or len(mounts) != len(set(mounts))):
             raise ValueError('Extra mounts must be unique registered output overlays')

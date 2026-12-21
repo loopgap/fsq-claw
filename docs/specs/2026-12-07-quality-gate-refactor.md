@@ -1,5 +1,7 @@
 # Quality gate Python migration
 
+> 状态（2026-12-19）：部分已被取代——门禁脚本已迁移到 Python（`scripts/quality-native-gates.py`、`scripts/quality-check.py`、`scripts/quality-ci.py`）；81 个 required 门按契约族合并为约 12 个判定门由 [2026-12-19 收口规范](2026-12-19-consolidation-cleanup-and-formal-acceptance.md) D2 接管。当前门禁事实以 [QUALITY_GATES.md](../QUALITY_GATES.md) 为准。
+
 Date: 2026-12-07. Scope: engineering orchestration and its callers. Product runtime, policy, persistence/recovery semantics and hardware deployment remain unchanged.
 
 ## Ownership and source of truth

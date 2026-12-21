@@ -27,10 +27,11 @@ class QualityContainerTests(unittest.TestCase):
         (self.root / ".tmp").mkdir()
         (self.root / ".sisyphus/evidence").mkdir(parents=True)
         self.cache = Path(self.temp.name) / "repo-build-cache"
-        self.tag = "fsq-claw-verify:20261207"
+        self.tag, _ = module.canonical_image(ROOT)
         self.pin = "sha256:" + "b" * 64
         self.inspected = {"image": self.tag, "imageId": self.pin,
-                          "inventory": json.dumps(dict(Repository="fsq-claw-verify", Tag="20261207", ID=self.pin))}
+                          "inventory": json.dumps(dict(Repository="fsq-claw-verify",
+                                                       Tag=self.tag.rsplit(":", 1)[1], ID=self.pin))}
         for name in ("docker/verify.Dockerfile", "scripts/verification-image.py", "scripts/quality-container.py",
                      "scripts/quality-gates.json", "scripts/runtime-contracts.json"):
             path = self.root / name
@@ -127,7 +128,7 @@ class QualityContainerTests(unittest.TestCase):
 
     def test_build_argv_uses_python_coordinator_and_isolated_mounts(self):
         module.prepare_cache(self.root, self.cache)
-        argv = module.build_docker_argv(self.root, "fsq-claw-verify:20261207",
+        argv = module.build_docker_argv(self.root, self.tag,
                                         ["--stage", "quick", "-ReportDir", "C:/host"], self.cache,
                                         docker="docker", windows_host=True)
         self.assertIn("--network", argv)
@@ -331,7 +332,7 @@ class QualityContainerTests(unittest.TestCase):
         start.assert_not_called()
 
     def test_official_image_identity_checks_include_single_inventory(self):
-        row = dict(Repository="fsq-claw-verify", Tag="20261207", ID=self.pin)
+        row = dict(Repository="fsq-claw-verify", Tag=self.tag.rsplit(":", 1)[1], ID=self.pin)
         with mock.patch.object(module, "_docker", side_effect=[
                 subprocess.CompletedProcess([], 0, self.pin, ""),
                 subprocess.CompletedProcess([], 0, json.dumps(row), "")]) as docker:
@@ -363,108 +364,6 @@ class QualityContainerTests(unittest.TestCase):
         )
         self.assertEqual(path.parent.parent, self.root / ".tmp/quality/container-r1")
 
-    def test_host_audit_selection_uses_the_container_plan(self):
-        cases = [([], True), (["--stage", "gui"], True), (["--stage=all"], True),
-                 (["--stage", "hygiene"], False), (["--stage", "quick"], False),
-                 (["--stage", "all", "--plan-only"], False),
-                 (["--stage", "all", "--list-stages"], False),
-                 (["--stage", "all", "--skip-audit"], False)]
-        for args, expected in cases:
-            with self.subTest(args=args):
-                self.assertEqual(module.gui_audit_selected(self.root, args), expected)
-
-    def test_host_audits_bind_original_codes_bytes_and_source_before_launch(self):
-        quality = module._load_sibling("quality-check")
-        loader = module._load_sibling
-        outputs = [(1, '{"full": "café"}\n'), (0, '{"production": true}\n')]
-        native = SimpleNamespace(ROOT=self.root, MAX_CAPTURE_BYTES=4 * 1024 * 1024, capture_gui_audit=mock.Mock(side_effect=outputs))
-        source = {"head": "a" * 40, "content": "same"}
-        with mock.patch.object(module, "_load_sibling", side_effect=lambda name:
-                quality if name == "quality-check" else native if name == "quality-native-gates" else loader(name)), \
-             mock.patch.object(quality, "source_snapshot", return_value=source) as snapshot:
-            path, digest = module.write_image_proof(self.root, "f" * 32, self.inspected, gui_audits=True)
-        receipt = json.loads(path.read_bytes())
-        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
-        self.assertEqual(snapshot.call_count, 2)
-        self.assertEqual(receipt["guiAudits"]["sourceSnapshotContentSha256"], quality.source_snapshot_digest(source))
-        self.assertEqual(native.capture_gui_audit.call_args_list,
-                         [mock.call(production=False, quiet=True, root=self.root), mock.call(production=True, quiet=True, root=self.root)])
-        for name, filename, result in (("full", "npm-audit.json", outputs[0]),
-                                       ("production", "npm-audit-production.json", outputs[1])):
-            raw = (path.parent / filename).read_bytes()
-            self.assertEqual(raw, result[1].encode("utf-8"))
-            self.assertEqual(receipt["guiAudits"]["reports"][name],
-                             {"processExitCode": result[0], "sha256": hashlib.sha256(raw).hexdigest()})
-        with self.assertRaises(FileExistsError):
-            module.write_image_proof(self.root, "f" * 32, self.inspected, gui_audits=True)
-
-    def test_host_audit_source_drift_and_missing_tool_do_not_publish_proof(self):
-        quality = module._load_sibling("quality-check")
-        loader = module._load_sibling
-        for token, outputs, snapshots, error, text in (
-                ("1" * 32, [(0, "{}"), (0, "{}")], [{"head": 1}, {"head": 2}], ValueError, "changed"),
-                ("2" * 32, [None], [{"head": 1}], module.ContainerNotRun, "unavailable"),
-                ("3" * 32, [(0, "")], [{"head": 1}], ValueError, "size"),
-                ("5" * 32, [(True, "{}")], [{"head": 1}], ValueError, "exit code"),
-                ("6" * 32, [(0, "x" * (4 * 1024 * 1024 + 1))], [{"head": 1}], ValueError, "size")):
-            native = SimpleNamespace(ROOT=self.root, MAX_CAPTURE_BYTES=4 * 1024 * 1024, capture_gui_audit=mock.Mock(side_effect=outputs))
-            with self.subTest(token=token), \
-                 mock.patch.object(module, "_load_sibling", side_effect=lambda name:
-                    quality if name == "quality-check" else native if name == "quality-native-gates" else loader(name)), \
-                 mock.patch.object(quality, "source_snapshot", side_effect=snapshots), \
-                 self.assertRaisesRegex(error, text):
-                module.write_image_proof(self.root, token, self.inspected, gui_audits=True)
-            self.assertFalse(list((self.root / ".tmp/quality").glob(f"*/{token}.json")))
-            with self.assertRaises(FileExistsError):
-                module.write_image_proof(self.root, token, self.inspected, gui_audits=True)
-
-    def test_selected_gui_stages_capture_once_and_mount_raw_reports_readonly(self):
-        quality = module._load_sibling("quality-check")
-        loader = module._load_sibling
-        native = SimpleNamespace(ROOT=self.root, MAX_CAPTURE_BYTES=4 * 1024 * 1024, capture_gui_audit=mock.Mock(return_value=(0, "{}\n")))
-        process = mock.Mock()
-        process.wait.return_value = 0
-        cases = [(["--stage", "gui"], True), (["--stage", "all"], True),
-                 (["--stage", "hygiene"], False), (["--stage", "all", "--plan-only"], False),
-                 (["--stage", "all", "--list-stages"], False), (["--stage", "all", "--skip-audit"], False)]
-        for args, selected in cases:
-            native.capture_gui_audit.reset_mock()
-            with self.subTest(args=args), \
-                 mock.patch.object(module, "_load_sibling", side_effect=lambda name:
-                    quality if name == "quality-check" else native if name == "quality-native-gates" else loader(name)), \
-                 mock.patch.object(quality, "source_snapshot", return_value={"source": "stable"}), \
-                 mock.patch.object(module, "canonical_image", return_value=(self.tag, self.pin)), \
-                 mock.patch.object(os, "environ", os.environ | {"CLAW_VERIFY": "0"}), \
-                 mock.patch.object(module.shutil, "which", return_value="docker"), \
-                 mock.patch.object(module, "_docker", return_value=subprocess.CompletedProcess([], 0, "", "")), \
-                 mock.patch.object(module, "_verify_official_image", return_value=self.inspected), \
-                 mock.patch.object(module.subprocess, "Popen", return_value=process) as start:
-                self.assertEqual(module.run_container(self.root, None, args, str(self.cache)), 0)
-            self.assertEqual(native.capture_gui_audit.call_count, 2 if selected else 0)
-            start.assert_called_once()
-            argv = start.call_args.args[0]
-            self.assertEqual(argv[argv.index("--network") + 1], "none")
-            for target in ("/run/fsq-claw-npm-audit.json", "/run/fsq-claw-npm-audit-production.json"):
-                mounts = [item for item in argv if f"target={target}," in item]
-                self.assertEqual(len(mounts), 1 if selected else 0)
-                if selected:
-                    self.assertTrue(mounts[0].endswith(",readonly"))
-
-    def test_host_audit_tampering_is_rejected_before_mount(self):
-        module.prepare_cache(self.root, self.cache)
-        quality = module._load_sibling("quality-check")
-        loader = module._load_sibling
-        native = SimpleNamespace(ROOT=self.root, MAX_CAPTURE_BYTES=4 * 1024 * 1024, capture_gui_audit=mock.Mock(return_value=(0, "{}")))
-        token = "4" * 32
-        with mock.patch.object(module, "_load_sibling", side_effect=lambda name:
-                quality if name == "quality-check" else native if name == "quality-native-gates" else loader(name)), \
-             mock.patch.object(quality, "source_snapshot", return_value={"source": "stable"}):
-            proof = module.write_image_proof(self.root, token, self.inspected, gui_audits=True)
-        (proof[0].parent / "npm-audit.json").write_bytes(b"changed")
-        with self.assertRaisesRegex(ValueError, "hash"):
-            module.build_docker_argv(self.root, self.tag, [], self.cache, windows_host=True,
-                                     run_token=token, image_id=self.pin, image_proof=proof)
-
     def test_proof_rejects_unmanaged_log_root(self):
         with self.assertRaisesRegex(module.ContainerNotRun, "managed relative path"):
             module.write_image_proof(
@@ -483,7 +382,6 @@ class QualityContainerTests(unittest.TestCase):
         self.assertIn(f"CLAW_VERIFY_IMAGE_PROOF_SHA256={proof[1]}", argv)
         self.assertIn(f"CLAW_VERIFY_RUN_TOKEN={token}", argv)
         self.assertIn(f"CLAW_VERIFY_IMAGE={self.tag}", argv)
-        self.assertIn("npm_config_fetch_retries=0", argv)
         self.assertEqual(argv[argv.index("uv") - 1], self.pin)
         self.assertNotIn(self.tag, argv)
         with self.assertRaisesRegex(ValueError, "immutable"):

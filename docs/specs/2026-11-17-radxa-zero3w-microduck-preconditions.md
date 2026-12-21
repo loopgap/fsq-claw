@@ -1,5 +1,7 @@
 # Radxa Zero 3W × Microduck 实机综合运行评估：前置条件核对（2026-11-17）
 
+> 状态（2026-12-19）：历史核对记录（证据性质；硬件部署产物由 `deploy/radxa-zero3w` 并行线持有）。当前事实以 [STATUS.md](../STATUS.md) 与 [CLAW_RUNTIME_ARCHITECTURE.md](../CLAW_RUNTIME_ARCHITECTURE.md) 为准。
+
 证据分级沿用 2026-11-15 API 对照文档口径：B = 本地代码/固定源码树（file:line 可查）；C = 外部 fetch（URL 标注）；E = 本文件提出、尚未运行或待裁决的设计。本文件只核对与登记，不改任何既有 BLOCKED 判定；判定迁移须另行裁决。
 
 ## 1. 目标

@@ -16,7 +16,6 @@ import os
 from pathlib import Path
 import queue
 import re
-import shutil
 import signal
 import stat
 import subprocess
@@ -26,11 +25,8 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-REVIEWED_AUDIT_EXCEPTIONS = {}
-FORBIDDEN_DEPENDENCIES = re.compile(
-    r'claw-providers|claw-tui|claw-telegram|claw-channels|claw-sandbox|'
-    r'reqwest v|keyring v|claw-tools feature "shell"'
-)
+# claw-telegram/claw-channels are B3-deleted source crates; retained as anti-regression
+# anchors (same precedent as the B9 registry guard) so a stray re-introduction is still caught.
 MAX_CAPTURE_BYTES = 4 * 1024 * 1024
 
 
@@ -59,6 +55,7 @@ def load_sibling(name):
 _PROCESS = load_sibling('quality-process')
 _EVIDENCE = load_sibling('quality-test-evidence')
 _BUDGETS = load_sibling('quality-budgets')
+_FORBIDDEN = load_sibling('forbidden-dependencies')
 
 
 def command(argv, *, cwd=ROOT, env=None, timeout=None, quiet=False):
@@ -149,9 +146,7 @@ def dependency_boundary(profile):
     code, output = command(args)
     if code:
         return code
-    matches = FORBIDDEN_DEPENDENCIES.findall(output)
-    if profile == 'minimal':
-        matches += re.findall(r'claw-device-bridge|claw-platform', output)
+    matches = _FORBIDDEN.forbidden_hits(profile, output)
     if matches:
         _console_print(f'{profile} contains a forbidden dependency or feature: {matches[0]}')
         return 1
@@ -162,10 +157,6 @@ def rustdoc():
     env = os.environ.copy()
     env['RUSTDOCFLAGS'] = '-D warnings'
     return command(['cargo', 'doc', '--locked', '--workspace', '--no-deps'], env=env)[0]
-
-
-def load_json(path):
-    return json.loads(path.read_text(encoding='utf-8-sig'))
 
 
 def runtime_definitions(platform):
@@ -246,7 +237,7 @@ def contract_input():
                 untracked=[dict(Path=path, Hash=hashlib.sha256((ROOT / path).read_bytes()).hexdigest())
                            for path in paths],
                 locks=[dict(Path=str(ROOT / path), Hash=hashlib.sha256((ROOT / path).read_bytes()).hexdigest())
-                       for path in ('Cargo.lock', 'crates/claw-gui/package-lock.json')])
+                       for path in ('Cargo.lock',)])
 
 
 def write_receipt(path, value):
@@ -366,7 +357,7 @@ def workspace_inventory(strict=False, list_untracked=False, maximum=25):
         try:
             manifest_relative = manifest.relative_to(ROOT).as_posix()
             package_relative = manifest.parent.relative_to(ROOT).as_posix()
-            owner = manifest.parent.parent if manifest.parent.name == 'src-tauri' and (manifest.parent.parent / 'package.json').is_file() else manifest.parent
+            owner = manifest.parent
             owner_relative = owner.relative_to(ROOT).as_posix()
         except ValueError:
             failures.append(f"workspace path outside repository: {package.get('name')}")
@@ -525,179 +516,6 @@ def _read(relative):
     return (ROOT / relative).read_text(encoding='utf-8')
 
 
-def event_snapshot_contract(store, tauri, store_tests):
-    return (re.search(r'invoke<string>\(\s*request\.inputParts\.length\s*>\s*0\s*\?\s*"start_multimodal_run"\s*:\s*"start_run"\s*,', store) is not None
-            and 'commands::chat::start_run' in tauri and 'commands::chat::start_multimodal_run' in tauri
-            and 'runtime-event' in store_tests and 'type: "snapshot"' in store_tests
-            and 'stale or identity-mismatched' in store_tests)
-
-
-def ui_ux_score():
-    app = _read('crates/claw-gui/src/App.tsx')
-    sidebar = _read('crates/claw-gui/src/components/sidebar/Sidebar.tsx')
-    keyboard = _read('crates/claw-gui/src/hooks/useKeyboard.ts')
-    store = _read('crates/claw-gui/src/store/appStore.ts')
-    styles = _read('crates/claw-gui/src/styles/globals.css')
-    run_center = _read('crates/claw-gui/src/components/run-center/RunCenterPanel.tsx')
-    components = _read('crates/claw-gui/src/__tests__/components.test.tsx')
-    store_tests = _read('crates/claw-gui/src/__tests__/store.test.ts')
-    tauri = _read('crates/claw-gui/src-tauri/src/main.rs')
-    gui_sources = '\n'.join(path.read_text(encoding='utf-8') for path in (ROOT / 'crates/claw-gui/src').rglob('*')
-                           if path.is_file() and path.suffix in ('.ts', '.tsx', '.css'))
-    checks = [
-        ('skip-link-and-main-target', 10, all(re.search(pattern, app) for pattern in
-            (r'href="#main-content"', r'id="main-content"', r'tabIndex=\{-1\}')), True),
-        ('route-focus-transfer', 10, re.search(r'focus\(\{\s*preventScroll:\s*true\s*\}\)', app) is not None and 'activePanel' in app, True),
-        ('mobile-drawer-and-desktop-sidebar', 15, all(re.search(p, sidebar) for p in
-            (r'fixed inset-y-0 left-0', r'md:static', r'md:translate-x-0', r'w-\[min\(18rem,85vw\)\]')), False),
-        ('navigation-labels-and-controls', 10, ('aria-label="Primary navigation"' in sidebar or 'aria-label={t("nav.primary")}' in sidebar) and 'aria-current' in sidebar and 'min-h-11' in sidebar and 'aria-controls="primary-navigation"' in app, True),
-        ('escape-and-editing-guard', 10, 'e.key === "Escape"' in keyboard and 'isContentEditable' in keyboard and 'setMobileNavOpen(false)' in keyboard, False),
-        ('reduced-motion-and-touch-action', 10, 'prefers-reduced-motion' in styles and re.search(r'touch-action:\s*manipulation', styles) is not None, True),
-        ('nonlinear-motion-tokens', 10, all(re.search(p, styles) for p in (r'--ease-standard:\s*cubic-bezier', r'--ease-enter:\s*cubic-bezier', r'--motion-duration-base', r'\.motion-surface', r'\.motion-progress')) and 'var(--ease-enter)' in styles, False),
-        ('layout-animation-discipline', 10, 'transition-all' not in gui_sources and 'transition-[width]' not in gui_sources and 'motion-progress' in gui_sources, False),
-        ('projection-status-model', 10, all(s in store for s in ('"loading" | "ready" | "empty" | "error" | "unavailable"')) and ('Loading durable run state' in run_center or 't("panel.loadingDurableRuns")' in run_center) and ('Run Center is unavailable' in run_center or 't("panel.runUnavailable")' in run_center), True),
-        ('event-and-snapshot-regression-tests', 10, event_snapshot_contract(store, tauri, store_tests), False),
-        ('error-boundary-and-suspense', 5, '<ErrorBoundary>' in app and '<Suspense' in app, False),
-        ('overflow-guardrails', 5, 'min-w-0 overflow-hidden' in app and 'overflow-y-auto' in sidebar, False),
-        ('minimum-target-coverage', 5, len(re.findall(r'min-h-11|min-w-11', app + sidebar + run_center)) >= 10, False),
-    ]
-    total = sum(weight for _, weight, _, _ in checks)
-    passed = sum(weight for _, weight, okay, _ in checks if okay)
-    score = round(passed / total * 100)
-    for name, weight, okay, critical in checks:
-        _console_print(f"{'PASS' if okay else 'FAIL'} {name} weight={weight} critical={critical}")
-    _console_print(f'UI/UX score: {score}/100 (minimum 90)')
-    return 1 if score < 90 or any(critical and not okay for _, _, okay, critical in checks) else 0
-
-
-def parse_npm_audit(output):
-    report = json.loads(output)
-    require(isinstance(report, dict) and report.get('auditReportVersion') == 2,
-            'unsupported npm audit report schema')
-    vulnerabilities, metadata = report.get('vulnerabilities'), report.get('metadata')
-    require(isinstance(vulnerabilities, dict) and isinstance(metadata, dict),
-            'npm audit report is missing vulnerabilities or metadata')
-    counts = metadata.get('vulnerabilities')
-    require(isinstance(counts, dict), 'npm audit metadata.vulnerabilities is missing')
-    required_counts = ('info', 'low', 'moderate', 'high', 'critical', 'total')
-    require(all(type(counts.get(key)) is int and counts[key] >= 0 for key in required_counts),
-            'npm audit vulnerability counts are invalid')
-    require(sum(counts[key] for key in required_counts[:-1]) == counts['total'],
-            'npm audit vulnerability counts do not add up')
-    ids, unidentified, records = set(), [], []
-    ghsa = re.compile(r'GHSA-[0-9A-Z-]+', re.I)
-    def resolve_via(package_name, visited):
-        """Resolve npm's string ``via`` references transitively.
-
-        npm emits advisory objects for direct findings and package-name strings
-        for transitive findings. The old gate followed the latter recursively;
-        keeping the traversal here prevents a transitive GHSA from being
-        mistaken for an unidentified advisory.
-        """
-        if not package_name or package_name in visited:
-            return set()
-        visited.add(package_name)
-        referenced = vulnerabilities.get(package_name)
-        if not isinstance(referenced, dict) or not isinstance(referenced.get('via'), list):
-            return set()
-        resolved = set()
-        for reference in referenced['via']:
-            if isinstance(reference, str):
-                resolved.update(resolve_via(reference, visited))
-            elif isinstance(reference, dict):
-                resolved.update(match.upper() for match in ghsa.findall(json.dumps(reference)))
-            elif reference is not None:
-                raise ValueError(f'invalid via entry: {package_name}')
-        return resolved
-
-    for package, record in vulnerabilities.items():
-        require(isinstance(record, dict) and record.get('severity') in
-                ('info', 'low', 'moderate', 'high', 'critical'), f'invalid vulnerability record: {package}')
-        via = record.get('via')
-        require(isinstance(via, list), f'invalid via list: {package}')
-        found = set()
-        for entry in via:
-            if isinstance(entry, dict):
-                found.update(match.upper() for match in ghsa.findall(json.dumps(entry)))
-            elif isinstance(entry, str):
-                found.update(resolve_via(entry, set()))
-            else:
-                raise ValueError(f'invalid via entry: {package}')
-        if not found:
-            unidentified.append(package)
-        ids.update(found)
-        records.append((package, record['severity']))
-    require(not unidentified, 'npm audit vulnerabilities lack GHSA IDs: ' + ', '.join(unidentified))
-    require(bool(counts['total']) == bool(records), 'npm audit vulnerability total is inconsistent')
-    return counts, ids, records
-
-
-def capture_gui_audit(production=False, json_path=None, quiet=False, *, root=None):
-    """Retain npm's original process result for local, CI and container evidence."""
-    root = ROOT if root is None else Path(root)
-    npm = shutil.which('npm.cmd') if os.name == 'nt' else shutil.which('npm')
-    if not npm:
-        _console_print('[NotRun] npm is unavailable')
-        return None
-    args = [npm, '--prefix', str(root / 'crates/claw-gui'), 'audit', '--audit-level=moderate',
-            '--json', '--registry=https://registry.npmjs.org']
-    if production:
-        args.append('--omit=dev')
-    code, output = command(args, cwd=root, timeout=300, quiet=quiet)
-    if json_path is not None:
-        Path(json_path).write_text(output, encoding='utf-8', newline='\n')
-    return code, output
-
-
-def gui_audit(production=False, json_path=None, quiet=False):
-    if os.environ.get('CLAW_VERIFY') == '1':
-        result = load_sibling('verification-image').read_gui_audit(production, ROOT)
-        if result is None:
-            _console_print('[NotRun] this container has no host npm audit evidence')
-            return 2
-        if json_path is not None:
-            Path(json_path).write_text(result[1], encoding='utf-8', newline='\n')
-    else:
-        result = capture_gui_audit(production, json_path, quiet)
-        if result is None:
-            return 2
-    code, output = result
-    return evaluate_gui_audit(output, production, code)
-
-
-def evaluate_gui_audit(output, production=False, process_exit_code=0):
-    """Use the same reviewed advisory policy for local and CI raw audit JSON."""
-    code = process_exit_code
-    try:
-        counts, found, records = parse_npm_audit(output)
-    except (ValueError, json.JSONDecodeError) as error:
-        _console_print(f'npm audit evidence rejected: {error}')
-        return 1
-    moderate_plus = counts['moderate'] + counts['high'] + counts['critical']
-    if production:
-        if moderate_plus or any(level in ('moderate', 'high', 'critical') for _, level in records) or code:
-            _console_print('Production npm audit found moderate-or-higher vulnerabilities or failed.')
-            return 1
-        return 0
-    allowlist = load_json(ROOT / 'scripts/gui-audit-exceptions.json')
-    require(isinstance(allowlist, list), 'GUI audit exception file must contain an array')
-    reviewed = {}
-    for item in allowlist:
-        require(isinstance(item, dict) and re.fullmatch(r'GHSA-[0-9A-Z-]+', item.get('id', ''), re.I)
-                and re.fullmatch(r'\d{4}-\d{2}-\d{2}', item.get('expires', '')),
-                'invalid GUI audit exception')
-        expiry = dt.date.fromisoformat(item['expires'])
-        require(expiry >= dt.datetime.now(dt.timezone.utc).date(), 'GUI audit exception expired: ' + item['id'])
-        require(item['id'].upper() not in reviewed, 'duplicate GUI audit exception: ' + item['id'])
-        reviewed[item['id'].upper()] = item['expires']
-    require(reviewed == REVIEWED_AUDIT_EXCEPTIONS,
-            'GUI audit exceptions differ from the source-reviewed allowlist')
-    if found != set(reviewed) or code not in (0, 1) or (code == 1 and counts['total'] == 0):
-        _console_print(f'Full GUI audit advisory set differs from reviewed exceptions: found={sorted(found)} expected={sorted(reviewed)}')
-        return 1
-    return 0
-
-
 def _yaml_entry(lines, key):
     """Read a direct mapping child in the workflow's supported YAML subset."""
     active = [line for line in lines if line.strip() and not line.lstrip().startswith('#')]
@@ -742,13 +560,10 @@ def verify_sbom_contract(source):
     assignments = {target.id: node.value for node in tree.body if isinstance(node, ast.Assign)
                    for target in node.targets if isinstance(target, ast.Name)}
     require(ast.literal_eval(assignments.get('TOOL_VERSIONS')) ==
-            dict(cargoCyclonedx='0.5.9', cyclonedxNpm='6.0.0', cargoAbout='0.9.1'),
+            dict(cargoCyclonedx='0.5.9', cargoAbout='0.9.1'),
             'release compliance tool pins differ from reviewed versions')
-    require(ast.literal_eval(assignments.get('NPM_PACKAGE')) == '@cyclonedx/cyclonedx-npm@6.0.0',
-            'release compliance must invoke the pinned npm package')
     required_inputs = ast.literal_eval(assignments.get('REQUIRED_INPUTS'))
-    require(set(required_inputs) >= {'Cargo.toml', 'Cargo.lock', 'crates/claw-gui/package.json',
-            'crates/claw-gui/package-lock.json', 'about.toml', 'LICENSE'},
+    require(set(required_inputs) >= {'Cargo.toml', 'Cargo.lock', 'about.toml', 'LICENSE'},
             'release compliance required inputs are incomplete')
     functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
     for name in ('discover_inputs', 'input_summary', 'repository_snapshot', 'source_date_epoch', 'generate'):
@@ -766,7 +581,7 @@ def verify_sbom_contract(source):
                 'release compliance stability assertion is missing: ' + comparison)
     strings = {node.value for node in ast.walk(generate) if isinstance(node, ast.Constant)
                and isinstance(node.value, str)}
-    require({'--offline', '--locked', '--frozen', 'nodeVersion', 'npmVersion', 'sourceDateEpoch',
+    require({'--locked', '--frozen', 'sourceDateEpoch',
              'initialRepository', 'finalRepository', 'repositoryStable', 'inputs', 'toolBinaries',
              'toolBinarySummary', 'binarySha256', 'binarySha256Final'} <= strings,
             'release compliance command or evidence fields are incomplete')
@@ -801,8 +616,15 @@ def verify_release_metadata():
         return 1
     packages = metadata.get('packages', [])
     members = metadata.get('workspace_members', [])
-    if len(packages) != 18 or len(members) != 18:
-        failures.append(f'Rust workspace package count must be 18 (packages={len(packages)}, members={len(members)})')
+    # 2026-12-21 b4b-2: frozen baseline expected 18 (it included claw-channels and
+    # claw-telegram and excluded claw-microduck). The workspace has since dropped
+    # claw-channels and claw-telegram (-2) and added claw-microduck (+1); `cargo
+    # metadata --locked --no-deps` reports 17 packages and 17 workspace members.
+    # Derivation: 18 - 2 + 1 = 17. No other member was added or removed.
+    expected_workspace_packages = 17
+    if len(packages) != expected_workspace_packages or len(members) != expected_workspace_packages:
+        failures.append(f'Rust workspace package count must be {expected_workspace_packages} '
+                        f'(packages={len(packages)}, members={len(members)})')
     root_package = cargo.get('workspace', {}).get('package', cargo.get('package', {}))
     expected_version = str(root_package.get('version', '')).strip()
     expected_license = str(root_package.get('license', '')).strip()
@@ -840,39 +662,6 @@ def verify_release_metadata():
         failures.append('Rust workspace package versions are not identical')
     if len(seen_repositories) > 1:
         failures.append('Rust workspace package repositories are not identical')
-    gui = ROOT / 'crates/claw-gui'
-    package_json = load_json(gui / 'package.json')
-    package_lock = load_json(gui / 'package-lock.json')
-    tauri = load_json(gui / 'src-tauri/tauri.conf.json')
-    capability = load_json(gui / 'src-tauri/capabilities/default.json')
-    if package_json.get('version') != expected_version:
-        failures.append('GUI package version differs from root Cargo version')
-    if tauri.get('version') != expected_version:
-        failures.append('GUI Tauri version differs from root Cargo version')
-    if package_lock.get('version') != package_json.get('version'):
-        failures.append('GUI lockfile package version differs from package.json')
-    lock_root = package_lock.get('packages', {}).get('', {})
-    for key in ('name', 'version'):
-        if lock_root.get(key) != package_json.get(key):
-            failures.append(f'GUI root lock package {key} differs from package.json')
-    lock_license = lock_root.get('license')
-    if lock_license is not None and lock_license != package_json.get('license'):
-        failures.append('GUI root lock package license differs from package.json')
-    bundle = tauri.get('bundle', {})
-    windows = bundle.get('windows', {})
-    nsis = windows.get('nsis', {})
-    webview = windows.get('webviewInstallMode', {})
-    if bundle.get('targets') not in ('nsis', ['nsis']):
-        failures.append("GUI Tauri bundle.targets must be exactly 'nsis'")
-    if webview.get('type') != 'downloadBootstrapper':
-        failures.append("GUI Windows WebView install mode must be 'downloadBootstrapper'")
-    if nsis.get('installMode') != 'currentUser':
-        failures.append("GUI NSIS install mode must be 'currentUser'")
-    windows_capability = capability.get('windows', [])
-    if windows_capability != ['main'] or capability.get('remote') is not None:
-        failures.append('GUI default capability must target only the main window')
-    if any('remote' in str(permission).lower() for permission in capability.get('permissions', [])):
-        failures.append('GUI default capability must not grant remote permissions')
     license_path = ROOT / 'LICENSE'
     license_lines = license_path.read_text(encoding='utf-8').splitlines() if license_path.is_file() else []
     if not license_lines or license_lines[0] != 'MIT License':
@@ -898,18 +687,67 @@ def load_toml(path):
         return tomllib.load(stream)
 
 
+def _gui_boundary_failures():
+    """Check the production call sites, without counting comments, examples or tests."""
+    # Boundary rules are re-pointed from the retired Tauri command surface to the
+    # GPUI native surface. Each rule verifies the presentation entrypoint still
+    # delegates to the facade governance/admission chain rather than copying policy
+    # or calling controller.activate/.set_model/.set_agent_tool_profile directly.
+    #   native/settings.rs::apply_model  -> facade.apply_approved_model_change (model change)
+    #   native/agents.rs::execute         -> facade tool-profile proposal/review/apply chain
+    #   desktop.rs::start_run             -> facade.start_with_admission (run admission)
+    rules = {
+        'native/settings.rs': {'apply_model': 'facade.apply_approved_model_change'},
+        'native/agents.rs': {'execute': [
+            'facade.propose_agent_tool_profile',
+            'facade.review_governance_change',
+            'facade.apply_approved_agent_tool_profile']},
+        'desktop.rs': {'start_run': 'self.facade.start_with_admission'},
+    }
+    for filename, calls in rules.items():
+        relative = 'crates/claw-gui/src/' + filename
+        try:
+            source = _read(relative)
+        except (OSError, UnicodeError):
+            yield f'presentation boundary missing or unreadable: {relative}'
+            continue
+        code = re.sub(r'//[^\n]*|/\*.*?\*/|r(#*)".*?"\1|"(?:\\.|[^"\\])*"', ' ', source, flags=re.S)
+        code = re.split(r'#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]', code, maxsplit=1)[0]
+        for function, required in calls.items():
+            required_calls = [required] if isinstance(required, str) else list(required)
+            declaration = re.search(rf'\basync\s+fn\s+{function}\s*\([^{{;]*\{{', code)
+            body = ''
+            if declaration:
+                depth = 1
+                for index in range(declaration.end(), len(code)):
+                    depth += (code[index] == '{') - (code[index] == '}')
+                    if not depth:
+                        body = code[declaration.end():index]
+                        break
+            for call in required_calls:
+                pattern = r'\s*\.\s*'.join(call.split('.'))
+                if not re.search(rf'(?<![.\w]){pattern}\s*\([^;{{}}]*?\)\s*\.\s*await\b', body):
+                    yield f'presentation boundary missing {function} call to {call}: {relative}'
+
+
 def governance(strict=False):
     failures = []
+    # Retired Tauri-only surface: `crates/claw-gui/src-tauri/capabilities/default.json`
+    # was the Tauri IPC capability manifest. GPUI has no Tauri capability system; the
+    # presentation safety boundary is instead carried by the facade governance/admission
+    # API and the native projection. The boundary checks below are re-pointed at the GPUI
+    # native surface and cover the equivalent invariants (no copied policy, no direct
+    # controller.activate/.set_model/.set_agent_tool_profile bypass).
     required = ['AGENTS.md', 'CLAUDE.md', '.github/copilot-instructions.md', 'CONTRIBUTING.md',
         'docs/DEV.md', 'docs/CLAW_RUNTIME_ARCHITECTURE.md', 'docs/QUALITY_GATES.md',
         'docs/UI_UX_SCORECARD.md', 'docs/STATUS.md', 'SECURITY.md', 'LICENSE', 'about.toml',
-        '.github/workflows/release-candidate.yml', 'crates/claw-gui/src-tauri/capabilities/default.json',
+        '.github/workflows/release-candidate.yml',
         'scripts/quality-native-gates.py', 'scripts/generate-release-compliance.py']
     for relative in required:
         if not (ROOT / relative).is_file():
             failures.append('required governance file is missing: ' + relative)
     for relative in ('crates/claw-api/src/governance.rs', 'crates/claw-runtime/src/governance.rs',
-                     'crates/claw-gui/src-tauri/src/commands/governance.rs'):
+                     'crates/claw-gui/src/native/settings.rs', 'crates/claw-gui/src/native/agents.rs'):
         if not (ROOT / relative).is_file():
             failures.append('governance implementation is missing: ' + relative)
     patterns = {
@@ -944,20 +782,12 @@ def governance(strict=False):
     tracked_daemon = git('ls-files', '--', '.codegraph/daemon.pid')
     if tracked_daemon.returncode or tracked_daemon.stdout.strip():
         failures.append('generated CodeGraph daemon state must not be tracked')
-    source_rules = [
-        ('crates/claw-gui/src-tauri/src/commands/governance.rs', r'\.facade\s*\.apply_approved_model_change'),
-        ('crates/claw-gui/src-tauri/src/commands/chat.rs', r'RuntimeFacade'),
-    ]
-    for relative, pattern in source_rules:
-        path = ROOT / relative
-        if path.is_file() and not re.search(pattern, path.read_text(encoding='utf-8')):
-            failures.append(f'presentation boundary missing {pattern}: {relative}')
+    failures.extend(_gui_boundary_failures())
     # Keep the high-risk source guards from the canonical governance checker.
     stub_patterns = [r'implementation would go here', r'Search results for:',
                      r'GUI initialized successfully', r'uptime_seconds:\s*0',
                      r'compression_ratio:\s*1\.0', r'format!\("Search results']
-    for relative in ('crates/claw-gui/src-tauri/src', 'crates/claw-gui/src',
-                     'crates/claw-runtime/src', 'crates/claw-api/src'):
+    for relative in ('crates/claw-gui/src', 'crates/claw-runtime/src', 'crates/claw-api/src'):
         base = ROOT / relative
         if not base.is_dir():
             continue
@@ -974,13 +804,13 @@ def governance(strict=False):
             for pattern in stub_patterns:
                 if re.search(pattern, content, re.I):
                     failures.append(f'production stub pattern {pattern!r} found in {path.relative_to(ROOT).as_posix()}')
-    command_root = ROOT / 'crates/claw-gui/src-tauri/src/commands'
+    command_root = ROOT / 'crates/claw-gui/src'
     if command_root.is_dir():
         for path in command_root.rglob('*.rs'):
             content = path.read_text(encoding='utf-8')
             production = re.split(r'^\s*#\[cfg\(test\)\]', content, maxsplit=1, flags=re.M)[0]
             if re.search(r'kernel\.dispatch(?:_confirmed)?\(', production):
-                failures.append(f'GUI command bypasses GraphRunner: {path.relative_to(ROOT).as_posix()}')
+                failures.append(f'GUI entrypoint bypasses GraphRunner: {path.relative_to(ROOT).as_posix()}')
     facade_path = ROOT / 'crates/claw-runtime/src/facade.rs'
     facade = facade_path.read_text(encoding='utf-8') if facade_path.is_file() else ''
     owned_fields = ('state', 'sequence', 'messages', 'pending_action', 'error',
@@ -1007,7 +837,7 @@ def governance(strict=False):
             if re.search(rf'snapshot\.{field}\s*=(?!=)|\.snapshot\.lock\(\)\.await\.{field}\s*=(?!=)', line):
                 if current_function not in owner_functions:
                     failures.append(f'unowned RunSnapshot field write at facade.rs:{line_number}: {field}')
-    for relative in ('crates/claw-gui/src-tauri/src', 'crates/claw-gui/src', 'crates/claw-tui/src'):
+    for relative in ('crates/claw-gui/src', 'crates/claw-tui/src'):
         base = ROOT / relative
         if not base.is_dir():
             continue
@@ -1016,8 +846,7 @@ def governance(strict=False):
                 continue
             if any(part in ('tests', '__tests__') for part in path.relative_to(base).parts):
                 continue
-            if (path.name in ('facade.rs', 'controller.rs', 'governance.rs') or
-                    path.name in ('config.rs', 'tools.rs') and path.parent.name == 'commands'):
+            if path.name in ('facade.rs', 'controller.rs', 'governance.rs'):
                 continue
             if re.search(r'controller\.activate\(|\.set_model\(|\.set_agent_tool_profile\(',
                          path.read_text(encoding='utf-8')):
@@ -1080,6 +909,49 @@ def xtask_binary_fresh(candidate):
         return False
 
 
+_PREFLIGHT_MODULE = None
+
+
+def _preflight_module():
+    global _PREFLIGHT_MODULE
+    if _PREFLIGHT_MODULE is None:
+        spec = importlib.util.spec_from_file_location(
+            'gui_acceptance_preflight', ROOT / 'scripts/gui-acceptance-preflight.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _PREFLIGHT_MODULE = module
+    return _PREFLIGHT_MODULE
+
+
+def gui_release_build():
+    """Build the native GPUI release binary and assert the Windows PE subsystem is GUI."""
+    build = ['cargo', 'build', '--locked', '--release', '-p', 'claw-gui',
+             '--no-default-features', '--features', 'native', '--bin', 'claw-gpui']
+    code, _ = command(build)
+    if code:
+        return code
+    target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target'))
+    exe = target / 'release' / ('claw-gpui.exe' if os.name == 'nt' else 'claw-gpui')
+    if not exe.is_file():
+        _console_print(f'[NotRun] built GUI binary missing: {exe}')
+        return 1
+    preflight = _preflight_module()
+    subsystem = preflight.pe_subsystem(exe)
+    if os.name == 'nt':
+        if subsystem is None:
+            _console_print(f'FAIL: not a PE32/PE32+ image: {exe}')
+            return 1
+        if subsystem != 2:
+            _console_print(f'FAIL: PE subsystem {subsystem} != 2 (GUI): {exe}')
+            return 1
+    else:
+        _console_print(f'[skip] non-Windows: PE subsystem check not applicable: {exe}; reported={subsystem}')
+    sources = [str(source) for source in preflight.sources_for_repo(ROOT)]
+    row = preflight._manifest_row(exe, ROOT, sources, [], subsystem, 0, [])
+    preflight._append_manifest(ROOT / '.sisyphus/evidence/gui-manifest.jsonl', row)
+    return 0
+
+
 def deploy_script_contracts():
     binary = os.environ.get('CLAW_XTASK_BIN')
     if binary:
@@ -1113,18 +985,12 @@ def dispatch(gate, group=None, name=None, strict=False, list_untracked=False, ma
         return root_hygiene()
     if gate == 'governance-contract':
         return governance(strict)
-    if gate == 'release-metadata':
-        return verify_release_metadata()
-    if gate == 'ui-ux-score':
-        return ui_ux_score()
-    if gate == 'gui-audit':
-        return gui_audit(False)
-    if gate == 'gui-audit-production':
-        return gui_audit(True)
     if gate == 'verify-image-pin':
         return command([sys.executable, '-B', str(ROOT / 'scripts/verification-image.py')])[0]
     if gate == 'deploy-script-contracts':
         return deploy_script_contracts()
+    if gate == 'gui-release-build':
+        return gui_release_build()
     if gate == 'runtime-all-contracts':
         return run_runtime('all', log_base=log_base)
     if gate.startswith('runtime-') and gate.endswith('-contracts'):

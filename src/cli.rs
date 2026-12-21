@@ -216,7 +216,8 @@ pub(crate) enum SkillAction {
 
 #[derive(Subcommand)]
 pub(crate) enum MemoryAction {
-    /// Store a new memory
+    /// Store a new memory (maintenance bypass: offline write without RuntimeFacade
+    /// admission; not available by default, requires --allow-maintenance-write).
     Store {
         /// Content to store
         #[arg(short, long)]
@@ -224,6 +225,10 @@ pub(crate) enum MemoryAction {
         /// Tags (comma-separated)
         #[arg(short, long, value_delimiter = ',')]
         tags: Vec<String>,
+        /// Maintenance bypass: confirm an offline memory write without the
+        /// RuntimeFacade admission/audit path.
+        #[arg(long)]
+        allow_maintenance_write: bool,
     },
     /// Search memories
     Search {
@@ -236,7 +241,7 @@ pub(crate) enum MemoryAction {
     },
     /// List all memories
     List,
-    /// Clear all memories
+    /// Clear all memories through the RuntimeFacade projection surface.
     Clear,
 }
 
@@ -452,9 +457,14 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Memory { action } => match action {
-                MemoryAction::Store { content, tags } => {
+                MemoryAction::Store {
+                    content,
+                    tags,
+                    allow_maintenance_write,
+                } => {
                     assert_eq!(content, "hello world");
                     assert_eq!(tags, vec!["test", "unit"]);
+                    assert!(!allow_maintenance_write);
                 }
                 _ => panic!("Expected Memory Store action"),
             },

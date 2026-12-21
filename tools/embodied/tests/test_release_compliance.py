@@ -38,17 +38,10 @@ class ReleaseComplianceTests(unittest.TestCase):
         self.tools = {}
         tools = self.directory / "tools"
         tools.mkdir()
-        for name in ("git", "cargo", "cargo-cyclonedx", "cargo-about", "node", "npm"):
+        for name in ("git", "cargo", "cargo-cyclonedx", "cargo-about"):
             path = tools / name
             path.write_text(f"fixture {name}\n", encoding="utf-8")
             self.tools[name] = str(path)
-        if os.name == "nt":
-            cmd = tools / "npm.cmd"
-            cmd.write_text("official fixture launcher\n", encoding="utf-8")
-            cli = tools / "node_modules/npm/bin/npm-cli.js"
-            cli.parent.mkdir(parents=True)
-            cli.write_text("// official fixture npm CLI\n", encoding="utf-8")
-            self.tools["npm.cmd"] = str(cmd)
         self.calls = []
         self.git_status = ""
         self.bad_json = False
@@ -69,10 +62,6 @@ class ReleaseComplianceTests(unittest.TestCase):
                 output = self.cyclonedx_version
             elif "about" in command:
                 output = "cargo-about 0.9.1"
-            elif "cyclonedx-npm" in command:
-                output = "6.0.0"
-            elif Path(command[0]).name == "node" and len(command) == 2:
-                output = "v24.14.0"
             else:
                 output = "11.10.0"
             return subprocess.CompletedProcess(command, 0, output)
@@ -118,7 +107,6 @@ class ReleaseComplianceTests(unittest.TestCase):
         self.assertFalse(any((self.root / ".tmp").iterdir()))
         argv = [command for command, _ in self.calls]
         self.assertTrue(any("--locked" in command and "cyclonedx" in command for command in argv))
-        self.assertTrue(all("--offline" in command for command in argv if "cyclonedx-npm" in command))
         self.assertFalse(any("install" in command or "pwsh" in command for command in argv))
 
     def test_dirty_repository_stops_before_generators(self):

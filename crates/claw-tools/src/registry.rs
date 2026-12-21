@@ -92,14 +92,10 @@ pub struct ToolDescriptor {
 }
 
 /// A registration request conflicted with an existing tool name.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum ToolRegistrationError {
-    #[error("tool '{name}' is already registered by {existing_source}")]
-    Duplicate {
-        name: String,
-        existing_source: String,
-    },
-}
+///
+/// Sunk to the API so the host registry and extensions share one error
+/// vocabulary without creating an API → `claw-tools` reverse dependency.
+pub use claw_api::extension::ToolRegistrationError;
 
 #[derive(Clone)]
 struct RegisteredTool {
@@ -438,7 +434,14 @@ impl PolicyGate {
             };
         }
 
-        if matches!(risk, ToolRisk::High | ToolRisk::Critical) && action != "read" {
+        let requires_confirmation = match self.mode {
+            PolicyMode::ManualConfirm => action != "read" && !matches!(risk, ToolRisk::Low),
+            PolicyMode::WhitelistAuto => {
+                matches!(risk, ToolRisk::High | ToolRisk::Critical) && action != "read"
+            }
+            PolicyMode::ReadOnly => false,
+        };
+        if requires_confirmation {
             PolicyDecision::Confirm {
                 reason: format!("file action '{action}' requires confirmation"),
             }
@@ -1459,10 +1462,6 @@ fn default_registry_with_sandbox(profile: ToolProfile, sandbox: PathSandbox) -> 
         ToolProfile::PcAgent => {
             #[cfg(feature = "shell")]
             register_builtin(&mut registry, crate::ShellTool::new());
-            // BashTool hard-codes `sh`; do not advertise an unusable tool on
-            // Windows. ShellTool already selects cmd or WSL for that host.
-            #[cfg(all(feature = "shell", not(windows)))]
-            register_builtin(&mut registry, crate::BashTool::new());
         }
         ToolProfile::EmbeddedAgent => {
             // Embedded: NO shell by default — deny-by-default.
@@ -2295,7 +2294,7 @@ mod tests {
         );
         assert!(
             registry.get("bash").is_none(),
-            "EmbeddedAgent must not register BashTool"
+            "EmbeddedAgent must not register a legacy bash tool"
         );
         // Read-only tools should still be present
         assert!(registry.get("file").is_some());
@@ -2308,7 +2307,10 @@ mod tests {
     fn pc_agent_profile_has_shell_tools() {
         let registry = default_registry(ToolProfile::PcAgent);
         assert!(registry.get("shell").is_some());
-        assert_eq!(registry.get("bash").is_some(), cfg!(not(windows)));
+        assert!(
+            registry.get("bash").is_none(),
+            "legacy bash tool must be consolidated into ShellTool"
+        );
     }
 
     // ── required_capabilities tests ─────────────────────────────────────
@@ -2317,13 +2319,6 @@ mod tests {
     #[test]
     fn shell_tool_requires_shell_capability() {
         let tool = crate::ShellTool::new();
-        assert!(tool.required_capabilities().contains(&"shell"));
-    }
-
-    #[cfg(feature = "shell")]
-    #[test]
-    fn bash_tool_requires_shell_capability() {
-        let tool = crate::BashTool::new();
         assert!(tool.required_capabilities().contains(&"shell"));
     }
 

@@ -48,9 +48,6 @@ secrets*.json
 *.pfx
 *.key
 
-# Tauri CLI/editor metadata; no active build currently consumes these files.
-/crates/claw-gui/src-tauri/gen/schemas/*
-
 # IDE
 .idea/
 .vscode/
@@ -75,9 +72,6 @@ test_output.txt
 __pycache__/
 *.pyc
 
-# GUI dependencies
-/crates/claw-gui/node_modules/
-
 # ONNX Runtime environment script (use scripts/ version)
 /setup-ort-env.ps1
 
@@ -94,14 +88,13 @@ memory.db.claw-lifecycle.lock
 /logs/
 /memory/
 /output/
+/claw/
 /crates/claw-runtime/logs/
 /crates/claw-runtime/memory/
 
 # GUI runtime state; preserve locally for recovery/testing, never commit it.
 /crates/claw-gui/logs/
 /crates/claw-gui/memory/
-/crates/claw-gui/src-tauri/logs/
-/crates/claw-gui/src-tauri/memory/
 
 # Vendored dependencies
 vendor/

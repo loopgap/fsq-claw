@@ -21,13 +21,27 @@ import tarfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCKS = ("Cargo.lock", "crates/claw-gui/package-lock.json")
+LOCKS = ("Cargo.lock",)
 _GENERATOR_SPEC = importlib.util.spec_from_file_location('release_compliance', ROOT / 'scripts/generate-release-compliance.py')
 _GENERATOR = importlib.util.module_from_spec(_GENERATOR_SPEC)
 _GENERATOR_SPEC.loader.exec_module(_GENERATOR)
 TOOL_PINS = _GENERATOR.TOOL_VERSIONS
-TOOL_HASHES = ("cargo", "cargoCyclonedx", "cargoAbout", "node", "npm")
-METADATA_FILES = ("rust.cdx.json", "gui-npm.cdx.json", "sbom-index.json",
+_QUALITY_PLAN_SPEC = importlib.util.spec_from_file_location('quality_plan', ROOT / 'scripts/quality-plan.py')
+_QUALITY_PLAN = importlib.util.module_from_spec(_QUALITY_PLAN_SPEC)
+_QUALITY_PLAN_SPEC.loader.exec_module(_QUALITY_PLAN)
+RUST_VERSION = _QUALITY_PLAN.RUST_VERSION
+CARGO_AUDIT_VERSION = "0.22.1"
+CI_CATEGORIES = {
+    "Software": (20, ("test", "gui", "gateway-and-embodied")),
+    "Recovery": (20, ("recovery-contracts", "formal-models")),
+    "Security": (20, ("security", "gui")),
+    "PortabilitySize": (15, ("test", "binary-size", "windows-binary-size")),
+    "HardwareContract": (15, ("hardware-contracts",)),
+    "Maintainability": (10, ("fmt", "clippy", "rustdoc", "repository-hygiene", "governance")),
+}
+CI_REQUIRED_JOBS = frozenset(job for _, names in CI_CATEGORIES.values() for job in names)
+TOOL_HASHES = ("cargo", "cargoCyclonedx", "cargoAbout")
+METADATA_FILES = ("rust.cdx.json", "sbom-index.json",
                   "THIRD_PARTY_LICENSES.html", "license-manifest.json")
 
 
@@ -147,21 +161,38 @@ def validate_runtime_package(path, package_hash, package_size, host_hash):
     equal(seen, expected, "runtime archive paths")
 
 
+def run_identity(record):
+    """Extract the typed fields shared by Actions, the CI summary and each binary."""
+    return {name: field(record, name, int if name in ("runId", "runAttempt") else str)
+            for name in ("runId", "runAttempt", "repository", "workflowPath", "workflowRef", "ref", "headSha")}
+
+
+def valid_workflow(origin):
+    """Check that the workflow belongs to this repository and exact Git ref."""
+    return bool(origin["runId"] > 0 and origin["runAttempt"] > 0
+                and re.fullmatch(r"[^/\s]+/[^/\s]+", origin["repository"])
+                and re.fullmatch(r"refs/(heads|tags|pull)/[^/\s]\S*", origin["ref"])
+                and re.fullmatch(r"[0-9a-f]{40}", origin["headSha"])
+                and origin["workflowPath"] == ".github/workflows/quality.yml"
+                and origin["workflowRef"] == f'{origin["repository"]}/{origin["workflowPath"]}@{origin["ref"]}')
+
+
 def validate_quality_provenance(summary, commit, run_id):
     record = field(summary, "provenance", dict)
-    equal(identifier(field(record, "runId")), identifier(run_id), "quality run ID")
-    require(field(record, "runAttempt", int) >= 1, "runAttempt must be positive")
-    for name in ("repository", "workflowRef"):
-        field(record, name, str)
-    equal(field(record, "workflowPath", str), ".github/workflows/quality.yml", "workflow path")
-    require(re.match(r"^refs/(heads|tags|pull)/", field(record, "ref", str)), "fully qualified ref required")
-    equal(hex_value(field(record, "headSha", str), 40), commit, "quality provenance HEAD")
+    origin = run_identity(record)
+    require(valid_workflow(origin), "invalid quality workflow provenance")
+    equal(identifier(origin["runId"]), identifier(run_id), "quality run ID")
+    equal(origin["headSha"], commit, "quality provenance HEAD")
+    equal(run_identity(summary), origin, "summary run provenance")
+    workflow = field(summary, "workflow", dict)
+    for key, name in (("path", "workflowPath"), ("ref", "workflowRef"), ("headSha", "headSha")):
+        equal(field(workflow, key, str), origin[name], "summary workflow " + key)
     equal(field(record, "conclusion", str).lower(), "success", "quality conclusion")
     return record
 
 
 def validate_quality_run_provenance(path, summary, commit, run_id):
-    record = read_json(path)
+    record = parse_evidence_json(plain_path(path).read_text(encoding="utf-8-sig"))
     equal(identifier(field(record, "runId")), identifier(run_id), "API run ID")
     for name in ("runAttempt", "repository", "workflowPath", "workflowRef", "ref"):
         equal(field(record, name, int if name == "runAttempt" else str), field(summary, name), "API " + name)
@@ -170,49 +201,181 @@ def validate_quality_run_provenance(path, summary, commit, run_id):
     return record
 
 
+def matches_cargo_audit_version(reported, pin):
+    """Accept the exact version from the standalone binary or Cargo subcommand."""
+    return bool(re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', pin)) and reported in (
+        f'cargo-audit {pin}', f'cargo-audit-audit {pin}')
+
+
+def matches_rust_version(value, executable):
+    """Match the pinned compiler or Cargo version and optional build metadata."""
+    if not isinstance(value, str) or value.splitlines() != [value]:
+        return False
+    return re.fullmatch(r'\s*' + re.escape(executable) + r'\s+'
+                        + re.escape(RUST_VERSION) + r'(?:\s+\([^\r\n]*\))?\s*', value) is not None
+
+
+def validate_binary_origin(manifest, origin, versions):
+    """Bind both provenance copies and the binary build tools to a quality run."""
+    equal(run_identity(manifest), origin, "binary run provenance")
+    equal(run_identity(field(manifest, "provenance", dict)), origin, "nested binary run provenance")
+    equal(field(manifest, "rustToolchain", str), RUST_VERSION, "artifact Rust pin")
+    for name in ("rustc", "cargo"):
+        value = field(manifest, name + "Version", str)
+        require(matches_rust_version(value, name), "artifact version mismatch for " + name)
+        if name in versions:
+            equal(value, versions[name], "artifact " + name + " version")
+
+
+def parse_evidence_json(text):
+    """Reject ambiguous JSON fields and non-standard numeric constants."""
+    def unique_object(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError('duplicate JSON key')
+        return values
+
+    def invalid_number(value):
+        raise ValueError(f'invalid JSON number {value}')
+
+    return json.loads(text, object_pairs_hook=unique_object, parse_constant=invalid_number)
+
+
+def read_binary_manifest(path):
+    """Parse and hash the exact same downloaded bytes."""
+    payload = plain_path(path).read_bytes()
+    return parse_evidence_json(payload.decode("utf-8-sig")), hashlib.sha256(payload).hexdigest()
+
+
+def audit_payload(path, expected_sha):
+    """Return only the downloaded bytes bound to the Actions receipt."""
+    payload = path.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != expected_sha:
+        raise ValueError('SHA-256 mismatch')
+    return payload
+
+
+def cargo_audit_count(path, expected_sha):
+    """Validate the downloaded report and its digest against the same bytes."""
+    report = parse_evidence_json(audit_payload(path, expected_sha).decode('utf-8'))
+    if not isinstance(report, dict) or 'error' in report:
+        raise ValueError('expected a cargo-audit report without errors')
+    findings = report.get('vulnerabilities')
+    if not isinstance(findings, dict):
+        raise ValueError('missing vulnerabilities object')
+    found, count, items = findings.get('found'), findings.get('count'), findings.get('list')
+    if type(found) is not bool or type(count) is not int or not isinstance(items, list):
+        raise ValueError('invalid vulnerabilities.found, count or list')
+    if count != len(items) or found != (count > 0):
+        raise ValueError('inconsistent vulnerability counts')
+    if not all(isinstance(item, dict) for item in items):
+        raise ValueError('invalid vulnerabilities.list entry')
+    return count
+
+
 def validate_quality_build_metadata(summary):
-    tools = field(summary, "toolchain", dict) if "toolchain" in summary else {"rustToolchain": field(summary, "rustToolchain", str)}
-    rust = None
-    for name in ("rust", "rustToolchain", "rustc", "rustVersion"):
-        if name not in tools:
-            continue
-        value = tools[name]
-        if isinstance(value, str):
-            rust = field(tools, name, str)
-        elif isinstance(value, dict):
-            rust = next((field(value, nested, str) for nested in ("version", "toolchain", "rustToolchain") if nested in value), None)
-        if rust:
-            break
-    equal(rust, "1.99.1", "quality Rust toolchain")
+    tools = field(summary, "toolchain", dict)
+    versions = field(summary, "toolVersions", dict)
+    runtime = field(summary, "runtimeVersions", dict)
+    for source in (summary, tools, versions):
+        equal(field(source, "rustToolchain", str), RUST_VERSION, "quality Rust toolchain")
+    equal(field(tools, "rust", str), RUST_VERSION, "quality Rust version")
+    for name in ("rustc", "cargo"):
+        require(matches_rust_version(field(tools, name, str), name), name + " version mismatch")
+    for name in ("rustc", "cargo"):
+        for source in (versions, runtime):
+            equal(field(source, name, str), tools[name], name + " version")
     audit = field(summary, "audit", dict)
-    for name in ("cargoAudit", "npmAudit"):
-        record = field(audit, name, dict)
-        equal(field(record, "status", str).lower(), "passed", name + " status")
-        equal(field(record, "conclusion", str).lower(), "success", name + " conclusion")
-        hex_value(field(record, "jsonSha256", str))
-    cargo = audit["cargoAudit"]
-    require(re.search(r"(?<![0-9])0\.22\.1(?![0-9])", field(cargo, "version", str)), "cargo-audit pin mismatch")
+    record = field(audit, "cargoAudit", dict)
+    equal(field(record, "status", str), "passed", "cargoAudit status")
+    equal(field(record, "conclusion", str), "success", "cargoAudit conclusion")
+    equal(field(record, "exitCode", str), "0", "cargoAudit exit code")
+    hex_value(field(record, "jsonSha256", str))
+    cargo = record
+    require(matches_cargo_audit_version(field(cargo, "version", str), CARGO_AUDIT_VERSION), "cargo-audit pin mismatch")
     for name in ("rustsecDbRevision", "rustsecDbTreeHash"):
         hex_value(field(cargo, name, str), 40)
-    field(audit["npmAudit"], "registry", str)
-    for name in ("cargoAuditEvidence", "cargoAuditState", "cargoAuditStatus", "status", "conclusion",
-                 "npmAuditEvidence", "npmAuditState", "npmAuditStatus"):
+    equal(field(audit, "conclusion", str), "success", "audit conclusion")
+    equal(field(summary, "auditEvidenceErrors", list), [], "audit validation errors")
+    for name in ("cargoAuditState", "cargoAuditStatus", "status", "cargoAuditEvidence"):
         if name in audit:
             require(field(audit, name, str).lower() in ("passed", "pass", "success", "verified", "ok"), name + " failed")
-    for name in ("cargoAuditVersion", "cargoAuditReportedVersion", "version"):
-        if name in audit:
-            require(re.search(r"(?<![0-9])0\.22\.1(?![0-9])", field(audit, name, str)), "audit version mismatch")
+    if "version" in audit:
+        require(field(audit, "version", str) in (CARGO_AUDIT_VERSION, cargo["version"]), "audit version mismatch")
     return tools, audit
+
+
+def validate_ci_gates(quality_root, summary):
+    """Require a full set of passing job and category records from this CI run."""
+    jobs = field(summary, "jobs", dict)
+    jobs_path = unique_file(quality_root, "jobs.json")
+    equal(jobs_path.parent, quality_root, "jobs.json directory")
+    recorded = parse_evidence_json(jobs_path.read_text(encoding="utf-8-sig"))
+    require(recorded == jobs, "jobs.json disagrees with summary")
+    equal(set(jobs), CI_REQUIRED_JOBS, "CI hard gate jobs")
+    for name, job in jobs.items():
+        equal(field(job, "result", str), "success", name + " job")
+    for key in ("applicableGates", "evidencedGates"):
+        equal(field(summary, key, int), len(jobs), key)
+    equal(field(summary, "evidenceCoverage"), 100, "CI evidence coverage")
+
+    categories = field(summary, "categories", list)
+    equal(len(categories), len(CI_CATEGORIES), "CI category count")
+    equal({field(row, "name", str) for row in categories}, set(CI_CATEGORIES), "CI categories")
+    for row in categories:
+        name = row["name"]
+        equal(field(row, "status", str), "Pass", name + " status")
+        equal(field(row, "weight", int), CI_CATEGORIES[name][0], name + " weight")
+
+
+def validate_audit_evidence(quality_root, summary, audit):
+    """Bind the cargo audit conclusion to the uploaded report and Actions outputs."""
+    jobs = summary["jobs"]
+    security = field(jobs["security"], "outputs", dict)
+    for name, outputs in (("rustc", security), ("cargo", security)):
+        equal(field(outputs, name + "_version", str), summary["toolchain"][name], name + " Actions version")
+    record = audit["cargoAudit"]
+    metadata = {k: v for k, v in record.items() if k not in ("status", "conclusion")}
+    require(field(audit, "cargo", dict) == metadata, "conflicting audit metadata for cargoAudit")
+    expected = record["jsonSha256"]
+    for suffix in ("JsonSha256", "JsonDigest"):
+        equal(field(summary, "cargoAudit" + suffix, str), expected, "cargoAudit" + suffix)
+    equal(field(summary, "cargoAuditExitCode", str), "0", "cargoAuditExitCode")
+    equal(field(security, "cargo_audit_json_sha256", str), expected, "cargo_audit hash")
+    equal(field(security, "cargo_audit_exit_code", str), "0", "cargo_audit exit code")
+    path = unique_file(quality_root, "cargo-audit.json")
+    equal(path.parent, quality_root / "audits", "audit report directory")
+    equal(cargo_audit_count(path, expected), 0, "cargo-audit vulnerability count")
+
+    cargo = audit["cargoAudit"]
+    for source in (summary, audit):
+        equal(field(source, "cargoAuditEvidence", str), "passed", "cargoAuditEvidence")
+        equal(field(source, "cargoAuditVersion", str), CARGO_AUDIT_VERSION, "cargoAuditVersion")
+        equal(field(source, "cargoAuditReportedVersion", str), cargo["version"], "cargoAuditReportedVersion")
+        for key in ("rustsecDbRevision", "rustsecDbTreeHash"):
+            equal(field(source, key, str), cargo[key], key)
+    equal(field(audit, "cargoAuditJsonSha256", str), cargo["jsonSha256"], "cargoAuditJsonSha256")
+    for name in ("runtimeVersions", "toolVersions"):
+        equal(field(field(summary, name, dict), "cargoAudit", str), cargo["version"], name + " cargoAudit")
+    equal(field(security, "cargo_audit_state", str), "passed", "cargo_audit_state")
+    equal(field(security, "cargo_audit_version", str), cargo["version"], "cargo_audit_version")
+    equal(field(security, "rustsec_db_revision", str), cargo["rustsecDbRevision"], "rustsec_db_revision")
+    equal(field(security, "rustsec_db_tree_sha256", str), cargo["rustsecDbTreeHash"], "rustsec_db_tree_sha256")
+    equal(field(summary, "rustSecDbRevision", str), cargo["rustsecDbRevision"], "rustSecDbRevision")
+    equal(field(summary, "rustsecDbTreeSha256", str), cargo["rustsecDbTreeHash"], "rustsecDbTreeSha256")
 
 
 def validate_quality_evidence(quality_root, binary_root, commit, repo_root, run_id):
     summary_path = unique_file(quality_root, "summary.json")
-    summary = read_json(summary_path)
+    summary = parse_evidence_json(summary_path.read_text(encoding="utf-8-sig"))
     equal(field(summary, "schemaVersion", int), 3, "quality schema")
     provenance = validate_quality_provenance(summary, commit, run_id)
+    origin = run_identity(provenance)
     tools, audit = validate_quality_build_metadata(summary)
+    validate_ci_gates(summary_path.parent, summary)
+    validate_audit_evidence(summary_path.parent, summary, audit)
     equal(field(summary, "status", str), "VERIFIED", "quality status")
-    for name in ("auditProvenanceComplete", "releaseEligible", "repositoryIntegrity", "artifactIntegrity"):
+    for name in ("auditProvenanceComplete", "releaseEligible", "provenanceIntegrity", "repositoryIntegrity", "artifactIntegrity"):
         equal(field(summary, name, bool), True, name)
     equal(field(summary, "dirty", bool), False, "dirty")
     equal(field(summary, "score", int), 100, "score")
@@ -232,12 +395,12 @@ def validate_quality_evidence(quality_root, binary_root, commit, repo_root, run_
         require(len(directories) == 1, "missing/duplicate artifact directory " + spec["EvidenceName"])
         directory = plain_path(directories[0], directory=True)
         manifest_path = directory / "artifact-manifest.json"
-        manifest = read_json(manifest_path)
+        manifest, manifest_hash = read_binary_manifest(manifest_path)
         equal(field(manifest, "schemaVersion", int), 1, "manifest schema")
         for name in ("Variant", "Platform", "Target", "Profile", "ProfileDir", "Features", "ArtifactFile", "Machine", "Architecture"):
             equal(field(manifest, name[0].lower() + name[1:], str), spec[name], spec["EvidenceName"] + " " + name)
         equal(field(manifest, "commit", str), commit, "artifact commit")
-        equal(field(manifest, "rustToolchain", str), "1.99.1", "artifact Rust pin")
+        validate_binary_origin(manifest, origin, tools)
         for name, value in locks.items():
             equal(hex_value(field(field(manifest, "lockfiles", dict), name, str)), value, "artifact lock " + name)
         binary = plain_path(directory / spec["ArtifactFile"])
@@ -249,8 +412,12 @@ def validate_quality_evidence(quality_root, binary_root, commit, repo_root, run_
         matches = [row for row in entries if isinstance(row, dict) and row.get("evidenceArtifact") == spec["EvidenceName"]]
         require(len(matches) == 1, "missing/duplicate summary artifact " + spec["EvidenceName"])
         entry = matches[0]
-        for name in ("artifactFile", "target", "profile", "profileDir", "commit", "machine", "architecture"):
-            equal(field(entry, name, str), manifest[name], "summary artifact " + name)
+        equal(field(entry, "manifestSha256", str), manifest_hash, "manifest SHA-256")
+        validate_binary_origin(entry, origin, tools)
+        equal(run_identity(field(entry, "manifestProvenance", dict)), origin, "summary manifest provenance")
+        for name in ("schemaVersion", "variant", "platform", "features", "artifactFile", "target", "profile", "profileDir",
+                     "commit", "machine", "architecture", "sizeBytes", "maxBytes", "lockfiles"):
+            equal(field(entry, name, type(manifest[name])), manifest[name], "summary artifact " + name)
         for name in ("artifactSha256", "downloadedSha256"):
             equal(hex_value(field(entry, name, str)), hashed, "summary " + name)
         equal(field(entry, "downloadedSizeBytes", int), size, "downloaded size")
@@ -269,7 +436,7 @@ def validate_quality_evidence(quality_root, binary_root, commit, repo_root, run_
             for name in ("runtimePackageSizeBytes", "downloadedRuntimePackageSizeBytes"):
                 equal(field(entry, name, int), runtime_size, name)
         records.append(dict(Spec=spec, Directory=directory, ManifestPath=manifest_path, Manifest=manifest,
-                            ManifestHash=digest(manifest_path),
+                            ManifestHash=manifest_hash,
                             BinaryPath=binary, SourceHash=hashed, SourceSize=size, RuntimePackagePath=runtime_path,
                             RuntimePackageHash=runtime_hash, RuntimePackageSize=runtime_size))
     return dict(Summary=summary, SummaryPath=summary_path, Provenance=provenance, Toolchain=tools,
@@ -343,23 +510,13 @@ def validate_sbom_tool_versions(path, index, summary):
     for name, pin in TOOL_PINS.items():
         require(re.search(rf"(?<![0-9]){re.escape(pin)}(?![0-9])", field(tools, name, str)), name + " pin mismatch")
     hashes = {}
-    for name in (*TOOL_HASHES, "npx"):
+    for name in TOOL_HASHES:
         binary = field(field(tools, "binaries", dict), name, dict)
         field(binary, "command", str)
         hashes[name] = hex_value(field(binary, "sha256", str))
         equal(hashes[name], digest(field(binary, "path", str)), name + " actual hash")
     for name in TOOL_HASHES:
         equal(hashes[name], hex_value(field(field(field(index, "tools", dict), "binarySha256", dict), name, str)), name + " index hash")
-    for name in ("node", "npm"):
-        version = field(tools, name + "Version", str)
-        equal(version, field(index, name + "Version", str), name + " index version")
-        equal(version, field(index["tools"], name + "Version", str), name + " tools version")
-        values = [field(field(summary, container, dict), name, str)
-                  for container in ("toolchain", "runtimeVersions", "toolVersions")
-                  if container in summary and name in field(summary, container, dict)]
-        require(values, "quality summary missing " + name + " version")
-        for value in values:
-            equal(version, value, name + " summary/tool version")
     return tools
 
 
@@ -382,8 +539,7 @@ def compliance_metadata(root, staging, commit, locks):
     equal(field(index, "project", str), "fsq-claw", "SBOM project")
     equal(field(index, "head", str), commit, "SBOM HEAD")
     equal(field(index, "repositoryStable", bool), True, "SBOM repository stability")
-    for name, lock in (("cargoLockSha256", LOCKS[0]), ("npmLockSha256", LOCKS[1])):
-        equal(hex_value(field(index, name, str)), locks[lock], "SBOM lock hash")
+    equal(hex_value(field(index, "cargoLockSha256", str)), locks[LOCKS[0]], "SBOM lock hash")
     for name in ("initialRepository", "finalRepository"):
         record = field(index, name, dict)
         equal(field(record, "clean", bool), True, "SBOM clean state")
@@ -393,7 +549,7 @@ def compliance_metadata(root, staging, commit, locks):
     inputs = field(index, "inputs", dict)
     equal(field(inputs, "stable", bool), True, "SBOM inputs stable")
     initial, final = field(inputs, "initial", dict), field(inputs, "final", dict)
-    paths = {"Cargo.toml", *LOCKS, "crates/claw-gui/package.json", "about.toml", "LICENSE", *manifests}
+    paths = {"Cargo.toml", LOCKS[0], "about.toml", "LICENSE", *manifests}
     if (Path(root) / ".cargo/config.toml").is_file():
         paths.add(".cargo/config.toml")
     equal(set(initial), paths, "complete SBOM input set")
@@ -408,13 +564,11 @@ def compliance_metadata(root, staging, commit, locks):
     tools = field(index, "tools", dict)
     for name, pin in TOOL_PINS.items():
         require(re.search(rf"(?<![0-9]){re.escape(pin)}(?![0-9])", field(tools, name, str)), "SBOM tool pin " + name)
-    for name in ("nodeVersion", "npmVersion"):
-        equal(field(index, name, str), field(tools, name, str), "SBOM " + name)
     for name in TOOL_HASHES:
         equal(hex_value(field(field(index, "toolBinaries", dict), name, str)),
               hex_value(field(field(tools, "binarySha256", dict), name, str)), "SBOM tool hash " + name)
     artifacts = field(index, "artifacts", list)
-    equal(len(artifacts), 4, "SBOM non-index artifact count")
+    equal(len(artifacts), 3, "SBOM non-index artifact count")
     for record in files:
         if record["Name"] == "sbom-index.json":
             continue
@@ -435,12 +589,12 @@ def write_candidate_manifest(output, commit, run_id, evidence, artifacts, metada
     payload = sum(row["SizeBytes"] for row in artifacts) + metadata["SizeBytes"]
     manifest = dict(schemaVersion=1, candidateType="release-candidate", published=False,
         publicationEligible=False, qualityRunId=run_id, qualityEvidenceSchemaVersion=evidence["Summary"]["schemaVersion"],
-        commit=commit, checkedOutCommit=commit, rustToolchain="1.99.1", provenance=evidence["Provenance"],
+        commit=commit, checkedOutCommit=commit, rustToolchain=RUST_VERSION, provenance=evidence["Provenance"],
         qualityRunProvenance=evidence["ApiProvenance"], toolchain=evidence["Toolchain"], audit=evidence["Audit"],
         lockfiles=evidence["Lockfiles"], compliance={name: index[name] for name in (
-            "head", "cargoLockSha256", "npmLockSha256", "sourceDateEpoch", "initialRepository",
+            "head", "cargoLockSha256", "sourceDateEpoch", "initialRepository",
             "finalRepository", "repositoryStable", "inputs", "tools")}, artifacts=[], metadata={},
-        limits=dict(cliPcAgentBytes=10485760, cliMinimalBytes=5242880, nsisBytes=67108864,
+        limits=dict(cliPcAgentBytes=10485760, cliMinimalBytes=5242880,
                     metadataBytes=16777216, totalBytes=134217728), totalSizeBytes=payload)
     manifest["compliance"]["crateManifests"] = metadata["CrateManifestHashes"]
     for row in artifacts:
@@ -449,7 +603,7 @@ def write_candidate_manifest(output, commit, run_id, evidence, artifacts, metada
             "SourceArtifact", "SourceArtifactSha256", "SourceSizeBytes", "Signed")}
         item.update(packageFile=row["Name"], packageSha256=row["Sha256"], packageSizeBytes=row["SizeBytes"])
         manifest["artifacts"].append(item)
-    for name, prefix in zip(METADATA_FILES, ("rustCycloneDx", "guiCycloneDx", "sbomIndex", "thirdPartyLicenses", "licenseManifest")):
+    for name, prefix in zip(METADATA_FILES, ("rustCycloneDx", "sbomIndex", "thirdPartyLicenses", "licenseManifest")):
         manifest["metadata"][prefix + "File"] = name
         manifest["metadata"][prefix + "Sha256"] = next(row["Sha256"] for row in metadata["Files"] if row["Name"] == name)
     manifest["metadata"]["sizeBytes"] = metadata["SizeBytes"]
@@ -478,7 +632,6 @@ def main(argv=None):
     parser.add_argument("--quality-run-provenance-path")
     parser.add_argument("--sbom-tool-versions-path")
     parser.add_argument("--repository-root", default=str(ROOT))
-    parser.add_argument("--nsis-path")
     parser.add_argument("--validate-only", action="store_true")
     args = parser.parse_args(argv)
     commit = hex_value(args.expected_commit, 40)
@@ -493,13 +646,7 @@ def main(argv=None):
     if args.validate_only:
         print("Evidence validated.")
         return 0
-    require(args.nsis_path and args.output_root, "nsis-path and output-root are required for assembly")
-    nsis = plain_path(args.nsis_path)
-    nsis_hash = digest(nsis)
-    require(nsis.stat().st_size <= 64 * 1024**2, "NSIS exceeds 64 MiB")
-    pe = pe_info(nsis)
-    equal(digest(nsis), nsis_hash, "NSIS changed during PE validation")
-    require(not pe["Signed"], "expected unsigned NSIS")
+    require(args.output_root, "output-root is required for assembly")
     output = Path(os.path.abspath(args.output_root))
     # Check the nearest existing parent before creating any candidate output.
     ancestor = output
@@ -515,10 +662,6 @@ def main(argv=None):
     sbom = args.sbom_tool_versions_path or os.environ.get("RC_SBOM_TOOL_VERSIONS")
     sbom = sbom or str(Path(args.quality_run_provenance_path).with_name("rc-sbom-tool-versions.json"))
     packages = [add_archive(record, output) for record in evidence["Records"]]
-    destination = copy_exclusive(nsis, output / "claw-gui-x64-unsigned-nsis.exe")
-    equal(digest(destination), nsis_hash, "NSIS changed after PE validation")
-    packages.append(artifact_record(destination, "nsis", nsis, Platform="windows", Target="x86_64-pc-windows-msvc",
-                                   Profile="release", Machine=pe["Machine"], Architecture=pe["Architecture"]))
     metadata = compliance_metadata(root, staging, commit, evidence["Lockfiles"])
     validate_sbom_tool_versions(sbom, metadata["Index"], evidence["Summary"])
     for source, name, kind in ((args.quality_run_provenance_path, "quality-run-provenance.json", "provenance"),

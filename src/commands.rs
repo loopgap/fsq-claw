@@ -5,12 +5,11 @@
 
 use anyhow::Context;
 use chrono::Utc;
-use claw_api::{Action, ActionKind, ExecutionRequest, ExecutionState, PolicyDecision};
 use claw_runtime::{RuntimeProfile, RuntimeServices};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::cli::{Commands, ConfigAction, DeployAction, MemoryAction, ToolAction};
+use crate::facade_cli::{bootstrap, run_admitted_tool_test};
 
 pub(crate) fn runtime_profile() -> RuntimeProfile {
     // Cargo's `--all-features` necessarily enables both desktop and embedded
@@ -97,17 +96,6 @@ fn restart_result(data_dir: Option<PathBuf>, permit: bool) -> anyhow::Result<Str
         "last_hour": state.last_hour,
         "permit_pending": state.permit_pending,
     }))?)
-}
-
-pub(crate) fn action_kind_for_tool(tool_name: &str) -> ActionKind {
-    match tool_name {
-        "shell" | "bash" => ActionKind::Shell,
-        "file" => ActionKind::File,
-        "fetch" => ActionKind::Fetch,
-        "grep" | "glob" => ActionKind::Search,
-        "mcp" => ActionKind::Mcp,
-        _ => ActionKind::Custom(tool_name.to_string()),
-    }
 }
 
 #[cfg(any(feature = "cloud-providers", feature = "tui", test))]
@@ -250,15 +238,8 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
                 ToolAction::Test { args: None, .. } => Some(serde_json::json!({})),
                 _ => None,
             };
-            let services = match &action {
-                ToolAction::Test { .. } => Some(RuntimeServices::load(runtime_profile()).await?),
-                _ => None,
-            };
-            let catalog = if let Some(services) = &services {
-                services.kernel.tool_catalog()
-            } else {
-                RuntimeServices::tool_catalog_read_only(&load_config()?, runtime_profile())?
-            };
+            let catalog =
+                RuntimeServices::tool_catalog_read_only(&load_config()?, runtime_profile())?;
 
             let operation_result: anyhow::Result<()> = async {
                 match action {
@@ -296,66 +277,7 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
                         }
                     }
                     ToolAction::Test { name, .. } => {
-                        let services = services.as_ref().ok_or_else(|| {
-                            anyhow::anyhow!("tool test requires runtime services")
-                        })?;
-                        let kernel = &services.kernel;
-                        if catalog.iter().any(|tool| tool.name == name) {
-                            let arguments = parsed_tool_args.unwrap_or_else(|| serde_json::json!({}));
-                            let semantics = kernel
-                                .get_tool(&name)
-                                .map(|tool| tool.semantics_for(&arguments))
-                                .unwrap_or_default();
-                            if semantics.external_side_effect && !semantics.read_only {
-                                anyhow::bail!(
-                                    "state-changing tool tests must use the durable RuntimeFacade execution path"
-                                );
-                            }
-                            println!("Testing tool '{name}' with args: {arguments}");
-
-                            let requires_confirmation = matches!(
-                                kernel.policy_decision(&name, &arguments),
-                                PolicyDecision::Confirm { .. }
-                            );
-                            let action = Action::new(
-                                format!("cli-tool-{name}"),
-                                action_kind_for_tool(&name),
-                                name.clone(),
-                                arguments,
-                            );
-                            let request = ExecutionRequest::new("cli-tool", "cli tool test", action);
-                            if requires_confirmation {
-                                eprint!("⚠ Tool '{name}' requires confirmation. Execute? [y/N]: ");
-                                std::io::stderr().flush().ok();
-                                let mut confirm_input = String::new();
-                                std::io::stdin().read_line(&mut confirm_input).ok();
-                                if !confirm_input.trim().eq_ignore_ascii_case("y") {
-                                    kernel
-                                        .confirmation_rejected(&request, "user cancelled CLI prompt")?;
-                                    println!("Aborted.");
-                                    return Ok(());
-                                }
-                            }
-
-                            let result = if requires_confirmation {
-                                kernel.dispatch_confirmed(request).await
-                            } else {
-                                kernel.dispatch(request).await
-                            };
-                            let success = result.state == ExecutionState::Succeeded;
-
-                            if success {
-                                println!("Result:\n{}", result.output);
-                            } else {
-                                anyhow::bail!(
-                                    "Tool '{name}' failed: {}",
-                                    result
-                                        .error
-                                        .map(|error| error.message)
-                                        .unwrap_or(result.output_summary)
-                                );
-                            }
-                        } else {
+                        if !catalog.iter().any(|tool| tool.name == name) {
                             anyhow::bail!(
                                 "Tool '{name}' not found\nAvailable tools: {}",
                                 catalog
@@ -365,26 +287,28 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
                                     .join(", ")
                             );
                         }
+                        let arguments = parsed_tool_args.unwrap_or_else(|| serde_json::json!({}));
+                        println!("Testing tool '{name}' with args: {arguments}");
+                        let facade_handle = bootstrap(&load_config()?, runtime_profile()).await?;
+                        let operation_result =
+                            run_admitted_tool_test(&facade_handle.facade, &name, arguments).await;
+                        let shutdown_result = facade_handle.shutdown().await;
+                        match (operation_result, shutdown_result) {
+                            (Ok(()), Ok(())) => {}
+                            (Err(error), Ok(())) => return Err(error),
+                            (Ok(()), Err(error)) => return Err(error),
+                            (Err(operation_error), Err(shutdown_error)) => {
+                                anyhow::bail!(
+                                    "tool command failed: {operation_error}; runtime shutdown also failed: {shutdown_error}"
+                                );
+                            }
+                        }
                     }
                 }
                 Ok(())
             }
             .await;
-            let shutdown_result = if let Some(services) = &services {
-                services.shutdown().await
-            } else {
-                Ok(())
-            };
-            match (operation_result, shutdown_result) {
-                (Ok(()), Ok(())) => {}
-                (Err(error), Ok(())) => return Err(error),
-                (Ok(()), Err(error)) => return Err(error.into()),
-                (Err(operation_error), Err(shutdown_error)) => {
-                    anyhow::bail!(
-                        "tool command failed: {operation_error}; runtime shutdown also failed: {shutdown_error}"
-                    );
-                }
-            }
+            operation_result?;
         }
         Commands::Memory { action } => {
             let config = load_config()?;
@@ -421,39 +345,59 @@ pub(crate) async fn dispatch(action: crate::cli::Commands) -> anyhow::Result<()>
                     }
                     return Ok(());
                 }
-                action => action,
+                MemoryAction::Store {
+                    content,
+                    tags,
+                    allow_maintenance_write,
+                } => {
+                    if !allow_maintenance_write {
+                        anyhow::bail!(
+                            "`memory store` is a maintenance bypass without RuntimeFacade admission; \
+                             rerun with --allow-maintenance-write after confirming the write"
+                        );
+                    }
+                    MemoryAction::Store {
+                        content,
+                        tags,
+                        allow_maintenance_write,
+                    }
+                }
+                MemoryAction::Clear => MemoryAction::Clear,
             };
-            let services = RuntimeServices::start(&config, runtime_profile()).await?;
-            let memory = services.memory();
+            let facade_handle = bootstrap(&config, runtime_profile()).await?;
 
             let operation_result: anyhow::Result<()> = async {
                 match action {
-                    MemoryAction::Store { content, tags } => {
+                    MemoryAction::Store { content, tags, .. } => {
                         let metadata = claw_api::MemoryMetadata {
                             source: "cli".to_string(),
                             timestamp: Utc::now(),
                             tags,
                             importance: 0.5,
                         };
-                        let id = memory.store(content, metadata).await?;
+                        let id = facade_handle
+                            .services
+                            .memory()
+                            .store(content, metadata)
+                            .await?;
                         println!("Stored memory with ID: {id}");
                     }
                     MemoryAction::Search { .. } | MemoryAction::List => {
                         anyhow::bail!("read-only memory action reached the writer path");
                     }
                     MemoryAction::Clear => {
-                        memory.clear().await?;
+                        facade_handle.facade.clear_memory().await?;
                         println!("All memories cleared.");
                     }
                 }
                 Ok(())
             }
             .await;
-            let shutdown_result = services.shutdown().await;
+            let shutdown_result = facade_handle.shutdown().await;
             match (operation_result, shutdown_result) {
                 (Ok(()), Ok(())) => {}
                 (Err(error), Ok(())) => return Err(error),
-                (Ok(()), Err(error)) => return Err(error.into()),
+                (Ok(()), Err(error)) => return Err(error),
                 (Err(operation_error), Err(shutdown_error)) => {
                     anyhow::bail!(
                         "memory command failed: {operation_error}; runtime shutdown also failed: {shutdown_error}"
@@ -701,14 +645,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_action_kind_for_tool_maps_core_tools() {
-        assert_eq!(action_kind_for_tool("shell"), ActionKind::Shell);
-        assert_eq!(action_kind_for_tool("file"), ActionKind::File);
-        assert_eq!(action_kind_for_tool("fetch"), ActionKind::Fetch);
-        assert_eq!(action_kind_for_tool("grep"), ActionKind::Search);
-    }
-
     #[cfg(all(
         any(feature = "linux-embedded", feature = "minimal"),
         not(any(feature = "pc-agent", feature = "win-dev", feature = "linux-runtime"))
@@ -846,7 +782,7 @@ mod tests {
             p.api_key = Some("existing-key".to_string());
         }
         load_credentials_to_config(&mut config).unwrap();
-        // 已有的 key 不应被覆盖
+        // env/keyring 皆缺省时保留配置既有 key（高优先级命中才覆盖）。
         let key = config
             .providers
             .anthropic
@@ -855,7 +791,7 @@ mod tests {
             .unwrap_or("");
         assert_eq!(
             key, "existing-key",
-            "existing API key should not be overwritten"
+            "config API key must be retained when env/keyring are absent"
         );
     }
 

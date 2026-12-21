@@ -8,6 +8,8 @@ repository.workspace = true
 [features]
 default = []
 network = ["dep:reqwest", "dep:url"]
+mcp = ["network"]
+hosted-plugin = []
 shell = []
 robot = ["dep:claw-device-bridge"]
 sandbox = ["dep:claw-sandbox"]

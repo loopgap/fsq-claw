@@ -11,10 +11,27 @@ use claw_config::constants::{
 use reqwest::Client;
 use reqwest::Method;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 use url::Url;
+
+/// 非 2xx 响应只读取并摘要有限前缀，避免错误消息/审计记录携带完整响应体。
+const ERROR_BODY_PREFIX_BYTES: usize = 512;
+
+fn error_body_summary(status: reqwest::StatusCode, prefix: &[u8]) -> String {
+    let digest = Sha256::digest(prefix);
+    let mut digest_hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut digest_hex, "{byte:02x}");
+    }
+    format!(
+        "HTTP request failed with status: {status} (error body prefix bytes: {}, sha256: {digest_hex})",
+        prefix.len()
+    )
+}
 
 /// URL 验证器，防止 SSRF 攻击
 struct UrlValidator;
@@ -283,6 +300,26 @@ impl Tool for FetchTool {
 
         let status = response.status();
 
+        if !status.is_success() {
+            let mut prefix = Vec::with_capacity(ERROR_BODY_PREFIX_BYTES);
+            let mut stream = response.bytes_stream();
+            while prefix.len() < ERROR_BODY_PREFIX_BYTES {
+                let chunk = match stream.next().await {
+                    Some(Ok(chunk)) => chunk,
+                    Some(Err(e)) => {
+                        warn!("Failed to read error response body prefix: {}", e);
+                        break;
+                    }
+                    None => break,
+                };
+                let remaining = ERROR_BODY_PREFIX_BYTES - prefix.len();
+                prefix.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            }
+            let summary = error_body_summary(status, &prefix);
+            error!("{}", summary);
+            return Err(claw_api::ClawError::Tool(summary));
+        }
+
         // 响应大小限制：流式读取并检查大小
         let mut body = String::new();
         let mut bytes_read: usize = 0;
@@ -319,15 +356,8 @@ impl Tool for FetchTool {
             }
         }
 
-        if status.is_success() {
-            info!("Successfully fetched URL: {}", url_str);
-            Ok(body)
-        } else {
-            error!("HTTP request failed with status: {}", status);
-            Err(claw_api::ClawError::Tool(format!(
-                "HTTP request failed with status: {status}\nBody: {body}"
-            )))
-        }
+        info!("Successfully fetched URL: {}", url_str);
+        Ok(body)
     }
 
     fn requires_confirmation(&self) -> bool {
@@ -914,5 +944,18 @@ mod tests {
     fn test_fetch_tool_required_capabilities() {
         let tool = FetchTool::new();
         assert_eq!(tool.required_capabilities(), vec!["network"]);
+    }
+
+    #[test]
+    fn test_error_body_summary_is_bounded_and_does_not_expose_body() {
+        let status = reqwest::StatusCode::NOT_FOUND;
+        let secret_body = b"token=super-secret-value";
+        let summary = error_body_summary(status, secret_body);
+
+        assert!(summary.contains("404 Not Found"));
+        assert!(summary.contains("error body prefix bytes: 24"));
+        assert!(summary.contains("sha256:"));
+        assert!(!summary.contains("super-secret-value"));
+        assert_eq!(summary, error_body_summary(status, secret_body));
     }
 }

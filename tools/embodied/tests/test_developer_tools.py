@@ -22,7 +22,6 @@ def load(name):
 
 workspace = load('workspace')
 stress = load('stress-test')
-icons = load('generate-gui-icons')
 
 
 class DeveloperToolTests(unittest.TestCase):
@@ -108,25 +107,6 @@ class DeveloperToolTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertIn('--exact', rows[0][0])
         self.assertIn('robot_simulation_stress', rows[0][0])
-
-    def test_icon_generation_uses_installed_tauri_for_all_sizes(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as temporary:
-            root = Path(temporary)
-            gui = root / 'crates/claw-gui'
-            for relative in ('public/brand/claw-app-icon.svg', 'node_modules/@tauri-apps/cli/tauri.js', 'src-tauri/icons/icon.png'):
-                path = gui / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b'fixture')
-
-            def run(argv, **options):
-                if '--png' in argv:
-                    (Path(argv[argv.index('--output') + 1]) / '180x180.png').write_bytes(b'touch')
-
-            with mock.patch.object(icons.subprocess, 'run', side_effect=run) as execute:
-                icons.generate(root)
-            self.assertEqual(execute.call_count, 2)
-            self.assertEqual((gui / 'public/brand/claw-touch-icon.png').read_bytes(), b'touch')
-            self.assertNotIn('npx', execute.call_args.args[0])
 
     def test_engineering_entrypoints_cannot_regress_to_retired_shells(self):
         # Deployment has its own validation domain; this mainline invariant

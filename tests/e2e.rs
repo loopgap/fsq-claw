@@ -12,7 +12,7 @@ use claw_api::{
     error::{ClawError, Result as ClawResult},
 };
 use claw_config::config::Config;
-use claw_memory::compression::{CompressionConfig, CompressionStrategy};
+use claw_memory::compression::CompressionConfig;
 use claw_runtime::agent::{Agent, AgentConfig};
 
 // ============================================================================
@@ -299,54 +299,50 @@ async fn test_e2e_tool_chain() {
     assert_eq!(tool_messages[0].tool_call_id, Some("call_1".to_string()));
 }
 
-/// E2E Compression: 大量消息 → 压缩 → 继续对话
+/// E2E Compression: 大量消息 → 硬预算裁剪 + 确定性剪枝 → 继续对话
 #[tokio::test]
 async fn test_e2e_compression_flow() {
-    // 1. 创建压缩器，设置低阈值以触发压缩
     let compression_config = CompressionConfig {
-        max_tokens: 200,    // 低阈值：约 800 字符触发
-        target_tokens: 100, // 压缩目标
+        max_tokens: 200,
+        target_tokens: 100,
         preserve_recent_turns: 2,
-        strategy: CompressionStrategy::Hybrid,
     };
 
-    // 2. 创建启用压缩的 Agent
     let provider = Arc::new(MockProvider::new("compressed response"));
-    let config = AgentConfig::default();
-    let mut agent = Agent::with_compressor(provider, vec![], config, compression_config);
+    // 紧窗口 + 小输出预留：硬预算淘汰在少量轮次后即介入；预留必须小于窗口，
+    // 否则预算预检查在对话前拒绝（headroom 下限 256）。
+    let config = AgentConfig {
+        max_tokens: 32,
+        max_context_tokens: 900,
+        ..AgentConfig::default()
+    };
+    let mut agent =
+        Agent::new(provider, vec![], config).with_compression_config(compression_config);
 
-    // 验证压缩器已启用
-    assert!(agent.has_compressor());
-
-    // 3. 发送大量对话以触发压缩
-    // 每条消息约 20-30 字符，发送足够多的消息来超过 max_tokens=200 (约800字符)
     for i in 0..20 {
-        let msg = format!(
-            "This is user message number {} with some extra content to fill up the context window",
-            i
-        );
-        agent.process(&msg).await.unwrap();
+        agent
+            .process(&format!(
+                "This is user message number {} with some extra content to fill up the context",
+                i
+            ))
+            .await
+            .unwrap();
     }
 
-    // 4. 验证对话仍在继续工作
     let response = agent
         .process("Final message after compression")
         .await
         .unwrap();
     assert_eq!(response, "compressed response");
 
-    // 5. 验证消息数量被压缩（应该少于 20*2+2=42 条）
     let messages = agent.messages();
-    // 由于压缩，消息数量应该被控制
-    // 最终消息: 20 轮对话（每轮 user+assistant）+ 1 最终 user + 1 final assistant = 42 无压缩
-    // 压缩后应该显著少于 42
+    // 硬预算淘汰保留最新原始请求与尾部原子组，消息数被预算约束。
     assert!(
         messages.len() < 42,
-        "消息应被压缩，实际: {}",
+        "消息应被裁剪，实际: {}",
         messages.len()
     );
 
-    // 6. 验证最后的消息仍然是有意义的
     let last_msg = messages.last().unwrap();
     assert_eq!(last_msg.role, Role::Assistant);
     assert_eq!(last_msg.content, "compressed response".into());

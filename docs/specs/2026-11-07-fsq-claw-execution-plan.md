@@ -1,5 +1,7 @@
 # fsq-claw 全架构收口与长程验收完整工程设计
 
+> 状态（2026-12-19）：历史执行计划（已执行完毕，保留为验收依据与历史记录）。当前事实以 [STATUS.md](../STATUS.md) 与 [CLAW_RUNTIME_ARCHITECTURE.md](../CLAW_RUNTIME_ARCHITECTURE.md) 为准。
+
 > 主控执行文档。落盘于 2026-11-08（内容为用户 2026-11-07 批准的执行计划原文要点 + 当前执行状态标注）。
 > 关联：`docs/specs/2026-11-05-rust-backend-python-validation.md`（主规格，含「统一负载与恢复口径（2026-11-07）」）。
 

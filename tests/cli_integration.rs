@@ -505,7 +505,15 @@ fn memory_list_displays_stored_entries_without_changing_empty_search() {
         ("first memory listing sentinel α", "first-tag,中文"),
         ("second memory listing sentinel beta", "second-tag"),
     ] {
-        let output = invoke(&["memory", "store", "--content", content, "--tags", tags]);
+        let output = invoke(&[
+            "memory",
+            "store",
+            "--content",
+            content,
+            "--tags",
+            tags,
+            "--allow-maintenance-write",
+        ]);
         let id = output
             .lines()
             .find_map(|line| line.strip_prefix("Stored memory with ID: "))
@@ -537,6 +545,150 @@ fn memory_list_displays_stored_entries_without_changing_empty_search() {
     assert!(!listing.contains("ID:"), "{listing}");
     let search = invoke(&["memory", "search", "--query", "sentinel"]);
     assert_eq!(search.trim(), "No memories found.");
+}
+
+/// Isolated CLI runtime with a writable memory database for admission/bypass tests.
+fn isolated_memory_root() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    for directory in ["home", "config", "temp"] {
+        std::fs::create_dir_all(root.path().join(directory)).unwrap();
+    }
+    let mut config = claw_config::Config::default();
+    config.workspace.root = root.path().to_path_buf();
+    config.workspace.memory_dir = root.path().join("runtime");
+    config.workspace.logs_dir = root.path().join("logs");
+    config.workspace.temp_dir = root.path().join("temp");
+    config.memory.path = root.path().join("memory.db");
+    config.save(&root.path().join("config.toml")).unwrap();
+    root
+}
+
+#[test]
+fn memory_store_is_rejected_without_maintenance_flag() {
+    let root = isolated_memory_root();
+    let output = isolated_cli_output(
+        root.path(),
+        &[
+            "memory",
+            "store",
+            "--content",
+            "bypassed",
+            "--tags",
+            "probe",
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "store without the bypass flag must fail"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("maintenance bypass"), "{stderr}");
+}
+
+#[test]
+fn memory_store_needs_flag_and_clear_runs_through_facade() {
+    let root = isolated_memory_root();
+
+    let denied = isolated_cli_output(
+        root.path(),
+        &["memory", "store", "--content", "one", "--tags", "t1"],
+    );
+    assert!(!denied.status.success());
+
+    let stored = isolated_cli_output(
+        root.path(),
+        &[
+            "memory",
+            "store",
+            "--content",
+            "facade-bypass-probe",
+            "--tags",
+            "probe",
+            "--allow-maintenance-write",
+        ],
+    );
+    assert!(
+        stored.status.success(),
+        "store with the bypass flag must succeed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&stored.stdout),
+        String::from_utf8_lossy(&stored.stderr)
+    );
+
+    let listing = isolated_cli_output(root.path(), &["memory", "list"]);
+    let listing_text = String::from_utf8_lossy(&listing.stdout);
+    assert!(listing_text.contains("Total memories: 1"), "{listing_text}");
+    assert!(
+        listing_text.contains("facade-bypass-probe"),
+        "{listing_text}"
+    );
+
+    let cleared = isolated_cli_output(root.path(), &["memory", "clear"]);
+    assert!(cleared.status.success());
+    let cleared_text = String::from_utf8_lossy(&cleared.stdout);
+    assert!(cleared_text.contains("All memories cleared."));
+
+    let listing = isolated_cli_output(root.path(), &["memory", "list"]);
+    assert!(String::from_utf8_lossy(&listing.stdout).contains("Total memories: 0"));
+}
+
+#[test]
+fn tool_test_unknown_tool_fails_closed() {
+    let root = isolated_memory_root();
+    let output = isolated_cli_output(root.path(), &["tool", "test", "no_such_tool_xyz"]);
+    assert!(!output.status.success(), "unknown tool must fail closed");
+    let out = String::from_utf8_lossy(&output.stdout);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        out.contains("not found") || err.contains("not found"),
+        "{out}{err}"
+    );
+}
+
+#[test]
+fn tool_test_read_only_probe_runs_through_facade() {
+    let root = isolated_memory_root();
+    std::fs::write(root.path().join("sentinel.txt"), "probe").unwrap();
+    let args = serde_json::json!({"pattern": "sentinel.txt", "path": "."}).to_string();
+    let output = isolated_cli_output(root.path(), &["tool", "test", "glob", "--args", &args]);
+    assert!(
+        output.status.success(),
+        "read-only probe must be admitted through the facade\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Result:"), "{stdout}");
+    assert!(stdout.contains("sentinel.txt"), "{stdout}");
+}
+
+#[cfg(feature = "shell-tools")]
+#[test]
+fn tool_test_declined_side_effect_tool_does_not_execute() {
+    use std::io::Write as _;
+    let root = isolated_memory_root();
+    let args = serde_json::json!({"command": "echo confirmation-probe"}).to_string();
+    let mut child = CliChild(
+        Command::new(env!("CARGO_BIN_EXE_claw"))
+            .current_dir(root.path())
+            .args(["tool", "test", "shell", "--args", &args])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    {
+        let mut stdin = child.0.stdin.take().expect("stdin is piped");
+        stdin.write_all(b"n\n").unwrap();
+        stdin.flush().unwrap();
+    }
+    let output = bounded_cli_output(&mut child);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "declined run should resolve as aborted"
+    );
+    assert!(stdout.contains("Aborted."), "{stdout}");
 }
 
 /// 测试 -V (version) 标志
@@ -1476,7 +1628,9 @@ fn runtime_reply_reports_effective_diagnostic_limits() {
     assert_eq!(reply["resource_usage"]["available_active"], 1);
     assert_eq!(reply["resource_usage"]["available_waiting"], 0);
     assert_eq!(reply["resource_usage_mode"], "diagnostic");
-    assert_eq!(reply["admission"]["ordinary"]["available_active"], 2);
+    // Headless serving without a microduck socket runs the EmbeddedAgent profile, whose
+    // ordinary-run ceiling is 1 regardless of the configured max_concurrent_runs.
+    assert_eq!(reply["admission"]["ordinary"]["available_active"], 1);
     assert_eq!(reply["admission"]["ordinary"]["available_waiting"], 3);
     assert_eq!(reply["admission"]["diagnostic"], reply["resource_usage"]);
 }

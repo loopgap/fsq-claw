@@ -28,11 +28,9 @@ WEIGHTS = {
 }
 RUN_ID = re.compile(r"^\d{8}-\d{9}-[0-9a-fA-F]{32}$")
 IO_REPARSE_TAG_AF_UNIX = 0x80000023
-RUST_VERSION = "1.99.1"
-UV_VERSION = "0.13.7"
-LOCAL_PYTHON_VERSION = "3.15.0b1"
-CI_PYTHON_VERSION = "3.15.2"
-CARGO_TARGET_BUDGET = 8 * 1024 * 1024 * 1024
+UV_VERSION = "0.13.15"
+LOCAL_PYTHON_VERSION = (ROOT / ".python-version").read_text(encoding="utf-8").strip()
+CI_PYTHON_VERSION = LOCAL_PYTHON_VERSION
 
 
 class RunCancelled(Exception):
@@ -52,10 +50,12 @@ def _load(name: str):
 
 
 _PLAN = _load("quality-plan")
+RUST_VERSION = _PLAN.RUST_VERSION
 _PROCESS = _load("quality-process")
 _EVIDENCE = _load("quality-test-evidence")
 _VERDICT = _load("quality-verdict")
 _TARGET = _load("quality-target")
+CARGO_TARGET_BUDGET = _TARGET.BUDGET
 _BUDGETS = _load("quality-budgets")
 EVIDENCE_BUDGET_MIB = _BUDGETS.EVIDENCE_BUDGET_MIB
 EVIDENCE_BUDGET_BYTES = _BUDGETS.EVIDENCE_BUDGET_BYTES
@@ -131,7 +131,7 @@ def snapshot(runner=subprocess.run):
     root_path = Path(root_text).resolve() if root_probe["ExitCode"] == 0 and root_text else None
     dirty_text = dirty_probe["Output"]
     lockfiles = []
-    for relative in ("Cargo.lock", "crates/claw-gui/package-lock.json"):
+    for relative in ("Cargo.lock",):
         path = ROOT / relative
         exists = path.is_file()
         try:
@@ -168,13 +168,12 @@ def windows_gnu_available(platform=None, rustup=None, runner=probe):
         return False
     result = runner([rustup, "toolchain", "list"])
     return result["ExitCode"] == 0 and bool(re.search(
-        r"(?:^|\s)1\.99\.1-x86_64-pc-windows-gnu(?:\s|\(|$)", result["Output"], re.M))
+        rf"^{re.escape(_PLAN.WINDOWS_GNU_TOOLCHAIN)}(?:\s|\(|$)", result["Output"], re.M))
 
 
 def context(args, platform=None, runner=probe):
     platform = platform or ("windows" if os.name == "nt" else "linux" if sys.platform.startswith("linux") else "macos")
-    npm = shutil.which("npm.cmd") if os.name == "nt" else shutil.which("npm")
-    return {"platform": platform, "npm": npm or "npm", "embodiedPython":
+    return {"platform": platform, "embodiedPython":
             CI_PYTHON_VERSION if os.environ.get("CI", "").lower() == "true" else LOCAL_PYTHON_VERSION,
             "windowsGnu": windows_gnu_available(platform, runner=runner), "advisoryFormat": bool(args.advisory_format),
             "strictGitState": bool(args.strict_git_state),
@@ -691,10 +690,9 @@ def repository_assessment(initial, final, rows):
             "lockfileComparisons": comparisons}
 
 
-def toolchain_evidence(context_value, python_executable, python_resolution):
-    rustup_prefix = (["rustup", "run", "1.99.1-x86_64-pc-windows-gnu"]
+def toolchain_evidence(context_value, python_executable, python_resolution, selected_stages):
+    rustup_prefix = (["rustup", "run", _PLAN.WINDOWS_GNU_TOOLCHAIN]
                      if context_value["windowsGnu"] else [])
-    npm = shutil.which("npm.cmd") if os.name == "nt" else shutil.which("npm")
     python_version = python_resolution
     toolchain = {
         "uv": probe(["uv", "--version"]),
@@ -703,8 +701,6 @@ def toolchain_evidence(context_value, python_executable, python_resolution):
         "rustfmt": probe([*rustup_prefix, "cargo", "fmt", "--version"]),
         "clippy": probe([*rustup_prefix, "cargo", "clippy", "--version"]),
         "cargoAudit": probe(["cargo", "audit", "--version"]),
-        "node": probe(["node", "--version"]),
-        "npm": probe([npm or "npm", "--version"]),
         "pythonEmbodied": python_version,
     }
     if not uv_version_matches(toolchain["uv"]["Output"]):
@@ -958,7 +954,7 @@ def main(argv=None, *, interpreter_resolver=resolve_pinned_python,
                      sourceSnapshotContentSha256=source_snapshot_digest(source_snapshot_factory(ROOT)))
         repo_assessment = repository_assessment(initial, final, rows)
         toolchain, rust_matches, rust_reason, python_matches, python_reason, toolchain_complete = \
-            toolchain_evidence(context_value, python_executable, python_resolution)
+            toolchain_evidence(context_value, python_executable, python_resolution, plan["selectedStages"])
         assessed = _VERDICT.assess(rows, WEIGHTS, plan["selectedStages"], args.stage,
                                    repo_assessment["stable"], toolchain_complete, rust_matches,
                                    python_matches, args.advisory_format, args.skip_audit,

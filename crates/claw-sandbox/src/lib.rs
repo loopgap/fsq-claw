@@ -18,11 +18,6 @@
 //! - **CPU time** (`ResourceLimits::cpu_secs`): Unix `RLIMIT_CPU` bounds each
 //!   process's CPU time. Windows relies on the wall-clock timeout.
 //!
-//! **NOT enforced** (declared but dead config):
-//! - `SandboxConfig::memory_limit` — command execution uses `ResourceLimits::memory_mb`.
-//! - `SandboxConfig::fuel_limit` — WASM fuel metering requires a WASM runtime
-//!   (e.g., Wasmtime/Wasmer), which is not currently linked.
-//!
 //! Unix per-process limits do not bound aggregate memory or CPU across descendants.
 //!
 //! # Security Posture

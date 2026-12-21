@@ -343,17 +343,23 @@ class QualityCheckTests(unittest.TestCase):
     def test_windows_gnu_context_requires_exact_installed_toolchain(self):
         def installed(command):
             return {"Command": "rustup toolchain list", "ExitCode": 0,
-                    "Output": "stable-x86_64-pc-windows-msvc\n1.99.1-x86_64-pc-windows-gnu (default)"}
+                    "Output": "stable-x86_64-pc-windows-msvc\n1.100.1-x86_64-pc-windows-gnu (default)"}
 
         args = quality_check.parse_args(["--stage", "quick"])
         self.assertTrue(quality_check.context(args, platform="windows", runner=installed)["windowsGnu"])
 
         def nearby_version(command):
             return {"Command": "rustup toolchain list", "ExitCode": 0,
-                    "Output": "1.99.10-x86_64-pc-windows-gnu"}
+                    "Output": "1.100.10-x86_64-pc-windows-gnu"}
 
         self.assertFalse(quality_check.context(args, platform="windows", runner=nearby_version)["windowsGnu"])
         self.assertFalse(quality_check.context(args, platform="linux", runner=installed)["windowsGnu"])
+
+        def retired_toolchain(command):
+            return {"Command": "rustup toolchain list", "ExitCode": 0,
+                    "Output": "1.99.1-x86_64-pc-windows-gnu (default)"}
+
+        self.assertFalse(quality_check.context(args, platform="windows", runner=retired_toolchain)["windowsGnu"])
 
     def test_fixed_python_resolver_validates_actual_interpreter_version(self):
         with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as directory:
@@ -365,45 +371,45 @@ class QualityCheckTests(unittest.TestCase):
                 calls.append(command)
                 if command == ["uv", "--version"]:
                     return {"Command": "uv --version", "ExitCode": 0,
-                            "Output": "uv 0.13.7 (316c827e0 2026-11-03 x86_64-pc-windows-msvc)"}
+                            "Output": "uv 0.13.15 (316c827e0 2026-11-03 x86_64-pc-windows-msvc)"}
                 if command[1:3] == ["python", "find"]:
                     return {"Command": "uv python find", "ExitCode": 0, "Output": str(executable)}
-                return {"Command": "python --version", "ExitCode": 0, "Output": "Python 3.15.0b1"}
+                return {"Command": "python --version", "ExitCode": 0, "Output": "Python 3.15.3"}
 
-            resolved, evidence = quality_check.resolve_pinned_python("3.15.0b1", uv="uv", runner=runner)
+            resolved, evidence = quality_check.resolve_pinned_python("3.15.3", uv="uv", runner=runner)
             self.assertEqual(resolved, str(executable.resolve()))
-            self.assertEqual(evidence["Output"], "Python 3.15.0b1")
+            self.assertEqual(evidence["Output"], "Python 3.15.3")
             self.assertEqual(calls[0], ["uv", "--version"])
             self.assertEqual(calls[1], ["uv", "python", "find", "--no-project", "--managed-python",
-                                        "--no-python-downloads", "--offline", "3.15.0b1"])
+                                        "--no-python-downloads", "--offline", "3.15.3"])
 
             def wrong_version(command):
                 if command == ["uv", "--version"]:
-                    return {"Command": "uv --version", "ExitCode": 0, "Output": "uv 0.13.7"}
+                    return {"Command": "uv --version", "ExitCode": 0, "Output": "uv 0.13.15"}
                 if command[1:3] == ["python", "find"]:
                     return {"Command": "uv python find", "ExitCode": 0, "Output": str(executable)}
                 return {"Command": "python --version", "ExitCode": 0, "Output": "Python 3.15.10"}
 
-            resolved, evidence = quality_check.resolve_pinned_python("3.15.0b1", uv="uv", runner=wrong_version)
+            resolved, evidence = quality_check.resolve_pinned_python("3.15.3", uv="uv", runner=wrong_version)
             self.assertIsNone(resolved)
             self.assertEqual(evidence["ExitCode"], 1)
 
         with mock.patch.object(quality_check.shutil, "which", return_value=None):
-            resolved, evidence = quality_check.resolve_pinned_python("3.15.0b1", uv=None)
+            resolved, evidence = quality_check.resolve_pinned_python("3.15.3", uv=None)
         self.assertIsNone(resolved)
         self.assertEqual(evidence["ExitCode"], 127)
 
     def test_uv_pin_accepts_official_build_suffix_but_rejects_patch_prefix(self):
-        self.assertTrue(quality_check.uv_version_matches("uv 0.13.7 (hash 2026-11-03 x86_64-pc-windows-msvc)"))
-        self.assertFalse(quality_check.uv_version_matches("uv 0.13.70"))
-        self.assertFalse(quality_check.uv_version_matches("uv 0.13.7\nother output"))
+        self.assertTrue(quality_check.uv_version_matches("uv 0.13.15 (hash 2026-11-03 x86_64-pc-windows-msvc)"))
+        self.assertFalse(quality_check.uv_version_matches("uv 0.13.150"))
+        self.assertFalse(quality_check.uv_version_matches("uv 0.13.15\nother output"))
 
     def test_python_embodied_command_uses_one_resolved_interpreter(self):
         step = {"Command": ["uv", "run", "--no-project", "--offline", "--no-python-downloads",
-                             "--python", "3.15.0b1", "python", "-B", "-m", "unittest"]}
-        self.assertEqual(quality_check.pinned_python_command(step, "C:/uv/python.exe", "3.15.0b1"),
+                             "--python", "3.15.3", "python", "-B", "-m", "unittest"]}
+        self.assertEqual(quality_check.pinned_python_command(step, "C:/uv/python.exe", "3.15.3"),
                          ["C:/uv/python.exe", "-B", "-m", "unittest"])
-        self.assertEqual(quality_check.pinned_python_command(step, None, "3.15.0b1"), step["Command"])
+        self.assertEqual(quality_check.pinned_python_command(step, None, "3.15.3"), step["Command"])
 
     def test_cancelled_gate_stops_following_selected_gates(self):
         plan = {"steps": [
@@ -538,7 +544,7 @@ class QualityCheckTests(unittest.TestCase):
         fixture_path = ROOT / "tests/fixtures/quality-report-schema2.json"
         fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
         args = quality_check.parse_args(["--stage", "all"])
-        args.python_version = "3.15.0b1"
+        args.python_version = "3.15.3"
         report_info = {"requestedPath": ".sisyphus/evidence", "resolvedPath": str(ROOT / ".sisyphus/evidence"),
                        "managedRoot": str(ROOT / ".sisyphus/evidence"), "path": ROOT / ".sisyphus/evidence"}
         log_info = {"requestedPath": ".tmp/quality", "resolvedPath": str(ROOT / ".tmp/quality"),
@@ -595,47 +601,36 @@ class QualityCheckTests(unittest.TestCase):
 
     def test_toolchain_version_match_rejects_rust_patch_prefix_collision(self):
         valid = {
-            "uv": {"Command": "uv --version", "ExitCode": 0, "Output": "uv 0.13.7"},
-            "powershell": {"Command": "pwsh", "ExitCode": 0, "Output": "7.7.0"},
+            "uv": {"Command": "uv --version", "ExitCode": 0, "Output": "uv 0.13.15"},
             "rustc": {"Command": "rustc --version --verbose", "ExitCode": 0,
-                      "Output": "rustc 1.99.1 (abc12345 2026-01-01)\ncommit-hash: abc123456789"},
-            "cargo": {"Command": "cargo --version", "ExitCode": 0, "Output": "cargo 1.99.1 (abc12345 2026-01-01)"},
+                      "Output": "rustc 1.100.1 (abc12345 2026-01-01)\ncommit-hash: abc123456789"},
+            "cargo": {"Command": "cargo --version", "ExitCode": 0, "Output": "cargo 1.100.1 (abc12345 2026-01-01)"},
             "rustfmt": {"Command": "cargo fmt --version", "ExitCode": 0, "Output": "rustfmt 1.10.0-stable (abc123456789 2026-01-01)"},
             "clippy": {"Command": "cargo clippy --version", "ExitCode": 0, "Output": "clippy 0.1.99 (abc123456789 2026-01-01)"},
             "cargoAudit": {"Command": "cargo audit --version", "ExitCode": 0, "Output": "cargo-audit 0.22.1"},
-            "node": {"Command": "node --version", "ExitCode": 0, "Output": "v22.0.0"},
-            "npm": {"Command": "npm --version", "ExitCode": 0, "Output": "11.0.0"},
-            "pythonEmbodied": {"Command": "uv python find", "ExitCode": 0, "Output": "Python 3.15.0b1"},
+            "pythonEmbodied": {"Command": "uv python find", "ExitCode": 0, "Output": "Python 3.15.3"},
         }
-        ctx = {"windowsGnu": False, "embodiedPython": "3.15.0b1"}
-        names = {"pwsh": "powershell", "rustc": "rustc", "cargo": "cargo",
-                 "node": "node", "npm": "npm", "python.exe": "pythonEmbodied"}
+        ctx = {"windowsGnu": False, "embodiedPython": "3.15.3"}
         def result_for(command, values):
-            if command[0] == "cargo" and len(command) > 1 and command[1] in ("fmt", "clippy"):
-                key = "rustfmt" if command[1] == "fmt" else "clippy"
-            elif command[0] == "rustup":
-                key = command[3]
-            else:
-                key = command[0]
-            if Path(str(key)).name.lower() in ("npm", "npm.cmd"):
-                key = "npm"
-            return values[names.get(key, key)]
+            key = command[0]
+            if key == "cargo":
+                key = {"--version": "cargo", "fmt": "rustfmt", "clippy": "clippy", "audit": "cargoAudit"}[command[1]]
+            return values[key]
 
+        with mock.patch.object(quality_check, "probe", side_effect=lambda command: result_for(command, valid)):
+            result = quality_check.toolchain_evidence(ctx, "python.exe", valid["pythonEmbodied"], ["gui"])
+            self.assertTrue(result[1])
+            self.assertTrue(result[5])
+            self.assertNotIn("powershell", result[0])
         invalid = dict(valid)
-        invalid["rustc"] = dict(valid["rustc"], Output=valid["rustc"]["Output"].replace("1.99.1", "1.99.10"))
-        for npm in ("npm", "/usr/local/bin/npm", "C:/Program Files/nodejs/npm.cmd"):
-            with self.subTest(npm=npm), mock.patch.object(quality_check.shutil, "which", return_value=npm):
-                with mock.patch.object(quality_check, "probe", side_effect=lambda command: result_for(command, valid)):
-                    result = quality_check.toolchain_evidence(ctx, "python.exe", valid["pythonEmbodied"])
-                self.assertTrue(result[1])
-                self.assertNotIn("powershell", result[0])
-                with mock.patch.object(quality_check, "probe", side_effect=lambda command: result_for(command, invalid)):
-                    result = quality_check.toolchain_evidence(ctx, "python.exe", valid["pythonEmbodied"])
-                self.assertFalse(result[1])
+        invalid["rustc"] = dict(valid["rustc"], Output=valid["rustc"]["Output"].replace("1.100.1", "1.100.10"))
+        with mock.patch.object(quality_check, "probe", side_effect=lambda command: result_for(command, invalid)):
+            result = quality_check.toolchain_evidence(ctx, "python.exe", valid["pythonEmbodied"], ["gui"])
+        self.assertFalse(result[1])
 
     def test_main_runs_gate_and_publishes_schema2_report_from_external_cwd(self):
         args = quality_check.parse_args(["--stage", "hygiene"])
-        context_value = {"platform": "windows", "npm": "npm", "embodiedPython": "3.15.0b1",
+        context_value = {"platform": "windows", "embodiedPython": "3.15.3",
                          "windowsGnu": False, "advisoryFormat": False, "strictGitState": False,
                          "inventoryUntrackedFileLimit": 25, "inVerificationContainer": False}
         gate = {"Stage": "hygiene", "Category": "Maintainability", "Name": "fixture-gate",
@@ -648,23 +643,18 @@ class QualityCheckTests(unittest.TestCase):
                       "commitProbe": {"Command": "git head", "ExitCode": 0, "Output": "a" * 40},
                       "dirtyProbe": {"Command": "git status", "ExitCode": 0}, "commit": "a" * 40,
                       "dirty": False, "dirtyEntryCount": 0, "lockfiles": [
-                          {"Path": "Cargo.lock", "Status": "Present", "Sha256": "a" * 64},
-                          {"Path": "crates/claw-gui/package-lock.json", "Status": "Present", "Sha256": "b" * 64}],
+                          {"Path": "Cargo.lock", "Status": "Present", "Sha256": "a" * 64}],
                       "stable": True}
-        python_evidence = {"Command": "uv python find", "ExitCode": 0, "Output": "Python 3.15.0b1"}
+        python_evidence = {"Command": "uv python find", "ExitCode": 0, "Output": "Python 3.15.3"}
         sources = {"head": fake_state["commit"], "status": "## branch\n", "indexEntriesSha256": "c" * 64,
                    "sources": {"source.py": "d" * 64}}
         source_factory = mock.Mock(return_value=sources)
-        toolchain = {"powershell": {"Command": "pwsh", "ExitCode": 0, "Output": "7.7.0"},
-                     "uv": {"Command": "uv", "ExitCode": 0, "Output": "uv 0.13.7"},
-                     "rustc": {"Command": "rustc", "ExitCode": 0, "Output": "rustc 1.99.1 (abc12345)\ncommit-hash: abc12345"},
-                     "cargo": {"Command": "cargo", "ExitCode": 0, "Output": "cargo 1.99.1"},
+        toolchain = {"uv": {"Command": "uv", "ExitCode": 0, "Output": "uv 0.13.15"},
+                     "rustc": {"Command": "rustc", "ExitCode": 0, "Output": "rustc 1.100.1 (abc12345)\ncommit-hash: abc12345"},
+                     "cargo": {"Command": "cargo", "ExitCode": 0, "Output": "cargo 1.100.1"},
                      "rustfmt": {"Command": "rustfmt", "ExitCode": 0, "Output": "rustfmt (abc12345)"},
                      "clippy": {"Command": "clippy", "ExitCode": 0, "Output": "clippy (abc12345)"},
                      "cargoAudit": {"Command": "cargo audit", "ExitCode": 0, "Output": "cargo-audit 0.22.1"},
-                     "node": {"Command": "node", "ExitCode": 0, "Output": "v22.0.0"},
-                     "npm": {"Command": "npm", "ExitCode": 0, "Output": "11.0.0"},
-                     "uv": {"Command": "uv", "ExitCode": 0, "Output": "uv 0.13.7"},
                      "pythonEmbodied": python_evidence}
 
         with tempfile.TemporaryDirectory(dir=ROOT / ".sisyphus/evidence") as report_dir, \
@@ -681,7 +671,7 @@ class QualityCheckTests(unittest.TestCase):
                  mock.patch.object(quality_check, "context", return_value=context_value), \
                  mock.patch.object(quality_check, "snapshot", return_value=fake_state), \
                  mock.patch.object(quality_check, "toolchain_evidence",
-                                   return_value=(toolchain, True, None, True, None, True)), \
+                                   return_value=(toolchain, True, None, True, None, True)) as evidence, \
                  mock.patch.object(quality_check, "resolve_pinned_python",
                                    return_value=(sys.executable, python_evidence)):
                 previous = Path.cwd()
@@ -698,6 +688,7 @@ class QualityCheckTests(unittest.TestCase):
                     os.chdir(previous)
 
             self.assertEqual(exit_code, 1)  # The unselected required gate remains NotRun.
+            evidence.assert_called_once_with(context_value, sys.executable, python_evidence, ["hygiene"])
             reports = list(Path(report_dir).glob("quality-check-*.json"))
             markdown = list(Path(report_dir).glob("quality-check-*.md"))
             self.assertEqual(len(reports), 1)
@@ -718,7 +709,7 @@ class QualityCheckTests(unittest.TestCase):
             self.assertTrue(payload['repository']['sourceSnapshotStable'])
 
     def test_main_cancellation_publishes_aborted_receipt_and_skips_remaining_gate(self):
-        context_value = {"platform": "windows", "npm": "npm", "embodiedPython": "3.15.0b1",
+        context_value = {"platform": "windows", "embodiedPython": "3.15.3",
                          "windowsGnu": False, "advisoryFormat": False, "strictGitState": False,
                          "inventoryUntrackedFileLimit": 25, "inVerificationContainer": False}
         gates = [{"Stage": "hygiene", "Category": "Maintainability", "Name": f"fixture-{index}",
@@ -759,7 +750,7 @@ class QualityCheckTests(unittest.TestCase):
             self.assertTrue((Path(cache_dir) / "target").is_dir())
 
     def test_budget_failure_preserves_completed_gate_and_blocks_cleanup(self):
-        context_value = {"platform": "windows", "npm": "npm", "embodiedPython": "3.15.0b1",
+        context_value = {"platform": "windows", "embodiedPython": "3.15.3",
                          "windowsGnu": False, "advisoryFormat": False, "strictGitState": False,
                          "inventoryUntrackedFileLimit": 25, "inVerificationContainer": False}
         gate = {"Stage": "hygiene", "Category": "Maintainability", "Name": "fixture",
@@ -768,7 +759,7 @@ class QualityCheckTests(unittest.TestCase):
         plan = {"steps": [gate], "selectedStages": ["hygiene"], "attributions": {}, "stages": {}}
         state = quality_check.snapshot()
         state.update(dirty=False, dirtyEntryCount=0, stable=True)
-        python = {"Command": "python --version", "ExitCode": 0, "Output": "Python 3.15.0b1"}
+        python = {"Command": "python --version", "ExitCode": 0, "Output": "Python 3.15.3"}
         for phase in ("preflight", "postflight"):
             with self.subTest(phase=phase), \
                  tempfile.TemporaryDirectory(dir=ROOT / ".sisyphus/evidence") as report_dir, \
@@ -779,7 +770,7 @@ class QualityCheckTests(unittest.TestCase):
                  mock.patch.object(quality_check, "snapshot", return_value=state), \
                  mock.patch.object(quality_check, "toolchain_evidence",
                                    return_value=({"uv": {"Command": "uv --version", "ExitCode": 0,
-                                                         "Output": "uv 0.13.7"}}, True, None, True, None, True)), \
+                                                         "Output": "uv 0.13.15"}}, True, None, True, None, True)), \
                  mock.patch.object(quality_check._TARGET, "remove_owned") as cleanup, \
                  mock.patch.object(quality_check, "run_gate", wraps=quality_check.run_gate) as execute, \
                  mock.patch.object(quality_check, "target_usage", side_effect=(
@@ -817,7 +808,7 @@ class QualityCheckTests(unittest.TestCase):
         self.assertTrue(quality_check.parse_args(["--allow-cache-over-budget"]).allow_cache_over_budget)
 
     def test_cache_budget_waiver_records_usage_and_runs_gates(self):
-        context_value = {"platform": "windows", "npm": "npm", "embodiedPython": "3.15.0b1",
+        context_value = {"platform": "windows", "embodiedPython": "3.15.3",
                          "windowsGnu": False, "advisoryFormat": False, "strictGitState": False,
                          "inventoryUntrackedFileLimit": 25, "inVerificationContainer": False}
         gate = {"Stage": "hygiene", "Category": "Maintainability", "Name": "fixture",
@@ -826,7 +817,7 @@ class QualityCheckTests(unittest.TestCase):
         plan = {"steps": [gate], "selectedStages": ["hygiene"], "attributions": {}, "stages": {}}
         state = quality_check.snapshot()
         state.update(dirty=False, dirtyEntryCount=0, stable=True)
-        python = {"Command": "python --version", "ExitCode": 0, "Output": "Python 3.15.0b1"}
+        python = {"Command": "python --version", "ExitCode": 0, "Output": "Python 3.15.3"}
         amount = quality_check.CARGO_TARGET_BUDGET + 1
         with tempfile.TemporaryDirectory(dir=ROOT / ".sisyphus/evidence") as report_dir, \
              tempfile.TemporaryDirectory(dir=ROOT / ".tmp/quality") as log_dir, \
@@ -836,7 +827,7 @@ class QualityCheckTests(unittest.TestCase):
              mock.patch.object(quality_check, "snapshot", return_value=state), \
              mock.patch.object(quality_check, "toolchain_evidence",
                                return_value=({"uv": {"Command": "uv --version", "ExitCode": 0,
-                                                     "Output": "uv 0.13.7"}}, True, None, True, None, True)), \
+                                                     "Output": "uv 0.13.15"}}, True, None, True, None, True)), \
              mock.patch.object(quality_check, "run_gate", wraps=quality_check.run_gate) as execute, \
              mock.patch.object(quality_check, "target_usage", side_effect=(
                  [{"targetBytes": 500}, {"targetBytes": amount}])):

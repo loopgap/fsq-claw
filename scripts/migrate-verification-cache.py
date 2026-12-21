@@ -1,6 +1,6 @@
 """Move an explicitly named, idle verification cache to its registered Docker volume.
 
-The journal, transfer checks and 8 GiB budget remain in verification-cache.py.
+The journal, transfer checks and 28 GB budget remain in verification-cache.py.
 This host adapter validates consumers and mounts; it never prunes or removes a
 volume and failed migration keeps both endpoints available for the same resume.
 """

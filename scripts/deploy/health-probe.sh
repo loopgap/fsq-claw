@@ -19,6 +19,7 @@
 #   wal_db_sizes          WAL 与数据库文件尺寸对四条停止线【claw probe】
 #   log_tail              审计/诊断日志尾部可读【shell】
 #   disk_free             数据分区磁盘水位【shell】
+#   runtime_recovery      GET /v1/runtime 的 mode/reconciliation_required；有 token 时自动追加【shell】
 #
 # --json 输出：每个探测点一行 NDJSON，字段 {"probe","status","value","expected"}；
 #   status 取值 pass / threshold / unavailable，与退出码 0 / 1 / 2 一一对应。
@@ -63,6 +64,10 @@ CLAW_LOGS_DIR="${CLAW_LOGS_DIR:-}"
 CLAW_PROBE_MIN_FREE_MIB="${CLAW_PROBE_MIN_FREE_MIB:-512}"
 CLAW_PROBE_TCP_TIMEOUT_SECS="${CLAW_PROBE_TCP_TIMEOUT_SECS:-5}"
 CLAW_PROBE_AGENT_TIMEOUT_SECS="${CLAW_PROBE_AGENT_TIMEOUT_SECS:-5}"
+CLAW_PROBE_RUNTIME_TIMEOUT_SECS="${CLAW_PROBE_RUNTIME_TIMEOUT_SECS:-5}"
+CLAW_GATEWAY_TOKEN="${CLAW_GATEWAY_TOKEN:-}"
+CLAW_GATEWAY_TOKEN_FILE="${CLAW_GATEWAY_TOKEN_FILE:-/etc/fsq-claw/gateway.env}"
+CLAW_RUNTIME_URL="${CLAW_RUNTIME_URL:-}"
 
 JSON_MODE=0
 ONLY_PROBE=""
@@ -80,12 +85,14 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." 2>/dev/null && pwd)" || REPO_ROOT=""
 
 # ---- 探测点名单与用法 -------------------------------------------------------
 PROBE_LIST="binary_alive gateway_tcp agent_socket_observe storage_ledger wal_db_sizes log_tail disk_free"
+BASE_PROBE_LIST="$PROBE_LIST"
 
 usage() {
     cat <<'USAGE'
 用法: health-probe.sh [--json] [--only <探测点>] [旗标...]
 
-探测点: binary_alive gateway_tcp agent_socket_observe storage_ledger wal_db_sizes log_tail disk_free
+探测点: binary_alive gateway_tcp agent_socket_observe storage_ledger wal_db_sizes log_tail disk_free runtime_recovery
+  runtime_recovery 仅在 CLAW_GATEWAY_TOKEN/--gateway-token/--gateway-token-file 可用时自动追加；也可 --only 单跑
 退出语义: 0=通过 1=未过阈值 2=不可用（脚本整体取最坏级别；用法错误=64）
 
 旗标（覆盖同名环境变量）:
@@ -93,6 +100,9 @@ usage() {
   --gateway-addr <host:port>   网关地址
   --agent-socket <路径>        agent socket 路径
   --data-root <目录>           数据根目录
+  --gateway-token <token>      网关 bearer token（也可用 CLAW_GATEWAY_TOKEN 环境变量）
+  --gateway-token-file <文件>  从 FSQ_GATEWAY_TOKEN= 行读取 token（缺省 /etc/fsq-claw/gateway.env，存在且可读时）
+  --runtime-url <URL>          /v1/runtime 地址（缺省 http://<gateway-addr>/v1/runtime）
   --json                       NDJSON 输出 {"probe","status","value","expected"}
   --only <探测点>              只跑一个探测点
   -h | --help                  本帮助
@@ -112,6 +122,9 @@ while [ $# -gt 0 ]; do
         --gateway-addr) [ $# -ge 2 ] && CLAW_GATEWAY_ADDR="$2" && shift ;;
         --agent-socket) [ $# -ge 2 ] && CLAW_AGENT_SOCKET="$2" && shift ;;
         --data-root) [ $# -ge 2 ] && DATA_ROOT="$2" && PROBE_DATA_ROOT_ARGS=(--data-root "$2") && shift ;;
+        --gateway-token) [ $# -ge 2 ] && CLAW_GATEWAY_TOKEN="$2" && shift ;;
+        --gateway-token-file) [ $# -ge 2 ] && CLAW_GATEWAY_TOKEN_FILE="$2" && shift ;;
+        --runtime-url) [ $# -ge 2 ] && CLAW_RUNTIME_URL="$2" && shift ;;
         -h | --help) usage; exit 0 ;;
         *) printf '未知参数: %s\n' "$1" >&2; usage >&2; exit 64 ;;
     esac
@@ -120,6 +133,14 @@ done
 
 # shell 探针的日志路径；文件探针的配置与数据库覆盖由 claw probe 解析。
 [ -n "$CLAW_LOGS_DIR" ] || CLAW_LOGS_DIR="$DATA_ROOT/logs"
+
+# runtime_recovery 的 token 只从环境/文件读取，不打印；文件缺省路径仅在本机可读时生效。
+if [ -z "$CLAW_GATEWAY_TOKEN" ] && [ -r "$CLAW_GATEWAY_TOKEN_FILE" ]; then
+    CLAW_GATEWAY_TOKEN="$(sed -n -e 's/^[[:space:]]*FSQ_GATEWAY_TOKEN=//p' -e 's/^[[:space:]]*export[[:space:]]*FSQ_GATEWAY_TOKEN=//p' "$CLAW_GATEWAY_TOKEN_FILE" 2>/dev/null | head -n 1 | tr -d '\r\"')"
+fi
+if [ -n "$CLAW_GATEWAY_TOKEN" ] || [ "$ONLY_PROBE" = "runtime_recovery" ]; then
+    PROBE_LIST="$BASE_PROBE_LIST runtime_recovery"
+fi
 
 # ---- 统一出口与 NDJSON 输出 -------------------------------------------------
 RESULT_STATUS="" # pass | threshold | unavailable
@@ -373,6 +394,66 @@ probe_via_claw() { # $1=探测点名（storage_ledger | wal_db_sizes）
 }
 
 # ============================================================================
+# 探测点：运行时存储恢复状态（/v1/runtime 的 mode/reconciliation_required）
+# P0 修复：storage_recovery 时其它七点仍可能全 PASS，必须显式把
+# reconciliation_required=true 判为 threshold，不能把“需要人工恢复”报健康。
+# ============================================================================
+probe_runtime_recovery() {
+    local expected="GET /v1/runtime 200 且 mode != storage_recovery、reconciliation_required=false"
+    if ! command -v python3 >/dev/null 2>&1; then
+        finish 2 "python3 不可用（runtime_recovery 需要 python3）" "$expected"
+        return 2
+    fi
+    if [ -z "$CLAW_GATEWAY_TOKEN" ]; then
+        finish 2 "无网关 token（设置 CLAW_GATEWAY_TOKEN 或 --gateway-token-file）" "$expected"
+        return 2
+    fi
+    local url="${CLAW_RUNTIME_URL:-http://${CLAW_GATEWAY_ADDR}/v1/runtime}"
+    local out rc
+    out="$(CLAW_RUNTIME_URL="$url" CLAW_GATEWAY_TOKEN="$CLAW_GATEWAY_TOKEN" CLAW_PROBE_RUNTIME_TIMEOUT_SECS="$CLAW_PROBE_RUNTIME_TIMEOUT_SECS" python3 - <<'PROBE_PY' 2>/dev/null
+import json, os, sys, urllib.error, urllib.request
+url = os.environ["CLAW_RUNTIME_URL"]
+token = os.environ["CLAW_GATEWAY_TOKEN"]
+try:
+    timeout = float(os.environ.get("CLAW_PROBE_RUNTIME_TIMEOUT_SECS", "5"))
+except ValueError:
+    timeout = 5.0
+request = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+try:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        code = response.status
+        body = response.read(65536).decode("utf-8", "replace")
+except urllib.error.HTTPError as error:
+    print("HTTP_%s" % error.code)
+    sys.exit(2)
+except Exception as error:
+    print("UNAVAILABLE %s" % error.__class__.__name__)
+    sys.exit(2)
+if code != 200:
+    print("HTTP_%s" % code)
+    sys.exit(2)
+try:
+    data = json.loads(body)
+except Exception:
+    print("INVALID_JSON")
+    sys.exit(2)
+mode = str(data.get("mode", ""))
+reconciliation = data.get("reconciliation_required")
+if mode == "storage_recovery" or reconciliation is True:
+    print("RECOVERY_REQUIRED mode=%s reconciliation_required=%s" % (mode or "-", str(reconciliation).lower()))
+    sys.exit(1)
+print("runtime mode=%s reconciliation_required=%s" % (mode or "ok", str(reconciliation).lower()))
+sys.exit(0)
+PROBE_PY
+)"; rc=$?
+    case "$rc" in
+        0) finish 0 "$out" "$expected"; return 0 ;;
+        1) finish 1 "$out" "$expected"; return 1 ;;
+        *) finish 2 "$out" "$expected"; return 2 ;;
+    esac
+}
+
+# ============================================================================
 # 探测点：审计/诊断日志尾部可读
 # audit.jsonl 缺失 = 运行时尚未运行过 = 不可用(2)；诊断日志按日期滚动，缺失时
 # 如实上报 diagnostic=none 不判失败。python3 缺失时只做可读性检查（如实降级）。
@@ -457,6 +538,7 @@ run_probe() { # $1=探测点名
         wal_db_sizes) probe_via_claw "$1" ;;
         log_tail) probe_log_tail ;;
         disk_free) probe_disk_free ;;
+        runtime_recovery) probe_runtime_recovery ;;
         *) return 0 ;; # 名单合法性已在入口校验，此分支不应到达
     esac
     local rc=$?

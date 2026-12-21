@@ -20,9 +20,9 @@ use claw_api::{
     Action, ActionSummary, BudgetPhase, ClawError, CommandRequest, ConfigUpdateResult,
     EccCycleProjection, EccReviewDecision, EccReviewStatus, EccStage, ExecutionRequest,
     GovernanceDecision, GovernanceDomain, GovernanceProposal, GovernanceStatus, LifecyclePhase,
-    Message, PolicyDecision, RunInput, RunLifecycleState, RunSnapshot, RuntimeErrorInfo,
-    RuntimeEvent, RuntimeEventKind, RuntimeLifecycleSnapshot, StepEvent, TaskBudget, ToolCall,
-    ToolSemantics,
+    Message, PolicyDecision, Projection, ProjectionState, RunInput, RunLifecycleState, RunSnapshot,
+    RuntimeErrorInfo, RuntimeEvent, RuntimeEventKind, RuntimeLifecycleSnapshot, StepEvent,
+    TaskBudget, ToolCall, ToolSemantics,
 };
 use futures::FutureExt;
 use std::collections::{BTreeMap, HashMap};
@@ -52,6 +52,41 @@ const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn wait_for_confirmation_projection(received: oneshot::Receiver<()>) -> bool {
     received.await.is_ok()
+}
+
+#[cfg(all(feature = "robot", unix))]
+/// Drive an admitted/execution future under an opaque stop reservation.
+///
+/// Faithfully relocates the original stop-handoff select: cancel signal,
+/// reservation revocation/deadline, or the awaited future itself. The generic
+/// helper keeps `F::Output` (admission `Result` and spawn `()` both supported)
+/// while the host holds only the opaque `ExtensionStopHandle`.
+async fn drive_with_stop<F: std::future::Future>(
+    handle: Arc<dyn claw_api::extension::ExtensionStopHandle>,
+    future: F,
+    cancellation: Option<watch::Receiver<bool>>,
+) -> F::Output {
+    let mut wait_revoked = handle.wait_revoked();
+    let cancelled = async move {
+        if let Some(mut cancellation) = cancellation {
+            loop {
+                if *cancellation.borrow_and_update() {
+                    return;
+                }
+                if cancellation.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::pin!(future);
+    tokio::select! {
+        biased;
+        () = cancelled => { handle.revoke(); future.await }
+        () = &mut wait_revoked => { handle.revoke(); future.await }
+        result = &mut future => result,
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -462,7 +497,7 @@ struct RequestAdmission {
     generation: u64,
     claim_started: oneshot::Sender<()>,
     #[cfg(all(feature = "robot", unix))]
-    stop_handoff_ready: oneshot::Sender<claw_tools::robot::microduck_motion::StopHandoffMonitor>,
+    stop_handoff_ready: oneshot::Sender<Arc<dyn claw_api::extension::ExtensionStopHandle>>,
 }
 
 struct RunControl {
@@ -1232,6 +1267,37 @@ pub struct MaintenanceStatus {
     pub last_report_at: Option<String>,
 }
 
+/// Availability of one workspace sub-capability exposed through the facade.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct WorkspaceCapability {
+    pub state: ProjectionState,
+    pub reason: Option<String>,
+}
+
+impl WorkspaceCapability {
+    fn unavailable(reason: &str) -> Self {
+        Self {
+            state: ProjectionState::Unavailable,
+            reason: Some(reason.to_string()),
+        }
+    }
+}
+
+/// Read-only workspace projection owned by the runtime.
+///
+/// The active root and managed roots come from the durable config snapshot.
+/// The file tree, git status, and unified diff read surfaces are not wired to a
+/// runtime backend yet; they are reported explicitly as `Unavailable` instead of
+/// synthesizing a second filesystem or git fact source.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct WorkspaceProjection {
+    pub active_root: String,
+    pub managed_roots: Vec<String>,
+    pub tree: WorkspaceCapability,
+    pub git_status: WorkspaceCapability,
+    pub diff: WorkspaceCapability,
+}
+
 impl RuntimeFacade {
     /// Bind the trusted host's authenticated operator before admitting tasks.
     /// The host must verify its OS peer and principal; tool/request fields cannot bind it.
@@ -1288,7 +1354,7 @@ impl RuntimeFacade {
         &self,
         context: &claw_api::ToolExecutionContext,
         arguments: &serde_json::Value,
-    ) -> Result<claw_tools::robot::microduck_motion::MotionScope, ClawError> {
+    ) -> Result<claw_api::extension::MotionScope, ClawError> {
         let control = self
             .controls
             .read()
@@ -1372,7 +1438,7 @@ impl RuntimeFacade {
             // thread, trace or snapshot from another run never grants ownership.
             control
         };
-        Ok(claw_tools::robot::microduck_motion::MotionScope::new(
+        Ok(claw_api::extension::MotionScope::new(
             identity,
             fingerprint,
             budget,
@@ -1637,6 +1703,31 @@ impl RuntimeFacade {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Read-only workspace root and managed-roots projection from the durable config snapshot.
+    ///
+    /// The facade exposes no add/remove/activate-root write entry; the presentation
+    /// layer must not mutate the managed-root list through this surface. Tree, git
+    /// status, and diff remain explicitly `Unavailable` until a runtime backend is wired.
+    #[must_use]
+    pub fn workspace_projection(&self) -> Projection<WorkspaceProjection> {
+        let config = self.services.config();
+        let projection = WorkspaceProjection {
+            active_root: config.workspace.root.to_string_lossy().into_owned(),
+            managed_roots: config
+                .workspace
+                .managed_roots
+                .iter()
+                .map(|root| root.to_string_lossy().into_owned())
+                .collect(),
+            tree: WorkspaceCapability::unavailable("runtime file-tree capability is not wired"),
+            git_status: WorkspaceCapability::unavailable(
+                "runtime git-status capability is not wired",
+            ),
+            diff: WorkspaceCapability::unavailable("runtime unified-diff capability is not wired"),
+        };
+        Projection::ready(projection)
     }
 
     /// Read the shared storage ledger on demand, without starting another runtime.
@@ -2865,8 +2956,8 @@ impl RuntimeFacade {
             let start = async move {
                 tokio::pin!(start);
                 tokio::select! {
-                    monitor = stop_handoff_wait => match monitor {
-                        Ok(monitor) => monitor.run(start, None).await,
+                    handle = stop_handoff_wait => match handle {
+                        Ok(handle) => drive_with_stop(handle, start, None).await,
                         Err(_) => start.await,
                     },
                     result = &mut start => result,
@@ -2995,7 +3086,7 @@ impl RuntimeFacade {
             .with_task_budget(budget.clone())
             .with_request_ledger(Arc::clone(self.services.session_manager()));
         #[cfg(all(feature = "robot", unix))]
-        let mut stop_handoff = None;
+        let mut stop_handoff: Option<Arc<dyn claw_api::extension::ExtensionStopHandle>> = None;
         if let Some(call) = &tool_call {
             let bytes = claw_api::budget::serialized_json_size(
                 &(&request, call),
@@ -3058,7 +3149,7 @@ impl RuntimeFacade {
                             Arc::new(())
                         };
                     stop_handoff = match motion.reserve_stop_handoff(
-                        claw_tools::robot::microduck_motion::MotionScope::new(
+                        claw_api::extension::MotionScope::new(
                             owner,
                             request.snapshot_fingerprint.clone(),
                             budget.clone(),
@@ -3067,7 +3158,8 @@ impl RuntimeFacade {
                             .with_run_id(Some(format!("agent:{trace_id}:tool:{}", call.id)))
                             .with_snapshot_fingerprint(Some(request.snapshot_fingerprint.clone())),
                     ) {
-                        Ok(handoff) => handoff,
+                        Ok(Some(handoff)) => Some(handoff),
+                        Ok(None) => None,
                         Err(error) => {
                             // The original durable dispatch still owns rejected stop outcomes.
                             tracing::debug!(%error, "stop handoff was not reserved");
@@ -3079,7 +3171,7 @@ impl RuntimeFacade {
         }
         #[cfg(all(feature = "robot", unix))]
         if let Some(handoff) = &stop_handoff {
-            let _ = stop_handoff_ready.send(handoff.monitor());
+            let _ = stop_handoff_ready.send(Arc::clone(handoff));
         }
         if let Some(invocations) = &request.skill_invocations {
             let plan = crate::skill_run::freeze_plan(
@@ -7768,7 +7860,7 @@ impl RuntimeFacade {
         permit: Arc<ActivePermit>,
         confirmation_run_id: Option<String>,
         #[cfg(all(feature = "robot", unix))] stop_handoff: Option<
-            claw_tools::robot::microduck_motion::StopHandoff,
+            Arc<dyn claw_api::extension::ExtensionStopHandle>,
         >,
     ) -> bool {
         if control.execution_active.swap(true, Ordering::AcqRel) {
@@ -8388,9 +8480,7 @@ impl RuntimeFacade {
         #[cfg(all(feature = "robot", unix))]
         let worker = tokio::spawn(async move {
             if let Some(handoff) = stop_handoff {
-                let monitor = handoff.monitor();
-                let _handoff = handoff;
-                monitor.run(worker_future, stop_cancellation).await;
+                drive_with_stop(handoff, worker_future, stop_cancellation).await;
             } else {
                 worker_future.await;
             }
@@ -10021,6 +10111,44 @@ mod configured_model_tests {
             .await
             .expect("test session should exist");
         (facade, services, directory)
+    }
+
+    #[tokio::test]
+    async fn workspace_projection_reads_back_roots_and_marks_sub_capabilities_unavailable() {
+        let (facade, _services, _directory) = test_facade().await;
+        let config = facade.services().config();
+
+        let projection = facade.workspace_projection();
+        assert_eq!(projection.state, ProjectionState::Ready);
+        let projection = projection
+            .data
+            .expect("ready projection should carry workspace data");
+
+        assert_eq!(
+            projection.active_root,
+            config.workspace.root.to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            projection.managed_roots,
+            config
+                .workspace
+                .managed_roots
+                .iter()
+                .map(|root| root.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        );
+
+        for capability in [&projection.tree, &projection.git_status, &projection.diff] {
+            assert_eq!(capability.state, ProjectionState::Unavailable);
+            assert!(
+                capability
+                    .reason
+                    .as_ref()
+                    .is_some_and(|reason| !reason.is_empty())
+            );
+        }
+
+        facade.shutdown().await.unwrap();
     }
 
     struct EventTestLimiter {

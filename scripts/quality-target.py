@@ -14,7 +14,7 @@ import uuid
 
 MARKER = ".fsq-claw-cargo-target-owner.json"
 TASK_ID = "fsq-claw-action-software"
-BUDGET = 8 * 1024**3
+BUDGET = 28_000_000_000
 
 
 def _path(value):

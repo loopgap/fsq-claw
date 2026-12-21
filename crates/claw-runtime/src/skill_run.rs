@@ -505,12 +505,12 @@ impl Wiring {
 
 #[cfg(all(feature = "robot", unix))]
 #[async_trait::async_trait]
-impl claw_tools::robot::microduck_motion::MotionScopeResolver for Wiring {
+impl claw_api::extension::MotionScopeResolver for Wiring {
     async fn resolve_motion_scope(
         &self,
         context: &ToolExecutionContext,
         arguments: &Value,
-    ) -> Result<claw_tools::robot::microduck_motion::MotionScope, ClawError> {
+    ) -> Result<claw_api::extension::MotionScope, ClawError> {
         let facade = self
             .facade
             .lock()
@@ -536,8 +536,8 @@ impl SkillRunTool {
     pub(crate) fn new(
         skills: Arc<Vec<SkillTemplate>>,
         diagnostics: Arc<Vec<SkillDiagnostic>>,
+        wiring: Arc<Wiring>,
     ) -> (Arc<Self>, Arc<Wiring>) {
-        let wiring = Arc::new(Wiring::default());
         (
             Arc::new(Self {
                 skills,
@@ -1183,8 +1183,9 @@ pub(crate) fn register_skill_run_tool(
     registry: &mut ToolRegistry,
     skills: Arc<Vec<SkillTemplate>>,
     diagnostics: Arc<Vec<SkillDiagnostic>>,
+    wiring: Arc<Wiring>,
 ) -> Result<Arc<Wiring>, ToolRegistrationError> {
-    let (tool, wiring) = SkillRunTool::new(skills, diagnostics);
+    let (tool, wiring) = SkillRunTool::new(skills, diagnostics, wiring);
     registry.register_arc(tool)?;
     Ok(wiring)
 }
@@ -1407,7 +1408,11 @@ mod tests {
             }],
             predicate: claw_api::SkillPredicate::StepsFinished,
         });
-        let (tool, _) = SkillRunTool::new(Arc::new(vec![template]), Arc::new(vec![]));
+        let (tool, _) = SkillRunTool::new(
+            Arc::new(vec![template]),
+            Arc::new(vec![]),
+            Arc::new(Wiring::default()),
+        );
         let decision = claw_tools::PolicyGate::default().evaluate(
             tool.as_ref(),
             &json!({"invocations":[{"skill":"bounded","arguments":{"speed":1}}]}),
@@ -1548,7 +1553,11 @@ mod tests {
 
     #[test]
     fn tool_descriptor_is_stable() {
-        let (tool, _wiring) = SkillRunTool::new(Arc::new(vec![]), Arc::new(vec![]));
+        let (tool, _wiring) = SkillRunTool::new(
+            Arc::new(vec![]),
+            Arc::new(vec![]),
+            Arc::new(Wiring::default()),
+        );
         assert_eq!(tool.name(), SKILL_RUN_TOOL);
         assert_eq!(tool.category(), "skill");
         assert_eq!(tool.policy_hint(), ToolPolicyHint::Default);

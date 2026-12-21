@@ -599,7 +599,7 @@
     {
       "name": "microduck-motion-owner-contract",
       "group": "execution",
-      "package": "claw-tools",
+      "package": "claw-microduck",
       "command": [
         "cargo",
         "test",
@@ -608,25 +608,23 @@
         "--color",
         "never",
         "-p",
-        "claw-tools",
-        "--features",
-        "robot",
+        "claw-microduck",
         "--lib"
       ],
       "stage": "hardware",
       "category": "HardwareContract",
       "sectionKind": "unittests src/lib.rs",
-      "sectionBin": "claw_tools",
+      "sectionBin": "claw_microduck",
       "requiredTests": [
-        "robot::microduck_motion::tests::stop_uses_original_connection_and_next_sequence",
-        "robot::microduck_motion::tests::stop_other_owner_or_snapshot_cannot_borrow_the_connection",
-        "robot::microduck_motion::tests::cancelled_original_budget_blocks_stop_before_socket_io",
-        "robot::microduck_motion::tests::lost_stop_ack_retires_original_connection_without_resending",
-        "robot::microduck_motion::tests::cancelling_original_future_interrupts_waiting_stop_and_closes_socket",
-        "robot::microduck_motion::tests::cancelling_stop_future_closes_original_rpc_without_replay",
-        "robot::microduck_motion::tests::stale_motion_cleanup_cannot_remove_a_new_holder",
-        "robot::microduck_motion::tests::stop_cannot_extend_the_original_intent_deadline",
-        "robot::microduck_motion::tests::changed_daemon_session_revokes_the_original_connection_before_stop"
+        "motion::tests::stop_uses_original_connection_and_next_sequence",
+        "motion::tests::stop_other_owner_or_snapshot_cannot_borrow_the_connection",
+        "motion::tests::cancelled_original_budget_blocks_stop_before_socket_io",
+        "motion::tests::lost_stop_ack_retires_original_connection_without_resending",
+        "motion::tests::cancelling_original_future_interrupts_waiting_stop_and_closes_socket",
+        "motion::tests::cancelling_stop_future_closes_original_rpc_without_replay",
+        "motion::tests::stale_motion_cleanup_cannot_remove_a_new_holder",
+        "motion::tests::stop_cannot_extend_the_original_intent_deadline",
+        "motion::tests::changed_daemon_session_revokes_the_original_connection_before_stop"
       ]
     },
     {
@@ -770,6 +768,8 @@
         "robot",
         "--features",
         "network",
+        "--features",
+        "mcp",
         "--lib"
       ],
       "stage": "recovery",
@@ -862,11 +862,11 @@
       "sectionKind": "unittests src/lib.rs",
       "sectionBin": "claw_memory",
       "requiredTests": [
-        "compression::closure_contract_tests::compression_statistics_count_metadata_even_without_assistant_text",
-        "compression::closure_contract_tests::compression_statistics_include_persistent_user_image_parts",
-        "compression::closure_contract_tests::metadata_budget_pressure_triggers_pruning_of_an_old_tool_group",
-        "compression::closure_contract_tests::compaction_keeps_the_latest_user_before_a_long_atomic_tool_group",
-        "compression::closure_contract_tests::compaction_without_actual_token_savings_keeps_the_original_conversation"
+        "compression::tests::compression_statistics_count_metadata_even_without_assistant_text",
+        "compression::tests::compression_statistics_include_persistent_user_image_parts",
+        "compression::tests::metadata_budget_pressure_triggers_pruning_of_an_old_tool_group",
+        "compression::tests::compaction_keeps_the_latest_user_before_a_long_atomic_tool_group",
+        "compression::tests::compaction_without_actual_token_savings_keeps_the_original_conversation"
       ]
     },
     {

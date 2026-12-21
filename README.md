@@ -1,6 +1,6 @@
 # Claw
 
-Claw 是一个面向桌面和嵌入式 Linux 的 Rust Agent 运行时。无界面宿主、CLI、TUI 和 Tauri GUI 共用 `RuntimeFacade`、`RuntimeServices` 和 `ExecutionKernel`。编译期 profile 选择设备所需的功能，工具授权、审计和崩溃恢复由运行时负责。
+Claw 是一个面向桌面和嵌入式 Linux 的 Rust Agent 运行时。无界面宿主、CLI、TUI 和原生 GPUI GUI 共用 `RuntimeFacade`、`RuntimeServices` 和 `ExecutionKernel`。编译期 profile 选择设备所需的功能，工具授权、审计和崩溃恢复由运行时负责。
 
 项目不把“进程沙箱”描述成完整隔离，也不把交叉编译描述成设备实机验证。安全边界和剩余风险见 [SECURITY.md](SECURITY.md)，完整设计见 [运行时架构](docs/CLAW_RUNTIME_ARCHITECTURE.md)。当前收口进度与已知缺口见 [STATUS.md](docs/STATUS.md)。
 
@@ -40,7 +40,7 @@ if [ -S "$CLAW_DIR/robotd.sock" ] && kill -0 "$robotd_pid" 2>/dev/null; then
     --microduck-socket "$CLAW_DIR/robotd.sock" &
   claw_pid=$!
   env -u FSQ_GATEWAY_MODEL_SOCKET -u FSQ_GATEWAY_MODEL_URL -u FSQ_GATEWAY_MODEL_TOKEN \
-    FSQ_GATEWAY_LISTEN=127.0.0.1:8080 ./bin/claw-gateway &
+    FSQ_GATEWAY_LISTEN=127.0.0.1:49271 ./bin/claw-gateway &
   gateway_pid=$!
 else
   printf 'robotd 未就绪；检查 ROBOTD 路径和进程输出。\n' >&2
@@ -56,7 +56,7 @@ import json, os, time, urllib.error, urllib.request, uuid
 def request(path, body=None, method=None):
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(
-        'http://127.0.0.1:8080/v1/' + path, data=data, method=method,
+        'http://127.0.0.1:49271/v1/' + path, data=data, method=method,
         headers={'Authorization': 'Bearer ' + os.environ['FSQ_GATEWAY_TOKEN'],
                  'Content-Type': 'application/json'})
     with urllib.request.urlopen(req, timeout=5) as response:
@@ -117,7 +117,7 @@ PY
 
 ## 快速开始
 
-需要仓库 CI 固定的 Rust 1.99.1 工具链。仓库默认 capability profile 是 `pc-agent`。
+需要仓库 CI 固定的 Rust 1.100.1 工具链。仓库默认 capability profile 是 `pc-agent`。
 
 ```text
 cargo build --locked --release
@@ -141,7 +141,7 @@ enabled = true
 api_format = "openai"
 ```
 
-桌面 profile 启用 OS 原生 keyring。云 provider 凭据应由宿主通过 `CredentialStore` 写入系统凭据库；配置中的明文 `api_key` 仅用于兼容迁移，不应提交到版本库。
+桌面 profile 编入 `config-keyring`（`CredentialStore` 封装 OS 原生 keyring）。运行时凭据按 **环境变量 > OS 凭据库 > 配置文件** 解析，高优先级命中即覆盖；两者皆无则保留配置值，keyring 不可用时回退配置、不阻塞启动。env/keyring 解析得到的密钥为运行时瞬态，不写回配置层；不要把明文凭据提交到版本库。
 
 ## 使用
 
@@ -161,6 +161,7 @@ api_format = "openai"
 
 # 记忆操作
 ./target/release/claw.exe memory search --query "项目约束" --limit 10
+# memory store 为运维旁路，默认不可达，需显式 --allow-maintenance-write；memory clear 经 RuntimeFacade 投影
 ```
 
 `chat`、TUI 和 GUI 在需要执行中高风险工具时会明确请求确认。若进程在非幂等工具的外部副作用边界附近中断，运行时不会自动重试；操作者应先核对外部状态，再决定如何结束该 pending run。
@@ -197,11 +198,9 @@ CI 会使用真实 AArch64 GNU linker 生成并检查 ELF 架构，且对该产�
 | `claw-sandbox` | 有界子进程执行；不是 filesystem/network/syscall 隔离 |
 | `claw-device-bridge` | TCP/UDP 设备传输与机器人安全状态机 |
 | `claw-providers` | OpenAI / Anthropic / Ollama provider 实现与 retry wrapper |
-| `claw-channels` | 渠道实现（当前为 CLI channel） |
-| `claw-telegram` | Telegram bot 集成 |
 | `claw-platform` | 集中 `#[cfg(target_os)]` 差异：path、process、signal、shell、env、perm |
 | `claw-tui` | 终端界面 |
-| `claw-gui` | Tauri + React 桌面界面 |
+| `claw-gui` | 原生 GPUI 桌面界面（`claw-gpui` 二进制） |
 
 另有根 package `claw`（CLI 二进制），它按 feature profile 组合以上 crate。成员列表以根 `Cargo.toml` 的 `[workspace] members` 为准。
 
@@ -212,7 +211,7 @@ python -B scripts/quality-check.py --stage quick
 python -B scripts/quality-check.py --stage all
 ```
 
-`--stage all` 是证据型全量门禁，会覆盖 workspace、恢复、安全、profile、硬件、GUI、治理和仓库卫生阶段。GUI 阶段包含锁定安装、TypeScript、ESLint、Vitest、构建、依赖审计和 UI/UX scorecard；`crates/claw-gui` 的 `npm run build` 还会执行 `check:tailwind4`，验证 Tailwind CSS 4 生成物。治理阶段还会调用 `scripts/quality-native-gates.py --gate release-metadata`，从 `cargo metadata --locked --no-deps` 与 GUI 清单读取版本/仓库元数据，并要求 workspace 包、`package.json`、`package-lock.json` 与 Tauri 配置保持一致。当前锁文件固定 `tailwindcss` 与 `@tailwindcss/vite` 为 4.3.3，并以 `@import "tailwindcss"` 作为入口。
+`--stage all` 是证据型全量门禁，会覆盖 workspace、恢复、安全、profile、硬件、GUI、治理和仓库卫生阶段。GUI 阶段以 Cargo 构建、单元测试和静态检查校验 `claw-gpui` 原生界面。治理阶段调用 `scripts/quality-native-gates.py --gate release-metadata`，从 `cargo metadata --locked --no-deps` 读取版本与仓库元数据并做一致性校验；GUI 已退役 Tauri/React 与 npm 清单，相关门禁适配由质量门禁线并行重构。
 
 UI/UX scorecard 的最低分（默认 90）只是可重复的交互与可访问性门禁，不等于发布资格。本文件不固定门禁计数、得分或日期：当前证据是 `.sisyphus/evidence/` 中 `runStartedUtc` 最新的 `quality-check-*.json`，其 `status`、`score`、`applicableGates`、commit、锁文件 hash 与 `repository.cleanStateStable` 是唯一可引用的事实（`docs/STATUS.md` 有同一解析规则）。任何标记 `VERIFIED` 的报告只对它自身绑定的那个提交有效，历史全量报告保留在同一目录仅供追溯，不能作为当前状态。`releaseEligible=false` 是本地 attestation 的预期结果，不能替代匹配的 CI artifact 证据。
 
@@ -222,13 +221,11 @@ root-hygiene 只管理生成/临时状态，不在文档中固化会随构建变
 |---|---|---:|
 | `target` | Rust 构建产物 | 7,168 MiB（7 GiB） |
 | `.tmp` | 测试、质量门禁和其他临时输出 | 1,024 MiB（1 GiB） |
-| `crates/claw-gui/node_modules` | GUI 锁定安装依赖 | 512 MiB |
-| `crates/claw-gui/dist` | GUI 构建输出 | 64 MiB |
 | `.sisyphus/evidence` | 质量与协作证据（受保护，不自动清理） | 64 MiB |
 
 上述 scope 的 managed total 预算为 8,192 MiB（8 GiB）；单项预算之和可以高于合计预算，合计仍是硬上限。日志、memory、output、audit、checkpoint、backup、recovery/quarantine 等运行时受保护状态不属于该清理预算。安全清单包括：根目录必须是仓库内的 canonical 非 reparse 目录，且根目录及父路径不能是 reparse point；受管路径必须解析在该根目录内；扫描跳过 reparse point 并拒绝越界；缺失 scope 按零计量，非目录、扫描错误或越界按失败处理；根目录临时文件模式和未忽略的额外 `target*` 目录会失败；`.sisyphus/evidence` 只计量、不自动删除。预算是守卫，不是当前占用或发布证据。
 
-当前候选只定义本地质量证据；匹配的真实 CI workflow/artifact 仍未执行，不等同于外部发布。仓库现已包含根目录 MIT `LICENSE`、治理检查 `scripts/quality-native-gates.py --gate release-metadata`、本地合规材料生成入口 `scripts/generate-release-compliance.py`（固定 cargo-cyclonedx 0.5.9、cyclonedx-npm 6.0.0、cargo-about 0.9.1，要求工具已预装或缓存并离线运行），以及手动触发的 `.github/workflows/release-candidate.yml`。release-candidate 必须输入同提交的 CI `quality_run_id`，并在被调用时打包未发布的 CLI、合规材料与 unsigned Windows x64 NSIS candidate；本候选尚未执行真实 CI、该 workflow、NSIS install/start/terminate/uninstall smoke、WebView2 原生运行时验证、签名、SBOM/许可证 generator 或 HIL，因此不能把当前工作树当作已有发布证据。元数据一致性门禁和本地生成入口都不等于外部发布；版权主体、分发渠道、目标平台和签名策略仍需维护者另行确定。
+当前候选只定义本地质量证据；匹配的真实 CI workflow/artifact 仍未执行，不等同于外部发布。仓库现已包含根目录 MIT `LICENSE`、治理检查 `scripts/quality-native-gates.py --gate release-metadata`、本地合规材料生成入口 `scripts/generate-release-compliance.py`（固定 cargo-cyclonedx 0.5.9、cargo-about 0.9.1，要求工具已预装或缓存并离线运行），以及手动触发的 `.github/workflows/release-candidate.yml`。release-candidate 必须输入同提交的 CI `quality_run_id`，并在被调用时校验质量与 CLI 二进制证据、组装未发布的 CLI 包、合规材料与严格 manifest，不绑定安装包产物；本候选尚未执行真实 CI、该 workflow、二进制安装/启动/卸载 smoke、签名、SBOM/许可证 generator 或 HIL，因此不能把当前工作树当作已有发布证据。元数据一致性门禁和本地生成入口都不等于外部发布；版权主体、分发渠道、目标平台和签名策略仍需维护者另行确定。
 
 - [运行时架构与迁移](docs/CLAW_RUNTIME_ARCHITECTURE.md)
 - [安全保证与限制](SECURITY.md)

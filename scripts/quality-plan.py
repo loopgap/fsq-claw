@@ -5,9 +5,13 @@ import copy
 import json
 from pathlib import Path
 import sys
+import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
+with (ROOT / 'rust-toolchain.toml').open('rb') as stream:
+    RUST_VERSION = tomllib.load(stream)['toolchain']['channel']
+WINDOWS_GNU_TOOLCHAIN = f'{RUST_VERSION}-x86_64-pc-windows-gnu'
 
 
 def require(condition, message):
@@ -95,15 +99,15 @@ def plan(root, stage, context):
                 definition['select'] and set(definition['select']) <= stages.keys() and
                 len(definition['select']) == len(set(definition['select'])) and
                 isinstance(definition.get('description'), str), f'invalid stage: {name}')
-    required_context = {'platform', 'npm', 'embodiedPython', 'windowsGnu', 'advisoryFormat',
+    required_context = {'platform', 'embodiedPython', 'windowsGnu', 'advisoryFormat',
                         'strictGitState', 'inventoryUntrackedFileLimit', 'inVerificationContainer'}
     require(isinstance(context, dict) and set(context) == required_context,
             'quality plan requires an explicit complete context')
     require(context['platform'] in ('windows', 'linux', 'macos'), 'unsupported host platform')
     for name in ('windowsGnu', 'advisoryFormat', 'strictGitState', 'inVerificationContainer'):
         require(type(context[name]) is bool, f'invalid boolean context: {name}')
-    for name in ('npm', 'embodiedPython'):
-        require(isinstance(context[name], str) and context[name].strip(), f'invalid context: {name}')
+    require(isinstance(context['embodiedPython'], str) and context['embodiedPython'].strip(),
+            'invalid context: embodiedPython')
     require(type(context['inventoryUntrackedFileLimit']) is int and
             1 <= context['inventoryUntrackedFileLimit'] <= 200, 'invalid untracked-file limit')
     require(not context['windowsGnu'] or context['platform'] == 'windows',
@@ -120,14 +124,14 @@ def plan(root, stage, context):
                 and strings(entry.get('command')) and entry['command'], f'invalid gate: {name}')
         require(type(entry.get('required', True)) is bool and
                 entry.get('requiredPlatform', 'Any') in ('Any', 'Linux') and
-                entry.get('testFramework', 'Cargo') in ('Cargo', 'Unittest', 'Vitest') and
+                entry.get('testFramework', 'Cargo') in ('Cargo', 'Unittest') and
                 isinstance(entry.get('note', ''), str), f'invalid gate flags: {name}')
         variant = entry.get('variant')
         require(variant in (None, 'windowsGnu', 'format', 'strictInventory', 'offlineAudit'),
                 f'unknown command variant: {name}')
         command = [
             sys.executable if token == '{python}'
-            else context[token[1:-1]] if token in ('{npm}', '{embodiedPython}')
+            else context[token[1:-1]] if token == '{embodiedPython}'
             else token
                    for token in entry['command']]
         required = entry.get('required', True) and entry['stage'] not in ('quick', 'core')
@@ -135,7 +139,7 @@ def plan(root, stage, context):
             required = required and context['platform'] == 'linux'
         note = entry.get('note', '')
         if variant in ('windowsGnu', 'format') and context['windowsGnu']:
-            command = ['rustup', 'run', '1.99.1-x86_64-pc-windows-gnu'] + command
+            command = ['rustup', 'run', WINDOWS_GNU_TOOLCHAIN] + command
         if variant == 'format' and context['advisoryFormat']:
             required = False
             note = 'format was explicitly downgraded; release status will be UNVERIFIED'
@@ -176,12 +180,15 @@ def plan(root, stage, context):
                     sys.executable, '-B',
                     'scripts/quality-native-gates.py', '--gate', f'runtime-{group}-contracts']))
         for contract in runtime_definitions(root, context['platform']):
+            source_gate = 'runtime-all-contracts' if stage == 'all' else f"runtime-{contract['Group']}-contracts"
             add(dict(name=contract['Name'], stage=contract['Stage'], category=contract['Category'],
                 command=[sys.executable, '-B',
                          'scripts/quality-native-gates.py', '--gate', 'runtime-contract',
-                         '--name', contract['Name']], requiredPlatform='Linux', testFramework='Cargo',
-                note='required on Linux; other hosts record explicit NotRun', attribution=dict(
-                    SourceGate='runtime-all-contracts' if stage == 'all' else f"runtime-{contract['Group']}-contracts",
+                         '--name', contract['Name']], required=False, requiredPlatform='Linux',
+                testFramework='Cargo',
+                note='aggregated under ' + source_gate + '; retained as a non-required attribution for traceability',
+                attribution=dict(
+                    SourceGate=source_gate,
                     SectionKind=contract['SectionKind'], SectionBin=contract['SectionBin'],
                     Filter=None, RequiredTests=contract['RequiredTests'])))
     require(runtime_count == 1, 'quality catalog must reference runtime contracts exactly once')

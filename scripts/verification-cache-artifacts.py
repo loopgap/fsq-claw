@@ -1,7 +1,7 @@
 """Compress and retire exact generated test ELFs from the owned verification cache.
 
 The caller must hold the sole cache-writer role and prove there are no consumers.
-Archives remain inside the jointly measured control/native 8 GiB budget.
+Archives remain inside the jointly measured control/native 28 GB budget.
 """
 from __future__ import annotations
 

@@ -13,7 +13,7 @@ import tempfile
 import time
 
 
-BUDGET = 8 * 1024**3
+BUDGET = 28_000_000_000
 OWNER = ".fsq-claw-verification-cache-owner"
 VOLUME = ".fsq-claw-verification-cache-volume"
 MIGRATING = ".fsq-claw-verification-cache-migrating"

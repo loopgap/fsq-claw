@@ -5,11 +5,8 @@
 *
 !integrations/
 !integrations/microduck/
-!integrations/microduck/test_mujoco4.py
+!integrations/microduck/tests/
+!integrations/microduck/tests/test_mujoco4.py
 !docker/
 !docker/deploy-toolchain.sh
 !docker/test-deploy-toolchain.sh
-!crates/
-!crates/claw-gui/
-!crates/claw-gui/package.json
-!crates/claw-gui/package-lock.json

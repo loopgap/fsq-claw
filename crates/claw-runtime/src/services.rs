@@ -3,10 +3,14 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(all(feature = "robot", unix))]
+use std::sync::Mutex as StdMutex;
 use std::sync::RwLock;
 #[cfg(feature = "robot")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(all(feature = "robot", unix))]
+use claw_api::extension::MicroduckExtension;
 #[cfg(feature = "robot")]
 use claw_api::{Action, ActionKind};
 use claw_api::{Memory, SkillTemplate, Tool};
@@ -135,7 +139,9 @@ pub struct RuntimeServices {
     #[cfg(all(feature = "robot", unix))]
     microduck_socket: Option<PathBuf>,
     #[cfg(all(feature = "robot", unix))]
-    microduck_motion: Option<Arc<claw_tools::robot::microduck_motion::MicroduckMotionTool>>,
+    microduck_manifest: Option<claw_api::microduck::MicroduckManifest>,
+    #[cfg(all(feature = "robot", unix))]
+    microduck_motion: Option<Arc<dyn claw_api::extension::MotionReservation>>,
     #[cfg(feature = "robot")]
     robot: Option<RobotRuntime>,
     skills: Vec<SkillTemplate>,
@@ -175,6 +181,7 @@ impl RuntimeServices {
             &mut registry,
             registered_tools,
             profile.tool_profile().capabilities(),
+            Arc::new(crate::skill_run::Wiring::default()),
         )?;
         Ok(registry.descriptors())
     }
@@ -480,30 +487,36 @@ impl RuntimeServices {
         for tool in host_tools {
             registry.register_arc_with_source(tool, "host")?;
         }
+        // Prebuild the deferred wiring. The extension host exposes it as the
+        // motion scope resolver, and the skill run tool shares the same Wiring.
+        let skill_run_wiring = Arc::new(crate::skill_run::Wiring::default());
         #[cfg(all(feature = "robot", unix))]
-        let motion = microduck_agent_socket.as_ref().map(|socket| {
-            Arc::new(claw_tools::robot::microduck_motion::MicroduckMotionTool::new(socket.clone()))
-        });
-        #[cfg(all(feature = "robot", unix))]
-        let registry = {
-            let mut registry = registry;
-            // The health tool talks to the operator socket; the motion tool
-            // talks to the dedicated agent socket. One path cannot serve
-            // both protocol families on the official daemon.
-            if let Some(socket) = &microduck_socket {
-                let mut health = crate::microduck_health::MicroduckHealthTool::new(socket.clone());
-                if let Some(resource) = motion
-                    .as_ref()
-                    .and_then(|motion| motion.physical_resource())
+        let (microduck_manifest, motion_slot) = match (&microduck_socket, &microduck_agent_socket) {
+            (None, None) => (None, None),
+            _ => {
+                let sockets = claw_api::extension::MicroduckSockets {
+                    health: microduck_socket.clone(),
+                    agent: microduck_agent_socket.clone(),
+                };
+                let adapter = MicroduckHostAdapter {
+                    sockets: &sockets,
+                    resolver: Arc::clone(&skill_run_wiring)
+                        as Arc<dyn claw_api::extension::MotionScopeResolver>,
+                    registered: StdMutex::new(Vec::new()),
+                };
+                let install = claw_microduck::extension()
+                    .install(&adapter, &sockets)
+                    .map_err(|error| RuntimeServiceError::Extension(error.to_string()))?;
+                for (tool, provenance) in adapter
+                    .registered
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .drain(..)
                 {
-                    health.resource_id = resource.to_string();
+                    registry.register_arc_with_source(tool, &provenance)?;
                 }
-                registry.register(health)?;
+                (Some(install.manifest.clone()), install.motion)
             }
-            if let Some(motion) = &motion {
-                registry.register_arc_with_source(motion.clone(), "builtin")?;
-            }
-            registry
         };
         #[cfg(feature = "robot")]
         let registered_tools = {
@@ -528,13 +541,14 @@ impl RuntimeServices {
         #[cfg(not(feature = "robot"))]
         let registered_tools = registry.names();
         let mut registry = registry;
-        let (skill_templates, extension_diagnostics, skill_run_wiring) =
-            register_runtime_skills(config, &mut registry, registered_tools, &capabilities)?;
+        let (skill_templates, extension_diagnostics, skill_run_wiring) = register_runtime_skills(
+            config,
+            &mut registry,
+            registered_tools,
+            &capabilities,
+            skill_run_wiring,
+        )?;
         let skills = skill_templates.as_ref().clone();
-        #[cfg(all(feature = "robot", unix))]
-        if let Some(motion) = &motion {
-            motion.bind_scope_resolver(skill_run_wiring.clone())?;
-        }
         let runtime_memory_dir = resolve_runtime_path(&config.workspace.memory_dir)?;
         std::fs::create_dir_all(&runtime_memory_dir)?;
         let runtime_memory_dir = std::fs::canonicalize(runtime_memory_dir)?;
@@ -866,7 +880,9 @@ impl RuntimeServices {
             #[cfg(all(feature = "robot", unix))]
             microduck_socket,
             #[cfg(all(feature = "robot", unix))]
-            microduck_motion: motion,
+            microduck_manifest,
+            #[cfg(all(feature = "robot", unix))]
+            microduck_motion: motion_slot,
             #[cfg(feature = "robot")]
             robot,
             skills,
@@ -902,7 +918,7 @@ impl RuntimeServices {
     #[cfg(all(feature = "robot", unix))]
     pub(crate) fn microduck_motion(
         &self,
-    ) -> Option<&Arc<claw_tools::robot::microduck_motion::MicroduckMotionTool>> {
+    ) -> Option<&Arc<dyn claw_api::extension::MotionReservation>> {
         self.microduck_motion.as_ref()
     }
 
@@ -1005,7 +1021,9 @@ impl RuntimeServices {
         .with_media_store(Arc::clone(&self.media))
         .with_task_version_clock(Arc::clone(&self.task_version_clock));
         #[cfg(all(feature = "robot", unix))]
-        let bindings = bindings.with_microduck_socket(self.microduck_socket.clone());
+        let bindings = bindings
+            .with_microduck_socket(self.microduck_socket.clone())
+            .with_microduck_manifest(self.microduck_manifest.clone());
         Arc::new(bindings)
     }
 
@@ -1527,11 +1545,53 @@ type RegisteredRuntimeSkills = (
     Arc<crate::skill_run::Wiring>,
 );
 
+#[cfg(all(feature = "robot", unix))]
+type RegisteredExtensionTool = (Arc<dyn Tool>, String);
+
+#[cfg(all(feature = "robot", unix))]
+struct MicroduckHostAdapter<'a> {
+    sockets: &'a claw_api::extension::MicroduckSockets,
+    resolver: Arc<dyn claw_api::extension::MotionScopeResolver>,
+    registered: StdMutex<Vec<RegisteredExtensionTool>>,
+}
+
+#[cfg(all(feature = "robot", unix))]
+impl claw_api::extension::ExtensionHost for MicroduckHostAdapter<'_> {
+    fn register_tool(
+        &self,
+        tool: Arc<dyn Tool>,
+        provenance: &str,
+    ) -> Result<(), claw_api::extension::ToolRegistrationError> {
+        let mut registered = self
+            .registered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registered.push((tool, provenance.to_string()));
+        Ok(())
+    }
+
+    fn socket_path(&self, channel: claw_api::extension::MicroduckChannel) -> Option<PathBuf> {
+        match channel {
+            claw_api::extension::MicroduckChannel::Health => self.sockets.health.clone(),
+            claw_api::extension::MicroduckChannel::Agent => self.sockets.agent.clone(),
+        }
+    }
+
+    fn scope_resolver(&self) -> Arc<dyn claw_api::extension::MotionScopeResolver> {
+        Arc::clone(&self.resolver)
+    }
+
+    fn snapshot_fingerprint(&self) -> &str {
+        ""
+    }
+}
+
 fn register_runtime_skills(
     config: &Config,
     registry: &mut claw_tools::ToolRegistry,
     registered_tools: Vec<String>,
     granted_capabilities: &[&str],
+    wiring: Arc<crate::skill_run::Wiring>,
 ) -> Result<RegisteredRuntimeSkills, RuntimeServiceError> {
     let mut skills = Vec::new();
     let mut extension_diagnostics = Vec::new();
@@ -1661,6 +1721,7 @@ fn register_runtime_skills(
         registry,
         Arc::clone(&skill_templates),
         Arc::new(extension_diagnostics.clone()),
+        wiring,
     )?;
     Ok((skill_templates, extension_diagnostics, skill_run_wiring))
 }
@@ -3196,8 +3257,8 @@ mod tests {
         use crate::graph::CheckpointStore;
         use crate::{Interrupt, ToolActionPhase};
         use claw_api::microduck::{MOTION_DEADLINE_HORIZON_MS, MOTION_TOOL};
+        use claw_microduck::motion::MicroduckMotionTool;
         use claw_tools::ToolRegistry;
-        use claw_tools::robot::microduck_motion::MicroduckMotionTool;
         use serde_json::{Value, json};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::UnixListener;

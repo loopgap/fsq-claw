@@ -2,8 +2,16 @@
 //!
 //! 使用系统密钥环（keyring）安全存储 API 密钥，
 //! 避免明文存储到配置文件中。
+//!
+//! 运行时凭据解析优先级：环境变量 > OS 凭据库（keyring）> 配置文件。
+//! env/keyring 命中即覆盖配置既有 key；两者皆无则保留配置值（不清空）。
+//! keyring 后端不可用或读失败时回退到配置（不阻塞启动），日志只记
+//! provider 名，不记秘密。env/keyring 解析得到的密钥是运行时瞬态，
+//! 不写回持久化配置层。
 
 use crate::config::Config;
+#[cfg(test)]
+use crate::config::ConfigPatch;
 use claw_api::ClawError;
 #[cfg(feature = "keyring")]
 use keyring::Entry;
@@ -11,9 +19,54 @@ use keyring::Entry;
 use tracing::debug;
 #[cfg(test)] // 仅 migrate_from_config（测试专用）使用
 use tracing::info;
+use tracing::warn;
 
 /// 密钥环服务名称
 const SERVICE_NAME: &str = "claw-ai";
+
+/// 可从环境变量解析凭据的 provider 及其标准变量名。
+///
+/// 顺序即解析链前端：env 优先，其次 keyring，最后配置文件。
+const PROVIDER_ENV_VARS: &[(&str, &str)] = &[
+    ("anthropic", "ANTHROPIC_API_KEY"),
+    ("openai", "OPENAI_API_KEY"),
+    ("ollama", "OLLAMA_API_KEY"),
+    ("google", "GOOGLE_API_KEY"),
+    ("azure", "AZURE_API_KEY"),
+    ("groq", "GROQ_API_KEY"),
+    ("deepseek", "DEEPSEEK_API_KEY"),
+    ("together", "TOGETHER_API_KEY"),
+    ("fireworks", "FIREWORKS_API_KEY"),
+];
+
+/// 返回 provider 对应的环境变量名；未登记的 provider 无 env 来源。
+fn env_var_name(provider: &str) -> Option<&'static str> {
+    PROVIDER_ENV_VARS
+        .iter()
+        .find(|(name, _)| *name == provider)
+        .map(|(_, var)| *var)
+}
+
+/// 从环境变量读取 provider 凭据。
+///
+/// 未设置或为空时返回 `CredentialNotFound`，由调用方回退到 keyring/配置。
+fn read_env_key(provider: &str) -> Result<String, ClawError> {
+    let Some(var) = env_var_name(provider) else {
+        return Err(ClawError::CredentialNotFound(format!(
+            "no env var registered for provider: {provider}"
+        )));
+    };
+    let value = std::env::var(var)
+        .map_err(|_| ClawError::CredentialNotFound(format!("env var not set: {var}")))?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        Err(ClawError::CredentialNotFound(format!(
+            "env var empty: {var}"
+        )))
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
 
 /// 凭据存储管理器
 ///
@@ -288,9 +341,42 @@ pub fn migrate_from_config(config: &mut Config) -> Result<usize, ClawError> {
     Ok(migrated_count)
 }
 
-/// 从密钥环加载 API 密钥到配置结构
+/// 按 env > keyring > config 解析单个 provider 的凭据。
 ///
-/// 用于在运行时从系统密钥环恢复 API 密钥到内存中的配置结构。
+/// env 未设置时回退 keyring；keyring 读失败（非 NotFound）只告警并回退
+/// 配置，不阻塞启动。任何分支都不记录秘密本身。
+fn resolve_provider(
+    provider: &str,
+    read_env: &mut impl FnMut(&str) -> Result<String, ClawError>,
+    get: &mut impl FnMut(&str) -> Result<String, ClawError>,
+) -> Option<String> {
+    if let Ok(key) = read_env(provider) {
+        return Some(key);
+    }
+    match get(provider) {
+        Ok(key) => Some(key),
+        Err(ClawError::CredentialNotFound(_)) => None,
+        Err(ClawError::CredentialError(_)) => {
+            warn!(
+                provider = provider,
+                "keyring read failed; falling back to config credential"
+            );
+            None
+        }
+        Err(_) => {
+            warn!(
+                provider = provider,
+                "credential resolution failed; falling back to config"
+            );
+            None
+        }
+    }
+}
+
+/// 从环境变量与密钥环加载 API 密钥到配置结构
+///
+/// 用于在运行时从 env/OS 凭据库恢复 API 密钥到内存中的配置结构。
+/// 解析链：env > keyring > config；高优先级命中即覆盖，皆无保留配置值。
 ///
 /// # Arguments
 ///
@@ -298,60 +384,54 @@ pub fn migrate_from_config(config: &mut Config) -> Result<usize, ClawError> {
 ///
 /// # Returns
 ///
-/// 返回成功加载的 provider 数量
-///
-/// # Errors
-///
-/// Returns `ClawError::CredentialError` if any keyring operation fails.
+/// 返回成功加载的 provider 数量。keyring 后端失败不向上传播，
+/// 回退到配置凭据继续启动。
 pub fn load_credentials_to_config(config: &mut Config) -> Result<usize, ClawError> {
     let store = CredentialStore::new();
-    load_credentials_from(config, |provider| store.get(provider))
+    load_credentials_from(config, read_env_key, |provider| store.get(provider))
 }
 
 fn load_credentials_from(
     config: &mut Config,
+    mut read_env: impl FnMut(&str) -> Result<String, ClawError>,
     mut get: impl FnMut(&str) -> Result<String, ClawError>,
 ) -> Result<usize, ClawError> {
     let mut loaded_count = 0;
 
-    // 加载 Anthropic API key
-    if let Some(ref mut anthropic) = config.providers.anthropic
-        && anthropic.api_key.is_none()
-    {
-        match get("anthropic") {
-            Ok(key) => {
-                anthropic.api_key = Some(key);
-                loaded_count += 1;
-            }
-            Err(ClawError::CredentialNotFound(_)) => {}
-            Err(e) => return Err(e),
+    let mut fill = |provider: &str, slot: &mut Option<String>| {
+        // env > keyring > config：高优先级命中即覆盖；皆无则保留配置值。
+        if let Some(key) = resolve_provider(provider, &mut read_env, &mut get) {
+            *slot = Some(key);
+            loaded_count += 1;
         }
-    }
+    };
 
-    if let Some(ref mut openai) = config.providers.openai
-        && openai.api_key.is_none()
-    {
-        match get("openai") {
-            Ok(key) => {
-                openai.api_key = Some(key);
-                loaded_count += 1;
-            }
-            Err(ClawError::CredentialNotFound(_)) => {}
-            Err(e) => return Err(e),
-        }
+    if let Some(ref mut anthropic) = config.providers.anthropic {
+        fill("anthropic", &mut anthropic.api_key);
     }
-
-    if let Some(ref mut ollama) = config.providers.ollama
-        && ollama.api_key.is_none()
-    {
-        match get("ollama") {
-            Ok(key) => {
-                ollama.api_key = Some(key);
-                loaded_count += 1;
-            }
-            Err(ClawError::CredentialNotFound(_)) => {}
-            Err(e) => return Err(e),
-        }
+    if let Some(ref mut openai) = config.providers.openai {
+        fill("openai", &mut openai.api_key);
+    }
+    if let Some(ref mut ollama) = config.providers.ollama {
+        fill("ollama", &mut ollama.api_key);
+    }
+    if let Some(ref mut google) = config.providers.google {
+        fill("google", &mut google.api_key);
+    }
+    if let Some(ref mut azure) = config.providers.azure {
+        fill("azure", &mut azure.api_key);
+    }
+    if let Some(ref mut groq) = config.providers.groq {
+        fill("groq", &mut groq.api_key);
+    }
+    if let Some(ref mut deepseek) = config.providers.deepseek {
+        fill("deepseek", &mut deepseek.api_key);
+    }
+    if let Some(ref mut together) = config.providers.together {
+        fill("together", &mut together.api_key);
+    }
+    if let Some(ref mut fireworks) = config.providers.fireworks {
+        fill("fireworks", &mut fireworks.api_key);
     }
 
     Ok(loaded_count)
@@ -446,31 +526,44 @@ mod tests {
         assert_eq!(result.unwrap(), 0);
     }
 
-    /// 测试 load_credentials_to_config 函数
+    /// env 与 keyring 均未命中时不填充、不报错。
     #[test]
     fn test_load_credentials_to_config_empty() {
         let mut config = Config::default();
-        let mut requests = Vec::new();
-        let loaded = load_credentials_from(&mut config, |provider| {
-            requests.push(provider.to_string());
-            Err(ClawError::CredentialNotFound(provider.to_string()))
-        })
+        let mut env_requests = Vec::new();
+        let mut store_requests = Vec::new();
+        let loaded = load_credentials_from(
+            &mut config,
+            |provider| {
+                env_requests.push(provider.to_string());
+                Err(ClawError::CredentialNotFound(provider.to_string()))
+            },
+            |provider| {
+                store_requests.push(provider.to_string());
+                Err(ClawError::CredentialNotFound(provider.to_string()))
+            },
+        )
         .unwrap();
         assert_eq!(loaded, 0);
-        assert_eq!(requests, ["anthropic"]);
+        assert_eq!(env_requests, ["anthropic"]);
+        assert_eq!(store_requests, ["anthropic"]);
         assert!(config.providers.anthropic.unwrap().api_key.is_none());
     }
 
     #[test]
-    fn test_load_credentials_to_config_fills_missing_key() {
+    fn test_load_credentials_to_config_fills_missing_key_from_keyring() {
         let mut config = Config::default();
         config.providers.openai = config.providers.anthropic.clone();
         config.providers.ollama = Config::embedded_default().providers.ollama;
         let mut requests = Vec::new();
-        let loaded = load_credentials_from(&mut config, |provider| {
-            requests.push(provider.to_string());
-            Ok(format!("{provider}-test-key"))
-        })
+        let loaded = load_credentials_from(
+            &mut config,
+            |provider| Err(ClawError::CredentialNotFound(provider.to_string())),
+            |provider| {
+                requests.push(provider.to_string());
+                Ok(format!("{provider}-test-key"))
+            },
+        )
         .unwrap();
         assert_eq!(loaded, 3);
         assert_eq!(requests, ["anthropic", "openai", "ollama"]);
@@ -488,18 +581,65 @@ mod tests {
         );
     }
 
+    /// env 覆盖配置既有 key（env 优先于 config）；env 命中不查 keyring。
     #[test]
-    fn test_load_credentials_to_config_preserves_existing_key() {
+    fn test_env_overrides_existing_config_key() {
         let mut config = Config::default();
-        config.providers.anthropic.as_mut().unwrap().api_key = Some("existing-key".to_string());
-        let loaded = load_credentials_from(&mut config, |_| {
-            panic!("existing keys must not be read from the credential store")
-        })
+        config.providers.anthropic.as_mut().unwrap().api_key =
+            Some("existing-config-key".to_string());
+        let store_called = std::sync::atomic::AtomicBool::new(false);
+        let loaded = load_credentials_from(
+            &mut config,
+            |_| Ok("env-override-key".to_string()),
+            |_| {
+                store_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok("keyring-override-key".to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(loaded, 1);
+        assert!(!store_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            config.providers.anthropic.unwrap().api_key.as_deref(),
+            Some("env-override-key")
+        );
+    }
+
+    /// env 缺省时 keyring 覆盖配置既有 key（keyring 优先于 config）。
+    #[test]
+    fn test_keyring_overrides_existing_config_key_when_env_absent() {
+        let mut config = Config::default();
+        config.providers.anthropic.as_mut().unwrap().api_key =
+            Some("existing-config-key".to_string());
+        let loaded = load_credentials_from(
+            &mut config,
+            |provider| Err(ClawError::CredentialNotFound(provider.to_string())),
+            |_| Ok("keyring-override-key".to_string()),
+        )
+        .unwrap();
+        assert_eq!(loaded, 1);
+        assert_eq!(
+            config.providers.anthropic.unwrap().api_key.as_deref(),
+            Some("keyring-override-key")
+        );
+    }
+
+    /// env/keyring 皆缺省时保留配置既有 key，不清空。
+    #[test]
+    fn test_config_key_retained_when_env_and_keyring_absent() {
+        let mut config = Config::default();
+        config.providers.anthropic.as_mut().unwrap().api_key =
+            Some("existing-config-key".to_string());
+        let loaded = load_credentials_from(
+            &mut config,
+            |provider| Err(ClawError::CredentialNotFound(provider.to_string())),
+            |provider| Err(ClawError::CredentialNotFound(provider.to_string())),
+        )
         .unwrap();
         assert_eq!(loaded, 0);
         assert_eq!(
             config.providers.anthropic.unwrap().api_key.as_deref(),
-            Some("existing-key")
+            Some("existing-config-key")
         );
     }
 
@@ -509,9 +649,11 @@ mod tests {
         config.providers.anthropic = None;
         config.providers.openai = None;
         config.providers.ollama = None;
-        let loaded = load_credentials_from(&mut config, |_| {
-            panic!("absent providers must not be read from the credential store")
-        })
+        let loaded = load_credentials_from(
+            &mut config,
+            |_| panic!("absent providers must not be read from env"),
+            |_| panic!("absent providers must not be read from the credential store"),
+        )
         .unwrap();
         assert_eq!(loaded, 0);
         assert!(config.providers.anthropic.is_none());
@@ -519,21 +661,102 @@ mod tests {
         assert!(config.providers.ollama.is_none());
     }
 
+    /// env 优先级高于 keyring：env 命中时不查 keyring，采用 env 值。
     #[test]
-    fn test_load_credentials_to_config_propagates_read_failure() {
+    fn test_env_takes_precedence_over_keyring() {
+        let mut config = Config::default();
+        let store_called = std::sync::atomic::AtomicBool::new(false);
+        let loaded = load_credentials_from(
+            &mut config,
+            |_| Ok("env-secret-key".to_string()),
+            |_| {
+                store_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok("keyring-secret-key".to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(loaded, 1);
+        assert!(!store_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            config.providers.anthropic.unwrap().api_key.as_deref(),
+            Some("env-secret-key")
+        );
+    }
+
+    /// keyring 后端读失败（非 NotFound）回退配置、不阻塞启动；
+    /// 不向上传播错误，日志只记 provider 名不记秘密。
+    ///
+    /// 行为依据：2026-12-19 规范 §8.3 R21（spec 第 118 行）
+    /// “失败回退 config、不阻塞启动”；取代旧基线“读失败向上阻塞”。
+    #[test]
+    fn test_keyring_failure_falls_back_to_config_without_blocking() {
         let mut config = Config::default();
         config.providers.openai = config.providers.anthropic.clone();
-        let mut requests = Vec::new();
-        let error = load_credentials_from(&mut config, |provider| {
-            requests.push(provider.to_string());
-            Err(ClawError::CredentialError("test read failure".to_string()))
-        })
-        .unwrap_err();
-        assert!(
-            matches!(error, ClawError::CredentialError(message) if message == "test read failure")
-        );
-        assert_eq!(requests, ["anthropic"]);
+        let loaded = load_credentials_from(
+            &mut config,
+            |provider| Err(ClawError::CredentialNotFound(provider.to_string())),
+            |provider| {
+                if provider == "anthropic" {
+                    Err(ClawError::CredentialError("test read failure".to_string()))
+                } else {
+                    Ok("openai-key-from-keyring".to_string())
+                }
+            },
+        )
+        .unwrap();
+        // anthropic 回退到配置（None）；openai 正常经 keyring 填充。
+        assert_eq!(loaded, 1);
         assert!(config.providers.anthropic.unwrap().api_key.is_none());
-        assert!(config.providers.openai.unwrap().api_key.is_none());
+        assert_eq!(
+            config.providers.openai.unwrap().api_key.as_deref(),
+            Some("openai-key-from-keyring")
+        );
+    }
+
+    /// env/keyring 解析得到的秘密是运行时瞬态：持久化配置层
+    /// （`ConfigPatch` 序列化面）不得携带该秘密。
+    #[test]
+    fn test_resolved_secret_absent_from_persisted_patch() {
+        let mut config = Config::default();
+        load_credentials_from(
+            &mut config,
+            |_| Ok("env-transient-secret-xyz".to_string()),
+            |_| Ok("keyring-transient-secret-xyz".to_string()),
+        )
+        .unwrap();
+
+        // 持久化层只由稀疏 patch 构成；序列化结果不得出现瞬态秘密。
+        let patch = ConfigPatch::default();
+        let serialized = toml::to_string(&patch).unwrap();
+        assert!(!serialized.contains("env-transient-secret-xyz"));
+        assert!(!serialized.contains("keyring-transient-secret-xyz"));
+
+        // 显示投影同样遮蔽解析得到的秘密。
+        let redacted = config.redacted_for_display();
+        let debug = format!("{redacted:?}");
+        assert!(!debug.contains("env-transient-secret-xyz"));
+        assert!(!debug.contains("keyring-transient-secret-xyz"));
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    /// `config set`→save 路径从文件新鲜加载、不经凭据解析层；持久化
+    /// 配置层不得写入 env/keyring 来源的秘密。用临时文件钉死该隔离。
+    #[test]
+    fn test_set_save_persists_no_resolved_credential() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("claw_a5_set_save_{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let config = Config::default();
+        config.save(&path).expect("write fresh isolated config");
+        let loaded = Config::load(&path).expect("reload fresh isolated config");
+        loaded.save(&path).expect("set-flow resave");
+
+        let content = std::fs::read_to_string(&path).expect("read persisted config");
+        assert!(!content.contains("env-transient-secret-xyz"));
+        assert!(!content.contains("keyring-transient-secret-xyz"));
+        // 持久化层不写带引号的 provider 凭据。
+        assert!(!content.contains("api_key = \""));
+        let _ = std::fs::remove_file(&path);
     }
 }

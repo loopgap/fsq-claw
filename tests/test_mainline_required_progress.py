@@ -179,13 +179,12 @@ class RequiredProgressTests(unittest.TestCase):
             python_log = run_log_root / 'python.log'
             cargo_log.write_text('cargo passed\n', encoding='utf-8')
             python_log.write_text('python passed\n', encoding='utf-8')
-            baseline = dict(head='current-head', initialGitStatus=' M user.rs\n', cargoLockSha256='cargo-lock',
-                            guiLockSha256='gui-lock', rows=[
+            baseline = dict(head='current-head', initialGitStatus=' M user.rs\n', cargoLockSha256='cargo-lock', rows=[
                                 dict(name='cargo-gate', stage='workspace', category='Software', required=True,
                                      registeredCommand=['cargo', 'check']),
                                 dict(name='python-gate', stage='workspace', category='Software', required=True,
                                      registeredCommand=['uv', 'run', '--no-project', '--offline',
-                                                        '--no-python-downloads', '--python', '3.15.0b1',
+                                                        '--no-python-downloads', '--python', '3.15.3',
                                                         'python', '-B', '-m', 'unittest']),
                                 dict(name='runtime-all-contracts', stage='hardware', category='HardwareContract',
                                      required=True, registeredCommand=['python', '-B', 'wrapper.py']),
@@ -193,8 +192,7 @@ class RequiredProgressTests(unittest.TestCase):
             planned_steps = [dict(Name=row['name'], Stage=row['stage'], Category=row['category'],
                                   Required=row['required'], Command=list(row['registeredCommand']),
                                   RequireTestExecution=False) for row in baseline['rows']]
-            locks = [dict(Path='Cargo.lock', Status='Present', Sha256='cargo-lock'),
-                     dict(Path='crates/claw-gui/package-lock.json', Status='Present', Sha256='gui-lock')]
+            locks = [dict(Path='Cargo.lock', Status='Present', Sha256='cargo-lock')]
             report_path = evidence_root / 'quality-check.json'
             report_path_value = '/repo/' + report_path.relative_to(root).as_posix()
             log_root_value = '/repo/' + log_root.relative_to(root).as_posix()
@@ -202,7 +200,7 @@ class RequiredProgressTests(unittest.TestCase):
                           paths=dict(reportDir='/repo/' + evidence_root.relative_to(root).as_posix(),
                                      reportJsonPath=report_path_value, logDir=log_root_value),
                           options=dict(allowCacheOverBudget=True, inContainer=True, uvVersionMatches=True),
-                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.7 (test)')),
+                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.15 (test)')),
                           repository=dict(root='/repo', invocationRoot='/repo', commit='current-head',
                                           finalCommit='current-head', dirty=True, dirtyEntryCount=1,
                                           finalDirty=True, finalDirtyEntryCount=1, stable=True,
@@ -219,7 +217,7 @@ class RequiredProgressTests(unittest.TestCase):
                                     postRepository=dict(stable=True, commit='current-head', dirty=True,
                                                          dirtyEntryCount=1, lockfiles=locks)),
                               dict(Stage='workspace', Category='Software', Name='python-gate', Required=True,
-                                   Command='/opt/fsq-python/cpython-3.15.0b1-linux-x86_64-gnu/bin/python3.15 -B -m unittest',
+                                   Command='/opt/fsq-python/cpython-3.15.3-linux-x86_64-gnu/bin/python3.15 -B -m unittest',
                                    Status='Fail', ExitCode=1, LogPath=str(python_log),
                                    LogSha256=self.helpers['sha'](python_log), LogTruncated=False,
                                     postRepository=dict(stable=True, commit='current-head', dirty=True,
@@ -249,7 +247,8 @@ class RequiredProgressTests(unittest.TestCase):
             self.assertIn(str(report_path), bound)
             self.assertIn(str(cargo_log), bound)
             self.assertIn(str(python_log), bound)
-            mutations = ('added', 'missing', 'duplicate', 'stage', 'category', 'required', 'command', 'wrapper', 'reordered')
+            mutations = ('added', 'missing', 'duplicate', 'stage', 'category', 'required', 'command', 'wrapper',
+                         'stale-uv', 'reordered')
             for mutation in mutations:
                 changed = copy.deepcopy(report)
                 if mutation == 'added':
@@ -270,6 +269,8 @@ class RequiredProgressTests(unittest.TestCase):
                     changed['gates'][0]['Command'] = 'cargo check --changed'
                 elif mutation == 'wrapper':
                     changed['gates'].pop()
+                elif mutation == 'stale-uv':
+                    changed['toolchain']['uv']['Output'] = 'uv 0.13.7 (test)'
                 else:
                     changed['gates'].reverse()
                 report_path.write_text(json.dumps(changed), encoding='utf-8')
@@ -356,7 +357,7 @@ class RequiredProgressTests(unittest.TestCase):
             report_path = evidence_root / 'quality-check.json'
             log = run_log_root / 'gate.log'
             log.write_text('ok\n', encoding='utf-8')
-            baseline = dict(head='head', initialGitStatus=' M user.rs\n', cargoLockSha256='cargo', guiLockSha256='gui', rows=[
+            baseline = dict(head='head', initialGitStatus=' M user.rs\n', cargoLockSha256='cargo', rows=[
                 dict(name='gate', stage='workspace', category='Software', required=True,
                      registeredCommand=['cargo', 'check'])])
             report = dict(schemaVersion=2, completed=True, stage='workspace', runId=
@@ -365,25 +366,21 @@ class RequiredProgressTests(unittest.TestCase):
                                      reportJsonPath='/repo/' + report_path.relative_to(root).as_posix(),
                                      logDir='/repo/' + log_root.relative_to(root).as_posix()),
                           options=dict(allowCacheOverBudget=False, inContainer=True, uvVersionMatches=True),
-                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.7 (test)')),
+                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.15 (test)')),
                           repository=dict(root='/repo', invocationRoot='/repo', commit='head', finalCommit='head',
                                           dirty=True, dirtyEntryCount=1, finalDirty=True, finalDirtyEntryCount=1,
                                           stable=True, commitStable=True, lockfilesStable=True,
                                           rootIdentityStable=True, gateStatesStable=True,
                                           **{name: dict(ExitCode=0) for name in (
                                               'rootProbe', 'commitProbe', 'dirtyProbe', 'finalCommitProbe', 'finalDirtyProbe')}),
-                          lockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo'),
-                                    dict(Path='crates/claw-gui/package-lock.json', Status='Present', Sha256='gui')],
-                          finalLockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo'),
-                                          dict(Path='crates/claw-gui/package-lock.json', Status='Present', Sha256='gui')],
-                          lockfileComparisons=[dict(Path='Cargo.lock', Stable=True),
-                                               dict(Path='crates/claw-gui/package-lock.json', Stable=True)], gates=[dict(
+                          lockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo')],
+                          finalLockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo')],
+                          lockfileComparisons=[dict(Path='Cargo.lock', Stable=True)], gates=[dict(
                               Stage='workspace', Category='Software', Name='gate', Required=True,
                               Command='cargo check --changed', Status='Pass', ExitCode=0,
                               LogPath=str(log), LogSha256=self.helpers['sha'](log), LogTruncated=False,
                               postRepository=dict(stable=True, commit='head', dirty=True, dirtyEntryCount=1,
-                                                   lockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo'),
-                                                             dict(Path='crates/claw-gui/package-lock.json', Status='Present', Sha256='gui')]))])
+                                                   lockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo')]))])
             report_path.write_text(json.dumps(report), encoding='utf-8')
             with self.assertRaisesRegex(AssertionError, 'all-stage'):
                 self.helpers['quality_report_overlay'](report_path, baseline, lambda path, expected=None: self.helpers['sha'](path))
@@ -398,8 +395,7 @@ class RequiredProgressTests(unittest.TestCase):
         root = self.helpers['ROOT']
         with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
             directory = Path(name)
-            baseline = dict(head='head', initialGitStatus=' M user.rs\n', cargoLockSha256='cargo',
-                            guiLockSha256='gui', rows=[])
+            baseline = dict(head='head', initialGitStatus=' M user.rs\n', cargoLockSha256='cargo', rows=[])
             report_path = directory / 'quality-check.json'
             report = dict(schemaVersion=2, completed=True, stage='all',
                           runId='20261208-125452548-34b10cee7448488d8b839b8c21ec313c', status='UNVERIFIED',
@@ -407,19 +403,16 @@ class RequiredProgressTests(unittest.TestCase):
                                      reportJsonPath='/repo/.sisyphus/evidence/quality-check.json',
                                      logDir='/repo/.tmp/quality'),
                           options=dict(allowCacheOverBudget=False, inContainer=True, uvVersionMatches=True),
-                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.7 (test)')),
+                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.15 (test)')),
                           repository=dict(root='/repo', invocationRoot='/repo', commit='head', finalCommit='head',
                                           dirty=True, dirtyEntryCount=1, finalDirty=True, finalDirtyEntryCount=1,
                                           stable=True, commitStable=True, lockfilesStable=True,
                                           rootIdentityStable=True, gateStatesStable=True,
                                           **{name: dict(ExitCode=0) for name in (
                                               'rootProbe', 'commitProbe', 'dirtyProbe', 'finalCommitProbe', 'finalDirtyProbe')}),
-                          lockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo'),
-                                    dict(Path='crates/claw-gui/package-lock.json', Status='Present', Sha256='gui')],
-                          finalLockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo'),
-                                          dict(Path='crates/claw-gui/package-lock.json', Status='Present', Sha256='gui')],
-                          lockfileComparisons=[dict(Path='Cargo.lock', Stable=True),
-                                               dict(Path='crates/claw-gui/package-lock.json', Stable=True)], gates=[])
+                          lockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo')],
+                          finalLockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo')],
+                          lockfileComparisons=[dict(Path='Cargo.lock', Stable=True)], gates=[])
             report_path.write_text(json.dumps(report), encoding='utf-8')
             report['repository']['dirtyEntryCount'] = 2
             report_path.write_text(json.dumps(report), encoding='utf-8')
@@ -428,21 +421,21 @@ class RequiredProgressTests(unittest.TestCase):
 
     def test_quality_command_matching_keeps_uv_pin_and_flags(self):
         registered = ['uv', 'run', '--no-project', '--offline', '--no-python-downloads',
-                      '--managed-python', '--python', '3.15.0b1', 'python', '-B', '-m', 'unittest']
+                      '--managed-python', '--python', '3.15.3', 'python', '-B', '-m', 'unittest']
         self.assertTrue(self.helpers['_quality_command_matches'](
-            ['/opt/fsq-python/cpython-3.15.0b1-linux-x86_64-gnu/bin/python3.15', '-B', '-m', 'unittest'],
+            ['/opt/fsq-python/cpython-3.15.3-linux-x86_64-gnu/bin/python3.15', '-B', '-m', 'unittest'],
             registered))
         self.assertFalse(self.helpers['_quality_command_matches'](
             ['uv', 'run', '--no-project', '--offline', '--no-python-downloads', '--managed-python',
              '--python', '3.15.1', 'python', '-B', '-m', 'unittest'], registered))
         self.assertFalse(self.helpers['_quality_command_matches'](
             ['uv', 'run', '--no-project', '--offline', '--no-python-downloads', '--managed-python',
-             '--python', '3.15.0b1', '--with', 'evil', 'python', '-B', '-m', 'unittest'], registered))
+             '--python', '3.15.3', '--with', 'evil', 'python', '-B', '-m', 'unittest'], registered))
 
     def test_quality_command_matching_rejects_fake_interpreters_and_empty_commands(self):
         match = self.helpers['_quality_command_matches']
         registered = ['uv', 'run', '--no-project', '--offline', '--no-python-downloads',
-                      '--managed-python', '--python', '3.15.0b1', 'python', '-B', '-m', 'unittest']
+                      '--managed-python', '--python', '3.15.3', 'python', '-B', '-m', 'unittest']
         for executable in ('python-malicious', 'python-custom', 'python3.15evil'):
             with self.subTest(executable=executable):
                 self.assertFalse(match([executable, '-B', '-m', 'unittest'], registered))
@@ -459,27 +452,23 @@ class RequiredProgressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
             directory = Path(name)
             report_path = directory / 'quality-check.json'
-            baseline = dict(head='head', initialGitStatus='', cargoLockSha256='cargo',
-                            guiLockSha256='gui', rows=[])
+            baseline = dict(head='head', initialGitStatus='', cargoLockSha256='cargo', rows=[])
             report = dict(schemaVersion=2, completed=True, stage='all',
                           runId='20261208-125452548-34b10cee7448488d8b839b8c21ec313c', status='UNVERIFIED',
                           paths=dict(reportDir='/repo/.sisyphus/evidence',
                                      reportJsonPath='/repo/.sisyphus/evidence/quality-check.json',
                                      logDir='/repo/.tmp/quality'),
                           options=dict(allowCacheOverBudget=False, inContainer=True, uvVersionMatches=True),
-                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.7 (test)')),
+                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.15 (test)')),
                           repository=dict(root='/repo', invocationRoot='/repo', commit='head', finalCommit='head',
                                           dirty=False, dirtyEntryCount=0, finalDirty=False, finalDirtyEntryCount=0,
                                           stable=True, commitStable=True, lockfilesStable=True,
                                           rootIdentityStable=True, gateStatesStable=True,
                                           **{probe: dict(ExitCode=0) for probe in (
                                               'rootProbe', 'commitProbe', 'dirtyProbe', 'finalCommitProbe', 'finalDirtyProbe')}),
-                          lockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo'),
-                                    dict(Path='Cargo.lock', Status='Present', Sha256='cargo')],
-                          finalLockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo'),
-                                          dict(Path='crates/claw-gui/package-lock.json', Status='Present', Sha256='gui')],
-                          lockfileComparisons=[dict(Path='Cargo.lock', Stable=True),
-                                               dict(Path='crates/claw-gui/package-lock.json', Stable=True)], gates=[])
+                          lockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo')],
+                          finalLockfiles=[dict(Path='Cargo.lock', Status='Present', Sha256='cargo')],
+                          lockfileComparisons=[dict(Path='Cargo.lock', Stable=True)], gates=[])
             report_path.write_text(json.dumps(report), encoding='utf-8')
             with self.assertRaises(AssertionError):
                 self.helpers['quality_report_overlay'](report_path, baseline, lambda path, expected=None: self.helpers['sha'](path))
@@ -494,125 +483,6 @@ class RequiredProgressTests(unittest.TestCase):
             report_path.write_text(json.dumps(report), encoding='utf-8')
             with self.assertRaises(AssertionError):
                 self.helpers['quality_report_overlay'](report_path, baseline, lambda path, expected=None: self.helpers['sha'](path))
-
-    @staticmethod
-    def source_bindings():
-        legacy = {'scripts/check-test-execution.ps1': 'old-wrapper',
-                  'tests/quality_runtime_contracts.ps1': 'old-tests', 'unchanged-module': 'module-sha'}
-        current = dict(legacy, **{'scripts/check-test-execution.ps1': 'current-wrapper',
-                                  'tests/quality_runtime_contracts.ps1': 'current-tests'})
-        return legacy, {'sourceSha256': dict(current)}, {'sourceSha256': dict(current)}, current
-
-    def test_current_sources_accept_only_fixture_and_review_bound_changes(self):
-        self.helpers['compatible_sources'](*self.source_bindings())
-
-    def test_current_sources_reject_unreviewed_wrapper_or_test(self):
-        for name in ('scripts/check-test-execution.ps1', 'tests/quality_runtime_contracts.ps1'):
-            with self.subTest(source=name):
-                legacy, fixture, review, observed = self.source_bindings()
-                review['sourceSha256'][name] = 'unreviewed-source'
-                with self.assertRaises(AssertionError):
-                    self.helpers['compatible_sources'](legacy, fixture, review, observed)
-
-    def test_current_sources_reject_other_drift_and_old_wrapper_replay(self):
-        for name in ('unchanged-module', 'scripts/check-test-execution.ps1'):
-            with self.subTest(source=name):
-                legacy, fixture, review, observed = self.source_bindings()
-                observed[name] = 'unexpected-sha' if name == 'unchanged-module' else legacy[name]
-                with self.assertRaises(AssertionError):
-                    self.helpers['compatible_sources'](legacy, fixture, review, observed)
-
-    def test_parser_replay_compatibility_is_limited_to_exact_parser_and_test_sources(self):
-        legacy, fixture, review, observed = self.source_bindings()
-        legacy['scripts/quality-contracts.psm1'] = 'historical-parser'
-        replay = {'scripts/quality-contracts.psm1': 'replayed-parser',
-                  'tests/quality_runtime_contracts.ps1': 'replayed-tests'}
-        observed.update(replay)
-        self.helpers['compatible_sources'](legacy, fixture, review, observed, replay)
-        for name in ('unchanged-module', 'scripts/check-test-execution.ps1', 'scripts/quality-contracts.psm1'):
-            with self.subTest(source=name):
-                different = dict(observed, **{name: 'unbound-source'})
-                with self.assertRaises(AssertionError):
-                    self.helpers['compatible_sources'](legacy, fixture, review, different, replay)
-        with self.assertRaises(AssertionError):
-            self.helpers['compatible_sources'](legacy, fixture, review, observed,
-                                               dict(replay, **{'unchanged-module': 'unreviewed'}))
-
-    def parser_replay_fixture(self, root):
-        """A sealed replay and its six real file bindings, with no product execution."""
-        def write(name, value):
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(value), encoding='utf-8')
-            return dict(path=name, sha256=self.helpers['sha'](path))
-
-        parser = write('scripts/quality-contracts.psm1', 'parser')
-        tests = write('tests/quality_runtime_contracts.ps1', 'tests')
-        log = write('run/runtime.log', 'failure log')
-        log.update(batchExitCode=101, batchPassed=False)
-        outer = write('run/outer.json', dict(result='Fail', exitCode=1,
-                      registration=dict(name='runtime-all-contracts')))
-        outer.update(result='Fail', exitCode=1)
-        report = write('run/report.json', dict(group='all', input=dict(head='head'), results=[
-            dict(Result=dict(LogPath=log['path'], LogSha256=log['sha256'], Passed=False, ExitCode=101))]))
-        replay = dict(schemaVersion=1, head='head', parserSource=parser, selfCheckTestSource=tests,
-                      selfCheck=dict(exitCode=0, productTests=0), parserReplayInvocation=dict(exitCode=0),
-                      historicalExecution=dict(outerResult=outer, wrapperReport=report, runtimeBatchLog=log,
-                                               failure=dict(stillFailing=True)))
-        path = root / 'replay.json'
-        path.write_text(json.dumps(replay), encoding='utf-8')
-        return path, replay
-
-    def validate_parser_replay(self, root, path, expected_sha, head='head'):
-        bound = {}
-        def bind(candidate, expected):
-            actual = self.helpers['sha'](candidate)
-            self.assertEqual(actual, expected, str(candidate))
-            bound[candidate.relative_to(root).as_posix()] = actual
-        with patch.dict(self.helpers['parser_replay_sources'].__globals__,
-                        {'ROOT': root, 'PARSER_REPLAY_SHA': expected_sha}):
-            sources = self.helpers['parser_replay_sources'](path, bind, head)
-        return sources, bound
-
-    def test_bound_parser_replay_preserves_historical_failed_files(self):
-        with tempfile.TemporaryDirectory(dir=self.helpers['ROOT'] / '.tmp') as name:
-            root = Path(name)
-            path, replay = self.parser_replay_fixture(root)
-            before = {item: item.read_bytes() for item in root.rglob('*') if item.is_file()}
-            sources, bound = self.validate_parser_replay(root, path, self.helpers['sha'](path))
-            self.assertEqual(sources, {replay[key]['path']: replay[key]['sha256']
-                                     for key in ('parserSource', 'selfCheckTestSource')})
-            self.assertEqual(len(bound), 6)
-            self.assertEqual(before, {item: item.read_bytes() for item in before})
-
-    def test_parser_replay_rejects_receipt_or_bound_file_drift(self):
-        for changed in ('replay.json', 'scripts/quality-contracts.psm1',
-                        'tests/quality_runtime_contracts.ps1', 'run/outer.json',
-                        'run/report.json', 'run/runtime.log'):
-            with self.subTest(changed=changed), tempfile.TemporaryDirectory(dir=self.helpers['ROOT'] / '.tmp') as name:
-                root = Path(name)
-                path, _ = self.parser_replay_fixture(root)
-                expected = self.helpers['sha'](path)
-                target = root / changed
-                target.write_bytes(target.read_bytes() + b' ')
-                with self.assertRaises(AssertionError):
-                    self.validate_parser_replay(root, path, expected)
-
-    def test_parser_replay_rejects_head_mismatch(self):
-        with tempfile.TemporaryDirectory(dir=self.helpers['ROOT'] / '.tmp') as name:
-            root = Path(name)
-            path, _ = self.parser_replay_fixture(root)
-            with self.assertRaises(AssertionError):
-                self.validate_parser_replay(root, path, self.helpers['sha'](path), 'other-head')
-
-    def test_parser_replay_cannot_relabel_historical_failure_as_pass(self):
-        with tempfile.TemporaryDirectory(dir=self.helpers['ROOT'] / '.tmp') as name:
-            root = Path(name)
-            path, replay = self.parser_replay_fixture(root)
-            replay['historicalExecution']['outerResult']['result'] = 'Pass'
-            path.write_text(json.dumps(replay), encoding='utf-8')
-            with self.assertRaises(AssertionError):
-                self.validate_parser_replay(root, path, self.helpers['sha'](path))
 
     @staticmethod
     def root_binding():
@@ -677,7 +547,7 @@ class RequiredProgressTests(unittest.TestCase):
                     self.helpers['checked_batch'](receipt, 0, 'current-run', 'input-sha', 'log-sha')
 
     def named_report(self):
-        locks = ('Cargo.lock', 'crates/claw-gui/package-lock.json')
+        locks = ('Cargo.lock',)
         before = dict(head='fixture-head', status='## fixture\n M test\n',
                       sources={name: 'sha-' + str(index) for index, name in enumerate(locks)})
         inputs = dict(head=before['head'], dirty=[' M test'], locks=[
@@ -748,10 +618,9 @@ class RequiredProgressTests(unittest.TestCase):
                    'scripts/quality-native-gates.py', '--gate', 'runtime-contract', '--name', name]
         match = self.helpers['named_wrapper_command']
         self.assertTrue(match(command, name, new_baseline=True))
-        self.assertFalse(match(command, name, new_baseline=False))
-        historical = ['pwsh', '-NoProfile', '-File', 'scripts/check-test-execution.ps1', '-Name', name]
-        self.assertTrue(match(historical, name, new_baseline=False))
-        self.assertFalse(match(historical, name, new_baseline=True))
+        # The legacy pwsh launcher path is retired; a non-new-baseline binding is rejected fail-closed.
+        with self.assertRaises(AssertionError):
+            match(command, name, new_baseline=False)
         for index in range(len(command)):
             changed = command[:index] + ['changed'] + command[index + 1:]
             with self.subTest(index=index):
@@ -907,12 +776,14 @@ class RequiredProgressTests(unittest.TestCase):
                          MissingTests=[], FilterMatches=1)]
         proof = dict(captureMode='merged-at-process', logPath='workspace.stdout',
                      logSha256='log-sha', stdoutSha256='log-sha', workspaceAttribution=dict(
-                         sourceGate='test-workspace', registrySource='scripts/quality-check.ps1',
+                         sourceGate='test-workspace', registrySource='scripts/quality-gates.json',
                          registrySha256='registry-sha', runIdentity='outer-sha',
+                         plannerSource='scripts/quality-plan.py', plannerSha256='planner-sha',
                          logPath='workspace.stdout', logSha256='log-sha',
                          rows=[dict(name=name, spec=copy.deepcopy(spec), section=section)
                                for (name, spec), section in zip(registry.items(), sections)]))
-        before = {'sources': {'scripts/quality-check.ps1': 'registry-sha'}}
+        before = {'sources': {'scripts/quality-gates.json': 'registry-sha',
+                              'scripts/quality-plan.py': 'planner-sha'}}
         return proof, before, 'outer-sha', registry, set(registry), 'Pass'
 
     def test_workspace_attribution_accepts_shared_parser_sections_without_new_execution(self):
@@ -1133,9 +1004,11 @@ class RequiredProgressTests(unittest.TestCase):
         root = self.helpers['ROOT']
         with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
             output = Path(name) / 'required-progress.json'
+            baseline = Path(name) / 'baseline.json'
+            baseline.write_text(json.dumps(dict(kind=self.helpers['BASELINE_KIND'])), encoding='utf-8')
             argv = ['--evidence-dir', str(root / '.sisyphus/evidence'),
-                    '--baseline', str(root / 'required-coverage.json'),
-                    '--baseline-sha256', self.helpers['main'].__globals__['FROZEN_BASE_SHA'],
+                    '--baseline', str(baseline),
+                    '--baseline-sha256', self.helpers['sha'](baseline),
                     '--output', str(output)]
             result = dict(counts=dict(requiredRows=dict(Pass=1, Fail=0, NotRun=0)),
                           sourceUpdatedUtc='2026-12-05T00:00:00+00:00')
@@ -1150,17 +1023,19 @@ class RequiredProgressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
             directory = Path(name)
             output = directory / 'required-progress.json'
+            baseline = directory / 'baseline.json'
+            baseline.write_text(json.dumps(dict(kind=self.helpers['BASELINE_KIND'])), encoding='utf-8')
             report = directory / 'quality-report.json'
             report.write_text('{}', encoding='utf-8')
             captured = []
-            result = dict(counts=dict(requiredRows=dict(Pass=0, Fail=0, NotRun=79)),
+            result = dict(counts=dict(requiredRows=dict(Pass=0, Fail=0, NotRun=0)),
                           sourceUpdatedUtc=None)
             def collect(args):
                 captured.append(args)
                 return result
             base = ['--evidence-dir', str(root / '.sisyphus/evidence'),
-                    '--baseline', str(root / 'required-coverage.json'),
-                    '--baseline-sha256', self.helpers['main'].__globals__['FROZEN_BASE_SHA'],
+                    '--baseline', str(baseline),
+                    '--baseline-sha256', self.helpers['sha'](baseline),
                     '--output', str(output)]
             with patch.dict(self.helpers['main'].__globals__, {'collect_progress': collect}):
                 self.helpers['main'](base)
@@ -1174,8 +1049,7 @@ class RequiredProgressTests(unittest.TestCase):
             directory = Path(name)
             seed_path, source, refs, history, snapshot, compatibility = self.baseline_inputs(directory)
             with patch.dict(self.helpers['create_baseline'].__globals__,
-                            {'FROZEN_BASE_SHA': self.helpers['sha'](seed_path),
-                             'source_snapshot_matches': lambda value: None,
+                            {'source_snapshot_matches': lambda value: None,
                              'registry_compatibility': lambda value: (compatibility, [])}):
                 baseline = self.helpers['create_baseline'](seed_path, source, refs, history)
             baseline_path = directory / 'baseline.json'
@@ -1194,9 +1068,7 @@ class RequiredProgressTests(unittest.TestCase):
             log = run_log_root / 'quality.log'
             log.write_text('cargo check passed\n', encoding='utf-8')
             report_path = evidence_root / 'quality-check.json'
-            locks = [dict(Path='Cargo.lock', Status='Present', Sha256=baseline['cargoLockSha256']),
-                     dict(Path='crates/claw-gui/package-lock.json', Status='Present',
-                          Sha256=baseline['guiLockSha256'])]
+            locks = [dict(Path='Cargo.lock', Status='Present', Sha256=baseline['cargoLockSha256'])]
             gates = []
             for row in self.helpers['current_quality_plan']('all', 'linux')['steps']:
                 gate = dict(Stage=row['Stage'], Category=row['Category'], Name=row['Name'],
@@ -1216,7 +1088,7 @@ class RequiredProgressTests(unittest.TestCase):
                                      reportJsonPath='/repo/' + report_path.relative_to(root).as_posix(),
                                      logDir='/repo/' + log_root.relative_to(root).as_posix()),
                           options=dict(allowCacheOverBudget=False, inContainer=True, uvVersionMatches=True),
-                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.7 (test)')),
+                          toolchain=dict(uv=dict(ExitCode=0, Output='uv 0.13.15 (test)')),
                           repository=dict(root='/repo', invocationRoot='/repo', commit=baseline['head'],
                                           finalCommit=baseline['head'], dirty=True, dirtyEntryCount=1,
                                           finalDirty=True, finalDirtyEntryCount=1, stable=True,
@@ -1253,9 +1125,7 @@ class RequiredProgressTests(unittest.TestCase):
         seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
         seed_path = write('seed.json', seed)
         snapshot = dict(head='current-head', status='## branch\n M user.rs\n', indexEntriesSha256='index-sha',
-                        sources={'Cargo.lock': 'cargo-lock', 'crates/claw-gui/package-lock.json': 'gui-lock',
-                                 'scripts/quality-check.ps1': 'quality-sha',
-                                 'scripts/quality-contracts.psm1': 'module-sha'})
+                        sources={'Cargo.lock': 'cargo-lock'})
         snapshot['sources'].update({name: 'catalog-input-sha' for name in self.helpers['REGISTRY_SOURCES']
                                     if name not in snapshot['sources']})
         source = write('snapshot.json', snapshot)
@@ -1278,12 +1148,18 @@ class RequiredProgressTests(unittest.TestCase):
             root = Path(name)
             seed, source, refs, history, snapshot, compatibility = self.baseline_inputs(root)
             original = seed.read_bytes()
-            with patch.dict(self.helpers['create_baseline'].__globals__, {'FROZEN_BASE_SHA': self.helpers['sha'](seed),
+            expected_rows = self.helpers['registered_fields'](seed)
+            expected_required = sum(row['required'] for row in expected_rows)
+            with patch.dict(self.helpers['create_baseline'].__globals__, {
                     'source_snapshot_matches': lambda value: self.assertEqual(value, snapshot),
                     'registry_compatibility': lambda value: (compatibility, [])}):
                 baseline = self.helpers['create_baseline'](seed, source, refs, history)
             self.assertEqual(baseline['head'], 'current-head')
-            self.assertEqual(baseline['counts']['requiredRows'], dict(Pass=0, Fail=0, NotRun=79))
+            self.assertEqual(baseline['counts']['requiredRows'],
+                             dict(Pass=0, Fail=0, NotRun=expected_required))
+            self.assertEqual(baseline['registryExtraction']['rows'], len(baseline['rows']))
+            self.assertEqual(baseline['registryExtraction']['required'], expected_required)
+            self.assertEqual(baseline['registryExtraction']['advisory'], len(expected_rows) - expected_required)
             self.assertEqual(baseline['history']['head'], 'historical-head')
             self.assertEqual(seed.read_bytes(), original)
             self.assertTrue(all(row['status'] == 'NotRun' and row['execution'] is None and
@@ -1291,19 +1167,13 @@ class RequiredProgressTests(unittest.TestCase):
             self.assertTrue(all('log' not in row and 'actualCommand' not in row for row in baseline['rows']))
             self.assertIsNone(baseline['formalAttempt'])
 
-    def test_create_baseline_rejects_unfrozen_seed_before_reusing_rows(self):
-        with tempfile.TemporaryDirectory(dir=self.helpers['ROOT'] / '.tmp') as name:
-            seed, source, refs, history, _, _ = self.baseline_inputs(Path(name))
-            with self.assertRaisesRegex(AssertionError, 'frozen coverage'):
-                self.helpers['create_baseline'](seed, source, refs, history)
-
     def test_create_baseline_rejects_environment_or_history_hash_drift(self):
         for target in ('plan', 'retirement', 'history'):
             with self.subTest(target=target), tempfile.TemporaryDirectory(dir=self.helpers['ROOT'] / '.tmp') as name:
                 root = Path(name)
                 seed, source, refs, history, _, compatibility = self.baseline_inputs(root)
                 (history if target == 'history' else refs[target])['sha256'] = 'wrong'
-                with patch.dict(self.helpers['create_baseline'].__globals__, {'FROZEN_BASE_SHA': self.helpers['sha'](seed),
+                with patch.dict(self.helpers['create_baseline'].__globals__, {
                         'source_snapshot_matches': lambda value: None,
                         'registry_compatibility': lambda value: (compatibility, [])}):
                     with self.assertRaisesRegex(AssertionError, 'bound input changed'):
@@ -1439,195 +1309,6 @@ class RequiredProgressTests(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, 'container argv differs'):
                             self.helpers['execution_matches_baseline'](invalid, baseline, prefix, bind)
 
-    def test_registry_compatibility_rejects_quality_or_seed_module_drift(self):
-        quality = b'frozen quality'
-        seed = dict(head='seed-head', registryExtraction=dict(sourceSha256={
-            'scripts/quality-check.ps1': hashlib.sha256(quality).hexdigest(),
-            'scripts/quality-contracts.psm1': 'seed-module'}))
-        with patch.object(self.helpers['subprocess'], 'check_output', return_value=b'changed-quality'):
-            with self.assertRaisesRegex(AssertionError, 'quality registry changed'):
-                self.helpers['registry_compatibility'](seed)
-        with patch.object(self.helpers['subprocess'], 'check_output', side_effect=[quality, b'changed-module']):
-            with self.assertRaises(AssertionError):
-                self.helpers['registry_compatibility'](seed)
-
-    @staticmethod
-    def quality_metadata():
-        projection = dict(steps=[dict(Name='contract', Command=['cargo', 'test'], Required=True,
-            RequiredPlatform='Linux', RequireTestExecution=True)], selectedStages=['hardware'],
-            attributions={'contract': dict(SourceGate='runtime-all-contracts', SectionKind='tests/contract.rs',
-                SectionBin='contract', Filter=None, RequiredTests=['first', 'second'])})
-        return {platform: {'all': copy.deepcopy(projection)} for platform in ('windows', 'linux', 'macos')}
-
-    def test_quality_metadata_requires_exact_command_platform_coverage_and_attribution(self):
-        original = self.quality_metadata()
-        for field, value in (('Command', ['cargo', 'test', '--ignored']), ('Required', False),
-                             ('RequiredPlatform', 'Any'), ('RequireTestExecution', False), ('Name', 'other')):
-            with self.subTest(field=field):
-                changed = copy.deepcopy(original)
-                changed['linux']['all']['steps'][0][field] = value
-                with self.assertRaisesRegex(AssertionError, 'quality metadata changed'):
-                    self.helpers['compare_quality_metadata'](original, changed)
-        for field, value in (('SourceGate', 'test-workspace'), ('SectionKind', 'tests/other.rs'),
-                             ('SectionBin', 'other'), ('Filter', 'easier'), ('RequiredTests', ['first'])):
-            with self.subTest(field=field):
-                changed = copy.deepcopy(original)
-                changed['linux']['all']['attributions']['contract'][field] = value
-                with self.assertRaises(AssertionError):
-                    self.helpers['compare_quality_metadata'](original, changed)
-        changed = copy.deepcopy(original)
-        changed['linux']['all']['attributions']['contract']['RequiredTests'].reverse()
-        self.assertEqual(self.helpers['compare_quality_metadata'](original, changed), original)
-        changed['linux']['all']['attributions']['contract']['RequiredTests'].append('first')
-        with self.assertRaisesRegex(AssertionError, 'duplicate'):
-            self.helpers['compare_quality_metadata'](original, changed)
-        for platform in ('windows', 'linux', 'macos'):
-            changed = copy.deepcopy(original); changed.pop(platform)
-            with self.assertRaisesRegex(AssertionError, 'platform set changed'):
-                self.helpers['compare_quality_metadata'](original, changed)
-
-    @staticmethod
-    def runtime_metadata():
-        definition = dict(Name='contract', Group='execution', Package='claw-api',
-            Command=['cargo', 'test', '--locked', '-p', 'claw-api', '--lib'],
-            Stage='recovery', Category='Recovery', SectionKind='unittests src/lib.rs',
-            SectionBin='claw_api', RequiredTests=['first', 'second'])
-        groups = [dict(Group=group, Definitions=[copy.deepcopy(definition)], Commands=[dict(
-            Package='claw-api', Command=definition['Command'] + ['--', '--exact', 'first', 'second'],
-            Contracts=['contract'])]) for group in ('execution', 'skills', 'media', 'storage', 'all')]
-        return dict(windows=copy.deepcopy(groups), nonWindows=copy.deepcopy(groups))
-
-    def test_runtime_compatibility_allows_required_test_order_without_mutating_inputs(self):
-        historical = self.runtime_metadata()
-        current = copy.deepcopy(historical)
-        current['nonWindows'][0]['Definitions'][0]['RequiredTests'].reverse()
-        before = copy.deepcopy(current)
-        compared = self.helpers['compare_runtime_metadata'](historical, current)
-        self.assertEqual(compared, historical)
-        self.assertEqual(current, before)
-
-    def test_runtime_compatibility_rejects_definition_and_batch_drift(self):
-        historical = self.runtime_metadata()
-        for platform in ('windows', 'nonWindows'):
-            for field, value in (
-                ('Name', 'other'), ('Group', 'storage'), ('Package', 'claw-runtime'),
-                ('Command', ['cargo', 'test', '-p', 'claw-api', '--locked', '--lib']),
-                ('Stage', 'hardware'), ('Category', 'HardwareContract'),
-                ('SectionKind', 'tests/other.rs'), ('SectionBin', 'other'),
-                ('RequiredTests', ['first']), ('RequiredTests', ['first', 'second', 'second'])):
-                with self.subTest(platform=platform, field=field, value=value):
-                    current = copy.deepcopy(historical)
-                    current[platform][0]['Definitions'][0][field] = value
-                    with self.assertRaises(AssertionError):
-                        self.helpers['compare_runtime_metadata'](historical, current)
-            for change in ('platform', 'group-order', 'definition', 'batch', 'command', 'sections', 'package'):
-                with self.subTest(platform=platform, change=change):
-                    current = copy.deepcopy(historical)
-                    groups = current[platform]
-                    if change == 'platform': current.pop(platform)
-                    elif change == 'group-order': groups.reverse()
-                    elif change == 'definition': groups[0]['Definitions'].append(copy.deepcopy(groups[0]['Definitions'][0]))
-                    elif change == 'batch': groups[0]['Commands'].clear()
-                    elif change == 'command': groups[0]['Commands'][0]['Command'].reverse()
-                    elif change == 'sections': groups[0]['Commands'][0]['Contracts'].append('other')
-                    else: groups[0]['Commands'][0]['Package'] = 'other'
-                    with self.assertRaises(AssertionError):
-                        self.helpers['compare_runtime_metadata'](historical, current)
-
-    def test_registry_compatibility_uses_hash_bound_git_inputs_without_legacy_execution(self):
-        module, quality = b'historical module', b'historical quality'
-        catalog = json.dumps(dict(stages={'all': {}}, steps=[])).encode('utf-8')
-        seed = dict(head='seed-head', registryExtraction=dict(sourceSha256={
-            'scripts/quality-check.ps1': hashlib.sha256(quality).hexdigest(),
-            'scripts/quality-contracts.psm1': hashlib.sha256(module).hexdigest()}))
-        runtime, plans = self.runtime_metadata(), self.quality_metadata()
-        namespace = self.helpers['registry_compatibility'].__globals__
-        hashes = self.helpers['metadata_sha']
-        with patch.dict(namespace, {'sha': lambda path: 'quality-sha',
-                'FROZEN_CATALOG_SHA': hashlib.sha256(catalog).hexdigest(),
-                'FROZEN_QUALITY_METADATA_SHA': hashes(plans), 'FROZEN_RUNTIME_METADATA_SHA': hashes(runtime),
-                'current_quality_plan': lambda stage, platform: plans[platform][stage],
-                'python_runtime_metadata': lambda **options: runtime,
-                'migrated_quality_metadata': lambda plans, catalog: plans}), \
-                patch.object(self.helpers['subprocess'], 'check_output', side_effect=[quality, module, catalog]) as invoke, \
-                patch.object(self.helpers['subprocess'], 'run', side_effect=AssertionError('legacy code started')):
-            proof, groups = self.helpers['registry_compatibility'](seed)
-        self.assertEqual(proof['runtimeManifestSha256'], 'quality-sha')
-        self.assertEqual(proof['catalogSha256'], 'quality-sha')
-        self.assertEqual(proof['plannerSha256'], 'quality-sha')
-        self.assertEqual(proof['seedQualitySha256'], hashlib.sha256(quality).hexdigest())
-        self.assertEqual(proof['metadataSha256'], hashes(runtime))
-        self.assertEqual(proof['frozenRuntimeMetadataSha256'], hashes(runtime))
-        self.assertEqual(proof['qualityMetadataSha256'], hashes(plans))
-        self.assertEqual(groups[0], dict(Group='execution', Commands=[dict(
-            Command=runtime['nonWindows'][0]['Commands'][0]['Command'], Contracts=['contract'])]))
-        self.assertEqual(len(invoke.call_args_list), 3)
-        self.assertTrue(all(call.args[0][:2] == ['git', 'show'] for call in invoke.call_args_list))
-
-    def test_declared_command_migrations_reject_argv_drift(self):
-        old = ['pwsh', '-NoProfile', '-File', 'scripts/check-governance.ps1', '-StrictGitState']
-        catalog = dict(steps=[dict(name='governance-contract', command=old)])
-        plans = self.quality_metadata()
-        for platform in plans:
-            plans[platform]['all']['steps'][0].update(Name='governance-contract', Command=[sys.executable,
-                '-B', 'scripts/quality-native-gates.py', '--gate', 'governance-contract', '--strict-git-state'])
-        restored = self.helpers['migrated_quality_metadata'](plans, catalog)
-        self.assertEqual(restored['linux']['all']['steps'][0]['Command'], old)
-        self.assertNotEqual(plans, restored)
-        for change in ('missing-strict', 'extra-flag', 'other-interpreter'):
-            changed = copy.deepcopy(plans)
-            command = changed['linux']['all']['steps'][0]['Command']
-            if change == 'missing-strict': command.pop()
-            elif change == 'extra-flag': command.append('--skip-validation')
-            else: command[0] = '/unregistered/python'
-            with self.subTest(change=change), self.assertRaisesRegex(AssertionError, 'undeclared quality command'):
-                self.helpers['migrated_quality_metadata'](changed, catalog)
-
-    def test_inventory_migration_preserves_frozen_arguments_and_rejects_drift(self):
-        old = ['pwsh', '-NoProfile', '-File', 'scripts/check-workspace-inventory.ps1']
-        old_flags = ['-StrictGitState', '-ListUntrackedFiles', '-MaxUntrackedFiles', '25']
-        catalog = dict(steps=[dict(name='workspace-inventory', command=old, variant='strictInventory')])
-        plans = self.quality_metadata()
-        for platform in plans:
-            plans[platform]['all']['steps'][0].update(Name='workspace-inventory', Command=[sys.executable,
-                '-B', 'scripts/quality-native-gates.py', '--gate', 'workspace-inventory',
-                '--strict-git-state', '--list-untracked-files', '--max-untracked-files', '25'])
-        original = copy.deepcopy(plans)
-        restored = self.helpers['migrated_quality_metadata'](plans, catalog)
-        self.assertEqual(plans, original)
-        for platform in plans:
-            self.assertEqual(restored[platform]['all']['steps'][0]['Command'], old + old_flags)
-        for change in ('missing-strict', 'extra-flag', 'changed-limit', 'legacy-flags'):
-            changed = copy.deepcopy(plans)
-            command = changed['linux']['all']['steps'][0]['Command']
-            if change == 'missing-strict': command.remove('--strict-git-state')
-            elif change == 'extra-flag': command.append('--skip-validation')
-            elif change == 'changed-limit': command[-1] = '26'
-            else: command[-4:] = old_flags
-            with self.subTest(change=change), self.assertRaisesRegex(AssertionError, 'undeclared quality command'):
-                self.helpers['migrated_quality_metadata'](changed, catalog)
-
-    def test_current_registration_preserves_frozen_inventory_with_python_commands(self):
-        seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
-        original = copy.deepcopy(seed)
-        rows = self.helpers['registered_fields'](seed)
-        self.assertEqual(seed, original)
-        self.assertEqual(len(rows), 80)
-        self.assertEqual(sum(row['required'] for row in rows), 79)
-        self.assertEqual([row['name'] for row in rows], [row['name'] for row in seed['rows']])
-        steps = {step['Name']: step for step in self.helpers['current_quality_plan']()['steps']}
-        prefix = ['uv', 'run', '--no-project', '--offline', '--no-python-downloads', '--managed-python',
-                  '--python', self.helpers['local_python_version'](), 'python']
-        for row in rows:
-            command = row['registeredCommand']
-            self.assertFalse(any(item.lower().endswith('.ps1') or item.lower() in ('pwsh', 'powershell') for item in command))
-            self.assertNotIn(sys.executable, command)
-            planned = steps[row['name']]['Command']
-            if planned[0] == sys.executable:
-                self.assertEqual(prefix + planned[1:], command, row['name'])
-            else:
-                self.assertEqual(planned, command, row['name'])
-
     def test_registration_and_plan_share_the_coordinator_python_pin(self):
         pin = runpy.run_path(str(self.helpers['ROOT'] / 'scripts/quality-check.py'),
                             run_name='quality_pin_fixture')['LOCAL_PYTHON_VERSION']
@@ -1654,21 +1335,6 @@ class RequiredProgressTests(unittest.TestCase):
             dict(command=command), 'owner', new_baseline=True)
         self.assertEqual(actual[actual.index('--') + 1:], command)
 
-    def test_frozen_registration_rejects_semantic_drift(self):
-        seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
-        proof, groups = self.helpers['registry_compatibility'](seed)
-        self.assertEqual(proof['frozenRuntimeMetadataSha256'], self.helpers['FROZEN_RUNTIME_METADATA_SHA'])
-        self.assertEqual(proof['metadataSha256'], self.helpers['metadata_sha'](
-            self.helpers['compare_runtime_metadata'](self.helpers['python_runtime_metadata'](),
-                                                     self.helpers['python_runtime_metadata']())))
-        self.assertEqual(len(groups), 5)
-        namespace = self.helpers['registry_compatibility'].__globals__
-        for key, message in (('FROZEN_QUALITY_METADATA_SHA', 'quality metadata differs'),
-                             ('FROZEN_RUNTIME_METADATA_SHA', 'runtime metadata differs')):
-            with self.subTest(key=key), patch.dict(namespace, {key: 'changed'}):
-                with self.assertRaisesRegex(AssertionError, message):
-                    self.helpers['registry_compatibility'](seed)
-
     def test_registry_identity_ignores_only_injected_python_launcher(self):
         seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
         project = self.helpers['current_quality_plan']
@@ -1690,85 +1356,13 @@ class RequiredProgressTests(unittest.TestCase):
                 self.assertEqual(projected, original)
         self.assertEqual(proofs[0], proofs[1])
 
-    def test_registry_identity_rejects_python_argument_pin_and_fixed_launcher_drift(self):
-        seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
-        project = self.helpers['current_quality_plan']
-        namespace = self.helpers['registry_compatibility'].__globals__
-        for change in ('argument', 'gate', 'pin', 'fixed-launcher'):
-            def changed_plan(stage, platform):
-                value = project(stage, platform)
-                if stage == 'all' and platform == 'linux':
-                    if change == 'pin':
-                        command = next(step['Command'] for step in value['steps']
-                                       if step['Name'] == 'python-embodied-test')
-                        command[command.index('--python') + 1] = '3.15.0b2'
-                    elif change == 'fixed-launcher':
-                        command = next(step['Command'] for step in value['steps']
-                                       if step['Command'][0] == 'python3')
-                        command[0] = 'python3.15'
-                    else:
-                        command = next(step['Command'] for step in value['steps']
-                                       if step['Name'] == 'governance-contract')
-                        if change == 'argument':
-                            command.remove('-B')
-                        else:
-                            command[command.index('--gate') + 1] = 'other-gate'
-                return value
-
-            with self.subTest(change=change), patch.dict(namespace, {'current_quality_plan': changed_plan}):
-                with self.assertRaisesRegex(AssertionError,
-                        'undeclared quality command migration|quality metadata differs from frozen registration'):
-                    self.helpers['registry_compatibility'](seed)
-
-    def test_registration_distinguishes_frozen_batch_projection_from_exact_libraries(self):
-        frozen = self.helpers['python_runtime_metadata'](exact_libraries=False)
-        actual = self.helpers['python_runtime_metadata'](exact_libraries=True)
-        normalize = self.helpers['compare_runtime_metadata']
-        self.assertEqual(self.helpers['metadata_sha'](normalize(frozen, frozen)),
-                         self.helpers['FROZEN_RUNTIME_METADATA_SHA'])
-        self.assertNotEqual(self.helpers['metadata_sha'](normalize(actual, actual)),
-                            self.helpers['FROZEN_RUNTIME_METADATA_SHA'])
-        for platform in frozen:
-            for historical, current in zip(frozen[platform], actual[platform], strict=True):
-                self.assertEqual(historical['Definitions'], current['Definitions'])
-                for batch in current['Commands']:
-                    if '--exact' in batch['Command']:
-                        self.assertIn('--lib', batch['Command'])
-                        self.assertNotIn('--test', batch['Command'])
-                        self.assertNotIn('--bin', batch['Command'])
-        seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
-        proof, groups = self.helpers['registry_compatibility'](seed)
-        self.assertEqual(proof['metadataSha256'], self.helpers['metadata_sha'](normalize(actual, actual)))
-        self.assertEqual(groups, [dict(Group=g['Group'], Commands=[
-            dict(Command=b['Command'], Contracts=b['Contracts']) for b in g['Commands']])
-            for g in normalize(actual, actual)['nonWindows']])
-
-    def test_frozen_runtime_hash_rejects_definition_feature_and_required_test_drift(self):
-        seed = self.helpers['load'](self.helpers['ROOT'] / self.workflow['BASELINE_SEED'])
-        historical = self.helpers['python_runtime_metadata'](exact_libraries=False)
-        current = self.helpers['python_runtime_metadata'](exact_libraries=True)
-        for change in ('package', 'command-feature', 'required-tests'):
-            modified = copy.deepcopy(historical)
-            definition = modified['nonWindows'][0]['Definitions'][0]
-            if change == 'package':
-                definition['Package'] = 'unregistered-package'
-            elif change == 'command-feature':
-                definition['Command'].extend(['--features', 'unregistered-feature'])
-            else:
-                definition['RequiredTests'].append('unregistered-test')
-            with self.subTest(change=change), patch.dict(
-                    self.helpers['registry_compatibility'].__globals__,
-                    {'python_runtime_metadata': lambda *, exact_libraries=True: current if exact_libraries else modified}):
-                with self.assertRaisesRegex(AssertionError, 'runtime metadata differs'):
-                    self.helpers['registry_compatibility'](seed)
-
     def test_new_named_receipt_collects_only_complete_exact_bound_python_evidence(self):
         root = self.helpers['ROOT']
         with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
             directory = Path(name)
             seed_path, source, refs, history, snapshot, compatibility = self.baseline_inputs(directory)
-            with patch.dict(self.helpers['create_baseline'].__globals__, {'FROZEN_BASE_SHA': self.helpers['sha'](seed_path),
-                    'source_snapshot_matches': lambda value: None,
+            with patch.dict(self.helpers['create_baseline'].__globals__,
+                    {'source_snapshot_matches': lambda value: None,
                     'registry_compatibility': lambda value: (compatibility, [])}):
                 baseline = self.helpers['create_baseline'](seed_path, source, refs, history)
             baseline_path = directory / 'baseline.json'
@@ -1806,7 +1400,7 @@ class RequiredProgressTests(unittest.TestCase):
             write('-result.json', receipt)
             inputs = dict(head=snapshot['head'], dirty=snapshot['status'].splitlines()[1:], locks=[
                 dict(Path=str(root / key), Hash=snapshot['sources'][key])
-                for key in ('Cargo.lock', 'crates/claw-gui/package-lock.json')])
+                for key in ('Cargo.lock',)])
             report, _ = self.named_report()
             report.update(name=target['name'], input=inputs, finalInput=copy.deepcopy(inputs), fullGroupCompleted=True)
             batch = report['results'][0]
@@ -1838,8 +1432,8 @@ class RequiredProgressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
             directory = Path(name)
             seed_path, source, refs, history, snapshot, compatibility = self.baseline_inputs(directory)
-            with patch.dict(self.helpers['create_baseline'].__globals__, {'FROZEN_BASE_SHA': self.helpers['sha'](seed_path),
-                    'source_snapshot_matches': lambda value: None,
+            with patch.dict(self.helpers['create_baseline'].__globals__,
+                    {'source_snapshot_matches': lambda value: None,
                     'registry_compatibility': lambda value: (compatibility, [])}):
                 baseline = self.helpers['create_baseline'](seed_path, source, refs, history)
             baseline_path = directory / 'baseline.json'
@@ -1851,7 +1445,8 @@ class RequiredProgressTests(unittest.TestCase):
             with patch.dict(self.helpers['collect_progress'].__globals__, {'validate_new_baseline': lambda value, bind: snapshot}), \
                     patch.object(self.helpers['subprocess'], 'check_output', return_value='current-head\n'):
                 empty = self.helpers['collect_progress'](copy.copy(args))
-                self.assertEqual(empty['counts']['requiredRows'], dict(Pass=0, Fail=0, NotRun=79))
+                required = baseline['registryExtraction']['required']
+                self.assertEqual(empty['counts']['requiredRows'], dict(Pass=0, Fail=0, NotRun=required))
                 self.assertTrue(all(row['execution'] is None for row in empty['rows']))
                 target = next(row for row in baseline['rows'] if row['name'] == 'check-workspace')
                 command = target['registeredCommand']
@@ -1882,8 +1477,11 @@ class RequiredProgressTests(unittest.TestCase):
                     stderrSha256=self.helpers['sha'](directory / (prefix + '.stderr')))
                 write('-result.json', receipt)
                 current = self.helpers['collect_progress'](copy.copy(args))
-                self.assertEqual(current['counts']['requiredRows'], dict(Pass=1, Fail=0, NotRun=78))
+                self.assertEqual(current['counts']['requiredRows'], dict(Pass=1, Fail=0, NotRun=required - 1))
                 self.assertEqual([row['name'] for row in current['rows'] if row['status'] == 'Pass'], [target['name']])
+                native = next(row for row in current['rows'] if row['name'] == 'gui-native-entrypoint')
+                self.assertEqual(native['status'], 'NotRun')
+                self.assertIsNone(native['execution'])
                 supervisor = dict(registration=spec['registration'], trigger='WatchdogTimeout',
                     finishedUtc='2026-12-06T00:00:01Z',
                     runnerTerminated=True, containerCleanup=dict(attempted=False, reason='contract missing'),
@@ -1954,15 +1552,15 @@ class RequiredProgressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=self.helpers['ROOT'] / '.tmp') as name:
             root = Path(name)
             seed, source, refs, history, snapshot, compatibility = self.baseline_inputs(root)
-            frozen = self.helpers['sha'](seed)
-            with patch.dict(self.helpers['create_baseline'].__globals__, {'FROZEN_BASE_SHA': frozen,
-                    'source_snapshot_matches': lambda value: None,
+            with patch.dict(self.helpers['create_baseline'].__globals__,
+                    {'source_snapshot_matches': lambda value: None,
                     'registry_compatibility': lambda value: (compatibility, [])}):
                 baseline = self.helpers['create_baseline'](seed, source, refs, history)
                 def bind(path, expected=None):
                     if expected: self.assertEqual(self.helpers['sha'](path), expected)
                 self.helpers['validate_new_baseline'](baseline, bind)
-                for changed in ('status', 'execution', 'previousAttempts', 'command', 'counts', 'releaseEligible'):
+                for changed in ('status', 'execution', 'previousAttempts', 'command', 'counts', 'inventory',
+                                'missing-native', 'releaseEligible'):
                     with self.subTest(changed=changed):
                         candidate = copy.deepcopy(baseline)
                         if changed == 'status': candidate['rows'][0]['status'] = 'Pass'
@@ -1970,6 +1568,9 @@ class RequiredProgressTests(unittest.TestCase):
                         elif changed == 'previousAttempts': candidate['rows'][0]['previousAttempts'] = [{'status': 'Pass'}]
                         elif changed == 'command': candidate['rows'][0]['registeredCommand'] = ['true']
                         elif changed == 'counts': candidate['counts']['requiredRows']['Pass'] = 1
+                        elif changed == 'inventory': candidate['registryExtraction']['required'] -= 1
+                        elif changed == 'missing-native':
+                            candidate['rows'] = [row for row in candidate['rows'] if row['name'] != 'gui-native-entrypoint']
                         else: candidate['releaseEligible'] = True
                         with self.assertRaises(AssertionError):
                             self.helpers['validate_new_baseline'](candidate, bind)

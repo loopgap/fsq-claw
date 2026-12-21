@@ -29,7 +29,8 @@
 
 - policy 依赖工具正确声明风险、capability 与 `ToolSemantics`。自定义工具的声明属于安全关键代码。
 - 人工批准表示允许执行指定动作，不保证动作本身安全或可逆。
-- CLI 的直接 `tool test` 经过内核策略与审计，但它不是 Agent 对话 checkpoint 流程。
+- CLI `tool test` 通过 RuntimeFacade 既有 admitted 单工具链准入：产生持久化 run 身份与快照，只读探针直接准入，副作用工具等待显式确认（未 resume 不执行），被拒工具 fail-closed。
+- CLI `memory clear` 经既有 `facade.clear_memory()` 投影表面；`memory store` 是运维旁路，默认不可达，仅显式 `--allow-maintenance-write` 放行，不经 facade 准入/审计。
 
 ## 持久工具执行与不确定副作用
 
@@ -93,19 +94,21 @@ ACK 位于实际交付之后：CLI 在写出并 flush stdout 后 ACK；TUI 在�
 - Windows 使用 Job Object 设置进程/作业内存限制和 `KILL_ON_JOB_CLOSE`；
 - Unix 创建独立进程组，并设置 `RLIMIT_AS` 与 `RLIMIT_CPU`。
 
+未编入 `claw-sandbox` 的 shell 路径（例如 `win-dev`）仍有 30s 墙钟超时与超时后的进程树终止（Unix 独立进程组 SIGKILL；Windows `taskkill /T /F`，并以直接 kill 子进程兜底），但不提供内存/CPU 限制、环境清理或沙箱隔离；该路径只用于开发/受信环境。
+
 ### 明确不提供
 
 - 文件系统隔离（无 AppContainer、chroot、mount namespace）；
 - 网络隔离或 egress firewall；
 - syscall 过滤、seccomp 或 capability dropping；
 - Windows 完整低权限 token/ACL 隔离；
-- WASM fuel 执行。`fuel_limit` 字段当前不构成执行保证，`SandboxConfig.memory_limit` 也不能替代实际使用的 OS resource limit。
+- WASM fuel 执行；内存上限由实际执行的 OS resource limit（Unix `RLIMIT_AS` / Windows Job Object）承担。
 
 因此，子进程能访问 Claw 账户可访问的文件与网络。不要用它运行面向敌手的任意代码；高风险部署需在外层使用容器、VM、Windows Sandbox/AppContainer 或受限服务账户。
 
 ### Hosted native plugin boundary
 
-当前插件 manifest 主要提供元数据形状和资源限制字段；`AgentToolProfile::resolve` 会做版本、ABI、哈希、资源字段和工具名等元数据校验，但不会加载插件或把 manifest descriptor/资源限制自动绑定到激活实例，因此现有检查不能证明来源、语义完整 descriptor、ABI 或 manifest 限制已绑定到实际激活。源码提供的 `HostedPluginTool` 只有在宿主显式提供 `HostedPluginClient` 并注册 proxy 时才会通过版本化 JSON envelope 调用外部 host；生产运行时没有可用的宿主客户端时，`UnavailableHostedPluginClient` 会明确返回 `NotFound`（测试 mock 不代表生产 host）。调用要求非空 plugin/tool/trace/action/capability-token；构造时仅检查 timeout、输出字节和并发字段为正，调用时强制 timeout 与输出字节上限，`max_concurrency` 目前不构成 proxy 自身的并发闸门。capability token 目前不是一次性或 action-bound token。协议不匹配、超时或输出超限 fail closed。代理本身不加载 DLL，也不持有 protected core；若被宿主接入执行链，副作用仍必须回到宿主 `ExecutionKernel`、`PolicyGate`、checkpoint 和 audit。
+当前插件 manifest 主要提供元数据形状和资源限制字段；`AgentToolProfile::resolve` 会做版本、ABI、哈希、资源字段和工具名等元数据校验，但不会加载插件或把 manifest descriptor/资源限制自动绑定到激活实例，因此现有检查不能证明来源、语义完整 descriptor、ABI 或 manifest 限制已绑定到实际激活。源码提供的 `HostedPluginTool`（非默认 `claw-tools/hosted-plugin` feature）只有在宿主显式提供 `HostedPluginClient` 并注册 proxy 时才会通过版本化 JSON envelope 调用外部 host；生产运行时没有可用的宿主客户端时，`UnavailableHostedPluginClient` 会明确返回 `NotFound`（测试 mock 不代表生产 host）。调用要求非空 plugin/tool/trace/action/capability-token；构造时仅检查 timeout、输出字节和并发字段为正，调用时强制 timeout 与输出字节上限，`max_concurrency` 目前不构成 proxy 自身的并发闸门。capability token 目前不是一次性或 action-bound token。协议不匹配、超时或输出超限 fail closed。代理本身不加载 DLL，也不持有 protected core；若被宿主接入执行链，副作用仍必须回到宿主 `ExecutionKernel`、`PolicyGate`、checkpoint 和 audit。
 
 当前仓库尚未交付用于该插件边界的 Windows `claw-plugin-host` 进程、AppContainer/restricted-token、Job Object 或私有 ACL named pipe，因此不能把 Hosted proxy 描述为完成的 OS 隔离。生产部署不能把当前 manifest/envelope 检查当作原生插件隔离；InProcess 仍是带 `SecurityDegraded` 标记的兼容模式，并受现有治理与元数据校验约束。
 
@@ -125,6 +128,7 @@ Shell/Bash 工具在注册、capability、policy、允许/阻止命令列表和�
 - 解析 DNS 后检查所有返回地址，并把请求固定到已检查的公共地址；
 - 禁用客户端自动重定向，对每一跳重新验证，最多 10 跳；
 - 限制连接/请求时间和响应体大小；
+- 非 2xx 响应只保留状态码与有限前缀的长度/SHA-256 摘要，不把响应体拼入错误、日志或审计；
 - policy 可进一步限制域名和 HTTP method。
 
 ### 限制
@@ -136,18 +140,19 @@ Shell/Bash 工具在注册、capability、policy、允许/阻止命令列表和�
 
 ## 凭据
 
-启用 `config-keyring` 时，`CredentialStore` 使用 keyring crate 的平台原生后端：Windows Credential Manager、Linux Secret Service 和 Apple Keychain。凭据读取、写入或删除失败会返回错误，不会静默伪造成功；配置类型的 `Debug` 输出会遮蔽 API key。
+启用 `config-keyring` 时，`CredentialStore` 使用 keyring crate 的平台原生后端：Windows Credential Manager、Linux Secret Service 和 Apple Keychain。运行时凭据按 **环境变量 > OS 凭据库（keyring）> 配置文件** 解析，高优先级命中即覆盖配置既有 key；两者皆无则保留配置值。keyring 读取失败或不可用时回退到配置凭据继续启动，不阻塞进程。写入、删除失败仍返回错误，不会静默伪造成功；配置类型的 `Debug` 输出会遮蔽 API key，日志只记 provider 名不记秘密。
 
 ### 限制
 
 - 未启用 keyring 的构建不能安全存取 keyring；嵌入式 profile 默认禁用该 feature。
+- provider 凭据解析已接入 `CredentialStore`（env > keyring > 配置文件，高覆盖低）；env/keyring 解析得到的密钥是运行时瞬态，不写回持久化配置层。桌面 profile 才编入 `config-keyring`，headless/嵌入式构建不编译 keyring。
 - TOML 仍能反序列化兼容用 `api_key`，保存含有该字段的配置会写出明文。迁移到 keyring 后应保存已清除 key 的配置。
 - 配置 preimage 可能保留迁移前的旧密钥；需要检查并使用受控方式处理这些副本。
 - 系统 keyring 的保护强度取决于登录会话、OS 策略和本机账户安全。
 
 ## 自主迭代与高风险变更审批
 
-Claw 将自动生成与自动生效严格分开。任何 prompt、model、permission、plugin、source 或 workspace rule 变更都必须先记录为 metadata-only governance proposal，并经过人工 reviewer 明确批准；未审批、已拒绝或指纹不匹配的候选一律 fail-closed。审批写入 `governance-review:<proposal_id>` audit reference，实际应用的持久回执写入 `governance-apply:<proposal_id>`。Tauri 已注册模型和工具 profile 应用命令，GUI 均接通显式应用及持久回读。模型候选限制为 1–256 UTF-8 字节；GUI 不自动批准、不从命令成功直接推断生效，必须核对配置、provider 快照与 Applied。丢回复仍回读真实投影并报告原错误，重试保留原提案；迟到旧 generation 不覆盖较新状态。原生 Tauri 的端到端验收仍独立进行。
+Claw 将自动生成与自动生效严格分开。任何 prompt、model、permission、plugin、source 或 workspace rule 变更都必须先记录为 metadata-only governance proposal，并经过人工 reviewer 明确批准；未审批、已拒绝或指纹不匹配的候选一律 fail-closed。审批写入 `governance-review:<proposal_id>` audit reference，实际应用的持久回执写入 `governance-apply:<proposal_id>`。GUI 已注册模型和工具 profile 应用命令，均接通显式应用及持久回读。模型候选限制为 1–256 UTF-8 字节；GUI 不自动批准、不从命令成功直接推断生效，必须核对配置、provider 快照与 Applied。丢回复仍回读真实投影并报告原错误，重试保留原提案；迟到旧 generation 不覆盖较新状态。原生 GUI 的端到端验收仍独立进行。
 
 治理 ledger 不保存原始提示词、模型回答、源码内容或密钥，只保存目标、摘要和候选前后 fingerprint。工具 profile 与 Applied 在同一 SQLite 事务提交，只影响新 Agent lease。模型提案绑定完整配置前后像，经 `RuntimeController` 原子保存并激活后另行写 Applied；回执失败不证明配置未改变。原提案重试仅在当前完整后像匹配时补回执，不再次激活；其他配置变化及模型名旧指纹明确拒绝，不能绕过重新审查。插件不能替换 builtin 或取得 PolicyGate、GraphRunner、Checkpoint、Audit、Recovery、Event Ledger、ConfigStore 等 protected core。ECC 的学习候选审批不等同于治理审批，也不会自动发布技能或修改权限。
 
@@ -191,7 +196,7 @@ Claw 将自动生成与自动生效严格分开。任何 prompt、model、permis
 
 ## 分发与供应链边界
 
-完整本地质量证据保存在 `.sisyphus/evidence/` 。本文件不固定日期、得分或门禁计数：当前证据是该目录中 `runStartedUtc` 最新的 `quality-check-*.json`，其 `status`、`score`、`applicableGates`、commit、锁文件 hash 与 `repository.cleanStateStable` 只能从报告自身读取，解析规则见 [`docs/STATUS.md`](docs/STATUS.md)。历史 `VERIFIED` 报告只对它自身绑定的那个提交有效。本地 attestation 的 `releaseEligible=false` 只证明源码与本地门禁输入一致，不证明外部发布。治理阶段的 `scripts/quality-native-gates.py --gate release-metadata` 还 fail-closed 校验根目录 MIT `LICENSE`、Rust workspace 与 GUI 清单的版本/repository 元数据、NSIS 打包契约、release-candidate workflow 和 SBOM 工具版本固定。`scripts/generate-release-compliance.py` 提供离线本地 SBOM/第三方许可证材料生成入口，但不安装工具或联网，且要求 cargo-cyclonedx 0.5.9、cyclonedx-npm 6.0.0、cargo-about 0.9.1 已预装或缓存；当前候选尚未执行 generator。`.github/workflows/release-candidate.yml` 是手动触发的未发布候选流程，必须绑定同提交 CI `quality_run_id`，并在实际运行时构建 unsigned Windows x64 NSIS、执行安装/启动/终止/卸载 smoke；当前真实 CI、该 workflow、NSIS smoke、WebView2 原生运行时验证、签名、SBOM/许可证 generator 和 HIL 均未执行。上述检查与生成入口不等于外部发布，外部发布仍需要维护者明确版权主体、渠道、目标平台、密钥策略和匹配的 artifact/HIL 证据。
+完整本地质量证据保存在 `.sisyphus/evidence/` 。本文件不固定日期、得分或门禁计数：当前证据是该目录中 `runStartedUtc` 最新的 `quality-check-*.json`，其 `status`、`score`、`applicableGates`、commit、锁文件 hash 与 `repository.cleanStateStable` 只能从报告自身读取，解析规则见 [`docs/STATUS.md`](docs/STATUS.md)。历史 `VERIFIED` 报告只对它自身绑定的那个提交有效。本地 attestation 的 `releaseEligible=false` 只证明源码与本地门禁输入一致，不证明外部发布。治理阶段的 `scripts/quality-native-gates.py --gate release-metadata` 还 fail-closed 校验根目录 MIT `LICENSE`、Rust workspace 版本/license/repository 元数据、`about.toml`、release-candidate workflow 和 SBOM 工具版本固定（旧 GUI npm 清单校验已退役）。`scripts/generate-release-compliance.py` 提供离线本地 SBOM/第三方许可证材料生成入口，但不安装工具或联网，且要求 cargo-cyclonedx 0.5.9、cargo-about 0.9.1 已预装或缓存；当前候选尚未执行 generator。`.github/workflows/release-candidate.yml` 是手动触发的未发布候选流程，必须绑定同提交 CI `quality_run_id`，并在实际运行时校验质量与 CLI 二进制证据、组装未发布 CLI 包/SBOM/许可证材料与严格 manifest，不绑定安装包产物；当前真实 CI、该 workflow、二进制安装/启动/卸载 smoke、签名、SBOM/许可证 generator 和 HIL 均未执行。上述检查与生成入口不等于外部发布，外部发布仍需要维护者明确版权主体、渠道、目标平台、密钥策略和匹配的 artifact/HIL 证据。
 
 ## 仓库体积守卫与证据安全
 
@@ -201,11 +206,9 @@ Claw 将自动生成与自动生效严格分开。任何 prompt、model、permis
 |---|---|---:|
 | `target` | Rust 构建产物 | 7,168 MiB（7 GiB） |
 | `.tmp` | 测试、质量门禁和其他临时输出 | 1,024 MiB（1 GiB） |
-| `crates/claw-gui/node_modules` | GUI 锁定安装依赖 | 512 MiB |
-| `crates/claw-gui/dist` | GUI 构建输出 | 64 MiB |
 | `.sisyphus/evidence` | 质量与协作证据（只计量、不自动清理） | 64 MiB |
 
-五个 scope 共享 8,192 MiB（8 GiB）managed total 硬上限；单项预算之和可以高于合计上限。logs、memory、output、audit、checkpoint、backup、recovery/quarantine 等运行时受保护状态被排除，不能借体积守卫执行清理。
+三个 scope 共享 8,192 MiB（8 GiB）managed total 硬上限；单项预算之和可以高于合计上限。logs、memory、output、audit、checkpoint、backup、recovery/quarantine 等运行时受保护状态被排除，不能借体积守卫执行清理。
 
 安全清单要求 canonical root 存在且自身及父路径不是 reparse point；每个 scope 必须解析在 root 内；递归扫描跳过 reparse point 并拒绝越界、非目录或扫描错误；缺失 scope 按零计量；根目录临时文件模式和未忽略的额外 `target*` 目录会使检查失败；`.sisyphus/evidence` 永不由该 guard 自动删除。预算是静态守卫，不是当前占用或发布证据；清理前仍须确认没有消费者并针对精确路径执行可恢复操作。
 

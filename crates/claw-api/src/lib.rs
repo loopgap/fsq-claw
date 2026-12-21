@@ -1,10 +1,10 @@
 //! Claw API - Core traits and types for the Claw Agent runtime
 
 pub mod budget;
-pub mod channel;
 pub mod context;
 pub mod error;
 pub mod execution;
+pub mod extension;
 pub mod governance;
 pub mod host;
 pub mod mcp;
@@ -21,10 +21,10 @@ pub mod tool;
 pub mod types;
 
 pub use budget::*;
-pub use channel::*;
 pub use context::*;
 pub use error::*;
 pub use execution::*;
+pub use extension::*;
 pub use governance::*;
 pub use mcp::*;
 pub use memory::*;

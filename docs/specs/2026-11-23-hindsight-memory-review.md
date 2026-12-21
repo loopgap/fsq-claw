@@ -1,5 +1,7 @@
 # Hindsight 与 Microduck 记忆集成核对（2026-11-23）
 
+> 状态（2026-12-19）：历史核对记录（结论已落地为现有 SQLite/FTS5 + MemoryRouter/ECC 设计；Hindsight 仅为可选外部服务）。当前事实以 [STATUS.md](../STATUS.md) 与 [CLAW_RUNTIME_ARCHITECTURE.md](../CLAW_RUNTIME_ARCHITECTURE.md) 为准。
+
 结论：采用其可追溯证据、有界召回和从已验证事件形成经验的设计思路，继续完善现有 SQLite/FTS5、MemoryRouter 和 ECC。当前不把 Hindsight 完整服务、自动 LLM wrapper 或本地模型加入 Microduck 默认运行时和统一验证镜像。外部 Hindsight 仅作为后续有独立需求及验收的可选知识服务。
 
 本轮六文件读路径候选已定向批准并应用，Linux 419 项、Windows 418 项零失败，两平台三包严格 Clippy通过；应用链和输入/日志摘要见 [当前汇总](../../.sisyphus/evidence/microduck-integrated-20261119/validation/20261123-concurrency-closure/scope-validation.json)。后文的前置 SQLite 探针和早期计数是历史证据；完整事件记忆、中文语义检索、视觉链及发布资格仍未验收。剩余工作按 [整批设计](2026-11-22-microduck-integrated-design.md) 的依赖顺序推进，不另建 Hindsight 实施栈。

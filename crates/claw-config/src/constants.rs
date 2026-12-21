@@ -68,9 +68,6 @@ pub const OPENAI_BASE_URL_NO_VERSION: &str = "https://api.openai.com";
 /// Ollama API 默认地址
 pub const OLLAMA_DEFAULT_URL: &str = "http://localhost:11434";
 
-/// Telegram API URL 模板
-pub const TELEGRAM_API_URL_TEMPLATE: &str = "https://api.telegram.org/bot{}";
-
 /// HTTP Content-Type header name
 pub const HEADER_CONTENT_TYPE: &str = "Content-Type";
 

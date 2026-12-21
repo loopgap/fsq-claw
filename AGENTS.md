@@ -21,8 +21,9 @@
 - 禁止使用 `git reset --hard`、`git checkout --`、无确认的 `git clean`、广泛递归删除或覆盖用户改动。
 - 删除、移动、取消跟踪前必须确认精确路径、生成来源、恢复方式和是否仍被构建/CI/文档引用。
 - 临时输出放在 `.tmp/`；质量证据放在 `.sisyphus/evidence/`；不得在根目录散落报告、日志、覆盖率或构建产物。
+- 缺失的必需本机开发/验证工具可维护在被 `.gitignore` 排除的 `.local-tools/`；目录内不得有链接或特殊文件，全部普通文件合计不得超过 200,000,000 字节，版本、来源、相对路径和 SHA-256 必须登记在 `.local-tools/manifest.json`。只安装实际验证入口需要的最小闭包，不复制已有工具，也不把本机工具或机器绝对路径提交到仓库。
 - 功能性源码、测试和配置不能通过 `.gitignore` 隐藏。未跟踪 workspace 源码必须在收口批次中归属并纳入版本控制。
-- `Cargo.lock` 和 `crates/claw-gui/package-lock.json` 是可复现构建输入，修改必须有依赖变更依据。
+- `Cargo.lock` 是可复现构建输入，修改必须有依赖变更依据。
 - 不自动 commit、push、merge、发布或修改第三方服务；这些动作需要明确授权。
 
 ## 4. 架构不变量
@@ -63,7 +64,15 @@ cargo test --locked --workspace
 python -B scripts/quality-check.py --stage all --strict-git-state
 ```
 
-GUI 修改还必须执行 `npm ci --ignore-scripts`、`npm run typecheck`、`npm run lint`、`npm test -- --run` 和 `npm run build`。
+GUI（`claw-gpui` 原生 GPUI）修改还必须执行：
+
+```text
+cargo test --locked -p claw-gui --no-default-features --features native --bin claw-gpui
+cargo test --locked -p claw-gui --no-default-features --features native --bin claw-gpui -- --ignored --nocapture
+cargo clippy --locked -p claw-gui --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo build --locked --release -p claw-gui --no-default-features --features native --bin claw-gpui
+```
 
 只有完整门禁、干净树、锁文件哈希和证据均匹配时，才能使用 `VERIFIED` 或“已完成”表述。每次交付必须报告：
 

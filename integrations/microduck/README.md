@@ -9,8 +9,8 @@ git apply --check /path/to/robotd-agent.patch
 git apply /path/to/robotd-agent.patch
 cargo test --locked -p robotd --bin robotd agent::tests
 cargo build --locked -p robotd
-python3 /path/to/integrations/microduck/test_fake_socket.py /path/to/target/debug/robotd
-python3 /path/to/integrations/microduck/test_api47_seeded.py /path/to/target/debug/robotd
+python3 /path/to/integrations/microduck/tests/test_fake_socket.py /path/to/target/debug/robotd
+python3 /path/to/integrations/microduck/tests/test_api47_seeded.py /path/to/target/debug/robotd
 ```
 
 联调脚本自行启动 `robotd --fake --no-policy`，在临时目录创建两个 Unix socket 并在结束时关闭进程；不要向脚本传入其他程序。
@@ -44,7 +44,7 @@ python3 -B scripts/build-microduck-robotd.py \
   --target aarch64-unknown-linux-gnu
 ```
 
-另一目标是 `x86_64-unknown-linux-gnu`。脚本复用镜像中的 `fsq-deploy-*` 编译器，只应用本目录的 `robotd-agent.patch`，保留上游原始锁文件和 `release` 配置，通过 `cargo rustc --locked --offline` 构建叶二进制；不应用计时补丁，也不启动 robotd。临时源码路径由固定提交和补丁摘要确定，同一路径已占用时明确拒绝，结束时只清理本次创建的副本。
+另一目标是 `x86_64-unknown-linux-gnu`。脚本复用镜像中的 `fsq-deploy-*` 编译器，只应用 `patches/` 目录的 `robotd-agent.patch`，保留上游原始锁文件和 `release` 配置，通过 `cargo rustc --locked --offline` 构建叶二进制；不应用计时补丁，也不启动 robotd。临时源码路径由固定提交和补丁摘要确定，同一路径已占用时明确拒绝，结束时只清理本次创建的副本。
 
 构建、原锁和 ELF 检查全部通过后才输出 `robotd` 与 `build.json`，后者记录来源、归档、锁、补丁、命令、工具版本和产物身份。检查要求目标架构正确、RUNPATH 为字面量 `$ORIGIN/../lib/claw`、最高 GLIBC 需求不超过 2.31。离线依赖缺失或缓存预算不足仍须单独解决，不能用历史二进制替代本次产物；交叉构建也不证明原生 loader、设备时序或 HIL 通过。
 
@@ -60,9 +60,9 @@ git apply --check /path/to/robotd-timing.patch
 git apply /path/to/robotd-timing.patch
 CARGO_TARGET_DIR=/tmp/robotd-timing-target cargo build --locked -p robotd --bin robotd
 MICRODUCK_TIMING=1 /tmp/robotd-timing-target/debug/robotd --fake --no-policy --socket /tmp/robotd-timing.sock 2>/tmp/robotd-timing.log
-python3 -B /path/to/integrations/microduck/analyze_timing.py /tmp/robotd-timing.log
-python3 -B /path/to/integrations/microduck/test_timing_probe.py
-python3 -B /path/to/integrations/microduck/test_timing_binary.py /tmp/robotd-timing-target/debug/robotd /tmp
+python3 -B /path/to/integrations/microduck/probes/analyze_timing.py /tmp/robotd-timing.log
+python3 -B /path/to/integrations/microduck/tests/test_timing_probe.py
+python3 -B /path/to/integrations/microduck/tests/test_timing_binary.py /tmp/robotd-timing-target/debug/robotd /tmp
 ```
 
 通过正常终止让进程写出诊断数据；写入永久挂起或进程被强杀时，缓冲不一定能导出。`test_timing_binary.py` 只在 FakeIo 中分别注入一次已知主体和尾部延迟，用于校验测量位置，不是性能门槛。后续对照应在相同环境中交错运行同一诊断二进制的探针开关，并报告样本和丢失量；控制循环 45 Hz 健康门槛不变。
@@ -74,7 +74,7 @@ python3 -B /path/to/integrations/microduck/test_timing_binary.py /tmp/robotd-tim
 从仓库根运行，挂载源码只读，容器退出即删除：
 
 ```sh
-docker run --rm --network none -v "$PWD:/repo:ro" fsq-claw-verify:20261207 /opt/fsq-mujoco4/venv/bin/python /repo/integrations/microduck/test_mujoco4.py
+docker run --rm --network none -v "$PWD:/repo:ro" fsq-claw-verify:20261207 /opt/fsq-mujoco4/venv/bin/python /repo/integrations/microduck/tests/test_mujoco4.py
 ```
 
 统一镜像的唯一构建入口为 `docker/verify.Dockerfile`，同时提供 MuJoCo、原生门禁与双架构部署 SDK：

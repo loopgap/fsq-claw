@@ -88,12 +88,8 @@ const DEFAULT_SANDBOX_MEMORY_MB: u32 = 64;
 const DEFAULT_SANDBOX_CPU_SECS: u32 = 30;
 /// 默认输出大小限制（字节）- 1MB
 const DEFAULT_OUTPUT_BYTES: usize = 1024 * 1024;
-/// 默认沙箱内存限制（字节）- 64MB
-const DEFAULT_SANDBOX_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 /// 默认沙箱超时时间（秒）- 5分钟
 const DEFAULT_SANDBOX_TIMEOUT_SECS: u64 = 300;
-/// 默认燃料限制
-const DEFAULT_FUEL_LIMIT: u64 = 1_000_000_000;
 
 /// 资源限制配置，用于控制沙箱执行的资源消耗
 pub struct ResourceLimits {
@@ -116,17 +112,13 @@ impl Default for ResourceLimits {
 }
 
 pub struct SandboxConfig {
-    pub memory_limit: usize,
     pub time_limit: Duration,
-    pub fuel_limit: u64,
 }
 
 impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
-            memory_limit: DEFAULT_SANDBOX_MEMORY_LIMIT,
             time_limit: Duration::from_secs(DEFAULT_SANDBOX_TIMEOUT_SECS),
-            fuel_limit: DEFAULT_FUEL_LIMIT,
         }
     }
 }
@@ -433,75 +425,54 @@ mod tests {
         let config = SandboxConfig::default();
         let sandbox = Sandbox::new(config);
 
-        assert_eq!(sandbox.config().memory_limit, 64 * 1024 * 1024);
         assert_eq!(sandbox.config().time_limit, Duration::from_secs(300));
-        assert_eq!(sandbox.config().fuel_limit, 1_000_000_000);
     }
 
     #[test]
     fn test_sandbox_creation_custom_config() {
         let config = SandboxConfig {
-            memory_limit: 128 * 1024 * 1024,
             time_limit: Duration::from_secs(60),
-            fuel_limit: 500_000_000,
         };
         let sandbox = Sandbox::new(config);
 
-        assert_eq!(sandbox.config().memory_limit, 128 * 1024 * 1024);
         assert_eq!(sandbox.config().time_limit, Duration::from_secs(60));
-        assert_eq!(sandbox.config().fuel_limit, 500_000_000);
     }
 
     #[test]
     fn test_sandbox_default_config_values_are_reasonable() {
         let config = SandboxConfig::default();
 
-        assert!(config.memory_limit >= 1024 * 1024);
-
         assert!(config.time_limit >= Duration::from_secs(1));
-
-        assert!(config.fuel_limit > 0);
     }
 
     #[test]
     fn test_sandbox_config_zero_values() {
         let config = SandboxConfig {
-            memory_limit: 0,
             time_limit: Duration::from_secs(0),
-            fuel_limit: 0,
         };
         let sandbox = Sandbox::new(config);
 
-        assert_eq!(sandbox.config().memory_limit, 0);
         assert_eq!(sandbox.config().time_limit, Duration::from_secs(0));
-        assert_eq!(sandbox.config().fuel_limit, 0);
     }
 
     #[test]
     fn test_sandbox_config_large_values() {
         let config = SandboxConfig {
-            memory_limit: usize::MAX,
             time_limit: Duration::from_secs(u64::MAX),
-            fuel_limit: u64::MAX,
         };
         let sandbox = Sandbox::new(config);
 
-        assert_eq!(sandbox.config().memory_limit, usize::MAX);
         assert_eq!(sandbox.config().time_limit, Duration::from_secs(u64::MAX));
-        assert_eq!(sandbox.config().fuel_limit, u64::MAX);
     }
 
     #[test]
     fn test_sandbox_config_partial_custom() {
         let config = SandboxConfig {
-            memory_limit: 32 * 1024 * 1024,
-            ..Default::default()
+            time_limit: Duration::from_secs(42),
         };
         let sandbox = Sandbox::new(config);
 
-        assert_eq!(sandbox.config().memory_limit, 32 * 1024 * 1024);
-        assert_eq!(sandbox.config().time_limit, Duration::from_secs(300));
-        assert_eq!(sandbox.config().fuel_limit, 1_000_000_000);
+        assert_eq!(sandbox.config().time_limit, Duration::from_secs(42));
     }
 
     #[tokio::test]
@@ -530,7 +501,6 @@ mod tests {
         }
         let config = SandboxConfig {
             time_limit: Duration::from_millis(100),
-            ..Default::default()
         };
         let sandbox = Sandbox::new(config);
 
@@ -685,64 +655,12 @@ mod tests {
     }
 
     #[test]
-    fn test_sandbox_config_resource_limit_small_memory() {
-        let config = SandboxConfig {
-            memory_limit: 1024,
-            ..Default::default()
-        };
-        let sandbox = Sandbox::new(config);
-        assert_eq!(sandbox.config().memory_limit, 1024);
-    }
-
-    #[test]
     fn test_sandbox_config_resource_limit_short_timeout() {
         let config = SandboxConfig {
             time_limit: Duration::from_millis(1),
-            ..Default::default()
         };
         let sandbox = Sandbox::new(config);
         assert_eq!(sandbox.config().time_limit, Duration::from_millis(1));
-    }
-
-    #[test]
-    fn test_sandbox_config_resource_limit_low_fuel() {
-        let config = SandboxConfig {
-            fuel_limit: 1,
-            ..Default::default()
-        };
-        let sandbox = Sandbox::new(config);
-        assert_eq!(sandbox.config().fuel_limit, 1);
-    }
-
-    #[test]
-    fn test_sandbox_config_fuel_default_is_large() {
-        let config = SandboxConfig::default();
-
-        assert!(
-            config.fuel_limit >= 1_000_000,
-            "default fuel_limit should be >= 1M, got: {}",
-            config.fuel_limit
-        );
-    }
-
-    #[test]
-    fn test_sandbox_config_fuel_custom_value() {
-        let config = SandboxConfig {
-            fuel_limit: 42,
-            ..Default::default()
-        };
-        let sandbox = Sandbox::new(config);
-        assert_eq!(sandbox.config().fuel_limit, 42);
-    }
-
-    #[test]
-    fn test_sandbox_config_fuel_max_value() {
-        let config = SandboxConfig {
-            fuel_limit: u64::MAX,
-            ..Default::default()
-        };
-        let sandbox = Sandbox::new(config);
-        assert_eq!(sandbox.config().fuel_limit, u64::MAX);
     }
 
     #[tokio::test]
@@ -847,8 +765,6 @@ mod tests {
         assert_eq!(sandbox.resource_limits().memory_mb, 256);
         assert_eq!(sandbox.resource_limits().cpu_secs, 120);
         assert_eq!(sandbox.resource_limits().output_bytes, 4 * 1024 * 1024);
-        // 验证公开接口未改变
-        assert_eq!(sandbox.config().memory_limit, 64 * 1024 * 1024);
     }
 
     #[test]
@@ -985,7 +901,6 @@ mod tests {
         }
         let config = SandboxConfig {
             time_limit: Duration::from_millis(200),
-            ..Default::default()
         };
         let sandbox = Sandbox::new(config);
 

@@ -1,5 +1,7 @@
 # Microduck Agent 核心改造方案
 
+> 状态（2026-12-19）：历史快照，部分内容已被后续设计取代。当前事实以 [STATUS.md](../STATUS.md) 与 [CLAW_RUNTIME_ARCHITECTURE.md](../CLAW_RUNTIME_ARCHITECTURE.md) 为准。
+
 2026-11-04。目标平台是 Linux x86_64 和 Linux AArch64。Windows x64 用于现有项目开发和协议单测。首个设备是官方 Pollen Robotics Microduck，板卡、系统镜像和运行中的 `robotd` 版本在联调时以实物为准。
 
 后续网关迁移、Python 实验、子代理分工和验收顺序见 [Rust 生产后端与 Python 验证层重构方案](2026-11-05-rust-backend-python-validation.md)。

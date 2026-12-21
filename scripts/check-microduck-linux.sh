@@ -193,7 +193,7 @@ for target in $targets; do
     for symbol in sqlite3_libversion sqlite3_sourceid sqlite3_unlock_notify sqlite3_serialize sqlite3_deserialize; do
         grep -Eq "[[:space:]]$symbol$" "$output/sqlite-symbols-$target.txt"
     done
-    "$compiler" -std=c11 -Wall -Wextra -Werror integrations/microduck/test_sqlite_compat.c -I"$sqlite_src" -L"$package/lib/claw" \
+    "$compiler" -std=c11 -Wall -Wextra -Werror integrations/microduck/tests/test_sqlite_compat.c -I"$sqlite_src" -L"$package/lib/claw" \
         "-Wl,-rpath,\$ORIGIN/$target/lib/claw" -lsqlite3 -ldl -o "$output/sqlite-probe-$target"
     if [ "$target" = aarch64-unknown-linux-gnu ]; then
         "$arm_qemu" -L "$arm_qemu_prefix" "$output/sqlite-probe-$target" "$package/lib/claw/libsqlite3.so.0"

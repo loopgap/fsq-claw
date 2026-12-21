@@ -6,9 +6,9 @@ Claw uses evidence-producing hard gates, not a heuristic quality grade. A build 
 
 | Category | Weight | Required evidence |
 |---|---:|---|
-| Software | 20 | Windows/Linux Rust test matrix and the GUI typecheck/lint/test/build pipeline |
+| Software | 20 | Windows/Linux Rust test matrix, the native GPUI entrypoint test, release binary build, and UI/UX scorecard contract |
 | Recovery | 20 | graph per-run idempotency, committed-output replay, uncertain-effect handling, checkpoint/state backup restore, runtime recovery, configuration preimages |
-| Security | 20 | path/SSRF/policy/audit/sandbox boundary contracts and Rust/npm dependency audits |
+| Security | 20 | path/SSRF/policy/audit/sandbox boundary contracts and Rust dependency audits |
 | PortabilitySize | 15 | `minimal` and `linux-embedded` profiles; CI dependency and binary architecture/size limits |
 | HardwareContract | 15 | device-controller watchdog/lease/transport faults, RobotBrain, and robot tool-policy contracts; deployment-script contracts are maintained as a separate manual workflow and do not gate this mainline category |
 | Maintainability | 10 | strict Clippy, warning-free rustdoc, formatting, and repository hygiene |
@@ -23,7 +23,7 @@ For **required** gates (`Required=true`; the runner computes `releaseRequired = 
 
 Linux CI 与本地完整门共用 `quality-native-gates.py --group all`，兼容目标合批且保留 `--no-fail-fast`、精确测试名与完整父测试证明。Windows 与非 Windows 投影、命令和批次顺序通过冻结历史元数据摘要核对；新批次不会继承历史执行结果。零测试、全跳过、缺父汇总、缺 required tests、日志截断或原生非零退出均不能通过。同次归因证明不足则执行目标自身命令。
 
-CI 使用 `quality-ci.py` 复用同一进程与证明实现，Actions 继续负责 OS/feature 矩阵、来源 API 与 artifact 传输。原始 npm audit JSON、二进制架构/大小、Windows PE 栈预留、发布候选 provenance 和工具/input 哈希仍独立验证。旧 PowerShell 协调器和委托层已移除；退休命令只能出现在冻结历史映射/夹具中，执行器明确拒绝启动它们。
+CI 使用 `quality-ci.py` 复用同一进程与证明实现，Actions 继续负责 OS/feature 矩阵、来源 API 与 artifact 传输。二进制架构/大小、Windows PE 子系统/栈预留、发布候选 provenance 和工具/input 哈希仍独立验证。旧 PowerShell 协调器和委托层已移除；退休命令只能出现在冻结历史映射/夹具中，执行器明确拒绝启动它们。
 
 专项批次只有库目标且各契约声明完整 required tests 时才使用去重后的 `--exact` 用例集合；含集成目标的批次仍完整执行。runtime 保存输入、各批日志/回执、最终结果与失败夹具，取消后不再调度新批次。测试输出与状态变更不能把专项通过提升为整库通过。
 
@@ -41,9 +41,9 @@ CI 使用 `quality-ci.py` 复用同一进程与证明实现，Actions 继续负�
 
 ## UI/UX optimization loop
 
-The GUI has a separate weighted scorecard at [`scripts/quality-native-gates.py --gate ui-ux-score`](../scripts/quality-native-gates.py), executed as part of the `gui` stage. It checks concrete contracts rather than subjective visual claims: mobile drawer/desktop sidebar behavior, skip-link and route focus, keyboard editing guards, reduced motion and touch action, projection state feedback, canonical runtime event tests, rendering boundaries, overflow protection, and minimum touch targets.
+The `gui` stage retains the [`ui-ux-scorecard-contract`](../scripts/quality-native-gates.py) gate, which checks concrete backend event/snapshot contracts rather than subjective visual claims. The former React source rubric (`ui-ux-score`) was retired with the React/Tauri frontend; GPUI UI/UX static quality is carried by the real-device acceptance hard gate (semantic tokens, visible focus, ≥44px targets, screen-reader equivalent, reduced motion) and the native GPUI entrypoint test.
 
-The scorecard is diagnostic and iterative, while the CI GUI job invokes it with the configured minimum as a hard gate; it does not by itself establish release eligibility. Every UI iteration should record the scorecard output against the same commit and link it from the quality evidence. A change is accepted only when no critical accessibility check regresses, the score remains at or above the configured minimum, the GUI tests cover the changed interaction, and the multi-viewport smoke check has no horizontal overflow or unreachable primary action. Scores must not be hardcoded into current documentation.
+The real-device acceptance checklist is run against the same commit and recorded in the quality evidence; it does not by itself establish release eligibility. A GPUI change is accepted only when no critical accessibility check regresses, the entrypoint and scorecard-contract tests cover the changed interaction, and the acceptance walkthrough shows no unreachable primary action. Score values must not be hardcoded into current documentation.
 
 The intended loop is: baseline → one cohesive interaction change → targeted test → scorecard → 375/768/1024/1440 smoke → full GUI gate → compare evidence → retain or revert. A lower score is a stop signal even when the build still passes; a higher score without behavioral evidence is not sufficient.
 
@@ -57,19 +57,19 @@ From the repository root, run:
 python -B scripts/quality-check.py --stage all
 ```
 
-`governance` 是独立的必需阶段，检查规范入口、严格 workspace 归属、生成状态、生产伪实现、GUI 绕过 GraphRunner 的路径，以及由 `scripts/quality-native-gates.py --gate release-metadata` 实施的发布元数据一致性。后者读取锁定的 Cargo workspace metadata，并校验 workspace 包的版本/repository 与 GUI `package.json`、`package-lock.json`、Tauri 配置中的版本对齐。当前 dirty tree 或未归属 workspace 源码会使该阶段失败；这是保护证据可信度的预期行为。
+`governance` 是独立的必需阶段，检查规范入口、严格 workspace 归属、生成状态、生产伪实现、GUI 绕过 GraphRunner 的路径，并在内部调用 `verify_release_metadata` 实施发布元数据一致性（由 `scripts/quality-native-gates.py --gate governance-contract` 触发）。后者读取锁定的 Cargo workspace metadata，校验 workspace 包的版本/license/repository、根 `LICENSE`、`about.toml` 与发布工作流契约。当前 dirty tree 或未归属 workspace 源码会使该阶段失败；这是保护证据可信度的预期行为。
 
-Every real run gets a timestamp-plus-random run ID and writes its Markdown/JSON record under `.sisyphus/evidence`. Command logs live under `.tmp/quality/<run-id>/`, so a later invocation cannot overwrite logs referenced by an earlier report. Each record includes the run ID, log path and SHA-256, initial and final commit and dirty state, initial and final `Cargo.lock` and GUI `package-lock.json` hashes, toolchain probes, exact command, actual exit code (or `null` when the process never started), duration, category result, and local decision. The runner captures the canonical repository root before creating evidence files, reserves the final report paths, records the actual fmt/Clippy command and version, then probes `HEAD`, Git status, and both lockfiles again after every gate. Per-gate repository snapshots are part of the report. Therefore, even a caller-supplied `--report-dir` inside a non-ignored repository path prevents `VERIFIED`. Any input change or unavailable probe makes the result `UNVERIFIED`. Gates omitted by a partial stage are retained as `NotRun`; no passing evidence is inferred from an absent command.
+Every real run gets a timestamp-plus-random run ID and writes its Markdown/JSON record under `.sisyphus/evidence`. Command logs live under `.tmp/quality/<run-id>/`, so a later invocation cannot overwrite logs referenced by an earlier report. Each record includes the run ID, log path and SHA-256, initial and final commit and dirty state, initial and final `Cargo.lock` hash, toolchain probes, exact command, actual exit code (or `null` when the process never started), duration, category result, and local decision. The runner captures the canonical repository root before creating evidence files, reserves the final report paths, records the actual fmt/Clippy command and version, then probes `HEAD`, Git status, and the lockfile again after every gate. Per-gate repository snapshots are part of the report. Therefore, even a caller-supplied `--report-dir` inside a non-ignored repository path prevents `VERIFIED`. Any input change or unavailable probe makes the result `UNVERIFIED`. Gates omitted by a partial stage are retained as `NotRun`; no passing evidence is inferred from an absent command.
 
 Local evidence has `attestationScope: local` and is necessary but never sufficient for release eligibility. Even a clean local `VERIFIED`/100 result must be paired with the matching-commit CI evidence and its binary artifact checks.
 
 Partial stages are useful for iteration but cannot produce release evidence. `--plan-only` and `--list-stages` describe commands without executing them and intentionally do not create evidence. `--skip-audit` and `--advisory-format` are local diagnostic overrides and always prevent `VERIFIED` status. Reports are always written after an actual run; the retired `-Report` switch is rejected.
 
-Cargo, Python unittest and GUI Vitest gates require a successful process and a non-zero executed-test count. Ignored, skipped and todo cases do not count as executed. Each gate selects its own output format; Cargo same-run attribution ignores other frameworks' summaries. CI uses `scripts/quality-ci.py test` to reuse the local gate's parser without rerunning the workspace. `scripts/quality-native-gates.py --gate test-execution-contract`, required by local hygiene and CI repository hygiene, checks that zero tests, all-skipped suites, malformed Vitest totals and child failures are rejected.
+Cargo 与 Python unittest 门要求成功进程且非零执行测试数。Ignored, skipped and todo cases do not count as executed. Each gate selects its own output format; Cargo same-run attribution ignores other frameworks' summaries. CI uses `scripts/quality-ci.py test` to reuse the local gate's parser without rerunning the workspace. `scripts/quality-native-gates.py --gate test-execution-contract`, required by local hygiene and CI repository hygiene, checks that zero tests, all-skipped suites, malformed totals and child failures are rejected.
 
 Process-test helpers marked `#[ignore = "launched by …"]` are invoked by their owning parent with an exact test name and bounded child-process handling. Their standalone ignored rows do not count as executed or missing behavioral coverage. Ordinary ignored tests retain their existing unexecuted status; do not infer helper ownership from `ignored` alone or run all helpers with `--ignored`. The shared Cargo parser uses the enclosing test section's final summary, so nested child summaries cannot inflate the parent's execution count or conceal its failure. Overlapping command scopes are reported separately; only matching target, features, platform and frozen inputs permit same-run reuse, and their test totals are never blindly added as unique coverage.
 
-The Rust no-stub test reads the root Cargo workspace member list and scans each member's `src` plus the root `src`, including Tauri and the gateway. Input read failures and invalid UTF-8 fail the scan. Its regular expressions are source checks, not an AST parser or proof of runtime behavior. Black-box CLI/HTTP checks supplement these gates with real entry points, identities, ACK/replay and observed side effects; their isolated fixtures, interpreter/profile and binary hashes must be recorded separately. An IPC browser fixture or a MuJoCo contact smoke cannot substitute for native-host, online-model, robot-scene or HIL evidence.
+The Rust no-stub test reads the root Cargo workspace member list and scans each member's `src` plus the root `src`, including the gateway. Input read failures and invalid UTF-8 fail the scan. Its regular expressions are source checks, not an AST parser or proof of runtime behavior. Black-box CLI/HTTP checks supplement these gates with real entry points, identities, ACK/replay and observed side effects; their isolated fixtures, interpreter/profile and binary hashes must be recorded separately. An IPC browser fixture or a MuJoCo contact smoke cannot substitute for native-host, online-model, robot-scene or HIL evidence.
 
 ### Same-run test attribution
 
@@ -78,7 +78,23 @@ The shared catalog in `scripts/quality-gates.json` owns same-run attribution. Re
 - The coordinator finds the source only among earlier rows of the current run. The attributed row retains the source log path, SHA-256, exit code, timing and `postRepository` snapshot. Its `Note` identifies the source and run ID and states `own command not re-executed`.
 - A passing source must have complete logs and the target Cargo parent section, required tests and filter matches. Missing or incomplete section evidence runs the target command independently. A failed source remains a failure for every contract attributed to it; this does not imply a separate product defect for each row.
 - A source that is NotRun cannot supply evidence. Partial stages therefore keep their independent commands. Attribution never turns missing execution into Pass.
-- Different features, profiles, test formats or independent CI jobs require their own executions. GUI/Vitest and Python unittest gates do not use the Cargo-section attribution parser.
+- Different features, profiles, test formats or independent CI jobs require their own executions. Python unittest gates do not use the Cargo-section attribution parser.
+- Since the D2 gate merge (2026-12-19), the 36 runtime contract cases are counted only under the aggregated `runtime-all-contracts` gate (and their four family gates in partial stages). Their individual plan rows are retained as non-required attributions for traceability; they are not independent required gates, do not enter the required verdict, and do not remove the aggregated execution.
+
+### 测试面归属标注（H13，2026-12-20）
+
+本节只读核对 `quality-gates.json` 与 `runtime-contracts.json` 的归属登记，不新增 required 门、不改动 requiredTests 集合、不调整 required 计数。“专属契约”指在 catalog/runtimeContracts 中以 `--test <SectionBin>` 或 `--lib` 精确选定该测试目标并逐 section fail-closed 校验的门；未登记专属契约的测试目标由 required 全量门 `test-workspace`（`cargo test --locked --workspace --no-fail-fast`）兜底执行。`test-root`（`cargo test -p claw`）属 `core` 阶段、非 required 便捷门，不承担判定覆盖。
+
+| 测试面 | 测试目标（SectionBin） | 归属门 | 覆盖说明 |
+|---|---|---|---|
+| claw-sandbox 库内测试 | `claw_sandbox`（`src/sandbox.rs`，`--lib`） | `sandbox-boundary-contract`（security） | 专属契约：`cargo test -p claw-sandbox --lib`；attribution `SourceGate=test-workspace`、`SectionBin=claw_sandbox`，整 lib 执行。 |
+| claw-runtime `runtime_services` | `runtime_services`（`tests/runtime_services.rs`） | `runtime-services-recovery-contract`（recovery） | 专属契约：`cargo test -p claw-runtime --test runtime_services`；attribution `SourceGate=test-workspace`，整测试二进制执行；其中 2 个 `#[ignore]` 用例为父测试派生的子进程 helper，独立不计入执行覆盖。 |
+| 根 `anti_regression_test` | `anti_regression_test`（`tests/anti_regression_test.rs`） | `security-boundary-contract`（security） | 专属契约：`cargo test -p claw --test anti_regression_test security`，按 `security` filter 归属；其余用例由 `test-workspace` 全量兜底。 |
+| 根 smoke / agent_core / e2e / protocol_compliance / vector_chain | `integration_smoke`、`agent_core_integration`、`e2e`、`protocol_compliance_test`、`vector_chain`（`tests/`） | `test-workspace` 全量兜底 | 无专属契约行；这些根集成目标由 required 全量门 `test-workspace` 执行，`test-root` 为 core 非 required 便捷门，不重复承担判定覆盖。 |
+| claw-device-bridge `udp_device` | `udp_device`（`tests/udp_device.rs`） | 暂无专属契约；`test-workspace` 全量兜底 | 已登记的 device 专属契约仅选 `robot_controller`（device-controller-contract）与 `tcp_device`（device-transport-fault-contract），`udp_device` 未列入；仅由全量门执行，未设逐用例 fail-closed 归属。是否补登记专属契约见本节末裁决项。 |
+| claw-tools `skill_integration_test` | `skill_integration_test`（`tests/skill_integration_test.rs`） | 暂无专属契约；`test-workspace` 全量兜底 | 已登记的 claw-tools 契约 SectionBin 为 `robot_tool`、`claw_tools`（lib）；`skill_integration_test` 未列入；仅由全量门执行，未设逐用例 fail-closed 归属。是否补登记专属契约见本节末裁决项。 |
+
+**待主代理裁决（DECISION_REQUEST，B 车道未自行加门）**：`udp_device.rs` 与 `skill_integration_test.rs` 当前只由 `test-workspace` 全量门覆盖，缺少专属契约的逐 section fail-closed 归属。它们不属于未执行盲区（全量门会跑），但是否需要在 `runtime-contracts.json` 补登记专属契约与 requiredTests，属 A 车道 JSON 范围，本波不擅自新增 required。
 
 ### Workspace 测试门构成注记（2026-11-16 基线，历史实测，不设阈值）
 
@@ -92,9 +108,9 @@ Cargo check, build, test, Clippy, tree, and package-resolution commands use `--l
 
 ## CI gate
 
-The CI workflow pins Rust `1.99.1` for every Rust job and includes that version in cache identities and binary manifests. It also pins cargo-audit `0.22.1`. The embodied-Python interpreter is pinned to `3.15.2` in CI and `3.15.0b1` in local runs; each entrance resolves its exact selected version using the offline probe (`uv run --no-project --offline --no-python-downloads --python <selected-pin> python --version`, selected by `context()` from `LOCAL_PYTHON_VERSION` or `CI_PYTHON_VERSION` in `scripts/quality-check.py`): CI installs the interpreter and fails the probe step on any mismatch, while the local gate records the probe in its toolchain table and reports `pythonVersionMatches: false` with a reason and an `UNVERIFIED` record — a version mismatch is registered as-is on both sides, never silently passed. Audit installation/version probing and vulnerability findings are classified separately: an unavailable binary produces incomplete, unscored `UNVERIFIED` evidence, while an audit that actually runs and finds a vulnerability produces `FAILED` evidence. The workflow makes the following jobs hard gates: formatting, cross-platform Clippy, warning-free rustdoc, repository-root hygiene and locked workspace inventory, canonical governance and architecture-boundary checks, profile-aware Rust tests, recovery contracts, simulated hardware safety contracts, the required deploy-script contracts step, binary architecture/size and dependency boundaries, the full GUI pipeline (`npm ci --ignore-scripts`, typecheck, lint, test, build, UI/UX scorecard, audit), and the Rust security audit.
+The mainline CI workflow pins Rust `1.100.1` for Rust jobs and includes that version in cache identities and binary manifests. The separately owned deployment-contract workflow retains its independent Rust `1.99.1` pin for its current upstream robotd build path and its Python `3.15.2` runtime pin; deployment workflow changes remain with that owner. Mainline CI pins cargo-audit `0.22.1` and uv `0.13.15`; the Node.js pin retired with the Tauri GUI. Python `3.15.3` is the stable local/mainline-CI interpreter pin; the separate Microduck environment keeps Python `3.12.16`. Each mainline quality entrance resolves its exact selected interpreter using the offline probe (`uv run --no-project --offline --no-python-downloads --python <selected-pin> python --version`, selected by `context()` from `LOCAL_PYTHON_VERSION` or `CI_PYTHON_VERSION` in `scripts/quality-check.py`): CI installs the interpreter and fails the probe step on any mismatch, while the local gate records the probe in its toolchain table and reports `pythonVersionMatches: false` with a reason and an `UNVERIFIED` record — a version mismatch is registered as-is on both sides, never silently passed. Audit installation/version probing and vulnerability findings are classified separately: an unavailable binary produces incomplete, unscored `UNVERIFIED` evidence, while an audit that actually runs and finds a vulnerability produces `FAILED` evidence. The workflow makes the following jobs hard gates: formatting, cross-platform Clippy, warning-free rustdoc, repository-root hygiene and locked workspace inventory, canonical governance and architecture-boundary checks, profile-aware Rust tests, recovery contracts, simulated hardware safety contracts, the required deploy-script contracts step, binary architecture/size and dependency boundaries, the native GPUI entrypoint test, release binary build, and UI/UX scorecard contract, and the Rust security audit.
 
-Each binary-size job reads and validates the ELF/PE machine field, then records a normalized architecture bound to the matrix target; the Windows job derives that label directly from the PE machine code, while the Linux jobs accept it only after the ELF machine matches the matrix expectation. Each job uploads the exact checked binary together with a manifest containing its Rust toolchain, variant, target, feature set, Cargo profile, profile output directory, commit, both lockfile hashes, size limit, SHA-256, machine identifier and normalized architecture. The final `Quality Gate Evidence` job uses `if: always()`, downloads all five binary evidence artifacts, recomputes their size and SHA-256, and validates the manifest machine/architecture binding against the expected matrix values. It rejects any missing artifact or mismatch against the pinned toolchain, checked-out commit, lockfiles, expected feature set, profile, output directory or architecture facts. It records every upstream job and validation result in Markdown and JSON, uploads the summary even after failures, and fails unless all jobs and artifact bindings are complete. `releaseEligible` can be true only for `VERIFIED`/100 evidence with a clean checkout, matching commit and lockfiles, and every downloaded binary hash validated. A skipped or cancelled job or incomplete artifact is `UNVERIFIED`, not a pass.
+Each binary-size job reads and validates the ELF/PE machine field, then records a normalized architecture bound to the matrix target; the Windows job derives that label directly from the PE machine code, while the Linux jobs accept it only after the ELF machine matches the matrix expectation. Each job uploads the exact checked binary together with a manifest containing its Rust toolchain, variant, target, feature set, Cargo profile, profile output directory, commit, Cargo.lock hash, size limit, SHA-256, machine identifier and normalized architecture. The final `Quality Gate Evidence` job uses `if: always()`, downloads all five binary evidence artifacts, recomputes their size and SHA-256, and validates the manifest machine/architecture binding against the expected matrix values. It rejects any missing artifact or mismatch against the pinned toolchain, checked-out commit, lockfiles, expected feature set, profile, output directory or architecture facts. It records every upstream job and validation result in Markdown and JSON, uploads the summary even after failures, and fails unless all jobs and artifact bindings are complete. `releaseEligible` can be true only for `VERIFIED`/100 evidence with a clean checkout, matching commit and lockfiles, and every downloaded binary hash validated. A skipped or cancelled job or incomplete artifact is `UNVERIFIED`, not a pass.
 
 Size evidence deliberately separates the Cargo profile name from its output directory. Windows `pc-agent` is built with `release` into `release/`; Windows `minimal` is built with the size-optimized `embedded-release` profile into `embedded-release/`. The Linux matrix records the same two fields for its `release` and `embedded-release` builds, so a report cannot accidentally attest a binary from a different profile directory.
 
@@ -106,8 +122,6 @@ The root-hygiene volume guard measures only generated/temporary scopes. It appli
 |---|---|---:|
 | `target` | Rust build artifacts | 7,168 MiB (7 GiB) |
 | `.tmp` | Test, quality-gate, and other temporary output | 1,536 MiB (1.5 GiB) |
-| `crates/claw-gui/node_modules` | Locked GUI install dependencies | 512 MiB |
-| `crates/claw-gui/dist` | GUI build output | 64 MiB |
 | `.sisyphus/evidence` | Quality and collaboration evidence; protected from auto-cleanup | 256 MiB |
 
 The managed-total budget is 8,192 MiB (8 GiB). Per-scope budgets may sum above that aggregate cap; the aggregate remains a hard limit. Runtime-protected state (logs, memory, output, audit, checkpoints, backups, recovery and quarantine) is excluded from this cleanup budget. These are static guardrails, not a claim about current occupancy or release eligibility.
@@ -134,7 +148,7 @@ Robot simulation commands use a repository-external shared `CARGO_TARGET_DIR`; r
 
 ## Distribution boundary
 
-质量门禁只证明同一提交的源码、锁文件、构建输入和（在 CI 中）被下载复核的二进制证据。仓库现在包含根目录 MIT `LICENSE`、本地合规材料生成入口 `scripts/generate-release-compliance.py` 和手动触发的 `.github/workflows/release-candidate.yml`。生成入口固定 cargo-cyclonedx 0.5.9、cyclonedx-npm 6.0.0、cargo-about 0.9.1，要求本地/CI 预装或缓存工具并离线运行；当前候选尚未执行它，因此不能把未生成的 SBOM/许可证材料写成当前证据。release-candidate 必须绑定同提交 CI `quality_run_id`，在实际运行时校验质量与二进制证据、构建 unsigned Windows x64 NSIS、执行 install/start/terminate/uninstall smoke，并上传未发布 bundle；当前真实 CI、该 workflow、NSIS smoke、WebView2 原生运行时验证、签名、SBOM/许可证 generator 和 HIL 均未执行。即使 local/CI 结果达到 `VERIFIED`，也不能单独宣称已向外部渠道发布；版权主体、渠道、目标平台和签名/供应链留证仍需维护者明确并单独验证。候选打包守卫的 CLI、NSIS、合规材料和总包上限分别为 10/5 MiB、64 MiB、16 MiB 和 128 MiB，预算本身不是产物或发布证明。
+质量门禁只证明同一提交的源码、锁文件、构建输入和（在 CI 中）被下载复核的二进制证据。仓库现在包含根目录 MIT `LICENSE`、本地合规材料生成入口 `scripts/generate-release-compliance.py` 和手动触发的 `.github/workflows/release-candidate.yml`。生成入口固定 cargo-cyclonedx 0.5.9、cargo-about 0.9.1，要求本地/CI 预装或缓存工具并离线运行；当前候选尚未执行它，因此不能把未生成的 SBOM/许可证材料写成当前证据。release-candidate 必须绑定同提交 CI `quality_run_id`，在实际运行时校验质量与 CLI 二进制证据，组装未发布的 CLI 包、SBOM/许可证材料与严格 manifest，不绑定安装包产物；当前真实 CI、该 workflow、二进制安装/启动/卸载 smoke、签名、SBOM/许可证 generator 和 HIL 均未执行。即使 local/CI 结果达到 `VERIFIED`，也不能单独宣称已向外部渠道发布；版权主体、渠道、目标平台和签名/供应链留证仍需维护者明确并单独验证。候选打包守卫的 CLI、合规材料和总包上限分别为 10/5 MiB、16 MiB 和 128 MiB，预算本身不是产物或发布证明。
 
 ## Historical reports
 
@@ -155,7 +169,9 @@ Runtime admission uses the same bounded gate in Facade and Kernel. Active ordina
 
 Durable admission also enforces `runtime.max_outstanding_runs` (default 256) for every non-terminal request. Terminal detail collection follows the configured retention and row limits. The original fixed retry-window receipt survives ACK and detail collection; unexpired receipts are never evicted to admit new work, and the configured receipt capacity rejects admission instead. Unacknowledged Agent completion checkpoints are retained. Token chunks use a bounded volatile accumulator and are never written as SQLite events; a sequence gap requires snapshot resynchronization. `.tmp/quality` keeps the union of the newest 20 runs and the newest 14 days. `.sisyphus/evidence` applies the same union to the artifacts `quality-check.py` itself produced — it matches only its own `quality-check-*` and `aborted-*` file names and scans the top level only, so anything else in that directory is never touched — and is checked against a 256 MiB preflight limit. A run that ends on an unexpected exception writes an `aborted-<runId>.json` receipt before its temporary files are removed, so an aborted run stays distinguishable from a run that never started.
 
-The GUI dependency gate runs both the full audit and `npm audit --omit=dev --audit-level=moderate` through `scripts/quality-native-gates.py --gate gui-audit`. The wrapper parses and validates npm audit v2 JSON (`auditReportVersion`, `vulnerabilities`, and `metadata`) before making any decision; empty, malformed, or command-error output is a failure. The production audit is a hard gate and requires zero `moderate`, `high`, or `critical` findings. The full audit is also hard and may pass only when the parsed GHSA advisory set exactly matches the non-expired, reviewed entries in `scripts/gui-audit-exceptions.json`; additions, changes, or expired exceptions fail closed. CI stores and hashes both raw JSON reports.
+## 产物新鲜度不变量与验收 preflight/postflight
+
+产物新鲜度由两层保证：`gui-release-build` 构建门在构建后自动断言 Windows release 二进制 PE Subsystem==2（非 Windows 跳过并注明）；`scripts/gui-acceptance-preflight.py` 是 preflight/postflight 单一入口，其唯一状态源是全仓一份 `.sisyphus/evidence/gui-manifest.jsonl`（构建门与验收 preflight 都向它追加记录，不再维护第二状态文件）。验收前跑 preflight（终止只匹配被测 exe 绝对路径的旧实例，校验 exe mtime 不早于 GUI 及其依赖 crate 源码的最后修改时间且 PE Subsystem==2），验收后跑 postflight 清理进程、临时窗口与临时 home；报告只引用 manifest 行号，不重复抄写 SHA。任何被引用的可执行或生成产物若 mtime 早于其依赖源码最后修改时间，即判 stale 作废重建重验，旧二进制结论标 superseded。
 
 ## 容器化门禁
 
@@ -165,12 +181,12 @@ The GUI dependency gate runs both the full audit and `npm audit --omit=dev --aud
 | --- | --- |
 | 唯一镜像 | `docker/verify.Dockerfile` 的 `IMAGE-REF` 和 `IMAGE-ID-PIN`；`verification-image.py` 校验本地唯一项目 tag/ID，候选模式不构成正式资格 |
 | 镜像证明 | 宿主冻结真实 inspect ID、inventory、随机 run token 和源码哈希，以只读收据传入；按不可变 ID 启动。容器门禁校验收据后在当前容器实际探测工具能力；缺全部证明为 NotRun，部分或不符为 Fail |
-| npm 审计 | 实际选择 GUI 审计门时，宿主经共享 `quality-native-gates.py` 捕获官方 registry 的全量及生产原始报告和 npm 退出码；镜像收据绑定同次 run token、完整源码快照摘要及报告哈希，两份报告只读挂载。离线容器验证绑定后使用原有审计策略判定，缺证明为 NotRun，篡改或输入漂移为 Fail |
-| 固定输入 | 保留 Rust/uv/Python/Node/原生 SDK 与数据库 pin。配方不再安装 PowerShell；已安装镜像是否重建必须单独以实际镜像证据说明 |
-| 挂载与执行资源 | `/repo:ro`，只开放既有 `.tmp`、evidence、GUI 生成目录、`/cargo`、`/target`；默认 `--network none`，非 Windows 使用调用者 UID/GID；固定 2 CPU、4 GiB 内存、256 PID、`/tmp` 256 MiB tmpfs（rw/exec/nosuid/nodev）与 `CARGO_BUILD_JOBS=2` |
+| 依赖审计 | 容器内 cargo-audit 读取锁定 `Cargo.lock` 与同步的 RustSec advisory-db；npm 报告绑定链已退役，无第二依赖审计源 |
+| 固定输入 | 保留 Rust/uv/Python/原生 SDK 与数据库 pin。配方不再安装 PowerShell；已安装镜像是否重建必须单独以实际镜像证据说明 |
+| 挂载与执行资源 | `/repo:ro`，只开放既有 `.tmp`、evidence、`/cargo`、`/target`；默认 `--network none`，非 Windows 使用调用者 UID/GID；固定 2 CPU、4 GiB 内存、256 PID、`/tmp` 256 MiB tmpfs（rw/exec/nosuid/nodev）与 `CARGO_BUILD_JOBS=2` |
 | 缓存 | 继续使用仓库外原有 owned cache 或已登记的原生卷，验证全部父路径、owner、卷标签与迁移状态，不新建第二缓存 |
 | target | `quality-target.py` 统一 schema-1 marker、HEAD/lock 绑定、显式复用/清理；空挂载仅在合法容器上下文认领，未归属数据拒绝 |
-| 预算 | `verification-cache.py` 一次遍历统计 bind/native 联合逻辑字节，coordinator 在前后记录 8 GiB 预算；超额保留证据和缓存 |
+| 预算 | 两套预算相互独立，勿混淆：workspace  hygiene 总量预算 8 GiB（`quality-budgets.py` 的 `ROOT_HYGIENE_TOTAL_BUDGET_MIB`，coordinator 前后记录）；owned Cargo target 生命周期标记预算 28 000 000 000 字节（`quality-target.py` 的 `BUDGET`，target/cache 认领与清理用）。`verification-cache.py` 一次遍历统计 bind/native 联合逻辑字节；超额保留证据和缓存 |
 | 取消 | 核对本次随机 run label 后停止指定容器，等待本次客户端退出，不按名称前缀清理其他消费者 |
 | 参数 | 宿主 image/cache 选项由外层消费；report/log/target 宿主路径不透传到容器。阶段及 required 判定仍由 catalog/coordinator 决定 |
 | 缓存迁移 | `migrate-verification-cache.py` 显式执行，在同一迁移容器内复用原 probe/journal/resume；不会在普通门禁中隐式迁移或清理 |
@@ -178,11 +194,17 @@ The GUI dependency gate runs both the full audit and `npm audit --omit=dev --aud
 
 容器契约测试通过只证明这些接口。Rust workspace、runtime/profile、GUI、审计、CI artifact 与 HIL 是否验收仍取决于同一候选的实际证据；HIL 不能由 Docker 测试替代。
 
-`--plan-only`、`--list-stages`、`--skip-audit` 及不含 GUI 审计的阶段不请求 npm registry。容器保持 `--network none`；宿主采集报告不代表门禁通过，npm 命令错误、无效报告、审阅例外漂移和生产依赖漏洞仍由共享审计判定器拒绝。CI 同样复用该采集与判定入口，并保存两份原始报告及哈希。
+`--plan-only`、`--list-stages`、`--skip-audit` 阶段不发起依赖审计。容器保持 `--network none`；离线 cargo-audit 读取锁定 `Cargo.lock` 与同步的 advisory-db，漏洞由 RustSec 审计判定器拒绝；npm registry 与两份 npm 原始报告采集链已退役，不再保存第二份报告及哈希。
 
 本地或容器质量入口显式使用 `--allow-cache-over-budget` 时，仍会检查缓存身份、所有权、结构、marker 并记录执行前后字节数；该选项仅跳过容量上限拒绝，使门禁可继续执行。任何带此选项的完整运行都必须为 `UNVERIFIED`，不得用于资格认证。主线 `mainline-run.py --allow-cache-over-budget` 同样只豁免本次容量比较，收据保留命令执行结果、容量测量和豁免状态；主线进度将其标为 `Unverified` 并继续保留结构/归属校验。后续单独评估缓存清理或扩容。
 
 报告目录的 256 MiB 容量检查累计普通文件字节，保留历史失败 fixture 中的 Unix socket 节点；不连接或删除这些节点。扫描仍拒绝符号链接、重解析点、其他特殊文件和读取错误。Cargo 缓存继续使用只允许普通文件及目录的严格扫描，证据扫描不改变缓存规则。
+
+### Runtime formal models
+
+本地 `recovery` 阶段和主线 CI 的 `formal-models` job 都运行 activation diagnostics、action recovery、request lifecycle、snapshot activation 和 admission/safety lane 五个有限 TLA+ 模型。CI 下载固定版本的 TLA+ Tools 1.7.3 并校验 SHA-256，然后上传 TLC 日志和 JSON 报告。本地把同一 JAR 放到 `.tmp/formal-tools/tla2tools-1.7.3.jar` 后运行 `python -B scripts/check-formal-models.py`。
+
+这些模型只验证各自声明的有限状态空间，不证明 Rust 精化、SQLite 持久化、设备行为、调度公平、硬实时或 HIL。模型假设和实现映射见[运行时架构与形式化验证审查](specs/2026-12-17-runtime-architecture-and-formal-verification.md)。模型门禁是恢复类别中的一个 required job，不能替代 Rust 恢复测试或硬件证据。
 
 ### 历史实测基线（2026-11-19，Windows 宿主 Docker Desktop 29.9.3，证据 `.tmp/three-step/containerizer/`）
 

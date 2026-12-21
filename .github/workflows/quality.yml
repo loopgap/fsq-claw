@@ -12,9 +12,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  RUST_TOOLCHAIN: "1.99.1"
+  RUST_TOOLCHAIN: "1.100.1"
   CARGO_AUDIT_VERSION: "0.22.1"
-  NODE_VERSION: "24.14.0"
   RUSTSEC_DB_REVISION: "d0861df1eab469d3c58d6b836ce48b5766e5f217"
 
 permissions:
@@ -35,26 +34,26 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.15.2"
-      - uses: dtolnay/rust-toolchain@1.99.1
+          python-version: "3.15.3"
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          version: "0.13.7"
+          version: "0.13.15"
       - name: Install Python
-        run: uv python install 3.15.2
+        run: uv python install 3.15.3
       # CI checks its exact pin with the same offline probe used by the local
       # runner. The local pin is recorded separately; results from different
       # interpreters are not interchangeable.
       - name: Probe embodied Python version
-        run: python -B scripts/quality-ci.py python-probe --expected-version 3.15.2
+        run: python -B scripts/quality-ci.py python-probe --expected-version 3.15.3
       - name: Test Rust gateway on Linux
         run: cargo test --locked -p claw-gateway
       - name: Lint Rust gateway on Linux
         run: cargo clippy --locked -p claw-gateway --all-targets -- -D warnings
       - name: Check Python lock
-        run: uv lock --locked --offline --no-python-downloads --project tools/embodied --python 3.15.2
+        run: uv lock --locked --offline --no-python-downloads --project tools/embodied --python 3.15.3
       - name: Test Python embodied tools
         run: >-
           python -B scripts/quality-ci.py test --format Unittest -- python -B -m unittest discover -s tools/embodied/tests
@@ -64,7 +63,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
@@ -77,7 +76,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - uses: actions/cache@v4
@@ -98,7 +97,7 @@ jobs:
       RUSTDOCFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: actions/cache@v4
         with:
           path: |
@@ -117,8 +116,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.15.2"
-      - uses: dtolnay/rust-toolchain@1.99.1
+          python-version: "3.15.3"
+      - uses: dtolnay/rust-toolchain@1.100.1
       - name: Runtime evidence parser contracts
         run: >-
           python -B scripts/quality-native-gates.py --gate runtime-test-evidence-contract
@@ -154,8 +153,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.15.2"
-      - uses: dtolnay/rust-toolchain@1.99.1
+          python-version: "3.15.3"
+      - uses: dtolnay/rust-toolchain@1.100.1
       - name: Enforce canonical instructions, no-stub, and GUI boundary rules
         run: >-
           python -B scripts/quality-native-gates.py --gate governance-contract --strict-git-state
@@ -192,10 +191,15 @@ jobs:
           # Only the full Python regressions inspect frozen historical Git objects.
           fetch-depth: ${{ matrix.os == 'windows-latest' && matrix.profile == 'pc-agent' && '0' || '1' }}
       - uses: actions/setup-python@v6
-        if: matrix.os == 'windows-latest' && matrix.profile == 'pc-agent'
+        if: matrix.profile == 'pc-agent'
         with:
-          python-version: "3.15.2"
-      - uses: dtolnay/rust-toolchain@1.99.1
+          python-version: "3.15.3"
+      - name: Install Linux desktop linker dependencies
+        if: runner.os == 'Linux' && matrix.profile == 'pc-agent'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-x11-dev libwayland-dev
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: actions/cache@v4
         with:
           path: |
@@ -207,6 +211,10 @@ jobs:
           restore-keys: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-test-
       - name: Run tests
         run: cargo test --locked ${{ matrix.cargo_args }}
+      - name: Test native GPUI entrypoint
+        if: matrix.profile == 'pc-agent'
+        run: >-
+          python -B scripts/quality-ci.py test --format Cargo --section-kind "unittests src/native/mod.rs" --section-bin claw_gpui -- cargo test --locked -p claw-gui --no-default-features --features native --bin claw-gpui
       - name: Test Python framework on Windows
         if: matrix.os == 'windows-latest' && matrix.profile == 'pc-agent'
         run: >-
@@ -219,8 +227,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.15.2"
-      - uses: dtolnay/rust-toolchain@1.99.1
+          python-version: "3.15.3"
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: actions/cache@v4
         with:
           path: |
@@ -250,6 +258,37 @@ jobs:
         run: >-
           python -B scripts/quality-ci.py test --format Cargo --section-kind "unittests src/lib.rs" --section-bin claw_tools -- cargo test --locked -p claw-tools --lib overwrite_retains_exact_preimage_backup
 
+  formal-models:
+    name: Runtime Formal Models
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15.3"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Download pinned TLC tools
+        run: |
+          mkdir -p .tmp/formal-tools
+          curl --fail --location --silent --show-error \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.3/tla2tools.jar \
+            --output .tmp/formal-tools/tla2tools-1.7.3.jar
+          echo "ae7a33bbe99e5a3783c28d826d20e0028fc87f5a8cc8f9520afab00eabbc0bb1  .tmp/formal-tools/tla2tools-1.7.3.jar" \
+            | sha256sum --check
+      - name: Check runtime protocol models
+        run: python -B scripts/check-formal-models.py --output-dir .tmp/formal-models/ci
+      - name: Upload model-checking report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-formal-models
+          path: .tmp/formal-models/ci
+          if-no-files-found: warn
+
   hardware-contracts:
     name: Hardware Safety Contracts
     runs-on: ubuntu-latest
@@ -257,8 +296,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.15.2"
-      - uses: dtolnay/rust-toolchain@1.99.1
+          python-version: "3.15.3"
+      - uses: dtolnay/rust-toolchain@1.100.1
       # Shared Cargo cache for the Rust-backed Microduck and runtime contracts.
       # Deployment-script self-tests are isolated in deploy-contracts.yml and
       # do not add a probe build to this required mainline job.
@@ -272,7 +311,7 @@ jobs:
           key: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-hardware-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-hardware-
       - name: Microduck build cache contracts
-        run: python3 -B integrations/microduck/test_build_cache.py
+        run: python3 -B integrations/microduck/tests/test_build_cache.py
       - name: Runtime execution, skill, media and storage contracts
         run: >-
           python -B scripts/quality-native-gates.py --group all
@@ -314,7 +353,7 @@ jobs:
       REPORT_DIR: artifacts/binary-size-${{ matrix.variant }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
       - uses: actions/cache@v4
@@ -355,18 +394,8 @@ jobs:
           cargo tree --locked -p claw --target "${{ matrix.target }}" \
             ${{ matrix.feature_args }} -e features,no-dev \
             > "$REPORT_DIR/dependency-tree.txt"
-          if [ "${{ matrix.variant }}" = "minimal" ] || [ "${{ matrix.variant }}" = "linux-embedded-aarch64" ]; then
-            forbidden='claw-providers|claw-tui|claw-telegram|claw-channels|claw-sandbox|reqwest v|keyring v|claw-tools feature "shell"'
-            if grep -E "$forbidden" "$REPORT_DIR/dependency-tree.txt"; then
-              echo "::error::${{ matrix.variant }} reintroduced a forbidden desktop dependency or feature"
-              exit 1
-            fi
-          fi
-          if [ "${{ matrix.variant }}" = "minimal" ] \
-            && grep -E 'claw-device-bridge|claw-platform' "$REPORT_DIR/dependency-tree.txt"; then
-            echo "::error::minimal reintroduced platform or device bridge dependencies"
-            exit 1
-          fi
+          python3 -B scripts/forbidden-dependencies.py \
+            --variant "${{ matrix.variant }}" --tree "$REPORT_DIR/dependency-tree.txt"
       - name: Build claw
         if: matrix.target != 'aarch64-unknown-linux-gnu'
         run: |
@@ -378,15 +407,18 @@ jobs:
         run: |
           scratch="$RUNNER_TEMP/microduck-linux-build"
           mkdir -p "$scratch/cargo" "$scratch/build" "$CARGO_TARGET_DIR"
+          verify_image="$(sed -n 's/^# IMAGE-REF: //p' docker/verify.Dockerfile)"
+          test -n "$verify_image"
+          test "$(printf '%s\n' "$verify_image" | wc -l)" -eq 1
           docker build --platform linux/amd64 -f docker/verify.Dockerfile \
-            -t fsq-claw-verify:20261207 .
+            -t "$verify_image" .
           docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/work,readonly" \
             --mount "type=bind,source=$PWD/$CARGO_TARGET_DIR,target=/target" \
             --mount "type=bind,source=$scratch/cargo,target=/cargo" \
             --mount "type=bind,source=$scratch/build,target=/build" \
             -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e MICRODUCK_BUILD_DIR=/build \
-            -w /work fsq-claw-verify:20261207 sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu \
+            -w /work "$verify_image" sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu \
             | tee "$REPORT_DIR/embedded-builder.txt"
       - name: Verify binary architecture and size
         run: |
@@ -497,8 +529,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.15.2"
-      - uses: dtolnay/rust-toolchain@1.99.1
+          python-version: "3.15.3"
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: actions/cache@v4
         with:
           path: |
@@ -529,69 +561,20 @@ jobs:
   gui:
     name: GUI Quality Gate
     runs-on: ubuntu-latest
-    outputs:
-      node_version: ${{ steps.gui_provenance.outputs.node_version }}
-      npm_version: ${{ steps.gui_provenance.outputs.npm_version }}
-      npm_registry: ${{ steps.gui_provenance.outputs.npm_registry }}
-      npm_audit_json_sha256: ${{ steps.npm_audit.outputs.json_sha256 }}
-      npm_audit_exit_code: ${{ steps.npm_audit.outputs.exit_code }}
-      npm_audit_outcome: ${{ steps.npm_audit.outputs.full_outcome }}
-      npm_audit_production_json_sha256: ${{ steps.npm_audit.outputs.production_json_sha256 }}
-      npm_audit_production_exit_code: ${{ steps.npm_audit.outputs.production_exit_code }}
-      npm_audit_production_outcome: ${{ steps.npm_audit.outputs.production_outcome }}
-    defaults:
-      run:
-        working-directory: crates/claw-gui
-    env:
-      GUI_AUDIT_DIR: ${{ github.workspace }}/artifacts/gui-audit
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.15.2"
-      - name: UI/UX scorecard hard gate
-        working-directory: ${{ github.workspace }}
-        run: >-
-          python -B scripts/quality-native-gates.py --gate ui-ux-score
-
+          python-version: "3.15.3"
       - name: UI/UX scorecard contracts
-        working-directory: ${{ github.workspace }}
         run: >-
           python -B scripts/quality-native-gates.py --gate ui-ux-scorecard-contract
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: crates/claw-gui/package-lock.json
-      - name: Record Node, npm, and registry provenance
-        id: gui_provenance
-        working-directory: ${{ github.workspace }}
-        run: python -B scripts/quality-ci.py gui-provenance
-      - name: Install locked dependencies without lifecycle scripts
-        run: npm ci --ignore-scripts
-      - name: Typecheck
-        run: npm run typecheck
-      - name: Lint
-        run: npm run lint
-      - name: Test
+      - name: Test native GPUI entrypoint
         run: >-
-          python -B ../../scripts/quality-ci.py test --format Vitest -- npm test -- --run
-
-      - name: Build
-        run: npm run build
-      - name: Audit full and production dependencies with shared fail-closed parser
-        id: npm_audit
-        working-directory: ${{ github.workspace }}
+          python -B scripts/quality-ci.py test --format Cargo --section-kind "unittests src/native/mod.rs" --section-bin claw_gpui -- cargo test --locked -p claw-gui --no-default-features --features native --bin claw-gpui
+      - name: Build native GPUI release binary
         run: >-
-          python -B scripts/quality-ci.py gui-audits
-
-      - name: Upload npm audit evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: npm-audit-evidence
-          path: ${{ env.GUI_AUDIT_DIR }}
+          cargo build --locked --release -p claw-gui --no-default-features --features native --bin claw-gpui
           if-no-files-found: warn
   security:
     name: Security Boundaries and Audit
@@ -612,7 +595,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Check out RustSec advisory database
         uses: actions/checkout@v4
         with:
@@ -620,7 +603,7 @@ jobs:
           ref: ${{ env.RUSTSEC_DB_REVISION }}
           path: rustsec-advisory-db
           fetch-depth: 1
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: actions/cache@v4
         with:
           path: |
@@ -687,6 +670,7 @@ jobs:
       - repository-hygiene
       - test
       - recovery-contracts
+      - formal-models
       - hardware-contracts
       - binary-size
       - windows-binary-size
@@ -698,7 +682,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Download binary artifact evidence
         if: always()
         continue-on-error: true
@@ -725,7 +709,8 @@ jobs:
             --needs-json - \
             --binary-evidence-dir "$BINARY_EVIDENCE_DIR" \
             --audit-evidence-dir "$AUDIT_EVIDENCE_DIR" \
-            --output-dir artifacts/quality-gate
+            --output-dir artifacts/quality-gate \
+            --enforce-verified
       - name: Upload evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -733,8 +718,3 @@ jobs:
           name: quality-gate-evidence
           path: artifacts/quality-gate
           if-no-files-found: error
-      - name: Enforce complete evidence
-        if: always()
-        env:
-          EVIDENCE_STATUS: ${{ steps.evidence.outputs.status }}
-        run: test "$EVIDENCE_STATUS" = "VERIFIED"

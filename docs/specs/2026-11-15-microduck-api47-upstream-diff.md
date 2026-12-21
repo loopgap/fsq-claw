@@ -1,5 +1,7 @@
 # Microduck API 47 对照上游 main 与控制权/硬件映射核验（2026-11-15）
 
+> 状态（2026-12-19）：历史核验记录（带固定 SHA，证据性质）。当前事实以 [STATUS.md](../STATUS.md) 与 [CLAW_RUNTIME_ARCHITECTURE.md](../CLAW_RUNTIME_ARCHITECTURE.md) 为准。
+
 证据分级：B = 本地代码/固定源码树（file:line 可查）；C = 上游官方 fetch（URL 标注，main 内容随提交变化）；E = 本文件提出尚未运行的设计。上游 fetch 时刻的 main 为 `API_VERSION = 61`；固定基线 = `d13be2c1a2f4b1e0b0e499b08b92f870518b1384`（API 47，robotd 0.18.4 重建源）。
 
 ## 0. 固定 SHA 登记状态（执行书 §2.1 前提一）

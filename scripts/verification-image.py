@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,29 +10,31 @@ import re
 import shutil
 import stat
 import subprocess
+import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
 CAPABILITY_PROBE = " && ".join((
-    "shellcheck --version | sed -n 2p | grep -q 'version: 0.10.0'",
+    "shellcheck --version | sed -n 2p | grep -Fqx 'version: 0.10.0'",
     "qemu-aarch64 --version | grep -q 'qemu-aarch64'",
     "fsq-deploy-aarch64-cc -dumpmachine | grep -qx aarch64-linux-gnu",
     "fsq-deploy-x86_64-cc -dumpmachine | grep -qx x86_64-linux-gnu",
-    "rustc --version | grep -q '1.99.1'",
-    "cargo --version | grep -q '1.99.1'",
-    "cargo audit --version | grep -qx 'cargo-audit-audit 0.22.1'",
+    r"rustc --version | grep -Eq '^rustc 1\.100\.1 \('",
+    r"cargo --version | grep -Eq '^cargo 1\.100\.1 \('",
+    "cargo audit --version | grep -Fqx 'cargo-audit-audit 0.22.1'",
+    "RUSTUP_AUTO_INSTALL=0 rustc +1.99.1 --print sysroot | grep -Fxq \"$(readlink /opt/fsq-deploy-rust)\"",
+    "test -d /opt/fsq-deploy-rust/lib/rustlib/aarch64-unknown-linux-gnu/lib",
     "rg --version | grep -q '^ripgrep '",
     "git --version",
     "bash --version | grep -q 'GNU bash'",
     "python3 --version",
     "patch --version | grep -q 'GNU patch'",
-    "uv --version | grep -q 'uv 0.13.7'",
-    "uv run --no-project --offline --no-python-downloads --python 3.15.0b1 python --version | grep -qx 'Python 3.15.0b1'",
-    "uv run --no-project --offline --no-python-downloads --python 3.15.2 python --version | grep -qx 'Python 3.15.2'",
-    "node --version | grep -q '^v22\\.'",
-    "npm --version",
-    "pkg-config --atleast-version=2.70 glib-2.0 && pkg-config --exists gobject-2.0 gio-2.0 gtk+-3.0 webkit2gtk-4.1",
-    "test -d /opt/fsq-npm-cache/_cacache",
+    r"uv --version | grep -Eq '^uv 0\.13\.15( |$)'",
+    "uv run --no-project --offline --no-python-downloads --managed-python --python 3.15.3 python --version | grep -Fqx 'Python 3.15.3'",
+    "pkg-config --atleast-version=2.70 glib-2.0 && pkg-config --exists gobject-2.0 gio-2.0",
+    # GPUI needs the linkable development libraries even on headless test hosts.
+    "printf '%s\\n' '#include <xkbcommon/xkbcommon-x11.h>' '#include <wayland-client.h>' "
+    "'int main(void) { return 0; }' | cc -x c - -o /dev/null -lxkbcommon-x11 -lxkbcommon -lxcb -lwayland-client",
     "sh /opt/fsq-test-deploy-toolchain.sh",
     "/opt/fsq-mujoco4/venv/bin/python -c \"import mujoco, numpy; assert mujoco.__version__ == '4.0.0' and numpy.__version__ == '2.5.5'\"",
     "test -e /lib/ld-linux-aarch64.so.1",
@@ -46,10 +47,6 @@ IMAGE_PROOF_SOURCE_FILES = (
     "scripts/verification-image.py",
     "scripts/quality-container.py",
 )
-GUI_AUDIT_PATHS = {
-    "full": "/run/fsq-claw-npm-audit.json",
-    "production": "/run/fsq-claw-npm-audit-production.json",
-}
 
 
 def require(condition, message):
@@ -115,53 +112,23 @@ def verify_image_proof(root=ROOT, environ=None):
     return 0
 
 
-def _source_snapshot_digest(root):
-    spec = importlib.util.spec_from_file_location("quality_check", Path(__file__).with_name("quality-check.py"))
-    require(spec is not None and spec.loader is not None, "quality-check source loader unavailable")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.source_snapshot_digest(module.source_snapshot(root))
-
-
-def read_gui_audit(production=False, root=ROOT, environ=None):
-    """Read a host-provided npm audit report bound to this image proof."""
-    proof = read_image_proof(root, environ)
-    if proof is None or "guiAudits" not in proof:
-        return None
-    audits = proof["guiAudits"]
-    require(isinstance(audits, dict) and set(audits) == {"sourceSnapshotContentSha256", "reports"},
-            "GUI audit proof is invalid")
-    require(isinstance(audits["sourceSnapshotContentSha256"], str) and
-            re.fullmatch(r"[0-9a-f]{64}", audits["sourceSnapshotContentSha256"]) and
-            audits["sourceSnapshotContentSha256"] == _source_snapshot_digest(root),
-            "GUI audit source snapshot does not match")
-    reports = audits["reports"]
-    require(isinstance(reports, dict) and set(reports) == {"full", "production"},
-            "GUI audit reports are incomplete")
-    name = "production" if production else "full"
-    for descriptor in reports.values():
-        require(isinstance(descriptor, dict) and set(descriptor) == {"processExitCode", "sha256"},
-                "GUI audit report descriptor is invalid")
-        require(type(descriptor["processExitCode"]) is int and descriptor["processExitCode"] in (0, 1, 2),
-                "GUI audit process exit code is invalid")
-        require(isinstance(descriptor["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", descriptor["sha256"]),
-                "GUI audit report digest is invalid")
-    descriptor = reports[name]
-    code, digest = descriptor["processExitCode"], descriptor["sha256"]
-    path = Path(GUI_AUDIT_PATHS[name])
-    info = path.lstat()
-    require(stat.S_ISREG(info.st_mode) and not path.is_symlink() and
-            not getattr(info, 'st_file_attributes', 0) & 0x400,
-            "GUI audit report must be a regular file")
-    with path.open("rb") as stream:
-        raw = stream.read(4 * 1024 * 1024 + 1)
-    require(0 < len(raw) <= 4 * 1024 * 1024, "GUI audit report size is invalid")
-    require(hashlib.sha256(raw).hexdigest() == digest, "GUI audit report hash mismatch")
-    try:
-        output = raw.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise ValueError("GUI audit report is not UTF-8") from error
-    return code, output
+def local_copy_sources_exist(root, dockerfile):
+    """Every non --from= COPY must reference a local source that exists on disk."""
+    for line in dockerfile.splitlines():
+        match = re.match(r'^\s*COPY\s+(.*)$', line)
+        if not match:
+            continue
+        tokens = match.group(1).split()
+        if tokens and tokens[0].startswith('--from='):
+            continue
+        require(len(tokens) >= 2, f'Dockerfile COPY is missing source or destination: {line}')
+        sources = tokens[:-1]
+        for source in sources:
+            if any(mark in source for mark in ('*', '?', '[')):
+                parent = root / source.rsplit('/', 1)[0]
+                require(parent.is_dir(), f'Dockerfile COPY glob source parent is missing: {source}')
+                continue
+            require((root / source).exists(), f'Dockerfile COPY local source is missing: {source}')
 
 
 def image_contract(root):
@@ -170,7 +137,7 @@ def image_contract(root):
     tags = re.findall(r'^# IMAGE-REF:\s*(\S+)\s*$', dockerfile, re.MULTILINE)
     require(len(tags) == 1 and re.fullmatch(r'fsq-claw-verify:[a-zA-Z0-9_.-]+', tags[0]),
             'expected one registered Dockerfile IMAGE-REF tag')
-    pins = re.findall(r'IMAGE-ID-PIN:?\s*(sha256:[0-9a-fA-F]{64})', dockerfile)
+    pins = re.findall(r'^# IMAGE-ID-PIN:\s*(sha256:[0-9a-fA-F]{64})\s*$', dockerfile, re.MULTILINE)
     require(len(pins) == 1, 'expected one Dockerfile IMAGE-ID-PIN')
     references = re.findall(r'^\s*(?:FROM\s+|COPY\s+--from=)(\S+)', dockerfile, re.MULTILINE)
     require(references and not any(ref.startswith('fsq-claw-') for ref in references),
@@ -178,11 +145,29 @@ def image_contract(root):
     require('ghcr.io/astral-sh/uv' in dockerfile and
             'RUN python /opt/fsq-mujoco4/test_mujoco4.py' in dockerfile,
             'Dockerfile is missing the uv/MuJoCo build self-check')
+    rust_version = tomllib.loads((root / 'rust-toolchain.toml').read_text(encoding='utf-8'))['toolchain']['channel']
+    rust_bases = re.findall(r'^FROM\s+(rust:[^\s@]+)@sha256:[0-9a-f]{64}\s+AS\s+rust\s*$',
+                            dockerfile, re.MULTILINE)
+    require(rust_bases == [f'rust:{rust_version}-bookworm'],
+            'verification image Rust base must use the pinned stable Rust toolchain and bookworm')
+    docker_db = re.findall(
+        r'git -C /audit-db fetch --depth=1 https://github\.com/RustSec/advisory-db ([0-9a-f]{40})',
+        dockerfile)
     for name in ('embedded-builder.Dockerfile', 'mujoco4.Dockerfile'):
         require(not (root / 'integrations/microduck' / name).exists(), f'redundant Dockerfile: {name}')
     workflow = (root / '.github/workflows/quality.yml').read_text(encoding='utf-8')
     require(not re.search(r'embedded-builder\.Dockerfile|mujoco4\.Dockerfile|fsq-microduck-builder', workflow)
             and '-f docker/verify.Dockerfile' in workflow, 'CI must use the shared verification Dockerfile')
+    workflow_db = re.findall(r'^\s*RUSTSEC_DB_REVISION:\s*"([0-9a-f]{40})"\s*$',
+                             workflow, re.MULTILINE)
+    require(len(docker_db) == len(workflow_db) == 1 and docker_db == workflow_db,
+            'Docker and CI must pin the same RustSec advisory database revision')
+    local_copy_sources_exist(root, dockerfile)
+    require('IMAGE-REF:' in workflow
+            and '-t "$verify_image"' in workflow
+            and '-w /work "$verify_image" sh scripts/check-microduck-linux.sh' in workflow
+            and not re.search(r'fsq-claw-verify:[a-zA-Z0-9_.-]+', workflow),
+            'CI build and run must consume the Dockerfile IMAGE-REF')
     return tags[0], pins[0].lower()
 
 

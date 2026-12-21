@@ -7,7 +7,7 @@
 
 use claw_api::SearchResult;
 pub use claw_api::{EccCorrection, EccSignal, EccStage, ecc_verdict, ecc_verdict_source};
-use claw_memory::compression::{CompressionConfig, CompressionStrategy};
+use claw_memory::compression::CompressionConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -315,9 +315,10 @@ impl PromptAssembler {
     }
 }
 
-/// Compression policy derived from runtime capability instead of a fixed
-/// threshold. It preserves more recent turns for larger models and uses a
-/// cheaper prune strategy for constrained/embedded models.
+/// Compression budget derived from runtime capability instead of a fixed
+/// threshold. It preserves more recent turns for larger models; the projection
+/// is deterministic tool-output pruning plus hard-budget eviction, with no
+/// model call on this path.
 #[derive(Debug, Clone)]
 pub struct AdaptiveCompressionPolicy {
     pub trigger_tokens: usize,
@@ -329,11 +330,6 @@ impl AdaptiveCompressionPolicy {
     pub fn for_runtime(capabilities: ModelCapabilities) -> Self {
         let trigger_tokens = capabilities.context_window.saturating_mul(85) / 100;
         let target_tokens = capabilities.context_window.saturating_mul(68) / 100;
-        let strategy = if capabilities.scale == ModelScale::Small {
-            CompressionStrategy::Prune
-        } else {
-            CompressionStrategy::Hybrid
-        };
 
         Self {
             trigger_tokens: trigger_tokens.max(1),
@@ -341,7 +337,6 @@ impl AdaptiveCompressionPolicy {
                 max_tokens: trigger_tokens.max(1),
                 target_tokens: target_tokens.max(1).min(trigger_tokens.max(1)),
                 preserve_recent_turns: capabilities.preserve_recent_turns,
-                strategy,
             },
         }
     }
@@ -933,7 +928,6 @@ mod tests {
         ));
         assert_eq!(small.config.preserve_recent_turns, 2);
         assert!(large.config.preserve_recent_turns > small.config.preserve_recent_turns);
-        assert!(matches!(small.config.strategy, CompressionStrategy::Prune));
     }
 
     #[test]

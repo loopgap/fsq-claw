@@ -1001,7 +1001,7 @@ impl Agent {
         }
 
         // Maybe compress context before processing
-        if self.compressor.is_some() && self.maybe_compress() {
+        if self.compression_enabled && self.maybe_compress() {
             task_budget.charge_compaction().map_err(budget_error)?;
             budget_usage.record_compaction(&run_budget)?;
         }
@@ -1331,7 +1331,7 @@ impl Agent {
                     )
                     .await;
             }
-            if self.compressor.is_some() && self.maybe_compress() {
+            if self.compression_enabled && self.maybe_compress() {
                 task_budget.charge_compaction().map_err(budget_error)?;
                 budget_usage.record_compaction(&run_budget)?;
             }

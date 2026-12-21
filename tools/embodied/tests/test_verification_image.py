@@ -7,6 +7,8 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -17,9 +19,6 @@ ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location('verification_image', ROOT / 'scripts/verification-image.py')
 gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
-QUALITY_SPEC = importlib.util.spec_from_file_location('image_test_quality_check', ROOT / 'scripts/quality-check.py')
-quality = importlib.util.module_from_spec(QUALITY_SPEC)
-QUALITY_SPEC.loader.exec_module(quality)
 
 
 class VerificationImageTests(unittest.TestCase):
@@ -32,7 +31,10 @@ class VerificationImageTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         for name in ('docker/verify.Dockerfile', '.github/workflows/quality.yml',
-                     'scripts/verification-image.py', 'scripts/quality-container.py'):
+                     'rust-toolchain.toml', 'scripts/verification-image.py',
+                     'scripts/quality-container.py', 'docker/deploy-toolchain.sh',
+                     'docker/test-deploy-toolchain.sh',
+                     'integrations/microduck/tests/test_mujoco4.py'):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes((ROOT / name).read_bytes())
@@ -49,6 +51,31 @@ class VerificationImageTests(unittest.TestCase):
         self.edit('docker/verify.Dockerfile', lambda text: text + f'\n# IMAGE-REF: {self.tag}\n')
         with self.assertRaisesRegex(ValueError, 'one registered'):
             gate.image_contract(self.root)
+
+    def test_mainline_runner_uses_changed_image_pin_without_a_second_edit(self):
+        runner = runpy.run_path(str(ROOT / 'scripts/mainline-run.py'))
+        self.assertEqual(runner['IMAGE'], self.pin)
+        new_pin = 'sha256:' + '7' * 64
+        self.edit('docker/verify.Dockerfile', lambda text: text.replace(self.pin, new_pin))
+        self.assertEqual(runner['pinned_image_id'](self.root), new_pin)
+
+    def test_recipe_rejects_toolchain_drift_and_invalid_image_id_suffix(self):
+        for source, pattern, replacement, error in (
+                ('rust-toolchain.toml', r'channel = "[0-9.]+"', 'channel = "1.0.0"', 'Rust base'),
+                ('docker/verify.Dockerfile', r'COPY integrations/microduck/tests/test_mujoco4\.py',
+                 'COPY integrations/microduck/tests/does-not-exist.py', 'COPY local source is missing'),
+                ('docker/verify.Dockerfile', self.pin, self.pin + '0', 'IMAGE-ID-PIN'),
+                ('.github/workflows/quality.yml', r'RUSTSEC_DB_REVISION: "[0-9a-f]{40}"',
+                 'RUSTSEC_DB_REVISION: "' + '1' * 40 + '"', 'RustSec'),
+                ('.github/workflows/quality.yml', r'-t "\$verify_image"', '-t fsq-claw-verify:stale', 'IMAGE-REF')):
+            original = (ROOT / source).read_text(encoding='utf-8')
+            with self.subTest(source=source, error=error):
+                try:
+                    self.edit(source, lambda text: re.sub(pattern, replacement, text))
+                    with self.assertRaisesRegex(ValueError, error):
+                        gate.image_contract(self.root)
+                finally:
+                    (self.root / source).write_text(original, encoding='utf-8')
 
     def test_image_recipe_and_capability_contract_do_not_require_powershell(self):
         self.assertNotIn('pwsh', gate.CAPABILITY_PROBE)
@@ -80,7 +107,7 @@ class VerificationImageTests(unittest.TestCase):
             gate.image_contract(self.root)
         (self.root / 'docker/verify.Dockerfile').write_bytes((ROOT / 'docker/verify.Dockerfile').read_bytes())
         target = self.root / 'integrations/microduck/embedded-builder.Dockerfile'
-        target.parent.mkdir(parents=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text('FROM retired', encoding='utf-8')
         with self.assertRaisesRegex(ValueError, 'redundant Dockerfile'):
             gate.image_contract(self.root)
@@ -297,123 +324,12 @@ class VerificationImageTests(unittest.TestCase):
             gate.verify_image_proof(self.root, environment)
         run.assert_not_called()
 
-    def gui_audit_proof(self):
-        temporary = self.root / '.tmp'
-        temporary.mkdir()
-        (self.root / '.gitignore').write_text('.tmp/\n', encoding='utf-8')
-        for arguments in (('init', '--quiet'), ('add', '.'),
-                          ('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-                           'commit', '--quiet', '-m', 'fixture')):
-            subprocess.run(['git', *arguments], cwd=self.root, check=True, capture_output=True)
-        path, proof, environment = self.image_proof()
-        path.unlink()
-        path = temporary / 'proof.json'
-        environment['CLAW_VERIFY_IMAGE_PROOF'] = str(path)
-        paths = {name: str(temporary / (name + '.json')) for name in ('full', 'production')}
-        for name, filename in paths.items():
-            Path(filename).write_bytes((name + '\noriginal npm output\n').encode('utf-8'))
-        proof['guiAudits'] = dict(
-            sourceSnapshotContentSha256=quality.source_snapshot_digest(quality.source_snapshot(self.root)),
-            reports={name: dict(processExitCode=0, sha256=hashlib.sha256(Path(filename).read_bytes()).hexdigest())
-                     for name, filename in paths.items()})
-        self.publish_proof(path, proof, environment)
-        return path, proof, environment, paths
-
-    @staticmethod
-    def publish_proof(path, proof, environment):
-        raw = json.dumps(proof).encode('utf-8')
-        path.write_bytes(raw)
-        environment['CLAW_VERIFY_IMAGE_PROOF_SHA256'] = hashlib.sha256(raw).hexdigest()
-
-    def read_audit(self, path, environment, paths, production=False):
-        with mock.patch.object(gate, 'IMAGE_PROOF_PATH', str(path)), \
-             mock.patch.object(gate, 'GUI_AUDIT_PATHS', paths):
-            return gate.read_gui_audit(production, self.root, environment)
-
     def test_image_proof_reader_retains_identity_checks_without_capability_execution(self):
         path, proof, environment = self.image_proof()
         with mock.patch.object(gate, 'IMAGE_PROOF_PATH', str(path)), \
              mock.patch.object(gate.subprocess, 'run') as run:
             self.assertEqual(gate.read_image_proof(self.root, environment), proof)
         run.assert_not_called()
-
-    def test_gui_audit_absent_is_none_and_partial_image_identity_fails(self):
-        self.assertIsNone(gate.read_gui_audit(root=self.root, environ={}))
-        path, _, environment = self.image_proof()
-        self.assertIsNone(self.read_audit(path, environment, {}))
-        with self.assertRaisesRegex(ValueError, 'incomplete'):
-            gate.read_gui_audit(root=self.root, environ={'CLAW_VERIFY_RUN_TOKEN': 'a' * 32})
-
-    def test_gui_audit_reads_both_fixed_raw_reports_and_preserves_original_exit(self):
-        path, proof, environment, paths = self.gui_audit_proof()
-        for code in (0, 1, 2):
-            for production in (False, True):
-                name = 'production' if production else 'full'
-                proof['guiAudits']['reports'][name]['processExitCode'] = code
-                self.publish_proof(path, proof, environment)
-                with self.subTest(code=code, production=production):
-                    self.assertEqual(self.read_audit(path, environment, paths, production),
-                                     (code, Path(paths[name]).read_text(encoding='utf-8')))
-
-    def test_gui_audit_metadata_requires_both_exact_descriptors(self):
-        path, proof, environment, paths = self.gui_audit_proof()
-        original = copy.deepcopy(proof)
-        mutations = (
-            lambda item: item.update(guiAudits=None),
-            lambda item: item['guiAudits'].update(extra=True),
-            lambda item: item['guiAudits'].update(sourceSnapshotContentSha256=None),
-            lambda item: item['guiAudits'].update(reports={}),
-            lambda item: item['guiAudits']['reports'].update(production=None),
-            lambda item: item['guiAudits']['reports']['production'].update(extra=True),
-            lambda item: item['guiAudits']['reports']['production'].update(processExitCode=True),
-            lambda item: item['guiAudits']['reports']['production'].update(processExitCode=-1),
-            lambda item: item['guiAudits']['reports']['production'].update(sha256=None),
-        )
-        for mutation in mutations:
-            candidate = copy.deepcopy(original)
-            mutation(candidate)
-            self.publish_proof(path, candidate, environment)
-            with self.subTest(proof=candidate), self.assertRaises(ValueError):
-                self.read_audit(path, environment, paths)
-
-    def test_gui_audit_token_and_actual_source_drift_fail(self):
-        path, proof, environment, paths = self.gui_audit_proof()
-        bad_environment = dict(environment, CLAW_VERIFY_RUN_TOKEN='b' * 32)
-        with self.assertRaisesRegex(ValueError, 'run token'):
-            self.read_audit(path, bad_environment, paths)
-        (self.root / 'new-source.rs').write_text('fn changed() {}\n', encoding='utf-8')
-        with self.assertRaisesRegex(ValueError, 'source snapshot'):
-            self.read_audit(path, environment, paths)
-
-    def test_gui_audit_raw_hash_empty_size_and_utf8_fail(self):
-        path, proof, environment, paths = self.gui_audit_proof()
-        raw_path = Path(paths['full'])
-        for kind, raw in (('hash', b'tampered'), ('empty', b''),
-                          ('large', b'x' * (4 * 1024 * 1024 + 1)), ('utf8', b'\xff')):
-            raw_path.write_bytes(raw)
-            if kind != 'hash':
-                proof['guiAudits']['reports']['full']['sha256'] = hashlib.sha256(raw).hexdigest()
-                self.publish_proof(path, proof, environment)
-            with self.subTest(kind=kind), self.assertRaises(ValueError):
-                self.read_audit(path, environment, paths)
-        raw_path.write_bytes(b' ' * (4 * 1024 * 1024))
-        proof['guiAudits']['reports']['full']['sha256'] = hashlib.sha256(raw_path.read_bytes()).hexdigest()
-        self.publish_proof(path, proof, environment)
-        self.assertEqual(len(self.read_audit(path, environment, paths)[1]), 4 * 1024 * 1024)
-
-    def test_gui_audit_missing_or_linked_fixed_report_fails(self):
-        path, _, environment, paths = self.gui_audit_proof()
-        raw_path = Path(paths['full'])
-        target = raw_path.with_suffix('.actual')
-        raw_path.rename(target)
-        with self.assertRaises(FileNotFoundError):
-            self.read_audit(path, environment, paths)
-        try:
-            raw_path.symlink_to(target)
-        except (OSError, NotImplementedError):
-            self.skipTest('symlink creation unavailable')
-        with self.assertRaisesRegex(ValueError, 'regular file'):
-            self.read_audit(path, environment, paths)
 
 
 if __name__ == '__main__':

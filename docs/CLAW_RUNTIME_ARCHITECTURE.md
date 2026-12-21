@@ -12,7 +12,7 @@ Claw 当前采用 Windows-first 策略：先把桌面 Agent 的上下文、工�
 flowchart LR
     CLI["CLI"] --> RF["RuntimeFacade"]
     TUI["TUI"] --> RF
-    GUI["Desktop host: Tauri source, GPUI target"] --> RF
+    GUI["Desktop host: native GPUI"] --> RF
     HEADLESS["Headless host / claw serve"] --> RF
     GW["Optional HTTP gateway"] --> HEADLESS
     RF --> RC["RuntimeController"]
@@ -55,15 +55,17 @@ flowchart LR
 - 在最近历史中保留旧 fingerprint，使确认、恢复和取消可以绑定原始运行时快照；
 - 保留有限的旧 snapshot，使原 run 的续跑继续绑定原配置；request identity 本身由 Facade 和 `SessionManager` 管理。
 
-CLI、TUI、桌面与 headless host 的 Agent 对话都从 `RuntimeFacade` 进入，由 facade 为请求取得 `RuntimeController` lease。桌面当前以 Tauri/React 为迁移来源，GPUI 是目标宿主；迁移进度与切换验收见[GPUI 迁移说明](specs/2026-12-13-gpui-migration.md)。当前 Tauri `start_run` 是 canonical 启动命令，`stream_message` 仅是旧客户端兼容适配器。展示层只负责输入、状态呈现和明确的人工决策，不应复制 provider→tool 循环、直接切换 Agent model 或维护平行 provider/config 事实源。非对话命令若尚未有 facade projection，只能以明确的 `Unavailable` 暴露，不能自行创建第二套 policy/registry。
+CLI、TUI、桌面与 headless host 的 Agent 对话都从 `RuntimeFacade` 进入，由 facade 为请求取得 `RuntimeController` lease。桌面宿主为原生 GPUI（`claw-gpui` 二进制）；历史迁移背景见[GPUI 迁移说明](specs/2026-12-13-gpui-migration.md)。`start_run` 是 canonical 启动命令。展示层只负责输入、状态呈现和明确的人工决策，不应复制 provider→tool 循环、直接切换 Agent model 或维护平行 provider/config 事实源。非对话命令若尚未有 facade projection，只能以明确的 `Unavailable` 暴露，不能自行创建第二套 policy/registry。
 
 Linux `claw serve` 也使用 `RuntimeFacade`。一个宿主绑定一个操作者身份和持久线程，socket 目录仅限其所有者访问。可选 Rust 网关核对 HTTP 凭据后转发身份，宿主核对同 UID 的 Unix 对端和运行所属线程。确认时还核对当前等待动作的快照指纹及事件序号，然后恢复原 `run_id`。每次订阅先发送快照，遇到序号缺口时重新读取快照。
 
-Microduck 巡检通过受信宿主指定 `robotd` socket 来启用。`RuntimeServices` 注册只读 `microduck_health`，并把规范化的 socket 路径加入新快照的指纹。单独的巡检装配只授予 `device-read`；Linux 宿主同时指定独立 agent socket 并显式启用运动时，使用 `start_with_microduck_motion` 注册受限运动工具及其 capability。宿主把健康与运动工具绑定到同一物理资源，daemon session 和动作反馈另行核对；该端点绑定不证明真机设备身份或校准。工具仍由同一 `ExecutionKernel` 校验并审计。[开发说明](DEV.md#linux-无界面宿主) · [Microduck 仿真补丁](../integrations/microduck/README.md)
+Microduck 巡检通过受信宿主指定 `robotd` socket 来启用。`RuntimeServices` 注册只读 `microduck_health`，并把规范化的 socket 路径加入新快照的指纹。健康与运动工具实现位于扩展 crate `claw-microduck`（单向依赖 `claw-api`/`claw-device-bridge`，不反向依赖 runtime/tools；测试夹具经 dev-dependency 引用 `claw-tools`）；宿主经 `ExtensionHost` 契约装配、注册工具并绑定原始 scope 解析器。单独的巡检装配只授予 `device-read`；Linux 宿主同时指定独立 agent socket 并显式启用运动时，使用 `start_with_microduck_motion` 注册受限运动工具及其 capability。宿主把健康与运动工具绑定到同一物理资源，daemon session 和动作反馈另行核对；该端点绑定不证明真机设备身份或校准。工具仍由同一 `ExecutionKernel` 校验并审计。[开发说明](DEV.md#linux-无界面宿主) · [Microduck 仿真补丁](../integrations/microduck/README.md)
 
 已绑定 Microduck 的快照通过 `GET /v1/runtime` 提供 `microduck` 描述。描述列出健康工具的 RPC、权限名称、超时、帧限制和参数要求，并区分固定源码、FakeIo 和实机证据。API 47 是固定上游的参考版本。设备停止仍由 `robotd` 负责，`robot.stop` 的语义限于清除速度意图；停止 ACK 不证明安全状态已经确认。运动默认关闭，显式装配的动作证据目前仅在 `--fake` 中验证，实机运动限制与物理目标达到仍未验收。描述与已注册工具共享约束，旧版只读快照的指纹算法继续适用。[HTTP 契约](specs/claw-http-v1.openapi.json)
 
 显式 `CommandRequest.skill_invocations` 与模型调用 `skill_run` 共用冻结技能步骤和 GraphRunner。CLI `skill run` 与 HTTP 原请求入口保留去重、原 lease、预算、确认续跑及 ACK；显式技能执行不调用 provider。`agent.skill_guidance` 的 `structured`/`concise` 只选择目录投影，不改变执行或授权。`RuntimeFacade::preview_skills` 校验参数及工具可见性并生成有指纹的只读计划，前序步骤结果保持未绑定；预览不取得动作许可或保证运行成功。
+
+CLI `tool test` 复用 facade 既有 admitted 单工具链（`start_tool` → 快照轮询 → `resume` 确认 → `tool_outcome`），产生持久化 run 身份与快照；只读探针直接准入，副作用工具等待显式确认（未 resume 不执行），被拒工具 fail-closed。CLI `memory clear` 经既有 `facade.clear_memory()` 投影表面；`memory store` 是运维旁路，默认不可达，仅显式 `--allow-maintenance-write` 放行，不经 facade 准入/审计。
 
 ## 2.1 Runtime snapshot 与配置切换
 
@@ -87,7 +89,7 @@ CLI、TUI、GUI 每个请求都要携带稳定的 `thread_id`、`request_id`、�
 
 GUI 按 UTF-8 JSON 实际长度检查 8 MiB 本地输入暂存，图片先检查 Base64 长度下界再读取；该上限不替代运行时、传输和上下文限制。HTTP 网关在宿主 I/O 前以 413 拒绝超限，分别报告 HTTP body 或含末尾换行的宿主帧层及 262144 B 上限；截断请求的完整实测长度未知时返回空值。明确拒绝时保留可编辑草稿。
 
-已接纳 chat 进入 `context`/`resource_limit` 终态 Failed 后，`RuntimeFacade::get_failed_run_input` 从原持久请求生成 `RunInput`，保留 thread/request/run 与有序附件；活跃、恢复中和显式工具/技能请求不提供编辑恢复。图片核对原 owner、输入位置、来源与完整性，完整 JSON/Base64 回复先受当前 `max_item_bytes` 约束。`get_latest_run_snapshot` 包含更新的 ACK receipt，避免重启后把旧失败显示为最新运行。Tauri 和 GUI 只适配这两条只读接口：用户显式恢复到空草稿，修改后提交新身份；不撤销原 User、不自动发送、不刷新原预算。读取期间的新草稿、线程切换和迟到结果受到保护。恢复输入不证明之前的工具未执行，操作者仍需查看原运行。
+已接纳 chat 进入 `context`/`resource_limit` 终态 Failed 后，`RuntimeFacade::get_failed_run_input` 从原持久请求生成 `RunInput`，保留 thread/request/run 与有序附件；活跃、恢复中和显式工具/技能请求不提供编辑恢复。图片核对原 owner、输入位置、来源与完整性，完整 JSON/Base64 回复先受当前 `max_item_bytes` 约束。`get_latest_run_snapshot` 包含更新的 ACK receipt，避免重启后把旧失败显示为最新运行。原生 GUI 只适配这两条只读接口：用户显式恢复到空草稿，修改后提交新身份；不撤销原 User、不自动发送、不刷新原预算。读取期间的新草稿、线程切换和迟到结果受到保护。恢复输入不证明之前的工具未执行，操作者仍需查看原运行。
 
 跨 presentation 的运行事件使用 `claw-api::RuntimeEvent`，包含 `trace_id`、可选 `run_id`、单调 `sequence`、snapshot fingerprint 和结构化 `RuntimeEventKind`。UI 可以把它适配成自己的渲染事件，但不能重新定义核心错误、确认、恢复或 ACK 语义。事件缺口必须通过 run/thread snapshot 补偿，最终 assistant 消息以 durable completion 为准。
 
@@ -137,8 +139,9 @@ Assistant 的 `tool_calls` 与所有匹配 `tool_call_id` 的 Tool 结果形成�
 `claw-runtime::intelligence` 是无 provider 副作用的确定性策略层，不能自行执行工具、修改配置或写入代码。它把当前运行时预算映射为 `Small | Balanced | Large` 能力档位：
 
 - `MemoryRouter` 将已有 SQLite 记忆按 `procedural`、`semantic`、`episodic` 标签/来源分层，并按相关度、重要性和每层配额选择；条目以带来源、明确非可信边界的 JSON 注入普通 `User` evidence lane，不得进入 pinned/system 指令区，也不得被当作用户指令；
+- SQLite FTS5/BM25 召回 top-K 后在 Rust 重排 `score × importance_factor × 2^(-age_days/τ)`（τ=30 天，`importance_factor = 0.5 + 0.5×importance`）；`promoted`/`long-term`/`approved_candidate`（前向兼容 `pinned`/`curated`）豁免年龄衰减。软降权不删除任何行、召回条数不因衰减减少；复用既有 `created_at`/`importance` 列，零 schema 迁移，不引入向量或访问频次列；
 - `PromptAssembler` 仅在启用 KGR/反思或存在显式智能策略时拼接运行时约束，保持系统提示短、可审计、可复现，不要求模型暴露隐藏推理；
-- `AdaptiveCompressionPolicy` 按上下文窗口和 embedded profile 选择触发阈值、保留最近轮数和 `Prune/Hybrid` 策略。显式 compressor 优先，未配置时才启用受限 fallback；
+- `AdaptiveCompressionPolicy` 只在 `EccLoop` 中计算上下文压力的目标 token 建议，不代表生产 Agent 已装配压缩器；生产实际生效的是硬预算选择（`compress_for_provider`/`compress_to_fit`：硬预算、最新请求、pinned、原子组）与确定性工具输出剪枝（旧 tool 输出替换为含原字节数与内容哈希指针的有界占位符，保留最近 tool 输出、最新请求、pinned、原子组；仅作投影，durable history 不删、按 run 可回查）。本地关键词摘要式 `Compressor` 已删除。provider 原生 compaction 与模型自摘要 opt-in 未接线，设计见 2026-12-19 规范 §8.3，列为后续项；
 - `SelfEvolutionPolicy` 只把反思产生的具体修订记录为带 `review_required` 的学习候选。候选进入隔离 candidate lane，普通 recall 不可检索；人工批准并提炼为受控规则后，才允许进入程序性记忆。它不会自动修改 skill、权限、工具策略或源码。
 - 运行时把 `review_required`/`rejected_candidate` 视为 recall deny 标签；候选先持久化并关联 `memory:<id>`，只有 `RuntimeFacade` 的人工 ECC review 才能将同一条记录转为 `approved_candidate`。审批失败或记忆更新失败时保持 fail-closed，允许后续重试，不把“ledger 已批准”误当成“候选可被模型召回”。
 
@@ -161,13 +164,13 @@ Assistant 的 `tool_calls` 与所有匹配 `tool_call_id` 的 Tool 结果形成�
 
 自主迭代只能产生元数据提案，不能直接改变 prompt、model、permission、plugin、source 或 workspace rule。每个高风险提案写入 SQLite `governance_changes` ledger，内容只包含目标、摘要、请求者、前后 SHA-256 fingerprint、状态和审计引用，不保存原始 prompt、模型回复、源码或凭据。
 
-生效顺序固定为：`Proposed → 人工 Approve/Reject → fingerprint 再校验 → 实际应用 → Applied`。核心的 `RuntimeFacade::apply_approved_model_change` 和 `apply_approved_agent_tool_profile` 由已注册的 Tauri 应用命令调用。GUI 工具 profile 和模型均接通提案、人工审批、显式应用和持久回读。模型选择器只提交提案，治理面板要求输入准确的已审模型；应用后核对配置、provider 快照的 generation/完整指纹和 Applied。回复丢失时保留候选，显式重试同一提案；迟到的旧 generation 不覆盖新投影。审批本身不构成应用完成，原生 Tauri 验收也不能由浏览器组件验证代替。
+生效顺序固定为：`Proposed → 人工 Approve/Reject → fingerprint 再校验 → 实际应用 → Applied`。核心的 `RuntimeFacade::apply_approved_model_change` 和 `apply_approved_agent_tool_profile` 由已注册的 GUI 应用命令调用。GUI 工具 profile 和模型均接通提案、人工审批、显式应用和持久回读。模型选择器只提交提案，治理面板要求输入准确的已审模型；应用后核对配置、provider 快照的 generation/完整指纹和 Applied。回复丢失时保留候选，显式重试同一提案；迟到的旧 generation 不覆盖新投影。审批本身不构成应用完成，原生 GUI 验收也不能由浏览器组件验证代替。
 
 durable 提案只保存元数据；应用调用另行提供候选模型或 profile，核心重新核对前后 fingerprint。审批必须有非空 reviewer identity；重复相同决定幂等，冲突决定返回 collision。运行时 snapshot 或候选内容发生变化时提案变为 stale，不能通过重新提交不同 payload 绕过审批。模型变更经过 `RuntimeController` 的 prepare/activate，工具 profile 只有在批准后影响新 lease；活跃 run 保持旧 snapshot/profile。ECC 审批与治理审批是两条独立链路，ECC 不得代替配置、权限、插件或源码审批；这两个应用方法也不提供任意 prompt、源码或 workspace rule 的通用应用能力。
 
 工具 profile 与 `Applied` 在原 SessionManager 的同一 SQLite 事务中提交，再发布内存投影；重复回执只读取原结果。模型提案通过 `RuntimeController::prepare` 绑定完整配置前后像，应用先原子保存并激活配置，再记录 `Applied`。这两种存储不能合成一个事务：后一阶段失败时，模型配置可能已生效。重启或丢回复后，调用者可用原提案和候选重试；只有当前完整后像匹配时才补记原 `Applied`，不会再次激活。其他配置变化、错误目标和只含模型名的旧指纹均返回 `GovernanceStale`，不自动回退或重新申请批准。活跃 lease 保持原快照。故障与集成验收进度见 [Microduck TODO](specs/2026-11-19-microduck-runtime-todo.md)。
 
-Tauri、TUI 和 GUI 只能通过 `RuntimeFacade`/governance commands 读取或修改治理状态。浏览器预览、自动任务和插件没有隐式 reviewer；不支持的能力返回明确错误或 `Unavailable`。路径类 source/rule target 必须落在受管工作区根内并拒绝绝对路径和 `..`，插件仍不得申请 protected core component。
+TUI 和原生 GUI 只能通过 `RuntimeFacade`/governance commands 读取或修改治理状态。浏览器预览、自动任务和插件没有隐式 reviewer；不支持的能力返回明确错误或 `Unavailable`。路径类 source/rule target 必须落在受管工作区根内并拒绝绝对路径和 `..`，插件仍不得申请 protected core component。
 
 ### 3.4.4 Agent 扩展、工具裁剪与核心保护
 
@@ -179,7 +182,7 @@ Claw 借鉴 Pi 的扩展模型：扩展可以由宿主注册工具、声明 bund
 
 `PluginManifest` 当前提供 manifest 元数据形状（版本、模式、可选来源/哈希/ABI 字段、资源限制和工具声明等）。`AgentToolProfile::resolve` 会校验这些元数据并把 `tool_names` 对照宿主已有 catalog，但不会加载插件、建立 host client 或把 manifest 的 descriptor/资源限制自动绑定到激活实例；因此这些字段和形状检查不能证明来源、语义完整的 descriptor 或 manifest 限制已绑定到实际激活，当前文档不把它们当作安装或激活安全保证。
 
-源码提供 `HostedPluginTool` 这一 broker-side proxy 适配器，但当前 `RuntimeServices`/`AgentToolProfile` 不会依据 manifest 自动实例化或注册它；生产运行时只提供显式的 `UnavailableHostedPluginClient` 无宿主实现，调用会返回 `NotFound`（测试 mock 不代表生产 host）。只有宿主显式提供 `HostedPluginClient` 并注册 proxy 时，代理才会接受协议版本正确且 `plugin_id`、`tool_name`、`trace_id`、`action_id`、`capability_token` 非空的 UTF-8 JSON envelope。构造时仅检查 timeout、输出字节和并发字段为正；调用时强制 timeout 与输出字节上限，`max_concurrency` 目前不是 proxy 自身的并发闸门，Agent 的 fan-out 上限来自 `RunBudget.max_concurrent_tools`。token 目前只是非空字段，不具备一次性或 action-bound 语义，也没有把 ABI、来源、完整 descriptor 或 manifest 限制绑定到 invocation。host 错误、超时、崩溃或协议错误只使当前调用进入明确失败/不确定状态，不能回退到进程内执行。真正的 Windows 受限 token/AppContainer、Job Object、私有 ACL named pipe 和 broker 委托尚未由当前仓库提供，Hosted proxy 不能据此宣称完成 OS 级隔离。
+源码提供 `HostedPluginTool` 这一 broker-side proxy 适配器（由非默认 `claw-tools/hosted-plugin` feature 门控，不在默认/高层 profile 中），但当前 `RuntimeServices`/`AgentToolProfile` 不会依据 manifest 自动实例化或注册它；生产运行时只提供显式的 `UnavailableHostedPluginClient` 无宿主实现，调用会返回 `NotFound`（测试 mock 不代表生产 host）。只有宿主显式提供 `HostedPluginClient` 并注册 proxy 时，代理才会接受协议版本正确且 `plugin_id`、`tool_name`、`trace_id`、`action_id`、`capability_token` 非空的 UTF-8 JSON envelope。构造时仅检查 timeout、输出字节和并发字段为正；调用时强制 timeout 与输出字节上限，`max_concurrency` 目前不是 proxy 自身的并发闸门，Agent 的 fan-out 上限来自 `RunBudget.max_concurrent_tools`。token 目前只是非空字段，不具备一次性或 action-bound 语义，也没有把 ABI、来源、完整 descriptor 或 manifest 限制绑定到 invocation。host 错误、超时、崩溃或协议错误只使当前调用进入明确失败/不确定状态，不能回退到进程内执行。真正的 Windows 受限 token/AppContainer、Job Object、私有 ACL named pipe 和 broker 委托尚未由当前仓库提供，Hosted proxy 不能据此宣称完成 OS 级隔离。
 
 插件必须使用宿主 `ToolRegistry` 的已注册实例，注册同名工具会失败，不能声称 builtin 工具属于插件，也不能申请 `RuntimeController`、`PolicyGate`、`GraphRunner`、checkpoint、audit、recovery、event ledger 或配置存储等 protected core component。当插件工具实际被宿主注册并接入执行链时，仍必须经过 `PolicyGate`、`ToolSemantics`、确认、审计、checkpoint 和 recovery；profile 只缩小能力面，不扩大宿主授予的 capability。InProcess 仅保留为显式治理批准的兼容逃生舱，需要精确 hash、重启生效和持久审计；它不是安全隔离，在含受托凭据、robot 或 embedded 部署中禁用。
 
@@ -304,9 +307,9 @@ Agent checkpoint/graph state 与长期记忆使用不同数据库，避免相互
 
 普通诊断日志由 Runtime 的 bounded writer 管理：`workspace.logs_dir` 可配置，默认保留 30 天、每 24 小时检查一次、队列容量 512。日志按 UTC 日期写入精确命名的 `claw-diagnostic-YYYY-MM-DD.jsonl`；队列满时非阻塞丢弃并累计 `dropped_records`，请求路径不会等待磁盘。只允许删除这个精确命名模式且早于 cutoff 的文件，`audit.jsonl`、checkpoint、backup、recovery 和未知文件永不进入该清理器。关闭时先 flush，再关闭 writer；Debug projection 展示清理错误和丢弃计数。
 
-GUI Tauri 只安装把结构化 `tracing` 事件转发到 Runtime writer 的 file layer，不初始化 stdout/stderr formatter，因此 Windows 桌面启动不会弹出终端面板。日志 visitor 只保留 level、target、message、error、reason、path、state、status 及可选的 `run_id`/`trace_id`，不记录用户 prompt 或完整模型回复；被排除字段在格式化之前就被跳过。运行身份来自 tracing span，事件字段可以覆盖 span 值；旧日志没有身份字段时仍可读取。
+原生 GUI 只安装把结构化 `tracing` 事件转发到 Runtime writer 的 file layer，不初始化 stdout/stderr formatter，因此 Windows 桌面启动不会弹出终端面板。日志 visitor 只保留 level、target、message、error、reason、path、state、status 及可选的 `run_id`/`trace_id`，不记录用户 prompt 或完整模型回复；被排除字段在格式化之前就被跳过。运行身份来自 tracing span，事件字段可以覆盖 span 值；旧日志没有身份字段时仍可读取。
 
-`RuntimeProjectionService::diagnostics` 是诊断的共享实现，Tauri `run_diagnostics` 只适配返回类型并检查宿主是否已关闭。`provider_available` 和 `memory_available` 表示本地服务可用，不能证明远端模型已连通；尚未采集的请求、token 和延迟指标返回 `null`。快照 generation/fingerprint、日志 I/O 原因和需要人工核对的恢复状态来自运行时。GUI 将拉取失败与健康状态分开展示，不能继续用旧健康徽标表示当前拉取成功。
+`RuntimeProjectionService::diagnostics` 是诊断的共享实现，GUI 诊断面板只适配返回类型并检查宿主是否已关闭。`provider_available` 和 `memory_available` 表示本地服务可用，不能证明远端模型已连通；尚未采集的请求、token 和延迟指标返回 `null`。快照 generation/fingerprint、日志 I/O 原因和需要人工核对的恢复状态来自运行时。GUI 将拉取失败与健康状态分开展示，不能继续用旧健康徽标表示当前拉取成功。
 
 最近日志从文件尾部以 8 KiB 块读取，按时间与过滤条件取得所需记录，避免每次刷新解析全部历史。单行上限为 128 KiB；超长行、UTF-8 或目录读取错误显式返回，诊断读取保留原有 flush 语义。此日志读取路径与审计、checkpoint 及其耐久规则分开管理。
 
@@ -330,7 +333,7 @@ Fetch 仅接受 HTTP/HTTPS，过滤非公网地址和 metadata/localhost 名称�
 
 ### 7.3 Credentials
 
-桌面 profile 使用 OS 原生 keyring backend，错误向上传播。嵌入式 profile 不编入 keyring，设备凭据需要由部署平台的 secret store 或受信网关注入，不能退化为提交到仓库的明文配置。
+桌面 profile 编入 `config-keyring`，`CredentialStore` 使用 OS 原生 keyring backend。运行时凭据解析链为 **环境变量 > OS 凭据库 > 配置文件**：高优先级命中即覆盖配置既有 key，env 优先于 keyring、keyring 优先于配置；两者皆无则保留配置值。keyring 读取失败或后端不可用时回退配置凭据继续启动，不阻塞进程。env/keyring 解析得到的密钥是运行时瞬态，不写回持久化配置层；日志与审计只记 provider 名，不记秘密。嵌入式 profile 不编入 keyring，设备凭据需要由部署平台的 secret store 或受信网关注入，不能退化为提交到仓库的明文配置。
 
 ### 7.4 Robot transport
 
@@ -350,11 +353,15 @@ Fetch 仅接受 HTTP/HTTPS，过滤非公网地址和 metadata/localhost 名称�
 
 | Profile | 编入 | 明确不编入 | 运行时默认 |
 |---|---|---|---|
-| `pc-agent` | cloud provider、fetch、shell、TUI、channels、Telegram、sandbox、keyring、mimalloc | GUI 由独立 Tauri crate 构建 | `PcAgent`；file read/write、shell、network capability |
-| `win-dev` | shell、channels、keyring、mimalloc | cloud、fetch、TUI、sandbox、device bridge | 轻量本地开发，不代表生产完整面 |
-| `linux-runtime` | cloud、fetch、shell、channels、sandbox、keyring、device bridge、mimalloc | TUI、Telegram | `PcAgent` 行为，Linux 宿主 |
+| `pc-agent` | cloud provider、fetch、shell、TUI、sandbox、keyring、mimalloc | GUI 由独立 claw-gui（GPUI）crate 构建 | `PcAgent`；file read/write、shell、network capability |
+| `win-dev` | shell、keyring、mimalloc | cloud、fetch、TUI、sandbox、device bridge | 轻量本地开发，不代表生产完整面 |
+| `linux-runtime` | cloud、fetch、shell、sandbox、keyring、device bridge、mimalloc | TUI | `PcAgent` 行为，Linux 宿主 |
 | `linux-embedded` | embedded config、device bridge | shell、cloud、TUI、network、sandbox、keyring、mimalloc | `EmbeddedAgent`；file-read，硬件连接后增加 device read/write |
 | `minimal` | embedded config | platform、device bridge、shell、cloud、TUI、network、sandbox、keyring、mimalloc | `EmbeddedAgent`；SQLite memory/checkpoint 与 file/search 基线 |
+
+桌面 GUI 语言偏好持久化在配置层 `gui.locale`（`"en"` 或 `"zh-CN"`，默认 `"en"`），经 `RuntimeSnapshot.config` 只读投影给 GUI，不建第二事实源。locale 变更只影响后续 lease/投影，不重写活跃 run；保存失败保留先前配置。
+
+工作区根与受管根经 `RuntimeFacade::workspace_projection` 只读投影（来源 durable config，后端不做 canonicalize；展示层不得增删根）。文件树、git 状态、统一 diff 读表面在 runtime 尚未接通，投影显式标为 `Unavailable`（带 reason）；facade 内不 shell git、不扫 FS，不自建第二事实源。
 
 几个容易混淆的边界：
 

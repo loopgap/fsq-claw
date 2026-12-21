@@ -3,14 +3,12 @@
 //! 测试 Agent.process() 在不同场景下的性能：
 //! - 纯文本响应
 //! - 工具调用场景
-//! - 压缩启用/禁用
 
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use claw_api::{Provider, Response, Tool, error::Result as ClawResult};
-use claw_memory::compression::{CompressionConfig, CompressionStrategy};
 use claw_runtime::agent::{Agent, AgentConfig};
 use claw_tools::registry::{PolicyGate, ToolProfile, default_registry};
 
@@ -90,17 +88,6 @@ fn create_agent() -> Agent {
     Agent::new(provider, vec![], AgentConfig::default())
 }
 
-fn create_agent_with_compressor(strategy: CompressionStrategy) -> Agent {
-    let provider = Arc::new(MockProvider);
-    let config = CompressionConfig {
-        max_tokens: 1000,
-        target_tokens: 500,
-        preserve_recent_turns: 2,
-        strategy,
-    };
-    Agent::with_compressor(provider, vec![], AgentConfig::default(), config)
-}
-
 fn create_agent_with_tools(tool_count: usize) -> Agent {
     let provider = Arc::new(MockProvider);
     let tools: Vec<Arc<dyn Tool>> = (0..tool_count)
@@ -151,36 +138,6 @@ fn bench_agent_process(c: &mut Criterion) {
                         let mut agent = create_agent();
                         // 通过多次 process 构建历史
                         build_history(&mut agent, msg_rounds).await;
-                        black_box(agent.process("new message").await.unwrap())
-                    })
-                })
-            },
-        );
-    }
-
-    group.finish();
-}
-
-fn bench_agent_process_with_compression(c: &mut Criterion) {
-    let mut group = c.benchmark_group("agent_compression");
-    group.sample_size(50);
-
-    for strategy in [
-        CompressionStrategy::Prune,
-        CompressionStrategy::Compact,
-        CompressionStrategy::Hybrid,
-    ] {
-        let strategy_name = format!("{:?}", strategy);
-        group.bench_with_input(
-            BenchmarkId::new("strategy", &strategy_name),
-            &strategy,
-            |b, strategy| {
-                let rt = tokio::runtime::Runtime::new().unwrap();
-                b.iter(|| {
-                    rt.block_on(async {
-                        let mut agent = create_agent_with_compressor(strategy.clone());
-                        // 构建足够历史触发压缩
-                        build_history(&mut agent, 20).await;
                         black_box(agent.process("new message").await.unwrap())
                     })
                 })
@@ -256,7 +213,6 @@ fn bench_tool_registry(c: &mut Criterion) {
 criterion_group!(
     agent_benches,
     bench_agent_process,
-    bench_agent_process_with_compression,
     bench_agent_process_with_tools,
     bench_policy_gate,
     bench_tool_registry,

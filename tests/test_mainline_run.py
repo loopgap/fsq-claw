@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import subprocess
@@ -91,8 +92,24 @@ class RunnerTests(unittest.TestCase):
         self.assertIn('--read-only', argv)
         self.assertIn(runner.OWNER_LABEL + '=' + owner, argv)
         self.assertEqual(self.spec, spec)
-        self.assertEqual(8_589_934_592, runner.BUDGET)
-        self.assertEqual(8_522_825_728, runner.STOP)
+        self.assertEqual(28_000_000_000, runner.BUDGET)
+        self.assertEqual(27_932_891_136, runner.STOP)
+        self.assertEqual(runner.BUDGET - 64 * 1024**2, runner.STOP)
+
+    def test_quality_and_verification_cache_budgets_match(self):
+        quality = runpy.run_path(str(ROOT / 'scripts/quality-check.py'))
+        target = runpy.run_path(str(ROOT / 'scripts/quality-target.py'))
+        container = runpy.run_path(str(ROOT / 'scripts/quality-container.py'))
+        guard = runpy.run_path(str(ROOT / 'scripts/verification-cache.py'))
+        budgets = (quality['CARGO_TARGET_BUDGET'], target['BUDGET'],
+                   container['CACHE_BUDGET'], guard['BUDGET'], runner.BUDGET)
+        self.assertEqual((28_000_000_000,) * len(budgets), budgets)
+        target['assert_budget'](28_000_000_000)
+        with self.assertRaises(ValueError):
+            target['assert_budget'](28_000_000_001)
+        guard['within_budget'](28_000_000_000)
+        with self.assertRaises(ValueError):
+            guard['within_budget'](28_000_000_001)
 
     def test_execution_argv_defaults_writable_home_without_spec_environment(self):
         spec = dict(self.spec, extraEnvironment=[])
@@ -165,10 +182,7 @@ class RunnerTests(unittest.TestCase):
         self.spec['extraMounts'] = ['type=bind,src=' + (self.root / source).as_posix() + ',dst=' + destination
             for source, destination in (
                 ('.tmp', '/repo/.tmp'),
-                ('.sisyphus/evidence', '/repo/.sisyphus/evidence'),
-                ('.tmp/container-gui/node_modules', '/repo/crates/claw-gui/node_modules'),
-                ('.tmp/container-gui/dist', '/repo/crates/claw-gui/dist'),
-                ('.tmp/container-gui/gen', '/repo/crates/claw-gui/src-tauri/gen'))]
+                ('.sisyphus/evidence', '/repo/.sisyphus/evidence'))]
         self.write_spec()
         snapshot_path = self.out / 'source-snapshot.json'
         runner.save(snapshot_path, self.snapshot)

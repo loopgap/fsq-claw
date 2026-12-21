@@ -1,9 +1,15 @@
 use async_trait::async_trait;
 use claw_api::{Result, Tool};
 use serde_json::Value;
+#[cfg(not(feature = "sandbox"))]
+use std::process::Stdio;
 use std::sync::OnceLock;
 #[cfg(not(feature = "sandbox"))]
-use tokio::process::Command;
+use std::time::Duration;
+#[cfg(not(feature = "sandbox"))]
+use tokio::io::AsyncRead;
+#[cfg(not(feature = "sandbox"))]
+use tokio::process::{Child, Command};
 #[cfg(not(feature = "sandbox"))]
 use tracing::error;
 use tracing::{info, warn};
@@ -347,7 +353,6 @@ impl ShellTool {
     }
 
     /// 检查命令是否危险（AST 级解析）
-    /// Made `pub(crate)` so `BashTool` can reuse the same security analysis.
     fn matching_dangerous_pattern(&self, command_lower: &str) -> Option<String> {
         self.config
             .dangerous_patterns
@@ -484,6 +489,120 @@ impl Default for ShellTool {
     }
 }
 
+#[cfg(not(feature = "sandbox"))]
+const SHELL_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(not(feature = "sandbox"))]
+async fn read_pipe<R: AsyncRead + Unpin>(mut pipe: Option<R>) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut bytes = Vec::new();
+    if let Some(pipe) = pipe.as_mut() {
+        pipe.read_to_end(&mut bytes).await?;
+    }
+    Ok(bytes)
+}
+
+#[cfg(not(feature = "sandbox"))]
+async fn terminate_process_tree(pid: Option<u32>, child: &mut Child) {
+    if let Some(pid) = pid {
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID"])
+                .arg(pid.to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        #[cfg(unix)]
+        {
+            // 子进程以独立进程组启动（pgid == pid），负号向整个进程组发送 SIGKILL。
+            let _ = Command::new("kill")
+                .arg("-KILL")
+                .arg(format!("-{pid}"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        #[cfg(not(any(windows, unix)))]
+        let _ = pid;
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+#[cfg(not(feature = "sandbox"))]
+async fn run_bounded_command(
+    config: &ShellConfig,
+    command: &str,
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    let mut process = Command::new(&config.shell_path);
+    match config.platform {
+        Platform::Wsl => {
+            process
+                .arg(&config.shell_flag)
+                .arg("sh")
+                .arg("-c")
+                .arg(command);
+        }
+        _ => {
+            process.arg(&config.shell_flag).arg(command);
+        }
+    }
+    process
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    process.process_group(0);
+
+    let mut child = process.spawn().map_err(|e| {
+        claw_api::ClawError::Tool(format!(
+            "Failed to execute command: {}. Is {} installed?",
+            e, config.shell_path
+        ))
+    })?;
+    let pid = child.id();
+    let stdout_task = tokio::spawn(read_pipe(child.stdout.take()));
+    let stderr_task = tokio::spawn(read_pipe(child.stderr.take()));
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(wait_result) => {
+            let status = wait_result.map_err(|e| {
+                claw_api::ClawError::Tool(format!("Failed to wait for command: {e}"))
+            })?;
+            let stdout = stdout_task
+                .await
+                .map_err(|e| claw_api::ClawError::Tool(format!("Failed to collect stdout: {e}")))?
+                .map_err(|e| claw_api::ClawError::Tool(format!("Failed to read stdout: {e}")))?;
+            let stderr = stderr_task
+                .await
+                .map_err(|e| claw_api::ClawError::Tool(format!("Failed to collect stderr: {e}")))?
+                .map_err(|e| claw_api::ClawError::Tool(format!("Failed to read stderr: {e}")))?;
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        Err(_) => {
+            terminate_process_tree(pid, &mut child).await;
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            Err(claw_api::ClawError::Tool(format!(
+                "Command timed out after {timeout:?} and process tree was terminated"
+            )))
+        }
+    }
+}
+
 #[async_trait]
 impl Tool for ShellTool {
     fn name(&self) -> &str {
@@ -552,7 +671,6 @@ impl Tool for ShellTool {
             let sandbox = Sandbox::with_resource_limits(
                 SandboxConfig {
                     time_limit: Duration::from_secs(30),
-                    ..SandboxConfig::default()
                 },
                 ResourceLimits {
                     memory_mb: 512,
@@ -567,49 +685,20 @@ impl Tool for ShellTool {
         }
 
         #[cfg(not(feature = "sandbox"))]
-        // 根据平台执行命令
-        let output = match self.config.platform {
-            Platform::Wsl => {
-                // WSL: wsl -e sh -c "command"
-                Command::new(&self.config.shell_path)
-                    .arg(&self.config.shell_flag)
-                    .arg("sh")
-                    .arg("-c")
-                    .arg(command)
-                    .output()
-                    .await
-            }
-            _ => {
-                Command::new(&self.config.shell_path)
-                    .arg(&self.config.shell_flag)
-                    .arg(command)
-                    .output()
-                    .await
-            }
-        };
+        let output = run_bounded_command(&self.config, command, SHELL_COMMAND_TIMEOUT).await?;
 
         #[cfg(not(feature = "sandbox"))]
         match output {
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
-                if output.status.success() {
-                    info!("Command executed successfully");
-                    Ok(stdout)
-                } else {
-                    error!("Command failed with status: {}", output.status);
-                    Err(claw_api::ClawError::Tool(format!(
-                        "Command failed: {}\n{}",
-                        output.status, stderr
-                    )))
-                }
+            output if output.status.success() => {
+                info!("Command executed successfully");
+                Ok(String::from_utf8_lossy(&output.stdout).to_string())
             }
-            Err(e) => {
-                error!("Failed to execute command: {}", e);
+            output => {
+                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                error!("Command failed with status: {}", output.status);
                 Err(claw_api::ClawError::Tool(format!(
-                    "Failed to execute command: {}. Is {} installed?",
-                    e, self.config.shell_path
+                    "Command failed: {}\n{}",
+                    output.status, stderr
                 )))
             }
         }
@@ -1102,5 +1191,49 @@ mod tests {
         let args = serde_json::json!({"command": dangerous_cmd});
         let result = tool.execute(args).await;
         assert!(result.is_err(), "Dangerous command should be blocked");
+    }
+
+    #[cfg(not(feature = "sandbox"))]
+    fn native_test_shell_config() -> ShellConfig {
+        #[cfg(windows)]
+        {
+            shell_for_platform(Platform::Windows).config
+        }
+        #[cfg(unix)]
+        {
+            shell_for_platform(Platform::Unix).config
+        }
+    }
+
+    #[cfg(not(feature = "sandbox"))]
+    #[tokio::test]
+    async fn test_non_sandbox_bounded_command_collects_output() {
+        let config = native_test_shell_config();
+        let output = run_bounded_command(&config, "echo bounded_ok", Duration::from_secs(5))
+            .await
+            .expect("command should complete");
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("bounded_ok"));
+    }
+
+    #[cfg(not(feature = "sandbox"))]
+    #[tokio::test]
+    async fn test_non_sandbox_bounded_command_timeout_terminates_process_tree() {
+        let config = native_test_shell_config();
+        #[cfg(windows)]
+        let command = "ping -n 11 127.0.0.1";
+        #[cfg(unix)]
+        let command = "sleep 10";
+        let started = std::time::Instant::now();
+        let result = run_bounded_command(&config, command, Duration::from_millis(200)).await;
+        let error = result.expect_err("slow command should time out");
+        assert!(
+            error.to_string().contains("timed out"),
+            "unexpected timeout error: {error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout should terminate promptly"
+        );
     }
 }

@@ -792,10 +792,22 @@ fn executable_library_dirs(bundle_dir: &Path, search_path: Option<&str>) -> Vec<
             {
                 return None;
             }
-            // 保留 missing/.. 和 symlink/..，由文件系统解析实际可达候选。
-            let mut dir = bundle_dir.join("bin").into_os_string();
-            dir.push(suffix);
-            Some(PathBuf::from(dir))
+            let mut dir = bundle_dir.join("bin");
+            for part in suffix.split('/').filter(|part| !part.is_empty()) {
+                // Windows 会在查找前折叠 missing/..。先解析实际目录，
+                // 使缺失目录、普通文件和符号链接的父级与目标平台一致。
+                #[cfg(windows)]
+                if part == ".." {
+                    dir = dir.canonicalize().ok()?;
+                    if !dir.is_dir() {
+                        return None;
+                    }
+                    dir.pop();
+                    continue;
+                }
+                dir.push(part);
+            }
+            Some(dir)
         })
         .collect()
 }
@@ -1549,6 +1561,24 @@ mod tests {
                     Some("$ORIGIN/../missing/../lib/claw"),
                     None,
                     false,
+                ),
+                (
+                    "valid-parent",
+                    Some("$ORIGIN/../lib/../lib/claw"),
+                    None,
+                    true,
+                ),
+                (
+                    "file-parent",
+                    Some("$ORIGIN/claw/../../lib/claw"),
+                    None,
+                    false,
+                ),
+                (
+                    "fallback-after-missing-parent",
+                    Some("$ORIGIN/../missing/../lib/claw:$ORIGIN/../lib/claw"),
+                    None,
+                    true,
                 ),
                 ("unknown-variable", Some("$ORIGIN/../$LIB"), None, false),
             ] {

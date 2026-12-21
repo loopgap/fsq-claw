@@ -10,7 +10,7 @@
 
 `3d15e4e` 的 attest11 及更早报告是各自绑定提交的历史验收，不能证明当前候选。历史复盘、原失败与裁决保存在[验收账本](../.sisyphus/evidence/baseline-20261107/闭环验收账本.md)及各 dated evidence 中。本文件不复制动态计数、得分、占用或性能值。
 
-本地软件门禁与 CI 产物、分发包、签名、SBOM、原生 Tauri/WebView2、真实模型、设备 HIL 和长测各有独立要求，具体见[质量门禁](QUALITY_GATES.md)。
+本地软件门禁与 CI 产物、分发包、签名、SBOM、原生 GPUI 桌面界面、真实模型、设备 HIL 和长测各有独立要求，具体见[质量门禁](QUALITY_GATES.md)。
 
 ## 当前实现
 
@@ -21,7 +21,7 @@
 | 预算与上下文 | 启动固定成本检查、截断结果拒绝、最新 User/pinned/工具组保护、条件压缩保存；原共享预算记录动态分项并持久化 | 数字是保守估算；按 run 目录选择、真实长回答及完整 wire/模型能力仍需验收 |
 | 存储与媒体 | SQLite/WAL、尾预约及容量对账、受管 MediaRef、备份校验与恢复核对沿共享存储路径；恢复不以空库替代损坏状态 | 媒体 GC 明确暂缓；真实相机来源、保护/备份交叉崩溃窗口及真实数据迁移仍待验收 |
 | 记忆 | 现有 SQLite/FTS5、MemoryRouter 和 ECC；字面查询、候选过滤、来源及预算修复已接通 | 不把词面召回当中文语义检索；事件摘要、时间/设备精确查询及跨会话效果仍开放 |
-| GUI 与治理 | GUI 使用后端事件/快照投影，错误、附件、ACK、导航和诊断已有分项验证；核心和 Tauri 已注册模型/profile 应用方法 | 前端只审批提案；实际应用至 `Applied` 持久化的失败窗口尚未收口，原生窗口证据未收齐 |
+| GUI 与治理 | GUI 使用后端事件/快照投影，错误、附件、ACK、导航和诊断已有分项验证；核心和原生 GUI 已注册模型/profile 应用方法 | 前端只审批提案；实际应用至 `Applied` 持久化的失败窗口尚未收口，原生窗口证据未收齐 |
 
 上下文诊断提交为 `39f957a`；原引用的历史验收 JSON 当前缺失，不能作为当前候选的源码、锁文件、两平台回归或日志摘要证据。查询先读活跃预算，再读持久记录，不重建 prompt 或刷新时钟；旧记录缺值保持未知。公开 HTTP 契约目前没有 run-diagnostics endpoint。
 
@@ -29,7 +29,7 @@ GUI 分项改动保存在 `8ef03d0`，取消和相机夹具校准保存在 `f9b6
 
 统一 Linux 验证镜像由 [docker/verify.Dockerfile](../docker/verify.Dockerfile)构建，固定身份由[镜像门禁](../scripts/verification-image.py)核对。门禁、MuJoCo 和双架构部署 SDK 共用这一入口；检查容器退出即删除，缓存复用已登记的仓库外数据根。Docker 逻辑空间与 Windows VHDX 实际压缩分别验收。
 
-2026-12-11 在 Radxa ZERO 3W 上部署了 22d01d5 候选包：`claw`/`claw-gateway` 来自 `.tmp/deploy-candidate-22d01d5`，`robotd` 来自外部 agent 补丁构建 `d13be2c1…`（patch `5b57379a…`），不能声称整包由本仓库 HEAD 直接编译。canonical `/opt/fsq-claw` 的 `claw deploy verify` PASS，板端 cold boot、5 分钟混合负载（agent `hello` 503 为 diagnostic profile 预期；第二次 health-only 复跑因 SSH `Connection reset`、随后 ping/22 不可达（原因未定）未完成）、30 次串行 ACK、参数矩阵和 health 探针已记录在 [deploy/radxa-zero3w/TEST-REPORT.md §19–§20](../deploy/radxa-zero3w/TEST-REPORT.md)。该批仍为 **UNVERIFIED**：没有同提交完整门禁和干净树；且短时间多次启停会耗尽 restart permit（2 次/15 分钟、4 次/小时），部署时序必须按 §19.3 的约束执行。
+2026-12-11 在 Radxa ZERO 3W 上部署了 22d01d5 候选包：`claw`/`claw-gateway` 来自 `.tmp/deploy-candidate-22d01d5`，`robotd` 来自外部 agent 补丁构建 `d13be2c1…`（patch `5b57379a…`），不能声称整包由本仓库 HEAD 直接编译。canonical `/opt/fsq-claw` 的 `claw deploy verify` PASS，板端 cold boot、5 分钟混合负载（`hello` 返回 503 `unavailable`，因 diagnostic/offline profile 不接受该消息，agent 部分为 PARTIAL；第二次 health-only 复跑因 SSH `Connection reset`、随后 ping/22 不可达（原因未定）未完成）、30 次串行 ACK、参数矩阵和 health 探针已记录在 [deploy/radxa-zero3w/TEST-REPORT.md §19–§20](../deploy/radxa-zero3w/TEST-REPORT.md)。本轮实际使用的板端 `test_fake_socket.py` 与仓库 canonical `integrations/microduck/test_fake_socket.py` 存在 sha256 漂移，不能把该项当作当前仓库脚本的等价验证。该批仍为 **UNVERIFIED**：没有同提交完整门禁和干净树；且短时间多次启停会耗尽 restart permit（2 次/15 分钟、4 次/小时），部署时序必须按 §19.3 的约束执行。
 
 ## 剩余收口
 

@@ -1,0 +1,46 @@
+[package]
+name = "claw-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Claw Kernel - native GPUI desktop interface"
+default-run = "claw-gpui"
+
+[[bin]]
+name = "claw-gpui"
+path = "src/native/mod.rs"
+required-features = ["native"]
+
+[build-dependencies]
+embed-resource = { version = "3", optional = true }
+
+[dependencies]
+gpui = { version = "=0.3.0", default-features = false, optional = true }
+unicode-segmentation = { version = "1.10", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time", "macros", "rt-multi-thread"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+chrono = "0.4"
+uuid = { version = "1", features = ["v4"] }
+
+# Claw core dependencies
+claw-api = { path = "../claw-api" }
+claw-config = { path = "../claw-config", default-features = false, features = ["keyring"] }
+claw-runtime = { path = "../claw-runtime" }
+claw-providers = { path = "../claw-providers" }
+claw-tools = { path = "../claw-tools", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+gpui_platform_windows = { version = "=0.3.0", optional = true }
+
+[target.'cfg(not(windows))'.dependencies]
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["x11", "wayland"], optional = true }
+
+[features]
+default = ["native"]
+native = ["dep:gpui", "dep:gpui_platform", "dep:gpui_platform_windows", "dep:unicode-segmentation", "dep:embed-resource"]
+device-bridge = ["claw-runtime/robot", "claw-tools/robot"]

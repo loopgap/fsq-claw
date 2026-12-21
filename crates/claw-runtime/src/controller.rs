@@ -91,18 +91,18 @@ impl RuntimeBindings {
 
     #[cfg(all(feature = "robot", unix))]
     pub(crate) fn with_microduck_socket(mut self, socket: Option<PathBuf>) -> Self {
-        self.microduck_manifest = socket.as_ref().map(|_| {
-            if self
-                .kernel
-                .get_tool(claw_api::microduck::MOTION_TOOL)
-                .is_some()
-            {
-                claw_api::microduck::MicroduckManifest::health_and_motion()
-            } else {
-                claw_api::microduck::MicroduckManifest::health_only()
-            }
-        });
         self.microduck_socket = socket;
+        self
+    }
+
+    /// Attach the manifest self-reported by the installed microduck extension.
+    /// The host never infers health/motion capability from a registered tool.
+    #[cfg(all(feature = "robot", unix))]
+    pub(crate) fn with_microduck_manifest(
+        mut self,
+        manifest: Option<claw_api::microduck::MicroduckManifest>,
+    ) -> Self {
+        self.microduck_manifest = manifest;
         self
     }
 
@@ -769,6 +769,9 @@ fn changed_fields(patch: &ConfigPatch) -> Vec<String> {
         if gui.sidebar_width.is_some() {
             fields.push("gui.sidebar_width".to_string());
         }
+        if gui.locale.is_some() {
+            fields.push("gui.locale".to_string());
+        }
     }
     if let Some(workspace) = &patch.workspace {
         if workspace.root.is_some() {
@@ -1134,7 +1137,10 @@ mod tests {
         let bindings = Arc::new(
             (*base.runtime_bindings)
                 .clone()
-                .with_microduck_socket(Some(socket.clone())),
+                .with_microduck_socket(Some(socket.clone()))
+                .with_microduck_manifest(Some(
+                    claw_api::microduck::MicroduckManifest::health_only(),
+                )),
         );
         let snapshot = RuntimeSnapshot::new(
             0,
@@ -1166,7 +1172,10 @@ mod tests {
         let other_bindings = Arc::new(
             (*base.runtime_bindings)
                 .clone()
-                .with_microduck_socket(Some(PathBuf::from("/tmp/other-robotd.sock"))),
+                .with_microduck_socket(Some(PathBuf::from("/tmp/other-robotd.sock")))
+                .with_microduck_manifest(Some(
+                    claw_api::microduck::MicroduckManifest::health_only(),
+                )),
         );
         let other = RuntimeSnapshot::new(
             0,

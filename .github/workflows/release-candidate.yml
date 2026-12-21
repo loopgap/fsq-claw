@@ -17,10 +17,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RUST_TOOLCHAIN: "1.99.1"
-  NODE_VERSION: "24.14.0"
+  RUST_TOOLCHAIN: "1.100.1"
   CARGO_CYCLONEDX_VERSION: "0.5.9"
-  CYCLONEDX_NPM_VERSION: "6.0.0"
   CARGO_ABOUT_VERSION: "0.9.1"
   QUALITY_WORKFLOW_PATH: ".github/workflows/quality.yml"
   QUALITY_WORKFLOW_NAME: "CI"
@@ -90,10 +88,10 @@ jobs:
 
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           profile: minimal
           components: rustfmt, clippy
@@ -101,20 +99,9 @@ jobs:
       - name: Assert pinned Rust toolchain
         run: python -B scripts/quality-ci.py rc-assert-rust
 
-      - name: Set up pinned Node.js toolchain
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24.14.0"
-          cache: npm
-          cache-dependency-path: crates/claw-gui/package-lock.json
-
-      - name: Assert pinned Node.js toolchain
-        run: python -B scripts/quality-ci.py rc-assert-node
-
       - name: Prepare pinned SBOM tooling and record versions
         env:
           CARGO_HOME: ${{ runner.temp }}/rc-cargo-home
-          NPM_CONFIG_CACHE: ${{ runner.temp }}/rc-npm-cache
         run: python -B scripts/quality-ci.py rc-prepare-tools
 
       - name: Download quality gate evidence from the selected run
@@ -137,23 +124,15 @@ jobs:
       - name: Validate quality evidence and commit binding
         run: python -B scripts/quality-ci.py rc-validate
 
-      - name: Install locked GUI dependencies without lifecycle scripts
-        working-directory: crates/claw-gui
-        run: npm ci --ignore-scripts
-
       - name: Resolve Cargo target directory
         run: python -B scripts/quality-ci.py rc-resolve-target
 
-      - name: Build unsigned Windows x64 NSIS candidate
-        working-directory: crates/claw-gui
-        run: npx --no-install tauri build --bundles nsis --no-sign
+      - name: Build native GPUI release binary
+        run: >-
+          cargo build --locked --release -p claw-gui --no-default-features --features native --bin claw-gpui
 
-      - name: Locate NSIS candidate
-        run: python -B scripts/quality-ci.py rc-locate-nsis
-
-      - name: Smoke-test unsigned NSIS install, start, terminate, and uninstall
-        run: python -B scripts/quality-ci.py rc-smoke
-
+      # Assemble CLI packages, SBOM/license materials, and strict manifest from the
+      # verified GPUI release binary and quality evidence; no installer artifact is bound.
       - name: Assemble CLI packages, SBOM/license materials, and strict manifest
         run: python -B scripts/quality-ci.py rc-assemble
 

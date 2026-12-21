@@ -31,7 +31,7 @@ use claw_config::constants::{
     DEFAULT_MAX_TOKENS, EMBEDDED_CONTEXT_WINDOW, EMBEDDED_DEFAULT_TEMPERATURE, EMBEDDED_MAX_TOKENS,
     EMBEDDED_MAX_TOOL_CALLS_PER_TURN, EMBEDDED_MAX_TOOL_CONCURRENCY, EMBEDDED_TOKIO_WORKER_THREADS,
 };
-use claw_memory::compression::{CompressionConfig, Compressor};
+use claw_memory::compression::CompressionConfig;
 use claw_tools::PolicyGate;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -285,7 +285,11 @@ pub struct Agent {
     pub(crate) provider: Arc<dyn Provider>,
     pub(crate) context: Context,
     pub(crate) config: AgentConfig,
-    pub(crate) compressor: Option<Compressor>,
+    pub(crate) compression: CompressionConfig,
+    /// Whether this lease was explicitly configured with a compression budget.
+    /// Default agents keep the hard-budget eviction path only, matching the
+    /// previous compressor gate.
+    pub(crate) compression_enabled: bool,
     scheduler: Scheduler,
     pub(crate) cached_tool_defs: Arc<Vec<claw_api::ToolDefinition>>,
     validated_schema: Option<ValidatedSchema>,
@@ -439,7 +443,8 @@ impl Agent {
             provider,
             context,
             config,
-            compressor: None,
+            compression: CompressionConfig::default(),
+            compression_enabled: false,
             scheduler: Scheduler::new(),
             cached_tool_defs: catalog.definitions,
             validated_schema: catalog.validated_schema,
@@ -466,16 +471,12 @@ impl Agent {
         }
     }
 
-    /// Create a new agent with compression enabled
-    pub fn with_compressor(
-        provider: Arc<dyn Provider>,
-        tools: Vec<Arc<dyn Tool>>,
-        config: AgentConfig,
-        compression_config: CompressionConfig,
-    ) -> Self {
-        let mut agent = Self::new(provider, tools, config);
-        agent.compressor = Some(Compressor::new(compression_config));
-        agent
+    /// Attach the deterministic pruning budget for this agent lease.
+    #[must_use]
+    pub fn with_compression_config(mut self, compression: CompressionConfig) -> Self {
+        self.compression = compression;
+        self.compression_enabled = true;
+        self
     }
 
     /// Attach the shared volatile per-thread request version clock.
@@ -797,12 +798,6 @@ impl Agent {
     #[must_use]
     pub fn has_memory(&self) -> bool {
         self.memory.is_some()
-    }
-
-    /// Check if compression is enabled
-    #[must_use]
-    pub fn has_compressor(&self) -> bool {
-        self.compressor.is_some()
     }
 
     #[must_use]

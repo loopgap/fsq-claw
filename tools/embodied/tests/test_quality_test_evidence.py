@@ -29,13 +29,6 @@ COUNT_CASES = [
     ('Unittest', ['OK'], 0, 0),
     ('Unittest', ['Ran 1 test in 0.010s'], 1, 0),
     ('Unittest', ['running 3 tests', 'test result: ok. 3 passed; 0 failed;'], 0, 0),
-    ('Vitest', ['Tests 2 passed | 1 skipped (3)'], 3, 2),
-    ('Vitest', ['Tests 3 skipped (3)'], 3, 0),
-    ('Vitest', ['Tests 1 todo (1)'], 1, 0),
-    ('Vitest', ['Test Files 5 passed (5)'], 0, 0),
-    ('Vitest', ['Tests 2 passed (3)'], 0, 0),
-    ('Vitest', ['\x1b[32mTests\x1b[39m 2 passed (2)'], 2, 2),
-    ('Vitest', ['Tests 1 passed | 1 failed | 1 skipped | 1 todo (4)'], 4, 2),
 ]
 
 

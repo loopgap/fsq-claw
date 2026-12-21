@@ -59,6 +59,7 @@ impl Drop for TerminalRestoreGuard {
 mod chat;
 mod cli;
 mod commands;
+mod facade_cli;
 #[cfg(all(unix, feature = "headless"))]
 mod host;
 mod skill;

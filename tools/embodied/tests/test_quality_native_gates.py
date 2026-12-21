@@ -13,13 +13,18 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch, Mock
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location('quality_native_gates', ROOT / 'scripts/quality-native-gates.py')
 native = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(native)
+
+FORBIDDEN_SPEC = importlib.util.spec_from_file_location('forbidden_dependencies', ROOT / 'scripts/forbidden-dependencies.py')
+forbidden = importlib.util.module_from_spec(FORBIDDEN_SPEC)
+assert FORBIDDEN_SPEC.loader is not None
+FORBIDDEN_SPEC.loader.exec_module(forbidden)
 
 
 class NativeGateTests(unittest.TestCase):
@@ -35,7 +40,7 @@ class NativeGateTests(unittest.TestCase):
         planner_spec.loader.exec_module(planner)
         for platform in ('windows', 'linux', 'macos'):
             plan = planner.plan(ROOT, 'all', dict(platform=platform,
-                npm='npm.cmd' if platform == 'windows' else 'npm', embodiedPython='3.15.0b1',
+                embodiedPython='3.15.3',
                 windowsGnu=False, advisoryFormat=False, strictGitState=False,
                 inventoryUntrackedFileLimit=25, inVerificationContainer=False))
             for step in plan['steps']:
@@ -57,6 +62,42 @@ class NativeGateTests(unittest.TestCase):
         with patch.object(native, 'command', return_value=(0, 'claw-tools feature "shell"')):
             self.assertEqual(native.dependency_boundary('linux-embedded'), 1)
 
+    def test_forbidden_registry_has_frozen_term_counts_and_profile_matrix(self):
+        self.assertEqual(len(forbidden.FORBIDDEN_BASE), 8)
+        self.assertEqual(len(forbidden.FORBIDDEN_PLATFORM_BRIDGE), 2)
+        self.assertEqual(forbidden.FORBIDDEN_BY_PROFILE, {
+            'minimal': frozenset({'base', 'platform_bridge'}),
+            'linux-embedded': frozenset({'base'}),
+            'linux-embedded-aarch64': frozenset({'base'}),
+            'pc-agent': frozenset(),
+        })
+        self.assertFalse(set(forbidden.FORBIDDEN_BASE) & set(forbidden.FORBIDDEN_PLATFORM_BRIDGE))
+
+    def test_forbidden_hits_apply_per_profile_group(self):
+        extra_only = 'claw v0.1.0\n└── claw-device-bridge v1\n'
+        self.assertEqual(forbidden.forbidden_hits('minimal', extra_only), ['claw-device-bridge'])
+        self.assertEqual(forbidden.forbidden_hits('linux-embedded', extra_only), [])
+        self.assertEqual(forbidden.forbidden_hits('linux-embedded-aarch64', extra_only), [])
+        self.assertEqual(forbidden.forbidden_hits('pc-agent', 'claw-providers v1'), [])
+
+    def test_forbidden_cli_exits_one_on_hit_and_zero_on_clean_tree(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+            hit = Path(directory) / 'hit.txt'
+            hit.write_text('claw v0.1.0\n└── claw-providers v1\n', encoding='utf-8')
+            clean = Path(directory) / 'clean.txt'
+            clean.write_text('claw v0.1.0\n└── serde v1\n', encoding='utf-8')
+            cli = [sys.executable, '-B', str(ROOT / 'scripts/forbidden-dependencies.py')]
+            hit_run = subprocess.run([*cli, '--variant', 'minimal', '--tree', str(hit)],
+                                     capture_output=True, text=True)
+            self.assertEqual(hit_run.returncode, 1)
+            self.assertIn('claw-providers', hit_run.stdout)
+            clean_run = subprocess.run([*cli, '--variant', 'minimal', '--tree', str(clean)],
+                                       capture_output=True, text=True)
+            self.assertEqual(clean_run.returncode, 0)
+            pc_run = subprocess.run([*cli, '--variant', 'pc-agent', '--tree', str(hit)],
+                                   capture_output=True, text=True)
+            self.assertEqual(pc_run.returncode, 0)
+
     def test_runtime_batch_deduplicates_library_and_retains_exact_required_tests(self):
         entries = [
             dict(Name='one', Package='claw-runtime', SectionKind='unittests src/lib.rs',
@@ -71,37 +112,6 @@ class NativeGateTests(unittest.TestCase):
         self.assertEqual(batches[0]['command'], ['cargo', 'test', '-p', 'claw-runtime', '--lib',
                                                    '--', '--exact', 'module::first', 'module::second'])
         self.assertEqual([entry['Name'] for entry in batches[0]['sections']], ['one', 'two'])
-
-    def test_npm_audit_parser_requires_consistent_v2_counts_and_advisories(self):
-        report = dict(auditReportVersion=2, vulnerabilities={
-            'demo': dict(severity='high', via=[dict(url='https://github.com/advisories/GHSA-ABCD-1234')])
-        }, metadata=dict(vulnerabilities=dict(info=0, low=0, moderate=0, high=1, critical=0, total=1)))
-        counts, ids, records = native.parse_npm_audit(json.dumps(report))
-        self.assertEqual(counts['total'], 1)
-        self.assertEqual(ids, {'GHSA-ABCD-1234'})
-        self.assertEqual(records, [('demo', 'high')])
-        report['metadata']['vulnerabilities']['total'] = 2
-        with self.assertRaisesRegex(ValueError, 'do not add up'):
-            native.parse_npm_audit(json.dumps(report))
-
-    def test_npm_audit_parser_resolves_nested_package_references_and_cycles(self):
-        report = dict(auditReportVersion=2, vulnerabilities={
-            'top': dict(severity='high', via=['middle']),
-            'middle': dict(severity='moderate', via=['top', 'leaf']),
-            'leaf': dict(severity='moderate', via=[dict(url='https://github.com/advisories/GHSA-DEAD-BEEF')]),
-        }, metadata=dict(vulnerabilities=dict(info=0, low=0, moderate=2, high=1, critical=0, total=3)))
-        _, ids, _ = native.parse_npm_audit(json.dumps(report))
-        self.assertEqual(ids, {'GHSA-DEAD-BEEF'})
-
-    def test_npm_audit_parser_rejects_unidentified_via_and_inconsistent_records(self):
-        report = dict(auditReportVersion=2, vulnerabilities={
-            'demo': dict(severity='low', via=['missing-package'])
-        }, metadata=dict(vulnerabilities=dict(info=0, low=1, moderate=0, high=0, critical=0, total=1)))
-        with self.assertRaisesRegex(ValueError, 'lack GHSA IDs'):
-            native.parse_npm_audit(json.dumps(report))
-        report['vulnerabilities'] = {}
-        with self.assertRaisesRegex(ValueError, 'inconsistent'):
-            native.parse_npm_audit(json.dumps(report))
 
     def test_entrypoints_are_python_owned(self):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -175,59 +185,6 @@ class NativeGateTests(unittest.TestCase):
         self.assertIn('[truncated]', output.getvalue())
         self.assertNotIn('x' * 64, output.getvalue())
 
-    def test_audit_capture_preserves_process_code_raw_utf8_and_fixed_registry(self):
-        report = '{"error":"café ☃"}\r\n'
-        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
-            path = Path(directory) / 'audit.json'
-            with patch.object(native.shutil, 'which', return_value='npm'), \
-                    patch.object(native, 'command', return_value=(2, report)) as command:
-                self.assertEqual(native.capture_gui_audit(True, path, quiet=True, root=directory), (2, report))
-            self.assertEqual(path.read_bytes(), report.encode('utf-8'))
-        command.assert_called_once_with(['npm', '--prefix', str(Path(directory) / 'crates/claw-gui'),
-            'audit', '--audit-level=moderate', '--json', '--registry=https://registry.npmjs.org',
-            '--omit=dev'], cwd=Path(directory), timeout=300, quiet=True)
-
-    def test_audit_missing_npm_is_not_run_without_fabricated_raw_file(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
-            path = Path(directory) / 'audit.json'
-            with patch.object(os, 'environ', dict(os.environ, CLAW_VERIFY='0')), \
-                    patch.object(native.shutil, 'which', return_value=None), \
-                    patch.object(native, 'command') as command, \
-                    contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(native.gui_audit(json_path=path), 2)
-            command.assert_not_called()
-            self.assertFalse(path.exists())
-
-    def test_container_audit_uses_verified_host_raw_and_never_launches_npm(self):
-        report = json.dumps(dict(auditReportVersion=2, vulnerabilities={}, metadata=dict(
-            vulnerabilities=dict(info=0, low=0, moderate=0, high=0, critical=0, total=0))))
-        verifier = Mock()
-        verifier.read_gui_audit.return_value = (0, report)
-        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
-            path = Path(directory) / 'audit.json'
-            with patch.object(os, 'environ', dict(os.environ, CLAW_VERIFY='1')), \
-                    patch.object(native, 'load_sibling', return_value=verifier), \
-                    patch.object(native, 'capture_gui_audit') as capture:
-                self.assertEqual(native.gui_audit(True, path), 0)
-            self.assertEqual(path.read_bytes(), report.encode('utf-8'))
-        verifier.read_gui_audit.assert_called_once_with(True, ROOT)
-        capture.assert_not_called()
-
-    def test_container_audit_missing_or_rejected_proof_never_falls_back(self):
-        verifier = Mock()
-        with patch.object(os, 'environ', dict(os.environ, CLAW_VERIFY='1')), \
-                patch.object(native, 'load_sibling', return_value=verifier), \
-                patch.object(native, 'capture_gui_audit') as capture, \
-                patch.object(native, 'evaluate_gui_audit') as evaluate, \
-                contextlib.redirect_stdout(io.StringIO()):
-            verifier.read_gui_audit.return_value = None
-            self.assertEqual(native.gui_audit(), 2)
-            verifier.read_gui_audit.side_effect = ValueError('GUI audit report hash mismatch')
-            with self.assertRaisesRegex(ValueError, 'hash mismatch'):
-                native.gui_audit()
-        capture.assert_not_called()
-        evaluate.assert_not_called()
-
     def test_governance_gate_always_requests_original_strict_inventory(self):
         catalog = json.loads((ROOT / 'scripts/quality-gates.json').read_text(encoding='utf-8'))
         row = next(item for item in catalog['steps'] if item.get('name') == 'governance-contract')
@@ -241,11 +198,10 @@ class NativeGateTests(unittest.TestCase):
                     'README.md', 'docs/DEV.md', 'docs/CLAW_RUNTIME_ARCHITECTURE.md',
                     'docs/QUALITY_GATES.md', 'docs/UI_UX_SCORECARD.md', 'docs/STATUS.md',
                     'SECURITY.md', 'LICENSE', 'about.toml', '.github/workflows/release-candidate.yml',
-                    'crates/claw-gui/src-tauri/capabilities/default.json',
                     'scripts/quality-native-gates.py', 'scripts/generate-release-compliance.py',
                     'crates/claw-api/src/governance.rs', 'crates/claw-runtime/src/governance.rs',
-                    'crates/claw-gui/src-tauri/src/commands/governance.rs',
-                    'crates/claw-gui/src-tauri/src/commands/chat.rs',
+                    'crates/claw-gui/src/native/settings.rs', 'crates/claw-gui/src/native/agents.rs',
+                    'crates/claw-gui/src/desktop.rs',
                     'crates/claw-runtime/src/session.rs', 'crates/claw-runtime/src/facade.rs')
         with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
             root = Path(directory)
@@ -257,15 +213,21 @@ class NativeGateTests(unittest.TestCase):
             for relative, text in {
                 'crates/claw-runtime/src/session.rs': 'governance_changes',
                 'crates/claw-runtime/src/facade.rs': 'apply_approved_model_change GovernanceApprovalRequired',
-                'crates/claw-gui/src-tauri/src/commands/governance.rs': '.facade.apply_approved_model_change()',
-                'crates/claw-gui/src-tauri/src/commands/chat.rs': 'RuntimeFacade',
-                '.gitignore': 'node_modules/\ndist/\ngen/\nignored/\n',
+                'crates/claw-gui/src/native/settings.rs':
+                    'async fn apply_model() { let facade = runtime.facade(); '
+                    'facade.apply_approved_model_change(proposal_id, candidate.to_owned()).await }',
+                'crates/claw-gui/src/native/agents.rs':
+                    'async fn execute() { let facade = runtime.facade(); '
+                    'facade.propose_agent_tool_profile(agent_id, candidate, requester).await; '
+                    'facade.review_governance_change(proposal_id, decision, reviewer).await; '
+                    'facade.apply_approved_agent_tool_profile(proposal_id, agent_id, candidate).await }',
+                'crates/claw-gui/src/desktop.rs':
+                    'async fn start_run() { self.facade.start_with_admission(request).await }',
+                '.gitignore': 'ignored/\n',
             }.items():
                 (root / relative).write_text(text, encoding='utf-8')
             forbidden = 'auto_apply model\nautomatically grant permission\ndownload plugin execute\n'
-            for relative in ('crates/claw-gui/node_modules/vendor/index.ts',
-                             'crates/claw-gui/dist/bundle.ts', 'crates/claw-gui/src-tauri/gen/schema.rs',
-                             'crates/demo/ignored/third_party.rs', 'crates/demo/tests/helper.rs'):
+            for relative in ('crates/demo/ignored/third_party.rs', 'crates/demo/tests/helper.rs'):
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(forbidden, encoding='utf-8')
@@ -280,11 +242,65 @@ class NativeGateTests(unittest.TestCase):
                 source = root / 'crates/demo/src/untracked.rs'
                 source.parent.mkdir(parents=True, exist_ok=True)
                 source.write_text(forbidden, encoding='utf-8')
+                settings = root / 'crates/claw-gui/src/native/settings.rs'
+                settings.write_text('//! RuntimeFacade adapter\n', encoding='utf-8')
+                agents = root / 'crates/claw-gui/src/native/agents.rs'
+                agents.write_text('//! RuntimeFacade adapter\n', encoding='utf-8')
+                # Negative case: a presentation file calling the controller directly must fail.
+                composer = root / 'crates/claw-gui/src/native/composer.rs'
+                composer.parent.mkdir(parents=True, exist_ok=True)
+                composer.write_text('fn bypass(controller: &RuntimeController) { '
+                                    'controller.activate(agent_id).await }', encoding='utf-8')
                 output = io.StringIO()
                 with contextlib.redirect_stdout(output):
                     self.assertEqual(native.governance(), 1)
                 self.assertEqual(output.getvalue().count('unsafe autonomous mutation pattern'), 3)
                 self.assertIn('crates/demo/src/untracked.rs', output.getvalue())
+                self.assertIn('presentation boundary missing apply_model call to '
+                              'facade.apply_approved_model_change', output.getvalue())
+                self.assertIn('presentation boundary missing execute call to '
+                              'facade.apply_approved_agent_tool_profile', output.getvalue())
+                self.assertIn('presentation layer contains a direct high-risk mutation: '
+                              'crates/claw-gui/src/native/composer.rs', output.getvalue())
+
+    def test_gui_boundary_ignores_decoys_in_comments_strings_and_unrelated_functions(self):
+        read = native._read
+        cases = [
+            ('native/settings.rs', 'apply_model', ['facade.apply_approved_model_change']),
+            ('desktop.rs', 'start_run', ['self.facade.start_with_admission']),
+            ('native/agents.rs', 'execute', ['facade.propose_agent_tool_profile',
+                                              'facade.review_governance_change',
+                                              'facade.apply_approved_agent_tool_profile']),
+        ]
+        for filename, function, calls in cases:
+            decoys = '\n'.join(
+                f'// {call}().await\n/* {call}().await */\nlet example = r#"{call}().await"#;'
+                f' let message = "{call}().await";' for call in calls)
+            broken = (f'async fn {function}() {{ {decoys} }}\n'
+                      f'async fn unrelated() {{ {calls[0]}().await }}')
+            with self.subTest(filename=filename), patch.object(native, '_read', side_effect=lambda path:
+                    broken if path.endswith(filename) else read(path)):
+                failures = '\n'.join(native._gui_boundary_failures())
+                for call in calls:
+                    self.assertIn(f'{function} call to {call}:', failures)
+
+    def test_gui_boundary_rejects_missing_or_test_only_gui_services(self):
+        read = native._read
+
+        def missing(relative, target):
+            if relative.endswith(target):
+                raise FileNotFoundError(relative)
+            return read(relative)
+
+        for target in ('/desktop.rs', '/native/settings.rs', '/native/agents.rs'):
+            with self.subTest(target=target), patch.object(native, '_read',
+                    side_effect=lambda path, target=target: missing(path, target)):
+                self.assertIn(target.lstrip('/'), '\n'.join(native._gui_boundary_failures()))
+        with patch.object(native, '_read', side_effect=lambda path: '#[cfg(test)]\n' + read(path)):
+            failures = '\n'.join(native._gui_boundary_failures())
+            self.assertIn('desktop.rs', failures)
+            self.assertIn('native/settings.rs', failures)
+            self.assertIn('native/agents.rs', failures)
 
     def test_governance_fails_when_git_source_inventory_is_unavailable(self):
         original = native.git
@@ -303,9 +319,9 @@ class NativeGateTests(unittest.TestCase):
     def test_hygiene_rejects_intermediate_reparse_before_scanning_scope(self):
         with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
             root = Path(directory)
-            (root / 'crates/claw-gui/node_modules').mkdir(parents=True)
+            (root / 'target').mkdir()
             with patch.object(native, 'ROOT', root), patch.object(native, '_is_link',
-                    side_effect=lambda path: path == root / 'crates'), \
+                    side_effect=lambda path: path == root / 'target'), \
                     patch.object(native, '_directory_bytes') as scan:
                 self.assertEqual(native.root_hygiene(), 1)
             scan.assert_not_called()
@@ -390,9 +406,8 @@ class NativeGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
             root = Path(directory)
             (root / '.tmp').mkdir()
-            for relative in ('crates/claw-gui/node_modules', 'crates/claw-gui/dist',
-                             '.sisyphus/evidence'):
-                (root / relative).mkdir(parents=True)
+            for relative in ('.tmp', '.sisyphus/evidence'):
+                (root / relative).mkdir(parents=True, exist_ok=True)
 
             def measure(path, errors=None):
                 if path == root / '.tmp':
@@ -405,7 +420,7 @@ class NativeGateTests(unittest.TestCase):
                 self.assertEqual(native.root_hygiene(), 1)
             self.assertIn('unable to measure managed scope .tmp at .tmp: PermissionError', output.getvalue())
             self.assertIn('Workspace volume guard: incomplete', output.getvalue())
-            self.assertIn('crates/claw-gui/node_modules: 0.00 MiB', output.getvalue())
+            self.assertIn('.sisyphus/evidence: 0.00 MiB', output.getvalue())
 
     def test_strict_inventory_rejects_untracked_owned_workspace_sources(self):
         with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
@@ -459,7 +474,6 @@ jobs:
                      ('final_inputs == initial_inputs', 'True'),
                      ('final_tools == initial_tools', 'True'),
                      ('CARGO_NET_OFFLINE="true"', 'CARGO_NET_OFFLINE="false"'),
-                     ('"--offline"', '"--online"'),
                      ('"--locked"', '"--not-locked"'),
                      ('"--untracked-files=all"', '"--untracked-files=no"')]
         for old, new in mutations:
@@ -468,22 +482,15 @@ jobs:
             with self.subTest(mutation=old), self.assertRaises(ValueError):
                 native.verify_sbom_contract(changed)
 
-    def test_release_metadata_rejects_workspace_packaging_capability_and_license_drift(self):
+    def test_release_metadata_rejects_workspace_packaging_and_license_drift(self):
         sources = ('Cargo.toml', 'LICENSE', 'about.toml', '.github/workflows/release-candidate.yml',
-                   'scripts/generate-release-compliance.py', 'crates/claw-gui/package.json',
-                   'crates/claw-gui/package-lock.json', 'crates/claw-gui/src-tauri/tauri.conf.json',
-                   'crates/claw-gui/src-tauri/capabilities/default.json')
+                   'scripts/generate-release-compliance.py')
         originals = {name: (ROOT / name).read_bytes() for name in sources}
         cargo = native.load_toml(ROOT / 'Cargo.toml')['workspace']['package']
         packages = [dict(id=f'package-{index}', name='claw' if index == 0 else f'helper-{index}',
                          version=cargo['version'], license=cargo['license'], repository='https://example.invalid/repo')
-                    for index in range(18)]
+                    for index in range(17)]
         baseline = dict(packages=packages, workspace_members=[item['id'] for item in packages])
-
-        def json_mutation(path, function):
-            value = json.loads(path.read_text(encoding='utf-8'))
-            function(value)
-            path.write_text(json.dumps(value), encoding='utf-8')
 
         mutations = [
             ('package-count', lambda root, meta: meta['packages'].pop()),
@@ -493,22 +500,6 @@ jobs:
             ('rust-version', lambda root, meta: meta['packages'][1].update(version='999.0.0')),
             ('rust-license', lambda root, meta: meta['packages'][1].update(license='GPL-3.0')),
             ('rust-repository', lambda root, meta: meta['packages'][1].update(repository='')),
-            ('gui-version', lambda root, meta: json_mutation(root / 'crates/claw-gui/package.json',
-                                                            lambda item: item.update(version='999.0.0'))),
-            ('lock-root', lambda root, meta: json_mutation(root / 'crates/claw-gui/package-lock.json',
-                                                          lambda item: item['packages'][''].update(version='999.0.0'))),
-            ('bundle-target', lambda root, meta: json_mutation(root / 'crates/claw-gui/src-tauri/tauri.conf.json',
-                                                              lambda item: item['bundle'].update(targets='all'))),
-            ('webview', lambda root, meta: json_mutation(root / 'crates/claw-gui/src-tauri/tauri.conf.json',
-                                                        lambda item: item['bundle']['windows']['webviewInstallMode'].update(type='skip'))),
-            ('nsis', lambda root, meta: json_mutation(root / 'crates/claw-gui/src-tauri/tauri.conf.json',
-                                                     lambda item: item['bundle']['windows']['nsis'].update(installMode='perMachine'))),
-            ('capability-windows', lambda root, meta: json_mutation(root / 'crates/claw-gui/src-tauri/capabilities/default.json',
-                                                                  lambda item: item.update(windows=['main', 'other']))),
-            ('capability-remote', lambda root, meta: json_mutation(root / 'crates/claw-gui/src-tauri/capabilities/default.json',
-                                                                 lambda item: item.update(remote={'urls': ['https://example.invalid']}))),
-            ('capability-permission', lambda root, meta: json_mutation(root / 'crates/claw-gui/src-tauri/capabilities/default.json',
-                                                                     lambda item: item.update(permissions=['remote:allow']))),
             ('license', lambda root, meta: (root / 'LICENSE').write_text('MIT-ish\n', encoding='utf-8')),
         ]
         with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
@@ -527,23 +518,24 @@ jobs:
                     self.assertEqual(native.verify_release_metadata(), int(mutate is not None))
 
     def test_ui_scorecard_mutations(self):
-        dispatch = 'invoke<string>(request.inputParts.length > 0 ? "start_multimodal_run" : "start_run",'
-        main = 'commands::chat::start_run commands::chat::start_multimodal_run'
-        tests = 'runtime-event type: "snapshot" stale or identity-mismatched'
-        self.assertTrue(native.event_snapshot_contract(dispatch, main, tests))
-        cases = [
-            (dispatch.replace('"start_run"', '""'), main, tests),
-            (dispatch.replace('"start_multimodal_run"', '""'), main, tests),
-            (dispatch.replace('? "start_multimodal_run" : "start_run"', '? "start_run" : "start_multimodal_run"'), main, tests),
-            (dispatch, main.replace('commands::chat::start_run', 'removed'), tests),
-            (dispatch, main.replace('commands::chat::start_multimodal_run', 'removed'), tests),
-            (dispatch, main, tests.replace('runtime-event', 'removed')),
-            (dispatch, main, tests.replace('type: "snapshot"', 'removed')),
-            (dispatch, main, tests.replace('stale or identity-mismatched', 'removed')),
-        ]
-        for case in cases:
-            with self.subTest(case=case):
-                self.assertFalse(native.event_snapshot_contract(*case))
+        # Real presentation boundary: the GUI entrypoint and governance apply path
+        # must route through the facade/admission chain.
+        self.assertEqual(list(native._gui_boundary_failures()), [])
+        read = native._read
+        broken_cases = {
+            'desktop.rs': ('async fn start_run() { self.runtime.start_run(request).await }',
+                           'desktop.rs'),
+            'native/settings.rs': ('async fn apply_model() { let facade = runtime.facade(); '
+                                   'facade.set_model(candidate).await }', 'native/settings.rs'),
+            'native/agents.rs': ('async fn execute() { let controller = runtime.controller(); '
+                                 'controller.apply_approved_agent_tool_profile(proposal_id, agent_id, candidate).await }',
+                                 'native/agents.rs'),
+        }
+        for filename, (broken, expected) in broken_cases.items():
+            with self.subTest(filename=filename), patch.object(native, '_read', side_effect=lambda path, broken=broken:
+                    broken if path.endswith(filename) else read(path)):
+                failures = native._gui_boundary_failures()
+                self.assertTrue(any(expected in failure for failure in failures), failures)
 
 
 class DeployEntrypointTests(unittest.TestCase):
@@ -582,7 +574,7 @@ class DeployEntrypointTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('quality_plan', ROOT / 'scripts/quality-plan.py')
         planner = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(planner)
-        context = dict(platform='linux', npm='npm', embodiedPython='3.15.0b1', windowsGnu=False,
+        context = dict(platform='linux', embodiedPython='3.15.3', windowsGnu=False,
                        advisoryFormat=False, strictGitState=False, inventoryUntrackedFileLimit=25,
                        inVerificationContainer=False)
         for inside in (False, True):
@@ -598,12 +590,13 @@ class RuntimeContractTests(unittest.TestCase):
     def test_runtime_group_order_matches_frozen_registry(self):
         definitions = native.runtime_definitions('nonWindows')
         expected = {
-            'execution': ['claw-api', 'claw-device-bridge', 'claw-gateway', 'claw-providers', 'claw-runtime', 'claw-tools', 'claw'],
+            'execution': ['claw-api', 'claw-device-bridge', 'claw-gateway', 'claw-microduck',
+                          'claw-providers', 'claw-runtime', 'claw-tools', 'claw'],
             'skills': ['claw-runtime', 'claw'],
             'media': ['claw-api', 'claw-memory', 'claw-providers', 'claw-runtime', 'claw-tools'],
             'storage': ['claw-runtime'],
-            'all': ['claw-api', 'claw-device-bridge', 'claw-gateway', 'claw-memory', 'claw-providers',
-                    'claw-runtime', 'claw-tools', 'claw-tools', 'claw'],
+            'all': ['claw-api', 'claw-device-bridge', 'claw-gateway', 'claw-memory', 'claw-microduck',
+                    'claw-providers', 'claw-runtime', 'claw-tools', 'claw-tools', 'claw'],
         }
         for group, packages in expected.items():
             selected = definitions if group == 'all' else [item for item in definitions if item['Group'] == group]
@@ -614,6 +607,8 @@ class RuntimeContractTests(unittest.TestCase):
                 self.assertIn('network', tools[0]['command'])
                 self.assertNotIn('network', tools[1]['command'])
 
+    # 冻结于 2026-12-21（B6 重冻）：依据为 B1 claw-microduck 契约落位、mcp feature 新增、
+    # compression 契约更名；当前 36 个 runtime 契约，与 HEAD 等量。digest 由同一构造逻辑程序重算，禁手改魔数。
     def test_historical_runtime_projection_retains_the_complete_frozen_digest(self):
         metadata = {}
         for platform in ('windows', 'nonWindows'):
@@ -630,7 +625,7 @@ class RuntimeContractTests(unittest.TestCase):
             metadata[platform] = groups
         encoded = json.dumps(metadata, sort_keys=True, separators=(',', ':')).encode('utf-8')
         self.assertEqual(hashlib.sha256(encoded).hexdigest(),
-                         '227d392b3564c3f1e0baeba5406fbafcd93e086b1cdb87df6f44164a95a26ab0')
+                         '08214df97647da9a250482f3464124a56155fb713d1a37fa55fe29140fc1639a')
 
     def test_current_runtime_batches_cover_each_contract_without_mixing_exact_filters(self):
         for platform in ('windows', 'nonWindows'):

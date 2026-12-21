@@ -24,7 +24,7 @@
       "select": [
         "recovery"
       ],
-      "description": "Idempotency, uncertain-effect, checkpoint, backup, and configuration recovery contracts."
+      "description": "Idempotency, uncertain-effect, checkpoint, backup, configuration recovery, and finite-state protocol models."
     },
     "security": {
       "select": [
@@ -48,7 +48,7 @@
       "select": [
         "gui"
       ],
-      "description": "Locked install, typecheck, lint, tests, build, and dependency audit."
+      "description": "Native GPUI desktop entrypoint test, release binary build, and UI/UX scorecard contract."
     },
     "governance": {
       "select": [
@@ -154,30 +154,6 @@
         "claw"
       ],
       "testFramework": "Cargo"
-    },
-    {
-      "name": "gui-install",
-      "stage": "gui",
-      "category": "Software",
-      "command": [
-        "{npm}",
-        "--prefix",
-        "crates/claw-gui",
-        "ci",
-        "--ignore-scripts"
-      ]
-    },
-    {
-      "name": "gui-build",
-      "stage": "gui",
-      "category": "Software",
-      "command": [
-        "{npm}",
-        "--prefix",
-        "crates/claw-gui",
-        "run",
-        "build"
-      ]
     },
     {
       "name": "check-workspace",
@@ -369,6 +345,16 @@
       }
     },
     {
+      "name": "runtime-formal-models",
+      "stage": "recovery",
+      "category": "Recovery",
+      "command": [
+        "python",
+        "-B",
+        "scripts/check-formal-models.py"
+      ]
+    },
+    {
       "name": "security-boundary-contract",
       "stage": "security",
       "category": "Security",
@@ -552,85 +538,10 @@
       "command": [
         "python3",
         "-B",
-        "integrations/microduck/test_build_cache.py"
+        "integrations/microduck/tests/test_build_cache.py"
       ],
       "requiredPlatform": "Linux",
       "note": "compiler/cache path contracts; no Rust compilation or physical device"
-    },
-    {
-      "name": "gui-typecheck",
-      "stage": "gui",
-      "category": "Software",
-      "command": [
-        "{npm}",
-        "--prefix",
-        "crates/claw-gui",
-        "run",
-        "typecheck"
-      ]
-    },
-    {
-      "name": "gui-lint",
-      "stage": "gui",
-      "category": "Software",
-      "command": [
-        "{npm}",
-        "--prefix",
-        "crates/claw-gui",
-        "run",
-        "lint"
-      ]
-    },
-    {
-      "name": "gui-test",
-      "stage": "gui",
-      "category": "Software",
-      "command": [
-        "{npm}",
-        "--prefix",
-        "crates/claw-gui",
-        "test",
-        "--",
-        "--run"
-      ],
-      "testFramework": "Vitest"
-    },
-    {
-      "name": "gui-audit",
-      "stage": "gui",
-      "category": "Security",
-      "command": [
-        "{python}",
-        "-B",
-        "scripts/quality-native-gates.py",
-        "--gate",
-        "gui-audit"
-      ],
-      "note": "Full development audit is checked against the tracked, expiring advisory exceptions."
-    },
-    {
-      "name": "gui-audit-production",
-      "stage": "gui",
-      "category": "Security",
-      "command": [
-        "{python}",
-        "-B",
-        "scripts/quality-native-gates.py",
-        "--gate",
-        "gui-audit-production"
-      ]
-    },
-    {
-      "name": "ui-ux-score",
-      "stage": "gui",
-      "category": "Software",
-      "command": [
-        "{python}",
-        "-B",
-        "scripts/quality-native-gates.py",
-        "--gate",
-        "ui-ux-score"
-      ]
     },
     {
       "name": "ui-ux-scorecard-contract",
@@ -643,6 +554,37 @@
         "--gate",
         "ui-ux-scorecard-contract"
       ]
+    },
+    {
+      "name": "gui-native-entrypoint",
+      "stage": "gui",
+      "category": "Software",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "claw-gui",
+        "--no-default-features",
+        "--features",
+        "native",
+        "--bin",
+        "claw-gpui"
+      ],
+      "testFramework": "Cargo"
+    },
+    {
+      "name": "gui-release-build",
+      "stage": "gui",
+      "category": "Software",
+      "command": [
+        "{python}",
+        "-B",
+        "scripts/quality-native-gates.py",
+        "--gate",
+        "gui-release-build"
+      ],
+      "note": "Native GPUI release binary; installer/signature/SBOM smoke are beta boundary items."
     },
     {
       "name": "governance-contract",
@@ -801,6 +743,56 @@
       ],
       "note": "cargo-audit reads Cargo.lock directly and has no --locked option",
       "variant": "offlineAudit"
+    }
+  ],
+  "retiredGates": [
+    {
+      "name": "gui-install",
+      "retiredIn": "b4b-gate-20261221",
+      "successor": "check-workspace (cargo --locked workspace lock) and rust-audit-offline",
+      "reason": "npm dependency surface retired with the React/Tauri frontend; Rust dependency surface stays bound by the locked workspace check and Rust audit."
+    },
+    {
+      "name": "gui-build",
+      "retiredIn": "b4b-gate-20261221",
+      "successor": "gui-release-build",
+      "reason": "Vite/web build replaced by the native GPUI release binary build."
+    },
+    {
+      "name": "gui-typecheck",
+      "retiredIn": "b4b-gate-20261221",
+      "successor": "check-workspace (cargo check --workspace --all-targets) and gui-native-entrypoint",
+      "reason": "Type checking migrates to the Rust compilation surface."
+    },
+    {
+      "name": "gui-lint",
+      "retiredIn": "b4b-gate-20261221",
+      "successor": "clippy-workspace-strict",
+      "reason": "Lint coverage migrates to strict Rust clippy."
+    },
+    {
+      "name": "gui-test",
+      "retiredIn": "b4b-gate-20261221",
+      "successor": "gui-native-entrypoint",
+      "reason": "Retired React test cases need no replacement; native GPUI entrypoint and module tests carry the retained coverage."
+    },
+    {
+      "name": "gui-audit",
+      "retiredIn": "b4b-gate-20261221",
+      "successor": "rust-audit-offline / cargo audit (security)",
+      "reason": "Rust dev-dep audit retained by the existing Rust audit; no new advisory exemption added."
+    },
+    {
+      "name": "gui-audit-production",
+      "retiredIn": "b4b-gate-20261221",
+      "successor": "rust-audit-offline / cargo audit (security)",
+      "reason": "Production dependency audit retained by the Rust audit chain."
+    },
+    {
+      "name": "ui-ux-score",
+      "retiredIn": "b4b-gate-20261221",
+      "successor": "real-device acceptance hard gate and gui-native-entrypoint",
+      "reason": "React source rubric retired with the frontend; GPUI UI/UX quality is carried by the real-device acceptance checklist (semantic tokens, visible focus, >=44px targets, screen reader equivalent, reduced motion) and the native entrypoint test."
     }
   ]
 }

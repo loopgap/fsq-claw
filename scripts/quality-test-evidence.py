@@ -11,10 +11,10 @@ ANSI = re.compile(r'\x1B\[[0-?]*[ -/]*[@-~]')
 
 
 class TestExecutionEvidence:
-    """Count Cargo, unittest or Vitest summaries without retaining output."""
+    """Count Cargo or unittest summaries without retaining output."""
 
     def __init__(self, framework):
-        if framework not in ('Cargo', 'Unittest', 'Vitest'):
+        if framework not in ('Cargo', 'Unittest'):
             raise ValueError('unsupported test framework: ' + str(framework))
         self.framework = framework
         self.running_tests = 0
@@ -36,18 +36,6 @@ class TestExecutionEvidence:
                 skipped = re.search(r'(?:^|,\s*)skipped=([0-9]+)(?:,|$)', summary[1] or '', re.I)
                 self.executed_tests = max(0, self.running_tests - (int(skipped[1]) if skipped else 0))
                 self._unittest_pending = False
-            return
-        if self.framework == 'Vitest':
-            summary = re.fullmatch(
-                r'Tests\s+((?:[0-9]+\s+(?:passed|failed|skipped|todo)\s+\|\s+)*'
-                r'[0-9]+\s+(?:passed|failed|skipped|todo))\s+\(([0-9]+)\)', normalized, re.I)
-            if summary:
-                counts = re.findall(r'([0-9]+)\s+(passed|failed|skipped|todo)', summary[1], re.I)
-                total = int(summary[2])
-                if sum(int(count) for count, _ in counts) == total:
-                    self.running_tests += total
-                    self.executed_tests += sum(int(count) for count, status in counts
-                                               if status.lower() in ('passed', 'failed'))
             return
         running = re.fullmatch(r'running\s+([0-9]+)\s+tests?', normalized, re.I)
         if running:

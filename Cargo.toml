@@ -9,19 +9,18 @@ members = [
     "crates/claw-tools",
     "crates/claw-sandbox",
     "crates/claw-memory",
-    "crates/claw-channels",
-    "crates/claw-telegram",
     "crates/claw-tui",
-    "crates/claw-gui/src-tauri",
+    "crates/claw-gui",
     "crates/claw-device-bridge",
     "crates/claw-deploy-core",
     "crates/claw-probe-core",
+    "crates/claw-microduck",
     "xtask",
     "services/gateway-rust",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.1-beta.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/claw-kernel/claw"
@@ -60,9 +59,6 @@ libsqlite3-sys = { version = "=0.37.0", default-features = false }
 ratatui = { version = "0.30.1", default-features = false, features = ["std", "crossterm_0_28", "underline-color"] }
 crossterm = { version = "0.28", features = ["event-stream"] }
 unicode-width = "0.1"
-
-# Telegram
-# teloxide removed — not used by any crate (claw-telegram uses reqwest directly)
 
 # Memory allocator
 mimalloc = "0.1"
@@ -146,15 +142,13 @@ opt-level = 2     # Compile dependencies at O2 for faster runtime during dev
 default = ["pc-agent"]
 
 # === High-level profiles ===
-# PC/desktop agent: full-featured with TUI, cloud providers, telegram, etc.
+# PC/desktop agent: TUI, cloud providers, network, sandbox, shell, keyring
 pc-agent = [
     "os-resources",
     "mimalloc",
     "cloud-providers",
     "network-tools",
     "tui",
-    "telegram",
-    "channels",
     "sandbox",
     "shell-tools",
     "device-bridge",
@@ -165,7 +159,6 @@ pc-agent = [
 # Windows development profile: mock providers, mock tools, no heavy deps
 win-dev = [
     "mimalloc",
-    "channels",
     "config-keyring",
     "log-env-filter",
     "shell-tools",
@@ -177,7 +170,6 @@ linux-runtime = [
     "mimalloc",
     "cloud-providers",
     "network-tools",
-    "channels",
     "sandbox",
     "shell-tools",
     "device-bridge",
@@ -192,6 +184,11 @@ linux-embedded = [
     "headless",
 ]
 
+# Microduck embodied extension: linux-embedded profile plus the claw-microduck
+# extension crate (health + bounded motion tools). The extension depends only
+# on claw-api and claw-device-bridge; it never reverse-depends on the runtime.
+microduck = ["linux-embedded", "dep:claw-microduck", "claw-runtime/robot"]
+
 # === Atomic feature flags ===
 cloud-providers = ["dep:claw-providers"]
 network-tools = ["claw-tools/network"]
@@ -199,11 +196,9 @@ shell-tools = ["claw-tools/shell"]
 config-keyring = ["claw-config/keyring"]
 log-env-filter = ["tracing-subscriber/env-filter"]
 tui = ["dep:claw-tui", "dep:ratatui", "dep:crossterm"]
-telegram = ["dep:claw-telegram"]
-channels = ["dep:claw-channels"]
 sandbox = ["dep:claw-sandbox", "claw-tools/sandbox"]
 mimalloc = ["dep:mimalloc"]
-device-bridge = ["claw-runtime/robot", "claw-tools/robot"]
+device-bridge = ["dep:claw-device-bridge", "claw-runtime/robot", "claw-tools/robot"]
 os-resources = ["dep:claw-platform", "claw-runtime/os-resources"]
 minimal = ["claw-config/embedded"]
 headless = ["tokio/signal", "device-bridge", "os-resources"]
@@ -219,17 +214,17 @@ repository.workspace = true
 claw-api = { path = "crates/claw-api" }
 claw-deploy-core = { path = "crates/claw-deploy-core" }
 claw-probe-core = { path = "crates/claw-probe-core" }
+claw-device-bridge = { path = "crates/claw-device-bridge", optional = true }
 claw-platform = { path = "crates/claw-platform", optional = true }
 claw-config = { path = "crates/claw-config", default-features = false }
 claw-runtime = { path = "crates/claw-runtime", default-features = false }
 claw-providers = { path = "crates/claw-providers", optional = true }
 claw-tools = { path = "crates/claw-tools", default-features = false }
+claw-microduck = { path = "crates/claw-microduck", optional = true }
 claw-sandbox = { path = "crates/claw-sandbox", optional = true }
 claw-memory = { path = "crates/claw-memory", default-features = false, features = ["sqlite"] }
-claw-channels = { path = "crates/claw-channels", optional = true }
-claw-telegram = { path = "crates/claw-telegram", optional = true }
 claw-tui = { path = "crates/claw-tui", optional = true }
-# claw-gui = { path = "crates/claw-gui/src-tauri", optional = true }  # Disabled
+# claw-gui = { path = "crates/claw-gui", optional = true }
 ratatui = { workspace = true, optional = true }
 crossterm = { workspace = true, optional = true }
 toml = { workspace = true }
@@ -255,10 +250,6 @@ tempfile = { workspace = true }
 
 [[bench]]
 name = "agent_bench"
-harness = false
-
-[[bench]]
-name = "memory_bench"
 harness = false
 
 [[bench]]

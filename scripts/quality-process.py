@@ -157,14 +157,7 @@ def execution_command(command):
         raise FileNotFoundError('command is unavailable: ' + command[0])
     path = Path(executable)
     if os.name == 'nt' and path.suffix.lower() in ('.cmd', '.bat'):
-        if path.name.lower() != 'npm.cmd':
-            raise ValueError('unsupported batch entry point: ' + executable)
-        node = path.with_name('node.exe')
-        node_path = str(node) if node.is_file() else shutil.which('node')
-        npm = path.parent / 'node_modules/npm/bin/npm-cli.js'
-        if node_path is None or not npm.is_file():
-            raise FileNotFoundError('npm.cmd requires its official Node/npm installation layout')
-        return [node_path, str(npm), *command[1:]]
+        raise ValueError('unsupported batch entry point: ' + executable)
     return [executable, *command[1:]]
 
 

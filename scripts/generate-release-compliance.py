@@ -16,12 +16,10 @@ import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOL_VERSIONS = {"cargoCyclonedx": "0.5.9", "cyclonedxNpm": "6.0.0", "cargoAbout": "0.9.1"}
-NPM_PACKAGE = "@cyclonedx/cyclonedx-npm@6.0.0"
-OUTPUT_NAMES = ("rust.cdx.json", "gui-npm.cdx.json", "sbom-index.json",
+TOOL_VERSIONS = {"cargoCyclonedx": "0.5.9", "cargoAbout": "0.9.1"}
+OUTPUT_NAMES = ("rust.cdx.json", "sbom-index.json",
                 "THIRD_PARTY_LICENSES.html", "license-manifest.json")
-REQUIRED_INPUTS = ("Cargo.toml", "Cargo.lock", "crates/claw-gui/package.json",
-                   "crates/claw-gui/package-lock.json", "about.toml", "LICENSE")
+REQUIRED_INPUTS = ("Cargo.toml", "Cargo.lock", "about.toml", "LICENSE")
 MAX_METADATA_BYTES = 16 * 1024 * 1024
 ABOUT_TEMPLATE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Third-party licenses</title>
@@ -76,20 +74,9 @@ def resolve_tool(name, resolver=shutil.which):
 
 
 def tool_commands(resolver=shutil.which):
-    paths = {key: resolve_tool(name, resolver) for key, name in (
+    return {key: resolve_tool(name, resolver) for key, name in (
         ("cargo", "cargo"), ("cargoCyclonedx", "cargo-cyclonedx"),
-        ("cargoAbout", "cargo-about"), ("node", "node"),
-        ("npm", "npm.cmd" if os.name == "nt" else "npm"))}
-    npm = Path(paths["npm"])
-    npm_command = [str(npm)]
-    if npm.suffix.lower() in (".cmd", ".bat"):
-        require(npm.name.lower() == "npm.cmd", "only the official npm launcher is supported")
-        cli = npm.parent / "node_modules/npm/bin/npm-cli.js"
-        require(cli.is_file(), "npm.cmd requires its official Node/npm installation layout")
-        npm_command = [paths["node"], str(cli)]
-        # Hash the code actually executed, rather than a batch wrapper we bypass.
-        paths["npm"] = str(cli)
-    return paths, npm_command
+        ("cargoAbout", "cargo-about"))}
 
 
 def repository_snapshot(root, git, env, runner=subprocess.run):
@@ -194,20 +181,13 @@ def generate(root, staging_dir, epoch=None, *, runner=subprocess.run, resolver=s
     head = initial_repository["head"]
     inputs = discover_inputs(root)
     initial_inputs = input_summary(root, inputs)
-    paths, npm = tool_commands(resolver)
+    paths = tool_commands(resolver)
     initial_tools = {name: sha(Path(path).resolve()) for name, path in paths.items()}
     epoch = source_date_epoch(epoch, root, git, head, env, runner)
     env.update(SOURCE_DATE_EPOCH=str(epoch), BOM_REPRODUCIBLE="1", CARGO_NET_OFFLINE="true")
     cargo = paths["cargo"]
     for key, subcommand in (("cargoCyclonedx", "cyclonedx"), ("cargoAbout", "about")):
         exact_version(key, checked([cargo, subcommand, "--version"], root, env, runner), TOOL_VERSIONS[key])
-    node_version = checked([paths["node"], "--version"], root, env, runner)
-    npm_version = checked([*npm, "--version"], root, env, runner)
-    require(re.fullmatch(r"v[0-9]+(?:\.[0-9]+){2}(?:[-+].*)?", node_version), "Node version is not a semantic version")
-    require(re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}(?:[-+].*)?", npm_version), "npm version is not a semantic version")
-    npm_prefix = [*npm, "exec", "--offline", "--package", NPM_PACKAGE, "--", "cyclonedx-npm"]
-    gui = root / "crates/claw-gui"
-    exact_version("cyclonedx-npm", checked([*npm_prefix, "--version"], gui, env, runner), TOOL_VERSIONS["cyclonedxNpm"])
     tmp = plain_path(root / ".tmp")
     tmp.mkdir(exist_ok=True)
     created = []
@@ -231,9 +211,6 @@ def generate(root, staging_dir, epoch=None, *, runner=subprocess.run, resolver=s
                                 ("license-manifest.json", ["--format", "json"])):
                 created.append(outputs[name])
                 checked([*about, "--output-file", outputs[name], *extra], workspace, env, runner)
-            created.append(outputs["gui-npm.cdx.json"])
-            checked([*npm_prefix, "--package-lock-only", "--output-reproducible", "--output-format", "JSON",
-                     "--output-file", outputs["gui-npm.cdx.json"], gui / "package.json"], gui, env, runner)
             for name in OUTPUT_NAMES:
                 if name == "sbom-index.json":
                     continue
@@ -250,13 +227,11 @@ def generate(root, staging_dir, epoch=None, *, runner=subprocess.run, resolver=s
             require(final_tools == initial_tools, "release-compliance tool binary drift detected while generating materials")
             index = {"schemaVersion": 1, "project": "fsq-claw", "head": head,
                      "cargoLockSha256": initial_inputs["Cargo.lock"]["sha256"],
-                     "npmLockSha256": initial_inputs["crates/claw-gui/package-lock.json"]["sha256"],
                      "sourceDateEpoch": epoch, "initialRepository": initial_repository,
                      "finalRepository": final_repository, "repositoryStable": True,
                      "inputs": {"initial": initial_inputs, "final": final_inputs, "stable": True},
-                     "tools": {**TOOL_VERSIONS, "nodeVersion": node_version, "npmVersion": npm_version,
+                     "tools": {**TOOL_VERSIONS,
                                "binarySha256": initial_tools, "binarySha256Final": final_tools, "binarySha256Stable": True},
-                     "nodeVersion": node_version, "npmVersion": npm_version,
                      "toolBinaries": {**initial_tools, "initial": initial_tools, "final": final_tools, "stable": True},
                      "toolBinarySummary": {"initial": initial_tools, "final": final_tools, "stable": True},
                      "artifacts": [{"name": name, "sha256": sha(outputs[name])}

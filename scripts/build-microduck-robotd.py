@@ -139,7 +139,7 @@ def build(args):
     if target_dir.exists() and not target_dir.is_dir():
         raise ValueError("CARGO_TARGET_DIR is not a directory")
 
-    patch = Path(__file__).resolve().parents[1] / "integrations/microduck/robotd-agent.patch"
+    patch = Path(__file__).resolve().parents[1] / "integrations/microduck/patches/robotd-agent.patch"
     patch_hash = sha256(patch)
     temporary_root = Path(os.environ["TMPDIR"] if "TMPDIR" in os.environ else tempfile.gettempdir())
     if not temporary_root.is_absolute() or not temporary_root.is_dir():

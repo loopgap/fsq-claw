@@ -17,13 +17,6 @@ SPEC.loader.exec_module(workflow)
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_frozen_seed_path_matches_progress_hash_pin(self):
-        mapper = runpy.run_path(str(ROOT / 'scripts/mainline-required-progress.py'),
-                                run_name='required_progress_seed_contract')
-        seed_path = ROOT / workflow.BASELINE_SEED
-        self.assertTrue(seed_path.is_file())
-        self.assertEqual(mapper['FROZEN_BASE_SHA'], workflow.file_hash(seed_path))
-
     def setUp(self):
         self.head_probe = mock.patch.object(workflow, 'current_head', return_value='test-head')
         self.current_head = self.head_probe.start()
@@ -34,9 +27,8 @@ class WorkflowTests(unittest.TestCase):
         self.evidence = self.root / '.sisyphus/evidence/task-r1'
         self.evidence.mkdir(parents=True)
         self.baseline = self.evidence / 'baseline.json'
-        self.baseline.write_bytes(workflow.encoded(dict(head='test-head')))
         (self.root / 'crates/claw-gui').mkdir(parents=True)
-        for name in ('Cargo.lock', 'crates/claw-gui/package-lock.json'):
+        for name in ('Cargo.lock',):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('{}', encoding='utf-8')
@@ -62,18 +54,47 @@ class WorkflowTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             if not path.exists():
                 path.write_text('# fixture\n', encoding='utf-8')
-        receipt_inputs = []
         for name in ('runtime-batch-receipts-linux.process.json', 'runtime-batch-receipts-linux.stdout',
                      'runtime-batch-receipts-linux.stderr'):
             path = self.evidence / name
             path.write_text('{}', encoding='utf-8')
-            receipt_inputs.append(dict(path=workflow.relative(self.root, path)))
         plan_sources = {f'scripts/{name}': workflow.file_hash(self.root / 'scripts' / name) for name in sources[:3]}
-        plan_sources.update({name: workflow.file_hash(self.root / name) for name in ('Cargo.lock', 'crates/claw-gui/package-lock.json')})
-        (self.evidence / 'test-efficiency-plan.json').write_bytes(workflow.encoded(dict(sourceSha256=plan_sources)))
-        (self.evidence / 'test-timing-review.json').write_bytes(workflow.encoded(dict(sourceSha256=plan_sources)))
-        (self.evidence / 'runtime-receipt-source-review.json').write_bytes(workflow.encoded(
-            dict(sourceSha256=plan_sources, evidenceInputs=receipt_inputs)))
+        plan_sources.update({name: workflow.file_hash(self.root / name) for name in ('Cargo.lock',)})
+        snapshot = self.evidence / 'source-snapshot.json'
+        snapshot.write_bytes(workflow.encoded(dict(head='test-head', status='## branch\n',
+            indexEntriesSha256='index-sha', sources=plan_sources)))
+        seed = self.evidence / 'seed.json'
+        seed.write_bytes(workflow.encoded(dict(head='test-head')))
+        history = self.evidence / 'history.json'
+        history.write_bytes(workflow.encoded(dict(head='historical-head', rows=[])))
+        def reference(name):
+            path = self.evidence / (name + '.json')
+            path.write_bytes(workflow.encoded({}))
+            return dict(path=workflow.relative(self.root, path), sha256=workflow.file_hash(path))
+        execution_environment = dict(plan=reference('plan'), retirement=reference('retirement'))
+        self.baseline.write_bytes(workflow.encoded(dict(
+            kind='mainline-baseline', head='test-head',
+            sourceSnapshot=dict(path=workflow.relative(self.root, snapshot), sha256=workflow.file_hash(snapshot)),
+            seed=dict(path=workflow.relative(self.root, seed), sha256=workflow.file_hash(seed)),
+            history=dict(path=workflow.relative(self.root, history), sha256=workflow.file_hash(history)),
+            executionEnvironment=execution_environment, rows=[],
+            counts=dict(requiredRows=dict(Pass=0, Fail=0, NotRun=0)))))
+        runner_spec = importlib.util.spec_from_file_location('fixture_runner', ROOT / 'scripts/mainline-run.py')
+        self.fixture_runner = importlib.util.module_from_spec(runner_spec)
+        runner_spec.loader.exec_module(self.fixture_runner)
+        def observed_baseline(root):
+            sources = {name: workflow.file_hash(root / name)
+                       for name in plan_sources if (root / name).is_file()}
+            return dict(head=workflow.current_head(root), status='## branch\n',
+                        indexEntriesSha256='index-sha', sources=sources)
+        real_run_path = workflow.runpy.run_path
+        def runpy_dispatch(path):
+            if str(path).endswith('mainline-run.py'):
+                return dict(baseline=observed_baseline)
+            return real_run_path(path)
+        self.runpy_patch = mock.patch.object(workflow.runpy, 'run_path', side_effect=runpy_dispatch)
+        self.runpy_patch.start()
+        self.addCleanup(self.runpy_patch.stop)
         self.todo = self.root / 'requirements.md'
         self.todo.write_text('- [ ] first\n- [ ] second\n', encoding='utf-8')
         self.view = self.root / 'docs/board.md'
@@ -100,6 +121,11 @@ class WorkflowTests(unittest.TestCase):
 
     def write_board(self):
         workflow.atomic_write(self.board_path, workflow.encoded(self.board))
+
+    def coverage_baseline(self, rows):
+        base = workflow.read(self.baseline)
+        base['rows'] = rows
+        return base
 
     def collect(self, root, config, destination, state='Fail'):
         rows = [dict(name='required-mainline', required=True, status='Pass'),
@@ -257,6 +283,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(historical['headMatches'])
         self.assertFalse(historical['canSync'])
         self.assertFalse(historical['needsSync'])
+        self.assertTrue(historical['sourceMatches'])
+        self.assertFalse(historical['registrationRequired'])
         self.assertIn('Historical batch HEAD', historical['syncBlockedReason'])
         self.assertEqual('UNVERIFIED', historical['certification'])
         self.assertEqual(original['required'], historical['required'])
@@ -510,8 +538,8 @@ class WorkflowTests(unittest.TestCase):
         subprocess.run(['git', '-C', str(self.root), 'commit', '--allow-empty', '-qm', 'new head'], check=True)
         state = workflow.status(self.root, self.board_path)
         self.assertFalse(state['headMatches'])
-        self.assertEqual(before['head'], state['sourceDrift']['head']['registered'])
-        self.assertEqual(state['currentHead'], state['sourceDrift']['head']['current'])
+        self.assertNotEqual(state['currentHead'], state['baselineHead'])
+        self.assertNotIn('head', state['sourceDrift'])
 
     def test_status_reuses_single_snapshot_and_ignored_evidence_does_not_drift(self):
         self.registration_fixture()
@@ -915,7 +943,7 @@ class WorkflowTests(unittest.TestCase):
         spec = dict(command=['cargo', 'test'],
                     registration=dict(name='runtime-all-contracts', command=['cargo', 'test']))
         (self.evidence / 'run-one.spec.json').write_bytes(workflow.encoded(spec))
-        (self.evidence / 'baseline.json').write_bytes(workflow.encoded(dict(head='test-head', rows=[dict(
+        self.baseline.write_bytes(workflow.encoded(self.coverage_baseline([dict(
             name='runtime-all-contracts', registeredCommand=['cargo', 'test'])])))
         runner = self.root / 'scripts/mainline-run.py'
         runner.write_text('# fixture\n', encoding='utf-8')
@@ -983,7 +1011,7 @@ class WorkflowTests(unittest.TestCase):
                     registration=dict(name='runtime-all-contracts', command=['cargo', 'test']))
         spec_path = self.evidence / 'run-one.spec.json'
         spec_path.write_bytes(workflow.encoded(spec))
-        (self.evidence / 'baseline.json').write_bytes(workflow.encoded(dict(head='test-head', rows=[dict(
+        self.baseline.write_bytes(workflow.encoded(self.coverage_baseline([dict(
             name='runtime-all-contracts', registeredCommand=['cargo', 'test'])])))
         runner_path = self.root / 'scripts/mainline-run.py'
         runner_path.write_text('# fixture\n', encoding='utf-8')
@@ -1071,7 +1099,7 @@ class WorkflowTests(unittest.TestCase):
             registration=dict(name='runtime-all-contracts', command=['cargo', 'test']))
         spec_path = self.evidence / 'run-three.spec.json'
         spec_path.write_bytes(workflow.encoded(spec))
-        (self.evidence / 'baseline.json').write_bytes(workflow.encoded(dict(head='test-head', rows=[dict(
+        self.baseline.write_bytes(workflow.encoded(self.coverage_baseline([dict(
             name='runtime-all-contracts', registeredCommand=['cargo', 'test'])])))
         child = mock.Mock()
         child.poll.return_value = 0

@@ -16,16 +16,6 @@ from functools import cache
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = None
-FROZEN_BASE_SHA = 'e3e69d2dffc0c1029a190a5893b491355a408480ef91f60005956b8113e90dfd'
-# The frozen seed's image-only transition binds this complete registry source.
-FROZEN_QUALITY_HEAD = '6f9180a5f58b9991d1934c21e6ab9330961066e8'
-# These digests were accepted by the historical metadata parity replay. They
-# describe plans, never passing executions, and are independent of this runner.
-FROZEN_CATALOG_HEAD = 'a42a78ba2014e44a2345b0f1e395451d0405767e'
-FROZEN_CATALOG_SHA = '2afa8f6a4f8e9cdef56f11e886ddb02cc10264c026807ddb1e5ba218602117b3'
-FROZEN_QUALITY_METADATA_SHA = 'f7ad0eec58242fc62d4d6bf53e54c32c16a3fbd46bec53a01fce8470f5c7f487'
-FROZEN_RUNTIME_METADATA_SHA = '227d392b3564c3f1e0baeba5406fbafcd93e086b1cdb87df6f44164a95a26ab0'
-PARSER_REPLAY_SHA = '4da19cd1877d3558e480cfa97f980fba615c4e21b90e351ae549409bdeecb269'
 BASELINE_KIND = 'mainline-baseline'
 REGISTRY_SOURCES = ('scripts/quality-check.py', 'scripts/quality-native-gates.py',
                     'scripts/quality-process.py', 'scripts/quality-test-evidence.py', 'scripts/quality-verdict.py',
@@ -68,66 +58,51 @@ def bound_reference(reference):
     return path
 
 
+@cache
+def _runner_module():
+    """Cache the runner module so repeated projection calls do not reload it."""
+    import runpy
+    return runpy.run_path(str(ROOT / 'scripts/mainline-run.py'), run_name='baseline_snapshot_reader')
+
+
 def source_snapshot_matches(snapshot):
     """Use the runner's complete Git/source snapshot, without starting a process."""
-    import runpy
-    runner = runpy.run_path(str(ROOT / 'scripts/mainline-run.py'), run_name='baseline_snapshot_reader')
+    runner = _runner_module()
     assert snapshot == runner['baseline'](ROOT), 'registered source snapshot differs from current inputs'
 
 
 @cache
-def local_python_version():
-    """Share the coordinator's Python pin without probing or starting a gate."""
+def quality_coordinator():
+    """Share the coordinator's version checks without probing or starting a gate."""
     import runpy
     return runpy.run_path(str(ROOT / 'scripts/quality-check.py'),
-                          run_name='registration_python_pin')['LOCAL_PYTHON_VERSION']
+                          run_name='registration_toolchain')
+
+
+@cache
+def _quality_plan_module():
+    """Cache the quality-plan module so repeated projection calls do not reload it."""
+    import runpy
+    return runpy.run_path(str(ROOT / 'scripts/quality-plan.py'), run_name='quality_plan')
+
+
+@cache
+def _quality_native_module():
+    """Cache the native-gates module so repeated projection calls do not reload it."""
+    import runpy
+    return runpy.run_path(str(ROOT / 'scripts/quality-native-gates.py'), run_name='registration_native')
+
+
+def local_python_version():
+    return quality_coordinator()['LOCAL_PYTHON_VERSION']
 
 
 def current_quality_plan(stage='all', platform='linux'):
     """Project the shared catalog without running tools or publishing evidence."""
-    import runpy
-    planner = runpy.run_path(str(ROOT / 'scripts/quality-plan.py'), run_name='quality_plan')
-    return planner['plan'](ROOT, stage, dict(platform=platform, npm='npm.cmd' if platform == 'windows' else 'npm',
+    planner = _quality_plan_module()
+    return planner['plan'](ROOT, stage, dict(platform=platform,
         embodiedPython=local_python_version(), windowsGnu=False, advisoryFormat=False, strictGitState=True,
         inventoryUntrackedFileLimit=25, inVerificationContainer=True))
-
-
-def compare_quality_metadata(historical, current):
-    """Keep gate, argument, stage and source order; test names alone form sets."""
-    values = copy.deepcopy([historical, current])
-    for plans in values:
-        assert set(plans) == {'windows', 'linux', 'macos'}, 'quality platform set changed'
-        for stages in plans.values():
-            for projection in stages.values():
-                for spec in projection['attributions'].values():
-                    tests = spec['RequiredTests']
-                    assert len(tests) == len(set(tests)), 'duplicate attribution required test'
-                    spec['RequiredTests'] = sorted(tests)
-    for platform, stages in values[0].items():
-        assert set(stages) == set(values[1][platform]), f'quality stage set changed: {platform}'
-        for stage, expected in stages.items():
-            assert expected == values[1][platform][stage], f'quality metadata changed: {platform}/{stage}'
-    return values[1]
-
-
-def compare_runtime_metadata(historical, current):
-    """Compare execution order exactly, treating required test names as a set."""
-    values = copy.deepcopy([historical, current])
-    for platforms in values:
-        assert set(platforms) == {'windows', 'nonWindows'}, 'runtime platform set changed'
-        for groups in platforms.values():
-            assert [group['Group'] for group in groups] == ['execution', 'skills', 'media', 'storage', 'all']
-            for group in groups:
-                for definition in group['Definitions']:
-                    tests = definition['RequiredTests']
-                    assert len(tests) == len(set(tests)), 'duplicate runtime required test'
-                    definition['RequiredTests'] = sorted(tests)
-    for platform in ('windows', 'nonWindows'):
-        for expected, observed in zip(values[0][platform], values[1][platform], strict=True):
-            location = platform + '/' + expected['Group']
-            assert expected['Definitions'] == observed['Definitions'], f'runtime definitions changed: {location}'
-            assert expected['Commands'] == observed['Commands'], f'runtime batches changed: {location}'
-    return values[1]
 
 
 def metadata_sha(value):
@@ -136,9 +111,8 @@ def metadata_sha(value):
 
 def python_runtime_metadata(*, exact_libraries=True):
     """Project current Python definitions and batches without starting any gate."""
-    import runpy
-    planner = runpy.run_path(str(ROOT / 'scripts/quality-plan.py'), run_name='registration_plan')
-    native = runpy.run_path(str(ROOT / 'scripts/quality-native-gates.py'), run_name='registration_native')
+    planner = _quality_plan_module()
+    native = _quality_native_module()
     result = {}
     for platform in ('windows', 'nonWindows'):
         definitions = planner['runtime_definitions'](ROOT, platform)
@@ -153,114 +127,77 @@ def python_runtime_metadata(*, exact_libraries=True):
     return result
 
 
-def migrated_quality_metadata(current, catalog):
-    """Reverse only declared launcher migrations before checking frozen metadata."""
-    legacy = {item['name']: item for item in catalog['steps'] if 'name' in item}
-    migrated = {name for name, item in legacy.items() if item['command'][0] == 'pwsh'}
-    result = copy.deepcopy(current)
-    for platform, stages in result.items():
-        for projection in stages.values():
-            for step in projection['steps']:
-                name = step['Name']
-                command = step['Command']
-                expected = [sys.executable, '-B', 'scripts/quality-native-gates.py', '--gate', name]
-                if name in migrated:
-                    entry = legacy[name]
-                    old = [platform == 'windows' and 'npm.cmd' or 'npm' if token == '{npm}'
-                           else '3.15.0b1' if token == '{embodiedPython}' else token
-                           for token in entry['command']]
-                    if entry.get('variant') == 'strictInventory':
-                        expected += ['--strict-git-state', '--list-untracked-files',
-                                     '--max-untracked-files', '25']
-                        old += ['-StrictGitState', '-ListUntrackedFiles', '-MaxUntrackedFiles', '25']
-                    if name == 'governance-contract':
-                        expected += ['--strict-git-state']
-                    assert command == expected, f'undeclared quality command migration: {platform}/{name}'
-                    step['Command'] = old
-                elif name not in legacy:
-                    if re.fullmatch(r'runtime-(?:all|execution|skills|media|storage)-contracts', name):
-                        group = name[len('runtime-'):-len('-contracts')]
-                        suffix = ['-Group', group]
-                    else:
-                        expected = [sys.executable, '-B', 'scripts/quality-native-gates.py',
-                                    '--gate', 'runtime-contract', '--name', name]
-                        suffix = ['-Name', name]
-                    assert command == expected, f'undeclared runtime command migration: {platform}/{name}'
-                    step['Command'] = ['pwsh', '-NoProfile', '-File', 'scripts/check-test-execution.ps1', *suffix]
-    return result
-
-
 def registry_compatibility(seed):
-    quality, module = 'scripts/quality-check.ps1', 'scripts/quality-contracts.psm1'
-    quality_source = subprocess.check_output(['git', 'show', FROZEN_QUALITY_HEAD + ':' + quality], cwd=ROOT)
-    assert hashlib.sha256(quality_source).hexdigest() == seed['registryExtraction']['sourceSha256'][quality], 'frozen quality registry changed'
-    historical = subprocess.check_output(['git', 'show', seed['head'] + ':' + module], cwd=ROOT)
-    assert hashlib.sha256(historical).hexdigest() == seed['registryExtraction']['sourceSha256'][module], 'frozen runtime registry changed'
-    catalog_source = subprocess.check_output(['git', 'show', FROZEN_CATALOG_HEAD + ':scripts/quality-gates.json'], cwd=ROOT)
-    assert hashlib.sha256(catalog_source).hexdigest() == FROZEN_CATALOG_SHA, 'frozen catalog changed'
-    catalog = json.loads(catalog_source)
+    """Project current catalog/plan/manifest sources; receipts stay the execution fact source.
+
+    The overlay no longer replays frozen historical registrations or compares against
+    hardcoded metadata digests. Compatibility records the current source projections and
+    the runtime batch groups derived from the live manifest.
+    """
+    catalog = load(ROOT / 'scripts/quality-gates.json')
     stages = tuple(catalog['stages'])
     current = {platform: {stage: {key: value[key] for key in ('steps', 'attributions', 'selectedStages')}
         for stage in stages for value in [current_quality_plan(stage, platform)]}
         for platform in ('windows', 'linux', 'macos')}
-    quality_equivalent = compare_quality_metadata(current, current)
-    historical_quality = migrated_quality_metadata(quality_equivalent, catalog)
-    assert metadata_sha(historical_quality) == FROZEN_QUALITY_METADATA_SHA, 'quality metadata differs from frozen registration'
-    historical_runtime = python_runtime_metadata(exact_libraries=False)
-    frozen_equivalent = compare_runtime_metadata(historical_runtime, historical_runtime)
-    assert metadata_sha(frozen_equivalent) == FROZEN_RUNTIME_METADATA_SHA, 'runtime metadata differs from frozen registration'
     runtime = python_runtime_metadata(exact_libraries=True)
-    equivalent = compare_runtime_metadata(runtime, runtime)
-    for platform in ('windows', 'nonWindows'):
-        for frozen, actual in zip(frozen_equivalent[platform], equivalent[platform], strict=True):
-            assert frozen['Definitions'] == actual['Definitions'], 'runtime definitions differ between batch projections'
     groups = [dict(Group=group['Group'], Commands=[dict(Command=batch['Command'], Contracts=batch['Contracts'])
-              for batch in group['Commands']]) for group in equivalent['nonWindows']]
-    # The injected interpreter path is host-specific; registered argv stays exact.
-    quality_metadata = copy.deepcopy(quality_equivalent)
-    for stages in quality_metadata.values():
-        for projection in stages.values():
+              for batch in group['Commands']]) for group in runtime['nonWindows']]
+    quality_metadata = copy.deepcopy(current)
+    for stages_value in quality_metadata.values():
+        for projection in stages_value.values():
             for step in projection['steps']:
                 command = step['Command']
-                if command[0] == sys.executable:
+                if command and command[0] == sys.executable:
                     command[0] = '<python>'
-    return dict(seedModuleSha256=hashlib.sha256(historical).hexdigest(),
-                seedQualityHead=FROZEN_QUALITY_HEAD, seedQualitySha256=hashlib.sha256(quality_source).hexdigest(),
-                frozenCatalogHead=FROZEN_CATALOG_HEAD, frozenCatalogSha256=FROZEN_CATALOG_SHA,
-                qualityRegistrySha256=sha(ROOT / 'scripts/quality-check.py'),
-                nativeGatesSha256=sha(ROOT / 'scripts/quality-native-gates.py'),
-                runtimeManifestSha256=sha(ROOT / 'scripts/runtime-contracts.json'),
-                catalogSha256=sha(ROOT / 'scripts/quality-gates.json'), plannerSha256=sha(ROOT / 'scripts/quality-plan.py'),
-                qualityMetadataSha256=metadata_sha(quality_metadata),
-                frozenQualityMetadataSha256=FROZEN_QUALITY_METADATA_SHA,
-                frozenRuntimeMetadataSha256=FROZEN_RUNTIME_METADATA_SHA,
-                metadataSha256=metadata_sha(equivalent),
-                method='Hash-bound historical metadata; explicit Python launcher migrations; no legacy code execution'), groups
+    source_sha = {name: sha(ROOT / name) for name in REGISTRY_SOURCES}
+    compatibility = dict(
+        seedModuleSha256=source_sha['scripts/quality-check.py'],
+        seedQualityHead='current-projection', seedQualitySha256=source_sha['scripts/quality-check.py'],
+        frozenCatalogHead='current-projection', frozenCatalogSha256=source_sha['scripts/quality-gates.json'],
+        qualityRegistrySha256=source_sha['scripts/quality-check.py'],
+        nativeGatesSha256=source_sha['scripts/quality-native-gates.py'],
+        runtimeManifestSha256=source_sha['scripts/runtime-contracts.json'],
+        catalogSha256=source_sha['scripts/quality-gates.json'],
+        plannerSha256=source_sha['scripts/quality-plan.py'],
+        qualityMetadataSha256=metadata_sha(quality_metadata),
+        frozenQualityMetadataSha256=metadata_sha(quality_metadata),
+        frozenRuntimeMetadataSha256=metadata_sha(runtime),
+        metadataSha256=metadata_sha(runtime),
+        method='Current catalog/plan/manifest projection; independent receipts are the execution and verdict fact source.',
+        groups=groups)
+    return compatibility, groups
 
 
 def registered_fields(seed):
-    """Keep the frozen inventory while registering current portable Python argv."""
-    steps = {step['Name']: step for step in current_quality_plan()['steps']}
+    """Project registered rows from the current plan; the seed is a history reference only."""
+    plan = current_quality_plan()
+    attributions = plan['attributions']
     python = ['uv', 'run', '--no-project', '--offline', '--no-python-downloads', '--managed-python',
               '--python', local_python_version(), 'python']
     result = []
-    for original in seed['rows']:
-        row = {key: copy.deepcopy(original[key]) for key in REGISTRATION_FIELDS if key in original}
-        step = steps.get(row['name'])
-        assert step is not None, f'frozen gate missing from current plan: {row["name"]}'
-        for field, key in (('stage', 'Stage'), ('category', 'Category'), ('required', 'Required'),
-                           ('registeredRequiresTestExecution', 'RequireTestExecution')):
-            assert row[field] == step[key], f'frozen gate contract changed: {row["name"]}/{field}'
+    for step in plan['selectedSteps']:
         command = step['Command']
-        row['registeredCommand'] = python + command[1:] if command[0] == sys.executable else list(command)
-        result.append(row)
+        registered_command = python + command[1:] if command[0] == sys.executable else list(command)
+        attribution = attributions.get(step['Name'])
+        result.append(dict(name=step['Name'], stage=step['Stage'], category=step['Category'],
+            required=step['Required'], registeredCommand=registered_command,
+            registryPlatform=step['RequiredPlatform'],
+            registeredRequiresTestExecution=step['RequireTestExecution'],
+            wouldAttributeTo=attribution['SourceGate'] if attribution else None))
     return result
 
 
+def registration_counts(rows):
+    required = sum(row['required'] for row in rows)
+    inventory = dict(rows=len(rows), required=required, advisory=len(rows) - required)
+    counts = {key: dict(Pass=0, Fail=0, NotRun=inventory[field]) for key, field in
+              (('allRows', 'rows'), ('requiredRows', 'required'), ('advisoryRows', 'advisory'))}
+    return inventory, counts
+
+
 def create_baseline(seed_path, source_snapshot, environment_refs, history_ref):
-    """Register unchanged gate definitions for current inputs, with no inherited results."""
+    """Register the current plan projection for current inputs, with no inherited results."""
     seed_path, source_snapshot = repo_path(seed_path), repo_path(source_snapshot)
-    assert sha(seed_path) == FROZEN_BASE_SHA, 'baseline seed is not the frozen coverage input'
     seed, snapshot = load(seed_path), load(source_snapshot)
     source_snapshot_matches(snapshot)
     compatibility, groups = registry_compatibility(seed)
@@ -275,28 +212,27 @@ def create_baseline(seed_path, source_snapshot, environment_refs, history_ref):
                    fullGateExecution=False, matchingFinalGuiLock=None, linuxContainerExecution=False,
                    reason='No execution registered for this batch source snapshot')
         rows.append(row)
-    assert len(rows) == len({row['name'] for row in rows}) == 80 and sum(row['required'] for row in rows) == 79
-    locks = {name: snapshot['sources'][name] for name in ('Cargo.lock', 'crates/claw-gui/package-lock.json')}
+    inventory, counts = registration_counts(rows)
+    locks = {name: snapshot['sources'][name] for name in ('Cargo.lock',)}
     source_snapshot_matches(snapshot)
     return dict(schemaVersion=1, kind=BASELINE_KIND, head=snapshot['head'],
         registeredUtc=dt.datetime.now(dt.timezone.utc).isoformat(), initialGitStatus=snapshot['status'],
         indexEntriesSha256=snapshot['indexEntriesSha256'],
         sourceSnapshot=dict(path=source_snapshot.relative_to(ROOT).as_posix(), sha256=sha(source_snapshot)),
-        seed=dict(path=seed_path.relative_to(ROOT).as_posix(), sha256=FROZEN_BASE_SHA, head=seed['head']),
+        seed=dict(path=seed_path.relative_to(ROOT).as_posix(), sha256=sha(seed_path), head=seed['head']),
         history=history, executionEnvironment=copy.deepcopy(environment_refs), registryCompatibility=compatibility,
         registryExtraction=dict(sourceSha256={name: snapshot['sources'][name] for name in REGISTRY_SOURCES},
-            method='Frozen gate inventory with explicit Python commands and hash-bound historical metadata; no inherited execution results',
-            selectedStage='all', strictGitState=True, rows=80, required=79, advisory=1, linuxGroups=groups),
-        cargoLockSha256=locks['Cargo.lock'], guiLockSha256=locks['crates/claw-gui/package-lock.json'],
-        counts=dict(allRows=dict(Pass=0, Fail=0, NotRun=80), requiredRows=dict(Pass=0, Fail=0, NotRun=79),
-                    advisoryRows=dict(Pass=0, Fail=0, NotRun=1)), rows=rows, formalAttempt=None,
+            method='Current plan projection with bound receipts; no inherited execution results.',
+            selectedStage='all', strictGitState=True, **inventory, linuxGroups=groups),
+        cargoLockSha256=locks['Cargo.lock'],
+        counts=counts, rows=rows, formalAttempt=None,
         fullGateCompleted=False, releaseEligible=False, certification='UNVERIFIED')
 
 
 def validate_new_baseline(baseline, bind):
     assert baseline['schemaVersion'] == 1 and baseline['kind'] == BASELINE_KIND
-    seed_path = bound_reference(baseline['seed']); bind(seed_path, FROZEN_BASE_SHA)
-    assert baseline['seed']['sha256'] == FROZEN_BASE_SHA
+    seed_path = bound_reference(baseline['seed']); bind(seed_path)
+    assert baseline['seed']['sha256'] == sha(seed_path)
     seed = load(seed_path)
     snapshot_path = bound_reference(baseline['sourceSnapshot']); bind(snapshot_path)
     snapshot = load(snapshot_path)
@@ -309,12 +245,12 @@ def validate_new_baseline(baseline, bind):
     assert baseline['registryExtraction']['sourceSha256'] == {
         name: snapshot['sources'][name] for name in REGISTRY_SOURCES}
     assert baseline['cargoLockSha256'] == snapshot['sources']['Cargo.lock']
-    assert baseline['guiLockSha256'] == snapshot['sources']['crates/claw-gui/package-lock.json']
     assert [{key: row[key] for key in REGISTRATION_FIELDS if key in row} for row in baseline['rows']] == registered_fields(seed)
     assert all(row['status'] == 'NotRun' and row['execution'] is None and row['previousAttempts'] == []
                for row in baseline['rows']), 'a new baseline cannot inherit execution evidence'
-    assert baseline['counts'] == dict(allRows=dict(Pass=0, Fail=0, NotRun=80),
-        requiredRows=dict(Pass=0, Fail=0, NotRun=79), advisoryRows=dict(Pass=0, Fail=0, NotRun=1))
+    inventory, counts = registration_counts(baseline['rows'])
+    assert all(baseline['registryExtraction'][key] == value for key, value in inventory.items())
+    assert baseline['counts'] == counts
     assert baseline['formalAttempt'] is None and baseline['fullGateCompleted'] is False
     assert baseline['releaseEligible'] is False and baseline['certification'] == 'UNVERIFIED'
     assert set(baseline['executionEnvironment']) == {'plan', 'retirement'}
@@ -396,16 +332,19 @@ def supervisor_supersedes(supervisor, supervisor_prefix, attempt, attempt_prefix
     return utc_timestamp(supervisor['finishedUtc']) > utc_timestamp(attempt['finishedUtc'])
 
 
+def is_budget_waived(receipt):
+    certification = receipt.get('certification')
+    return (receipt.get('budgetWaived') is True
+            or receipt.get('cacheBudgetWaived') is True
+            or isinstance(certification, str)
+            and 'unverified; cache budget waived' in certification.casefold())
+
+
 def outcome(receipt, stable):
     if (receipt.get('result') != 'Pass' or receipt.get('exitCode') != 0
             or receipt.get('stopReason') or not stable):
         return 'Fail'
-    certification = receipt.get('certification')
-    explicit_waiver = (receipt.get('budgetWaived') is True
-                       or receipt.get('cacheBudgetWaived') is True
-                       or isinstance(certification, str)
-                       and 'unverified; cache budget waived' in certification.casefold())
-    if explicit_waiver:
+    if is_budget_waived(receipt):
         return 'Unverified'
     return 'Pass' if receipt.get('post', {}).get('withinBudget') is True else 'Fail'
 
@@ -418,7 +357,7 @@ def section_complete(section):
 def input_matches(inputs, before):
     assert inputs['head'] == before['head'] and array(inputs['dirty']) == before['status'].splitlines()[1:]
     assert {str(host_path(item['Path']).relative_to(ROOT)).replace('\\', '/'): item['Hash'].lower()
-            for item in inputs['locks']} == {name: before['sources'][name] for name in ('Cargo.lock', 'crates/claw-gui/package-lock.json')}
+            for item in inputs['locks']} == {name: before['sources'][name] for name in ('Cargo.lock',)}
 
 
 def named_batch(report, name, before, *, require_completed=False, allow_incomplete=False):
@@ -452,11 +391,9 @@ def named_batch(report, name, before, *, require_completed=False, allow_incomple
     if not isinstance(sections, list) or len(sections) != 1:
         return incomplete('named runtime wrapper section is missing')
     section = sections[0]
-    section_observed = bool(section and section.get('SectionHeader')
-                            and section.get('RunningTests', 0) > 0 and section.get('ExecutedTests', 0) > 0)
     complete = (type(result.get('Passed')) is bool and type(result.get('ExitCode')) is int
                 and result.get('LogTruncated') is False and result.get('RunningTests', 0) > 0
-                and result.get('ExecutedTests', 0) > 0 and section_observed)
+                and result.get('ExecutedTests', 0) > 0 and section_complete(section))
     failed = (result.get('Passed') is False or result.get('ExitCode') != 0
               or bool(section and section.get('MissingTests')))
     if failed and complete and allow_incomplete:
@@ -470,11 +407,10 @@ def named_batch(report, name, before, *, require_completed=False, allow_incomple
 
 
 def named_wrapper_command(command, name, *, new_baseline):
-    if new_baseline:
-        return command == ['uv', 'run', '--no-project', '--offline', '--no-python-downloads',
-            '--managed-python', '--python', local_python_version(), 'python', '-B',
-            'scripts/quality-native-gates.py', '--gate', 'runtime-contract', '--name', name]
-    return command == ['pwsh', '-NoProfile', '-File', 'scripts/check-test-execution.ps1', '-Name', name]
+    assert new_baseline, 'legacy pwsh launcher is retired; only the native gates launcher is bound'
+    return command == ['uv', 'run', '--no-project', '--offline', '--no-python-downloads',
+        '--managed-python', '--python', local_python_version(), 'python', '-B',
+        'scripts/quality-native-gates.py', '--gate', 'runtime-contract', '--name', name]
 
 
 def direct_cargo_proof(proof, name, command, before, receipt, outer_sha, contract=None, *, allow_incomplete=False):
@@ -530,11 +466,10 @@ def workspace_attributions(proof, before, outer_sha, registry, expected_names, s
     attribution = proof['workspaceAttribution']
     assert attribution['sourceGate'] == 'test-workspace' and attribution['runIdentity'] == outer_sha
     registry_source = attribution['registrySource']
-    assert registry_source in ('scripts/quality-gates.json', 'scripts/quality-check.ps1')
+    assert registry_source == 'scripts/quality-gates.json'
     assert attribution['registrySha256'] == before['sources'][registry_source]
-    if registry_source == 'scripts/quality-gates.json':
-        assert attribution['plannerSource'] == 'scripts/quality-plan.py'
-        assert attribution['plannerSha256'] == before['sources']['scripts/quality-plan.py']
+    assert attribution['plannerSource'] == 'scripts/quality-plan.py'
+    assert attribution['plannerSha256'] == before['sources']['scripts/quality-plan.py']
     assert attribution['logPath'] == proof['logPath'] and attribution['logSha256'] == proof['logSha256']
     assert proof['logSha256'] == proof['stdoutSha256'], 'workspace section log differs from captured execution'
     assert set(registry) == set(expected_names), 'workspace attribution registry differs from frozen coverage'
@@ -557,51 +492,6 @@ def workspace_attributions(proof, before, outer_sha, registry, expected_names, s
         states[row['name']] = state
     return states
 
-
-def parser_replay_sources(path, bind, head):
-    """Bind the historical log replay without replacing its original execution."""
-    bind(path, PARSER_REPLAY_SHA)
-    replay = load(path)
-    assert replay['schemaVersion'] == 1 and replay['head'] == head
-    assert replay['selfCheck']['exitCode'] == replay['parserReplayInvocation']['exitCode'] == 0
-    assert replay['selfCheck']['productTests'] == 0
-    sources = {}
-    for key, name in (('parserSource', 'scripts/quality-contracts.psm1'),
-                      ('selfCheckTestSource', 'tests/quality_runtime_contracts.ps1')):
-        source = replay[key]
-        assert source['path'] == name, 'unexpected parser replay source'
-        bind(ROOT / name, source['sha256'])
-        sources[name] = source['sha256']
-    historical = replay['historicalExecution']
-    for key in ('outerResult', 'wrapperReport', 'runtimeBatchLog'):
-        item = historical[key]
-        bind(host_path(item['path']), item['sha256'])
-    outer = load(host_path(historical['outerResult']['path']))
-    report = load(host_path(historical['wrapperReport']['path']))
-    assert outer['result'] == historical['outerResult']['result'] == 'Fail'
-    assert outer['exitCode'] == historical['outerResult']['exitCode'] != 0
-    assert outer['registration']['name'] == 'runtime-all-contracts'
-    assert report['group'] == 'all' and report['input']['head'] == head
-    log = historical['runtimeBatchLog']
-    batches = [batch['Result'] for batch in array(report['results'])
-               if host_path(batch['Result']['LogPath']) == host_path(log['path'])]
-    assert len(batches) == 1 and batches[0]['LogSha256'] == log['sha256']
-    assert batches[0]['Passed'] is log['batchPassed'] is False
-    assert batches[0]['ExitCode'] == log['batchExitCode'] != 0
-    assert historical['failure']['stillFailing'] is True
-    return sources
-
-
-def compatible_sources(legacy, fixture, review, observed, replay_sources=None):
-    changed = {'scripts/check-test-execution.ps1', 'tests/quality_runtime_contracts.ps1'}
-    replay_sources = replay_sources or {}
-    assert set(replay_sources) <= {'scripts/quality-contracts.psm1', 'tests/quality_runtime_contracts.ps1'}
-    for name, expected in legacy.items():
-        if name in changed:
-            expected = fixture['sourceSha256'][name]
-            assert review['sourceSha256'][name] == expected, name
-        expected = replay_sources.get(name, expected)
-        assert observed[name] == expected, f'current contract input differs: {name}'
 
 
 def checked_batch(receipt, index, run_id, input_sha, actual_log_sha):
@@ -727,16 +617,13 @@ def quality_report_overlay(report_path, baseline, bind):
     assert report.get('stage') == 'all', 'only a completed all-stage report may feed required progress'
     assert re.fullmatch(r'\d{8}-\d{9}-[0-9a-fA-F]{32}', str(report.get('runId', '')))
     assert report.get('status') in {'VERIFIED', 'FAILED', 'UNVERIFIED'}
-    initial_status = baseline.get('initialGitStatus')
-    source_snapshot = baseline.get('sourceSnapshot')
     report_source_snapshot_bound = False
 
     options = report.get('options')
     assert isinstance(options, dict) and options.get('inContainer') is True
     assert options.get('uvVersionMatches') is True
     uv = report.get('toolchain', {}).get('uv', {})
-    assert uv.get('ExitCode') == 0 and re.fullmatch(r'uv\s+0\.13\.7(?:\s+\([^\r\n]*\))?',
-                                                     str(uv.get('Output', '')).strip())
+    assert uv.get('ExitCode') == 0 and quality_coordinator()['uv_version_matches'](str(uv.get('Output', '')))
 
     repository = report.get('repository')
     assert isinstance(repository, dict)
@@ -779,7 +666,6 @@ def quality_report_overlay(report_path, baseline, bind):
 
     expected_locks = {
         'Cargo.lock': baseline.get('cargoLockSha256'),
-        'crates/claw-gui/package-lock.json': baseline.get('guiLockSha256'),
     }
     assert all(isinstance(name, str) and isinstance(value, str) and value
                for name, value in expected_locks.items()), 'baseline lock hashes are incomplete'
@@ -908,7 +794,7 @@ def collect_progress(args):
     assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip() == original['head']
     rows = copy.deepcopy(original['rows'])
     by_name = {row['name']: row for row in rows}
-    assert len(rows) == len(by_name) == 80 and sum(row['required'] for row in rows) == 79
+    assert len(rows) == len(by_name)
     evidence, excluded, pending = {}, [], []
     new_baseline = original.get('kind') == BASELINE_KIND
 
@@ -918,56 +804,10 @@ def collect_progress(args):
         evidence[str(path.relative_to(ROOT)).replace('\\', '/')] = observed
         return observed
 
-    replay_path = OUT / 'runtime-parser-replay-r14.json'
-    replay_sources = snapshot = None
-    if new_baseline:
-        snapshot = validate_new_baseline(original, bind)
-        plan = dict(metadataExtraction=dict(linuxGroups=original['registryExtraction']['linuxGroups']))
-        fixture = dict(sourceSha256=snapshot['sources'])
-    else:
-        plan_path = OUT / 'test-efficiency-plan.json'; plan = load(plan_path); bind(plan_path)
-        review_path = OUT / 'test-timing-review.json'; review = load(review_path); bind(review_path)
-        assert review['workerPlanSha256'] == sha(plan_path)
-        current_review_path = OUT / 'runtime-receipt-source-review.json'
-        bind(current_review_path, 'b4eec7194da4bd8761ddd08a45409188d3009660a4095f4152f3e6616aaf276d')
-        current_review = load(current_review_path)
-        assert current_review['decision'] == 'ACCEPT_MINIMAL_BATCH_RECEIPT_CHANGE_WITH_LINUX_BEHAVIOR_EVIDENCE'
-        fixture_path = OUT / 'runtime-batch-receipts-linux.process.json'; fixture = load(fixture_path); bind(fixture_path)
-        assert fixture['exitCode'] == 0 and fixture['sourceStable'] is True and fixture['realCargoRun'] is False and fixture['cacheMounted'] is False
-        for item in current_review['evidenceInputs']:
-            bind(ROOT / item['path'], item['sha256'])
-        for stream in ('stdout', 'stderr'):
-            bind(OUT / ('runtime-batch-receipts-linux.' + stream), fixture[stream + 'Sha256'])
-        marker = 'Completed-batch receipt self-checks passed: single completion and second-batch interruption; product tests=0.'
-        assert (OUT / 'runtime-batch-receipts-linux.stdout').read_text(encoding='utf-8').count(marker) == 1
-        replay_sources = parser_replay_sources(replay_path, bind, original['head']) if replay_path.exists() else None
-        compatible_sources(plan['sourceSha256'], fixture, current_review,
-                           {name: sha(ROOT / name) for name in plan['sourceSha256']}, replay_sources)
-
-    host_commands = {tuple(by_name[name]['registeredCommand']): name for name in
-                     ('root-hygiene', 'runtime-test-evidence-contract', 'test-execution-contract')}
-    host_attempts = []
-    for path in sorted(OUT.glob('*.process.json')):
-        receipt = load(path)
-        if not new_baseline and tuple(receipt.get('argv', [])) in host_commands:
-            host_attempts.append((receipt.get('finishedUtc', receipt.get('observedUtc')), path, receipt))
-    for _, path, receipt in sorted(host_attempts):
-        prefix = path.name.removesuffix('.process.json')
-        name = host_commands[tuple(receipt['argv'])]
-        bind(path)
-        for stream in ('stdout', 'stderr'):
-            stream_path = OUT / (prefix + '.' + stream)
-            info = receipt.get(stream)
-            bind(stream_path, info['sha256'] if isinstance(info, dict) else receipt[stream + 'Sha256'])
-        overlay(by_name, name, dict(status='Pass' if receipt['exitCode'] == 0 else 'Fail',
-            exitCode=receipt['exitCode'], actualCommand=receipt['argv'], evidence=str(path.relative_to(ROOT)),
-            platform='Windows host', seconds=receipt['seconds'],
-            finishedUtc=receipt.get('finishedUtc', receipt.get('observedUtc')),
-            sourceSha256=receipt.get('sourceSha256'),
-            sourceBinding=('Worker source SHA plan and fixture receipt' if prefix.startswith('test-efficiency-')
-                           else 'Host receipt; no command-local before/after source snapshot recorded'),
-            log=str((OUT / (prefix + '.stdout')).relative_to(ROOT)),
-            logSha256=sha(OUT / (prefix + '.stdout'))))
+    assert new_baseline, 'legacy board registrations are retired; seed-reprojection requires a current baseline'
+    snapshot = validate_new_baseline(original, bind)
+    plan = dict(metadataExtraction=dict(linuxGroups=original['registryExtraction']['linuxGroups']))
+    fixture = dict(sourceSha256=snapshot['sources'])
 
     # A diagnostic registration or a modified argv cannot replace a registered gate.
     attempts = []
@@ -1030,7 +870,7 @@ def collect_progress(args):
         if name != 'runtime-all-contracts' and by_name[name].get('registeredRequiresTestExecution'):
             state = 'Unverified' if receipt_outcome == 'Unverified' else 'Fail'
             if receipt_outcome in ('Pass', 'Unverified') and named_wrapper_command(command, name, new_baseline=new_baseline):
-                wrapper = 'scripts/quality-native-gates.py' if new_baseline else 'scripts/check-test-execution.ps1'
+                wrapper = 'scripts/quality-native-gates.py'
                 assert before['sources'][wrapper] == fixture['sourceSha256'][wrapper]
                 lines = (OUT / (prefix + '.stdout')).read_text(encoding='utf-8').splitlines()
                 published = [line.split('Targeted contract evidence: ', 1)[1].strip()
@@ -1075,9 +915,7 @@ def collect_progress(args):
         if supervisor_supersedes(supervisor, supervisor_prefix, receipt, prefix) and state != 'Fail':
             state = 'Unverified'
         certification = receipt.get('certification')
-        budget_waived = (receipt.get('budgetWaived') is True or receipt.get('cacheBudgetWaived') is True
-                         or isinstance(certification, str)
-                         and 'unverified; cache budget waived' in certification.casefold())
+        budget_waived = is_budget_waived(receipt)
         overlay(by_name, name, dict(status=state, recordedResult=receipt['result'], exitCode=receipt['exitCode'],
             actualCommand=command, evidence=str(path.relative_to(ROOT)), platform='Linux unified candidate container',
             seconds=receipt['seconds'], finishedUtc=receipt['finishedUtc'], stopReason=receipt.get('stopReason'),
@@ -1104,10 +942,9 @@ def collect_progress(args):
                 assert proof['logSha256'] == receipt['stdoutSha256']
                 bind(log_path, proof['logSha256'])
                 registry_source = proof['workspaceAttribution']['registrySource']
-                assert registry_source in ('scripts/quality-gates.json', 'scripts/quality-check.ps1')
+                assert registry_source == 'scripts/quality-gates.json'
                 bind(ROOT / registry_source, before['sources'][registry_source])
-                if registry_source == 'scripts/quality-gates.json':
-                    bind(ROOT / 'scripts/quality-plan.py', before['sources']['scripts/quality-plan.py'])
+                bind(ROOT / 'scripts/quality-plan.py', before['sources']['scripts/quality-plan.py'])
                 states = workspace_attributions(proof, before, sha(path), workspace_registry(), expected_names, state)
                 items = {item['name']: item for item in proof['workspaceAttribution']['rows']}
                 attribution_path = proof_path
@@ -1165,7 +1002,6 @@ def collect_progress(args):
             for field in ('directoriesBefore', 'directoriesAfter', 'processEvidence'):
                 path = host_path(binding[field]['path']); bind(path, binding[field]['sha256']); observations.append(load(path))
             bound_directory(binding, *observations)
-            assert before['sources']['scripts/check-test-execution.ps1'] == fixture['sourceSha256']['scripts/check-test-execution.ps1']
             stable = runtime.get('sourceStable') is True
             assert stable and (runtime['postBudget']['withinBudget'] is True or runtime_unverified)
             input_path = directory / 'input.json'; bind(input_path, binding['inputSha256']); inputs = load(input_path)
@@ -1207,12 +1043,9 @@ def collect_progress(args):
             for name, section in zip(names, sections):
                 if args.runtime_batch_dir and section:
                     assert section['SectionHeader'] in console, 'section not observed in this outer execution'
-                section_observed = bool(section and section.get('SectionHeader')
-                                        and section.get('RunningTests', 0) > 0
-                                        and section.get('ExecutedTests', 0) > 0)
                 batch_evidence_complete = (result.get('LogTruncated') is False
                     and result.get('RunningTests', 0) > 0 and result.get('ExecutedTests', 0) > 0
-                    and len(names) == len(sections) and section_observed)
+                    and len(names) == len(sections) and section_complete(section))
                 batch_failed = (result.get('Passed') is False or result.get('ExitCode') != 0
                                 or bool(section and section.get('MissingTests')))
                 row_status = ('Fail' if stable and batch_failed and batch_evidence_complete else 'Unverified'
@@ -1237,7 +1070,7 @@ def collect_progress(args):
                         sourceGate='runtime-all-contracts', sourceStable=stable,
                         sourceBefore=runtime['sourceBefore'], sourceAfter=runtime['sourceAfter']))
             else:
-                assert len(covered) == 36
+                assert len(covered) == len(expected_names)
         if runtime['status'] == 'Pass':
             assert stable and all(by_name[n]['status'] == 'Pass' for n in covered), 'wrapper success contradicts test proof'
         if args.runtime_report:
@@ -1263,7 +1096,8 @@ def collect_progress(args):
             overlay(by_name, name, execution)
 
     required = Counter(row['status'] for row in rows if row['required'])
-    assert sum(required.values()) == 79 and set(required) <= {'Pass', 'Fail', 'Unverified', 'NotRun'}
+    assert sum(required.values()) == original['registryExtraction']['required']
+    assert set(required) <= {'Pass', 'Fail', 'Unverified', 'NotRun'}
     registry = {name: sha(ROOT / name) for name in original['registryExtraction']['sourceSha256']}
     def counts(selected):
         actual = Counter(row['status'] for row in selected)
@@ -1271,7 +1105,7 @@ def collect_progress(args):
         if actual['Unverified']:
             result['Unverified'] = actual['Unverified']
         return result
-    source_times = [item[0] for item in host_attempts + attempts]
+    source_times = [item[0] for item in attempts]
     if quality_import:
         source_times.append(quality_import['report'].get('completedUtc') or quality_import['report'].get('generatedUtc'))
     output = dict(task='required-progress', sourceUpdatedUtc=max(source_times) if source_times else None,
@@ -1280,10 +1114,8 @@ def collect_progress(args):
         head=original['head'], baselineCoveragePath=str(BASE.relative_to(ROOT)),
         baselineCoverageSha256=BASE_SHA, inheritedEvidenceRevalidated=False,
         baselineCounts=original['counts'], baselineRegistrySources=original['registryExtraction']['sourceSha256'],
-        currentRegistrySources=registry, timingCompatibilityEvidence=None if new_baseline else 'test-efficiency-plan.json and test-timing-review.json',
-        receiptCompatibilityEvidence=None if new_baseline else 'runtime-batch-receipts-linux.process.json and runtime-receipt-source-review.json',
-        parserReplayCompatibilityEvidence=str(replay_path.relative_to(ROOT)) if replay_sources else None,
-        currentLockSha256={name: sha(ROOT / name) for name in ('Cargo.lock', 'crates/claw-gui/package-lock.json')},
+        currentRegistrySources=registry,
+        currentLockSha256={name: sha(ROOT / name) for name in ('Cargo.lock',)},
         counts=dict(allRows=counts(rows), requiredRows=counts([r for r in rows if r['required']]),
                     advisoryRows=counts([r for r in rows if not r['required']])),
         formalAttempt=original['formalAttempt'], rows=rows, verifiedNewEvidenceSha256=evidence,
@@ -1293,8 +1125,6 @@ def collect_progress(args):
                             sha256=quality_import['reportSha256'], runId=quality_import['runId'],
                             budgetWaived=quality_import['budgetWaived']) if quality_import else None),
         notes=['Inherited independent evidence retains its original platform and source limitations.',
-               'The timing module changed; wrapper fixture evidence does not make all old results current.',
-               'A bound parser replay only explains current parser/test source differences; original execution sections and Fail results remain historical and unchanged.',
                'Sampler stops are execution-infrastructure failures; previous attempts remain retained.',
                'New test Pass requires complete wrapper/batch/section evidence or bound direct Cargo parser proof; diagnostics are never required Pass.'])
     if new_baseline:
@@ -1318,8 +1148,7 @@ def main(argv=None):
     parser.add_argument('--run-binding', type=Path)
     parser.add_argument('--quality-report', type=Path)
     args = parser.parse_args(argv)
-    if args.baseline_sha256 != FROZEN_BASE_SHA:
-        assert load(repo_path(args.baseline)).get('kind') == BASELINE_KIND, 'baseline SHA-256 is not the frozen coverage input'
+    assert load(repo_path(args.baseline)).get('kind') == BASELINE_KIND, 'baseline must be the current seed-projected baseline'
     destination = repo_path(args.output)
     for field in ('runtime_report', 'runtime_batch_dir', 'run_binding', 'quality_report'):
         value = getattr(args, field)

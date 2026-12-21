@@ -341,6 +341,9 @@ pub struct GuiConfig {
     /// Navigation sidebar width in pixels (200-400).
     #[serde(default = "default_gui_sidebar_width")]
     pub sidebar_width: u16,
+    /// UI locale: `"en"` or `"zh-CN"`. Defaults to `"en"`.
+    #[serde(default = "default_gui_locale")]
+    pub locale: String,
 }
 
 impl Default for GuiConfig {
@@ -348,6 +351,7 @@ impl Default for GuiConfig {
         Self {
             font_size: default_gui_font_size(),
             sidebar_width: default_gui_sidebar_width(),
+            locale: default_gui_locale(),
         }
     }
 }
@@ -451,6 +455,8 @@ pub struct GuiConfigPatch {
     pub font_size: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -596,6 +602,14 @@ impl ConfigPatch {
                 }
                 config.gui.sidebar_width = sidebar_width;
             }
+            if let Some(locale) = gui.locale.as_deref().map(str::trim) {
+                if !matches!(locale, "en" | "zh-CN") {
+                    return Err(claw_api::ClawError::Config(
+                        "GUI locale must be \"en\" or \"zh-CN\"".to_string(),
+                    ));
+                }
+                config.gui.locale = locale.to_string();
+            }
         }
         if let Some(workspace) = &self.workspace {
             let root_changed = workspace.root.is_some();
@@ -686,6 +700,10 @@ fn default_gui_font_size() -> u16 {
 
 fn default_gui_sidebar_width() -> u16 {
     256
+}
+
+fn default_gui_locale() -> String {
+    "en".to_string()
 }
 
 fn default_log_retention_days() -> u32 {
@@ -1100,6 +1118,9 @@ impl Config {
         if let Some(theme) = patch.tui.as_mut().and_then(|tui| tui.theme.as_mut()) {
             *theme = theme.trim().to_string();
         }
+        if let Some(locale) = patch.gui.as_mut().and_then(|gui| gui.locale.as_mut()) {
+            *locale = locale.trim().to_string();
+        }
         let default_config = profile_default_config();
         let mut validation = default_config.clone();
         patch.apply_to(&mut validation)?;
@@ -1270,6 +1291,12 @@ fn config_layer_exists(path: &Path) -> bool {
     path.exists() || !config_backup_candidates(path).is_empty()
 }
 
+/// 原子保存配置：临时文件 + 预映像备份 + 重命名切换。
+///
+/// 激活重命名（临时 → 主路径）失败时尽力把预映像备份恢复回主路径；恢复失败会
+/// 显式返回合并错误，不静默丢弃。重命名成功后的父目录 fsync 若失败，操作返回
+/// `Err`；本函数不回滚已激活的重命名，残留的可见性/持久性恢复归上层恢复路径
+/// （与 runtime `publish_file` 语义一致），不在 config 内保留常驻不确定状态机。
 fn atomic_save_with_backup(path: &Path, content: &[u8]) -> claw_api::Result<()> {
     let parent = path
         .parent()
@@ -1317,12 +1344,27 @@ fn atomic_save_with_backup(path: &Path, content: &[u8]) -> claw_api::Result<()> 
             "创建配置预映像备份失败: {error}"
         )));
     }
-    if let Err(error) = std::fs::rename(&temporary, path) {
+    if let Err(activation) = std::fs::rename(&temporary, path) {
         if had_previous {
-            let _ = std::fs::rename(&backup, path);
+            match std::fs::rename(&backup, path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(claw_api::ClawError::Io(format!(
+                        "激活新配置失败: {activation}"
+                    )));
+                }
+                Err(restore) => {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(claw_api::ClawError::Io(format!(
+                        "激活新配置失败: {activation}; 回滚预映像也失败: {restore}"
+                    )));
+                }
+            }
         }
         let _ = std::fs::remove_file(&temporary);
-        return Err(claw_api::ClawError::Io(format!("激活新配置失败: {error}")));
+        return Err(claw_api::ClawError::Io(format!(
+            "激活新配置失败: {activation}"
+        )));
     }
     sync_parent_directory(parent)?;
     prune_config_backups(parent, label, 5);
@@ -1336,15 +1378,42 @@ fn chrono_like_timestamp() -> u128 {
         .as_nanos()
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static CONFIG_IO_FAIL_ONCE: std::cell::RefCell<Option<&'static str>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fail_config_io_once(stage: &str) -> std::io::Result<()> {
+    CONFIG_IO_FAIL_ONCE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if *guard == Some(stage) {
+            *guard = None;
+            return Err(std::io::Error::other(format!(
+                "injected config IO fault: {stage}"
+            )));
+        }
+        Ok(())
+    })
+}
+
 #[cfg(unix)]
 fn sync_parent_directory(parent: &Path) -> claw_api::Result<()> {
     std::fs::File::open(parent)
-        .and_then(|directory| directory.sync_all())
+        .and_then(|directory| {
+            #[cfg(test)]
+            fail_config_io_once("directory-sync")?;
+            directory.sync_all()
+        })
         .map_err(|error| claw_api::ClawError::Io(format!("同步配置目录失败: {error}")))
 }
 
 #[cfg(not(unix))]
 fn sync_parent_directory(_parent: &Path) -> claw_api::Result<()> {
+    #[cfg(test)]
+    fail_config_io_once("directory-sync")
+        .map_err(|error| claw_api::ClawError::Io(format!("同步配置目录失败: {error}")))?;
     Ok(())
 }
 
@@ -1574,6 +1643,36 @@ mod tests {
         assert!(
             toml::from_str::<super::ConfigPatch>("[agent]\nskill_guidance = 'unknown'").is_err()
         );
+    }
+
+    #[test]
+    fn gui_locale_defaults_to_en_and_roundtrips_allowed_locales() {
+        let config = Config::default();
+        assert_eq!(config.gui.locale, "en");
+
+        // 缺失 locale 时 GuiConfig 反序列化默认回退 en。
+        let loaded: GuiConfig = toml::from_str("font_size = 13").unwrap();
+        assert_eq!(loaded.locale, "en");
+
+        // 允许集合内往返。
+        for locale in ["en", "zh-CN"] {
+            let patch: super::ConfigPatch =
+                toml::from_str(&format!("[gui]\nlocale = '{locale}'")).unwrap();
+            let mut candidate = Config::default();
+            patch.apply_to(&mut candidate).unwrap();
+            assert_eq!(candidate.gui.locale, locale);
+            let encoded = toml::to_string(&candidate).unwrap();
+            let back: Config = toml::from_str(&encoded).unwrap();
+            assert_eq!(back.gui.locale, locale);
+        }
+    }
+
+    #[test]
+    fn gui_locale_rejects_unknown_value() {
+        let patch: super::ConfigPatch = toml::from_str("[gui]\nlocale = 'fr'").unwrap();
+        let mut candidate = Config::default();
+        assert!(patch.apply_to(&mut candidate).is_err());
+        assert_eq!(candidate.gui.locale, "en");
     }
     use super::*;
     use std::path::PathBuf;
@@ -2177,6 +2276,32 @@ max_device_timestamp_age_ms = 200
     }
 
     #[test]
+    fn directory_sync_failure_explicitly_reports_save_error() {
+        let path = temp_config_path("dir-sync-fail");
+        cleanup(&path);
+        let mut before = Config::default();
+        before.agent.name = "Before".to_string();
+        before.save(&path).unwrap();
+
+        CONFIG_IO_FAIL_ONCE.with(|cell| *cell.borrow_mut() = Some("directory-sync"));
+        let mut after = before.clone();
+        after.agent.name = "After".to_string();
+        let error = after
+            .save(&path)
+            .expect_err("directory sync failure must be reported, not swallowed");
+        let message = error.to_string();
+        assert!(
+            message.contains("同步配置目录失败"),
+            "unexpected error: {message}"
+        );
+
+        // 接缝只消费一次；后续保存恢复正常，不残留常驻故障态。
+        let follow_up = before.save(&path);
+        assert!(follow_up.is_ok(), "seam must not leak into later saves");
+        cleanup(&path);
+    }
+
+    #[test]
     fn test_default_path_returns_valid_path() {
         let path = Config::default_path();
         assert!(path.to_string_lossy().contains("claw"));
@@ -2357,6 +2482,7 @@ temperature = 0.99
             gui: Some(GuiConfigPatch {
                 font_size: Some(16),
                 sidebar_width: Some(300),
+                locale: None,
             }),
             ..Default::default()
         };
@@ -2386,6 +2512,7 @@ temperature = 0.99
                 gui: Some(GuiConfigPatch {
                     font_size: Some(17),
                     sidebar_width: None,
+                    locale: None,
                 }),
                 ..Default::default()
             },
@@ -2423,6 +2550,7 @@ temperature = 0.99
                     gui: Some(GuiConfigPatch {
                         font_size: Some(25),
                         sidebar_width: None,
+                        locale: None,
                     }),
                     ..Default::default()
                 })

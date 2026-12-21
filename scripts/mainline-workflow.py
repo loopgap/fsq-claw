@@ -208,25 +208,14 @@ def receipt_inventory(root, config, source_hashes=None):
     patterns = ('*-result.json', '*.process.json', '*-contract.json', '*-test-evidence.json',
                 '*-proof-failure.json', '*-source-*.json', '*-supervisor.json')
     files = {path for pattern in patterns for path in directory.glob(pattern)}
-    dependencies = {config['baseline'], 'Cargo.lock', 'crates/claw-gui/package-lock.json', *RECEIPT_SOURCE_FILES}
+    dependencies = {config['baseline'], 'Cargo.lock', *RECEIPT_SOURCE_FILES}
     if config.get('qualityReport') is not None:
         dependencies.add(relative(root, quality_report_path(root, config['qualityReport'])))
     coverage = read(checked_path(root, config['baseline']))
-    if coverage.get('kind') == 'mainline-baseline':
-        references = [coverage[name] for name in ('sourceSnapshot', 'seed', 'history')]
-        references.extend(coverage['executionEnvironment'].values())
-        dependencies.update(item['path'] for item in references)
-        dependencies.update(read(checked_path(root, coverage['sourceSnapshot']['path']))['sources'])
-    else:
-        plan_path = checked_path(root, directory / 'test-efficiency-plan.json')
-        timing_path = checked_path(root, directory / 'test-timing-review.json')
-        source_review_path = checked_path(root, directory / 'runtime-receipt-source-review.json')
-        plan, timing, review = read(plan_path), read(timing_path), read(source_review_path)
-        dependencies.update(relative(root, path) for path in (plan_path, timing_path, source_review_path))
-        dependencies.update(plan.get('sourceSha256', {}))
-        dependencies.update(timing.get('sourceSha256', {}))
-        dependencies.update(review.get('sourceSha256', {}))
-        dependencies.update(item['path'] for item in review.get('evidenceInputs', []))
+    references = [coverage[name] for name in ('sourceSnapshot', 'seed', 'history')]
+    references.extend(coverage['executionEnvironment'].values())
+    dependencies.update(item['path'] for item in references)
+    dependencies.update(read(checked_path(root, coverage['sourceSnapshot']['path']))['sources'])
     files.update(checked_path(root, name) for name in dependencies)
     inventory = {}
     for path in sorted(files):
@@ -696,8 +685,10 @@ def status(root, board_path):
         runner = runpy.run_path(str(root / 'scripts/mainline-run.py'))
         observed = runner['baseline'](root)
         source_hashes, observed_head = observed['sources'], observed['head']
+        # HEAD mismatch is owned solely by head_state (headMatches/canSync/reason);
+        # source drift here covers only the registered snapshot metadata and sources.
         drift = {field: dict(registered=registered[field], current=observed[field])
-                 for field in ('head', 'status', 'indexEntriesSha256') if registered[field] != observed[field]}
+                 for field in ('status', 'indexEntriesSha256') if registered[field] != observed[field]}
         expected = registered['sources']
         if expected != source_hashes:
             drift['sources'] = dict(added=sorted(source_hashes.keys() - expected.keys()),

@@ -73,6 +73,3 @@ pub use skill_run::{
 pub use sop::*;
 pub use task_pool::*;
 pub use watchdog::*;
-
-#[cfg(all(feature = "robot", unix))]
-pub use claw_device_bridge::microduck::exchange_health;

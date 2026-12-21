@@ -3,8 +3,14 @@
 \* restart-required deferral: a deferred patch advances only deferredConfig
 \* (the durable overlay applied by the next restart) and never publishes.
 \* Restart promotes deferredConfig to the next generation. The controller
-\* write epoch and the post-rename directory-sync window are not modeled here;
-\* Rust tests cover those boundaries.
+\* write epoch is not modeled here; Rust tests cover that boundary. The
+\* post-rename parent-directory sync is modeled as DirectorySyncFailure:
+\* the activation rename has already succeeded, so active/disk/history
+\* advance to the new snapshot; when the parent-directory sync fails the
+\* operation returns Err and the candidate is recorded durability-failed.
+\* The config does not roll back the activated rename; residual visibility
+\* and durability recovery belongs to the upper layer (matching runtime
+\* publish_file semantics), and no resident uncertain state machine is kept.
 EXTENDS Naturals, TLC
 
 CONSTANTS Candidates, LeaseIds, Configs, NoGeneration, NoConfig
@@ -171,6 +177,34 @@ RejectActivation(c) ==
                     history, candidateBase, candidateConfig, candidateGeneration,
                     leaseGeneration, leaseConfig>>
 
+\* Post-rename parent-directory sync failure. The activation rename has
+\* already succeeded, so active/disk/history advance to the new snapshot;
+\* the sync failure returns Err and records the candidate durability-failed
+\* against that new snapshot. The config does not roll back the activated
+\* rename; residual visibility/durability recovery belongs to the upper
+\* layer, and no resident uncertain state machine is kept.
+DirectorySyncFailure(c) ==
+    /\ candidateState[c] = "prepared"
+    /\ candidateBase[c] = activeGeneration
+    /\ activeGeneration # "generation-2"
+    /\ LET nextGeneration == NextGeneration(activeGeneration)
+       IN /\ activeGeneration' = nextGeneration
+          /\ activeConfig' = candidateConfig[c]
+          /\ diskGeneration' = nextGeneration
+          /\ diskConfig' = candidateConfig[c]
+          /\ history' = [history EXCEPT ![nextGeneration] = candidateConfig[c]]
+          /\ candidateState' = [candidateState EXCEPT ![c] = "failed"]
+          /\ failedAtGeneration' = [failedAtGeneration EXCEPT ![c] = nextGeneration]
+          /\ failedAtConfig' = [failedAtConfig EXCEPT ![c] = candidateConfig[c]]
+          /\ lastEvent' = "failure"
+          /\ failureActiveGeneration' = nextGeneration
+          /\ failureActiveConfig' = candidateConfig[c]
+          /\ failureDiskGeneration' = nextGeneration
+          /\ failureDiskConfig' = candidateConfig[c]
+          /\ failureHistory' = history'
+    /\ UNCHANGED <<candidateBase, candidateConfig, candidateGeneration, deferredConfig,
+                    leaseGeneration, leaseConfig>>
+
 BindCurrentLease(l) ==
     /\ leaseGeneration[l] = NoGeneration
     /\ leaseGeneration' = [leaseGeneration EXCEPT ![l] = activeGeneration]
@@ -201,6 +235,7 @@ Next ==
         \/ Defer(c)
         \/ RejectStale(c)
         \/ RejectActivation(c)
+        \/ DirectorySyncFailure(c)
     \/ Restart
     \/ \E l \in LeaseIds :
         BindCurrentLease(l)

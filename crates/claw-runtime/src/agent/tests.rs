@@ -4,7 +4,7 @@ use claw_api::{
     FunctionCall, Provider, ResourceLimits, Response, RunBudget, Tool, ToolCall,
     error::Result as ClawResult,
 };
-use claw_memory::compression::{CompressionConfig, CompressionStrategy};
+use claw_memory::compression::CompressionConfig;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -2031,26 +2031,25 @@ fn test_agent_config_default_not_embedded() {
 }
 
 #[test]
-fn test_agent_with_compressor() {
+fn test_agent_with_compression_config() {
     let provider = Arc::new(MockProvider {});
     let compression_config = CompressionConfig {
         max_tokens: 100,
         target_tokens: 50,
         preserve_recent_turns: 1,
-        strategy: CompressionStrategy::Prune,
     };
-    let agent =
-        Agent::with_compressor(provider, vec![], AgentConfig::default(), compression_config);
+    let agent = Agent::new(provider, vec![], AgentConfig::default())
+        .with_compression_config(compression_config);
 
-    assert!(agent.has_compressor());
+    assert!(agent.messages().is_empty());
 }
 
 #[test]
-fn test_agent_without_compressor() {
+fn test_agent_default_has_no_compression_override() {
     let provider = Arc::new(MockProvider {});
     let agent = Agent::new(provider, vec![], AgentConfig::default());
 
-    assert!(!agent.has_compressor());
+    assert!(agent.messages().is_empty());
 }
 
 #[test]
@@ -2069,49 +2068,59 @@ fn test_maybe_compress_without_compressor() {
 
     let len_before = agent.messages().len();
     agent.maybe_compress();
-    // Should be unchanged since no compressor
+    // A short conversation under budget must be unchanged.
     assert_eq!(agent.messages().len(), len_before);
 }
 
 #[test]
-fn test_maybe_compress_with_compressor() {
+fn test_maybe_compress_with_pruning_config() {
     let provider = Arc::new(MockProvider {});
-    // Use very low max_tokens to trigger compression
+    // Very low budget to trigger deterministic pruning.
     let compression_config = CompressionConfig {
-        max_tokens: 10,
-        target_tokens: 5,
+        max_tokens: 20,
+        target_tokens: 10,
         preserve_recent_turns: 1,
-        strategy: CompressionStrategy::Prune,
     };
-    let mut agent =
-        Agent::with_compressor(provider, vec![], AgentConfig::default(), compression_config);
+    let mut agent = Agent::new(provider, vec![], AgentConfig::default())
+        .with_compression_config(compression_config);
 
-    // Add many messages to exceed token limit
-    for i in 0..10 {
-        agent.context.add_message(Message {
-            role: claw_api::Role::User,
-            content: format!(
-                "This is a long user message number {} to exceed token limit",
-                i
-            )
-            .into(),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-        });
-        agent.context.add_message(Message {
-            role: claw_api::Role::Assistant,
-            content: format!("This is a long assistant response number {}", i).into(),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-        });
-    }
+    let old_tool = Message {
+        role: claw_api::Role::Tool,
+        content: "old result ".repeat(64).into(),
+        name: Some("grep".into()),
+        tool_call_id: Some("call_old".into()),
+        tool_calls: None,
+    };
+    let latest_user = Message {
+        role: claw_api::Role::User,
+        content: "inspect now".into(),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+    };
+    let recent_tool = Message {
+        role: claw_api::Role::Tool,
+        content: "recent result".into(),
+        name: Some("grep".into()),
+        tool_call_id: Some("call_recent".into()),
+        tool_calls: None,
+    };
+    agent.context.add_message(old_tool);
+    agent.context.add_message(latest_user.clone());
+    agent.context.add_message(recent_tool);
 
     let len_before = agent.messages().len();
     agent.maybe_compress();
-    // Messages should be compressed (fewer than before)
-    assert!(agent.messages().len() <= len_before);
+    // Pruning keeps every slot; the latest original request and recent tool
+    // output must survive.
+    assert_eq!(agent.messages().len(), len_before);
+    assert!(agent.messages().contains(&latest_user));
+    assert!(
+        agent
+            .messages()
+            .iter()
+            .any(|message| message.tool_call_id.as_deref() == Some("call_recent"))
+    );
 }
 
 #[tokio::test]
@@ -2374,10 +2383,9 @@ fn test_maybe_compress_empty_context() {
         max_tokens: 10,
         target_tokens: 5,
         preserve_recent_turns: 1,
-        strategy: CompressionStrategy::Prune,
     };
-    let mut agent =
-        Agent::with_compressor(provider, vec![], AgentConfig::default(), compression_config);
+    let mut agent = Agent::new(provider, vec![], AgentConfig::default())
+        .with_compression_config(compression_config);
 
     // Compress empty context - should not panic
     agent.maybe_compress();
@@ -2391,10 +2399,9 @@ fn test_maybe_compress_single_message() {
         max_tokens: 10,
         target_tokens: 5,
         preserve_recent_turns: 1,
-        strategy: CompressionStrategy::Prune,
     };
-    let mut agent =
-        Agent::with_compressor(provider, vec![], AgentConfig::default(), compression_config);
+    let mut agent = Agent::new(provider, vec![], AgentConfig::default())
+        .with_compression_config(compression_config);
 
     // Add a single message
     agent.context.add_message(Message {
@@ -2419,10 +2426,9 @@ fn test_maybe_compress_no_reduction() {
         max_tokens: 10000,
         target_tokens: 5000,
         preserve_recent_turns: 1,
-        strategy: CompressionStrategy::Prune,
     };
-    let mut agent =
-        Agent::with_compressor(provider, vec![], AgentConfig::default(), compression_config);
+    let mut agent = Agent::new(provider, vec![], AgentConfig::default())
+        .with_compression_config(compression_config);
 
     // Add a few messages
     for i in 0..3 {
@@ -2517,16 +2523,15 @@ fn test_agent_with_memory_builder() {
 }
 
 #[test]
-fn test_agent_with_compressor_has_no_memory() {
+fn test_agent_with_compression_config_has_no_memory() {
     let provider = Arc::new(MockProvider {});
     let compression_config = CompressionConfig {
         max_tokens: 100,
         target_tokens: 50,
         preserve_recent_turns: 1,
-        strategy: CompressionStrategy::Prune,
     };
-    let agent =
-        Agent::with_compressor(provider, vec![], AgentConfig::default(), compression_config);
+    let agent = Agent::new(provider, vec![], AgentConfig::default())
+        .with_compression_config(compression_config);
 
     assert!(!agent.has_memory());
 }
@@ -3761,13 +3766,13 @@ async fn test_process_compression_between_tool_rounds() {
         max_tokens: 20,
         target_tokens: 10,
         preserve_recent_turns: 2,
-        strategy: CompressionStrategy::Prune,
     };
     let config = AgentConfig {
         max_iterations: 5,
         ..AgentConfig::default()
     };
-    let mut agent = Agent::with_compressor(provider, vec![tool], config, compression_config);
+    let mut agent =
+        Agent::new(provider, vec![tool], config).with_compression_config(compression_config);
 
     let result = agent.process("use the tool").await.unwrap();
     // Should still succeed — compression preserves recent turns
@@ -3801,9 +3806,8 @@ fn test_agent_constructors_apply_configured_context_token_budget() {
         max_tokens: 64,
         target_tokens: 32,
         preserve_recent_turns: 1,
-        strategy: CompressionStrategy::Prune,
     };
-    let agent = Agent::with_compressor(provider, vec![], config, compression_config);
+    let agent = Agent::new(provider, vec![], config).with_compression_config(compression_config);
 
     assert_eq!(agent.context.token_estimator().remaining(0), 128);
 }
@@ -4293,7 +4297,11 @@ fn agent_tool_profile_projects_skill_dependencies_from_the_original_catalog() {
     }))
     .unwrap();
     let templates = Arc::new(vec![template]);
-    let (skill_tool, _) = crate::skill_run::SkillRunTool::new(templates.clone(), Arc::new(vec![]));
+    let (skill_tool, _) = crate::skill_run::SkillRunTool::new(
+        templates.clone(),
+        Arc::new(vec![]),
+        Arc::new(crate::skill_run::Wiring::default()),
+    );
     let mut registry = claw_tools::ToolRegistry::new();
     registry.register_arc(skill_tool).unwrap();
     registry
@@ -4702,54 +4710,56 @@ async fn skill_model_call_discards_a_response_past_the_skill_deadline() {
 
 #[test]
 fn test_maybe_compress_accepts_token_savings_without_fewer_messages() {
-    let mut agent = Agent::with_compressor(
-        Arc::new(MockProvider {}),
-        vec![],
-        AgentConfig::default(),
-        CompressionConfig {
-            max_tokens: 1,
-            target_tokens: 1,
+    let mut agent = Agent::new(Arc::new(MockProvider {}), vec![], AgentConfig::default())
+        .with_compression_config(CompressionConfig {
+            max_tokens: 20,
+            target_tokens: 10,
             preserve_recent_turns: 1,
-            strategy: CompressionStrategy::Compact,
-        },
-    );
-    for (role, content) in [
-        (claw_api::Role::User, "older request ".repeat(256)),
-        (claw_api::Role::Assistant, "older reply".into()),
-        (claw_api::Role::User, "inspect now".into()),
-        (claw_api::Role::Assistant, "ready".into()),
-    ] {
-        agent.context.add_message(Message {
-            role,
-            content: content.into(),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
         });
-    }
+    let old_tool = Message {
+        role: claw_api::Role::Tool,
+        content: "old result ".repeat(64).into(),
+        name: Some("grep".into()),
+        tool_call_id: Some("call_old".into()),
+        tool_calls: None,
+    };
+    let latest_user = Message {
+        role: claw_api::Role::User,
+        content: "inspect now".into(),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+    };
+    let recent_tool = Message {
+        role: claw_api::Role::Tool,
+        content: "recent result".into(),
+        name: Some("grep".into()),
+        tool_call_id: Some("call_recent".into()),
+        tool_calls: None,
+    };
+    agent.context.add_message(old_tool);
+    agent.context.add_message(latest_user.clone());
+    agent.context.add_message(recent_tool);
+
     let before = agent.messages();
     let before_tokens = crate::TokenEstimator::estimate_messages(&before);
     agent.maybe_compress();
     let after = agent.messages();
+    // Placeholder pruning keeps every slot while dropping the old payload.
     assert_eq!(after.len(), before.len());
     assert!(crate::TokenEstimator::estimate_messages(&after) < before_tokens);
-    assert!(after.contains(&before[2]));
+    assert!(after.contains(&latest_user));
     assert_eq!(after.last(), before.last());
 }
 
 #[test]
 fn test_maybe_compress_keeps_a_short_conversation_without_actual_savings() {
-    let mut agent = Agent::with_compressor(
-        Arc::new(MockProvider {}),
-        vec![],
-        AgentConfig::default(),
-        CompressionConfig {
-            max_tokens: 1,
-            target_tokens: 1,
+    let mut agent = Agent::new(Arc::new(MockProvider {}), vec![], AgentConfig::default())
+        .with_compression_config(CompressionConfig {
+            max_tokens: 10_000,
+            target_tokens: 5_000,
             preserve_recent_turns: 1,
-            strategy: CompressionStrategy::Compact,
-        },
-    );
+        });
     for (role, content) in [
         (claw_api::Role::User, "hi"),
         (claw_api::Role::Assistant, "ok"),

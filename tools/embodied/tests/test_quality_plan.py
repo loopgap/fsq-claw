@@ -16,8 +16,7 @@ SPEC.loader.exec_module(planner)
 
 
 def context(platform='windows', **changes):
-    value = dict(platform=platform, npm='npm.cmd' if platform == 'windows' else 'npm',
-                 embodiedPython='3.15.0b1', windowsGnu=False, advisoryFormat=False,
+    value = dict(platform=platform, embodiedPython='3.15.3', windowsGnu=False, advisoryFormat=False,
                  strictGitState=False, inventoryUntrackedFileLimit=25,
                  inVerificationContainer=False)
     value.update(changes)
@@ -25,11 +24,22 @@ def context(platform='windows', **changes):
 
 
 class QualityPlanTests(unittest.TestCase):
+    def test_native_gui_is_required_once_and_runs_without_web_dependencies(self):
+        for platform in ('windows', 'linux', 'macos'):
+            with self.subTest(platform=platform):
+                options = context(platform, inVerificationContainer=platform == 'linux')
+                gui = planner.plan(ROOT, 'gui', options)['selectedSteps']
+                native = next(step for step in gui if step['Name'] == 'gui-native-entrypoint')
+                self.assertTrue(native['Required'] and native['RequireTestExecution'])
+                self.assertEqual(native['TestFramework'], 'Cargo')
+                self.assertEqual(native['Command'], ['cargo', 'test', '--locked', '-p', 'claw-gui',
+                    '--no-default-features', '--features', 'native', '--bin', 'claw-gpui'])
+                full = planner.plan(ROOT, 'all', options)['selectedSteps']
+                self.assertEqual(full.count(native), 1)
+
     def test_registration_order_and_platform_requirements(self):
         windows = planner.plan(ROOT, 'all', context())
         names = [step['Name'] for step in windows['selectedSteps']]
-        self.assertLess(names.index('gui-install'), names.index('check-workspace'))
-        self.assertLess(names.index('gui-build'), names.index('test-workspace'))
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual('test-workspace', windows['attributions']['graph-recovery-contract']['SourceGate'])
         self.assertFalse(next(step for step in windows['steps']
@@ -56,6 +66,13 @@ class QualityPlanTests(unittest.TestCase):
                          rows['rust-audit-offline']['Command'][-2:])
         self.assertEqual('runtime-execution-contracts',
                          value['attributions']['budget-work-settlement-contract']['SourceGate'])
+
+    def test_windows_gnu_commands_use_the_current_pinned_toolchain(self):
+        value = planner.plan(ROOT, 'all', context(windowsGnu=True))
+        steps = {step['Name']: step for step in value['selectedSteps']}
+        expected = ['rustup', 'run', f'{planner.RUST_VERSION}-x86_64-pc-windows-gnu']
+        self.assertEqual(expected, steps['clippy-workspace-strict']['Command'][:3])
+        self.assertEqual(expected, steps['fmt-check']['Command'][:3])
 
     def test_strict_inventory_plan_reaches_native_argument_parser(self):
         spec = importlib.util.spec_from_file_location('inventory_native', ROOT / 'scripts/quality-native-gates.py')
@@ -115,6 +132,46 @@ class QualityPlanTests(unittest.TestCase):
                 (root / 'scripts/runtime-contracts.json').write_text(json.dumps(value), encoding='utf-8')
                 with self.subTest(mutation=mutate), self.assertRaises(ValueError):
                     planner.runtime_definitions(root, 'nonWindows')
+
+
+class D2GateMergeTests(unittest.TestCase):
+    """D2: runtime contract cases are aggregated, not counted independently."""
+
+    def definitions(self):
+        return {entry['Name']: entry for entry in planner.runtime_definitions(ROOT, 'nonWindows')}
+
+    def test_runtime_cases_remain_registered_under_the_aggregated_gate(self):
+        plan = planner.plan(ROOT, 'all', context('linux'))
+        definitions = self.definitions()
+        individual = [step for step in plan['steps'] if step['Name'] in definitions]
+        self.assertEqual(len(individual), len(definitions))
+        aggregated = [step for step in plan['steps'] if step['Name'] == 'runtime-all-contracts']
+        self.assertEqual(len(aggregated), 1)
+        self.assertTrue(aggregated[0]['Required'])
+        self.assertEqual(aggregated[0]['Command'][-2:], ['--gate', 'runtime-all-contracts'])
+        for step in individual:
+            attribution = plan['attributions'][step['Name']]
+            self.assertFalse(step['Required'])
+            self.assertEqual(attribution['SourceGate'], 'runtime-all-contracts')
+            self.assertEqual(attribution['RequiredTests'],
+                             definitions[step['Name']]['RequiredTests'])
+
+    def test_required_count_targets_the_merged_total(self):
+        linux = planner.plan(ROOT, 'all', context('linux'))
+        windows = planner.plan(ROOT, 'all', context())
+        self.assertEqual(sum(1 for step in linux['steps'] if step['Required']), 38)
+        self.assertEqual(sum(1 for step in windows['steps'] if step['Required']), 36)
+
+    def test_partial_stage_attributes_cases_to_the_group_gate(self):
+        plan = planner.plan(ROOT, 'recovery', context('linux'))
+        definitions = self.definitions()
+        individual = [step for step in plan['steps'] if step['Name'] in definitions]
+        self.assertTrue(individual)
+        for step in individual:
+            attribution = plan['attributions'][step['Name']]
+            self.assertFalse(step['Required'])
+            self.assertEqual(attribution['SourceGate'],
+                             f"runtime-{definitions[step['Name']]['Group']}-contracts")
 
 
 if __name__ == '__main__':

@@ -1,5 +1,7 @@
 # Rust 生产后端与 Python 验证层重构方案
 
+> 状态（2026-12-19）：历史快照（主规格，实施已落地并被后续规范细化）。当前事实以 [STATUS.md](../STATUS.md) 与 [CLAW_RUNTIME_ARCHITECTURE.md](../CLAW_RUNTIME_ARCHITECTURE.md) 为准。
+
 2026-11-05 · 起点 `844592549460cbf3801ba79d23ea61ec5ac6993c`。目标是在 Linux x86_64 和 AArch64 交付同一套无界面 Agent 运行时。仓库中的开发者工具、Python 实验和可选 HTTP 服务各自构建。当前部署范围是离线软件仿真和只读巡检。
 
 ## 职责与目录

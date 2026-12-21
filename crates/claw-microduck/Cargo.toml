@@ -1,0 +1,27 @@
+[package]
+name = "claw-microduck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Microduck domain extension: read-only health and bounded motion tools assembled through the host extension contract"
+
+[features]
+default = []
+
+[dependencies]
+claw-api = { path = "../claw-api" }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+claw-device-bridge = { path = "../claw-device-bridge" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# Test fixtures only: the registry, policy gate and audit logger used by the
+# motion contract tests. Production code must not depend on claw-tools or the
+# runtime; this dev-dependency is unavailable to the published extension.
+claw-tools = { path = "../claw-tools", default-features = false }

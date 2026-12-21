@@ -19,6 +19,19 @@ use tracing::{debug, warn};
 type MemoryInsertTuple = (String, String, String, String, String, f64);
 const MAX_SEARCH_RESULTS: usize = 1_000;
 const WAL_SETTLEMENT_PENDING: &str = "WAL reservation settlement remains pending:";
+
+/// R18 记忆衰减半衰期（天）：`2^(-age_days/τ)`，τ=30 天。
+const DECAY_HALF_LIFE_DAYS: f64 = 30.0;
+
+/// 豁免年龄衰减的记忆标签（策展/晋升/长期记忆；前向兼容字面 pinned/curated）。
+/// 豁免行只按相关度与重要性加权，不乘时间衰减因子。
+const EXEMPT_DECAY_TAGS: [&str; 5] = [
+    "promoted",
+    "long-term",
+    "approved_candidate",
+    "pinned",
+    "curated",
+];
 const MEMORY_SCHEMA: &[&str] = &[
     r"
     CREATE TABLE IF NOT EXISTS memories (
@@ -872,6 +885,35 @@ where
     usize::try_from(row.0).map_err(|_| claw_api::ClawError::Memory("invalid count".to_string()))
 }
 
+/// R18：依据标签判定是否豁免年龄衰减（策展/晋升/长期记忆，前向兼容 pinned/curated）。
+fn is_exempt_from_decay(tags: &[String]) -> bool {
+    tags.iter()
+        .any(|tag| EXEMPT_DECAY_TAGS.contains(&tag.to_ascii_lowercase().as_str()))
+}
+
+/// R18 重要性乘子：importance ∈ [0,1] 映射到 [0.5,1.0]。
+/// 低重要性保留半权、高重要性满权，不归零、不超 1。
+fn importance_weight(importance: f32) -> f32 {
+    let clamped = importance.clamp(0.0, 1.0);
+    0.5 + 0.5 * clamped
+}
+
+/// R18 时间衰减因子：`2^(-age_days/τ)`，τ=30 天；年龄负值按 0 处理。
+fn age_decay_factor(age_days: f64) -> f32 {
+    let age = age_days.max(0.0);
+    2f64.powf(-age / DECAY_HALF_LIFE_DAYS) as f32
+}
+
+/// R18 重排得分：`score0 × importance_factor ×（豁免 ? 1 : 2^(-age/τ)）`，结果保持 [0,1] 有限。
+fn rerank_score(score0: f32, importance: f32, age_days: f64, exempt: bool) -> f32 {
+    let base = score0 * importance_weight(importance);
+    if exempt {
+        base
+    } else {
+        base * age_decay_factor(age_days)
+    }
+}
+
 async fn search_literal_query<'e, E>(
     executor: E,
     query: &str,
@@ -890,9 +932,10 @@ where
     if query.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    let rows: Vec<(String, String, String, f64)> = sqlx::query_as(
+    let rows: Vec<(String, String, String, f64, f64)> = sqlx::query_as(
         r"
-        SELECT m.id, m.content, m.metadata, bm25(memories_fts) as rank
+        SELECT m.id, m.content, m.metadata, bm25(memories_fts) as rank,
+               julianday('now') - julianday(m.created_at) AS age_days
         FROM memories_fts
         JOIN memories m ON m.rowid = memories_fts.rowid
         WHERE memories_fts MATCH ?
@@ -916,7 +959,7 @@ where
     .map_err(|error| claw_api::ClawError::Memory(error.to_string()))?;
 
     let mut results = Vec::with_capacity(rows.len());
-    for (id, content, metadata_json, rank) in rows {
+    for (id, content, metadata_json, rank, age_days) in rows {
         let metadata = match serde_json::from_str::<MemoryMetadata>(&metadata_json) {
             Ok(metadata) => metadata,
             Err(_) if reviewed_only => {
@@ -929,7 +972,10 @@ where
         // SQLite bm25 is negative; retain relevance before routing clamps the score.
         let relevance = -rank;
         #[allow(clippy::cast_possible_truncation)]
-        let score = (relevance / (1.0 + relevance)) as f32;
+        let score0 = (relevance / (1.0 + relevance)) as f32;
+        // R18：top-K 召回后按相关度 × 重要性 × 时间衰减重排；豁免标签不乘衰减因子。
+        let exempt = is_exempt_from_decay(&metadata.tags);
+        let score = rerank_score(score0, metadata.importance, age_days, exempt);
         results.push(SearchResult {
             entry: MemoryEntry {
                 id,
@@ -940,6 +986,13 @@ where
             score,
         });
     }
+    // R18：召回 top-K 之后按重排得分降序；同分按 id 稳定次序。
+    results.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.entry.id.cmp(&right.entry.id))
+    });
     Ok(results)
 }
 
@@ -4916,5 +4969,181 @@ mod tests {
             (score - 1.0).abs() < f64::EPSILON,
             "rank=0 时 score 应为 1.0，实际得到 {score}"
         );
+    }
+
+    // ---- R18 记忆时间衰减重排（spec 第119行） ----
+
+    #[test]
+    fn importance_weight_maps_to_half_to_full_range() {
+        assert!((importance_weight(0.0) - 0.5).abs() < f32::EPSILON);
+        assert!((importance_weight(1.0) - 1.0).abs() < f32::EPSILON);
+        assert!((importance_weight(0.5) - 0.75).abs() < f32::EPSILON);
+        // 越界重要性被钳制到 [0,1] 乘子区间，不归零、不超 1。
+        assert!((importance_weight(-1.0) - 0.5).abs() < f32::EPSILON);
+        assert!((importance_weight(2.0) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn age_decay_is_monotonic_with_half_life_thirty_days() {
+        assert!((age_decay_factor(0.0) - 1.0).abs() < f32::EPSILON);
+        // τ=30 天：30 天衰减到一半，60 天衰减到四分之一。
+        assert!((age_decay_factor(30.0) - 0.5).abs() < 1e-6);
+        assert!((age_decay_factor(60.0) - 0.25).abs() < 1e-6);
+        let fresh = age_decay_factor(1.0);
+        let aged = age_decay_factor(30.0);
+        let ancient = age_decay_factor(120.0);
+        assert!(fresh > aged && aged > ancient);
+        // 衰减因子始终在 (0,1]。
+        for age in [0.0, 1.0, 30.0, 60.0, 120.0] {
+            let factor = age_decay_factor(age);
+            assert!(factor > 0.0 && factor <= 1.0);
+        }
+    }
+
+    #[test]
+    fn rerank_importance_higher_means_higher_weight() {
+        let score0 = 0.8_f32;
+        let age = 10.0_f64;
+        let low = rerank_score(score0, 0.0, age, false);
+        let mid = rerank_score(score0, 0.5, age, false);
+        let high = rerank_score(score0, 1.0, age, false);
+        assert!(low < mid && mid < high);
+    }
+
+    #[test]
+    fn rerank_exempt_tags_skip_time_decay() {
+        let score0 = 0.8_f32;
+        let ancient = 120.0_f64;
+        let exempt = rerank_score(score0, 0.5, ancient, true);
+        let recalled = rerank_score(score0, 0.5, ancient, false);
+        // 豁免行保留 重要性×相关度 基底，不被年龄压低；非豁免行明显更低。
+        assert!((exempt - score0 * importance_weight(0.5)).abs() < 1e-6);
+        assert!(exempt > recalled);
+    }
+
+    #[test]
+    fn rerank_score_stays_within_bounded_range() {
+        for (score0, importance, age, exempt) in [
+            (1.0_f32, 1.0, 0.0, false),
+            (1.0_f32, 0.0, 120.0, false),
+            (0.0_f32, 1.0, 0.0, true),
+            (0.9_f32, 0.8, 45.0, false),
+        ] {
+            let score = rerank_score(score0, importance, age, exempt);
+            assert!(score.is_finite() && (0.0..=1.0).contains(&score));
+        }
+    }
+
+    #[test]
+    fn exempt_tag_matches_durable_memory_labels_case_insensitive() {
+        assert!(is_exempt_from_decay(&["promoted".to_string()]));
+        assert!(is_exempt_from_decay(&["LONG-TERM".to_string()]));
+        assert!(is_exempt_from_decay(&["approved_candidate".to_string()]));
+        assert!(is_exempt_from_decay(&["Pinned".to_string()]));
+        assert!(is_exempt_from_decay(&["curated".to_string()]));
+        assert!(!is_exempt_from_decay(&["review_required".to_string()]));
+        assert!(!is_exempt_from_decay(&["episodic".to_string()]));
+        assert!(!is_exempt_from_decay(&[]));
+    }
+
+    #[tokio::test]
+    async fn search_decay_does_not_drop_recalled_rows_and_retains_strong_match() {
+        let memory = setup_db().await;
+        let strong = memory
+            .store("alpha alpha alpha".into(), test_metadata("strong"))
+            .await
+            .unwrap();
+        let weak = memory
+            .store(
+                format!("alpha {}", "unrelated ".repeat(25)),
+                test_metadata("weak"),
+            )
+            .await
+            .unwrap();
+        memory
+            .store("no matching keyword".into(), test_metadata("other"))
+            .await
+            .unwrap();
+        let found = memory.search("alpha".into(), 8).await.unwrap();
+        memory.close().await;
+
+        // 软降权不删除：召回条数与基线一致，不因衰减减少。
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].entry.id, strong);
+        assert_eq!(found[1].entry.id, weak);
+        assert!(
+            found
+                .iter()
+                .all(|row| row.score.is_finite() && (0.0..=1.0).contains(&row.score)),
+            "{found:?}"
+        );
+        assert!(
+            found[0].score >= found[1].score,
+            "同龄同重要性下强匹配得分不得低于弱匹配: {found:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_exempt_tag_entry_is_not_discounted_for_age() {
+        let memory = setup_db().await;
+        let mut curated = test_metadata("curated-source");
+        curated.tags = vec!["promoted".into()];
+        let curated_id = memory
+            .store("alpha curated durable fact".into(), curated)
+            .await
+            .unwrap();
+        let ordinary = memory
+            .store(
+                "alpha ordinary episodic note".into(),
+                test_metadata("ordinary"),
+            )
+            .await
+            .unwrap();
+        let found = memory.search("alpha".into(), 8).await.unwrap();
+        memory.close().await;
+
+        assert_eq!(found.len(), 2);
+        let curated_score = found
+            .iter()
+            .find(|row| row.entry.id == curated_id)
+            .expect("curated entry recalled")
+            .score;
+        let ordinary_score = found
+            .iter()
+            .find(|row| row.entry.id == ordinary)
+            .expect("ordinary entry recalled")
+            .score;
+        // 同龄（新插入 age≈0）同重要性 0.5 时两者接近；豁免不被额外压低。
+        assert!(curated_score >= ordinary_score, "{found:?}");
+    }
+
+    #[tokio::test]
+    async fn memories_schema_has_no_decay_or_vector_frequency_columns() {
+        let memory = setup_db().await;
+        let pool = memory.active_pool().await.unwrap();
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM PRAGMA_table_info('memories') ORDER BY name")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        memory.close().await;
+
+        let expected = [
+            "content",
+            "created_at",
+            "embedding",
+            "id",
+            "importance",
+            "metadata",
+            "source",
+            "timestamp",
+        ];
+        assert_eq!(
+            columns, expected,
+            "R18 零 schema 迁移：不得新增向量/访问频次/衰减列"
+        );
+        assert!(!columns.iter().any(|col| {
+            col.contains("access") || col.contains("frequency") || col.contains("visit")
+        }));
     }
 }

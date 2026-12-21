@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=FSQ Claw
+Comment=Native GPUI desktop interface for the Claw Kernel
+Exec=claw-gpui %u
+Icon=claw-gpui
+Terminal=false
+StartupWMClass=claw-gpui
+Categories=Development;Utility;
+Keywords=claw;agent;gpui;

@@ -1047,7 +1047,7 @@ impl Host {
         if !matches!(
             tokio::time::timeout(
                 IO_TIMEOUT,
-                claw_runtime::exchange_health(&mut daemon_stream)
+                claw_device_bridge::microduck::exchange_health(&mut daemon_stream)
             )
             .await,
             Ok(Ok(_))
