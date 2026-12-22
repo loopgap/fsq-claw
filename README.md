@@ -1,5 +1,7 @@
 # Claw
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 Claw 是一个面向桌面和嵌入式 Linux 的 Rust Agent 运行时。无界面宿主、CLI、TUI 和原生 GPUI GUI 共用 `RuntimeFacade`、`RuntimeServices` 和 `ExecutionKernel`。编译期 profile 选择设备所需的功能，工具授权、审计和崩溃恢复由运行时负责。
 
 项目不把“进程沙箱”描述成完整隔离，也不把交叉编译描述成设备实机验证。安全边界和剩余风险见 [SECURITY.md](SECURITY.md)，完整设计见 [运行时架构](docs/CLAW_RUNTIME_ARCHITECTURE.md)。当前收口进度与已知缺口见 [STATUS.md](docs/STATUS.md)。
@@ -211,7 +213,7 @@ python -B scripts/quality-check.py --stage quick
 python -B scripts/quality-check.py --stage all
 ```
 
-`--stage all` 是证据型全量门禁，会覆盖 workspace、恢复、安全、profile、硬件、GUI、治理和仓库卫生阶段。GUI 阶段以 Cargo 构建、单元测试和静态检查校验 `claw-gpui` 原生界面。治理阶段调用 `scripts/quality-native-gates.py --gate release-metadata`，从 `cargo metadata --locked --no-deps` 读取版本与仓库元数据并做一致性校验；GUI 已退役 Tauri/React 与 npm 清单，相关门禁适配由质量门禁线并行重构。
+`--stage all` 是证据型全量门禁，会覆盖 workspace、恢复、安全、profile、硬件、GUI、治理和仓库卫生阶段。GUI 阶段以 Cargo 构建、单元测试和静态检查校验 `claw-gpui` 原生界面。治理阶段调用 `scripts/quality-native-gates.py --gate governance-contract`（内调 `verify_release_metadata`），从 `cargo metadata --locked --no-deps` 读取版本、license-file 与仓库元数据并做一致性校验；GUI 已退役 Tauri/React 与 npm 清单，相关门禁适配由质量门禁线并行重构。
 
 UI/UX scorecard 的最低分（默认 90）只是可重复的交互与可访问性门禁，不等于发布资格。本文件不固定门禁计数、得分或日期：当前证据是 `.sisyphus/evidence/` 中 `runStartedUtc` 最新的 `quality-check-*.json`，其 `status`、`score`、`applicableGates`、commit、锁文件 hash 与 `repository.cleanStateStable` 是唯一可引用的事实（`docs/STATUS.md` 有同一解析规则）。任何标记 `VERIFIED` 的报告只对它自身绑定的那个提交有效，历史全量报告保留在同一目录仅供追溯，不能作为当前状态。`releaseEligible=false` 是本地 attestation 的预期结果，不能替代匹配的 CI artifact 证据。
 
@@ -225,7 +227,7 @@ root-hygiene 只管理生成/临时状态，不在文档中固化会随构建变
 
 上述 scope 的 managed total 预算为 8,192 MiB（8 GiB）；单项预算之和可以高于合计预算，合计仍是硬上限。日志、memory、output、audit、checkpoint、backup、recovery/quarantine 等运行时受保护状态不属于该清理预算。安全清单包括：根目录必须是仓库内的 canonical 非 reparse 目录，且根目录及父路径不能是 reparse point；受管路径必须解析在该根目录内；扫描跳过 reparse point 并拒绝越界；缺失 scope 按零计量，非目录、扫描错误或越界按失败处理；根目录临时文件模式和未忽略的额外 `target*` 目录会失败；`.sisyphus/evidence` 只计量、不自动删除。预算是守卫，不是当前占用或发布证据。
 
-当前候选只定义本地质量证据；匹配的真实 CI workflow/artifact 仍未执行，不等同于外部发布。仓库现已包含根目录 MIT `LICENSE`、治理检查 `scripts/quality-native-gates.py --gate release-metadata`、本地合规材料生成入口 `scripts/generate-release-compliance.py`（固定 cargo-cyclonedx 0.5.9、cargo-about 0.9.1，要求工具已预装或缓存并离线运行），以及手动触发的 `.github/workflows/release-candidate.yml`。release-candidate 必须输入同提交的 CI `quality_run_id`，并在被调用时校验质量与 CLI 二进制证据、组装未发布的 CLI 包、合规材料与严格 manifest，不绑定安装包产物；本候选尚未执行真实 CI、该 workflow、二进制安装/启动/卸载 smoke、签名、SBOM/许可证 generator 或 HIL，因此不能把当前工作树当作已有发布证据。元数据一致性门禁和本地生成入口都不等于外部发布；版权主体、分发渠道、目标平台和签名策略仍需维护者另行确定。
+当前候选只定义本地质量证据；匹配的真实 CI workflow/artifact 仍未执行，不等同于外部发布。仓库现已包含根目录 `LICENSE`（MITNC-1.0）、治理检查 `scripts/quality-native-gates.py --gate governance-contract`（含发布元数据校验）、本地合规材料生成入口 `scripts/generate-release-compliance.py`（固定 cargo-cyclonedx 0.5.9、cargo-about 0.9.1，要求工具已预装或缓存并离线运行），以及手动触发的 `.github/workflows/release-candidate.yml`。release-candidate 必须输入同提交的 CI `quality_run_id`，并在被调用时校验质量与 CLI 二进制证据、组装未发布的 CLI 包、合规材料与严格 manifest，不绑定安装包产物；本候选尚未执行真实 CI、该 workflow、二进制安装/启动/卸载 smoke、签名、SBOM/许可证 generator 或 HIL，因此不能把当前工作树当作已有发布证据。元数据一致性门禁和本地生成入口都不等于外部发布；版权主体（`fsq-claw contributors`）、许可（MITNC-1.0）与发布渠道（GitHub Releases，见 [发布与产物](docs/RELEASING.md)）已确定；目标平台、签名策略和匹配的 CI/HIL 证据仍需维护者另行确定。
 
 - [运行时架构与迁移](docs/CLAW_RUNTIME_ARCHITECTURE.md)
 - [安全保证与限制](SECURITY.md)
@@ -234,7 +236,8 @@ root-hygiene 只管理生成/临时状态，不在文档中固化会随构建变
 - [UI/UX 评分规范](docs/UI_UX_SCORECARD.md)
 - [当前状态与已知缺口](docs/STATUS.md)
 - [AI/协作规范](AGENTS.md)
+- [发布与产物](docs/RELEASING.md)
 
 ## License
 
-MIT（见 [`LICENSE`](LICENSE)）
+MIT + NO CLAUDE License（`MITNC-1.0`，source-available，非 OSI 开源；对除 Anthropic, PBC 及其关联方外的所有人按 MIT 条款授权；见 [`LICENSE`](LICENSE) 与 [the-shop/mitnc](https://github.com/the-shop/mitnc)）。第三方依赖保留各自许可，发布合规材料由 `scripts/generate-release-compliance.py` 生成。

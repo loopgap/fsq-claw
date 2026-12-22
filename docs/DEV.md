@@ -386,11 +386,11 @@ Linux 验证的 Cargo home 与 target 共用仓库外的构建缓存，默认路
 - 根目录临时文件模式（如 `clippy*.log`、`*_output.txt`、`*_results.txt`、`*_report.txt`、`*.tmp`）以及未忽略的额外 `target*` 目录会使检查失败；
 - `.sisyphus/evidence` 只按 256 MiB 预算计量，永不由该 guard 自动删除；清理脚本只报告风险，不替代人工确认。
 
-治理阶段调用 `scripts/quality-native-gates.py --gate release-metadata` 作为唯一的发布元数据实现：它通过锁定的 `cargo metadata` 校验 workspace 包的版本、license 与 repository 一致性，检查根 `LICENSE`、`about.toml`、release-candidate workflow 与 SBOM 生成器契约（cargo-cyclonedx 0.5.9、cargo-about 0.9.1）。该检查只证明输入与发布契约自洽，不执行 SBOM/许可证材料生成，不生成安装包或签名，也不宣称外部发布已就绪。
+治理阶段通过 `scripts/quality-native-gates.py --gate governance-contract` 内调 `verify_release_metadata` 作为唯一的发布元数据实现：它通过锁定的 `cargo metadata` 校验 workspace 包的版本、license-file 与 repository 一致性，检查根 `LICENSE`、`about.toml`、release-candidate workflow 与 SBOM 生成器契约（cargo-cyclonedx 0.5.9、cargo-about 0.9.1）。该检查只证明输入与发布契约自洽，不执行 SBOM/许可证材料生成，不生成安装包或签名，也不宣称外部发布已就绪。
 
 ### 当前分发边界
 
-仓库已包含根目录 MIT `LICENSE`、本地合规材料生成入口 `scripts/generate-release-compliance.py` 和手动触发的 `.github/workflows/release-candidate.yml`。生成入口固定 cargo-cyclonedx 0.5.9、cargo-about 0.9.1，不安装工具或访问 registry；本地/CI 必须预装或缓存这些工具，且当前候选尚未执行 generator，因此未生成或提交当前 SBOM/第三方许可证材料。release-candidate 需要同提交的 CI `quality_run_id`，在被调用时校验质量与 CLI 二进制证据，组装未发布的 CLI 包、SBOM/许可证材料与严格 manifest，不绑定安装包产物；当前真实 CI、该 workflow、二进制安装/启动/卸载 smoke、签名、SBOM/许可证 generator 和 HIL 均未执行。候选脚本仍执行 CLI 10/5 MiB、合规材料 16 MiB、总包 128 MiB 预算；这些预算是守卫，不是当前产物或发布证明。维护者仍需决定版权主体、分发渠道、目标平台、签名密钥与供应链留证后，才能把匹配的 local/CI evidence 提升为外部发布材料。
+仓库已包含根目录 `LICENSE`（MITNC-1.0）、本地合规材料生成入口 `scripts/generate-release-compliance.py` 和手动触发的 `.github/workflows/release-candidate.yml`。生成入口固定 cargo-cyclonedx 0.5.9、cargo-about 0.9.1，不安装工具或访问 registry；本地/CI 必须预装或缓存这些工具，且当前候选尚未执行 generator，因此未生成或提交当前 SBOM/第三方许可证材料。release-candidate 需要同提交的 CI `quality_run_id`，在被调用时校验质量与 CLI 二进制证据，组装未发布的 CLI 包、SBOM/许可证材料与严格 manifest，不绑定安装包产物；当前真实 CI、该 workflow、二进制安装/启动/卸载 smoke、签名、SBOM/许可证 generator 和 HIL 均未执行。候选脚本仍执行 CLI 10/5 MiB、合规材料 16 MiB、总包 128 MiB 预算；这些预算是守卫，不是当前产物或发布证明。版权主体（`fsq-claw contributors`）、许可（MITNC-1.0）与发布渠道（GitHub Releases，见 `docs/RELEASING.md`）已确定；维护者仍需决定目标平台、签名密钥与供应链留证，并取得匹配的 local/CI evidence，才能形成对外发布。
 
 ### GUI 品牌与应用图标
 

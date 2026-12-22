@@ -148,7 +148,7 @@ Robot simulation commands use a repository-external shared `CARGO_TARGET_DIR`; r
 
 ## Distribution boundary
 
-质量门禁只证明同一提交的源码、锁文件、构建输入和（在 CI 中）被下载复核的二进制证据。仓库现在包含根目录 MIT `LICENSE`、本地合规材料生成入口 `scripts/generate-release-compliance.py` 和手动触发的 `.github/workflows/release-candidate.yml`。生成入口固定 cargo-cyclonedx 0.5.9、cargo-about 0.9.1，要求本地/CI 预装或缓存工具并离线运行；当前候选尚未执行它，因此不能把未生成的 SBOM/许可证材料写成当前证据。release-candidate 必须绑定同提交 CI `quality_run_id`，在实际运行时校验质量与 CLI 二进制证据，组装未发布的 CLI 包、SBOM/许可证材料与严格 manifest，不绑定安装包产物；当前真实 CI、该 workflow、二进制安装/启动/卸载 smoke、签名、SBOM/许可证 generator 和 HIL 均未执行。即使 local/CI 结果达到 `VERIFIED`，也不能单独宣称已向外部渠道发布；版权主体、渠道、目标平台和签名/供应链留证仍需维护者明确并单独验证。候选打包守卫的 CLI、合规材料和总包上限分别为 10/5 MiB、16 MiB 和 128 MiB，预算本身不是产物或发布证明。
+质量门禁只证明同一提交的源码、锁文件、构建输入和（在 CI 中）被下载复核的二进制证据。仓库现在包含根目录 `LICENSE`（MITNC-1.0）、本地合规材料生成入口 `scripts/generate-release-compliance.py` 和手动触发的 `.github/workflows/release-candidate.yml`。生成入口固定 cargo-cyclonedx 0.5.9、cargo-about 0.9.1，要求本地/CI 预装或缓存工具并离线运行；当前候选尚未执行它，因此不能把未生成的 SBOM/许可证材料写成当前证据。release-candidate 必须绑定同提交 CI `quality_run_id`，在实际运行时校验质量与 CLI 二进制证据，组装未发布的 CLI 包、SBOM/许可证材料与严格 manifest，不绑定安装包产物；当前真实 CI、该 workflow、二进制安装/启动/卸载 smoke、签名、SBOM/许可证 generator 和 HIL 均未执行。即使 local/CI 结果达到 `VERIFIED`，也不能单独宣称已向外部渠道发布；版权主体（`fsq-claw contributors`）、许可（MITNC-1.0）和发布渠道（GitHub Releases，见 [发布与产物](RELEASING.md)）已确定；目标平台、签名/供应链留证与匹配证据仍需维护者明确并单独验证。候选打包守卫的 CLI、合规材料和总包上限分别为 10/5 MiB、16 MiB 和 128 MiB，预算本身不是产物或发布证明。
 
 ## Historical reports
 

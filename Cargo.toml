@@ -22,8 +22,8 @@ members = [
 [workspace.package]
 version = "0.0.1-beta.1"
 edition = "2024"
-license = "MIT"
-repository = "https://github.com/claw-kernel/claw"
+license-file = "LICENSE"
+repository = "https://github.com/loopgap/fsq-claw"
 
 [workspace.dependencies]
 # Async runtime
@@ -207,7 +207,7 @@ headless = ["tokio/signal", "device-bridge", "os-resources"]
 name = "claw"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 
 [dependencies]

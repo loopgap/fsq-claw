@@ -2,7 +2,7 @@
 name = "claw-gui"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 description = "Claw Kernel - native GPUI desktop interface"
 default-run = "claw-gpui"

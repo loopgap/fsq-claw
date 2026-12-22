@@ -488,7 +488,8 @@ jobs:
         originals = {name: (ROOT / name).read_bytes() for name in sources}
         cargo = native.load_toml(ROOT / 'Cargo.toml')['workspace']['package']
         packages = [dict(id=f'package-{index}', name='claw' if index == 0 else f'helper-{index}',
-                         version=cargo['version'], license=cargo['license'], repository='https://example.invalid/repo')
+                         version=cargo['version'], license=None, license_file=cargo['license-file'],
+                         manifest_path=str(ROOT / 'Cargo.toml'), repository='https://example.invalid/repo')
                     for index in range(17)]
         baseline = dict(packages=packages, workspace_members=[item['id'] for item in packages])
 
@@ -499,6 +500,7 @@ jobs:
             ('missing-member', lambda root, meta: meta['workspace_members'].__setitem__(1, 'unknown')),
             ('rust-version', lambda root, meta: meta['packages'][1].update(version='999.0.0')),
             ('rust-license', lambda root, meta: meta['packages'][1].update(license='GPL-3.0')),
+            ('rust-license-file', lambda root, meta: meta['packages'][1].update(license_file='docs/LICENSE')),
             ('rust-repository', lambda root, meta: meta['packages'][1].update(repository='')),
             ('license', lambda root, meta: (root / 'LICENSE').write_text('MIT-ish\n', encoding='utf-8')),
         ]
@@ -510,6 +512,8 @@ jobs:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(contents)
                 metadata = copy.deepcopy(baseline)
+                for item in metadata['packages']:
+                    item['manifest_path'] = str(root / 'Cargo.toml')
                 if mutate is not None:
                     mutate(root, metadata)
                 with self.subTest(case=label), patch.object(native, 'ROOT', root), \

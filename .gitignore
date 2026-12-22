@@ -98,3 +98,15 @@ memory.db.claw-lifecycle.lock
 
 # Vendored dependencies
 vendor/
+
+# Release artifacts: publish to GitHub Releases, never commit them to the source tree.
+/dist/
+/release/
+/release-artifacts/
+*.AppImage
+*.dmg
+*.msi
+*.exe
+*.tar.gz
+*.tgz
+*.zip

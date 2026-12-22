@@ -628,6 +628,10 @@ def verify_release_metadata():
     root_package = cargo.get('workspace', {}).get('package', cargo.get('package', {}))
     expected_version = str(root_package.get('version', '')).strip()
     expected_license = str(root_package.get('license', '')).strip()
+    expected_license_file = str(root_package.get('license-file', '')).strip()
+    if not expected_license_file:
+        failures.append('root workspace license-file metadata is missing')
+    expected_license_path = (ROOT / 'LICENSE').resolve()
     seen_versions, seen_repositories = set(), set()
     package_ids = set()
     packages_by_id = {}
@@ -643,8 +647,17 @@ def verify_release_metadata():
             failures.append(f"{package.get('name')} version metadata is missing")
         if not expected_version or package_version != expected_version:
             failures.append(f"{package.get('name')} version differs from root workspace version")
-        if not expected_license or package.get('license') != expected_license:
-            failures.append(f"{package.get('name')} license differs from root workspace license")
+        if expected_license:
+            if package.get('license') != expected_license:
+                failures.append(f"{package.get('name')} license differs from root workspace license")
+        elif package.get('license'):
+            failures.append(f"{package.get('name')} must use workspace license-file, not a bare license field")
+        declared_license_file = str(package.get('license_file') or '').strip()
+        manifest_path = str(package.get('manifest_path') or '').strip()
+        resolved_license_file = ((Path(manifest_path).parent / declared_license_file).resolve()
+                                 if manifest_path and declared_license_file else None)
+        if resolved_license_file != expected_license_path:
+            failures.append(f"{package.get('name')} license-file does not resolve to root LICENSE")
         if not package_repository:
             failures.append(f"{package.get('name')} has no repository metadata")
         seen_versions.add(package_version)
@@ -664,8 +677,12 @@ def verify_release_metadata():
         failures.append('Rust workspace package repositories are not identical')
     license_path = ROOT / 'LICENSE'
     license_lines = license_path.read_text(encoding='utf-8').splitlines() if license_path.is_file() else []
-    if not license_lines or license_lines[0] != 'MIT License':
-        failures.append("root LICENSE first line must be exactly 'MIT License'")
+    if not license_lines or license_lines[0] != 'MIT + NO CLAUDE License (MITNC-1.0)':
+        failures.append("root LICENSE first line must be exactly 'MIT + NO CLAUDE License (MITNC-1.0)'")
+    if 'SPDX-License-Identifier: LicenseRef-MITNC-1.0' not in license_lines:
+        failures.append('root LICENSE must declare SPDX-License-Identifier: LicenseRef-MITNC-1.0')
+    if '2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.' not in license_lines:
+        failures.append('root LICENSE must retain the MITNC-1.0 Section 2 exclusion')
     if license_lines.count('Copyright (c) 2026 fsq-claw contributors') != 1:
         failures.append('root LICENSE must contain exactly one required copyright line')
     if not (ROOT / 'about.toml').is_file():
