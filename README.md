@@ -1,10 +1,14 @@
-# Claw
+<p align="center">
+  <img src="crates/claw-gui/src/native/icons/128x128.png" width="96" alt="fsq-claw 图标">
+</p>
+
+# fsq-claw
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Rust 1.100.1](https://img.shields.io/badge/Rust-1.100.1-orange.svg)](rust-toolchain.toml)
 [![Quality](https://github.com/loopgap/fsq-claw/actions/workflows/quality.yml/badge.svg)](https://github.com/loopgap/fsq-claw/actions/workflows/quality.yml)
 
-Claw 是一个面向桌面和嵌入式 Linux 的 Rust Agent 运行时。无界面宿主、CLI、TUI 和原生 GPUI GUI 共用同一条执行路径（`RuntimeFacade` → `RuntimeServices` → `ExecutionKernel`）：编译期 profile 决定设备编入哪些能力，工具授权、审计和崩溃恢复由运行时统一负责。
+fsq-claw 是一个面向桌面和嵌入式 Linux 的 Rust Agent 运行时（CLI 二进制名 `claw`，GUI 二进制名 `claw-gpui`）。无界面宿主、CLI、TUI 和原生 GPUI GUI 共用同一条执行路径（`RuntimeFacade` → `RuntimeServices` → `ExecutionKernel`）：编译期 profile 决定设备编入哪些能力，工具授权、审计和崩溃恢复由运行时统一负责。
 
 > **项目状态**：`0.0.1-beta.1`，开发中。当前可核对能力与已知缺口见 [STATUS.md](docs/STATUS.md)；安全保证与限制见 [SECURITY.md](SECURITY.md)。进程沙箱是有界子进程执行，不是完整隔离；交叉编译检查不等于设备实机验证。
 

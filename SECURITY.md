@@ -1,6 +1,6 @@
 # Security Guarantees and Limitations
 
-本文描述当前代码提供的安全边界，不把计划中的能力写成既有保证。Claw 的主要威胁模型是：LLM 输出、召回记忆、工具参数、网络响应和扩展内容均可能不可信；运行 Claw 的本机账户、操作系统内核和配置目录仍属于可信计算基。
+本文描述当前代码提供的安全边界，不把计划中的能力写成既有保证。fsq-claw 的主要威胁模型是：LLM 输出、召回记忆、工具参数、网络响应和扩展内容均可能不可信；运行 fsq-claw 的本机账户、操作系统内核和配置目录仍属于可信计算基。
 
 ## 核心原则
 
@@ -42,7 +42,7 @@
 - 等待确认：返回 `ConfirmationRequired`，工具尚未获准执行。
 - 最终文本：先写入带 final response 的 `Completed` Agent checkpoint；在宿主明确 ACK 前，同一精确 trace 直接返回保存结果而不重放 provider 或工具。ACK 只允许删除 `Completed`，不会删除 pending 或不确定状态。
 
-这能避免本地恢复逻辑无条件重复非幂等工具，但不是分布式“恰好一次”保证。进程可能在外部系统接受动作后、Claw 写入 `Committed` 前崩溃；此时只有外部系统的幂等键、事务或人工对账才能判定真实状态。
+这能避免本地恢复逻辑无条件重复非幂等工具，但不是分布式“恰好一次”保证。进程可能在外部系统接受动作后、fsq-claw 写入 `Committed` 前崩溃；此时只有外部系统的幂等键、事务或人工对账才能判定真实状态。
 
 ACK 位于实际交付之后：CLI 在写出并 flush stdout 后 ACK；TUI 在完成响应成为当前界面/上下文的规范状态后释放交付回执并 ACK；GUI 在前端状态安装 assistant 消息后调用 ACK，ACK 失败时保留消息并显示警告。持久请求和 ACK 均经过 `RuntimeFacade`；遗留 `AgentPool` 绑定 graph 或 checkpoint 后明确拒绝执行和 ACK，仅保留无持久运行资源的兼容对话。进程在交付前崩溃或 ACK 失败时，回执保留，相同请求重放保存的响应。
 
@@ -80,7 +80,7 @@ ACK 位于实际交付之后：CLI 在写出并 flush stdout 后 ACK；TUI 在�
 
 - 相邻 preimage 不会形成跨多个文件的事务，也没有统一自动清理策略。
 - 文件系统或硬件不支持可靠 rename/fsync 时，持久性上限由底层平台决定。
-- workspace 内其他同权限进程仍可并发修改文件；Claw 不提供跨进程锁或恶意本地用户隔离。
+- workspace 内其他同权限进程仍可并发修改文件；fsq-claw 不提供跨进程锁或恶意本地用户隔离。
 - preimage 可能包含敏感旧内容，应使用 OS ACL 保护 workspace，并按保留策略审慎归档或清理。
 
 ## 子进程约束
@@ -104,7 +104,7 @@ ACK 位于实际交付之后：CLI 在写出并 flush stdout 后 ACK；TUI 在�
 - Windows 完整低权限 token/ACL 隔离；
 - WASM fuel 执行；内存上限由实际执行的 OS resource limit（Unix `RLIMIT_AS` / Windows Job Object）承担。
 
-因此，子进程能访问 Claw 账户可访问的文件与网络。不要用它运行面向敌手的任意代码；高风险部署需在外层使用容器、VM、Windows Sandbox/AppContainer 或受限服务账户。
+因此，子进程能访问 fsq-claw 账户可访问的文件与网络。不要用它运行面向敌手的任意代码；高风险部署需在外层使用容器、VM、Windows Sandbox/AppContainer 或受限服务账户。
 
 ### Hosted native plugin boundary
 
@@ -152,7 +152,7 @@ Shell/Bash 工具在注册、capability、policy、允许/阻止命令列表和�
 
 ## 自主迭代与高风险变更审批
 
-Claw 将自动生成与自动生效严格分开。任何 prompt、model、permission、plugin、source 或 workspace rule 变更都必须先记录为 metadata-only governance proposal，并经过人工 reviewer 明确批准；未审批、已拒绝或指纹不匹配的候选一律 fail-closed。审批写入 `governance-review:<proposal_id>` audit reference，实际应用的持久回执写入 `governance-apply:<proposal_id>`。GUI 已注册模型和工具 profile 应用命令，均接通显式应用及持久回读。模型候选限制为 1–256 UTF-8 字节；GUI 不自动批准、不从命令成功直接推断生效，必须核对配置、provider 快照与 Applied。丢回复仍回读真实投影并报告原错误，重试保留原提案；迟到旧 generation 不覆盖较新状态。原生 GUI 的端到端验收仍独立进行。
+fsq-claw 将自动生成与自动生效严格分开。任何 prompt、model、permission、plugin、source 或 workspace rule 变更都必须先记录为 metadata-only governance proposal，并经过人工 reviewer 明确批准；未审批、已拒绝或指纹不匹配的候选一律 fail-closed。审批写入 `governance-review:<proposal_id>` audit reference，实际应用的持久回执写入 `governance-apply:<proposal_id>`。GUI 已注册模型和工具 profile 应用命令，均接通显式应用及持久回读。模型候选限制为 1–256 UTF-8 字节；GUI 不自动批准、不从命令成功直接推断生效，必须核对配置、provider 快照与 Applied。丢回复仍回读真实投影并报告原错误，重试保留原提案；迟到旧 generation 不覆盖较新状态。原生 GUI 的端到端验收仍独立进行。
 
 治理 ledger 不保存原始提示词、模型回答、源码内容或密钥，只保存目标、摘要和候选前后 fingerprint。工具 profile 与 Applied 在同一 SQLite 事务提交，只影响新 Agent lease。模型提案绑定完整配置前后像，经 `RuntimeController` 原子保存并激活后另行写 Applied；回执失败不证明配置未改变。原提案重试仅在当前完整后像匹配时补回执，不再次激活；其他配置变化及模型名旧指纹明确拒绝，不能绕过重新审查。插件不能替换 builtin 或取得 PolicyGate、GraphRunner、Checkpoint、Audit、Recovery、Event Ledger、ConfigStore 等 protected core。ECC 的学习候选审批不等同于治理审批，也不会自动发布技能或修改权限。
 

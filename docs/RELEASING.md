@@ -18,7 +18,7 @@
    ```bash
    gh release create v0.0.1-beta.1 \
      --prerelease \
-     --title "Claw v0.0.1-beta.1" \
+     --title "fsq-claw v0.0.1-beta.1" \
      --notes-file <release-notes.md> \
      <bundle-dir>/claw-*.tar.gz <bundle-dir>/claw-*.zip \
      <bundle-dir>/SHA256SUMS <bundle-dir>/sbom.cdx.json \

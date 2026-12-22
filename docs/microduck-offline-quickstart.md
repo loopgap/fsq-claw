@@ -4,7 +4,7 @@
 
 ## 准备与启动
 
-先准备同架构的 `bin/claw`、`bin/claw-gateway` 及其所需动态库，并按 [Microduck 构建说明](../integrations/microduck/README.md) 准备 `robotd`。在包含 `bin/` 的目录运行，替换 `ROBOTD` 为该程序的绝对路径。这里的 socket 目录是临时的，运行记录和已有配置仍按 Claw 的配置路径保存。
+先准备同架构的 `bin/claw`、`bin/claw-gateway` 及其所需动态库，并按 [Microduck 构建说明](../integrations/microduck/README.md) 准备 `robotd`。在包含 `bin/` 的目录运行，替换 `ROBOTD` 为该程序的绝对路径。这里的 socket 目录是临时的，运行记录和已有配置仍按 fsq-claw 的配置路径保存。
 
 ```bash
 ROBOTD=/absolute/path/to/robotd

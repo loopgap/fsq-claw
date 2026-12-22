@@ -1,6 +1,6 @@
 # Quality Gates and Release Evidence
 
-Claw uses evidence-producing hard gates, not a heuristic quality grade. A build is release-eligible only when its evidence says `VERIFIED`, every hard gate ran and passed, the source tree was clean, and both lockfiles were hashed.
+fsq-claw uses evidence-producing hard gates, not a heuristic quality grade. A build is release-eligible only when its evidence says `VERIFIED`, every hard gate ran and passed, the source tree was clean, and both lockfiles were hashed.
 
 ## Fixed categories
 
