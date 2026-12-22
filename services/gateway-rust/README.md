@@ -28,7 +28,7 @@
 
 若存储恢复等待核对，`GET /v1/runtime` 返回 `mode: "storage_recovery"` 和真实 `storage_diagnostic`；此时不提供线程、快照指纹或设备健康结果，也不接受新任务。启动时发现损坏存储且没有可用成对备份时，同一分支会附上 `startup_error`。
 
-无需设置这些变量即可查看 `claw-gateway --help` 和 `claw-gateway --version`；从源码运行时使用 `cargo run --locked -p claw-gateway -- --help`。可复制的 FakeIo 启动、健康查询和 ACK 示例见 [Microduck 离线入门](../../README.md#microduck-离线入门)。
+无需设置这些变量即可查看 `claw-gateway --help` 和 `claw-gateway --version`；从源码运行时使用 `cargo run --locked -p claw-gateway -- --help`。可复制的 FakeIo 启动、健康查询和 ACK 示例见 [Microduck 离线入门](../../docs/microduck-offline-quickstart.md)。
 
 启动时出现 `FSQ_GATEWAY_SOCKET is required`、`FSQ_GATEWAY_PRINCIPAL is required` 或 `FSQ_GATEWAY_TOKEN is required`，请填写对应环境变量；身份仅允许 1 至 64 个 ASCII 字母、数字、点、下划线或连字符。HTTP 401 表示 token 不匹配；403 请核对操作者身份；502 `unavailable` 表示网关无法得到宿主响应，请检查宿主是否运行、两个进程是否使用同一账户，以及 socket 路径是否一致。`GET /v1/runtime` 返回 `microduck` 只表示宿主配置了该能力，实际健康状态须运行 `microduck health` 并查看结果。
 
