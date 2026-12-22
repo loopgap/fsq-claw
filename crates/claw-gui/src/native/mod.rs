@@ -14,9 +14,11 @@ mod i18n;
 mod memory;
 mod notes;
 mod packaging;
+mod panels;
 mod search;
 mod session;
 mod settings;
+mod settings_schema;
 mod single_instance;
 mod theme;
 mod tool_run;
@@ -310,6 +312,9 @@ struct NativeChat {
     /// English until the first snapshot arrives. This is a read of the same
     /// durable config.gui.locale projection, not a second locale source.
     locale: i18n::Locale,
+    /// Appearance preference read back from the durable `config.gui.theme`
+    /// projection; `System` defers to the OS window appearance.
+    theme_preference: theme::ThemePreference,
     local_error: Option<i18n::Notice>,
     preparing: bool,
     show_threads: bool,
@@ -404,6 +409,7 @@ impl NativeChat {
             dispatched_at: None,
             target_agent: None,
             locale: i18n::Locale::default(),
+            theme_preference: theme::ThemePreference::default(),
             local_error: None,
             preparing: false,
             show_threads: false,
