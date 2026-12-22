@@ -188,9 +188,10 @@ default_timeout_ms = 30000
 max_output_bytes = 1048576
 max_concurrency = 4
 
-# Optional robot control. Legacy is the compatibility mode and is not a
-# hardware safety certification. Guarded requires a V2-capable device with
+# Optional robot control. Only Guarded is accepted; it is not a hardware
+# safety certification. Guarded requires a V2-capable device with
 # acknowledgements, deduplication, complete telemetry and stop confirmation.
+# An explicit legacy assurance selection is rejected at load time.
 # [robot]
 # transport = { kind = "tcp", addr = "127.0.0.1:9000" }
 # owner = "claw"
@@ -200,13 +201,12 @@ max_concurrency = 4
 # lease_duration_ms = 5000
 # telemetry_timeout_ms = 1000
 # command_timeout_ms = 1000
-# assurance_mode = "legacy"  # legacy | guarded; restart required
+# assurance_mode = "guarded"  # only guarded; explicit legacy is rejected; restart required
 # protocol_mode = "auto"      # auto | v1 | v2; restart required
-# Guarded mode also requires device-specific, explicitly calibrated limits.
-# These fields remain omitted in Legacy mode and are never inferred from the
-# Legacy defaults.  The two age limits are enforced against host receive age;
-# device timestamps are used only for integrity/monotonicity without a trusted
-# clock-synchronization contract.
+# Guarded mode requires device-specific, explicitly calibrated limits.
+# These fields are never inferred from defaults.  The two age limits are
+# enforced against host receive age; device timestamps are used only for
+# integrity/monotonicity without a trusted clock-synchronization contract.
 # max_acceleration_mm_s2 = 500
 # max_deceleration_mm_s2 = 700
 # max_jerk_mm_s3 = 1200

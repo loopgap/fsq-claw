@@ -326,7 +326,7 @@ impl MediaStore {
             let file_data = data.len() > INLINE_BYTES;
             let mut reservation = crate::checkpoint::reserve_managed_graph_request(
                 store.limiter.as_ref(), &owner.trace_id,
-                if file_data { 1024 } else { data.len() + 1024 }, true, true,
+                if file_data { 1024 } else { data.len() + 1024 }, true, true, false,
             ).await?;
             let inline_data = if file_data {
                 let mut file_reservation = match store.limiter.reserve(&[StorageDemand { class:StorageClass::MediaFiles, bytes:reference.length }]).await {

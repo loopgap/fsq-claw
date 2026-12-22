@@ -14,17 +14,15 @@ use claw_config::{RobotConfig, RobotTransportConfig};
 use claw_device_bridge::{
     Device, DeviceError, DeviceInfo, DeviceMessage, RobotAck, RobotAckStage, RobotCommand,
     RobotCommandEnvelope, RobotController, RobotControllerOptions, RobotDeviceCapabilities,
-    RobotError, RobotLimits, RobotTelemetry, RobotTelemetryCapabilities, SafetyEnvelope,
-    mock::MockDevice,
+    RobotError, RobotGuardedTelemetry, RobotLimits, RobotTelemetry, RobotTelemetryCapabilities,
+    SafetyEnvelope, mock::MockDevice,
 };
 use claw_runtime::{
     CheckpointStore, ExecutionKernel, GraphCommand, GraphOutcome, GraphRunner, HeartbeatManager,
-    Interrupt, MemoryCheckpointStore, RobotBrain, RobotRuntime, RuntimeProfile, ToolActionPhase,
+    Interrupt, MemoryCheckpointStore, RobotBrain, RuntimeProfile, ToolActionPhase,
 };
 use claw_tools::{PolicyGate, PolicyMode, RobotTool};
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
 
 fn robot_policy() -> PolicyGate {
@@ -71,18 +69,32 @@ impl SimulatedRobot {
         stop_complete: bool,
     ) -> Arc<RobotController> {
         let device: Arc<dyn Device> = self.clone();
+        let limits = RobotLimits::default();
+        let mut envelope = SafetyEnvelope::from_limits(&limits);
+        envelope.max_acceleration_mm_s2 = Some(500);
+        envelope.max_deceleration_mm_s2 = Some(700);
+        envelope.max_jerk_mm_s3 = Some(2_000);
+        envelope.min_clearance_mm = Some(600);
+        envelope.safety_margin_mm = Some(100);
+        envelope.max_telemetry_age_ms = Some(200);
+        envelope.max_device_timestamp_age_ms = Some(200);
         let controller = Arc::new(RobotController::with_host_verified_backend(
             device,
-            RobotLimits::default(),
-            RobotControllerOptions {
-                protocol_mode: RobotProtocolMode::V2,
-                ..RobotControllerOptions::default()
-            },
+            limits,
+            RobotControllerOptions::guarded(envelope),
             stop_complete,
         ));
         controller.negotiate_capabilities().await.unwrap();
+        let telemetry = RobotGuardedTelemetry {
+            telemetry: RobotTelemetry::nominal(),
+            actual_linear_mm_s: 10,
+            actual_angular_mdeg_s: 0,
+            device_timestamp_ms: 1,
+            clearance_mm: 800,
+            device_session_id: "simulation-session".to_string(),
+        };
         controller
-            .record_telemetry(RobotTelemetry::nominal())
+            .record_guarded_telemetry(telemetry)
             .await
             .unwrap();
         controller
@@ -149,7 +161,11 @@ impl Device for SimulatedRobot {
                 supports_sequence_rejection: true,
                 supports_deadline: true,
                 supports_protective_stop_ack: true,
-                telemetry: RobotTelemetryCapabilities::default(),
+                telemetry: RobotTelemetryCapabilities {
+                    actual_velocity: true,
+                    device_timestamp: true,
+                    clearance: true,
+                },
             };
             let payload = serde_json::to_vec(&capabilities)
                 .map_err(|error| DeviceError::InvalidMessage(error.to_string()))?;
@@ -406,26 +422,11 @@ impl Tool for StressNormalTool {
     }
 }
 
-#[tokio::test]
-async fn stale_telemetry_stops_robot_and_reports_unhealthy() {
-    let mut device = MockDevice::new("robot");
-    device.connect().await.unwrap();
-    let device = Arc::new(device);
-    let controller = Arc::new(RobotController::with_limits(
-        device.clone(),
-        RobotLimits {
-            telemetry_timeout: Duration::ZERO,
-            ..RobotLimits::default()
-        },
-    ));
-    let brain = RobotBrain::new(controller);
-
-    let health = brain.check_health().await;
-
-    assert!(!health.healthy);
-    assert_eq!(health.name, "robot");
-    assert_eq!(device.sent_messages().await.len(), 1);
-}
+// `stale_telemetry_stops_robot_and_reports_unhealthy` retired: under Guarded the
+// Runtime watchdog returns GuardedRequiresV2 and never performs the V1 raw stop write;
+// the trusted protective stop is dispatched at the services layer through the graph
+// runner. The stale-telemetry stop regression lives in runtime_services.rs; see
+// disposition.md A2 mapping.
 
 #[tokio::test]
 async fn stale_telemetry_remains_unhealthy_after_stop_is_sent() {
@@ -604,13 +605,21 @@ async fn background_loop_ingests_telemetry_without_tool_polling() {
     let mut device = MockDevice::new("robot");
     device.connect().await.unwrap();
     let device = Arc::new(device);
-    let telemetry = RobotTelemetry {
+    let inner = RobotTelemetry {
         sequence: 1,
         ..RobotTelemetry::nominal()
     };
+    let guarded = RobotGuardedTelemetry {
+        telemetry: inner.clone(),
+        actual_linear_mm_s: 0,
+        actual_angular_mdeg_s: 0,
+        device_timestamp_ms: 1,
+        clearance_mm: 200,
+        device_session_id: "session-1".to_string(),
+    };
     device
         .push_response(claw_device_bridge::DeviceMessage::rx(
-            serde_json::to_vec(&telemetry).unwrap(),
+            serde_json::to_vec(&guarded).unwrap(),
         ))
         .await;
     let controller = Arc::new(RobotController::new(device));
@@ -624,28 +633,15 @@ async fn background_loop_ingests_telemetry_without_tool_polling() {
     })
     .await
     .expect("background telemetry was not ingested");
-    brain.stop().await.unwrap();
 
-    assert_eq!(controller.status().await.telemetry, Some(telemetry));
+    assert_eq!(controller.status().await.telemetry, Some(inner));
 }
 
-#[tokio::test]
-async fn stopping_brain_sends_a_safe_stop_command() {
-    let mut device = MockDevice::new("robot");
-    device.connect().await.unwrap();
-    let device = Arc::new(device);
-    let brain = RobotBrain::new(Arc::new(RobotController::new(device.clone())));
-
-    brain.start().await;
-    brain.stop().await.unwrap();
-
-    let sent = device.sent_messages().await;
-    assert_eq!(sent.len(), 1);
-    assert_eq!(
-        serde_json::from_slice::<RobotCommand>(&sent[0].payload).unwrap(),
-        RobotCommand::Stop
-    );
-}
+// `stopping_brain_sends_a_safe_stop_command` retired: under Guarded, `brain.stop()`
+// returns the trusted-stop Shutdown error (snapshot + dispatcher are installed at the
+// services layer, not on a Runtime-level controller). The live protective-stop /
+// SafeState ACK path is covered by the runtime_services facade fixture; see
+// disposition.md A2 mapping.
 
 #[tokio::test]
 async fn config_connection_rejects_zero_physical_limits_before_io() {
@@ -661,7 +657,7 @@ async fn config_connection_rejects_zero_physical_limits_before_io() {
         lease_duration_ms: 5_000,
         telemetry_timeout_ms: 1_000,
         command_timeout_ms: 1_000,
-        assurance_mode: RobotAssuranceMode::Legacy,
+        assurance_mode: RobotAssuranceMode::Guarded,
         protocol_mode: RobotProtocolMode::Auto,
         max_acceleration_mm_s2: None,
         max_deceleration_mm_s2: None,
@@ -684,79 +680,12 @@ async fn config_connection_rejects_zero_physical_limits_before_io() {
     ));
 }
 
-#[tokio::test]
-async fn configured_tcp_runtime_ingests_telemetry_and_stops_on_shutdown() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let telemetry = RobotTelemetry {
-        sequence: 7,
-        battery_percent: Some(80),
-        ..RobotTelemetry::nominal()
-    };
-    let telemetry_frame = serde_json::to_vec(&telemetry).unwrap();
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        stream
-            .write_all(&(telemetry_frame.len() as u32).to_be_bytes())
-            .await
-            .unwrap();
-        stream.write_all(&telemetry_frame).await.unwrap();
-
-        let mut commands = Vec::new();
-        loop {
-            let mut length = [0_u8; 4];
-            if stream.read_exact(&mut length).await.is_err() {
-                break;
-            }
-            let mut payload = vec![0_u8; u32::from_be_bytes(length) as usize];
-            stream.read_exact(&mut payload).await.unwrap();
-            commands.push(serde_json::from_slice::<RobotCommand>(&payload).unwrap());
-        }
-        commands
-    });
-    let mut config = RobotConfig {
-        transport: RobotTransportConfig::Tcp { addr },
-        owner: "claw".to_string(),
-        robot_id: None,
-        max_linear_mm_s: 1_000,
-        max_angular_mdeg_s: 180_000,
-        max_motion_duration_ms: 10_000,
-        lease_duration_ms: 5_000,
-        telemetry_timeout_ms: 1_000,
-        command_timeout_ms: 1_000,
-        assurance_mode: RobotAssuranceMode::Legacy,
-        protocol_mode: RobotProtocolMode::Auto,
-        max_acceleration_mm_s2: None,
-        max_deceleration_mm_s2: None,
-        max_jerk_mm_s3: None,
-        min_clearance_mm: None,
-        safety_margin_mm: None,
-        max_telemetry_age_ms: None,
-        max_device_timestamp_age_ms: None,
-    };
-
-    config.robot_id = Some("host-robot-1".to_string());
-    let runtime = RobotRuntime::connect(&config).await.unwrap();
-    assert_eq!(runtime.tool().name(), "robot_control");
-    assert_eq!(runtime.tool().physical_resource(), Some("host-robot-1"));
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while runtime.status().await.telemetry.as_ref() != Some(&telemetry) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("configured runtime did not ingest telemetry");
-    runtime.shutdown().await.unwrap();
-    drop(runtime);
-
-    let commands = server.await.unwrap();
-    assert!(!commands.is_empty());
-    assert!(
-        commands
-            .iter()
-            .all(|command| *command == RobotCommand::Stop)
-    );
-}
+// `configured_tcp_runtime_ingests_telemetry_and_stops_on_shutdown` retired: under
+// Guarded a Runtime-level TCP connect requires the explicit safety-envelope proofs
+// and a V2 capability handshake, and the protective stop must go through the
+// services-layer dispatcher (trusted snapshot + graph owner). The live connect,
+// guarded-telemetry ingestion, disconnect-stop and stale-telemetry-stop
+// regressions live in runtime_services.rs; see disposition.md A2 mapping.
 
 #[tokio::test]
 async fn confirmed_motion_is_isolated_and_a_separate_estop_latches() {
@@ -1019,43 +948,13 @@ async fn robot_actions_require_identity_and_cannot_bypass_graph() {
         );
     }
     assert!(device.sent_messages().await.is_empty());
-
-    let bound = Arc::new(
-        RobotTool::with_host_binding(controller, "claw", "host-robot-1".to_string()).unwrap(),
-    );
-    assert_eq!(bound.physical_resource(), Some("host-robot-1"));
-    let kernel = Arc::new(ExecutionKernel::with_tools(vec![bound], robot_policy()));
-    let request = ExecutionRequest::new(
-        "trace",
-        "direct stop",
-        Action::new(
-            "direct",
-            ActionKind::Custom("robot_control".to_string()),
-            "robot_control",
-            json!({"action": "stop"}),
-        ),
-    );
-    assert_ne!(
-        kernel.dispatch_confirmed(request).await.state,
-        ExecutionState::Succeeded
-    );
-    assert!(device.sent_messages().await.is_empty());
-    let runner = GraphRunner::new(kernel, Arc::new(MemoryCheckpointStore::default()));
-    for _ in 0..2 {
-        assert!(matches!(
-            robot_action(
-                &runner,
-                "trace",
-                "legacy-stop",
-                json!({"action": "stop"}),
-                false
-            )
-            .await,
-            GraphOutcome::Interrupted(Interrupt::UncertainSideEffect { .. })
-        ));
-    }
-    assert_eq!(device.sent_messages().await.len(), 1);
 }
+
+// The bound direct-stop lane from the prior version is retired: under Guarded the
+// Runtime controller cannot issue a protective stop without a trusted snapshot
+// fingerprint and the services-layer safety dispatcher (graph owner). The live
+// stop / SafeState ACK and disconnect-stop regressions live in runtime_services.rs;
+// see disposition.md A2 mapping.
 
 #[tokio::test]
 async fn unknown_device_work_lifetime_rejects_before_prepared_or_write() {

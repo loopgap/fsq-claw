@@ -623,7 +623,7 @@ mod tests {
             stop_pending: false,
             lease_active: false,
             telemetry: Some(claw_device_bridge::RobotTelemetry::nominal()),
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::Auto,
             operating_state: claw_api::RobotOperatingState::Ready,
             capabilities_ready: false,
@@ -631,11 +631,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_controller_status_maps_to_ready_diagnostics() {
+    fn controller_status_maps_to_ready_diagnostics() {
         let status = status();
         let diagnostics = RobotBrain::diagnostics_for_status(&status, RobotCapabilities::legacy());
         assert_eq!(diagnostics.operating_state, RobotOperatingState::Ready);
-        assert_eq!(diagnostics.assurance_mode, RobotAssuranceMode::Legacy);
+        assert_eq!(diagnostics.assurance_mode, RobotAssuranceMode::Guarded);
         assert_eq!(diagnostics.capabilities.protocol_version, 1);
         assert!(!diagnostics.capabilities.supports_guarded());
     }

@@ -808,9 +808,10 @@ pub struct RobotConfig {
     pub telemetry_timeout_ms: u64,
     #[serde(default = "default_command_timeout_ms")]
     pub command_timeout_ms: u64,
-    /// Host assurance mode.  Legacy is the compatibility default and is not
-    /// a claim of hardware safety certification.
-    #[serde(default, skip_serializing_if = "is_legacy_assurance_mode")]
+    /// Host assurance mode.  Only `Guarded` is accepted; an explicit legacy
+    /// selection is rejected at deserialization (fail-closed) and is not a
+    /// claim of hardware safety certification.
+    #[serde(default, skip_serializing_if = "is_default_assurance_mode")]
     pub assurance_mode: RobotAssuranceMode,
     /// Requested device protocol.  Auto preserves the existing V1 transport
     /// unless a future capability handshake proves V2 support.
@@ -909,8 +910,8 @@ fn default_command_timeout_ms() -> u64 {
     1_000
 }
 
-fn is_legacy_assurance_mode(mode: &RobotAssuranceMode) -> bool {
-    *mode == RobotAssuranceMode::Legacy
+fn is_default_assurance_mode(mode: &RobotAssuranceMode) -> bool {
+    *mode == RobotAssuranceMode::Guarded
 }
 
 fn is_auto_protocol_mode(mode: &RobotProtocolMode) -> bool {
@@ -2071,7 +2072,7 @@ temp_dir = "/workspace/tmp"
             lease_duration_ms: 5_000,
             telemetry_timeout_ms: 1_000,
             command_timeout_ms: 1_000,
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::Auto,
             max_acceleration_mm_s2: None,
             max_deceleration_mm_s2: None,
@@ -2089,7 +2090,7 @@ temp_dir = "/workspace/tmp"
     }
 
     #[test]
-    fn robot_config_defaults_modes_and_omits_legacy_wire_fields() {
+    fn robot_config_defaults_to_guarded_and_omits_default_wire_fields() {
         let config: RobotConfig = toml::from_str(
             r#"
 transport = { kind = "tcp", addr = "127.0.0.1:9000" }
@@ -2102,9 +2103,9 @@ telemetry_timeout_ms = 1000
 command_timeout_ms = 1000
 "#,
         )
-        .expect("legacy robot config should remain readable");
+        .expect("robot config without explicit assurance mode should remain readable");
 
-        assert_eq!(config.assurance_mode, RobotAssuranceMode::Legacy);
+        assert_eq!(config.assurance_mode, RobotAssuranceMode::Guarded);
         assert_eq!(config.protocol_mode, RobotProtocolMode::Auto);
         assert_eq!(config.robot_id, None);
         assert_eq!(config.max_acceleration_mm_s2, None);
@@ -2125,6 +2126,27 @@ command_timeout_ms = 1000
         assert!(!encoded.contains("safety_margin_mm"));
         assert!(!encoded.contains("max_telemetry_age_ms"));
         assert!(!encoded.contains("max_device_timestamp_age_ms"));
+    }
+
+    #[test]
+    fn explicit_legacy_assurance_mode_is_rejected_with_field_path() {
+        let parsed = toml::from_str::<RobotConfig>(
+            r#"
+transport = { kind = "tcp", addr = "127.0.0.1:9000" }
+owner = "claw"
+max_linear_mm_s = 1000
+max_angular_mdeg_s = 180000
+max_motion_duration_ms = 10000
+lease_duration_ms = 5000
+telemetry_timeout_ms = 1000
+command_timeout_ms = 1000
+assurance_mode = "legacy"
+"#,
+        );
+        let error = parsed.unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("robot.assurance_mode"), "{message}");
+        assert!(message.contains("legacy"), "{message}");
     }
 
     #[test]

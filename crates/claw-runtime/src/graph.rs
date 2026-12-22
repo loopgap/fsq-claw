@@ -466,6 +466,13 @@ pub struct GraphOwner {
     pub trace_id: String,
 }
 
+/// Dedicated thread identity for a runtime-initiated protective stop.
+///
+/// Unlike an agent-owned graph run, the safety action is not bound to an
+/// authenticated session request; its durable checkpoint is recorded on the
+/// independent WAL channel rather than a request tail.
+pub const PROTECTIVE_STOP_THREAD_ID: &str = "runtime-guarded-safety";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphStep {
     pub run_id: RunId,

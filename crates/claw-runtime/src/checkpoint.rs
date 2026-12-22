@@ -41,7 +41,7 @@ use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
 
 use crate::file_lock::{FileLock, LockKind};
-use crate::graph::{GraphWriteObservation, GraphWriteStage};
+use crate::graph::{GraphWriteObservation, GraphWriteStage, PROTECTIVE_STOP_THREAD_ID};
 use crate::{
     CheckpointStore, GraphCheckpoint, GraphOwner, GraphStep, GraphWriteGuard, NodeId, RunStatus,
     ToolActionPhase, ToolActionRecord,
@@ -251,6 +251,7 @@ pub(crate) async fn reserve_managed_graph_request(
     payload_bytes: usize,
     recovery: bool,
     database_growth: bool,
+    independent: bool,
 ) -> Result<claw_memory::sqlite::ManagedWalReservation, ClawError> {
     use claw_api::storage_budget::{RequestWalTail, StorageClass, WalDatabase};
     let demands = graph_storage_demands(payload_bytes, recovery, database_growth);
@@ -283,6 +284,15 @@ pub(crate) async fn reserve_managed_graph_request(
                     .await?
             }
         }
+    } else if independent {
+        // A runtime-initiated safety action is not bound to an authenticated
+        // session request, so it is accounted on the independent WAL channel
+        // instead of a request tail. Reservation and budget checks still run
+        // unchanged; an exhausted budget fails closed here.
+        request_bound = false;
+        limiter
+            .reserve_wal_write(WalWriteScope::Independent, &demands)
+            .await?
     } else {
         limiter
             .reserve_wal_write(
@@ -1216,6 +1226,7 @@ impl CheckpointManager {
                 size,
                 completed,
                 true,
+                false,
             )
             .await?;
             let prepared: Result<_, ClawError> = async {
@@ -1530,6 +1541,7 @@ impl CheckpointManager {
                     trace_id.len(),
                     true,
                     false,
+                    false,
                 )
                 .await?;
                 let (_operation, _gate) =
@@ -1601,6 +1613,7 @@ impl CheckpointManager {
                     &trace_id,
                     trace_id.len(),
                     true,
+                    false,
                     false,
                 )
                 .await?;
@@ -3526,12 +3539,14 @@ impl SqliteCheckpointStore {
                 })
             })
             .map_err(|error| ClawError::Serialization(error.to_string()))?;
+        let independent = owner.thread_id == PROTECTIVE_STOP_THREAD_ID;
         let mut reservation = reserve_managed_graph_request(
             limiter.as_ref(),
             &owner.trace_id,
             size,
             checkpoint.status.is_terminal(),
             true,
+            independent,
         )
         .await?;
         let (checkpoint_data, step_data) = match Self::prepare_graph_write(checkpoint, step) {
@@ -3626,21 +3641,33 @@ impl SqliteCheckpointStore {
                 "graph step run identity mismatch".to_string(),
             ));
         }
-        if let Some(owner) = &checkpoint.owner
-            && (owner.namespace.is_empty()
+        if let Some(owner) = &checkpoint.owner {
+            if owner.namespace.is_empty()
                 || owner.thread_id.is_empty()
                 || owner.request_id.is_empty()
                 || owner.trace_id.is_empty()
-                || checkpoint.thread_id != owner.trace_id
-                || checkpoint.run_id
-                    != format!(
-                        "agent:{}:tool:{}",
-                        owner.trace_id, checkpoint.state.action.id
-                    ))
-        {
-            return Err(ClawError::Execution(
-                "invalid graph request ownership".to_string(),
-            ));
+            {
+                return Err(ClawError::Execution(
+                    "invalid graph request ownership".to_string(),
+                ));
+            }
+            // Agent-owned runs carry the `agent:{trace}:tool:{action}` run identity and
+            // tie the checkpoint thread to the owner trace. A runtime-initiated safety
+            // action is independent of any session request; it keeps its own dispatcher
+            // identity but is not subject to the agent run-owner format.
+            let independent_safety = owner.thread_id == PROTECTIVE_STOP_THREAD_ID;
+            if !independent_safety
+                && (checkpoint.thread_id != owner.trace_id
+                    || checkpoint.run_id
+                        != format!(
+                            "agent:{}:tool:{}",
+                            owner.trace_id, checkpoint.state.action.id
+                        ))
+            {
+                return Err(ClawError::Execution(
+                    "invalid graph request ownership".to_string(),
+                ));
+            }
         }
         Ok((checkpoint_data, step_data))
     }
@@ -4227,6 +4254,7 @@ impl CheckpointStore for SqliteCheckpointStore {
                     data.len(),
                     recovery,
                     true,
+                    false,
                 )
                 .await?;
                 if let Some(observation) = &observation {
@@ -4866,6 +4894,7 @@ mod tests {
                 + previous.as_ref().unwrap().1.len(),
             false,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -6864,6 +6893,7 @@ mod tests {
             data.len(),
             false,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -7092,7 +7122,7 @@ mod tests {
             crate::GraphOutcome::Interrupted(crate::Interrupt::Confirmation { .. })
         ));
         let reservation =
-            reserve_managed_graph_request(limiter.as_ref(), &owner.trace_id, 1, false, true)
+            reserve_managed_graph_request(limiter.as_ref(), &owner.trace_id, 1, false, true, false)
                 .await
                 .unwrap();
         let mut blocker = claw_memory::sqlite::ManagedWalConnection::bind(

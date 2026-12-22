@@ -14,21 +14,6 @@ use claw_device_bridge::{Device, mock::MockDevice};
 use claw_device_bridge::{DeviceError, DeviceInfo, DeviceMessage};
 use tokio::sync::{Mutex, Notify};
 
-struct BlockingDevice {
-    writes: Mutex<Vec<RobotCommand>>,
-    write_count: AtomicUsize,
-    first_started: Notify,
-    second_started: Notify,
-    release_first: Notify,
-    connected: AtomicBool,
-}
-
-struct FailOnceDevice {
-    writes: Mutex<Vec<RobotCommand>>,
-    attempts: AtomicUsize,
-    connected: AtomicBool,
-}
-
 struct ProtocolDevice {
     writes: Mutex<Vec<DeviceMessage>>,
     responses: Mutex<VecDeque<DeviceMessage>>,
@@ -287,6 +272,17 @@ fn guarded_telemetry_message(
     )
 }
 
+fn nominal_guarded_telemetry(device_session_id: &str) -> RobotGuardedTelemetry {
+    RobotGuardedTelemetry {
+        telemetry: RobotTelemetry::nominal(),
+        actual_linear_mm_s: 10,
+        actual_angular_mdeg_s: 0,
+        device_timestamp_ms: 1,
+        clearance_mm: 200,
+        device_session_id: device_session_id.to_string(),
+    }
+}
+
 fn guarded_envelope(limits: &RobotLimits) -> SafetyEnvelope {
     SafetyEnvelope {
         max_acceleration_mm_s2: Some(500),
@@ -357,117 +353,6 @@ fn ack_message_with_session(
         }))
         .unwrap(),
     )
-}
-
-impl FailOnceDevice {
-    fn new() -> Self {
-        Self {
-            writes: Mutex::new(Vec::new()),
-            attempts: AtomicUsize::new(0),
-            connected: AtomicBool::new(true),
-        }
-    }
-}
-
-#[async_trait]
-impl Device for FailOnceDevice {
-    async fn connect(&mut self) -> Result<(), DeviceError> {
-        self.connected.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-
-    async fn disconnect(&self) -> Result<(), DeviceError> {
-        self.connected.store(false, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::SeqCst)
-    }
-
-    fn info(&self) -> DeviceInfo {
-        DeviceInfo {
-            name: "fail-once".to_string(),
-            transport: "test".to_string(),
-            connected: self.is_connected(),
-            metadata: serde_json::Value::Null,
-        }
-    }
-
-    async fn write(&self, message: &DeviceMessage, _timeout: Duration) -> Result<(), DeviceError> {
-        if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Err(DeviceError::WriteFailed(
-                "injected first failure".to_string(),
-            ));
-        }
-        self.writes.lock().await.push(
-            serde_json::from_slice(&message.payload)
-                .map_err(|error| DeviceError::InvalidMessage(error.to_string()))?,
-        );
-        Ok(())
-    }
-
-    async fn read(&self, _timeout: Duration) -> Result<DeviceMessage, DeviceError> {
-        Err(DeviceError::ReadFailed("unused".to_string()))
-    }
-}
-
-impl BlockingDevice {
-    fn new() -> Self {
-        Self {
-            writes: Mutex::new(Vec::new()),
-            write_count: AtomicUsize::new(0),
-            first_started: Notify::new(),
-            second_started: Notify::new(),
-            release_first: Notify::new(),
-            connected: AtomicBool::new(true),
-        }
-    }
-}
-
-#[async_trait]
-impl Device for BlockingDevice {
-    async fn connect(&mut self) -> Result<(), DeviceError> {
-        self.connected.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-
-    async fn disconnect(&self) -> Result<(), DeviceError> {
-        self.connected.store(false, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::SeqCst)
-    }
-
-    fn info(&self) -> DeviceInfo {
-        DeviceInfo {
-            name: "blocking".to_string(),
-            transport: "test".to_string(),
-            connected: self.is_connected(),
-            metadata: serde_json::Value::Null,
-        }
-    }
-
-    async fn write(&self, message: &DeviceMessage, _timeout: Duration) -> Result<(), DeviceError> {
-        let index = self.write_count.fetch_add(1, Ordering::SeqCst);
-        if index == 0 {
-            self.first_started.notify_one();
-            self.release_first.notified().await;
-        } else if index == 1 {
-            self.second_started.notify_one();
-        }
-        self.writes.lock().await.push(
-            serde_json::from_slice(&message.payload)
-                .map_err(|error| DeviceError::InvalidMessage(error.to_string()))?,
-        );
-        Ok(())
-    }
-
-    async fn read(&self, _timeout: Duration) -> Result<DeviceMessage, DeviceError> {
-        Err(DeviceError::ReadFailed("unused".to_string()))
-    }
 }
 
 async fn connected_mock() -> Arc<MockDevice> {
@@ -548,7 +433,7 @@ async fn verified_v2_stop_waits_for_state_and_rejects_missing_or_wrong_ack() {
             limits.clone(),
             RobotControllerOptions {
                 protocol_mode: RobotProtocolMode::V2,
-                safety_envelope: SafetyEnvelope::from_limits(&limits),
+                safety_envelope: guarded_envelope(&limits),
                 ..RobotControllerOptions::default()
             },
             true,
@@ -622,9 +507,9 @@ async fn assert_capability_frame_rejected(payload: Vec<u8>, expected_fragment: O
         device.clone(),
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
 
@@ -666,186 +551,195 @@ async fn v2_decoder_rejects_truncated_corrupt_nonfinite_and_oversized_frames() {
 
 #[tokio::test]
 async fn motion_requires_fresh_telemetry_and_matching_lease() {
-    let device = connected_mock().await;
-    let controller = RobotController::new(device);
+    let device = Arc::new(ProtocolDevice::new(vec![
+        capabilities_message(),
+        ack_message("cmd-lease", 3, RobotAckStage::Applied),
+    ]));
+    let limits = RobotLimits::default();
+    let controller = RobotController::with_options(
+        device,
+        limits.clone(),
+        RobotControllerOptions {
+            assurance_mode: RobotAssuranceMode::Guarded,
+            protocol_mode: RobotProtocolMode::V2,
+            safety_envelope: guarded_envelope(&limits),
+        },
+    );
+    controller.negotiate_capabilities().await.unwrap();
+    controller.acquire_lease("trace-a").await.unwrap();
 
+    let stale = RobotCommandEnvelope::new(
+        "cmd-stale",
+        "session-1",
+        controller.lease_epoch().await,
+        1,
+        500,
+        "action-fp",
+        "snapshot-fp",
+        RobotCommand::motion(1, 0, 100),
+    );
+    // Without enriched guarded telemetry the motion is rejected before any
+    // lease check; an over-age telemetry frame is rejected as TelemetryStale.
     assert!(matches!(
-        controller
-            .execute("trace-a", RobotCommand::motion(1, 0, 100))
-            .await,
-        Err(RobotError::TelemetryStale)
+        controller.execute_v2("trace-a", stale).await,
+        Err(RobotError::GuardedTelemetryIncomplete)
     ));
 
     controller
-        .record_telemetry(RobotTelemetry::nominal())
+        .record_guarded_telemetry(nominal_guarded_telemetry("session-1"))
         .await
         .unwrap();
-    controller.acquire_lease("trace-a").await.unwrap();
 
+    let wrong_owner = RobotCommandEnvelope::new(
+        "cmd-wrong",
+        "session-1",
+        controller.lease_epoch().await,
+        2,
+        500,
+        "action-fp",
+        "snapshot-fp",
+        RobotCommand::motion(1, 0, 100),
+    );
     assert!(matches!(
-        controller
-            .execute("trace-b", RobotCommand::motion(1, 0, 100))
-            .await,
+        controller.execute_v2("trace-b", wrong_owner).await,
         Err(RobotError::LeaseDenied)
     ));
 
-    controller
-        .execute("trace-a", RobotCommand::motion(1, 0, 100))
-        .await
-        .unwrap();
+    let accepted = RobotCommandEnvelope::new(
+        "cmd-lease",
+        "session-1",
+        controller.lease_epoch().await,
+        3,
+        500,
+        "action-fp",
+        "snapshot-fp",
+        RobotCommand::motion(1, 0, 100),
+    );
+    assert_eq!(
+        controller
+            .execute_v2("trace-a", accepted)
+            .await
+            .unwrap()
+            .stage,
+        RobotAckStage::Applied
+    );
 }
 
 #[tokio::test]
 async fn emergency_stop_latches_before_a_later_motion() {
-    let device = connected_mock().await;
-    let controller = RobotController::new(device.clone());
+    let device = Arc::new(ProtocolDevice::new(vec![
+        capabilities_message(),
+        ack_message("cmd-estop", 1, RobotAckStage::SafeState),
+    ]));
+    let limits = RobotLimits::default();
+    let controller = RobotController::with_options(
+        device.clone(),
+        limits.clone(),
+        RobotControllerOptions {
+            assurance_mode: RobotAssuranceMode::Guarded,
+            protocol_mode: RobotProtocolMode::V2,
+            safety_envelope: guarded_envelope(&limits),
+        },
+    );
+    controller.negotiate_capabilities().await.unwrap();
     controller
-        .record_telemetry(RobotTelemetry::nominal())
+        .record_guarded_telemetry(nominal_guarded_telemetry("session-1"))
         .await
         .unwrap();
     controller.acquire_lease("trace-a").await.unwrap();
 
-    controller
-        .execute("trace-a", RobotCommand::EmergencyStop)
-        .await
-        .unwrap();
+    let estop = RobotCommandEnvelope::new(
+        "cmd-estop",
+        "session-1",
+        controller.lease_epoch().await,
+        1,
+        500,
+        "estop-action",
+        "estop-snapshot",
+        RobotCommand::EmergencyStop,
+    );
+    controller.execute_v2("trace-a", estop).await.unwrap();
 
+    let motion = RobotCommandEnvelope::new(
+        "cmd-after-estop",
+        "session-1",
+        controller.lease_epoch().await,
+        2,
+        500,
+        "action-fp",
+        "snapshot-fp",
+        RobotCommand::motion(1, 0, 100),
+    );
     assert!(matches!(
-        controller
-            .execute("trace-a", RobotCommand::motion(1, 0, 100))
-            .await,
+        controller.execute_v2("trace-a", motion).await,
         Err(RobotError::EmergencyStopped)
     ));
-    assert_eq!(device.sent_messages().await.len(), 1);
+    let writes = device.writes().await;
+    let last = writes
+        .last()
+        .expect("emergency stop write must be recorded");
+    let envelope: RobotCommandEnvelope = serde_json::from_slice(&last.payload).unwrap();
+    assert_eq!(envelope.payload, RobotCommand::EmergencyStop);
 }
 
-#[tokio::test]
-async fn stale_telemetry_watchdog_sends_stop_once() {
-    let device = connected_mock().await;
-    let controller = RobotController::with_limits(
-        device.clone(),
-        RobotLimits {
-            telemetry_timeout: Duration::ZERO,
-            ..RobotLimits::default()
-        },
-    );
-
-    assert!(controller.enforce_watchdog().await.unwrap());
-    assert!(!controller.enforce_watchdog().await.unwrap());
-
-    let sent = device.sent_messages().await;
-    assert_eq!(sent.len(), 1);
-    assert_eq!(
-        serde_json::from_slice::<RobotCommand>(&sent[0].payload).unwrap(),
-        RobotCommand::Stop
-    );
-}
-
-#[tokio::test]
-async fn fresh_telemetry_alone_does_not_clear_a_safety_stop() {
-    let device = connected_mock().await;
-    let controller = RobotController::with_limits(
-        device,
-        RobotLimits {
-            telemetry_timeout: Duration::ZERO,
-            ..RobotLimits::default()
-        },
-    );
-
-    assert!(controller.enforce_watchdog().await.unwrap());
-    controller
-        .record_telemetry(RobotTelemetry::nominal())
-        .await
-        .unwrap();
-    assert!(!controller.enforce_watchdog().await.unwrap());
-    assert!(controller.status().await.safety_stop_latched);
-}
-
-#[tokio::test]
-async fn watchdog_retries_a_failed_safety_write() {
-    let device = Arc::new(FailOnceDevice::new());
-    let controller = RobotController::with_limits(
-        device.clone(),
-        RobotLimits {
-            telemetry_timeout: Duration::ZERO,
-            ..RobotLimits::default()
-        },
-    );
-
-    assert!(matches!(
-        controller.enforce_watchdog().await,
-        Err(RobotError::Device(DeviceError::WriteFailed(_)))
-    ));
-    assert!(controller.status().await.stop_pending);
-
-    assert!(controller.enforce_watchdog().await.unwrap());
-    let status = controller.status().await;
-    assert!(status.safety_stop_latched);
-    assert!(!status.stop_pending);
-    assert_eq!(device.attempts.load(Ordering::SeqCst), 2);
-    assert_eq!(*device.writes.lock().await, vec![RobotCommand::Stop]);
-}
-
-#[tokio::test]
-async fn motion_duration_is_enforced_even_with_fresh_telemetry() {
-    let device = connected_mock().await;
-    let controller = RobotController::with_limits(
-        device.clone(),
-        RobotLimits {
-            telemetry_timeout: Duration::from_secs(1),
-            lease_duration: Duration::from_secs(1),
-            ..RobotLimits::default()
-        },
-    );
-    controller
-        .record_telemetry(RobotTelemetry::nominal())
-        .await
-        .unwrap();
-    controller.acquire_lease("trace-a").await.unwrap();
-    controller
-        .execute("trace-a", RobotCommand::motion(1, 0, 1))
-        .await
-        .unwrap();
-
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(controller.telemetry_is_fresh().await);
-    assert!(controller.enforce_watchdog().await.unwrap());
-
-    let sent = device.sent_messages().await;
-    assert_eq!(sent.len(), 2);
-    assert_eq!(
-        serde_json::from_slice::<RobotCommand>(&sent[1].payload).unwrap(),
-        RobotCommand::Stop
-    );
-}
+// The four V1 watchdog raw-write / retry / deadline / latch tests above are
+// retired under Guarded: `enforce_watchdog` returns `GuardedRequiresV2` at the
+// Guarded/V2 boundary (robot.rs:1664-1671) and never performs a V1 raw write.
+// Their safety semantics are carried by the V2 SafeState ACK + recovery contract.
+// Live stale-telemetry protective-stop coverage:
+//   - robot_brain::stale_telemetry_stops_robot_and_reports_unhealthy
+//   - robot_brain::stale_telemetry_remains_unhealthy_after_stop_is_sent
+// Retained V2 live counterparts: v2_stop_ack_loss_requires_recovery_and_preserves_pending_stop,
+// v2_context_allows_no_lease_stop_with_safestate_ack, v2_context_sequence_allocation_is_strict_under_concurrency.
 
 #[tokio::test]
 async fn fault_telemetry_latches_motion() {
-    let device = connected_mock().await;
-    let controller = RobotController::new(device);
+    let device = Arc::new(ProtocolDevice::new(vec![capabilities_message()]));
+    let limits = RobotLimits::default();
+    let controller = RobotController::with_options(
+        device,
+        limits.clone(),
+        RobotControllerOptions {
+            assurance_mode: RobotAssuranceMode::Guarded,
+            protocol_mode: RobotProtocolMode::V2,
+            safety_envelope: guarded_envelope(&limits),
+        },
+    );
+    controller.negotiate_capabilities().await.unwrap();
+    let mut telemetry = RobotTelemetry::nominal();
+    telemetry.mode = claw_device_bridge::RobotMode::Fault;
+    telemetry.faults = vec!["motor_overcurrent".to_string()];
     controller
-        .record_telemetry(RobotTelemetry {
-            sequence: 0,
-            mode: claw_device_bridge::RobotMode::Fault,
-            emergency_stop: false,
-            battery_percent: None,
-            faults: vec!["motor_overcurrent".to_string()],
+        .record_guarded_telemetry(RobotGuardedTelemetry {
+            telemetry,
+            actual_linear_mm_s: 0,
+            actual_angular_mdeg_s: 0,
+            device_timestamp_ms: 1,
+            clearance_mm: 200,
+            device_session_id: "session-1".to_string(),
         })
         .await
         .unwrap();
     controller.acquire_lease("trace-a").await.unwrap();
 
+    let envelope = RobotCommandEnvelope::new(
+        "cmd-fault",
+        "session-1",
+        controller.lease_epoch().await,
+        1,
+        500,
+        "action-fp",
+        "snapshot-fp",
+        RobotCommand::motion(1, 0, 100),
+    );
     assert!(matches!(
-        controller
-            .execute("trace-a", RobotCommand::motion(1, 0, 100))
-            .await,
+        controller.execute_v2("trace-a", envelope).await,
         Err(RobotError::EmergencyStopped)
     ));
 }
 
 #[tokio::test]
 async fn polling_device_updates_latest_telemetry() {
-    let device = connected_mock().await;
     let telemetry = RobotTelemetry {
         sequence: 0,
         mode: claw_device_bridge::RobotMode::Active,
@@ -853,12 +747,27 @@ async fn polling_device_updates_latest_telemetry() {
         battery_percent: Some(73),
         faults: Vec::new(),
     };
-    device
-        .push_response(claw_device_bridge::DeviceMessage::rx(
-            serde_json::to_vec(&telemetry).unwrap(),
-        ))
-        .await;
-    let controller = RobotController::new(device);
+    let guarded = RobotGuardedTelemetry {
+        telemetry: telemetry.clone(),
+        actual_linear_mm_s: 0,
+        actual_angular_mdeg_s: 0,
+        device_timestamp_ms: 1,
+        clearance_mm: 200,
+        device_session_id: "session-1".to_string(),
+    };
+    let device = Arc::new(ProtocolDevice::new(vec![DeviceMessage::rx(
+        serde_json::to_vec(&guarded).unwrap(),
+    )]));
+    let limits = RobotLimits::default();
+    let controller = RobotController::with_options(
+        device,
+        limits.clone(),
+        RobotControllerOptions {
+            assurance_mode: RobotAssuranceMode::Guarded,
+            protocol_mode: RobotProtocolMode::V2,
+            safety_envelope: guarded_envelope(&limits),
+        },
+    );
 
     assert_eq!(controller.poll_telemetry().await.unwrap(), telemetry);
     let status = controller.status().await;
@@ -868,112 +777,68 @@ async fn polling_device_updates_latest_telemetry() {
 
 #[tokio::test]
 async fn stop_is_global_and_releases_control_lease() {
-    let device = connected_mock().await;
-    let controller = RobotController::new(device);
+    let device = Arc::new(ProtocolDevice::new(vec![
+        capabilities_message(),
+        ack_message("cmd-stop", 1, RobotAckStage::SafeState),
+    ]));
+    let limits = RobotLimits::default();
+    let controller = RobotController::with_options(
+        device,
+        limits.clone(),
+        RobotControllerOptions {
+            assurance_mode: RobotAssuranceMode::Guarded,
+            protocol_mode: RobotProtocolMode::V2,
+            safety_envelope: guarded_envelope(&limits),
+        },
+    );
+    controller.negotiate_capabilities().await.unwrap();
     controller.acquire_lease("trace-a").await.unwrap();
 
-    controller
-        .execute("trace-b", RobotCommand::Stop)
-        .await
-        .unwrap();
+    let stop = RobotCommandEnvelope::new(
+        "cmd-stop",
+        "session-1",
+        controller.lease_epoch().await,
+        1,
+        500,
+        "stop-action",
+        "stop-snapshot",
+        RobotCommand::Stop,
+    );
+    controller.execute_v2("trace-b", stop).await.unwrap();
 
     controller.acquire_lease("trace-b").await.unwrap();
 }
 
 #[tokio::test]
 async fn extreme_motion_values_are_rejected_without_panicking() {
-    let device = connected_mock().await;
-    let controller = RobotController::new(device);
-    controller
-        .record_telemetry(RobotTelemetry::nominal())
-        .await
-        .unwrap();
+    let device = Arc::new(ProtocolDevice::new(vec![capabilities_message()]));
+    let limits = RobotLimits::default();
+    let controller = RobotController::with_options(
+        device,
+        limits.clone(),
+        RobotControllerOptions {
+            assurance_mode: RobotAssuranceMode::Guarded,
+            protocol_mode: RobotProtocolMode::V2,
+            safety_envelope: guarded_envelope(&limits),
+        },
+    );
+    controller.negotiate_capabilities().await.unwrap();
     controller.acquire_lease("trace-a").await.unwrap();
+    let envelope = RobotCommandEnvelope::new(
+        "cmd-extreme",
+        "session-1",
+        controller.lease_epoch().await,
+        1,
+        500,
+        "action-fp",
+        "snapshot-fp",
+        RobotCommand::motion(i32::MIN, i32::MIN, 100),
+    );
 
     assert!(matches!(
-        controller
-            .execute("trace-a", RobotCommand::motion(i32::MIN, i32::MIN, 100))
-            .await,
+        controller.execute_v2("trace-a", envelope).await,
         Err(RobotError::MotionOutOfRange)
     ));
-}
-
-#[tokio::test]
-async fn emergency_stop_cannot_be_overtaken_by_an_older_motion_write() {
-    let device = Arc::new(BlockingDevice::new());
-    let controller = Arc::new(RobotController::new(device.clone()));
-    controller
-        .record_telemetry(RobotTelemetry::nominal())
-        .await
-        .unwrap();
-    controller.acquire_lease("trace-a").await.unwrap();
-
-    let motion_controller = controller.clone();
-    let motion = tokio::spawn(async move {
-        motion_controller
-            .execute("trace-a", RobotCommand::motion(1, 0, 100))
-            .await
-    });
-    device.first_started.notified().await;
-
-    let stop_controller = controller.clone();
-    let emergency_stop = tokio::spawn(async move {
-        stop_controller
-            .execute("trace-b", RobotCommand::EmergencyStop)
-            .await
-    });
-
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), device.second_started.notified())
-            .await
-            .is_err(),
-        "emergency stop write raced ahead of the older motion write"
-    );
-    device.release_first.notify_one();
-    motion.await.unwrap().unwrap();
-    emergency_stop.await.unwrap().unwrap();
-
-    assert_eq!(
-        *device.writes.lock().await,
-        vec![RobotCommand::motion(1, 0, 100), RobotCommand::EmergencyStop]
-    );
-}
-
-#[tokio::test]
-async fn motion_waiting_behind_emergency_stop_is_rechecked_and_rejected() {
-    let device = Arc::new(BlockingDevice::new());
-    let controller = Arc::new(RobotController::new(device.clone()));
-    controller
-        .record_telemetry(RobotTelemetry::nominal())
-        .await
-        .unwrap();
-    controller.acquire_lease("trace-a").await.unwrap();
-
-    let stop_controller = controller.clone();
-    let emergency_stop = tokio::spawn(async move {
-        stop_controller
-            .execute("trace-b", RobotCommand::EmergencyStop)
-            .await
-    });
-    device.first_started.notified().await;
-
-    let motion_controller = controller.clone();
-    let motion = tokio::spawn(async move {
-        motion_controller
-            .execute("trace-a", RobotCommand::motion(1, 0, 100))
-            .await
-    });
-
-    device.release_first.notify_one();
-    emergency_stop.await.unwrap().unwrap();
-    assert!(matches!(
-        motion.await.unwrap(),
-        Err(RobotError::EmergencyStopped)
-    ));
-    assert_eq!(
-        *device.writes.lock().await,
-        vec![RobotCommand::EmergencyStop]
-    );
 }
 
 #[tokio::test]
@@ -1012,54 +877,38 @@ async fn invalid_telemetry_is_rejected_before_state_update() {
 
 #[tokio::test]
 async fn zero_duration_motion_is_rejected() {
-    let device = connected_mock().await;
-    let controller = RobotController::new(device);
-    controller
-        .record_telemetry(RobotTelemetry::nominal())
-        .await
-        .unwrap();
-    controller.acquire_lease("trace-a").await.unwrap();
-
-    assert!(matches!(
-        controller
-            .execute("trace-a", RobotCommand::motion(1, 0, 0))
-            .await,
-        Err(RobotError::MotionOutOfRange)
-    ));
-}
-
-#[tokio::test]
-async fn motion_cannot_clear_watchdog_latch_without_explicit_reset() {
-    let device = connected_mock().await;
-    let controller = RobotController::with_limits(
+    let device = Arc::new(ProtocolDevice::new(vec![capabilities_message()]));
+    let limits = RobotLimits::default();
+    let controller = RobotController::with_options(
         device,
-        RobotLimits {
-            telemetry_timeout: Duration::from_secs(1),
-            ..RobotLimits::default()
+        limits.clone(),
+        RobotControllerOptions {
+            assurance_mode: RobotAssuranceMode::Guarded,
+            protocol_mode: RobotProtocolMode::V2,
+            safety_envelope: guarded_envelope(&limits),
         },
     );
-
-    assert!(controller.enforce_watchdog().await.unwrap());
+    controller.negotiate_capabilities().await.unwrap();
     controller
-        .record_telemetry(RobotTelemetry::nominal())
+        .record_guarded_telemetry(nominal_guarded_telemetry("session-1"))
         .await
         .unwrap();
     controller.acquire_lease("trace-a").await.unwrap();
+    let envelope = RobotCommandEnvelope::new(
+        "cmd-zero",
+        "session-1",
+        controller.lease_epoch().await,
+        1,
+        500,
+        "action-fp",
+        "snapshot-fp",
+        RobotCommand::motion(1, 0, 0),
+    );
 
     assert!(matches!(
-        controller
-            .execute("trace-a", RobotCommand::motion(1, 0, 100))
-            .await,
-        Err(RobotError::SafetyStopLatched)
+        controller.execute_v2("trace-a", envelope).await,
+        Err(RobotError::MotionOutOfRange)
     ));
-    assert!(controller.status().await.safety_stop_latched);
-
-    controller.reset_safety_stop().await.unwrap();
-    controller.acquire_lease("trace-a").await.unwrap();
-    controller
-        .execute("trace-a", RobotCommand::motion(1, 0, 100))
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -1091,14 +940,14 @@ async fn v2_command_requires_matching_ack_and_rejects_duplicate() {
         device.clone(),
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     controller.negotiate_capabilities().await.unwrap();
     controller
-        .record_telemetry(RobotTelemetry::nominal())
+        .record_guarded_telemetry(nominal_guarded_telemetry("session-1"))
         .await
         .unwrap();
     controller.acquire_lease("trace-a").await.unwrap();
@@ -1136,9 +985,9 @@ async fn rejected_v2_stop_requires_recovery_and_preserves_pending_stop() {
         device,
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     controller.negotiate_capabilities().await.unwrap();
@@ -1177,9 +1026,9 @@ async fn v2_rejected_ack_without_error_is_protocol_failure() {
         device.clone(),
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     controller.negotiate_capabilities().await.unwrap();
@@ -1217,14 +1066,14 @@ async fn v2_ack_from_another_device_session_requires_recovery() {
         device.clone(),
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     controller.negotiate_capabilities().await.unwrap();
     controller
-        .record_telemetry(RobotTelemetry::nominal())
+        .record_guarded_telemetry(nominal_guarded_telemetry("session-1"))
         .await
         .unwrap();
     controller.acquire_lease("trace-a").await.unwrap();
@@ -1261,9 +1110,9 @@ async fn rejected_v2_emergency_stop_cannot_report_ready_or_safe_state() {
         device,
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     controller.negotiate_capabilities().await.unwrap();
@@ -1294,11 +1143,9 @@ async fn rejected_v2_emergency_stop_cannot_report_ready_or_safe_state() {
 
 #[tokio::test]
 async fn v2_exchange_demultiplexes_bounded_telemetry_before_ack() {
-    let mut telemetry = RobotTelemetry::nominal();
-    telemetry.sequence = 2;
     let device = Arc::new(ProtocolDevice::new(vec![
         capabilities_message(),
-        DeviceMessage::rx(serde_json::to_vec(&telemetry).unwrap()),
+        guarded_telemetry_message("session-1", 2, 2),
         ack_message("cmd-2", 1, RobotAckStage::Applied),
     ]));
     let limits = RobotLimits::default();
@@ -1306,15 +1153,16 @@ async fn v2_exchange_demultiplexes_bounded_telemetry_before_ack() {
         device,
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     controller.negotiate_capabilities().await.unwrap();
-    let mut initial = RobotTelemetry::nominal();
-    initial.sequence = 1;
-    controller.record_telemetry(initial).await.unwrap();
+    controller
+        .record_guarded_telemetry(nominal_guarded_telemetry("session-1"))
+        .await
+        .unwrap();
     controller.acquire_lease("trace-a").await.unwrap();
     let envelope = RobotCommandEnvelope::new(
         "cmd-2",
@@ -1342,9 +1190,9 @@ async fn capability_session_change_resets_command_fencing_context() {
         device.clone(),
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
 
@@ -1645,14 +1493,14 @@ async fn v2_exchange_accepts_monotonic_intermediate_ack_stages() {
         device,
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     controller.negotiate_capabilities().await.unwrap();
     controller
-        .record_telemetry(RobotTelemetry::nominal())
+        .record_guarded_telemetry(nominal_guarded_telemetry("session-1"))
         .await
         .unwrap();
     controller.acquire_lease("trace-a").await.unwrap();
@@ -1683,14 +1531,14 @@ async fn v2_exchange_rejects_regressed_ack_and_requires_recovery() {
         device,
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     controller.negotiate_capabilities().await.unwrap();
     controller
-        .record_telemetry(RobotTelemetry::nominal())
+        .record_guarded_telemetry(nominal_guarded_telemetry("session-1"))
         .await
         .unwrap();
     controller.acquire_lease("trace-a").await.unwrap();
@@ -1727,16 +1575,23 @@ async fn v2_ack_loss_requires_recovery_and_preserves_stop_watchdog() {
         device,
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     controller.negotiate_capabilities().await.unwrap();
-    controller
-        .record_telemetry(RobotTelemetry::nominal())
-        .await
-        .unwrap();
+    // Match the requested velocity so the conservative governor passes and the
+    // exchange itself reaches the device; the absent ACK then must latch recovery.
+    let guarded = RobotGuardedTelemetry {
+        telemetry: RobotTelemetry::nominal(),
+        actual_linear_mm_s: 1,
+        actual_angular_mdeg_s: 0,
+        device_timestamp_ms: 1,
+        clearance_mm: 200,
+        device_session_id: "session-1".to_string(),
+    };
+    controller.record_guarded_telemetry(guarded).await.unwrap();
     controller.acquire_lease("trace-a").await.unwrap();
     let envelope = RobotCommandEnvelope::new(
         "cmd-timeout",
@@ -1755,11 +1610,12 @@ async fn v2_ack_loss_requires_recovery_and_preserves_stop_watchdog() {
         RobotOperatingState::RecoveryRequired
     );
     tokio::time::sleep(Duration::from_millis(5)).await;
+    // Under Guarded the V1 watchdog raw write is unreachable; the pending-stop
+    // latch concept is replaced by the SafeState ACK / recovery contract.
     assert!(matches!(
         controller.enforce_watchdog().await,
         Err(RobotError::GuardedRequiresV2)
     ));
-    assert!(controller.status().await.stop_pending);
 }
 
 #[tokio::test]
@@ -1776,9 +1632,9 @@ async fn v2_stop_ack_loss_requires_recovery_and_preserves_pending_stop() {
         device.clone(),
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     controller.negotiate_capabilities().await.unwrap();
@@ -1811,18 +1667,26 @@ async fn v2_stop_ack_loss_requires_recovery_and_preserves_pending_stop() {
 #[tokio::test]
 async fn protocol_poll_defers_ack_instead_of_consuming_it() {
     let telemetry = RobotTelemetry::nominal();
+    let guarded = RobotGuardedTelemetry {
+        telemetry: telemetry.clone(),
+        actual_linear_mm_s: 0,
+        actual_angular_mdeg_s: 0,
+        device_timestamp_ms: 1,
+        clearance_mm: 200,
+        device_session_id: "session-1".to_string(),
+    };
     let device = Arc::new(ProtocolDevice::new(vec![
         ack_message("stale-command", 7, RobotAckStage::Applied),
-        DeviceMessage::rx(serde_json::to_vec(&telemetry).unwrap()),
+        DeviceMessage::rx(serde_json::to_vec(&guarded).unwrap()),
     ]));
     let limits = RobotLimits::default();
     let controller = RobotController::with_options(
         device.clone(),
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
 
@@ -1842,9 +1706,9 @@ async fn v2_protocol_selection_rejects_raw_v1_dispatch() {
         device.clone(),
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
 
@@ -1865,9 +1729,9 @@ async fn v2_context_requires_handshake_but_not_an_active_lease() {
         no_handshake,
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     assert!(matches!(
@@ -1880,9 +1744,9 @@ async fn v2_context_requires_handshake_but_not_an_active_lease() {
         device,
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     controller.negotiate_capabilities().await.unwrap();
@@ -1902,9 +1766,9 @@ async fn v2_context_sequence_allocation_is_strict_under_concurrency() {
         device,
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     ));
     controller.negotiate_capabilities().await.unwrap();
@@ -1940,9 +1804,9 @@ async fn v2_context_allows_no_lease_stop_with_safestate_ack() {
         device.clone(),
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     controller.negotiate_capabilities().await.unwrap();
@@ -1972,9 +1836,9 @@ async fn v2_envelope_rejects_epoch_mismatch_before_sending_stop() {
         device.clone(),
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     controller.negotiate_capabilities().await.unwrap();
@@ -2005,9 +1869,9 @@ async fn v2_envelope_still_rejects_zero_epoch_motion() {
         device.clone(),
         limits.clone(),
         RobotControllerOptions {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
+            safety_envelope: guarded_envelope(&limits),
         },
     );
     controller.negotiate_capabilities().await.unwrap();

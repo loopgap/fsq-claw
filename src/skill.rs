@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use claw_api::{ChatRequest, ClawError, Provider, Response, SkillInvocation, StreamChunk};
-#[cfg(not(all(unix, feature = "device-bridge")))]
+#[cfg(not(all(unix, feature = "headless")))]
 use claw_runtime::RuntimeServices;
 use claw_runtime::{RuntimeController, RuntimeFacade};
 
@@ -94,12 +94,7 @@ pub(crate) async fn run(action: SkillAction) -> anyhow::Result<()> {
         args,
         thread_id,
         request_id,
-        #[cfg(all(unix, feature = "device-bridge"))]
-        microduck_socket,
-        #[cfg(all(unix, feature = "device-bridge"))]
-        microduck_agent_socket,
-        #[cfg(all(unix, feature = "device-bridge"))]
-        allow_motion,
+        ..
     } = action;
     if args.len() > 256 * 1024 {
         anyhow::bail!("skill arguments exceed 256 KiB");
@@ -111,7 +106,7 @@ pub(crate) async fn run(action: SkillAction) -> anyhow::Result<()> {
     claw_api::skill::validate_invocations(std::slice::from_ref(&invocation))?;
     let config = crate::commands::load_config()?;
     let profile = crate::commands::runtime_profile();
-    #[cfg(all(unix, feature = "device-bridge"))]
+    #[cfg(all(unix, feature = "headless"))]
     let services = crate::host::extension::assemble(
         &config,
         profile,
@@ -120,7 +115,7 @@ pub(crate) async fn run(action: SkillAction) -> anyhow::Result<()> {
         allow_motion,
     )
     .await?;
-    #[cfg(not(all(unix, feature = "device-bridge")))]
+    #[cfg(not(all(unix, feature = "headless")))]
     let services = RuntimeServices::start(&config, profile).await?;
     let services = Arc::new(services);
     let provider: Arc<dyn Provider> = Arc::new(NoModelProvider);

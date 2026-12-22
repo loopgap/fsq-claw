@@ -234,15 +234,15 @@ impl RunLifecycleState {
 
 /// Assurance mode for robot actions.
 ///
-/// `Legacy` preserves the existing transport and action behaviour.  `Guarded`
-/// is opt-in and may only be activated after the device has proved the
-/// protocol, acknowledgement, telemetry and stop capabilities required by the
-/// deterministic runtime guard.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// Only `Guarded` is retained: it requires the device to prove the protocol,
+/// acknowledgement, telemetry and stop capabilities required by the
+/// deterministic runtime guard.  A configuration explicitly selecting the
+/// removed legacy mode is rejected at deserialization (fail-closed); it is
+/// never silently mapped to `Guarded`.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RobotAssuranceMode {
     #[default]
-    Legacy,
     Guarded,
 }
 
@@ -251,6 +251,24 @@ impl RobotAssuranceMode {
     #[must_use]
     pub const fn requires_guarded_capabilities(self) -> bool {
         matches!(self, Self::Guarded)
+    }
+}
+
+impl<'de> Deserialize<'de> for RobotAssuranceMode {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "guarded" => Ok(Self::Guarded),
+            "legacy" => Err(serde::de::Error::custom(
+                "robot.assurance_mode: legacy assurance mode is no longer supported; only guarded is accepted",
+            )),
+            other => Err(serde::de::Error::custom(format!(
+                "robot.assurance_mode: unknown variant `{other}`, expected `guarded`"
+            ))),
+        }
     }
 }
 
@@ -1017,8 +1035,8 @@ mod tests {
     }
 
     #[test]
-    fn robot_contract_defaults_to_legacy_auto_without_guarded_capabilities() {
-        assert_eq!(RobotAssuranceMode::default(), RobotAssuranceMode::Legacy);
+    fn robot_contract_defaults_to_guarded_assurance() {
+        assert_eq!(RobotAssuranceMode::default(), RobotAssuranceMode::Guarded);
         assert_eq!(RobotProtocolMode::default(), RobotProtocolMode::Auto);
         let capabilities = RobotCapabilities::legacy();
         assert_eq!(capabilities.protocol_version, 1);
@@ -1026,6 +1044,16 @@ mod tests {
         assert!(capabilities.supports_protocol(RobotProtocolMode::Auto));
         assert!(capabilities.supports_protocol(RobotProtocolMode::V1));
         assert!(!capabilities.supports_protocol(RobotProtocolMode::V2));
+    }
+
+    #[test]
+    fn legacy_assurance_mode_is_rejected_with_structured_field_path() {
+        let error = serde_json::from_str::<RobotAssuranceMode>("\"legacy\"").unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("robot.assurance_mode"), "{message}");
+        assert!(message.contains("legacy"), "{message}");
+        let unknown = serde_json::from_str::<RobotAssuranceMode>("\"v1\"").unwrap_err();
+        assert!(unknown.to_string().contains("robot.assurance_mode"));
     }
 
     #[test]

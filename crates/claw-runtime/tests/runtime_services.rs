@@ -17,6 +17,11 @@ use claw_api::{RobotAssuranceMode, RobotProtocolMode};
 use claw_config::Config;
 #[cfg(feature = "robot")]
 use claw_config::{RobotConfig, RobotTransportConfig};
+#[cfg(feature = "robot")]
+use claw_device_bridge::{
+    RobotAck, RobotAckStage, RobotCommand, RobotCommandEnvelope, RobotDeviceCapabilities,
+    RobotTelemetryCapabilities,
+};
 use claw_runtime::{
     Agent, AgentConfig, AgentToolProfile, CheckpointStore, GraphCommand, GraphOutcome,
     RequestIdentity, RequestStart, RuntimeController, RuntimeFacade, RuntimeProfile,
@@ -25,6 +30,10 @@ use claw_runtime::{
 use futures::future::join_all;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
+#[cfg(feature = "robot")]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "robot")]
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 struct RecordingProvider(Arc<Mutex<Vec<String>>>);
@@ -2782,15 +2791,15 @@ async fn non_hardware_startup_failure_happens_before_robot_connection() {
         lease_duration_ms: 5_000,
         telemetry_timeout_ms: 10_000,
         command_timeout_ms: 1_000,
-        assurance_mode: RobotAssuranceMode::Legacy,
+        assurance_mode: RobotAssuranceMode::Guarded,
         protocol_mode: RobotProtocolMode::Auto,
-        max_acceleration_mm_s2: None,
-        max_deceleration_mm_s2: None,
-        max_jerk_mm_s3: None,
-        min_clearance_mm: None,
-        safety_margin_mm: None,
-        max_telemetry_age_ms: None,
-        max_device_timestamp_age_ms: None,
+        max_acceleration_mm_s2: Some(500),
+        max_deceleration_mm_s2: Some(700),
+        max_jerk_mm_s3: Some(1_200),
+        min_clearance_mm: Some(600),
+        safety_margin_mm: Some(100),
+        max_telemetry_age_ms: Some(200),
+        max_device_timestamp_age_ms: Some(200),
     });
 
     let error = match RuntimeServices::start(&config, RuntimeProfile::PcAgent).await {
@@ -2839,15 +2848,15 @@ async fn invalid_robot_config_fails_before_creating_runtime_state() {
         lease_duration_ms: 5_000,
         telemetry_timeout_ms: 1_000,
         command_timeout_ms: 1_000,
-        assurance_mode: RobotAssuranceMode::Legacy,
+        assurance_mode: RobotAssuranceMode::Guarded,
         protocol_mode: RobotProtocolMode::Auto,
-        max_acceleration_mm_s2: None,
-        max_deceleration_mm_s2: None,
-        max_jerk_mm_s3: None,
-        min_clearance_mm: None,
-        safety_margin_mm: None,
-        max_telemetry_age_ms: None,
-        max_device_timestamp_age_ms: None,
+        max_acceleration_mm_s2: Some(500),
+        max_deceleration_mm_s2: Some(700),
+        max_jerk_mm_s3: Some(1_200),
+        min_clearance_mm: Some(600),
+        safety_margin_mm: Some(100),
+        max_telemetry_age_ms: Some(200),
+        max_device_timestamp_age_ms: Some(200),
     });
 
     let error = match RuntimeServices::start(&config, RuntimeProfile::PcAgent).await {
@@ -2889,15 +2898,15 @@ async fn robot_connection_failure_releases_all_open_database_handles() {
         lease_duration_ms: 5_000,
         telemetry_timeout_ms: 1_000,
         command_timeout_ms: 1_000,
-        assurance_mode: RobotAssuranceMode::Legacy,
+        assurance_mode: RobotAssuranceMode::Guarded,
         protocol_mode: RobotProtocolMode::Auto,
-        max_acceleration_mm_s2: None,
-        max_deceleration_mm_s2: None,
-        max_jerk_mm_s3: None,
-        min_clearance_mm: None,
-        safety_margin_mm: None,
-        max_telemetry_age_ms: None,
-        max_device_timestamp_age_ms: None,
+        max_acceleration_mm_s2: Some(500),
+        max_deceleration_mm_s2: Some(700),
+        max_jerk_mm_s3: Some(1_200),
+        min_clearance_mm: Some(600),
+        safety_margin_mm: Some(100),
+        max_telemetry_age_ms: Some(200),
+        max_device_timestamp_age_ms: Some(200),
     });
 
     let error = match RuntimeServices::start(&config, RuntimeProfile::PcAgent).await {
@@ -3865,4 +3874,351 @@ async fn restart_required_limits_take_effect_after_runtime_reassembly() {
         .shutdown()
         .await
         .expect("reassembled runtime should shut down cleanly");
+}
+
+#[cfg(feature = "robot")]
+fn guarded_robot_config(addr: std::net::SocketAddr) -> RobotConfig {
+    RobotConfig {
+        transport: RobotTransportConfig::Tcp { addr },
+        owner: "runtime-test".to_string(),
+        robot_id: Some("host-robot-1".to_string()),
+        max_linear_mm_s: 1_000,
+        max_angular_mdeg_s: 180_000,
+        max_motion_duration_ms: 10_000,
+        lease_duration_ms: 5_000,
+        telemetry_timeout_ms: 1_000,
+        command_timeout_ms: 1_000,
+        assurance_mode: RobotAssuranceMode::Guarded,
+        protocol_mode: RobotProtocolMode::Auto,
+        max_acceleration_mm_s2: Some(500),
+        max_deceleration_mm_s2: Some(700),
+        max_jerk_mm_s3: Some(1_200),
+        min_clearance_mm: Some(600),
+        safety_margin_mm: Some(100),
+        max_telemetry_age_ms: Some(200),
+        max_device_timestamp_age_ms: Some(200),
+    }
+}
+
+/// Test-only V2 fake robot: answers the capability handshake with the full
+/// Guarded capability set, then ACKs protective-stop envelopes with SafeState.
+/// The command log is shared so tests can observe the stop without coupling to
+/// the device-disconnect lifecycle. Mirrors the bridge-level double; no
+/// production API or dependency change.
+#[cfg(feature = "robot")]
+async fn spawn_guarded_fake_robot() -> (
+    std::net::SocketAddr,
+    Arc<Mutex<Vec<RobotCommand>>>,
+    tokio::task::JoinHandle<Vec<RobotCommand>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let commands_task = Arc::clone(&commands);
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut req_len = [0_u8; 4];
+        stream.read_exact(&mut req_len).await.unwrap();
+        let mut req = vec![0_u8; u32::from_be_bytes(req_len) as usize];
+        stream.read_exact(&mut req).await.unwrap();
+        let caps = RobotDeviceCapabilities {
+            protocol_version: 2,
+            device_id: "robot-1".to_string(),
+            firmware_version: Some("test-fw".to_string()),
+            session_id: "session-1".to_string(),
+            supports_ack: true,
+            supports_deduplication: true,
+            supports_sequence_rejection: true,
+            supports_deadline: true,
+            supports_protective_stop_ack: true,
+            telemetry: RobotTelemetryCapabilities {
+                actual_velocity: true,
+                device_timestamp: true,
+                clearance: true,
+            },
+        };
+        let cap_bytes = serde_json::to_vec(&caps).unwrap();
+        stream
+            .write_all(&(cap_bytes.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&cap_bytes).await.unwrap();
+
+        let mut collected = Vec::new();
+        loop {
+            let mut len = [0_u8; 4];
+            if stream.read_exact(&mut len).await.is_err() {
+                break;
+            }
+            let mut payload = vec![0_u8; u32::from_be_bytes(len) as usize];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope: RobotCommandEnvelope = match serde_json::from_slice(&payload) {
+                Ok(envelope) => envelope,
+                Err(_) => continue,
+            };
+            let stage = match &envelope.payload {
+                RobotCommand::Motion { .. } => RobotAckStage::Applied,
+                _ => RobotAckStage::SafeState,
+            };
+            let ack = RobotAck {
+                protocol_version: 2,
+                command_id: envelope.command_id,
+                device_session_id: envelope.device_session_id,
+                sequence: envelope.sequence,
+                stage,
+                error_code: None,
+            };
+            let ack_bytes = serde_json::to_vec(&ack).unwrap();
+            stream
+                .write_all(&(ack_bytes.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&ack_bytes).await.unwrap();
+            collected.push(envelope.payload.clone());
+            commands_task.lock().unwrap().push(envelope.payload);
+        }
+        collected
+    });
+    (addr, commands, handle)
+}
+
+#[cfg(feature = "robot")]
+#[tokio::test]
+async fn services_robot_tool_is_registered_with_host_identity() {
+    let root = std::env::temp_dir().join(format!("claw-svc-robot-{}", uuid::Uuid::new_v4()));
+    let (addr, _commands, server) = spawn_guarded_fake_robot().await;
+    let mut config = Config::default();
+    config.workspace.logs_dir = root.join("logs");
+    config.workspace.memory_dir = root.join("runtime");
+    config.memory.path = root.join("long-term.sqlite3");
+    config.robot = Some(guarded_robot_config(addr));
+
+    let services = Arc::new(
+        RuntimeServices::start(&config, RuntimeProfile::PcAgent)
+            .await
+            .expect("shared runtime should start"),
+    );
+    let tools = services.agent_tools();
+    assert_eq!(tools[0].name(), "robot_control");
+    assert_eq!(tools[0].physical_resource(), Some("host-robot-1"));
+
+    drop(services);
+    drop(server);
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(feature = "robot")]
+#[tokio::test]
+async fn services_guard_robot_stop_rejects_empty_trusted_context() {
+    let root = std::env::temp_dir().join(format!("claw-svc-id-{}", uuid::Uuid::new_v4()));
+    let (addr, _commands, server) = spawn_guarded_fake_robot().await;
+    let mut config = Config::default();
+    config.workspace.logs_dir = root.join("logs");
+    config.workspace.memory_dir = root.join("runtime");
+    config.memory.path = root.join("long-term.sqlite3");
+    config.robot = Some(guarded_robot_config(addr));
+
+    let services = Arc::new(
+        RuntimeServices::start(&config, RuntimeProfile::PcAgent)
+            .await
+            .expect("shared runtime should start"),
+    );
+
+    // A Guarded/V2 protective stop cannot proceed without a trusted runtime snapshot
+    // fingerprint; the empty context must fail closed before any stop command is
+    // dispatched.
+    let result = services.shutdown_with_snapshot("").await;
+    assert!(
+        result.is_err(),
+        "guarded/V2 stop must fail closed without a trusted snapshot fingerprint"
+    );
+
+    drop(services);
+    drop(server);
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(feature = "robot")]
+#[tokio::test]
+async fn services_guard_robot_disconnect_sends_protective_stop_conservatively() {
+    let root = std::env::temp_dir().join(format!("claw-svc-stop-{}", uuid::Uuid::new_v4()));
+    let (addr, commands, server) = spawn_guarded_fake_robot().await;
+    let mut config = Config::default();
+    config.workspace.logs_dir = root.join("logs");
+    config.workspace.memory_dir = root.join("runtime");
+    config.memory.path = root.join("long-term.sqlite3");
+    config.robot = Some(guarded_robot_config(addr));
+
+    let services = Arc::new(
+        RuntimeServices::start(&config, RuntimeProfile::PcAgent)
+            .await
+            .expect("shared runtime should start"),
+    );
+    let advertised = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn Provider> = Arc::new(RecordingProvider(Arc::clone(&advertised)));
+    let factory_provider = Arc::clone(&provider);
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
+    let facade = RuntimeFacade::new(controller, Arc::clone(&services));
+    facade.initialize().await.expect("facade should initialize");
+    let fingerprint = facade.current_snapshot().fingerprint.clone();
+
+    // Disconnect: the protective stop is dispatched through the durable graph path. The
+    // remote backend's completion is not host-verified, so the kernel records the action
+    // Uncertain and the dispatcher maps it to a recovery-required shutdown. The chain must
+    // not auto-resend; the audit record must carry the safety action identity.
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        services.shutdown_with_snapshot(&fingerprint),
+    )
+    .await
+    .expect("protective stop dispatch must not hang");
+    let err = result.expect_err(
+        "conservative stop must surface a recovery-required shutdown, not a proven success",
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("protective stop requires recovery"),
+        "unexpected shutdown error: {message}"
+    );
+
+    let stop_count = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let count = commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|command| matches!(command, RobotCommand::Stop))
+                .count();
+            if count > 0 {
+                return count;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("protective stop Stop frame must reach the fake robot");
+
+    // A subsequent watcher tick must not resend an Uncertain, non-idempotent stop.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let resend_count = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|command| matches!(command, RobotCommand::Stop))
+        .count();
+    assert_eq!(
+        stop_count, 1,
+        "protective stop must be sent exactly once; no automatic resend: {commands:?}"
+    );
+    assert_eq!(
+        resend_count, 1,
+        "protective stop must not be resent after the Uncertain outcome: {commands:?}"
+    );
+
+    let audit = std::fs::read_to_string(root.join("logs").join("audit.jsonl")).unwrap();
+    assert!(
+        audit.contains("\"tool\":\"robot_control\"") && audit.contains("\"action\":\"execute\""),
+        "audit record must carry the protective-stop robot_control action: {audit}"
+    );
+    // The four-field GraphOwner identity (namespace/thread/request/trace) is persisted in
+    // the durable checkpoint owner store; the tool AuditEntry schema intentionally carries
+    // only the tool/action/input hash, not the dispatcher identity.
+
+    drop(services);
+    drop(facade);
+    drop(server);
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(feature = "robot")]
+#[tokio::test]
+async fn services_guard_robot_stale_telemetry_triggers_protective_stop_conservatively() {
+    let root = std::env::temp_dir().join(format!("claw-svc-stale-{}", uuid::Uuid::new_v4()));
+    let (addr, commands, server) = spawn_guarded_fake_robot().await;
+    let mut config = Config::default();
+    config.workspace.logs_dir = root.join("logs");
+    config.workspace.memory_dir = root.join("runtime");
+    config.memory.path = root.join("long-term.sqlite3");
+    config.robot = Some(guarded_robot_config(addr));
+
+    let services = Arc::new(
+        RuntimeServices::start(&config, RuntimeProfile::PcAgent)
+            .await
+            .expect("shared runtime should start"),
+    );
+    let advertised = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn Provider> = Arc::new(RecordingProvider(Arc::clone(&advertised)));
+    let factory_provider = Arc::clone(&provider);
+    let controller = Arc::new(
+        RuntimeController::new(
+            root.join("config.toml"),
+            config,
+            provider,
+            services.runtime_bindings(),
+            Arc::new(move |_| Ok(Arc::clone(&factory_provider))),
+        )
+        .unwrap(),
+    );
+    let facade = RuntimeFacade::new(controller, Arc::clone(&services));
+    facade.initialize().await.expect("facade should initialize");
+
+    // The fake robot never streams fresh telemetry. The watchdog heartbeat (interval =
+    // telemetry_timeout / 2) must detect the stale link and dispatch the protective stop
+    // through the durable graph path; it must not trigger a second send after the Uncertain
+    // outcome.
+    let stop_count = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let count = commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|command| matches!(command, RobotCommand::Stop))
+                .count();
+            if count > 0 {
+                return count;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("watchdog must detect stale telemetry and send the protective stop");
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let resend_count = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|command| matches!(command, RobotCommand::Stop))
+        .count();
+    assert_eq!(
+        stop_count, 1,
+        "protective stop must be sent once on stale telemetry: {commands:?}"
+    );
+    assert_eq!(
+        resend_count, 1,
+        "protective stop must not be resent after the Uncertain outcome: {commands:?}"
+    );
+
+    let diagnostics = services
+        .robot_diagnostics()
+        .await
+        .expect("robot diagnostics projection should be available");
+    assert!(
+        !diagnostics.telemetry_fresh,
+        "stale telemetry must remain unhealthy: {diagnostics:?}"
+    );
+
+    drop(services);
+    drop(facade);
+    drop(server);
+    std::fs::remove_dir_all(root).ok();
 }

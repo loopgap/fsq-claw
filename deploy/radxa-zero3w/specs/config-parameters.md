@@ -307,7 +307,7 @@ host 在 config.robot.is_some() 时直接失败："headless mode requires an ins
 | robot.lease_duration_ms | u64 | 5000 | 同上 |
 | robot.telemetry_timeout_ms | u64 | 1000 | 同上 |
 | robot.command_timeout_ms | u64 | 1000 | 同上 |
-| robot.assurance_mode | enum legacy/guarded | legacy | 同上；guarded 需设备能力证明（claw-api/src/runtime.rs:241-255） |
+| robot.assurance_mode | enum guarded | guarded | 仅 guarded 被接受；显式 legacy 在加载时 fail-closed 拒绝；guarded 需设备能力证明（claw-api/src/runtime.rs） |
 | robot.protocol_mode | enum | auto | 同上；具体变体见 claw-api/src/runtime.rs:262-269 |
 | robot.max_acceleration_mm_s2 | Option<i32> | None | 仅 guarded 使用 |
 | robot.max_deceleration_mm_s2 | Option<i32> | None | 同上 |

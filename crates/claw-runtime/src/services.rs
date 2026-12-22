@@ -40,7 +40,9 @@ use crate::{
     StateBackupManager,
 };
 #[cfg(feature = "robot")]
-use crate::{GraphCommand, GraphOutcome, RobotBrain, RobotRuntime};
+use crate::{
+    GraphCommand, GraphOutcome, GraphOwner, PROTECTIVE_STOP_THREAD_ID, RobotBrain, RobotRuntime,
+};
 
 #[cfg(feature = "robot")]
 const ROBOT_TOOL_NAME: &str = "robot_control";
@@ -1286,20 +1288,33 @@ impl RuntimeServices {
                 "protective stop identity allocation failed".to_string(),
             ));
         };
+        // The protective stop is a runtime-originated durable request.  Attach
+        // the dispatcher's trusted identity as the graph owner so the durable
+        // checkpoint can persist and verify the safety action; a missing owner
+        // is still rejected fail-closed by the checkpoint store.
+        let owner = GraphOwner {
+            namespace: namespace.clone(),
+            thread_id: PROTECTIVE_STOP_THREAD_ID.to_string(),
+            request_id: identity.run_id.clone(),
+            trace_id: identity.action_id.clone(),
+        };
         let outcome = graph_runner
-            .command(GraphCommand::StartWithSnapshot {
-                run_id: identity.run_id.clone(),
-                thread_id: "runtime-guarded-safety".to_string(),
-                goal: "runtime guarded protective stop".to_string(),
-                action: Action::new(
-                    identity.action_id.clone(),
-                    ActionKind::Custom(ROBOT_TOOL_NAME.to_string()),
-                    ROBOT_TOOL_NAME,
-                    serde_json::json!({"action": "stop"}),
-                )
-                .with_summary("runtime guarded protective stop"),
-                snapshot_fingerprint: identity.snapshot_fingerprint.clone(),
-            })
+            .command_with_owner(
+                GraphCommand::StartWithSnapshot {
+                    run_id: identity.run_id.clone(),
+                    thread_id: PROTECTIVE_STOP_THREAD_ID.to_string(),
+                    goal: "runtime guarded protective stop".to_string(),
+                    action: Action::new(
+                        identity.action_id.clone(),
+                        ActionKind::Custom(ROBOT_TOOL_NAME.to_string()),
+                        ROBOT_TOOL_NAME,
+                        serde_json::json!({"action": "stop"}),
+                    )
+                    .with_summary("runtime guarded protective stop"),
+                    snapshot_fingerprint: identity.snapshot_fingerprint.clone(),
+                },
+                Some(owner),
+            )
             .await;
         let output = match outcome {
             GraphOutcome::Completed(result) => result.output,

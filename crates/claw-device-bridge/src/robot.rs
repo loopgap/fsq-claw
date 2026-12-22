@@ -1,7 +1,7 @@
 //! Safe, transport-neutral robot control primitives.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use claw_api::ToolLocalWorkLifetime;
@@ -229,7 +229,7 @@ pub struct RobotControllerOptions {
 impl Default for RobotControllerOptions {
     fn default() -> Self {
         Self {
-            assurance_mode: RobotAssuranceMode::Legacy,
+            assurance_mode: RobotAssuranceMode::Guarded,
             protocol_mode: RobotProtocolMode::Auto,
             safety_envelope: SafetyEnvelope::default(),
         }
@@ -689,6 +689,9 @@ pub struct RobotController {
     options: RobotControllerOptions,
     local_work_lifetime: ToolLocalWorkLifetime,
     safe_stop_ack_proves_completion: bool,
+    /// Protocol actually negotiated by the capability handshake, once known.
+    /// `None` before the handshake; callers fall back to the requested mode.
+    negotiated_protocol: StdMutex<Option<RobotProtocolMode>>,
     state: Mutex<RobotState>,
     write_lock: Mutex<()>,
     /// Serializes all protocol reads so telemetry cannot consume a V2 ACK.
@@ -726,6 +729,7 @@ impl RobotController {
             options,
             local_work_lifetime: ToolLocalWorkLifetime::Unknown,
             safe_stop_ack_proves_completion: false,
+            negotiated_protocol: StdMutex::new(None),
             state: Mutex::new(RobotState::default()),
             write_lock: Mutex::new(()),
             protocol_io_lock: Mutex::new(()),
@@ -788,9 +792,15 @@ impl RobotController {
         self.options.assurance_mode
     }
 
+    /// Effective protocol after the capability handshake; before the handshake
+    /// this falls back to the requested configured mode.
     #[must_use]
     pub fn protocol_mode(&self) -> RobotProtocolMode {
-        self.options.protocol_mode
+        self.negotiated_protocol
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .unwrap_or(self.options.protocol_mode)
     }
 
     async fn exchange_v2(
@@ -1127,6 +1137,16 @@ impl RobotController {
             state.last_ack_stage = None;
         }
         state.capabilities = Some(capabilities.clone());
+        let negotiated = if capabilities.protocol_version >= 2 {
+            RobotProtocolMode::V2
+        } else {
+            RobotProtocolMode::V1
+        };
+        let mut negotiated_guard = match self.negotiated_protocol.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *negotiated_guard = Some(negotiated);
         for telemetry in telemetry_frames {
             self.record_v2_telemetry_state(&mut state, telemetry)?;
         }
@@ -1147,7 +1167,7 @@ impl RobotController {
             .is_some_and(|at| at.elapsed() <= self.limits.telemetry_timeout);
         RobotControllerDiagnostics {
             assurance_mode: self.options.assurance_mode,
-            protocol_mode: self.options.protocol_mode,
+            protocol_mode: self.protocol_mode(),
             operating_state: self.operating_state(&state, connected, telemetry_fresh),
             capabilities_ready: state
                 .capabilities
@@ -1181,9 +1201,9 @@ impl RobotController {
         if self.options.assurance_mode == RobotAssuranceMode::Guarded
             || self.options.protocol_mode == RobotProtocolMode::V2
         {
-            // A V2-selected device must never receive a legacy V1 command,
-            // even when assurance remains Legacy. Callers must use the ACKed
-            // envelope path so the selected wire protocol is unambiguous.
+            // A V2-selected device must never receive a legacy V1 command.
+            // Callers must use the ACKed envelope path so the selected wire
+            // protocol is unambiguous.
             return Err(RobotError::GuardedRequiresV2);
         }
         if let RobotCommand::Motion {
@@ -1705,7 +1725,7 @@ impl RobotController {
                 && state.lease_until.is_some_and(|expires| expires > now),
             telemetry: state.telemetry.clone(),
             assurance_mode: self.options.assurance_mode,
-            protocol_mode: self.options.protocol_mode,
+            protocol_mode: self.protocol_mode(),
             operating_state: self.operating_state(
                 &state,
                 self.device.is_connected(),
@@ -1732,6 +1752,13 @@ impl RobotController {
         state.next_command_sequence = 0;
         state.recent_command_ids.clear();
         state.last_ack_stage = None;
+        {
+            let mut negotiated_guard = match self.negotiated_protocol.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *negotiated_guard = None;
+        }
         self.pending_protocol_frames.lock().await.clear();
         Ok(())
     }
