@@ -39,6 +39,11 @@ class WorkflowTests(unittest.TestCase):
             'mainline-test-evidence.py', 'quality-test-evidence.py', 'verification-cache-artifacts.py')
         for name in sources:
             (self.root / 'scripts' / name).write_text('# fixture\n', encoding='utf-8')
+        # Minimal valid gate catalog: one declared gate binds the fixture gated source.
+        (self.root / 'scripts' / 'quality-gates.json').write_text(json.dumps(
+            {"steps": [{"name": "test-execution-contract", "stage": "workspace", "category": "Software",
+                        "required": True, "inputs": ["scripts/quality-test-evidence.py"]}]}),
+            encoding='utf-8')
         tests_dir = self.root / 'tests'
         tests_dir.mkdir()
         for name in ('test_mainline_required_progress.py',
@@ -72,8 +77,13 @@ class WorkflowTests(unittest.TestCase):
             path.write_bytes(workflow.encoded({}))
             return dict(path=workflow.relative(self.root, path), sha256=workflow.file_hash(path))
         execution_environment = dict(plan=reference('plan'), retirement=reference('retirement'))
+        fixture_triple = workflow._current_bound_triple(self.root)
         self.baseline.write_bytes(workflow.encoded(dict(
             kind='mainline-baseline', head='test-head',
+            gatedFingerprint=fixture_triple['gatedFingerprint'],
+            cargoLockSha256=fixture_triple['lockfileHash'],
+            imageToolchainPin=fixture_triple['imageToolchainPin'],
+            gatedInputs=fixture_triple['gatedInputs'],
             sourceSnapshot=dict(path=workflow.relative(self.root, snapshot), sha256=workflow.file_hash(snapshot)),
             seed=dict(path=workflow.relative(self.root, seed), sha256=workflow.file_hash(seed)),
             history=dict(path=workflow.relative(self.root, history), sha256=workflow.file_hash(history)),
@@ -242,8 +252,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(self.publish()['changed'])
         (self.root / 'scripts/quality-test-evidence.py').write_text('# updated parser source\n', encoding='utf-8')
         self.assertTrue(workflow.status(self.root, self.board_path)['needsSync'])
-        self.assertTrue(self.publish()['changed'])
-        self.assertFalse(workflow.status(self.root, self.board_path)['needsSync'])
+        # Gated-source drift invalidates bound evidence: sync must refuse until a full gate re-registers.
+        with self.assertRaisesRegex(ValueError, 'gated inputs|lockfile hash|toolchain pin'):
+            self.publish()
+        self.assertTrue(workflow.status(self.root, self.board_path)['needsSync'])
         (self.evidence / 'new-terminal-result.json').write_text('{}', encoding='utf-8')
         self.assertTrue(workflow.status(self.root, self.board_path)['needsSync'])
 
@@ -273,7 +285,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(current['unverifiedRows'], ['runtime-all-contracts'])
         self.assertEqual(current['unverifiedCount'], 1)
 
-    def test_head_mismatch_reports_history_without_changing_published_evidence(self):
+    def test_head_advance_with_unchanged_gated_triple_carries_forward(self):
         self.publish()
         before = {path: path.read_bytes() for path in (self.board_path, self.view, self.current)}
         original = workflow.status(self.root, self.board_path)
@@ -281,26 +293,28 @@ class WorkflowTests(unittest.TestCase):
         historical = workflow.status(self.root, self.board_path)
         self.assertEqual(('new-head', 'test-head'), (historical['currentHead'], historical['baselineHead']))
         self.assertFalse(historical['headMatches'])
-        self.assertFalse(historical['canSync'])
-        self.assertFalse(historical['needsSync'])
+        self.assertTrue(historical['canSync'])
         self.assertTrue(historical['sourceMatches'])
         self.assertFalse(historical['registrationRequired'])
-        self.assertIn('Historical batch HEAD', historical['syncBlockedReason'])
+        self.assertIsNotNone(historical['carryForward'])
+        self.assertEqual(historical['carryForward']['baselineHead'], 'test-head')
+        self.assertFalse(historical['needsSync'])
         self.assertEqual('UNVERIFIED', historical['certification'])
         self.assertEqual(original['required'], historical['required'])
         self.assertEqual(before, {path: path.read_bytes() for path in before})
 
-    def test_head_mismatch_rejects_before_collector_runner_or_attempt_files(self):
-        self.current_head.return_value = 'new-head'
+    def test_gated_triple_mismatch_rejects_before_collector_runner_or_attempt_files(self):
+        # A gated source changes; the bound fingerprint/lock/pin no longer match, so sync refuses.
+        (self.root / 'scripts/quality-test-evidence.py').write_text('# later source\n', encoding='utf-8')
         collector = mock.Mock()
         before = {path: path.read_bytes() for path in (self.board_path, self.current)}
-        with self.assertRaisesRegex(ValueError, 'register inputs for the current HEAD'):
+        with self.assertRaisesRegex(ValueError, 'gated inputs|lockfile hash|toolchain pin'):
             self.publish(collector)
         collector.assert_not_called()
         with mock.patch.object(workflow, 'ROOT', self.root), \
              mock.patch.object(workflow.subprocess, 'Popen') as runner, \
              mock.patch.object(workflow, 'sync') as sync:
-            with self.assertRaisesRegex(ValueError, 'Historical batch HEAD'):
+            with self.assertRaisesRegex(ValueError, 'gated inputs|lockfile hash|toolchain pin'):
                 workflow.main(['run', 'new-attempt', '--board', str(self.board_path)])
         runner.assert_not_called()
         sync.assert_not_called()
@@ -308,7 +322,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([], list((self.root / '.tmp/mainline-workflow').glob('stage-*')))
         self.assertEqual([], list(self.evidence.glob('new-attempt*')))
 
-    def test_head_mismatch_allows_only_preexisting_publication_recovery(self):
+    def test_gated_mismatch_allows_only_preexisting_publication_recovery(self):
         recover = workflow.recover
         calls = 0
         def interrupt(root, work):
@@ -322,9 +336,9 @@ class WorkflowTests(unittest.TestCase):
                 self.publish()
         work = self.root / '.tmp/mainline-workflow'
         self.assertTrue((work / 'pending.json').exists())
-        self.current_head.return_value = 'new-head'
+        (self.root / 'scripts/quality-test-evidence.py').write_text('# later source\n', encoding='utf-8')
         collector = mock.Mock()
-        with self.assertRaisesRegex(ValueError, 'Historical batch HEAD'):
+        with self.assertRaisesRegex(ValueError, 'gated inputs|lockfile hash|toolchain pin'):
             self.publish(collector)
         collector.assert_not_called()
         self.assertFalse((work / 'pending.json').exists())
@@ -332,7 +346,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual('test-head', workflow.read(self.board_path)['head'])
         historical = workflow.status(self.root, self.board_path)
         self.assertFalse(historical['canSync'])
-        self.assertFalse(historical['needsSync'])
+        self.assertTrue(historical['registrationRequired'])
+        # Gated drift leaves the board's head and historical receipt untouched; pending work was cleaned.
+        self.assertEqual('test-head', workflow.read(self.board_path)['head'])
 
     def registration_fixture(self):
         runner_spec = importlib.util.spec_from_file_location('registration_runner', ROOT / 'scripts/mainline-run.py')
@@ -364,8 +380,12 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(self.seed, seed_path)
             rows = [dict(name='runtime-all-contracts' if i == 0 else f'gate-{i}', required=i < 79,
                          status='NotRun', execution=None, previousAttempts=[]) for i in range(80)]
+            triple = workflow._current_bound_triple(self.root)
             return dict(kind='mainline-baseline', schemaVersion=1, head=workflow.read(source_path)['head'],
-                rows=rows, sourceSnapshot=dict(path=workflow.relative(self.root, source_path),
+                rows=rows, gatedFingerprint=triple['gatedFingerprint'],
+                cargoLockSha256=triple['lockfileHash'], imageToolchainPin=triple['imageToolchainPin'],
+                gatedInputs=triple['gatedInputs'],
+                sourceSnapshot=dict(path=workflow.relative(self.root, source_path),
                     sha256=workflow.file_hash(source_path)), history=dict(history, head='test-head'),
                 executionEnvironment=environment, seed=dict(path=workflow.relative(self.root, seed_path),
                     sha256=workflow.file_hash(seed_path)), counts=dict(allRows=dict(Pass=0, Fail=0, NotRun=80),
@@ -468,7 +488,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(workflow.status(self.root, self.board_path)['needsSync'])
         before = {path: path.read_bytes() for path in (self.board_path, self.current, self.new_evidence / 'board.md')}
         (self.root / 'scripts/quality-test-evidence.py').write_text('# later change\n', encoding='utf-8')
-        with self.assertRaisesRegex(ValueError, 'snapshot differs'):
+        with self.assertRaisesRegex(ValueError, 'gated inputs|lockfile hash|toolchain pin|snapshot differs'):
             self.publish(self.collect_registered)
         self.assertEqual(before, {path: path.read_bytes() for path in before})
 
@@ -484,7 +504,7 @@ class WorkflowTests(unittest.TestCase):
             self.register()
         self.assertEqual(b'operator change\n', self.board_path.read_bytes())
 
-    def test_status_reports_new_untracked_source_and_requires_registration(self):
+    def test_status_untracked_nongated_source_does_not_require_registration(self):
         self.registration_fixture()
         self.register()
         before = {path: path.read_bytes() for path in (self.board_path, self.current, self.new_evidence / 'board.md')}
@@ -492,12 +512,10 @@ class WorkflowTests(unittest.TestCase):
         path.write_text('value = 1\n', encoding='utf-8')
         state = workflow.status(self.root, self.board_path)
         self.assertTrue(state['headMatches'])
-        self.assertFalse(state['sourceMatches'])
-        self.assertFalse(state['canSync'])
-        self.assertTrue(state['registrationRequired'])
-        self.assertIn('re-register', state['syncBlockedReason'])
-        self.assertEqual(['new-source.py'], state['sourceDrift']['sources']['added'])
-        self.assertIn('status', state['sourceDrift'])
+        self.assertTrue(state['sourceMatches'])
+        self.assertTrue(state['canSync'])
+        self.assertFalse(state['registrationRequired'])
+        self.assertEqual({}, state['sourceDrift'])
         self.assertEqual(before, {path: path.read_bytes() for path in before})
         path.unlink()
         restored = workflow.status(self.root, self.board_path)
@@ -505,7 +523,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(restored['canSync'])
         self.assertFalse(restored['registrationRequired'])
 
-    def test_status_reports_index_only_change_with_identical_sources(self):
+    def test_status_index_only_change_with_identical_gated_inputs_stays_matched(self):
         self.registration_fixture()
         self.register()
         before = self.registration_runner.baseline(self.root)
@@ -513,27 +531,26 @@ class WorkflowTests(unittest.TestCase):
         after = self.registration_runner.baseline(self.root)
         self.assertEqual(before['head'], after['head'])
         self.assertEqual(before['sources'], after['sources'])
-        self.assertNotEqual(before['indexEntriesSha256'], after['indexEntriesSha256'])
         state = workflow.status(self.root, self.board_path)
-        self.assertFalse(state['sourceMatches'])
-        self.assertFalse(state['canSync'])
-        self.assertTrue(state['registrationRequired'])
-        self.assertEqual(dict(registered=before['indexEntriesSha256'], current=after['indexEntriesSha256']),
-                         state['sourceDrift']['indexEntriesSha256'])
-        self.assertNotIn('sources', state['sourceDrift'])
-        self.assertIn('sync cannot update', state['syncBlockedReason'])
+        self.assertTrue(state['sourceMatches'])
+        self.assertTrue(state['canSync'])
+        self.assertFalse(state['registrationRequired'])
+        self.assertEqual({}, state['sourceDrift'])
 
-    def test_status_reports_source_hash_change_and_head_from_one_observation(self):
+    def test_status_reports_gated_input_fingerprint_change_from_one_observation(self):
         self.registration_fixture()
         self.register()
         name = 'scripts/quality-test-evidence.py'
-        before = self.registration_runner.baseline(self.root)
+        board_now = workflow.read(self.board_path)
+        bound = workflow.read(self.root / board_now['activeBatch']['workflow']['config']['baseline'])
         (self.root / name).write_text('# later source\n', encoding='utf-8')
         state = workflow.status(self.root, self.board_path)
         self.assertFalse(state['sourceMatches'])
         self.assertFalse(state['canSync'])
-        self.assertEqual(before['sources'][name], state['sourceDrift']['sources']['changed'][name]['registered'])
-        self.assertEqual(workflow.file_hash(self.root / name), state['sourceDrift']['sources']['changed'][name]['current'])
+        self.assertTrue(state['registrationRequired'])
+        self.assertEqual(bound['gatedFingerprint'], state['sourceDrift']['gatedFingerprint']['registered'])
+        self.assertEqual(state['currentTriple']['gatedFingerprint'],
+                         state['sourceDrift']['gatedFingerprint']['current'])
         self.assertTrue(state['needsSync'])
         subprocess.run(['git', '-C', str(self.root), 'commit', '--allow-empty', '-qm', 'new head'], check=True)
         state = workflow.status(self.root, self.board_path)

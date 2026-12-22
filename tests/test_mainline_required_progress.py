@@ -14,6 +14,22 @@ from unittest.mock import patch
 
 UPDATER = Path(__file__).resolve().parents[1] / 'scripts/mainline-required-progress.py'
 
+GATED_FINGERPRINT = 'f' * 64
+LOCK_HASH = 'cargo-lock'
+TOOLCHAIN_PIN = dict(rust='1.85.1', python='3.15.3', uv='0.13.15', image=None)
+
+
+def baseline_triple(**overrides):
+    triple = dict(gatedFingerprint=GATED_FINGERPRINT, cargoLockSha256=LOCK_HASH,
+                  imageToolchainPin=TOOLCHAIN_PIN, gatedInputs=[])
+    triple.update(overrides)
+    return triple
+
+
+def repository_triple():
+    return dict(gatedFingerprint=GATED_FINGERPRINT, lockfileHash=LOCK_HASH,
+                imageToolchainPin=TOOLCHAIN_PIN, gatedFingerprintStable=True, gatedDirtyPaths=[])
+
 
 class RequiredProgressTests(unittest.TestCase):
     @classmethod
@@ -179,7 +195,7 @@ class RequiredProgressTests(unittest.TestCase):
             python_log = run_log_root / 'python.log'
             cargo_log.write_text('cargo passed\n', encoding='utf-8')
             python_log.write_text('python passed\n', encoding='utf-8')
-            baseline = dict(head='current-head', initialGitStatus=' M user.rs\n', cargoLockSha256='cargo-lock', rows=[
+            baseline = dict(head='current-head', **baseline_triple(), rows=[
                                 dict(name='cargo-gate', stage='workspace', category='Software', required=True,
                                      registeredCommand=['cargo', 'check']),
                                 dict(name='python-gate', stage='workspace', category='Software', required=True,
@@ -205,7 +221,7 @@ class RequiredProgressTests(unittest.TestCase):
                                           finalCommit='current-head', dirty=True, dirtyEntryCount=1,
                                           finalDirty=True, finalDirtyEntryCount=1, stable=True,
                                           commitStable=True, lockfilesStable=True, rootIdentityStable=True,
-                                          gateStatesStable=True,
+                                          gateStatesStable=True, **repository_triple(),
                                           **{name: dict(ExitCode=0) for name in (
                                               'rootProbe', 'commitProbe', 'dirtyProbe', 'finalCommitProbe', 'finalDirtyProbe')}),
                           lockfiles=locks, finalLockfiles=locks,
@@ -285,7 +301,7 @@ class RequiredProgressTests(unittest.TestCase):
             snapshot_path = directory / 'snapshot.json'
             snapshot = dict(head=baseline['head'], status='## test-branch\n', sources={})
             snapshot_path.write_text(json.dumps(snapshot, indent=2), encoding='utf-8')
-            baseline.update(initialGitStatus=snapshot['status'], sourceSnapshot=dict(
+            baseline.update(sourceSnapshot=dict(
                 path=snapshot_path.relative_to(root).as_posix(), sha256=self.helpers['sha'](snapshot_path)))
             content_sha = hashlib.sha256(json.dumps(
                 snapshot, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
@@ -293,7 +309,8 @@ class RequiredProgressTests(unittest.TestCase):
             clean_report['options']['allowCacheOverBudget'] = False
             clean_report['repository'].update(dirty=False, dirtyEntryCount=0, finalDirty=False,
                 finalDirtyEntryCount=0, cleanStateStable=True, sourceSnapshotStable=True,
-                sourceSnapshotContentSha256=content_sha, finalSourceSnapshotContentSha256=content_sha)
+                sourceSnapshotContentSha256=content_sha, finalSourceSnapshotContentSha256=content_sha,
+                **repository_triple())
             for row in clean_report['gates']:
                 if row['postRepository'] is not None:
                     row['postRepository'].update(root='/repo', dirty=False, dirtyEntryCount=0)
@@ -304,7 +321,7 @@ class RequiredProgressTests(unittest.TestCase):
             self.assertEqual(clean_import['rows']['cargo-gate']['status'], 'Pass')
             self.assertEqual(clean_import['rows']['python-gate']['status'], 'Fail')
             for field in ('sourceSnapshotContentSha256', 'finalSourceSnapshotContentSha256',
-                          'sourceSnapshotStable', 'cleanStateStable'):
+                          'sourceSnapshotStable'):
                 changed = copy.deepcopy(clean_report)
                 changed['repository'].pop(field)
                 report_path.write_text(json.dumps(changed), encoding='utf-8')
@@ -317,25 +334,29 @@ class RequiredProgressTests(unittest.TestCase):
 
             snapshot['status'] = ' M user.rs\n'
             snapshot_path.write_text(json.dumps(snapshot), encoding='utf-8')
-            baseline.update(initialGitStatus=snapshot['status'], sourceSnapshot=dict(
+            baseline.update(sourceSnapshot=dict(
                 path=snapshot_path.relative_to(root).as_posix(), sha256=self.helpers['sha'](snapshot_path)))
             content_sha = hashlib.sha256(json.dumps(
                 snapshot, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+            # Gated-source dirty path is a hard refuse: overlay must reject before certifying.
             changed = copy.deepcopy(clean_report)
             changed['repository'].update(dirty=True, dirtyEntryCount=1, finalDirty=True,
-                finalDirtyEntryCount=1, cleanStateStable=False, sourceSnapshotContentSha256=content_sha,
-                finalSourceSnapshotContentSha256=content_sha)
+                finalDirtyEntryCount=1, sourceSnapshotStable=False,
+                sourceSnapshotContentSha256=content_sha,
+                finalSourceSnapshotContentSha256=content_sha,
+                gatedDirtyPaths=['scripts/quality-test-evidence.py'])
             for row in changed['gates']:
                 if row['postRepository'] is not None:
                     row['postRepository'].update(dirty=True, dirtyEntryCount=1)
             report_path.write_text(json.dumps(changed), encoding='utf-8')
             with patch.dict(self.helpers['quality_report_overlay'].__globals__,
-                            {'current_quality_plan': lambda stage, platform: dict(steps=planned_steps)}):
-                rejected = self.helpers['quality_report_overlay'](report_path, baseline, bind)
-            self.assertEqual(rejected['rows']['cargo-gate']['status'], 'Unverified')
-            self.assertEqual(rejected['rows']['python-gate']['status'], 'Fail')
-            changed['repository']['stable'] = False
-            report_path.write_text(json.dumps(changed), encoding='utf-8')
+                            {'current_quality_plan': lambda stage, platform: dict(steps=planned_steps)}), \
+                    self.assertRaisesRegex(AssertionError, 'gated input dirty'):
+                self.helpers['quality_report_overlay'](report_path, baseline, bind)
+            # Repository provenance unstable: gate evidence is downgraded to Unverified, not Pass.
+            unstable = copy.deepcopy(clean_report)
+            unstable['repository'].update(stable=False)
+            report_path.write_text(json.dumps(unstable), encoding='utf-8')
             with patch.dict(self.helpers['quality_report_overlay'].__globals__,
                             {'current_quality_plan': lambda stage, platform: dict(steps=planned_steps)}):
                 rejected = self.helpers['quality_report_overlay'](report_path, baseline, bind)
@@ -357,7 +378,7 @@ class RequiredProgressTests(unittest.TestCase):
             report_path = evidence_root / 'quality-check.json'
             log = run_log_root / 'gate.log'
             log.write_text('ok\n', encoding='utf-8')
-            baseline = dict(head='head', initialGitStatus=' M user.rs\n', cargoLockSha256='cargo', rows=[
+            baseline = dict(head='head', **baseline_triple(cargoLockSha256='cargo'), rows=[
                 dict(name='gate', stage='workspace', category='Software', required=True,
                      registeredCommand=['cargo', 'check'])])
             report = dict(schemaVersion=2, completed=True, stage='workspace', runId=
@@ -395,7 +416,7 @@ class RequiredProgressTests(unittest.TestCase):
         root = self.helpers['ROOT']
         with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
             directory = Path(name)
-            baseline = dict(head='head', initialGitStatus=' M user.rs\n', cargoLockSha256='cargo', rows=[])
+            baseline = dict(head='head', **baseline_triple(cargoLockSha256='cargo'), rows=[])
             report_path = directory / 'quality-check.json'
             report = dict(schemaVersion=2, completed=True, stage='all',
                           runId='20261208-125452548-34b10cee7448488d8b839b8c21ec313c', status='UNVERIFIED',
@@ -452,7 +473,7 @@ class RequiredProgressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=root / '.tmp') as name:
             directory = Path(name)
             report_path = directory / 'quality-check.json'
-            baseline = dict(head='head', initialGitStatus='', cargoLockSha256='cargo', rows=[])
+            baseline = dict(head='head', **baseline_triple(cargoLockSha256='cargo'), rows=[])
             report = dict(schemaVersion=2, completed=True, stage='all',
                           runId='20261208-125452548-34b10cee7448488d8b839b8c21ec313c', status='UNVERIFIED',
                           paths=dict(reportDir='/repo/.sisyphus/evidence',
@@ -1094,6 +1115,10 @@ class RequiredProgressTests(unittest.TestCase):
                                           finalDirty=True, finalDirtyEntryCount=1, stable=True,
                                           commitStable=True, lockfilesStable=True, rootIdentityStable=True,
                                           gateStatesStable=True,
+                                          gatedFingerprint=baseline['gatedFingerprint'],
+                                          lockfileHash=baseline['cargoLockSha256'],
+                                          imageToolchainPin=baseline['imageToolchainPin'],
+                                          gatedDirtyPaths=[],
                                           sourceSnapshotSha256=self.helpers['sha'](source),
                                           **{name: dict(ExitCode=0) for name in (
                                               'rootProbe', 'commitProbe', 'dirtyProbe', 'finalCommitProbe', 'finalDirtyProbe')}),

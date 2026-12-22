@@ -565,7 +565,9 @@ class QualityCheckTests(unittest.TestCase):
         self.assertEqual(set(report), set(fixture['requiredTopLevelKeys']))
         for name, keys in fixture['requiredObjectKeys'].items():
             additions = ({'uvVersionMatches', 'windowsGnuToolchain', 'allowCacheOverBudget'} if name == 'options'
-                         else {'sourceSnapshotContentSha256', 'finalSourceSnapshotContentSha256', 'sourceSnapshotStable'}
+                         else {'sourceSnapshotContentSha256', 'finalSourceSnapshotContentSha256', 'sourceSnapshotStable',
+                               'gatedFingerprint', 'finalGatedFingerprint', 'gatedFingerprintStable', 'gatedInputs',
+                               'gatedDirtyPaths', 'lockfileHash', 'imageToolchainPin'}
                          if name == 'repository' else set())
             self.assertEqual(set(report[name]), set(keys) | additions, name)
         self.assertFalse(report['repository']['sourceSnapshotStable'])

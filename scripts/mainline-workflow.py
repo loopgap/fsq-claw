@@ -20,11 +20,35 @@ import subprocess
 import sys
 import time
 import uuid
+from functools import cache
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BOARD = '.sisyphus/evidence/mainline-20261130-session/space-management-r3/board.json'
 BASELINE_SEED = '.sisyphus/evidence/required-gates-20261207-v2/required-coverage.json'
 OWNER = 'scripts/mainline-workflow.py:v1'
+
+
+@cache
+def _quality_module():
+    """Share the coordinator's gated-input/lock/pin derivation without starting a gate."""
+    return runpy.run_path(str(ROOT / 'scripts/quality-check.py'))
+
+
+def _current_bound_triple(root):
+    """Current gated fingerprint + Cargo.lock hash + image/toolchain pin for the bound comparison."""
+    qc = _quality_module()
+    gated = qc['gated_snapshot'](root)
+    lock_path = Path(root) / 'Cargo.lock'
+    lock_hash = qc['sha'](lock_path) if lock_path.is_file() else None
+    pin = qc['toolchain_pin']({'embodiedPython': qc['LOCAL_PYTHON_VERSION']})
+    return dict(gatedFingerprint=gated['gatedFingerprint'], lockfileHash=lock_hash,
+                imageToolchainPin=pin, gatedInputs=gated['gatedInputs'])
+
+
+def _coverage_triple(coverage):
+    return dict(gatedFingerprint=coverage.get('gatedFingerprint'),
+                lockfileHash=coverage.get('cargoLockSha256'),
+                imageToolchainPin=coverage.get('imageToolchainPin'))
 RUNNER_WATCHDOG_SECONDS = 1800
 RUNNER_INTERRUPT_GRACE_SECONDS = 120
 RUNNER_FINALIZE_SECONDS = 120
@@ -189,18 +213,33 @@ def current_head(root):
 
 
 def head_state(root, board, config, require_match=False, current=None):
-    baseline_head = read(checked_path(root, config['baseline']))['head']
-    if baseline_head != board['head']:
-        raise ValueError('Board HEAD differs from the bound baseline HEAD')
+    coverage = read(checked_path(root, config['baseline']))
+    baseline_head = coverage['head']
     current = current_head(root) if current is None else current
+    # HEAD is metadata only: a HEAD advance does not by itself invalidate bound evidence.
     matches = current == baseline_head
-    reason = None if matches else (
-        f'Historical batch HEAD {baseline_head} differs from current HEAD {current}; '
-        'register inputs for the current HEAD before run/sync; historical evidence is unchanged')
-    if require_match and not matches:
+    current_triple = _current_bound_triple(root)
+    bound_triple = _coverage_triple(coverage)
+    triple_matches = (
+        isinstance(bound_triple['gatedFingerprint'], str) and
+        bound_triple['gatedFingerprint'] == current_triple['gatedFingerprint'] and
+        bound_triple['lockfileHash'] == current_triple['lockfileHash'] and
+        bound_triple['imageToolchainPin'] == current_triple['imageToolchainPin'])
+    carry_receipt = None
+    if triple_matches:
+        reason = None
+        if not matches:
+            # HEAD advanced while the gated triple is unchanged: natural carry-forward.
+            carry_receipt = dict(baselineHead=baseline_head, currentHead=current,
+                                 note='HEAD advanced; gated fingerprint, lockfile hash and toolchain pin unchanged; evidence carried forward.')
+    else:
+        reason = ('Bound gated inputs, lockfile hash or image/toolchain pin differ from the current tree; '
+                  're-run the full gate before run/sync; historical evidence is unchanged.')
+    if require_match and not triple_matches:
         raise ValueError(reason)
     return dict(currentHead=current, baselineHead=baseline_head, headMatches=matches,
-                canSync=matches, syncBlockedReason=reason)
+                canSync=triple_matches, syncBlockedReason=reason, tripleMatches=triple_matches,
+                carryForward=carry_receipt, boundTriple=bound_triple, currentTriple=current_triple)
 
 
 def receipt_inventory(root, config, source_hashes=None):
@@ -215,7 +254,9 @@ def receipt_inventory(root, config, source_hashes=None):
     references = [coverage[name] for name in ('sourceSnapshot', 'seed', 'history')]
     references.extend(coverage['executionEnvironment'].values())
     dependencies.update(item['path'] for item in references)
-    dependencies.update(read(checked_path(root, coverage['sourceSnapshot']['path']))['sources'])
+    # Bound dependency set is the gated-input manifest; the full-tree snapshot remains an audit reference.
+    for item in coverage.get('gatedInputs', []):
+        dependencies.add(item['path'] if isinstance(item, dict) else item)
     files.update(checked_path(root, name) for name in dependencies)
     inventory = {}
     for path in sorted(files):
@@ -474,7 +515,7 @@ def sync(root, board_path, work, evidence_dir=None, baseline=None, collector=col
         raise ValueError('Concurrent edit preserved: registration board changed')
     board = copy.deepcopy(registered_board) if registered_board is not None else json.loads(board_bytes)
     config = configuration(root, board_path, board, evidence_dir, baseline, quality_report)
-    head_state(root, board, config, require_match=True)
+    head = head_state(root, board, config, require_match=True)
     validate_mapping(root, board)
     publication_before = {board_path: digest(board_bytes)}
     for name in ('view', 'current'):
@@ -584,7 +625,8 @@ def sync(root, board_path, work, evidence_dir=None, baseline=None, collector=col
             reviewer='原收据绑定校验；主代理处理新失败和范围决策', result=text))
         active['execution'] = execution
         active['workflow'] = dict(config=config, fingerprint=fingerprint, inventory=inventory,
-            proofFiles=proof_files, summary=summary, currentHistory=history, viewSha256=None, currentSha256=None)
+            proofFiles=proof_files, summary=summary, currentHistory=history, viewSha256=None, currentSha256=None,
+            carryForward=head.get('carryForward'))
         snapshot_rel = relative(root, snapshot)
         validate_mapping(root, board, allowed_missing=(snapshot_rel,))
         view, current = render(root, board, board_path, config)
@@ -681,26 +723,17 @@ def status(root, board_path):
     coverage = read(checked_path(root, config['baseline']))
     source_state, source_hashes, observed_head = {}, None, None
     if coverage.get('kind') == 'mainline-baseline':
-        registered = read(checked_path(root, coverage['sourceSnapshot']['path']))
         runner = runpy.run_path(str(root / 'scripts/mainline-run.py'))
         observed = runner['baseline'](root)
         source_hashes, observed_head = observed['sources'], observed['head']
-        # HEAD mismatch is owned solely by head_state (headMatches/canSync/reason);
-        # source drift here covers only the registered snapshot metadata and sources.
-        drift = {field: dict(registered=registered[field], current=observed[field])
-                 for field in ('status', 'indexEntriesSha256') if registered[field] != observed[field]}
-        expected = registered['sources']
-        if expected != source_hashes:
-            drift['sources'] = dict(added=sorted(source_hashes.keys() - expected.keys()),
-                removed=sorted(expected.keys() - source_hashes.keys()),
-                changed={name: dict(registered=expected[name], current=source_hashes[name])
-                         for name in sorted(expected.keys() & source_hashes.keys())
-                         if expected[name] != source_hashes[name]})
-        source_state = dict(sourceMatches=not drift, sourceDrift=drift, registrationRequired=bool(drift))
     heads = head_state(root, board, config, current=observed_head)
-    if source_state.get('registrationRequired'):
-        heads.update(canSync=False, syncBlockedReason='Registered source snapshot differs from current inputs; '
-            're-register the current inputs before run/sync; sync cannot update the bound baseline')
+    # Registration is required only when the bound gated triple differs (proposal §2);
+    # non-gated docs/untracked drift does not invalidate carried evidence.
+    source_state = dict(sourceMatches=heads['tripleMatches'],
+                        sourceDrift={} if heads['tripleMatches'] else
+                        dict(gatedFingerprint=dict(registered=heads['boundTriple']['gatedFingerprint'],
+                                                   current=heads['currentTriple']['gatedFingerprint'])),
+                        registrationRequired=not heads['tripleMatches'])
     pending_publication = checked_path(root, '.tmp/mainline-workflow/pending.json').exists()
     if not workflow:
         return dict(needsSync=True, pendingPublication=pending_publication,

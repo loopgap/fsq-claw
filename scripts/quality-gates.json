@@ -88,6 +88,13 @@
         "-p",
         "claw-runtime",
         "--all-targets"
+      ],
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-runtime/**"
       ]
     },
     {
@@ -101,6 +108,13 @@
         "-p",
         "claw-tui",
         "--all-targets"
+      ],
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-tui/**"
       ]
     },
     {
@@ -114,7 +128,14 @@
         "-p",
         "claw-runtime"
       ],
-      "testFramework": "Cargo"
+      "testFramework": "Cargo",
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-runtime/**"
+      ]
     },
     {
       "name": "test-tui",
@@ -127,7 +148,14 @@
         "-p",
         "claw-tui"
       ],
-      "testFramework": "Cargo"
+      "testFramework": "Cargo",
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-tui/**"
+      ]
     },
     {
       "name": "test-providers",
@@ -140,7 +168,14 @@
         "-p",
         "claw-providers"
       ],
-      "testFramework": "Cargo"
+      "testFramework": "Cargo",
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-providers/**"
+      ]
     },
     {
       "name": "test-root",
@@ -153,7 +188,14 @@
         "-p",
         "claw"
       ],
-      "testFramework": "Cargo"
+      "testFramework": "Cargo",
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "src/**"
+      ]
     },
     {
       "name": "check-workspace",
@@ -165,6 +207,14 @@
         "--locked",
         "--workspace",
         "--all-targets"
+      ],
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/**",
+        "src/**"
       ]
     },
     {
@@ -181,7 +231,15 @@
         "-D",
         "warnings"
       ],
-      "variant": "windowsGnu"
+      "variant": "windowsGnu",
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/**",
+        "src/**"
+      ]
     },
     {
       "name": "test-workspace",
@@ -194,7 +252,15 @@
         "--workspace",
         "--no-fail-fast"
       ],
-      "testFramework": "Cargo"
+      "testFramework": "Cargo",
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/**",
+        "src/**"
+      ]
     },
     {
       "name": "python-embodied-lock",
@@ -210,6 +276,13 @@
         "tools/embodied",
         "--python",
         "{embodiedPython}"
+      ],
+      "inputs": [
+        "scripts/quality-gates.json",
+        "scripts/runtime-contracts.json",
+        "scripts/quality-budgets.py",
+        "scripts/**",
+        "tools/embodied/**"
       ]
     },
     {
@@ -232,7 +305,14 @@
         "-s",
         "tools/embodied/tests"
       ],
-      "testFramework": "Unittest"
+      "testFramework": "Unittest",
+      "inputs": [
+        "scripts/quality-gates.json",
+        "scripts/runtime-contracts.json",
+        "scripts/quality-budgets.py",
+        "scripts/**",
+        "tools/embodied/**"
+      ]
     },
     {
       "name": "graph-recovery-contract",
@@ -254,7 +334,14 @@
         "SectionBin": "claw_runtime",
         "Filter": "graph::tests",
         "RequiredTests": []
-      }
+      },
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-runtime/**"
+      ]
     },
     {
       "name": "state-backup-contract",
@@ -276,7 +363,14 @@
         "SectionBin": "claw_runtime",
         "Filter": "backup::tests",
         "RequiredTests": []
-      }
+      },
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-runtime/**"
+      ]
     },
     {
       "name": "runtime-services-recovery-contract",
@@ -298,7 +392,14 @@
         "SectionBin": "runtime_services",
         "Filter": null,
         "RequiredTests": []
-      }
+      },
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-runtime/**"
+      ]
     },
     {
       "name": "config-preimage-contract",
@@ -320,7 +421,14 @@
         "SectionBin": "claw_config",
         "Filter": "preimage",
         "RequiredTests": []
-      }
+      },
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-config/**"
+      ]
     },
     {
       "name": "file-preimage-contract",
@@ -342,7 +450,14 @@
         "SectionBin": "claw_tools",
         "Filter": "overwrite_retains_exact_preimage_backup",
         "RequiredTests": []
-      }
+      },
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-tools/**"
+      ]
     },
     {
       "name": "runtime-formal-models",
@@ -351,6 +466,10 @@
       "command": [
         "python",
         "-B",
+        "scripts/check-formal-models.py"
+      ],
+      "inputs": [
+        "formal/**",
         "scripts/check-formal-models.py"
       ]
     },
@@ -375,7 +494,14 @@
         "SectionBin": "anti_regression_test",
         "Filter": "security",
         "RequiredTests": []
-      }
+      },
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "src/**"
+      ]
     },
     {
       "name": "sandbox-boundary-contract",
@@ -396,7 +522,14 @@
         "SectionBin": "claw_sandbox",
         "Filter": null,
         "RequiredTests": []
-      }
+      },
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-sandbox/**"
+      ]
     },
     {
       "name": "audit-chain-contract",
@@ -418,7 +551,14 @@
         "SectionBin": "claw_tools",
         "Filter": "audit",
         "RequiredTests": []
-      }
+      },
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-tools/**"
+      ]
     },
     {
       "name": "check-minimal-profile",
@@ -434,6 +574,14 @@
         "--no-default-features",
         "--features",
         "minimal"
+      ],
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/**",
+        "src/**"
       ]
     },
     {
@@ -452,7 +600,15 @@
         "--features",
         "minimal"
       ],
-      "testFramework": "Cargo"
+      "testFramework": "Cargo",
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/**",
+        "src/**"
+      ]
     },
     {
       "name": "check-linux-embedded-profile",
@@ -470,6 +626,14 @@
         "--no-default-features",
         "--features",
         "linux-embedded"
+      ],
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/**",
+        "src/**"
       ]
     },
     {
@@ -488,7 +652,15 @@
         "--features",
         "linux-embedded"
       ],
-      "testFramework": "Cargo"
+      "testFramework": "Cargo",
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/**",
+        "src/**"
+      ]
     },
     {
       "name": "minimal-dependency-boundary",
@@ -500,6 +672,14 @@
         "scripts/quality-native-gates.py",
         "--gate",
         "minimal-dependency-boundary"
+      ],
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/**",
+        "src/**"
       ]
     },
     {
@@ -512,6 +692,14 @@
         "scripts/quality-native-gates.py",
         "--gate",
         "embedded-dependency-boundary"
+      ],
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/**",
+        "src/**"
       ]
     },
     {
@@ -541,7 +729,16 @@
         "integrations/microduck/tests/test_build_cache.py"
       ],
       "requiredPlatform": "Linux",
-      "note": "compiler/cache path contracts; no Rust compilation or physical device"
+      "note": "compiler/cache path contracts; no Rust compilation or physical device",
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-microduck/**",
+        "scripts/check-microduck-linux.sh",
+        "scripts/quality-budgets.py"
+      ]
     },
     {
       "name": "ui-ux-scorecard-contract",
@@ -553,6 +750,11 @@
         "scripts/quality-native-gates.py",
         "--gate",
         "ui-ux-scorecard-contract"
+      ],
+      "inputs": [
+        "docs/**",
+        "src/**",
+        "crates/claw-gui/**"
       ]
     },
     {
@@ -571,7 +773,15 @@
         "--bin",
         "claw-gpui"
       ],
-      "testFramework": "Cargo"
+      "testFramework": "Cargo",
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-gui/**",
+        "scripts/gui-acceptance-preflight.py"
+      ]
     },
     {
       "name": "gui-release-build",
@@ -584,7 +794,15 @@
         "--gate",
         "gui-release-build"
       ],
-      "note": "Native GPUI release binary; installer/signature/SBOM smoke are beta boundary items."
+      "note": "Native GPUI release binary; installer/signature/SBOM smoke are beta boundary items.",
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-gui/**",
+        "scripts/gui-acceptance-preflight.py"
+      ]
     },
     {
       "name": "governance-contract",
@@ -597,6 +815,13 @@
         "--gate",
         "governance-contract",
         "--strict-git-state"
+      ],
+      "inputs": [
+        "README.md",
+        "AGENTS.md",
+        "docs/DEV.md",
+        "docs/CLAW_RUNTIME_ARCHITECTURE.md",
+        "docs/specs/**"
       ]
     },
     {
@@ -607,6 +832,16 @@
         "git",
         "diff",
         "--check"
+      ],
+      "inputs": [
+        "docs/**",
+        "README.md",
+        "AGENTS.md",
+        "scripts/**",
+        "tests/**",
+        "tools/**",
+        "src/**",
+        "crates/**"
       ]
     },
     {
@@ -618,6 +853,16 @@
         "diff",
         "--cached",
         "--check"
+      ],
+      "inputs": [
+        "docs/**",
+        "README.md",
+        "AGENTS.md",
+        "scripts/**",
+        "tests/**",
+        "tools/**",
+        "src/**",
+        "crates/**"
       ]
     },
     {
@@ -630,6 +875,14 @@
         "scripts/quality-native-gates.py",
         "--gate",
         "cargo-target-reuse-contract"
+      ],
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/**",
+        "src/**"
       ]
     },
     {
@@ -642,6 +895,14 @@
         "scripts/quality-native-gates.py",
         "--gate",
         "runtime-test-evidence-contract"
+      ],
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/claw-runtime/**",
+        "tests/**"
       ]
     },
     {
@@ -654,6 +915,11 @@
         "scripts/quality-native-gates.py",
         "--gate",
         "test-execution-contract"
+      ],
+      "inputs": [
+        "scripts/**",
+        "tests/**",
+        "tools/embodied/**"
       ]
     },
     {
@@ -666,6 +932,11 @@
         "scripts/quality-native-gates.py",
         "--gate",
         "deploy-entrypoints-contract"
+      ],
+      "inputs": [
+        "scripts/**",
+        "scripts/deploy/**",
+        "crates/claw-deploy-core/**"
       ]
     },
     {
@@ -678,6 +949,13 @@
         "scripts/quality-native-gates.py",
         "--gate",
         "root-hygiene"
+      ],
+      "inputs": [
+        ".gitignore",
+        "scripts/quality-budgets.py",
+        "docs/**",
+        "README.md",
+        "AGENTS.md"
       ]
     },
     {
@@ -691,7 +969,16 @@
         "--gate",
         "verify-image-pin"
       ],
-      "note": "CI runners have no local base image; the local gate host is the enforcement point"
+      "note": "CI runners have no local base image; the local gate host is the enforcement point",
+      "inputs": [
+        "docker/verify.Dockerfile",
+        "scripts/verification-image.py",
+        "scripts/quality-container.py",
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml"
+      ]
     },
     {
       "name": "workspace-inventory",
@@ -704,7 +991,16 @@
         "--gate",
         "workspace-inventory"
       ],
-      "variant": "strictInventory"
+      "variant": "strictInventory",
+      "inputs": [
+        "scripts/**",
+        "docs/**",
+        "tools/embodied/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml"
+      ]
     },
     {
       "name": "fmt-check",
@@ -718,7 +1014,15 @@
         "--check"
       ],
       "note": "required format gate",
-      "variant": "format"
+      "variant": "format",
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/**",
+        "src/**"
+      ]
     },
     {
       "name": "rustdoc-workspace",
@@ -730,6 +1034,14 @@
         "scripts/quality-native-gates.py",
         "--gate",
         "rustdoc-workspace"
+      ],
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/**",
+        "src/**"
       ]
     },
     {
@@ -742,7 +1054,14 @@
         "--no-fetch"
       ],
       "note": "cargo-audit reads Cargo.lock directly and has no --locked option",
-      "variant": "offlineAudit"
+      "variant": "offlineAudit",
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "crates/**"
+      ]
     }
   ],
   "retiredGates": [

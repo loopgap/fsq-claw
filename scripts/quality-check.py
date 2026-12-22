@@ -93,6 +93,90 @@ def source_snapshot_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+# Path prefixes that are never consumed by a required gate; they stay out of the
+# bound gated-input set even under the conservative full-tree fallback.
+GATED_INPUT_EXCLUDED = (".sisyphus/", ".tmp/", ".git/", "target/")
+
+
+def _load_catalog(root):
+    try:
+        return json.loads((Path(root) / "scripts" / "quality-gates.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return {"steps": []}
+
+
+def _is_excluded_gated_path(name):
+    return name.startswith(GATED_INPUT_EXCLUDED)
+
+
+def gated_input_set(root, catalog=None):
+    """Declared gated-input globs; a required gate without ``inputs`` falls back to the conservative full tree.
+
+    Advisory gates (``required: false``) are outside the required bound set (proposal §4.7).
+    Returns ``(sorted_paths, conservative_full_tree)``.
+    """
+    root = Path(root)
+    catalog = catalog if catalog is not None else _load_catalog(root)
+    paths = set()
+    conservative = False
+    for entry in catalog.get("steps", []):
+        if not entry.get("name"):
+            continue  # reference/non-gate entries are never part of the bound set
+        if entry.get("required", True) is False:
+            continue
+        globs = entry.get("inputs")
+        if globs is None:
+            conservative = True
+            continue
+        for pattern in globs:
+            for match in root.glob(pattern):
+                if match.is_file():
+                    paths.add(match.relative_to(root).as_posix())
+    if conservative:
+        paths = sorted(
+            p.relative_to(root).as_posix()
+            for p in root.rglob("*")
+            if p.is_file() and not _is_excluded_gated_path(p.relative_to(root).as_posix()))
+    return sorted(paths), conservative
+
+
+def gated_snapshot(root, catalog=None):
+    """Derive the bound gated-input fingerprint from declared globs (proposal §3)."""
+    root = Path(root)
+    paths, conservative = gated_input_set(root, catalog)
+    sources = {name: sha(root / name) for name in paths}
+    fingerprint = source_snapshot_digest({"gatedInputs": sorted(sources.items())})
+    return {"gatedInputs": sorted(sources), "gatedFingerprint": fingerprint,
+            "conservativeFullTree": conservative, "sources": sources}
+
+
+def toolchain_pin(context_value, python_version=None):
+    """Bound image/toolchain pin; existing rust/python/uv version semantics are preserved."""
+    return {"rust": RUST_VERSION,
+            "python": (context_value or {}).get("embodiedPython"),
+            "uv": UV_VERSION,
+            "image": os.environ.get("CLAW_VERIFY_IMAGE") or None}
+
+
+def gated_dirty_paths(root, gated_inputs):
+    """Worktree-dirty gated paths (fail-closed §6.5); non-gated dirty does not affect the bound."""
+    root = Path(root)
+    try:
+        status = subprocess.check_output(["git", "status", "--porcelain=v1", "--untracked-files=normal"],
+                                         cwd=root, timeout=30).decode().splitlines()
+    except subprocess.SubprocessError:
+        return []
+    bound = set(gated_inputs)
+    dirty = []
+    for line in status:
+        if not line or line.startswith("## "):
+            continue
+        name = line[3:].strip().strip('"')
+        if name in bound:
+            dirty.append(name)
+    return sorted(dirty)
+
+
 def git(*args):
     result = subprocess.run(["git", *args], cwd=ROOT, text=True,
                             encoding="utf-8", errors="replace",
@@ -141,6 +225,9 @@ def snapshot(runner=subprocess.run):
             digest, lock_status = None, "Error"
         lockfiles.append({"Path": relative, "Status": lock_status, "Sha256": digest})
     dirty_lines = dirty_text.splitlines() if dirty_probe["ExitCode"] == 0 else []
+    gated = gated_snapshot(root_path) if root_path is not None else {
+        "gatedInputs": [], "gatedFingerprint": None, "sources": {}}
+    pin = toolchain_pin({"embodiedPython": LOCAL_PYTHON_VERSION})
     return {"root": str(root_path) if root_path else None,
             "rootProbe": root_probe, "commitProbe": commit_probe,
             "dirtyProbe": {"Command": dirty_probe["Command"], "ExitCode": dirty_probe["ExitCode"]},
@@ -148,6 +235,11 @@ def snapshot(runner=subprocess.run):
             "dirty": bool(dirty_lines) if dirty_probe["ExitCode"] == 0 else None,
             "dirtyEntryCount": len(dirty_lines) if dirty_probe["ExitCode"] == 0 else None,
             "lockfiles": lockfiles,
+            "gatedFingerprint": gated["gatedFingerprint"],
+            "gatedInputs": gated["gatedInputs"],
+            "gatedDirtyPaths": gated_dirty_paths(root_path, gated["gatedInputs"]) if root_path is not None else [],
+            "lockfileHash": next((item["Sha256"] for item in lockfiles if item["Path"] == "Cargo.lock"), None),
+            "imageToolchainPin": pin,
             "stable": root_probe["ExitCode"] == 0 and commit_probe["ExitCode"] == 0 and
                       dirty_probe["ExitCode"] == 0}
 
@@ -681,12 +773,16 @@ def repository_assessment(initial, final, rows):
     source_stable = (isinstance(initial_source, str) and
                      re.fullmatch(r"[0-9a-f]{64}", initial_source) is not None and
                      initial_source == final.get("sourceSnapshotContentSha256"))
+    initial_gated = initial.get("gatedFingerprint")
+    gated_stable = (isinstance(initial_gated, str) and
+                    re.fullmatch(r"[0-9a-f]{64}", initial_gated) is not None and
+                    initial_gated == final.get("gatedFingerprint"))
     stable = (root_identity_stable and commit_stable and clean_state_stable and locks_stable and
-              gate_states_stable and source_stable and initial["stable"] and final["stable"])
+              gate_states_stable and source_stable and gated_stable and initial["stable"] and final["stable"])
     return {"rootIdentityStable": root_identity_stable, "commitStable": commit_stable,
             "cleanStateStable": clean_state_stable, "lockfilesStable": locks_stable,
             "gateStatesStable": gate_states_stable, "stable": stable,
-            "sourceSnapshotStable": source_stable,
+            "sourceSnapshotStable": source_stable, "gatedFingerprintStable": gated_stable,
             "lockfileComparisons": comparisons}
 
 
@@ -777,6 +873,14 @@ def build_report(run_id, started_utc, generated_utc, completed_utc, stage, args,
             "sourceSnapshotContentSha256": initial.get("sourceSnapshotContentSha256"),
             "finalSourceSnapshotContentSha256": final.get("sourceSnapshotContentSha256"),
             "sourceSnapshotStable": repo_assessment.get("sourceSnapshotStable", False),
+            "gatedFingerprint": initial.get("gatedFingerprint"),
+            "finalGatedFingerprint": final.get("gatedFingerprint"),
+            "gatedFingerprintStable": repo_assessment.get("gatedFingerprintStable", False),
+            "gatedInputs": initial.get("gatedInputs"),
+            "gatedDirtyPaths": final.get("gatedDirtyPaths", []),
+            "lockfileHash": next((item["Sha256"] for item in initial["lockfiles"]
+                                  if item["Path"] == "Cargo.lock"), None),
+            "imageToolchainPin": initial.get("imageToolchainPin"),
         },
         "options": {"advisoryFormat": bool(args.advisory_format),
                     "strictGitState": bool(args.strict_git_state), "skipAudit": bool(args.skip_audit),
@@ -887,8 +991,12 @@ def main(argv=None, *, interpreter_resolver=resolve_pinned_python,
         log_root = log_info["path"] / run_id
         log_root.mkdir(exist_ok=False)
         assert_no_reparse_chain(log_root)
+        gated_initial = gated_snapshot(ROOT)
         initial = dict(snapshot_factory(),
-                       sourceSnapshotContentSha256=source_snapshot_digest(source_snapshot_factory(ROOT)))
+                       sourceSnapshotContentSha256=source_snapshot_digest(source_snapshot_factory(ROOT)),
+                       gatedFingerprint=gated_initial["gatedFingerprint"],
+                       gatedInputs=gated_initial["gatedInputs"],
+                       imageToolchainPin=toolchain_pin(context_value))
         lock = next((item for item in initial["lockfiles"] if item["Path"] == "Cargo.lock"), None)
         if lock is None or lock["Status"] != "Present" or not lock["Sha256"]:
             raise ValueError("Cargo.lock must be present and hashable before preparing the external Cargo target")
@@ -950,8 +1058,13 @@ def main(argv=None, *, interpreter_resolver=resolve_pinned_python,
         if target_error:
             rows.append(target_validation_failure(plan, log_root, target_error))
 
+        gated_final = gated_snapshot(ROOT)
         final = dict(snapshot_factory(),
-                     sourceSnapshotContentSha256=source_snapshot_digest(source_snapshot_factory(ROOT)))
+                     sourceSnapshotContentSha256=source_snapshot_digest(source_snapshot_factory(ROOT)),
+                     gatedFingerprint=gated_final["gatedFingerprint"],
+                     gatedInputs=gated_final["gatedInputs"],
+                     gatedDirtyPaths=gated_dirty_paths(ROOT, gated_final["gatedInputs"]),
+                     imageToolchainPin=toolchain_pin(context_value))
         repo_assessment = repository_assessment(initial, final, rows)
         toolchain, rust_matches, rust_reason, python_matches, python_reason, toolchain_complete = \
             toolchain_evidence(context_value, python_executable, python_resolution, plan["selectedStages"])

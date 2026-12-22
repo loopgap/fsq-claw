@@ -6,10 +6,10 @@ import datetime as dt
 import hashlib
 import json
 import os
+import subprocess
 import tempfile
 import re
 import shlex
-import subprocess
 import sys
 from collections import Counter
 from functools import cache
@@ -196,7 +196,7 @@ def registration_counts(rows):
 
 
 def create_baseline(seed_path, source_snapshot, environment_refs, history_ref):
-    """Register the current plan projection for current inputs, with no inherited results."""
+    """Register the current gated-input projection for current inputs, with no inherited results."""
     seed_path, source_snapshot = repo_path(seed_path), repo_path(source_snapshot)
     seed, snapshot = load(seed_path), load(source_snapshot)
     source_snapshot_matches(snapshot)
@@ -215,10 +215,18 @@ def create_baseline(seed_path, source_snapshot, environment_refs, history_ref):
     inventory, counts = registration_counts(rows)
     locks = {name: snapshot['sources'][name] for name in ('Cargo.lock',)}
     source_snapshot_matches(snapshot)
+    coordinator = quality_coordinator()
+    # The snapshot projection belongs to the tree it was captured in (fixture or checkout),
+    # not to the tool script's own ROOT.
+    snapshot_root = source_snapshot.parents[2]
+    gated = coordinator['gated_snapshot'](snapshot_root)
+    gated_inputs = [dict(path=name, sha256=digest) for name, digest in sorted(gated['sources'].items())]
+    pin = coordinator['toolchain_pin'](dict(embodiedPython=local_python_version()))
     return dict(schemaVersion=1, kind=BASELINE_KIND, head=snapshot['head'],
-        registeredUtc=dt.datetime.now(dt.timezone.utc).isoformat(), initialGitStatus=snapshot['status'],
-        indexEntriesSha256=snapshot['indexEntriesSha256'],
+        registeredUtc=dt.datetime.now(dt.timezone.utc).isoformat(),
         sourceSnapshot=dict(path=source_snapshot.relative_to(ROOT).as_posix(), sha256=sha(source_snapshot)),
+        gatedInputs=gated_inputs, gatedFingerprint=gated['gatedFingerprint'],
+        imageToolchainPin=pin,
         seed=dict(path=seed_path.relative_to(ROOT).as_posix(), sha256=sha(seed_path), head=seed['head']),
         history=history, executionEnvironment=copy.deepcopy(environment_refs), registryCompatibility=compatibility,
         registryExtraction=dict(sourceSha256={name: snapshot['sources'][name] for name in REGISTRY_SOURCES},
@@ -236,10 +244,15 @@ def validate_new_baseline(baseline, bind):
     seed = load(seed_path)
     snapshot_path = bound_reference(baseline['sourceSnapshot']); bind(snapshot_path)
     snapshot = load(snapshot_path)
-    assert snapshot['head'] == baseline['head'] and snapshot['status'] == baseline['initialGitStatus']
-    assert snapshot['indexEntriesSha256'] == baseline['indexEntriesSha256']
     source_snapshot_matches(snapshot)
     compatibility, groups = registry_compatibility(seed)
+    coordinator = quality_coordinator()
+    gated = coordinator['gated_snapshot'](snapshot_path.parents[2])
+    assert gated['gatedFingerprint'] == baseline['gatedFingerprint'], 'gated input fingerprint differs from baseline'
+    assert [dict(path=name, sha256=digest) for name, digest in sorted(gated['sources'].items())] == baseline['gatedInputs']
+    assert baseline['cargoLockSha256'] == snapshot['sources']['Cargo.lock']
+    assert coordinator['toolchain_pin'](dict(embodiedPython=local_python_version())) == baseline['imageToolchainPin'], \
+        'image/toolchain pin differs from baseline'
     assert compatibility == baseline['registryCompatibility']
     assert groups == baseline['registryExtraction']['linuxGroups']
     assert baseline['registryExtraction']['sourceSha256'] == {
@@ -628,8 +641,6 @@ def quality_report_overlay(report_path, baseline, bind):
     repository = report.get('repository')
     assert isinstance(repository, dict)
     assert repository.get('root') == '/repo' and repository.get('invocationRoot') == '/repo'
-    assert repository.get('commit') == baseline['head']
-    assert repository.get('finalCommit') == baseline['head']
     assert type(repository.get('stable')) is bool
     assert repository.get('commitStable') is True
     assert repository.get('lockfilesStable') is True
@@ -638,22 +649,22 @@ def quality_report_overlay(report_path, baseline, bind):
     for probe_name in ('rootProbe', 'commitProbe', 'dirtyProbe', 'finalCommitProbe', 'finalDirtyProbe'):
         assert repository.get(probe_name, {}).get('ExitCode') == 0, probe_name
 
-    initial_status = baseline.get('initialGitStatus')
-    if initial_status is not None:
-        dirty_count = sum(1 for line in initial_status.splitlines()
-                          if line and not line.startswith('## '))
-        assert repository.get('dirty') is bool(dirty_count)
-        assert repository.get('dirtyEntryCount') == dirty_count
-        assert repository.get('finalDirty') is bool(dirty_count)
-        assert repository.get('finalDirtyEntryCount') == dirty_count
+    # P0 bound triple: gated-input fingerprint + lockfile hash + image/toolchain pin.
+    # HEAD equality and full-tree dirty counts are metadata only and are no longer asserted.
+    assert repository.get('gatedFingerprint') == baseline['gatedFingerprint'], \
+        'report gated fingerprint differs from baseline'
+    assert repository.get('lockfileHash') == baseline['cargoLockSha256'], \
+        'report lockfile hash differs from baseline'
+    assert repository.get('imageToolchainPin') == baseline['imageToolchainPin'], \
+        'report image/toolchain pin differs from baseline'
+    assert not repository.get('gatedDirtyPaths'), 'gated input dirty: refusing to carry evidence'
+
+    # Full-tree snapshot retained as an audit reference only; HEAD/status/index are not binding.
     source_snapshot = baseline.get('sourceSnapshot')
     if source_snapshot:
         snapshot_path = bound_reference(source_snapshot)
         bind(snapshot_path, source_snapshot['sha256'])
         snapshot = load(snapshot_path)
-        assert snapshot.get('head') == baseline['head']
-        if initial_status is not None:
-            assert snapshot.get('status') == initial_status
         declared_snapshot = (repository.get('sourceSnapshotSha256') or report.get('sourceSnapshotSha256'))
         if declared_snapshot is not None:
             assert declared_snapshot == sha(snapshot_path)
@@ -724,7 +735,7 @@ def quality_report_overlay(report_path, baseline, bind):
             f'quality report command differs from current Linux all plan: {name}'
     matched, diagnostics = {}, []
     budget_waived = report.get('options', {}).get('allowCacheOverBudget') is True
-    source_binding_complete = bool(initial_status is not None and source_snapshot)
+    source_binding_complete = bool(baseline.get('gatedFingerprint') and source_snapshot)
     diagnostics.extend(dict(name=name, reason='Current Linux all-plan gate is outside the frozen required baseline')
                        for name in sorted(set(planned_by_name) - set(baseline_by_name)))
     for name, expected in baseline_by_name.items():
@@ -753,13 +764,13 @@ def quality_report_overlay(report_path, baseline, bind):
         source_stable = bool(
             source_binding_complete and report_source_snapshot_bound and
             repository.get('stable') is True and
-            repository.get('dirty') is False and repository.get('finalDirty') is False and
-            repository.get('cleanStateStable') is True and
+            repository.get('gatedFingerprintStable') is True and
+            repository.get('gateStatesStable') is True and
+            repository.get('lockfilesStable') is True and
+            repository.get('rootIdentityStable') is True and
+            not repository.get('gatedDirtyPaths') and
             post.get('stable') is True and
             post.get('root') == repository['root'] and
-            post.get('commit') == repository['finalCommit'] and
-            post.get('dirty') == repository['finalDirty'] and
-            post.get('dirtyEntryCount') == repository['finalDirtyEntryCount'] and
             post_lock_map is not None and
             post_lock_map == _exact_quality_rows(report['finalLockfiles'], expected_locks, 'finalLockfiles'))
         effective = status
@@ -791,7 +802,6 @@ def collect_progress(args):
     assert bool(args.runtime_batch_dir) == bool(args.run_binding), 'partial batches require an exact root binding'
     assert sha(BASE) == BASE_SHA, 'frozen baseline coverage changed'
     original = load(BASE)
-    assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip() == original['head']
     rows = copy.deepcopy(original['rows'])
     by_name = {row['name']: row for row in rows}
     assert len(rows) == len(by_name)
@@ -860,7 +870,7 @@ def collect_progress(args):
         bind(path); bind(contract_path); bind(before_path, contract['sourceBeforeSha256']); bind(after_path)
         for stream in ('stdout', 'stderr'):
             bind(OUT / (prefix + '.' + stream), receipt[stream + 'Sha256'])
-        stable = receipt['sourceStable'] is True and before == after and before['head'] == original['head']
+        stable = receipt['sourceStable'] is True and before == after
         if new_baseline:
             receipt_matches_baseline(contract, before, after, snapshot, BASE_SHA)
             execution_matches_baseline(contract, original, prefix, bind)
@@ -989,7 +999,7 @@ def collect_progress(args):
             report_input = report.get('input')
             stable = (runtime.get('sourceStable') is True and report.get('inputStable') is True
                       and report_input == report.get('finalInput') and isinstance(report_input, dict)
-                      and report_input.get('head') == original['head'] and report.get('group') == 'all')
+                      and report.get('group') == 'all')
         else:
             directory = args.runtime_batch_dir.resolve(); binding_path = args.run_binding.resolve()
             binding = load(binding_path); bind(binding_path)
