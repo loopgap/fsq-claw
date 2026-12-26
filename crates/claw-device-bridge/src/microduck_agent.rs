@@ -12,7 +12,7 @@ const MAX_FRAME: usize = 65_536;
 
 /// An observation tagged with robotd's monotonic clock and session.
 #[derive(Debug, Deserialize, PartialEq)]
-pub struct Observation {
+pub struct Observation<T = RobotState> {
     /// Daemon session identifier.
     pub session: String,
     /// Observation sequence.
@@ -20,7 +20,7 @@ pub struct Observation {
     /// Capture time in daemon monotonic milliseconds.
     pub captured_ms: u64,
     /// State provided by robotd, when available.
-    pub state: Option<RobotState>,
+    pub state: Option<T>,
 }
 
 /// Selected fields from a robotd state frame; absent fields are not measurements.
@@ -204,7 +204,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AgentClient<S> {
     /// # Errors
     /// Returns a communication, protocol, or daemon refusal error.
     pub async fn observe(&mut self) -> Result<Observation, AgentError> {
-        let observation: Observation = self.request("agent.observe", json!({}), None).await?;
+        self.observe_as().await
+    }
+
+    /// Read the same observation with a caller-selected projection of the state frame.
+    ///
+    /// # Errors
+    /// Returns a communication, protocol, state decoding, or daemon refusal error.
+    pub async fn observe_as<T: DeserializeOwned>(&mut self) -> Result<Observation<T>, AgentError> {
+        let observation: Observation<T> = self.request("agent.observe", json!({}), None).await?;
         if observation.session.is_empty() {
             self.invalidate();
             return Err(AgentError::Communication(

@@ -30,6 +30,25 @@ Agent socket 是每行一个 JSON-RPC 2.0 对象；请求 id 为非负整数，�
 
 写入领取与人工停止通过同一个原子状态确定先后。已经领取的 FakeIo 写入可以在停止被接受后完成并保留原动作的 `Applied`；交接完成后不会再提交旧周期。若同步 I/O 挂起，`pending` 会保持为真，不能承诺交接延迟、物理静止或停止距离。原有平滑和控制器历史保持上游语义。该补丁需独立审查、控制环性能评估、设备 ACL 验证和匹配设备、固件及校准的 HIL 才可考虑移除 `--fake` 限制。
 
+## 只读观测实验
+
+在 Linux 上从 fsq-claw 根目录构建独立示例。先用本节指定的补丁启动私有的 `robotd --fake --no-policy`，令 `AGENT_SOCKET` 指向它的 `--agent-socket` 绝对路径。探针通过单独连接串行调用 `agent.observe`。每次新建目录保存轨迹，二进制与记录均放在正式安装目录 `/opt/fsq-claw` 和运行数据目录 `/var/lib/claw-agent` 之外。
+
+```bash
+mkdir -p .tmp
+trial=$(mktemp -d "$PWD/.tmp/observe.XXXXXX")
+cargo build --locked -p claw-device-bridge --example microduck_observe --profile embedded-release
+probe="${CARGO_TARGET_DIR:-target}/embedded-release/examples/microduck_observe"
+"$probe" "$AGENT_SOCKET" 100 100 > "$trial/observations.ndjson"
+python3 -B tools/embodied/observations.py "$trial/observations.ndjson" --watch loop_hz 45
+```
+
+两个整数依次为计划时隙数（1–4096）和周期毫秒数（20–1000）。示例观察控制环报告的频率是否达到 45 Hz，此值仅为实验条件。实时观察可用 `"$probe" "$AGENT_SOCKET" 100 100 | python3 -B tools/embodied/observations.py - --watch loop_hz 45`。目标板交叉构建使用已有部署 SDK，追加 `--target aarch64-unknown-linux-gnu`，单独取出该目标目录下的 `embedded-release/examples/microduck_observe` 即可在匹配环境采集，分析可在工作站执行。
+
+连接和单次请求各限 500 ms。启动延迟达到半个周期就跳过该时隙，避免积压后集中补读。遇到 `busy` 或 `observation unavailable` 会记错并等下一个计划时隙。探针退出码 0 表示正常写出结束标记，1 表示运行失败，2 表示参数错误。致命请求错误会尽量保留最后一次耗时。采集质量以[观测分析器](../../tools/embodied/README.md#观测与条件跟踪)的报告为准。
+
+来源 `microduck.fake_io` 适用于上述受控仿真。信号包括关节位置、IMU 角速度与四元数、控制环频率和累计超期数。关节速度仅在源端报告时出现。源端多个连接共用观测序号，跳号本身不足以证明丢帧。设备动作的确认、审计与恢复由宿主执行链负责。
+
 ## 固定来源的离线发布构建
 
 在统一验证镜像的 Linux 环境中，从仓库根调用构建入口。`--source` 指向已经包含上述固定提交的本地 Git 仓库；脚本归档该提交，不读取或修改 checkout 的工作树。`--out` 必须不存在或为空，且输出和共享 target 都须在该源码仓库之外。
@@ -69,18 +88,39 @@ python3 -B /path/to/integrations/microduck/tests/test_timing_binary.py /tmp/robo
 
 ## MuJoCo 4 无界面物理验证
 
-统一镜像 `fsq-claw-verify:20261207` 已包含独立的 Python 3.12.16 环境，固定 `mujoco-core==4.0.0` 和 `numpy==2.5.5`，可直接执行以下无头自检。MuJoCo 4 官方要求 Python 至少 3.11；核心包提供原生物理引擎，无界面验证无需 Studio。
+统一镜像已包含独立的 Python 3.12.16 环境，固定 `mujoco-core==4.0.0` 和 `numpy==2.5.5`，可直接执行以下无头自检。MuJoCo 4 官方要求 Python 至少 3.11；核心包提供原生物理引擎，无界面验证无需 Studio。
 
 从仓库根运行，挂载源码只读，容器退出即删除：
 
 ```sh
-docker run --rm --network none -v "$PWD:/repo:ro" fsq-claw-verify:20261207 /opt/fsq-mujoco4/venv/bin/python /repo/integrations/microduck/tests/test_mujoco4.py
+image=$(awk '/^# IMAGE-REF:/ {print $3}' docker/verify.Dockerfile)
+docker run --rm --network none -v "$PWD:/repo:ro" "$image" /opt/fsq-mujoco4/venv/bin/python /repo/integrations/microduck/tests/test_mujoco4.py
 ```
 
 统一镜像的唯一构建入口为 `docker/verify.Dockerfile`，同时提供 MuJoCo、原生门禁与双架构部署 SDK：
 
 ```sh
-docker build --platform linux/amd64 -f docker/verify.Dockerfile -t fsq-claw-verify:20261207 .
+docker build --platform linux/amd64 -f docker/verify.Dockerfile -t "$image" .
 ```
 
 自检同时核对 Python、Python 包和原生引擎版本，实际执行稀疏 Newton 接触求解；可传一个 MJCF 路径验证机器人模型装载。它不证明 `robotd` 与外部 `body_server` 已接通，也不替代机器人接触场景回归或 HIL。旧 `sim-compat.sh` 的当前入口固定使用此环境，并拒绝其他 MuJoCo 版本；验证过程中不安装或降级依赖。
+
+### 球体接触对照实验
+
+从仓库根运行以下命令，每次创建独立目录。两组使用同一球体和平面，积分步长 2 ms，每 5 步观察一次。`--lift` 组在仿真时间 500 ms 将竖直速度设为向上 1 m/s。对照组自然落地。比较两组的 `contacts`，检查观察器能否发现已经满足的条件再次失效。
+
+```bash
+mkdir -p .tmp
+trial=$(mktemp -d "$PWD/.tmp/contact.XXXXXX")
+image=$(awk '/^# IMAGE-REF:/ {print $3}' docker/verify.Dockerfile)
+drop() {
+  docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/repo:ro" -v "$trial:/trial" \
+    "$image" /opt/fsq-mujoco4/venv/bin/python -B /repo/integrations/microduck/tests/test_mujoco4.py "$@"
+}
+drop --contact-trace /trial/control.ndjson > "$trial/control.json"
+drop --contact-trace /trial/lift.ndjson --lift > "$trial/lift.json"
+python3 -B tools/embodied/observations.py "$trial/control.ndjson" --watch contacts 1
+python3 -B tools/embodied/observations.py "$trial/lift.ndjson" --watch contacts 1
+```
+
+每份 JSON 摘要的 `contact_trace` 记录会话、干预时间与轨迹 SHA-256。实验独立于原来的 500 步自检，`wall_ms` 只统计自检。采样器按本机单调时钟调度，错过时隙仍继续积分。`captured_ms` 使用仿真时间，`latency_us` 包含本次积分、接触更新和读数。先检查采集质量，再比较 `lost` 和 `restored` 事件。两组末帧均可能已经触地。
