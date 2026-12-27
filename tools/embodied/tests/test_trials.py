@@ -79,6 +79,20 @@ class TrialTests(unittest.TestCase):
             self.assertTrue(result[role]["build"])
         self.assertEqual((result["delta"]["losses"], result["delta"]["recoveries"]), (1, 1))
 
+    def test_hardware_comparison_requires_same_device_and_calibration(self):
+        calibration = self.root / "calibration.json"
+        calibration.write_bytes(b'{"offset": 0.1}')
+        baseline = self.trace("baseline", "microduck.hardware")
+        self.record(baseline, *self.build, "--device", "bench", "--calibration", calibration)
+        for reason, device, offset in (("device", "other", 0.1), ("calibration_sha256", "bench", 0.2)):
+            with self.subTest(reason=reason):
+                calibration.write_text(json.dumps({"offset": offset}), encoding="utf-8")
+                candidate = self.trace(reason, "microduck.hardware")
+                self.record(candidate, *self.build, "--device", device, "--calibration", calibration)
+                result = self.cli("compare", baseline, candidate, *WATCH, code=1)
+                self.assertEqual(result["reasons"], [reason])
+                self.assertIsNone(result["delta"])
+
     def test_incompatible_traces_never_produce_deltas(self):
         baseline = self.trace("baseline")
         self.record(baseline, *self.build)
