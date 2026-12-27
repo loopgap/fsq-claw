@@ -35,22 +35,24 @@ class CheckFormalModelsTests(unittest.TestCase):
             cfg = b"SPECIFICATION Spec\n"
             (formal_dir / "Example.tla").write_bytes(tla)
             (formal_dir / "Example.cfg").write_bytes(cfg)
-            previous_formal_dir = checker.FORMAL_DIR
-            checker.FORMAL_DIR = formal_dir
-            try:
-                completed = subprocess.CompletedProcess(
-                    args=["java"],
-                    returncode=0,
-                    stdout=(checker.PASS_MARKER + "\n1 distinct states found\n"),
-                )
-                with patch.object(checker.subprocess, "run", return_value=completed):
-                    report = checker.run_model("java", Path("tla2tools.jar"), output_dir, "Example")
-            finally:
-                checker.FORMAL_DIR = previous_formal_dir
-
-        self.assertEqual(report["tlaSha256"], hashlib.sha256(tla).hexdigest())
-        self.assertEqual(report["cfgSha256"], hashlib.sha256(cfg).hexdigest())
-        self.assertTrue(report["passed"])
+            completed = subprocess.CompletedProcess(
+                args=["java"],
+                returncode=0,
+                stdout=checker.PASS_MARKER + "\n1 distinct states found\n",
+            )
+            with (
+                patch.object(checker, "FORMAL_DIR", formal_dir),
+                patch.object(checker.subprocess, "run", return_value=completed),
+            ):
+                for tier in ("required", "advisory"):
+                    with self.subTest(tier=tier):
+                        report = checker.run_model(
+                            "java", Path("tla2tools.jar"), output_dir, "Example", tier
+                        )
+                        self.assertEqual(report["tier"], tier)
+                        self.assertEqual(report["tlaSha256"], hashlib.sha256(tla).hexdigest())
+                        self.assertEqual(report["cfgSha256"], hashlib.sha256(cfg).hexdigest())
+                        self.assertTrue(report["passed"])
 
 
 if __name__ == "__main__":

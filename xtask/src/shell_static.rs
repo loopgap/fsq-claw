@@ -12,10 +12,8 @@
 //! 3. `test-health-probe.sh` 与 `test-deploy-bundle.sh` 回归自证经 Runner 执行，
 //!    汇总行 fail-closed 解析（无汇总行 = 失败），SKIP 显式登记。
 //!
-//! 环境无关的 bash 发现：按候选序逐个探活（`bash --version` 带超时），要求
-//! 输出含 `GNU bash` 版本横幅——本仓库宿主实测缺陷：WSL 启动器
-//! `C:\Windows\System32\bash.exe` 对任意调用退出 0 但实际 execvpe 失败
-//! （缺省发行版 docker-desktop 无 /bin/bash），只看退出码会误选必坏启动器。
+//! 按候选序限时探活，要求输出含 `GNU bash` 版本横幅。Windows 额外检查
+//! 候选能读取门禁使用的盘符路径，避免误选只能访问 Linux 路径的 WSL 启动器。
 //! 全部候选不可用时显式 NotRun 退出 2，绝不静默落到必坏启动器。
 //!
 //! 三块互不依赖（bash -n 批、shellcheck 并行、自证脚本）经 `std::thread::scope`
@@ -295,7 +293,7 @@ pub fn classify_bash_probe(result: &Result<RawResult, RunError>) -> BashProbeOut
     }
 }
 
-/// 按候选序探活 bash：每个候选 `bash --version` 带超时，失败即跳过并在
+/// 按候选序探活 bash：每个候选限时检查路径和版本，失败即跳过并在
 /// attempts 中登记原因；首个通过者即选中（后续候选不再探测）。
 #[must_use]
 pub fn discover_bash(runner: &dyn Runner) -> BashDiscovery {
@@ -304,9 +302,16 @@ pub fn discover_bash(runner: &dyn Runner) -> BashDiscovery {
         selected: None,
     };
     for candidate in bash_candidate_paths(runner) {
-        let probe = CommandSpec::new(candidate.to_string_lossy().into_owned())
-            .arg("--version")
-            .timeout(TOOL_PROBE_TIMEOUT);
+        let probe =
+            CommandSpec::new(candidate.to_string_lossy().into_owned()).timeout(TOOL_PROBE_TIMEOUT);
+        let probe = if cfg!(windows) {
+            // WSL can report a valid GNU banner while failing to open D:/... script paths.
+            probe
+                .args(["-c", r#"test -r "$1" && exec "$BASH" --version"#, "--"])
+                .arg(forward_slash(&crate::runner::repo_root()))
+        } else {
+            probe.arg("--version")
+        };
         let outcome = classify_bash_probe(&runner.run(&probe));
         let selected = matches!(outcome, BashProbeOutcome::Selected { .. });
         if selected {

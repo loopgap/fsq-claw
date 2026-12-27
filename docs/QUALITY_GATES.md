@@ -1,6 +1,6 @@
 # Quality Gates and Release Evidence
 
-fsq-claw uses evidence-producing hard gates, not a heuristic quality grade. A build is release-eligible only when its evidence says `VERIFIED`, every hard gate ran and passed, the source tree was clean, and both lockfiles were hashed.
+Release evidence requires a clean commit, a `VERIFIED` result from all required gates, and matching CI artifacts. The local runner records `Cargo.lock` explicitly. The gated input fingerprint also covers `tools/embodied/uv.lock`, which the `python-embodied-lock` gate checks against the Python project.
 
 ## Fixed categories
 
@@ -29,7 +29,7 @@ CI 使用 `quality-ci.py` 复用同一进程与证明实现，Actions 继续负�
 
 测试清理须先确定独立契约和保留目标。仅验证自写替身、没有触达产品的测试应合入真实实现测试；相同测试在同次、同 feature/platform 下的重复执行可复用证据。故障条件、持久状态、平台或 feature 不同的检查保留。`ignored` 的能力反例、由父测试启动的子进程 helper 和需要外部环境的用例必须分别登记，不能一起当作废弃测试删除。上述框架能力不代表全库结果已经通过。
 
-源码中的相同函数体、缺少直接断言、测试名称和静态计数只用于生成审阅候选；须沿调用链检查共享断言、真实实现及父测试派发后才裁决。宏生成、参数化、条件编译和环境跳过的实际数量，以同次执行日志为准。2026-11-21 的源码候选清单、逐项清理依据与平台结果见 [统一镜像验收记录](../.sisyphus/evidence/microduck-integrated-20261119/validation/20261121-unified-image/report.md#测试框架与用例精度核对)。
+源码中的相同函数体、缺少直接断言、测试名称和静态计数只用于生成审阅候选。须沿调用链检查共享断言、真实实现及父测试派发后才裁决。宏生成、参数化、条件编译和环境跳过的实际数量，以同次执行日志为准。2026-11-21 的历史核对记录保存在当次验收机器的 `.sisyphus/evidence/microduck-integrated-20261119/validation/20261121-unified-image/report.md`。
 
 本节不固定日期或计数。当前 local evidence 的解析规则（`docs/STATUS.md` 有同一规则）：
 
