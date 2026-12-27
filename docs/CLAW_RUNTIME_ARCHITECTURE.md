@@ -71,13 +71,17 @@ CLI `tool test` 复用 facade 既有 admitted 单工具链（`start_tool` → �
 
 一次 request lease 固定以下值直到请求结束：`provider`、`agent_config.model`、policy/tool bindings、runtime generation 和 snapshot fingerprint。配置更新只影响新 lease；旧 lease 不会因为 UI 设置变化而改变。
 
+`activate` 和 `lease_for` 都先锁定 `active`，再访问 `history`。历史租约在同一读锁内核对工作区并登记计数。配置激活在写锁内复核租约计数，保证在复核与发布之间，旧工作区的历史请求无法取得新租约。
+
 成功更新按 activation mutex 串行化，并以 base generation 与 write epoch 检测冲突：每次成功激活（包括不发布 snapshot 的延迟保存）都递增 epoch，`prepare` 记录的 base epoch 不一致时 `activate` 返回 Conflict。候选验证和 provider 构建在保存前完成。若 patch 不含 `agent.max_concurrent_runs` 或 `runtime.max_outstanding_runs`（`patch_requires_restart` 是这两个字段的单一事实源），则持久化配置、更新 workspace binding（如有）、记录快照历史并发布 candidate。若 patch 包含任一字段，则保存完整 patch 后不发布 candidate、不更新 workspace binding，也不写入快照历史；该 patch 的所有字段（包括 workspace 和热更新字段）都延迟到重启后生效。存在活跃 lease 时，含 `workspace.root` 的混合延迟补丁仍按 workspace 守卫拒绝（候选按整包校验 workspace 规则）。
 
-当前实现的失败边界尚不能保证磁盘和内存总是一起回滚。配置保存先写入并同步临时文件，再把旧主文件移为备份，把临时文件移为主文件，最后同步父目录。若移动临时文件失败，代码会尝试恢复备份，但忽略恢复失败；若新主文件已替换而父目录同步失败，保存返回错误，主文件可能是新配置，而 active snapshot 仍是旧配置。`RuntimeFacade::update_config` 在 snapshot 激活后更新 retention 设置。候选校验会排除无效的 retention 上限，正常启动也会先绑定 storage limiter；后续更新失败主要意味着锁中毒或内部绑定不变量被破坏。此时调用方仍会收到错误，但配置文件和 active snapshot 已改变。
+配置保存先写入并同步临时文件，再把旧主文件移为备份，把临时文件移为主文件，最后在 Unix 上同步父目录。若替换失败，代码尝试恢复已有备份。恢复也失败时，返回的错误同时包含激活和恢复两个原因。若替换成功但父目录同步失败，保存返回错误，主文件已可读到新配置，active snapshot 仍是旧配置。非 Unix 平台通过测试注入覆盖目录同步错误。
+
+`RuntimeFacade::update_config` 在 snapshot 激活后更新 retention 设置。候选校验会排除无效的 retention 上限，正常启动也会先绑定 storage limiter。后续更新失败主要意味着锁中毒或内部绑定不变量被破坏。此时调用方仍会收到错误，但配置文件和 active snapshot 已改变。
 
 延迟补丁成功保存后，active snapshot、generation、fingerprint、workspace binding 和历史保持不变。`ConfigUpdateResult.generation` 与 `fingerprint` 指向当前 active snapshot，`changed_fields` 列出完整 patch 的纯字段路径（无后缀；整包相位由 `restart_required` 与 `active_for_new_requests` 表达），`active_for_new_requests` 为 `false`。`restart_required` 描述本次 patch 是否包含这两个需重启字段，不代表进程中是否还留有此前延迟保存的配置。后续只包含热更新字段的 patch 可以返回 `restart_required = false` 并更新 active snapshot；保存 overlay 时仍会保留先前延迟的字段，重启后再据此创建 admission budget 和 outstanding capacity。
 
-热更新会先持久化再发布；延迟补丁会先持久化再返回当前 active identity，不发布候选。候选验证、provider 构建、generation 与 epoch 冲突发生在保存前。主文件替换后的回滚语义仍有上述边界；目录同步失败可能导致磁盘与 active snapshot 不一致。Retention 更新失败属于激活后的内部不变量故障（对延迟结果刷新的是当前 active 的旧上限，通常无变化；若失败，调用方收到错误而延迟补丁已持久化），需要让调用方获得与已激活状态一致的结果，不应扩展成常驻的不确定状态机。形式化 `SnapshotActivation` 模型已覆盖正常激活、延迟（Defer）与重启（Restart）转换；尚未覆盖主文件替换后的目录同步失败，也未细化 write epoch 的并发竞争（由 Rust 单测 `deferred_activation_conflicts_with_candidate_prepared_before_it` 覆盖）。
+形式化模型 `SnapshotActivation` 用 `visibleConfig` 表示正常重读可见的文件值。目录同步失败时，文件替换已经发生，控制器在发布前返回错误，正常重启可能读到新值。模型检查发布前后的快照、历史与租约身份。单次保存抽象为整值替换，稀疏字段合并、掉电耐久性及 write epoch 竞争需要独立验证。Rust 测试 `directory_sync_failure_explicitly_reports_save_error` 核对保存错误和主文件内容，`deferred_activation_conflicts_with_candidate_prepared_before_it` 核对延迟保存后的旧候选冲突。
 
 生产 presentation code 不得调用 `Agent::set_model`、直接替换 provider，或自行实现 rollback。需要切换模型时必须通过 `RuntimeController::prepare`/`activate`。新的配置字段只有在共享资源实际随之更新且结果能说明其生效阶段后，才可加入热更新。
 

@@ -1,16 +1,9 @@
 -------------------- MODULE SnapshotActivation --------------------
-\* Finite abstraction of RuntimeController::prepare/activate plus the
-\* restart-required deferral: a deferred patch advances only deferredConfig
-\* (the durable overlay applied by the next restart) and never publishes.
-\* Restart promotes deferredConfig to the next generation. The controller
-\* write epoch is not modeled here; Rust tests cover that boundary. The
-\* post-rename parent-directory sync is modeled as DirectorySyncFailure:
-\* the activation rename has already succeeded, so active/disk/history
-\* advance to the new snapshot; when the parent-directory sync fails the
-\* operation returns Err and the candidate is recorded durability-failed.
-\* The config does not roll back the activated rename; residual visibility
-\* and durability recovery belongs to the upper layer (matching runtime
-\* publish_file semantics), and no resident uncertain state machine is kept.
+\* Each save replaces one abstract value. diskGeneration/diskConfig track
+\* the file baseline of the published snapshot. visibleConfig tracks what
+\* a normal read sees, including a rename that returned a directory sync
+\* error before publication. Sparse merges, write epochs and power loss
+\* are outside this model.
 EXTENDS Naturals, TLC
 
 CONSTANTS Candidates, LeaseIds, Configs, NoGeneration, NoConfig
@@ -31,14 +24,14 @@ NextGeneration(generation) ==
       [] generation = "generation-1" -> "generation-2"
       [] OTHER -> NoGeneration
 
-VARIABLES activeGeneration, activeConfig, diskGeneration, diskConfig, deferredConfig,
+VARIABLES activeGeneration, activeConfig, diskGeneration, diskConfig, deferredConfig, visibleConfig,
           history, candidateBase, candidateConfig, candidateState,
           candidateGeneration, failedAtGeneration, failedAtConfig,
           leaseGeneration, leaseConfig, lastEvent,
           failureActiveGeneration, failureActiveConfig,
           failureDiskGeneration, failureDiskConfig, failureHistory
 
-vars == <<activeGeneration, activeConfig, diskGeneration, diskConfig, deferredConfig,
+vars == <<activeGeneration, activeConfig, diskGeneration, diskConfig, deferredConfig, visibleConfig,
          history, candidateBase, candidateConfig, candidateState,
          candidateGeneration, failedAtGeneration, failedAtConfig,
          leaseGeneration, leaseConfig, lastEvent,
@@ -50,6 +43,7 @@ Init ==
     /\ activeConfig = "base"
     /\ diskGeneration = "generation-0"
     /\ diskConfig = "base"
+    /\ visibleConfig = "base"
     /\ deferredConfig = NoConfig
     /\ history = [g \in Generations |-> IF g = "generation-0" THEN "base" ELSE NoConfig]
     /\ candidateBase = [c \in Candidates |-> NoGeneration]
@@ -74,17 +68,16 @@ Prepare(c, targetConfig) ==
     /\ candidateConfig' = [candidateConfig EXCEPT ![c] = targetConfig]
     /\ candidateState' = [candidateState EXCEPT ![c] = "prepared"]
     /\ lastEvent' = "prepare"
-    /\ UNCHANGED <<activeGeneration, activeConfig, diskGeneration, diskConfig, deferredConfig,
+    /\ UNCHANGED <<activeGeneration, activeConfig, diskGeneration, diskConfig, deferredConfig, visibleConfig,
                     history, candidateGeneration, failedAtGeneration, failedAtConfig,
                     leaseGeneration, leaseConfig, failureActiveGeneration, failureActiveConfig,
                     failureDiskGeneration, failureDiskConfig, failureHistory>>
 
-PrepareFailure(c) ==
-    /\ candidateState[c] = "empty"
-    /\ candidateState' = [candidateState EXCEPT ![c] = "failed"]
+RecordFailure(c, outcome, event) ==
+    /\ candidateState' = [candidateState EXCEPT ![c] = outcome]
     /\ failedAtGeneration' = [failedAtGeneration EXCEPT ![c] = activeGeneration]
     /\ failedAtConfig' = [failedAtConfig EXCEPT ![c] = activeConfig]
-    /\ lastEvent' = "failure"
+    /\ lastEvent' = event
     /\ failureActiveGeneration' = activeGeneration
     /\ failureActiveConfig' = activeConfig
     /\ failureDiskGeneration' = diskGeneration
@@ -94,10 +87,19 @@ PrepareFailure(c) ==
                     history, candidateBase, candidateConfig, candidateGeneration,
                     leaseGeneration, leaseConfig>>
 
-Activate(c) ==
+PrepareFailure(c) ==
+    /\ candidateState[c] = "empty"
+    /\ RecordFailure(c, "failed", "failure")
+    /\ UNCHANGED visibleConfig
+
+Ready(c) ==
     /\ candidateState[c] = "prepared"
     /\ candidateBase[c] = activeGeneration
     /\ activeGeneration # "generation-2"
+
+Activate(c) ==
+    /\ Ready(c)
+    /\ visibleConfig' = candidateConfig[c]
     /\ LET nextGeneration == NextGeneration(activeGeneration)
        IN /\ activeGeneration' = nextGeneration
           /\ activeConfig' = candidateConfig[c]
@@ -111,13 +113,10 @@ Activate(c) ==
                     leaseGeneration, leaseConfig, failureActiveGeneration, failureActiveConfig,
                     failureDiskGeneration, failureDiskConfig, failureHistory>>
 
-\* A restart-required patch is persisted for the next restart without
-\* publishing a snapshot: active state, history and leases stay unchanged and
-\* only deferredConfig (the durable overlay) advances.
+\* A restart-required save is visible without publishing a snapshot.
 Defer(c) ==
-    /\ candidateState[c] = "prepared"
-    /\ candidateBase[c] = activeGeneration
-    /\ activeGeneration # "generation-2"
+    /\ Ready(c)
+    /\ visibleConfig' = candidateConfig[c]
     /\ candidateState' = [candidateState EXCEPT ![c] = "deferred"]
     /\ deferredConfig' = candidateConfig[c]
     /\ lastEvent' = "defer"
@@ -127,19 +126,19 @@ Defer(c) ==
                     failureActiveGeneration, failureActiveConfig, failureDiskGeneration,
                     failureDiskConfig, failureHistory>>
 
-\* Restart adopts the deferred overlay as the next immutable snapshot.
+\* A normal reload reads the latest replacement, even after a sync error.
 Restart ==
-    /\ deferredConfig # NoConfig
+    /\ deferredConfig # NoConfig \/ visibleConfig # diskConfig
     /\ activeGeneration # "generation-2"
     /\ LET nextGeneration == NextGeneration(activeGeneration)
        IN /\ activeGeneration' = nextGeneration
-          /\ activeConfig' = deferredConfig
+          /\ activeConfig' = visibleConfig
           /\ diskGeneration' = nextGeneration
-          /\ diskConfig' = deferredConfig
-          /\ history' = [history EXCEPT ![nextGeneration] = deferredConfig]
+          /\ diskConfig' = visibleConfig
+          /\ history' = [history EXCEPT ![nextGeneration] = visibleConfig]
           /\ deferredConfig' = NoConfig
           /\ lastEvent' = "restart"
-    /\ UNCHANGED <<candidateBase, candidateConfig, candidateState, candidateGeneration,
+    /\ UNCHANGED <<visibleConfig, candidateBase, candidateConfig, candidateState, candidateGeneration,
                     failedAtGeneration, failedAtConfig, leaseGeneration, leaseConfig,
                     failureActiveGeneration, failureActiveConfig, failureDiskGeneration,
                     failureDiskConfig, failureHistory>>
@@ -147,70 +146,26 @@ Restart ==
 RejectStale(c) ==
     /\ candidateState[c] = "prepared"
     /\ candidateBase[c] # activeGeneration
-    /\ candidateState' = [candidateState EXCEPT ![c] = "stale"]
-    /\ failedAtGeneration' = [failedAtGeneration EXCEPT ![c] = activeGeneration]
-    /\ failedAtConfig' = [failedAtConfig EXCEPT ![c] = activeConfig]
-    /\ lastEvent' = "failure"
-    /\ failureActiveGeneration' = activeGeneration
-    /\ failureActiveConfig' = activeConfig
-    /\ failureDiskGeneration' = diskGeneration
-    /\ failureDiskConfig' = diskConfig
-    /\ failureHistory' = history
-    /\ UNCHANGED <<activeGeneration, activeConfig, diskGeneration, diskConfig, deferredConfig,
-                    history, candidateBase, candidateConfig, candidateGeneration,
-                    leaseGeneration, leaseConfig>>
+    /\ RecordFailure(c, "stale", "failure")
+    /\ UNCHANGED visibleConfig
 
 RejectActivation(c) ==
-    /\ candidateState[c] = "prepared"
-    /\ candidateBase[c] = activeGeneration
-    /\ activeGeneration # "generation-2"
-    /\ candidateState' = [candidateState EXCEPT ![c] = "failed"]
-    /\ failedAtGeneration' = [failedAtGeneration EXCEPT ![c] = activeGeneration]
-    /\ failedAtConfig' = [failedAtConfig EXCEPT ![c] = activeConfig]
-    /\ lastEvent' = "failure"
-    /\ failureActiveGeneration' = activeGeneration
-    /\ failureActiveConfig' = activeConfig
-    /\ failureDiskGeneration' = diskGeneration
-    /\ failureDiskConfig' = diskConfig
-    /\ failureHistory' = history
-    /\ UNCHANGED <<activeGeneration, activeConfig, diskGeneration, diskConfig, deferredConfig,
-                    history, candidateBase, candidateConfig, candidateGeneration,
-                    leaseGeneration, leaseConfig>>
+    /\ Ready(c)
+    /\ RecordFailure(c, "failed", "failure")
+    /\ UNCHANGED visibleConfig
 
-\* Post-rename parent-directory sync failure. The activation rename has
-\* already succeeded, so active/disk/history advance to the new snapshot;
-\* the sync failure returns Err and records the candidate durability-failed
-\* against that new snapshot. The config does not roll back the activated
-\* rename; residual visibility/durability recovery belongs to the upper
-\* layer, and no resident uncertain state machine is kept.
+\* Config::save_patch returns before RuntimeController::activate publishes.
 DirectorySyncFailure(c) ==
-    /\ candidateState[c] = "prepared"
-    /\ candidateBase[c] = activeGeneration
-    /\ activeGeneration # "generation-2"
-    /\ LET nextGeneration == NextGeneration(activeGeneration)
-       IN /\ activeGeneration' = nextGeneration
-          /\ activeConfig' = candidateConfig[c]
-          /\ diskGeneration' = nextGeneration
-          /\ diskConfig' = candidateConfig[c]
-          /\ history' = [history EXCEPT ![nextGeneration] = candidateConfig[c]]
-          /\ candidateState' = [candidateState EXCEPT ![c] = "failed"]
-          /\ failedAtGeneration' = [failedAtGeneration EXCEPT ![c] = nextGeneration]
-          /\ failedAtConfig' = [failedAtConfig EXCEPT ![c] = candidateConfig[c]]
-          /\ lastEvent' = "failure"
-          /\ failureActiveGeneration' = nextGeneration
-          /\ failureActiveConfig' = candidateConfig[c]
-          /\ failureDiskGeneration' = nextGeneration
-          /\ failureDiskConfig' = candidateConfig[c]
-          /\ failureHistory' = history'
-    /\ UNCHANGED <<candidateBase, candidateConfig, candidateGeneration, deferredConfig,
-                    leaseGeneration, leaseConfig>>
+    /\ Ready(c)
+    /\ RecordFailure(c, "failed", "syncFailure")
+    /\ visibleConfig' = candidateConfig[c]
 
 BindCurrentLease(l) ==
     /\ leaseGeneration[l] = NoGeneration
     /\ leaseGeneration' = [leaseGeneration EXCEPT ![l] = activeGeneration]
     /\ leaseConfig' = [leaseConfig EXCEPT ![l] = activeConfig]
     /\ lastEvent' = "lease"
-    /\ UNCHANGED <<activeGeneration, activeConfig, diskGeneration, diskConfig, deferredConfig,
+    /\ UNCHANGED <<activeGeneration, activeConfig, diskGeneration, diskConfig, deferredConfig, visibleConfig,
                     history, candidateBase, candidateConfig, candidateState, candidateGeneration,
                     failedAtGeneration, failedAtConfig, failureActiveGeneration, failureActiveConfig,
                     failureDiskGeneration, failureDiskConfig, failureHistory>>
@@ -222,7 +177,7 @@ RestoreLease(l, generation) ==
     /\ leaseGeneration' = [leaseGeneration EXCEPT ![l] = generation]
     /\ leaseConfig' = [leaseConfig EXCEPT ![l] = history[generation]]
     /\ lastEvent' = "lease"
-    /\ UNCHANGED <<activeGeneration, activeConfig, diskGeneration, diskConfig, deferredConfig,
+    /\ UNCHANGED <<activeGeneration, activeConfig, diskGeneration, diskConfig, deferredConfig, visibleConfig,
                     history, candidateBase, candidateConfig, candidateState, candidateGeneration,
                     failedAtGeneration, failedAtConfig, failureActiveGeneration, failureActiveConfig,
                     failureDiskGeneration, failureDiskConfig, failureHistory>>
@@ -246,6 +201,7 @@ TypeOK ==
     /\ activeConfig \in Configs
     /\ diskGeneration \in Generations
     /\ diskConfig \in Configs
+    /\ visibleConfig \in Configs
     /\ deferredConfig \in ConfigValues
     /\ history \in [Generations -> ConfigValues]
     /\ candidateBase \in [Candidates -> GenerationValues]
@@ -256,7 +212,7 @@ TypeOK ==
     /\ failedAtConfig \in [Candidates -> ConfigValues]
     /\ leaseGeneration \in [LeaseIds -> GenerationValues]
     /\ leaseConfig \in [LeaseIds -> ConfigValues]
-    /\ lastEvent \in {"initial", "prepare", "failure", "activate", "lease", "defer", "restart"}
+    /\ lastEvent \in {"initial", "prepare", "failure", "syncFailure", "activate", "lease", "defer", "restart"}
     /\ failureActiveGeneration \in GenerationValues
     /\ failureActiveConfig \in ConfigValues
     /\ failureDiskGeneration \in GenerationValues
@@ -274,6 +230,11 @@ LeaseSnapshotsStayBound ==
         THEN TRUE
         ELSE leaseConfig[l] = history[leaseGeneration[l]]
 
+\* A newer generation can also match history. Check the original pair across steps.
+BoundLeasesAreImmutable ==
+    [][\A l \in LeaseIds : leaseGeneration[l] # NoGeneration
+        => UNCHANGED <<leaseGeneration[l], leaseConfig[l]>>]_vars
+
 ActivatedCandidateMatchesHistory ==
     \A c \in Candidates :
         IF candidateState[c] = "activated" THEN
@@ -281,9 +242,7 @@ ActivatedCandidateMatchesHistory ==
             /\ history[candidateGeneration[c]] = candidateConfig[c]
         ELSE TRUE
 
-\* A deferred candidate is never published in-process: it has no snapshot
-\* generation and the active/history/disk state remains untouched until
-\* Restart.
+\* Defer assigns no snapshot generation to this candidate.
 DeferredCandidateDoesNotPublish ==
     \A c \in Candidates :
         IF candidateState[c] = "deferred" THEN
@@ -313,13 +272,43 @@ StaleCandidateWasRejected ==
         ELSE TRUE
 
 FailurePreservesPublishedState ==
-    IF lastEvent = "failure" THEN
+    IF lastEvent \in {"failure", "syncFailure"} THEN
         /\ activeGeneration = failureActiveGeneration
         /\ activeConfig = failureActiveConfig
         /\ diskGeneration = failureDiskGeneration
         /\ diskConfig = failureDiskConfig
         /\ history = failureHistory
     ELSE TRUE
+
+\* Compare every transition to its actual pre-state, including a previous
+\* replacement that is still visible after an ordinary failure.
+FileStep ==
+    /\ lastEvent' \in {"failure", "syncFailure"} =>
+        UNCHANGED <<activeGeneration, activeConfig, diskGeneration, diskConfig,
+                    history, deferredConfig, candidateGeneration, leaseGeneration, leaseConfig>>
+    /\ CASE lastEvent' = "syncFailure" ->
+                \E c \in Candidates :
+                    /\ candidateState[c] = "prepared"
+                    /\ candidateState'[c] = "failed"
+                    /\ visibleConfig' = candidateConfig[c]
+          [] lastEvent' = "activate" -> visibleConfig' = activeConfig'
+          [] lastEvent' = "defer" -> visibleConfig' = deferredConfig'
+          [] lastEvent' = "restart" -> activeConfig' = visibleConfig /\ UNCHANGED visibleConfig
+          [] OTHER -> UNCHANGED visibleConfig
+
+FileEffects == [][FileStep]_vars
+
+\* A distinct candidate can be prepared and every eligible candidate can
+\* reach the post-rename failure through an explicit Next step.
+DirectorySyncFailureReachable ==
+    \A c \in Candidates :
+        /\ lastEvent = "initial" =>
+            ENABLED (Next /\ candidateState'[c] = "prepared"
+                          /\ candidateBase'[c] = activeGeneration /\ candidateConfig'[c] # activeConfig)
+        /\ candidateState[c] = "prepared" /\ candidateBase[c] = activeGeneration
+            /\ activeGeneration # "generation-2" =>
+            ENABLED (Next /\ lastEvent' = "syncFailure" /\ candidateState'[c] = "failed"
+                          /\ visibleConfig' = candidateConfig[c] /\ UNCHANGED activeConfig)
 
 Spec == Init /\ [][Next]_vars
 
