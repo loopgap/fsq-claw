@@ -4,6 +4,7 @@ from pathlib import Path
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import shutil
@@ -118,10 +119,22 @@ class BuildCacheContracts(unittest.TestCase):
             self.assertIn("Microduck build cache is already in use", result.stderr)
             self.assertEqual(arguments, [])
 
+    def test_unknown_or_misplaced_profile_fails_before_building(self):
+        target = "aarch64-unknown-linux-gnu"
+        for args in (("--unknown",), (target, "--microduck"), ("--microduck", "--microduck"),
+                     ("--microduck", "unknown")):
+            with self.subTest(args=args):
+                result = subprocess.run(["sh", str(self.repo / "scripts/check-microduck-linux.sh"), *args],
+                                        env=self.environment, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("Usage: check-microduck-linux.sh", result.stderr)
+                self.assertFalse((self.root / "target").exists())
+
     def test_host_rust_compiler_is_fixed_for_both_deployment_targets(self):
         cargo_environment = self.root / "cargo-environment"
         claw_arguments = self.root / "cargo-claw-arguments"
         gateway_arguments = self.root / "cargo-gateway-arguments"
+        probe_arguments = self.root / "cargo-probe-arguments"
         compiler = '''#!/bin/sh
 output=
 while [ "$#" -gt 0 ]; do
@@ -139,10 +152,14 @@ chmod 700 "$output"
 case "$1" in
     --version) printf 'fixture cargo\n';;
     fetch) exit 0;;
-    tree) printf 'libsqlite3-sys feature "unlock_notify"\n';;
-    rustc|build)
+    tree) printf 'libsqlite3-sys feature "unlock_notify"\n%s\n' "$*";;
+    build)
+        printf '%s\n' "$@" > "$CLAW_TEST_PROBE_ARGS"
+        exit 48;;
+    rustc)
         if [ -f "$CLAW_TEST_CLAW_ARGS" ]; then
             printf '%s\n' "$@" > "$CLAW_TEST_GATEWAY_ARGS"
+            if [ "$CLAW_TEST_PROFILE" = microduck ]; then exit 0; fi
             exit 48
         fi
         printf '%s\n' "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER-}" \
@@ -159,17 +176,33 @@ esac
                            MICRODUCK_AARCH64_QEMU=str(self.bin / "qemu"),
                            CLAW_TEST_CARGO_ENV=str(cargo_environment),
                            CLAW_TEST_CLAW_ARGS=str(claw_arguments),
+                           CLAW_TEST_PROBE_ARGS=str(probe_arguments),
                            CLAW_TEST_GATEWAY_ARGS=str(gateway_arguments), ORIGIN="poison-origin")
         environment.pop("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", None)
-        for target in ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"):
-            with self.subTest(target=target):
+        targets = ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
+        output = self.root / "packages"
+        environment["MICRODUCK_BUILD_DIR"] = str(output)
+        for target, profile in itertools.product(targets, ("linux-embedded", "microduck")):
+            with self.subTest(target=target, profile=profile):
                 cargo_environment.unlink(missing_ok=True)
                 claw_arguments.unlink(missing_ok=True)
                 gateway_arguments.unlink(missing_ok=True)
-                environment["MICRODUCK_BUILD_DIR"] = str(self.root / target)
-                result = subprocess.run(["sh", str(self.repo / "scripts/check-microduck-linux.sh"), target],
+                probe_arguments.unlink(missing_ok=True)
+                environment["CLAW_TEST_PROFILE"] = profile
+                options = ["--microduck"] if profile == "microduck" else []
+                result = subprocess.run(["sh", str(self.repo / "scripts/check-microduck-linux.sh"), *options, target],
                                         env=environment, capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 48, result.stderr)
+                directory = output / "microduck" if profile == "microduck" else output
+                for report in ("tree", "sqlite-features"):
+                    self.assertIn("--features " + profile, (directory / f"{report}-{target}.txt").read_text())
+                self.assertIn("--features linux-embedded", (output / f"tree-{target}.txt").read_text())
+                self.assertEqual(probe_arguments.exists(), profile == "microduck")
+                if profile == "microduck":
+                    self.assertEqual(probe_arguments.read_text().splitlines(), [
+                        "build", "--locked", "-p", "claw-device-bridge", "--example", "microduck_observe",
+                        "--target", target, "--profile", "embedded-release",
+                    ])
                 values = dict(line.split("=", 1) for line in cargo_environment.read_text().splitlines())
                 self.assertEqual(values.get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"),
                                  environment["MICRODUCK_X86_64_CC"])
@@ -179,6 +212,8 @@ esac
                 gateway_args = gateway_arguments.read_text().splitlines()
                 self.assertEqual(claw_args[0], "rustc", claw_args)
                 self.assertEqual(claw_args[claw_args.index("-p") + 1], "claw")
+                self.assertIn("--no-default-features", claw_args)
+                self.assertEqual(claw_args[claw_args.index("--features") + 1], profile)
                 self.assertEqual(gateway_args[0], "rustc", gateway_args)
                 self.assertEqual(gateway_args[gateway_args.index("-p") + 1], "claw-gateway")
                 self.assertEqual(gateway_args[gateway_args.index("--bin") + 1], "claw-gateway")

@@ -80,12 +80,14 @@ cargo build --locked --release -p claw-gui --no-default-features --features nati
 | `win-dev` | Windows 轻量开发 | 无云 provider、网络、TUI 与 sandbox |
 | `linux-runtime` | Linux x86_64 服务运行 | 云 provider、网络、shell、sandbox、keyring；无 TUI |
 | `linux-embedded` | 嵌入式 Linux 基线 | 文件只读能力与 device bridge；不编入 shell/cloud/TUI/network/sandbox/keyring |
+| `microduck` | Microduck 研究档 | 在 `linux-embedded` 上装配设备扩展，支持只读巡检，运动需独立 socket 和显式授权 |
 | `minimal` | 最小运行时基线 | SQLite memory/checkpoint 与 file/search；额外排除 platform 和 device bridge |
 
 生产构建只选择一个高层 capability profile。嵌入式构建必须 `--no-default-features`；`--all-features` 仅用于仓库全量兼容性检查（桌面 profile 有意优先），不能当作嵌入式产物。交叉编译与产物检查见 [DEV.md](docs/DEV.md#profile-与迁移验证)：
 
 ```bash
-sh scripts/check-microduck-linux.sh   # 固定 Linux 镜像内生成并检查 x86_64 / AArch64 产物
+sh scripts/check-microduck-linux.sh               # 通用档
+sh scripts/check-microduck-linux.sh --microduck   # 研究档，附只读采样器
 ```
 
 CI 用真实 AArch64 GNU linker 检查 ELF 架构并对宿主执行 5 MiB 上限门禁。这只证明可链接产物与体积；发布前仍需 QEMU（适用时）与设备 HIL 验证。

@@ -30,6 +30,24 @@ Agent socket 是每行一个 JSON-RPC 2.0 对象；请求 id 为非负整数，�
 
 写入领取与人工停止通过同一个原子状态确定先后。已经领取的 FakeIo 写入可以在停止被接受后完成并保留原动作的 `Applied`；交接完成后不会再提交旧周期。若同步 I/O 挂起，`pending` 会保持为真，不能承诺交接延迟、物理静止或停止距离。原有平滑和控制器历史保持上游语义。该补丁需独立审查、控制环性能评估、设备 ACL 验证和匹配设备、固件及校准的 HIL 才可考虑移除 `--fake` 限制。
 
+## 构建研究档
+
+在统一验证镜像内从仓库根运行。默认的 `linux-embedded` 宿主用于通用无界面服务，传入设备 socket 时会拒绝启动。需要通过宿主查询 MicroDuck 健康状态时，显式选择 `--microduck`。省略目标会依次构建 x86_64 和 AArch64。
+
+```sh
+export MICRODUCK_BUILD_DIR=/repo/.tmp/microduck-linux-build
+export CARGO_TARGET_DIR=/target
+target=x86_64-unknown-linux-gnu
+sh scripts/check-microduck-linux.sh --microduck "$target"
+package="$MICRODUCK_BUILD_DIR/microduck/$target"
+python3 -B tools/embodied/smoke_gateway.py "$package/bin/claw" \
+  "$package/bin/claw-gateway" /path/to/x86_64/robotd
+```
+
+联调用下文[固定来源构建](#固定来源的离线发布构建)得到的同架构 `robotd`。测试会启动独立的 FakeIo 进程，检查健康与强制不健康两种结果、事件流、确认和回放。交叉构建时将目标设为 `aarch64-unknown-linux-gnu`，在匹配的 Linux 环境中运行联调。
+
+两档共享编译缓存和构建锁。通用档输出到 `$MICRODUCK_BUILD_DIR/$target`，研究档及其依赖树和加载记录单独放在 `$MICRODUCK_BUILD_DIR/microduck/` 下。运行宿主和 Gateway 时保留包内 `bin/` 与 `lib/claw/` 的相对位置。研究档另带独立采样器 `$package/bin/microduck_observe`，可在下节直接作为 `probe` 使用。板端 `deploy-bundle` 只收录宿主、Gateway 与显式提供的 `robotd`，采样器需单独取出，保存到实验目录。
+
 ## 只读观测实验
 
 在 Linux 上从 fsq-claw 根目录构建独立示例。先用本节指定的补丁启动私有的 `robotd --fake --no-policy`，令 `AGENT_SOCKET` 指向它的 `--agent-socket` 绝对路径。探针通过单独连接串行调用 `agent.observe`。每次新建目录保存轨迹，二进制与记录均放在正式安装目录 `/opt/fsq-claw` 和运行数据目录 `/var/lib/claw-agent` 之外。

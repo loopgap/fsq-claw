@@ -59,7 +59,7 @@ CLI、TUI、桌面与 headless host 的 Agent 对话都从 `RuntimeFacade` 进�
 
 Linux `claw serve` 也使用 `RuntimeFacade`。一个宿主绑定一个操作者身份和持久线程，socket 目录仅限其所有者访问。可选 Rust 网关核对 HTTP 凭据后转发身份，宿主核对同 UID 的 Unix 对端和运行所属线程。确认时还核对当前等待动作的快照指纹及事件序号，然后恢复原 `run_id`。每次订阅先发送快照，遇到序号缺口时重新读取快照。
 
-Microduck 巡检通过受信宿主指定 `robotd` socket 来启用。`RuntimeServices` 注册只读 `microduck_health`，并把规范化的 socket 路径加入新快照的指纹。健康与运动工具实现位于扩展 crate `claw-microduck`（单向依赖 `claw-api`/`claw-device-bridge`，不反向依赖 runtime/tools；测试夹具经 dev-dependency 引用 `claw-tools`）；宿主经 `ExtensionHost` 契约装配、注册工具并绑定原始 scope 解析器。单独的巡检装配只授予 `device-read`；Linux 宿主同时指定独立 agent socket 并显式启用运动时，使用 `start_with_microduck_motion` 注册受限运动工具及其 capability。宿主把健康与运动工具绑定到同一物理资源，daemon session 和动作反馈另行核对；该端点绑定不证明真机设备身份或校准。工具仍由同一 `ExecutionKernel` 校验并审计。[开发说明](DEV.md#linux-无界面宿主) · [Microduck 仿真补丁](../integrations/microduck/README.md)
+启用 `microduck` feature 的受信宿主通过指定 `robotd` socket 启用巡检。`RuntimeServices` 注册只读 `microduck_health`，并把规范化的 socket 路径加入新快照的指纹。健康与运动工具实现位于扩展 crate `claw-microduck`（单向依赖 `claw-api`/`claw-device-bridge`，不反向依赖 runtime/tools；测试夹具经 dev-dependency 引用 `claw-tools`）；宿主经 `ExtensionHost` 契约装配、注册工具并绑定原始 scope 解析器。单独的巡检装配只授予 `device-read`；Linux 宿主同时指定独立 agent socket 并显式启用运动时，使用 `RuntimeServices::start_with_extension` 注册受限运动工具及其 capability。宿主把健康与运动工具绑定到同一物理资源，daemon session 和动作反馈另行核对；该端点绑定不证明真机设备身份或校准。工具仍由同一 `ExecutionKernel` 校验并审计。[开发说明](DEV.md#linux-无界面宿主) · [Microduck 仿真补丁](../integrations/microduck/README.md)
 
 已绑定 Microduck 的快照通过 `GET /v1/runtime` 提供 `microduck` 描述。描述列出健康工具的 RPC、权限名称、超时、帧限制和参数要求，并区分固定源码、FakeIo 和实机证据。API 47 是固定上游的参考版本。设备停止仍由 `robotd` 负责，`robot.stop` 的语义限于清除速度意图；停止 ACK 不证明安全状态已经确认。运动默认关闭，显式装配的动作证据目前仅在 `--fake` 中验证，实机运动限制与物理目标达到仍未验收。描述与已注册工具共享约束，旧版只读快照的指纹算法继续适用。[HTTP 契约](specs/claw-http-v1.openapi.json)
 

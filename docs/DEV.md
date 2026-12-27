@@ -62,9 +62,9 @@ Microduck 的仿真与训练依赖在独立的 `microduck_rl` checkout 中安装
 先在开发机启动 `robotd --fake`，再为 Claw 创建同一账户拥有的私有 socket 目录。以下示例在 x86_64 Linux 开发机使用已有的 `robotd` socket。两个进程可共享账户，并分别使用自己的运行时目录。
 
 ```bash
-sh scripts/check-microduck-linux.sh x86_64-unknown-linux-gnu
+sh scripts/check-microduck-linux.sh --microduck x86_64-unknown-linux-gnu
 install -d -m 0700 "$XDG_RUNTIME_DIR/claw"
-./.tmp/microduck-linux-build/x86_64-unknown-linux-gnu/bin/claw serve \
+./.tmp/microduck-linux-build/microduck/x86_64-unknown-linux-gnu/bin/claw serve \
   --socket "$XDG_RUNTIME_DIR/claw/runtime.sock" \
   --principal operator \
   --microduck-socket /run/robotd.sock
@@ -72,7 +72,7 @@ install -d -m 0700 "$XDG_RUNTIME_DIR/claw"
 
 离线请求使用 `microduck health`。配置可选的 `--model-socket` 后，宿主把模型请求交给网关。用同一运行目录里的 `bin/claw-gateway` 启动网关。`FSQ_GATEWAY_SOCKET` 指向宿主 socket，`FSQ_GATEWAY_PRINCIPAL` 与宿主一致，HTTP 客户端使用 `FSQ_GATEWAY_TOKEN`。先取 `GET /v1/runtime` 取得当前的线程和快照指纹，再提交请求。事件断流后从快照重新同步。[Rust 网关说明](../services/gateway-rust/README.md)
 
-首次部署可直接跟随 [README 的离线示例](../README.md#microduck-离线入门)。构建脚本在开发机运行；构建 ARM64 包时将目标参数替换为 `aarch64-unknown-linux-gnu`，在匹配架构的系统运行。复制时保留完整的 `bin/` 与 `lib/claw/` 相对目录及 SQLite 软链接，不能只复制宿主。Linux 包使用同一锁定源码构建的私有 SQLite，程序通过相对 RUNPATH 查找它；开发机自行运行 Cargo 时也须提供兼容的 SQLite 开发库。
+首次部署可直接跟随 [Microduck 离线入门](microduck-offline-quickstart.md)。构建脚本在开发机运行；构建 ARM64 包时将目标参数替换为 `aarch64-unknown-linux-gnu`，在匹配架构的系统运行。复制时保留完整的 `bin/` 与 `lib/claw/` 相对目录及 SQLite 软链接，不能只复制宿主。Linux 包使用同一锁定源码构建的私有 SQLite，程序通过相对 RUNPATH 查找它；开发机自行运行 Cargo 时也须提供兼容的 SQLite 开发库。
 
 `memory.path` 与 `workspace.memory_dir` 应始终指向同一组持久数据。记忆数据库首次启动会记录规范化的图库和记忆备份路径；其他宿主共用该库时必须使用相同布局。冲突时先停止相关宿主并核对配置，不要用新路径重新认领原数据。
 
@@ -80,7 +80,7 @@ install -d -m 0700 "$XDG_RUNTIME_DIR/claw"
 
 恢复旧数据库可能丢失快照之后的请求与动作记录。恢复前，备份目录会写入 `recovery-required-*.json`；恢复后及后续重启均暂停启动，等待人工核对已产生的外部效果。保持全部宿主停止，核对记录中的数据库、备份摘要、隔离原件和外部动作结果，再将对应记录的 `status` 改为 `reconciled`，填写非空 `reconciled_by` 与 `reconciliation_note`，保留文件并重新启动。无法确定结果时继续保留 `pending`。损坏或不完整的记录同样阻止启动；不要删除记录来绕过核对。
 
-单独使用 `--microduck-socket` 只装配健康工具 `microduck_health`，调用 `robot.health`。Linux 宿主同时提供 `--microduck-agent-socket` 与 `--allow-motion` 时，通过 `RuntimeServices::start_with_microduck_motion` 装配受限运动工具；两个 socket 必须不同，宿主显式关联其物理资源身份。健康与运动工具实现位于扩展 crate `claw-microduck`（单向依赖 `claw-api`/`claw-device-bridge`，不反向依赖 runtime/tools）；`RuntimeServices` 作为受信宿主装配、注册并绑定原始 scope 解析器。当前动作反馈证据来自 `robotd --fake`，端点绑定不证明真机身份、校准或物理任务成功。[Microduck 兼容补丁](../integrations/microduck/README.md)
+单独使用 `--microduck-socket` 只装配健康工具 `microduck_health`，调用 `robot.health`。Linux 宿主同时提供 `--microduck-agent-socket` 与 `--allow-motion` 时，通过 `RuntimeServices::start_with_extension` 装配受限运动工具；两个 socket 必须不同，宿主显式关联其物理资源身份。健康与运动工具实现位于扩展 crate `claw-microduck`（单向依赖 `claw-api`/`claw-device-bridge`，不反向依赖 runtime/tools）；`RuntimeServices` 作为受信宿主装配、注册并绑定原始 scope 解析器。当前动作反馈证据来自 `robotd --fake`，端点绑定不证明真机身份、校准或物理任务成功。[Microduck 兼容补丁](../integrations/microduck/README.md)
 
 `claw skill run <技能名> --args <JSON>` 使用 `RuntimeFacade` 执行已注册的固定技能，不调用模型；HTTP 请求在 `CommandRequest.skill_invocations` 中提供相同输入。权限、参数、预算、确认、取消和 ACK 仍走原执行链。Linux headless 的 `claw skill preview` 连接已有宿主，展示计划指纹、步骤和未绑定的前序结果字段，不执行工具、不确认动作，也不预约后续执行资源。实际运行继续检查权限及资源。
 
@@ -414,6 +414,7 @@ GPUI 界面内嵌的图标位于 `crates/claw-gui/src/native/icons/`：窗口 `i
 ```bash
 sh scripts/check-microduck-linux.sh
 sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu
+sh scripts/check-microduck-linux.sh --microduck aarch64-unknown-linux-gnu
 ```
 
 CI 检查宿主 ELF 架构、动态依赖、最高 glibc 符号版本、SHA-256 和 AArch64 可执行文件 5 MiB 上限。两种架构均随包携带由锁定源码构建的私有 SQLite，宿主通过相对 RUNPATH 加载 `lib/claw/libsqlite3.so.0`；复制时保留完整运行目录。可选 Rust 网关和私有库单独计量。设备发布前还需设备镜像和硬件在环测试，覆盖掉电恢复、存储耗尽、网络乱序和断开、看门狗、急停及长时间运行。
