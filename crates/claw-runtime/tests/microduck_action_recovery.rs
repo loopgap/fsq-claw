@@ -1809,7 +1809,11 @@ mod motion_owner_contract {
         started: Instant,
         stop_started: Instant,
     ) -> Value {
-        let cleared = tokio::time::timeout(Duration::from_secs(1), async {
+        // The daemon decays applied velocity over many frames after accepting stop.
+        // Charge both callers' reply and observation to the same total diagnostic budget.
+        let replied = Instant::now();
+        let deadline = stop_started + Duration::from_millis(MOTION_TIMEOUT_MS);
+        let cleared = tokio::time::timeout_at(deadline.into(), async {
             loop {
                 match observer.observe().await {
                     Ok(frame) => {
@@ -1848,6 +1852,8 @@ mod motion_owner_contract {
             "move_sequence": applied.sequence, "applied_ms": applied.applied_ms,
             "clear_observation": cleared.observation, "clear_ms": cleared.captured_ms,
             "move_us": stop_started.duration_since(started).as_micros(),
+            "stop_reply_us": replied.duration_since(stop_started).as_micros(),
+            "observe_clear_us": ended.duration_since(replied).as_micros(),
             "stop_us": ended.duration_since(stop_started).as_micros(),
             "total_us": ended.duration_since(started).as_micros(),
             "physical_execution": "unknown",
