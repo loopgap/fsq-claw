@@ -1434,7 +1434,9 @@ async fn model_request_prefixed(
             let remaining = budget
                 .deadline_uptime_ms
                 .checked_sub(clock.uptime_ms)
-                .and_then(|remaining| remaining.checked_sub(10))
+                .and_then(|remaining| {
+                    remaining.checked_sub(claw_platform::resource::BootClock::PRECISION_MS)
+                })
                 .filter(|remaining| *remaining > 0)
                 .context("model deadline expired")?
                 .min(ORDINARY_TIMEOUT_MS);

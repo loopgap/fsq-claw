@@ -1203,6 +1203,7 @@ name = "claw-platform"
 version = "0.0.1-beta.1"
 dependencies = [
  "dirs",
+ "rustix 1.1.4",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
