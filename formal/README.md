@@ -1,10 +1,12 @@
 # Runtime formal models
 
-The default gate checks bounded safety properties for admission, action recovery, request lifecycle, snapshot activation and configuration diagnostics. The [runtime review](../docs/specs/2026-12-17-runtime-architecture-and-formal-verification.md) maps them to the Rust implementation.
+The default gate checks bounded safety properties for admission, action recovery, request lifecycle, snapshot activation and configuration diagnostics. It also checks shutdown progress under the assumptions below. The [runtime review](../docs/specs/2026-12-17-runtime-architecture-and-formal-verification.md) maps the original models to the Rust implementation.
 
 - `RequestLifecycle` checks that every step after a claim preserves its original payload and run ID. A conflict that replaces the payload with another valid value violates `DurableClaimIsImmutable`.
 - `SnapshotActivation` checks the bound generation and config across every step. Rebinding an existing lease to another valid history entry violates `BoundLeasesAreImmutable`. A directory sync error after replacement changes the visible file while preserving the published snapshot and history. A normal restart reads the visible value. The model abstracts each save as one value. Field-level merges, write epochs and power loss require separate tests.
 - `ActionRecovery` includes startup quarantine and a durable `RecoveryRequired` stage before a prepared action becomes uncertain. Device execution and SQLite crash durability need independent evidence.
+- `AdmissionSafety` checks bounded execution and waiting, cancellation and the independent safety lane.
+- `AdmissionDrain` models two ordinary callers and one stop caller in the embedded facade. In `RuntimeFacade::start_in_mode` the admission read guard covers reservation through rejection or handoff. The shutdown writer waits for readers, then checks both lanes. `AdmissionBudget::wait_until_idle` must observe a release between inspection and suspension. Eventual close assumes finite submissions, weakly fair internal steps and backend completion. The model ends at close. Deadlines, Tokio scheduling, diagnostics, direct kernel callers and physical stop require separate tests.
 
 Run them from the repository root after placing the pinned TLA+ Tools jar at `.tmp/formal-tools/tla2tools-1.7.3.jar`:
 

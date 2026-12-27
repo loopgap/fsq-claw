@@ -22,6 +22,7 @@ PASS_MARKER = "Model checking completed. No error has been found."
 MODELS = (
     "ActivationDiagnostics",
     "AdmissionSafety",
+    "AdmissionDrain",
     "ActionRecovery",
     "RequestLifecycle",
     "SnapshotActivation",

@@ -180,7 +180,8 @@ mod tests {
         assert!(futures::poll!(&mut drain).is_pending());
         drop(active);
         assert!(futures::poll!(&mut drain).is_ready());
-        assert!(futures::poll!(budget.wait_until_idle()).is_ready());
+        let idle = std::pin::pin!(budget.wait_until_idle());
+        assert!(futures::poll!(idle).is_ready());
     }
 
     #[tokio::test]

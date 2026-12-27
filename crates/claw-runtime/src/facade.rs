@@ -492,8 +492,9 @@ enum RunAdmission {
 }
 
 struct RequestAdmission {
-    gate: tokio::sync::OwnedRwLockReadGuard<()>,
+    // An unpolled worker drops these in field order, before shutdown can take the writer.
     waiting: WaitingPermit,
+    gate: tokio::sync::OwnedRwLockReadGuard<()>,
     mode: RunAdmission,
     generation: u64,
     claim_started: oneshot::Sender<()>,
@@ -2969,32 +2970,36 @@ impl RuntimeFacade {
                 })?
             }
         };
-        let waiting = self
-            .enter_admission(admission_mode)
-            .map_err(RunStartError::rejected)?;
+        // The writer may already have finished or timed out before we acquired the gate.
+        let waiting = {
+            let phase = self.phase.read().await;
+            if *phase != LifecyclePhase::Running {
+                return Err(RunStartError::rejected(RuntimeFacadeError::NotAccepting(
+                    *phase,
+                )));
+            }
+            self.enter_admission(admission_mode)
+                .map_err(RunStartError::rejected)?
+        };
         let remaining = budget.remaining(BudgetPhase::Ordinary);
         let facade = Arc::clone(self);
         let worker_budget = budget.clone();
         let (_caller, mut disconnected) = oneshot::channel::<()>();
         let (claim_started, mut claim_handoff) = oneshot::channel();
+        #[cfg(all(feature = "robot", unix))]
+        let (stop_handoff_ready, stop_handoff_wait) = oneshot::channel();
+        let admission = RequestAdmission {
+            waiting,
+            gate,
+            mode: admission_mode,
+            generation: admission_generation,
+            claim_started,
+            #[cfg(all(feature = "robot", unix))]
+            stop_handoff_ready,
+        };
         // Only durable claim work outlives its caller; abandoned preparation releases admission.
         let worker = tokio::spawn(async move {
-            #[cfg(all(feature = "robot", unix))]
-            let (stop_handoff_ready, stop_handoff_wait) = oneshot::channel();
-            let start = facade.start_budgeted_inner(
-                request,
-                worker_budget,
-                tool_call,
-                RequestAdmission {
-                    gate,
-                    waiting,
-                    mode: admission_mode,
-                    generation: admission_generation,
-                    claim_started,
-                    #[cfg(all(feature = "robot", unix))]
-                    stop_handoff_ready,
-                },
-            );
+            let start = facade.start_budgeted_inner(request, worker_budget, tool_call, admission);
             #[cfg(all(feature = "robot", unix))]
             let start = async move {
                 tokio::pin!(start);
@@ -11290,6 +11295,16 @@ mod configured_model_tests {
         );
         hook.release.notify_one();
         shutdown.await.unwrap().unwrap();
+        let closed = std::pin::pin!(facade.start_with_admission(request));
+        let std::task::Poll::Ready(Err(failure)) = futures::poll!(closed) else {
+            panic!("admission spawned a worker after shutdown");
+        };
+        assert!(failure.request_not_admitted);
+        assert!(matches!(
+            failure.error,
+            RuntimeFacadeError::NotAccepting(LifecyclePhase::Closed)
+        ));
+        assert_eq!(facade.run_slots.snapshot().active, 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
