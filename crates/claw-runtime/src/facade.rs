@@ -492,6 +492,7 @@ enum RunAdmission {
 }
 
 struct RequestAdmission {
+    gate: tokio::sync::OwnedRwLockReadGuard<()>,
     waiting: WaitingPermit,
     mode: RunAdmission,
     generation: u64,
@@ -1199,7 +1200,7 @@ pub struct RuntimeFacade {
     /// lease; active runs keep their original immutable projection.
     tool_profiles: Arc<RwLock<HashMap<String, AgentToolProfile>>>,
     /// Admission gate shared by new/resumed runs and shutdown.
-    run_admission_gate: RwLock<()>,
+    run_admission_gate: Arc<RwLock<()>>,
     run_slots: Arc<AdmissionBudget>,
     diagnostic_slots: Arc<AdmissionBudget>,
     stop_slots: Arc<AdmissionBudget>,
@@ -1589,7 +1590,7 @@ impl RuntimeFacade {
                 "default-agent".to_string(),
                 AgentToolProfile::all(),
             )]))),
-            run_admission_gate: RwLock::new(()),
+            run_admission_gate: Arc::new(RwLock::new(())),
             run_capacity,
             outstanding_capacity,
             run_slots,
@@ -2945,6 +2946,29 @@ impl RuntimeFacade {
                 "host request limits differ from the runtime snapshot".to_string(),
             )));
         }
+        // Shutdown holds the writer while draining slots. Never reserve a slot behind it.
+        let gate = match Arc::clone(&self.run_admission_gate).try_read_owned() {
+            Ok(gate) => gate,
+            Err(_) => {
+                let phase = *self.phase.read().await;
+                if phase != LifecyclePhase::Running {
+                    return Err(RunStartError::rejected(RuntimeFacadeError::NotAccepting(
+                        phase,
+                    )));
+                }
+                // Binding a motion operator can also briefly hold the writer during startup.
+                tokio::time::timeout(
+                    budget.remaining(BudgetPhase::Ordinary),
+                    Arc::clone(&self.run_admission_gate).read_owned(),
+                )
+                .await
+                .map_err(|_| {
+                    RunStartError::rejected(ClawError::Execution(
+                        "request admission deadline expired before reservation".into(),
+                    ))
+                })?
+            }
+        };
         let waiting = self
             .enter_admission(admission_mode)
             .map_err(RunStartError::rejected)?;
@@ -2962,6 +2986,7 @@ impl RuntimeFacade {
                 worker_budget,
                 tool_call,
                 RequestAdmission {
+                    gate,
                     waiting,
                     mode: admission_mode,
                     generation: admission_generation,
@@ -3010,6 +3035,7 @@ impl RuntimeFacade {
         admission: RequestAdmission,
     ) -> Result<RunAccepted, RunStartError> {
         let RequestAdmission {
+            gate: _run_admission,
             waiting,
             mode: admission_mode,
             generation: admission_generation,
@@ -3017,7 +3043,6 @@ impl RuntimeFacade {
             #[cfg(all(feature = "robot", unix))]
             stop_handoff_ready,
         } = admission;
-        let _run_admission = self.run_admission_gate.read().await;
         let _agent_state = self.agent_state_gate.read().await;
         request.validate()?;
         budget
@@ -6328,7 +6353,10 @@ impl RuntimeFacade {
         // check below stays the fail-closed backstop.
         let _drained_slots = timeout_at(graceful_deadline, async {
             while self.run_slots.snapshot().active != 0 || self.stop_slots.snapshot().active != 0 {
-                tokio::task::yield_now().await;
+                tokio::join!(
+                    self.run_slots.wait_until_idle(),
+                    self.stop_slots.wait_until_idle()
+                );
             }
         })
         .await;
@@ -11215,6 +11243,53 @@ mod configured_model_tests {
         .await
         .expect("the full queue and detached write must release every work reservation");
         assert_eq!(facade.run_slots.snapshot().active, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_new_requests_before_reserving_a_slot() {
+        let (facade, services, _directory) = test_facade().await;
+        let hook = Arc::new(ShutdownSnapshotHook {
+            reached: Notify::new(),
+            release: Notify::new(),
+            terminal_waiting: Notify::new(),
+            pause_terminal: false,
+        });
+        *facade.shutdown_snapshot_hook.lock().unwrap() = Some(Arc::clone(&hook));
+        let shutting = Arc::clone(&facade);
+        let shutdown = tokio::spawn(async move { shutting.shutdown().await });
+        timeout(WORKER_STOP_TIMEOUT, hook.reached.notified())
+            .await
+            .unwrap();
+        let request = CommandRequest {
+            thread_id: "fault-thread".into(),
+            request_id: "during-shutdown".into(),
+            user_message: "arrived during shutdown".into(),
+            snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+            agent_id: None,
+            skill_invocations: None,
+            input_parts: Vec::new(),
+        };
+        let result = facade.start_with_admission(request.clone());
+        tokio::pin!(result);
+        let std::task::Poll::Ready(Err(failure)) = futures::poll!(&mut result) else {
+            panic!("admission waited behind the shutdown writer");
+        };
+        assert!(failure.request_not_admitted);
+        assert!(matches!(
+            failure.error,
+            RuntimeFacadeError::NotAccepting(LifecyclePhase::Quiescing)
+        ));
+        assert_eq!(facade.run_slots.snapshot().active, 0);
+        assert!(
+            services
+                .session_manager()
+                .get_request(RUNTIME_NAMESPACE, &request.thread_id, &request.request_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        hook.release.notify_one();
+        shutdown.await.unwrap().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
