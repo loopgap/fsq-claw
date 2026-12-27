@@ -134,7 +134,7 @@ class QualityProcessTests(unittest.TestCase):
             request.write_text(json.dumps(dict(step=step(
                 [sys.executable, '-B', '-c', "print('Ran 1 test in 0.01s'); print('OK')"]),
                 logPath=str(log), maxLogBytes=4096, quiet=True, logTailLines=5)), encoding='utf-8')
-            completed = subprocess.run([sys.executable, str(ROOT / 'scripts/quality-process.py'),
+            completed = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/quality-process.py'),
                                         '--request', str(request), '--result', str(result_path)],
                                        cwd=ROOT, capture_output=True, text=True, check=False)
             self.assertEqual(completed.returncode, 0, completed.stderr)

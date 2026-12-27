@@ -8,6 +8,7 @@ use base64::Engine;
 use hyper::Method;
 use hyper::header::{self, HeaderMap};
 use subtle::ConstantTimeEq;
+use tokio_rustls::rustls::crypto::{CryptoProvider, ring};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 use url::Url;
@@ -58,7 +59,16 @@ pub(super) fn load_tls(
     }
     let private_key =
         PrivateKeyDer::from_pem_file(private_key_path).context("could not read TLS private key")?;
-    let mut config = ServerConfig::builder()
+    #[expect(
+        deprecated,
+        reason = "The embedded gateway shares reqwest's ring backend until both can migrate together"
+    )]
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(ring::default_provider()));
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("could not enable the default TLS protocol versions")?
         .with_no_client_auth()
         .with_single_cert(certificates, private_key)
         .context("TLS certificate and private key do not form a valid server identity")?;

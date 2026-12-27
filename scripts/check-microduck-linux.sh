@@ -134,17 +134,18 @@ for target in $targets; do
     cargo fetch --locked --target "$target"
 done
 
+sqlite_sys=0.39.1
 archive=
-for candidate in "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/libsqlite3-sys-0.37.0.crate; do
+for candidate in "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/libsqlite3-sys-"$sqlite_sys".crate; do
     if [ -f "$candidate" ]; then
         [ -z "$archive" ] || { echo 'Multiple locked SQLite archives found' >&2; exit 1; }
         archive=$candidate
     fi
 done
 [ -n "$archive" ] || { echo 'Locked SQLite archive not found' >&2; exit 1; }
-checksum=$(awk '
+checksum=$(awk -v version="\"$sqlite_sys\"" '
     /^name = "libsqlite3-sys"$/ { found = 1; next }
-    found && /^version = / { if ($3 != "\"0.37.0\"") exit 1; next }
+    found && /^version = / { if ($3 != version) exit 1; next }
     found && /^checksum = / { gsub(/"/, "", $3); print $3; exit }
     /^\[\[package\]\]$/ { found = 0 }
 ' Cargo.lock)
@@ -153,9 +154,9 @@ printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c -
 sqlite_cache="$CARGO_TARGET_DIR/microduck-sqlite/$checksum"
 mkdir -p "$sqlite_cache"
 tar -xzf "$archive" -C "$sqlite_cache" --strip-components=1 \
-    libsqlite3-sys-0.37.0/sqlite3/sqlite3.c libsqlite3-sys-0.37.0/sqlite3/sqlite3.h
+    "libsqlite3-sys-$sqlite_sys/sqlite3/sqlite3.c" "libsqlite3-sys-$sqlite_sys/sqlite3/sqlite3.h"
 sqlite_src="$sqlite_cache/sqlite3"
-grep -Eq '^#define SQLITE_VERSION +"3\.51\.3"' "$sqlite_src/sqlite3.h"
+grep -Eq '^#define SQLITE_VERSION +"3\.54\.1"' "$sqlite_src/sqlite3.h"
 
 for target in $targets; do
     case "$target" in
@@ -168,7 +169,7 @@ for target in $targets; do
     cargo tree --locked -p claw --target "$target" --no-default-features \
         --features linux-embedded > "$output/tree-$target.txt"
     cargo tree --locked -p claw --target "$target" --no-default-features \
-        --features linux-embedded -e features -i libsqlite3-sys@0.37.0 > "$output/sqlite-features-$target.txt"
+        --features linux-embedded -e features -i "libsqlite3-sys@$sqlite_sys" > "$output/sqlite-features-$target.txt"
     grep -F 'libsqlite3-sys feature "unlock_notify"' "$output/sqlite-features-$target.txt"
     if grep -Eq 'libsqlite3-sys feature "(preupdate_hook|session|sqlcipher|bundled-sqlcipher|with-asan|loadable_extension)"' "$output/sqlite-features-$target.txt"; then
         echo 'Review SQLite compilation flags for the enabled features' >&2; exit 1
@@ -180,7 +181,7 @@ for target in $targets; do
         -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_DBSTAT_VTAB \
         -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_FTS5 \
         -DSQLITE_ENABLE_JSON1 -DSQLITE_ENABLE_LOAD_EXTENSION=1 \
-        -DSQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_STAT4 \
+        -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_STAT4 \
         -DSQLITE_SOUNDEX -DSQLITE_THREADSAFE=1 -DSQLITE_USE_URI -DHAVE_USLEEP=1 \
         -DHAVE_ISNAN -DHAVE_LOCALTIME_R -DSQLITE_ENABLE_UNLOCK_NOTIFY \
         -D_POSIX_THREAD_SAFE_FUNCTIONS "$sqlite_src/sqlite3.c" \

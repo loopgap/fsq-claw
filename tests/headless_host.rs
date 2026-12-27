@@ -20,17 +20,9 @@ impl Drop for Server {
     }
 }
 
-fn start(root: &Path, socket: &Path, model: &Path, robotd: &Path) -> Server {
-    let child = Command::new(env!("CARGO_BIN_EXE_claw"))
-        .current_dir(root)
-        .args(["serve", "--principal", "operator", "--socket"])
-        .arg(socket)
-        .arg("--model-socket")
-        .arg(model)
-        .arg("--microduck-socket")
-        .arg(robotd)
-        .env("FSQ_RESOURCE_PROFILE", "diagnostic")
-        .stdout(Stdio::null())
+fn start(host: &mut Command, socket: &Path) -> Server {
+    let child = host
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("start the headless Claw executable");
     wait_for_server(child, socket)
@@ -196,28 +188,42 @@ fn private_host_projects_runs_and_replays_after_restart() {
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let socket = root.join("claw.sock");
     let model = root.join("model.sock");
-    let robotd = root.join("robotd.sock");
     let model_listener = UnixListener::bind(&model).unwrap();
     model_listener.set_nonblocking(true).unwrap();
-    let listener = UnixListener::bind(&robotd).unwrap();
-    let robotd_thread = std::thread::spawn(move || {
-        for connection in listener.incoming().flatten() {
-            let mut stream = BufReader::new(connection);
-            let mut line = String::new();
-            if stream.read_line(&mut line).unwrap_or(0) == 0 {
-                continue;
+    let mut host = Command::new(env!("CARGO_BIN_EXE_claw"));
+    host.current_dir(root)
+        .args(["serve", "--principal", "operator", "--socket"])
+        .arg(&socket)
+        .arg("--model-socket")
+        .arg(&model)
+        .env("FSQ_RESOURCE_PROFILE", "diagnostic")
+        .stdout(Stdio::null());
+
+    #[cfg(feature = "microduck")]
+    let (robotd, robotd_thread) = {
+        let robotd = root.join("robotd.sock");
+        host.arg("--microduck-socket").arg(&robotd);
+        let listener = UnixListener::bind(&robotd).unwrap();
+        let thread = std::thread::spawn(move || {
+            for connection in listener.incoming().flatten() {
+                let mut stream = BufReader::new(connection);
+                let mut line = String::new();
+                if stream.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                if line.trim() == "stop" {
+                    break;
+                }
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], "robot.health");
+                let response = json!({"jsonrpc":"2.0","id":1,"result":{"healthy":true}});
+                if writeln!(stream.get_mut(), "{response}").is_err() {
+                    break;
+                }
             }
-            if line.trim() == "stop" {
-                break;
-            }
-            let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["method"], "robot.health");
-            let response = json!({"jsonrpc":"2.0","id":1,"result":{"healthy":true}});
-            if writeln!(stream.get_mut(), "{response}").is_err() {
-                break;
-            }
-        }
-    });
+        });
+        (robotd, thread)
+    };
 
     let mut config = claw_config::Config::default();
     config.workspace.root = root.to_path_buf();
@@ -225,11 +231,37 @@ fn private_host_projects_runs_and_replays_after_restart() {
     config.workspace.logs_dir = root.join("logs");
     config.workspace.temp_dir = root.join("temp");
     config.memory.path = root.join("memory.sqlite");
+    #[cfg(not(feature = "microduck"))]
+    {
+        std::fs::write(
+            root.join("SKILL.md"),
+            "---
+name: inspect
+description: Find the workspace configuration
+allowed_tools: [glob]
+execution:
+  steps:
+    - action: glob
+      args:
+        pattern: {from: literal, value: config.toml}
+---
+Find the workspace configuration.",
+        )
+        .unwrap();
+        config
+            .extensions
+            .skills
+            .push(claw_config::SkillSourceConfig {
+                path: root.to_path_buf(),
+                required: true,
+                timeout_ms: None,
+            });
+    }
     config
         .save(&root.join("config.toml"))
         .expect("write isolated configuration");
 
-    let server = start(root, &socket, &model, &robotd);
+    let server = start(&mut host, &socket);
     assert_eq!(
         std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
         0o600
@@ -347,6 +379,11 @@ fn private_host_projects_runs_and_replays_after_restart() {
         "snapshot_fingerprint":runtime["data"]["snapshot_fingerprint"],
         "agent_id":null
     });
+    #[cfg(not(feature = "microduck"))]
+    {
+        command["user_message"] = json!("inspect workspace");
+        command["skill_invocations"] = json!([{"skill":"inspect","arguments":{}}]);
+    }
     let mut forbidden = request("start", "", command.clone());
     forbidden["principal"] = json!("other");
     assert_eq!(rpc(&socket, forbidden)["data"]["code"], "forbidden");
@@ -382,14 +419,47 @@ fn private_host_projects_runs_and_replays_after_restart() {
         rpc(&socket, request("confirm", id, invalid_confirm))["data"]["code"],
         "conflict"
     );
+    // ACK compacts the request and drops its message history.
+    let pending = rpc(&socket, request("snapshot", id, Value::Null));
+    assert_eq!(pending["type"], "result", "{pending}");
+    let snapshot = &pending["data"];
+    assert_eq!(snapshot["state"], "completed_pending_ack", "{snapshot}");
+    assert_eq!(snapshot["ack_required"], true);
+    assert_eq!(snapshot["run_id"], id);
+    assert_eq!(snapshot["request_id"], command["request_id"]);
+    let reply = snapshot["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .unwrap_or_else(|| panic!("missing final reply before ACK for run {id}: {snapshot}"));
+    assert_eq!(reply["role"], "Assistant", "{reply}");
+    let content = reply["content"].as_str().expect("assistant reply text");
+    let output: Value = serde_json::from_str(content).expect("assistant reply JSON");
+    #[cfg(feature = "microduck")]
+    assert_eq!(output["healthy"], true, "{output}");
+    #[cfg(not(feature = "microduck"))]
+    {
+        assert_eq!(output["outcome"], "succeeded", "{output}");
+        let skill = &output["skills"][0];
+        assert_eq!(skill["skill"], "inspect");
+        assert_eq!(skill["outcome"], "succeeded");
+        let step = &skill["steps"][0];
+        assert_eq!(step["action"], "glob");
+        assert_eq!(step["outcome"], "done");
+        let message = step["message"].as_str().expect("glob result text");
+        let paths: Vec<std::path::PathBuf> = serde_json::from_str(message).expect("glob path list");
+        assert_eq!(paths, [root.join("config.toml")]);
+    }
     assert_eq!(
         rpc(&socket, request("ack", id, Value::Null))["type"],
         "result"
     );
-    assert_eq!(
-        rpc(&socket, request("snapshot", id, Value::Null))["data"]["state"],
-        "completed"
-    );
+    let completed = rpc(&socket, request("snapshot", id, Value::Null));
+    assert_eq!(completed["type"], "result", "{completed}");
+    assert_eq!(completed["data"]["state"], "completed");
+    assert_eq!(completed["data"]["ack_required"], false);
+    assert_eq!(completed["data"]["messages"], json!([]), "{completed}");
+    assert_eq!(completed["data"]["run_id"], id);
+    assert_eq!(completed["data"]["request_id"], command["request_id"]);
     command["request_id"] = json!("inspect-v2");
     invalid_budget["body"] = command.clone();
     invalid_budget["budget"]["boot_id"] = json!(clock.boot_id);
@@ -417,14 +487,7 @@ fn private_host_projects_runs_and_replays_after_restart() {
         }
     }
 
-    let mut denied_child = Command::new(env!("CARGO_BIN_EXE_claw"))
-        .current_dir(root)
-        .args(["serve", "--principal", "operator", "--socket"])
-        .arg(&socket)
-        .arg("--microduck-socket")
-        .arg(&robotd)
-        .env("FSQ_RESOURCE_PROFILE", "diagnostic")
-        .stdout(Stdio::null())
+    let mut denied_child = host
         .stderr(Stdio::piped())
         .spawn()
         .expect("start without a restart permit");
@@ -449,20 +512,24 @@ fn private_host_projects_runs_and_replays_after_restart() {
         .request_restart()
         .expect("grant restart after old process exited");
 
-    let _restarted = start(root, &socket, &model, &robotd);
+    let _restarted = start(&mut host, &socket);
     let replay = rpc(&socket, request("start", "", command.clone()));
     assert_eq!(replay["data"]["run_id"], id, "{replay}");
     assert_eq!(replay["data"]["replay"], true);
 
     command["request_id"] = json!("inspect-2");
     command["user_message"] = json!("online model request");
+    command.as_object_mut().unwrap().remove("skill_invocations");
     let rejected = rpc(&socket, request("start", "", command));
     assert_eq!(rejected["data"]["code"], "unavailable", "{rejected}");
     assert_eq!(
         model_listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
-    let mut stop = UnixStream::connect(&robotd).expect("connect fixture");
-    stop.write_all(b"stop\n").expect("stop fixture");
-    robotd_thread.join().expect("fixture thread");
+    #[cfg(feature = "microduck")]
+    {
+        let mut stop = UnixStream::connect(&robotd).expect("connect fixture");
+        stop.write_all(b"stop\n").expect("stop fixture");
+        robotd_thread.join().expect("fixture thread");
+    }
 }

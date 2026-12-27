@@ -3,8 +3,9 @@ use std::sync::Arc;
 use claw_api::{Tool, ToolExecutionContext, ToolPolicyHint, ToolRisk};
 use claw_device_bridge::{
     Device, DeviceMessage, RobotAck, RobotAckStage, RobotCommandEnvelope, RobotController,
-    RobotControllerOptions, RobotDeviceCapabilities, RobotLimits, RobotProtocolMode,
-    RobotTelemetry, SafetyEnvelope, mock::MockDevice,
+    RobotControllerOptions, RobotDeviceCapabilities, RobotGuardedTelemetry, RobotLimits,
+    RobotOperatingState, RobotProtocolMode, RobotTelemetry, RobotTelemetryCapabilities,
+    SafetyEnvelope, mock::MockDevice,
 };
 use claw_tools::RobotTool;
 use serde_json::json;
@@ -71,8 +72,7 @@ async fn v2_context_dispatch_requires_registry_action_fingerprint() {
     assert!(error.to_string().contains("trusted action fingerprint"));
 }
 
-#[tokio::test]
-async fn v2_tool_binds_envelope_to_trusted_context_and_terminal_ack() {
+async fn guarded_controller() -> (Arc<MockDevice>, Arc<RobotController>) {
     let mut device = MockDevice::new("robot");
     device.connect().await.unwrap();
     let device = Arc::new(device);
@@ -89,26 +89,42 @@ async fn v2_tool_binds_envelope_to_trusted_context_and_terminal_ack() {
                 supports_sequence_rejection: true,
                 supports_deadline: true,
                 supports_protective_stop_ack: true,
-                telemetry: Default::default(),
+                telemetry: RobotTelemetryCapabilities {
+                    actual_velocity: true,
+                    device_timestamp: true,
+                    clearance: true,
+                },
             })
             .unwrap(),
         ))
         .await;
-    let controller = Arc::new(RobotController::with_options(
-        device.clone(),
-        limits.clone(),
-        RobotControllerOptions {
-            protocol_mode: RobotProtocolMode::V2,
-            safety_envelope: SafetyEnvelope::from_limits(&limits),
-            ..RobotControllerOptions::default()
-        },
-    ));
+    let envelope = SafetyEnvelope {
+        max_acceleration_mm_s2: Some(500),
+        max_deceleration_mm_s2: Some(700),
+        max_jerk_mm_s3: Some(1_200),
+        min_clearance_mm: Some(100),
+        safety_margin_mm: Some(10),
+        max_telemetry_age_ms: Some(500),
+        max_device_timestamp_age_ms: Some(500),
+        ..SafetyEnvelope::from_limits(&limits)
+    };
+    let controller = Arc::new(RobotController::guarded(device.clone(), limits, envelope));
     controller.negotiate_capabilities().await.unwrap();
-    controller
-        .record_telemetry(RobotTelemetry::nominal())
-        .await
-        .unwrap();
-    controller.acquire_lease("claw").await.unwrap();
+    (device, controller)
+}
+
+fn guarded_telemetry(telemetry: RobotTelemetry) -> RobotGuardedTelemetry {
+    RobotGuardedTelemetry {
+        telemetry,
+        actual_linear_mm_s: 0,
+        actual_angular_mdeg_s: 0,
+        device_timestamp_ms: 1,
+        clearance_mm: 200,
+        device_session_id: "session-1".to_string(),
+    }
+}
+
+async fn queue_ack(device: &MockDevice, stage: RobotAckStage) {
     device
         .push_response(DeviceMessage::rx(
             serde_json::to_vec(&RobotAck {
@@ -116,17 +132,30 @@ async fn v2_tool_binds_envelope_to_trusted_context_and_terminal_ack() {
                 command_id: "action-v2".to_string(),
                 device_session_id: "session-1".to_string(),
                 sequence: 1,
-                stage: RobotAckStage::Applied,
+                stage,
                 error_code: None,
             })
             .unwrap(),
         ))
         .await;
+}
 
-    let tool = RobotTool::new(controller, "claw");
-    let context = ToolExecutionContext::new("claw", "action-v2")
+fn trusted_context() -> ToolExecutionContext {
+    ToolExecutionContext::new("claw", "action-v2")
         .with_snapshot_fingerprint(Some("snapshot-trusted".to_string()))
-        .with_action_fingerprint("action-trusted");
+        .with_action_fingerprint("action-trusted")
+}
+
+#[tokio::test]
+async fn v2_tool_binds_envelope_to_trusted_context_and_terminal_ack() {
+    let (device, controller) = guarded_controller().await;
+    controller
+        .record_guarded_telemetry(guarded_telemetry(RobotTelemetry::nominal()))
+        .await
+        .unwrap();
+    controller.acquire_lease("claw").await.unwrap();
+    queue_ack(&device, RobotAckStage::Applied).await;
+    let tool = RobotTool::new(controller, "claw");
     let output = tool
         .execute_output_with_context(
             json!({
@@ -135,13 +164,14 @@ async fn v2_tool_binds_envelope_to_trusted_context_and_terminal_ack() {
                 "angular_mdeg_s": 0,
                 "duration_ms": 100
             }),
-            &context,
+            &trusted_context(),
         )
         .await
         .unwrap();
     let output: serde_json::Value = serde_json::from_str(&output.text_projection()).unwrap();
     assert_eq!(output["application_status"], "applied");
     assert_eq!(output["ack_stage"], "applied");
+    assert_eq!(output["post_action_state"]["lease_active"], true);
 
     let sent = device.sent_messages().await;
     assert_eq!(sent.len(), 2);
@@ -199,9 +229,8 @@ async fn robot_status_reports_live_safety_state() {
 
 #[tokio::test]
 async fn robot_observe_reads_telemetry_from_device() {
-    let mut device = MockDevice::new("robot");
-    device.connect().await.unwrap();
-    let device = Arc::new(device);
+    let (device, controller) = guarded_controller().await;
+    let tool = RobotTool::new(controller, "claw");
     let telemetry = RobotTelemetry {
         sequence: 0,
         mode: claw_device_bridge::RobotMode::Active,
@@ -210,11 +239,22 @@ async fn robot_observe_reads_telemetry_from_device() {
         faults: Vec::new(),
     };
     device
-        .push_response(claw_device_bridge::DeviceMessage::rx(
-            serde_json::to_vec(&telemetry).unwrap(),
+        .push_response(DeviceMessage::rx(serde_json::to_vec(&telemetry).unwrap()))
+        .await;
+    let error = tool
+        .execute(json!({"action": "observe"}))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("guarded telemetry is missing or incomplete")
+    );
+    device
+        .push_response(DeviceMessage::rx(
+            serde_json::to_vec(&guarded_telemetry(telemetry.clone())).unwrap(),
         ))
         .await;
-    let tool = RobotTool::new(Arc::new(RobotController::new(device)), "claw");
 
     let observed: RobotTelemetry =
         serde_json::from_str(&tool.execute(json!({"action": "observe"})).await.unwrap()).unwrap();
@@ -225,45 +265,44 @@ async fn robot_observe_reads_telemetry_from_device() {
 
 #[tokio::test]
 async fn robot_safety_output_distinguishes_transport_application_from_safe_state() {
-    let mut device = MockDevice::new("robot");
-    device.connect().await.unwrap();
-    let controller = Arc::new(RobotController::new(Arc::new(device)));
-    let tool = RobotTool::new(controller, "claw");
-
-    let stop: serde_json::Value =
-        serde_json::from_str(&tool.execute(json!({"action": "stop"})).await.unwrap()).unwrap();
-
-    assert_eq!(stop["request_status"], "request_sent");
-    assert_eq!(stop["request_transport"], "host_write_succeeded");
-    assert_eq!(stop["application_status"], "unconfirmed");
-    assert_eq!(stop["safe_state"], "unconfirmed");
-    assert_eq!(stop["safe_state_confirmed"], false);
-    assert_eq!(
-        stop["safe_state_confirmation_source"],
-        "device_ack_unavailable"
-    );
+    for action in ["stop", "emergency_stop"] {
+        let (device, controller) = guarded_controller().await;
+        queue_ack(&device, RobotAckStage::Applied).await;
+        let tool = RobotTool::new(controller.clone(), "claw");
+        let error = tool
+            .execute_output_with_context(json!({"action": action}), &trusted_context())
+            .await
+            .expect_err("an Applied ACK cannot prove a safe stop");
+        assert!(
+            error
+                .to_string()
+                .contains("Applied does not prove SafeState")
+        );
+        let status = controller.status().await;
+        assert!(status.stop_pending);
+        assert_eq!(
+            status.operating_state,
+            RobotOperatingState::RecoveryRequired
+        );
+        assert_eq!(device.sent_messages().await.len(), 2);
+    }
 }
 
 #[tokio::test]
 async fn robot_emergency_stop_reports_unconfirmed_device_safe_state() {
-    let mut device = MockDevice::new("robot");
-    device.connect().await.unwrap();
-    let controller = Arc::new(RobotController::new(Arc::new(device)));
-    let tool = RobotTool::new(controller, "claw");
-
-    let emergency_stop: serde_json::Value = serde_json::from_str(
-        &tool
-            .execute(json!({"action": "emergency_stop"}))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-
-    assert_eq!(emergency_stop["request_status"], "request_sent");
-    assert_eq!(emergency_stop["request_transport"], "host_write_succeeded");
-    assert_eq!(emergency_stop["application_status"], "unconfirmed");
-    assert_eq!(emergency_stop["safe_state"], "unconfirmed");
-    assert_eq!(emergency_stop["safe_state_confirmed"], false);
+    let (device, controller) = guarded_controller().await;
+    let tool = RobotTool::new(controller.clone(), "claw");
+    tool.execute_output_with_context(json!({"action": "emergency_stop"}), &trusted_context())
+        .await
+        .expect_err("a successful host write without an ACK cannot confirm a safe stop");
+    let status = controller.status().await;
+    assert!(status.emergency_stopped);
+    assert!(status.stop_pending);
+    assert_eq!(
+        status.operating_state,
+        RobotOperatingState::RecoveryRequired
+    );
+    assert_eq!(device.sent_messages().await.len(), 2);
 }
 
 #[tokio::test]
@@ -308,27 +347,39 @@ async fn robot_read_actions_declare_no_external_side_effect() {
 /// next model turn does not depend on remembering to poll `status`/`observe`.
 #[tokio::test]
 async fn every_state_changing_action_ends_with_a_bounded_state_dump() {
-    let mut device = MockDevice::new("robot");
-    device.connect().await.unwrap();
-    let controller = Arc::new(RobotController::new(Arc::new(device)));
-    controller
-        .record_telemetry(RobotTelemetry::nominal())
-        .await
-        .unwrap();
-    let tool = RobotTool::new(controller, "claw");
+    for action in ["stop", "emergency_stop"] {
+        let (device, controller) = guarded_controller().await;
+        controller
+            .record_guarded_telemetry(guarded_telemetry(RobotTelemetry::nominal()))
+            .await
+            .unwrap();
+        let tool = RobotTool::new(controller, "claw");
+        let acquire: serde_json::Value =
+            serde_json::from_str(&tool.execute(json!({"action": "acquire"})).await.unwrap())
+                .unwrap();
+        assert_eq!(acquire["post_action_state"]["lease_active"], true);
 
-    let acquire: serde_json::Value =
-        serde_json::from_str(&tool.execute(json!({"action": "acquire"})).await.unwrap()).unwrap();
-    assert_eq!(acquire["post_action_state"]["lease_active"], true);
-
-    let stop: serde_json::Value =
-        serde_json::from_str(&tool.execute(json!({"action": "stop"})).await.unwrap()).unwrap();
-    let state = &stop["post_action_state"];
-    assert_eq!(state["connected"], true);
-    assert_eq!(state["telemetry_fresh"], true);
-    assert_eq!(state["telemetry"]["mode"], "idle");
-    // The dump must not weaken the fail-safe reporting the snapshot sits next to.
-    assert_eq!(stop["safe_state"], "unconfirmed");
+        queue_ack(&device, RobotAckStage::SafeState).await;
+        let output = tool
+            .execute_output_with_context(json!({"action": action}), &trusted_context())
+            .await
+            .unwrap();
+        let stop: serde_json::Value = serde_json::from_str(&output.text_projection()).unwrap();
+        assert_eq!(stop["request_status"], "request_sent");
+        assert_eq!(stop["request_transport"], "host_write_succeeded");
+        assert_eq!(stop["application_status"], "safe_state");
+        assert_eq!(stop["ack_stage"], "safe_state");
+        assert_eq!(stop["safe_state"], "confirmed");
+        assert_eq!(stop["safe_state_confirmed"], true);
+        assert_eq!(stop["safe_state_confirmation_source"], "device_ack");
+        let state = &stop["post_action_state"];
+        assert_eq!(state["connected"], true);
+        assert_eq!(state["telemetry_fresh"], true);
+        assert_eq!(state["telemetry"]["mode"], "idle");
+        assert_eq!(state["lease_active"], false);
+        assert_eq!(state["stop_pending"], false);
+        assert_eq!(state["emergency_stopped"], action == "emergency_stop");
+    }
 }
 
 /// The action enum is persisted inside checkpoints and `ToolActionRecord`

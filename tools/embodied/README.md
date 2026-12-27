@@ -1,6 +1,6 @@
 # 离线事件回放
 
-使用[开发规范](../../docs/DEV.md#开发工具链)规定的受管 Python：本地门禁为 3.15.0b1，CI 为 3.15.2，按实际入口记录版本；无需第三方包。先创建 `.tmp/venv-claw-dev`，以下命令从 `tools/embodied` 目录执行。输入是本地 NDJSON 文件，每行一个由 `claw_api::RuntimeEvent` 序列化的事件。程序不会连接设备或远程服务。`microduck_rl` 使用独立的 Python 3.12.16 环境，不要混用。
+使用[开发规范](../../docs/DEV.md#开发工具链)规定的受管 Python，回放与观测分析仅使用标准库。先创建 `.tmp/venv-claw-dev`，以下命令从 `tools/embodied` 目录执行。输入是本地 NDJSON 文件，每行一个由 `claw_api::RuntimeEvent` 序列化的事件。程序不会连接设备或远程服务。`microduck_rl` 使用独立的 Python 3.12.16 环境，不要混用。
 
 ```powershell
 $python = '../../.tmp/venv-claw-dev/Scripts/python.exe'
@@ -21,6 +21,61 @@ $python = '../../.tmp/venv-claw-dev/Scripts/python.exe'
 `skill-draft` 输出到标准输出，不自动安装或写入 Skill 目录。设备、版本和结果来源由使用者提供，并不由程序验证。`review_required` 位于正文：现有加载器拒绝 frontmatter 中的额外字段，也不会把正文中的标记作为审批机制。请人工核对来源、结果和设备观察后再决定是否使用草稿。
 
 `openai_bridge.py` 供真实模型测试驱动使用：它将 Claw 请求转换为 OpenAI Responses，处理工具名称映射，并在有界的进程内缓存中保留续传状态。Sol/Terra 的真实模型回归使用该桥和模拟健康工具；生产 `OpenAIProvider` 的原生 Responses 接入仍待实施。桥的缓存随进程退出而消失，生产配置与凭据管理仍由宿主负责。普通离线回放、评测和仿真测试无需 API key。
+
+## 观测与条件跟踪
+
+`observations.py` 读取一次有限采集的 NDJSON 文件，或用 `-` 读取标准输入。可从 [Microduck FakeIo](../../integrations/microduck/README.md#只读观测实验) 采集，也可复跑 [MuJoCo 球体对照实验](../../integrations/microduck/README.md#球体接触对照实验)。
+
+```bash
+python3 -B observations.py /path/to/trace.ndjson
+python3 -B observations.py - --watch contacts 1 < /path/to/trace.ndjson
+```
+
+第一条命令输出一份 JSON 汇总。第二条在读取过程中监测标量 `contacts >= 1`，每次确认变化立即输出一行，最后输出带 `condition` 的汇总。首次确认为 `met` 或 `unmet`，已满足后失效为 `lost`，再次满足为 `restored`。事件保留来源、会话、确认序号、首帧与确认帧的时隙和源时间。初次满足可能来自初始状态。观测只描述对应时间的条件，动作归因、完成确认和重试仍由原执行链负责。
+
+判定须有连续两个时隙给出相同判断，两次都在各自时隙结束前或结束时返回，源时间递增且间隔小于两个周期。空值、缺槽、读错、重复采集与超期均打断连续证据。`condition.state` 取最后一个时隙的确认结果，缺少结束标记或尾部证据不足时为 `unknown`。流中断前已输出的事件只作历史记录，静默期间不会产生新的时效保证。
+
+在 `microduck.fake_io` 轨迹中，`loop_hz` 首次非零读数之前的零值计入 `warmup_samples`，跳过频率极值和阈值判定。全程预热的采集仍可为 `complete`，频率条件为 `unknown`，无法据此比较。首次非零读数之后的零值按实测频率处理。
+
+### 采集格式与退出码
+
+```jsonl
+{"schema":"claw.observations.v1","source":"lab.example","slots":3,"period_ms":10}
+{"slot":0,"started_us":32,"latency_us":230,"session":"a","sequence":1,"captured_ms":10,"signals":{"contacts":1,"position_m":[0,0,0.049]}}
+{"slot":1,"started_us":10012,"latency_us":510,"session":"a","sequence":4,"captured_ms":20,"signals":{"contacts":1,"position_m":[0,0,0.048]}}
+{"slot":2,"started_us":20100,"latency_us":310,"error":"busy"}
+{"end":true}
+```
+
+- 每行最多 16 KiB，1–4096 个时隙，周期 1–60000 ms。源与会话名最长 128 字符。同次采集保持会话固定，`sequence` 严格递增，允许其他读者占用中间序号。源时间回退、重复键和结束标记后的记录都会触发输入错误。
+- `slot` 从 0 起算。`started_us` 是距采集起点的本地单调时间，`latency_us` 是本次尝试耗时，失败也纳入分位数。`captured_ms` 只在源时钟内比较。每次采集最多 64 个信号，每个名称最多 64 字符。数值须有限，向量维度固定且上限为 128，空数组或 `null` 表示缺测。
+- `attempts` 统计尝试，`samples` 统计去除错误和重复时间戳后的帧，信号各自统计有效值。`missing_slots`、`rpc_errors`、`repeated_captures` 和 `late_slots` 分别记录缺槽、错误、重读与超期。上例曾确认接触，末尾读错，报告为 `degraded`，条件为 `unknown`。
+- 退出码 0 要求 `status=complete`，启用跟踪时还要求最终条件为 `met`。降级、中断、条件未满足或未知返回 1。参数、格式或文件错误返回 2。中断时保留完整记录可供分析，截断的 JSON 行按格式错误处理。
+
+## 登记、核对和对比实验
+
+每次采集使用独立文件名，同一组实验放在一个目录。运行[球体接触对照实验](../../integrations/microduck/README.md#球体接触对照实验)后，在仓库根目录继续使用刚才的 `$trial`。两次登记都引用采集时保存的标准输出 JSON，工具会核对引擎版本、会话和原始轨迹摘要，保留抬升时刻。
+
+```bash
+for run in control lift; do
+  python3 -B tools/embodied/trials.py record "$trial/$run.ndjson" --scenario sphere-drop \
+    --environment mujoco4 --build "$trial/$run.json"
+done
+python3 -B tools/embodied/trials.py list "$trial"
+python3 -B tools/embodied/trials.py compare "$trial/control.ndjson" "$trial/lift.ndjson" --watch contacts 1
+```
+
+Microduck 采集可绑定 CI 的 `artifact-manifest.json` 和对应产物，或绑定 `build-microduck-robotd.py` 输出的 `build.json` 和 `robotd`。登记时校验提交身份、锁文件摘要格式、产物文件名、字节数和 SHA-256。下面沿用[只读观测实验](../../integrations/microduck/README.md#只读观测实验)的 `$trial`，令 `$build` 指向该次采集使用的 [robotd 构建目录](../../integrations/microduck/README.md#固定来源的离线发布构建)。
+
+```bash
+python3 -B tools/embodied/trials.py record "$trial/observations.ndjson" --scenario idle \
+  --environment bench-a --build "$build/build.json" --artifact "$build/robotd"
+```
+
+- `microduck_observe` 只产出 `microduck.fake_io`。来自独立硬件采集器的 `microduck.hardware` 轨迹还需 `--device DEVICE_ID --calibration FILE`。登记保存设备标识及非空校准文件摘要。设备来源、校准有效性和实际装载的二进制由实验人员核实。
+- `record` 在轨迹旁以硬链接原子创建同名 `.trial.json` 收据，重复登记会报错。归档时成对保留原文件名。清单和二进制在登记时读取，之后 `list` 和 `compare` 只读本地轨迹与收据，重新校验元数据、收据校验和及轨迹字节。摘要用于发现文件变化，来源认证另需签名或可信采集证据。
+- `list` 仅列当前目录，任一记录损坏即报错。`compare` 需要不同会话、相同场景、环境、周期与时隙数，完整采集且末尾条件已确认，源时间间隔须小于两个周期。FakeIo 可与同条件硬件对照，两份硬件记录还需设备和校准一致。球体实验只与球体实验比较。
+- 退出 0 表示操作成功。可比时 `delta` 为候选减基准的失效和恢复次数，双方最终都为 `met` 也可有差值。不可比时退出 1，JSON 给出 `reasons` 和 `delta=null`。输入或文件错误退出 2，诊断写入标准错误。
 
 ## Rust 网关与官方仿真联调
 

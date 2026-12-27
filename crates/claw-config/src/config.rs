@@ -2353,6 +2353,8 @@ max_device_timestamp_age_ms = 200
             message.contains("同步配置目录失败"),
             "unexpected error: {message}"
         );
+        let visible: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(visible.agent.name, "After");
 
         // 接缝只消费一次；后续保存恢复正常，不残留常驻故障态。
         let follow_up = before.save(&path);

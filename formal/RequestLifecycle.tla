@@ -242,6 +242,10 @@ ReplayAndConflictKeepClaim ==
     (replayedBy # {} \/ conflictedBy # {})
         => createdRuns = 1 /\ runId = Run1 /\ requestPayload \in Payloads
 
+\* A different well-typed payload must not replace the original claim.
+DurableClaimIsImmutable ==
+    [][requestState # "Unclaimed" => UNCHANGED <<requestPayload, runId>>]_vars
+
 SingleConfirmationResume ==
     resumeCount <= 1
         /\ (resumeCount = 1 => resumeOwner \in Clients)
