@@ -666,12 +666,17 @@ async fn killed_after_prepared_reopens_uncertain_without_resending() {
 // The daemon deliberately rejects a second connection while move owns a lease.
 mod motion_owner_contract {
     use super::*;
+    use claw_api::microduck::{MOTION_DEADLINE_HORIZON_MS, MOTION_TIMEOUT_MS};
     use claw_api::{
         ChatRequest, CommandRequest, FunctionCall, Provider, Response, RunLifecycleState,
         StreamChunk, ToolCall,
     };
+    use claw_device_bridge::microduck_agent::{Applied, StopAction};
     use claw_runtime::ToolActionRecord;
     use sqlx::Connection;
+    use std::path::Path;
+    use std::time::Instant;
+    use tokio::net::UnixStream;
     use tokio::sync::oneshot;
 
     #[derive(Default)]
@@ -1564,23 +1569,21 @@ mod motion_owner_contract {
         assert!(replay);
         assert_eq!(models, 0);
     }
-    #[tokio::test]
-    #[ignore = "requires the pinned FakeIo robotd binary in CLAW_MICRODUCK_ROBOTD"]
-    async fn pinned_fakeio_facade_move_and_stop_share_original_control_and_commit_separate_actions()
-    {
+
+    struct FakeRobotd(std::process::Child);
+
+    impl Drop for FakeRobotd {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    async fn start_fakeio(root: &Path) -> (FakeRobotd, RuntimeFacade, Arc<NoModel>) {
         use std::os::unix::fs::MetadataExt;
 
-        struct FakeRobotd(std::process::Child);
-        impl Drop for FakeRobotd {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
         let binary = std::env::var_os("CLAW_MICRODUCK_ROBOTD")
             .expect("the explicit FakeIo gate must provide its pinned binary");
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
         let health = root.join("health.sock");
         let agent = root.join("agent.sock");
         let log = root.join("robotd.log");
@@ -1617,7 +1620,7 @@ mod motion_owner_contract {
         config.workspace.temp_dir = root.join("tmp");
         config.memory.path = root.join("memory.db");
         config.agent.stream = false;
-        let services = start_motion_services(&config, health, agent.clone()).await;
+        let services = start_motion_services(&config, health, agent).await;
         services
             .session_manager()
             .ensure_session("fakeio-thread", "FakeIo operator")
@@ -1645,6 +1648,37 @@ mod motion_owner_contract {
             .await
             .unwrap();
         facade.initialize().await.unwrap();
+        (daemon, facade, provider)
+    }
+
+    async fn fakeio_write(agent: &Path, move_id: &str) -> (AgentClient<UnixStream>, Applied) {
+        let mut observer = AgentClient::connect(agent, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let applied = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match observer.applied().await {
+                    Ok(Some(applied)) if applied.action_id == move_id => break applied,
+                    Ok(_) | Err(AgentError::Rejected { .. }) => {
+                        tokio::time::sleep(Duration::from_millis(5)).await
+                    }
+                    error => panic!("FakeIo write evidence was lost: {error:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(applied.sequence, 1);
+        (observer, applied)
+    }
+
+    async fn facade_control(
+        root: &Path,
+        facade: &RuntimeFacade,
+        move_id: &str,
+        stop_id: &str,
+        paired: bool,
+    ) -> Value {
         let request = |request_id: &str| CommandRequest {
             thread_id: "fakeio-thread".into(),
             request_id: request_id.into(),
@@ -1661,11 +1695,12 @@ mod motion_owner_contract {
                 arguments: arguments.to_string(),
             },
         };
+        let started = Instant::now();
         let movement = facade
             .start_tool(
-                request("fakeio-move-request"),
+                request(&format!("{move_id}-request")),
                 call(
-                    "fakeio-move",
+                    move_id,
                     json!({"action":"move","vx":0.01,"vy":0.0,"vyaw":0.0}),
                 ),
             )
@@ -1688,30 +1723,15 @@ mod motion_owner_contract {
         .await
         .unwrap();
         facade.resume(&movement.run_id, true).await.unwrap();
-        let mut observer = AgentClient::connect(&agent, Duration::from_secs(1))
-            .await
-            .unwrap();
-        let applied = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match observer.applied().await {
-                    Ok(Some(applied)) if applied.action_id == "fakeio-move" => break applied,
-                    Ok(_) | Err(AgentError::Rejected { .. }) => {
-                        tokio::time::sleep(Duration::from_millis(5)).await
-                    }
-                    error => panic!("FakeIo write evidence was lost: {error:?}"),
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(applied.sequence, 1);
-        let stop_request = request("fakeio-stop-request");
-        let stop_call = call("fakeio-stop", json!({"action":"stop"}));
+        let (mut observer, applied) = fakeio_write(&root.join("agent.sock"), move_id).await;
+        let stop_started = Instant::now();
+        let stop_request = request(&format!("{stop_id}-request"));
+        let stop_call = call(stop_id, json!({"action":"stop"}));
         let stopping = facade
             .start_tool(stop_request.clone(), stop_call.clone())
             .await
             .unwrap();
-        wait_outcome(&facade, &stopping.run_id, true).await;
+        wait_outcome(facade, &stopping.run_id, !paired).await;
         let stopped = facade.tool_outcome(&stopping.run_id).await.unwrap();
         assert!(
             matches!(&stopped, GraphOutcome::Completed(result) if result.state == claw_api::ExecutionState::Succeeded),
@@ -1722,16 +1742,24 @@ mod motion_owner_contract {
         };
         let output = result.output.structured_value().unwrap();
         assert_eq!(output["control_source"], "original_connection");
-        assert_eq!(output["controlled_action_id"], "fakeio-move");
+        assert_eq!(output["controlled_action_id"], move_id);
         assert_eq!(output["session"], applied.session);
         assert_eq!(output["safe_state"], "unconfirmed");
-        wait_outcome(&facade, &movement.run_id, false).await;
+        let mut sample = Value::Null;
+        if paired {
+            assert!(!movement.replay && !stopping.replay);
+            assert_eq!(output["action_id"], stop_id);
+            sample = sample_clear(&mut observer, &applied, started, stop_started).await;
+            sample["move_run_id"] = json!(movement.run_id);
+            sample["stop_run_id"] = json!(stopping.run_id);
+        }
+        wait_outcome(facade, &movement.run_id, false).await;
         let url = format!(
             "sqlite://{}?mode=ro",
             root.join("runtime/graph-checkpoints.db").display()
         );
         let mut records = sqlx::SqliteConnection::connect(&url).await.unwrap();
-        for (run, action) in [(&movement, "fakeio-move"), (&stopping, "fakeio-stop")] {
+        for (run, action) in [(&movement, move_id), (&stopping, stop_id)] {
             let graph_id = format!("agent:{}:tool:{action}", run.trace_id);
             let data: Vec<u8> =
                 sqlx::query_scalar("SELECT data FROM tool_actions WHERE action_id = ?")
@@ -1745,18 +1773,175 @@ mod motion_owner_contract {
             assert_eq!(record.action_id, action);
         }
         records.close().await.unwrap();
-        wait_stop_admission(&facade).await;
+        wait_stop_admission(facade).await;
+        if paired {
+            return sample;
+        }
         let replay = facade.start_tool(stop_request, stop_call).await.unwrap();
         assert!(replay.replay);
         assert_eq!(replay.run_id, stopping.run_id);
         assert_eq!(replay.trace_id, stopping.trace_id);
+        sample
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the pinned FakeIo robotd binary in CLAW_MICRODUCK_ROBOTD"]
+    async fn pinned_fakeio_facade_move_and_stop_share_original_control_and_commit_separate_actions()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let (daemon, facade, provider) = start_fakeio(root).await;
+        facade_control(root, &facade, "fakeio-move", "fakeio-stop", false).await;
         assert_eq!(provider.0.load(Ordering::SeqCst), 0);
-        drop(observer);
         facade.shutdown().await.unwrap();
         drop(daemon);
-        assert!(std::fs::metadata(log).unwrap().len() <= 512 * 1024);
+        assert!(std::fs::metadata(root.join("robotd.log")).unwrap().len() <= 512 * 1024);
         println!(
             "FakeIo: matching move write, original-connection stop, separate durable actions, zero provider calls, replay without redispatch"
         );
+    }
+
+    // Both paths end at an independent fresh frame after the stop reply. A zero
+    // velocity intent and a FakeIo cycle write cannot prove a physical stop.
+    async fn sample_clear(
+        observer: &mut AgentClient<UnixStream>,
+        applied: &Applied,
+        started: Instant,
+        stop_started: Instant,
+    ) -> Value {
+        let cleared = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match observer.observe().await {
+                    Ok(frame) => {
+                        assert_eq!(frame.session, applied.session);
+                        if frame.observation > applied.observation
+                            && frame.captured_ms > applied.applied_ms
+                            && frame
+                                .state
+                                .as_ref()
+                                .and_then(|s| s.movement.as_ref())
+                                .is_some_and(|m| {
+                                    m.requested
+                                        .iter()
+                                        .chain(&m.applied)
+                                        .all(|v| v.abs() <= f64::from(f32::EPSILON))
+                                })
+                        {
+                            break frame;
+                        }
+                    }
+                    Err(AgentError::Rejected {
+                        code: -32000,
+                        message,
+                    }) if message == "busy" => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(error) => panic!("FakeIo clear observation failed: {error:?}"),
+                }
+            }
+        })
+        .await
+        .expect("fresh zero intent after stop");
+        let ended = Instant::now();
+        json!({
+            "session": applied.session, "move_observation": applied.observation,
+            "move_sequence": applied.sequence, "applied_ms": applied.applied_ms,
+            "clear_observation": cleared.observation, "clear_ms": cleared.captured_ms,
+            "move_us": stop_started.duration_since(started).as_micros(),
+            "stop_us": ended.duration_since(stop_started).as_micros(),
+            "total_us": ended.duration_since(started).as_micros(),
+            "physical_execution": "unknown",
+        })
+    }
+
+    async fn bridge_control(agent: &Path, move_id: &str, stop_id: &str) -> Value {
+        let started = Instant::now();
+        let mut client = AgentClient::connect(agent, Duration::from_millis(MOTION_TIMEOUT_MS))
+            .await
+            .unwrap();
+        let before = client.observe().await.unwrap();
+        let lease = client.acquire().await.unwrap().clone();
+        assert_eq!(before.session, lease.session);
+        let deadline_ms = before
+            .captured_ms
+            .checked_add(MOTION_DEADLINE_HORIZON_MS)
+            .unwrap();
+        let moved = client
+            .move_action(MoveAction {
+                action_id: move_id.into(),
+                sequence: 1,
+                deadline_ms,
+                observation: before.observation,
+                vx: 0.01,
+                vy: 0.0,
+                vyaw: 0.0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(moved.action_id, move_id);
+        assert!(moved.accepted);
+        let (mut observer, applied) = fakeio_write(agent, move_id).await;
+        let stop_started = Instant::now();
+        assert_eq!(applied.session, before.session);
+        assert_eq!(applied.lease, lease.lease);
+        assert_eq!(applied.observation, before.observation);
+        assert!((before.captured_ms..=deadline_ms).contains(&applied.applied_ms));
+        let current = client.observe().await.unwrap();
+        assert_eq!(current.session, before.session);
+        let stopped = client
+            .stop(StopAction {
+                action_id: stop_id.into(),
+                sequence: 2,
+                deadline_ms: current
+                    .captured_ms
+                    .checked_add(MOTION_DEADLINE_HORIZON_MS)
+                    .unwrap(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(stopped.action_id, stop_id);
+        assert!(stopped.accepted);
+        sample_clear(&mut observer, &applied, started, stop_started).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the pinned FakeIo robotd binary in CLAW_MICRODUCK_ROBOTD"]
+    async fn paired_fakeio_bridge_and_facade() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let (daemon, facade, provider) = start_fakeio(root).await;
+        let mut session = None;
+        for pair in 0..20 {
+            let order = if pair % 2 == 0 {
+                ["bridge", "facade"]
+            } else {
+                ["facade", "bridge"]
+            };
+            for arm in order {
+                let move_id = format!("{arm}-{pair}-move");
+                let stop_id = format!("{arm}-{pair}-stop");
+                let mut marker = json!({
+                    "event": "start", "pair": pair, "arm": arm, "pid": std::process::id(),
+                    "runtime_dir": root.join("runtime"), "move_id": move_id, "stop_id": stop_id,
+                });
+                println!("FAKEIO_PAIR {marker}");
+                let sample = if arm == "bridge" {
+                    bridge_control(&root.join("agent.sock"), &move_id, &stop_id).await
+                } else {
+                    facade_control(root, &facade, &move_id, &stop_id, true).await
+                };
+                let actual = sample["session"].as_str().unwrap();
+                let expected = session.get_or_insert_with(|| actual.to_owned());
+                assert_eq!(actual, expected.as_str());
+                let model_calls = provider.0.load(Ordering::SeqCst);
+                assert_eq!(model_calls, 0);
+                marker["event"] = json!("end");
+                marker["model_calls"] = json!(model_calls);
+                marker["sample"] = sample;
+                println!("FAKEIO_PAIR {marker}");
+            }
+        }
+        facade.shutdown().await.unwrap();
+        drop(daemon);
     }
 }
