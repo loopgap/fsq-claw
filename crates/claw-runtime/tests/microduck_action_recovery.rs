@@ -1722,17 +1722,47 @@ mod motion_owner_contract {
         })
         .await
         .unwrap();
+        let mut events = facade.subscribe();
         facade.resume(&movement.run_id, true).await.unwrap();
-        let (mut observer, applied) = fakeio_write(&root.join("agent.sock"), move_id).await;
+        let agent = root.join("agent.sock");
+        let (mut observer, applied) = tokio::select! {
+            write = fakeio_write(&agent, move_id) => write,
+            failure = async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if event.run_id.as_deref() == Some(&movement.run_id)
+                        && (matches!(event.state, RunLifecycleState::Failed
+                            | RunLifecycleState::Cancelled | RunLifecycleState::RecoveryRequired)
+                            || matches!(event.kind, claw_api::RuntimeEventKind::ToolCompleted { is_error: true, .. }))
+                    {
+                        break event;
+                    }
+                }
+            } => {
+                let outcome = facade.tool_outcome(&movement.run_id).await;
+                panic!("{move_id} failed before matching Applied: {failure:?}, {outcome:?}");
+            }
+        };
         let stop_started = Instant::now();
+        drop(events);
         let stop_request = request(&format!("{stop_id}-request"));
         let stop_call = call(stop_id, json!({"action":"stop"}));
-        let stopping = facade
-            .start_tool(stop_request.clone(), stop_call.clone())
-            .await
-            .unwrap();
-        wait_outcome(facade, &stopping.run_id, !paired).await;
-        let stopped = facade.tool_outcome(&stopping.run_id).await.unwrap();
+        let stop = async {
+            let stopping = facade
+                .start_tool(stop_request.clone(), stop_call.clone())
+                .await
+                .unwrap();
+            wait_outcome(facade, &stopping.run_id, !paired).await;
+            let stopped = facade.tool_outcome(&stopping.run_id).await.unwrap();
+            (stopping, stopped)
+        };
+        let (stopping, stopped) = if paired {
+            tokio::time::timeout_at(stop_deadline(stop_started).into(), stop)
+                .await
+                .expect("facade stop reply exceeded the diagnostic deadline")
+        } else {
+            stop.await
+        };
         assert!(
             matches!(&stopped, GraphOutcome::Completed(result) if result.state == claw_api::ExecutionState::Succeeded),
             "{stopped:?}"
@@ -1801,6 +1831,10 @@ mod motion_owner_contract {
         );
     }
 
+    fn stop_deadline(started: Instant) -> Instant {
+        started + Duration::from_millis(MOTION_TIMEOUT_MS)
+    }
+
     // Both paths end at an independent fresh frame after the stop reply. A zero
     // velocity intent and a FakeIo cycle write cannot prove a physical stop.
     async fn sample_clear(
@@ -1812,7 +1846,8 @@ mod motion_owner_contract {
         // The daemon decays applied velocity over many frames after accepting stop.
         // Charge both callers' reply and observation to the same total diagnostic budget.
         let replied = Instant::now();
-        let deadline = stop_started + Duration::from_millis(MOTION_TIMEOUT_MS);
+        let deadline = stop_deadline(stop_started);
+        assert!(replied <= deadline, "late stop reply");
         let cleared = tokio::time::timeout_at(deadline.into(), async {
             loop {
                 match observer.observe().await {
@@ -1847,6 +1882,7 @@ mod motion_owner_contract {
         .await
         .expect("fresh zero intent after stop");
         let ended = Instant::now();
+        assert!(ended <= deadline, "late clear observation");
         json!({
             "session": applied.session, "move_observation": applied.observation,
             "move_sequence": applied.sequence, "applied_ms": applied.applied_ms,
@@ -1892,19 +1928,23 @@ mod motion_owner_contract {
         assert_eq!(applied.lease, lease.lease);
         assert_eq!(applied.observation, before.observation);
         assert!((before.captured_ms..=deadline_ms).contains(&applied.applied_ms));
-        let current = client.observe().await.unwrap();
-        assert_eq!(current.session, before.session);
-        let stopped = client
-            .stop(StopAction {
-                action_id: stop_id.into(),
-                sequence: 2,
-                deadline_ms: current
-                    .captured_ms
-                    .checked_add(MOTION_DEADLINE_HORIZON_MS)
-                    .unwrap(),
-            })
-            .await
-            .unwrap();
+        let stopped = tokio::time::timeout_at(stop_deadline(stop_started).into(), async {
+            let current = client.observe().await.unwrap();
+            assert_eq!(current.session, before.session);
+            client
+                .stop(StopAction {
+                    action_id: stop_id.into(),
+                    sequence: 2,
+                    deadline_ms: current
+                        .captured_ms
+                        .checked_add(MOTION_DEADLINE_HORIZON_MS)
+                        .unwrap(),
+                })
+                .await
+                .unwrap()
+        })
+        .await
+        .expect("bridge stop reply exceeded the diagnostic deadline");
         assert_eq!(stopped.action_id, stop_id);
         assert!(stopped.accepted);
         sample_clear(&mut observer, &applied, started, stop_started).await
