@@ -1579,7 +1579,7 @@ mod motion_owner_contract {
         }
     }
 
-    async fn start_fakeio(root: &Path) -> (FakeRobotd, RuntimeFacade, Arc<NoModel>) {
+    async fn start_fakeio(root: &Path) -> (FakeRobotd, Arc<RuntimeFacade>, Arc<NoModel>) {
         use std::os::unix::fs::MetadataExt;
 
         let binary = std::env::var_os("CLAW_MICRODUCK_ROBOTD")
@@ -1674,7 +1674,7 @@ mod motion_owner_contract {
 
     async fn facade_control(
         root: &Path,
-        facade: &RuntimeFacade,
+        facade: &Arc<RuntimeFacade>,
         move_id: &str,
         stop_id: &str,
         paired: bool,
