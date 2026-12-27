@@ -17,10 +17,12 @@ def unique_fields(pairs):
     return row
 
 
-def records(stream):
+def records(stream, digest=None):
     while raw := stream.readline(MAX_LINE + 1):
         if len(raw) > MAX_LINE:
             raise ValueError("record exceeds 16 KiB")
+        if digest is not None:
+            digest.update(raw)
         row = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
         if not isinstance(row, dict):
             raise ValueError("expected a JSON object")
@@ -132,8 +134,8 @@ class ThresholdWatch:
                 "confirmed_slot": self.confirmed_slot, "losses": self.losses, "recoveries": self.recoveries}
 
 
-def analyze(stream, watch=None):
-    rows = records(stream)
+def analyze(stream, watch=None, *, digest=None):
+    rows = records(stream, digest)
     header = next(rows, {})
     if (header.get("schema") != "claw.observations.v1"
             or header.keys() != {"schema", "source", "period_ms", "slots"}):

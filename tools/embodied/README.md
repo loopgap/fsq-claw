@@ -50,6 +50,31 @@ python3 -B observations.py - --watch contacts 1 < /path/to/trace.ndjson
 - `attempts` 统计尝试，`samples` 统计去除错误和重复时间戳后的帧，信号各自统计有效值。`missing_slots`、`rpc_errors`、`repeated_captures` 和 `late_slots` 分别记录缺槽、错误、重读与超期。上例曾确认接触，末尾读错，报告为 `degraded`，条件为 `unknown`。
 - 退出码 0 要求 `status=complete`，启用跟踪时还要求最终条件为 `met`。降级、中断、条件未满足或未知返回 1。参数、格式或文件错误返回 2。中断时保留完整记录可供分析，截断的 JSON 行按格式错误处理。
 
+## 登记、核对和对比实验
+
+每次采集使用独立文件名，同一组实验放在一个目录。运行[球体接触对照实验](../../integrations/microduck/README.md#球体接触对照实验)后，在仓库根目录继续使用刚才的 `$trial`。两次登记都引用采集时保存的标准输出 JSON，工具会核对引擎版本、会话和原始轨迹摘要，保留抬升时刻。
+
+```bash
+for run in control lift; do
+  python3 -B tools/embodied/trials.py record "$trial/$run.ndjson" --scenario sphere-drop \
+    --environment mujoco4 --build "$trial/$run.json"
+done
+python3 -B tools/embodied/trials.py list "$trial"
+python3 -B tools/embodied/trials.py compare "$trial/control.ndjson" "$trial/lift.ndjson" --watch contacts 1
+```
+
+Microduck 采集可绑定 CI 的 `artifact-manifest.json` 和对应产物，或绑定 `build-microduck-robotd.py` 输出的 `build.json` 和 `robotd`。登记时校验提交身份、锁文件摘要格式、产物文件名、字节数和 SHA-256。以下示例使用人工指定的同一台架条件。
+
+```bash
+python3 -B tools/embodied/trials.py record "$trial/idle.ndjson" --scenario idle \
+  --environment bench-a --build "$build/build.json" --artifact "$build/robotd"
+```
+
+- `microduck_observe` 只产出 `microduck.fake_io`。来自独立硬件采集器的 `microduck.hardware` 轨迹还需 `--device DEVICE_ID --calibration FILE`。登记保存设备标识及非空校准文件摘要。设备来源、校准有效性和实际装载的二进制由实验人员核实。
+- `record` 在轨迹旁以硬链接原子创建同名 `.trial.json` 收据，重复登记会报错。归档时成对保留原文件名。清单和二进制在登记时读取，之后 `list` 和 `compare` 只读本地轨迹与收据，重新校验元数据、收据校验和及轨迹字节。摘要用于发现文件变化，来源认证另需签名或可信采集证据。
+- `list` 仅列当前目录，任一记录损坏即报错。`compare` 需要不同会话、相同场景、环境、周期与时隙数，完整采集且末尾条件已确认，源时间间隔须小于两个周期。FakeIo 可与同条件硬件对照，两份硬件记录还需设备和校准一致。球体实验只与球体实验比较。
+- 退出 0 表示操作成功。可比时 `delta` 为候选减基准的失效和恢复次数，双方最终都为 `met` 也可有差值。不可比时退出 1，JSON 给出 `reasons` 和 `delta=null`。输入或文件错误退出 2，诊断写入标准错误。
+
 ## Rust 网关与官方仿真联调
 
 在 Linux 隔离环境中，从 `tools/embodied` 目录提供三个可执行文件的绝对路径。默认模式占用本地端口 18585，依次启动正常与强制不健康的 `robotd --fake --no-policy` 和真实宿主、网关，结束时关闭并等待全部子进程。它检查诊断巡检、非空 Assistant、SSE 身份与序号、ACK 后的持久 Completed 状态和同请求重放，并确认诊断模式拒绝在线模型、模型调用为零。`--inspection-only` 保留为兼容参数。以下命令使用已按开发规范创建的 Linux Python 环境。
