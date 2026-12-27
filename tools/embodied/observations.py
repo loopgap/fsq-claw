@@ -42,7 +42,7 @@ def label(value, field, limit=128):
     return value
 
 
-def update_signals(summary, shapes, signals, fresh):
+def update_signals(summary, shapes, signals, fresh, source):
     if not isinstance(signals, dict) or len(summary.keys() | signals.keys()) > 64:
         raise ValueError("expected at most 64 named signals per capture")
     for name, value in signals.items():
@@ -59,6 +59,10 @@ def update_signals(summary, shapes, signals, fresh):
         if shapes.setdefault(name, shape) != shape:
             raise ValueError(f"shape changed for {name!r}")
         if not fresh:
+            continue
+        # FakeIo publishes zero until the first loop statistics window closes.
+        if source == "microduck.fake_io" and name == "loop_hz" and value == 0 and not stat["samples"]:
+            stat["warmup_samples"] = stat.get("warmup_samples", 0) + 1
             continue
         stat["samples"] += 1
         for key, bound in (("min", min), ("max", max)):
@@ -177,9 +181,10 @@ def analyze(stream, watch=None, *, digest=None):
         sequence = integer(row, "sequence", sequence + 1)
         stamp = integer(row, "captured_ms", captured or 0)
         # Observation IDs can skip when another client reads the same source.
-        update_signals(signals, shapes, row["signals"], stamp != captured)
+        update_signals(signals, shapes, row["signals"], stamp != captured, header["source"])
         if watch is not None:
-            watch.observe(row, header, usable=not overdue and stamp != captured)
+            measured = signals.get(watch.signal, {}).get("samples", 0) > 0
+            watch.observe(row, header, usable=measured and not overdue and stamp != captured)
         if stamp == captured:
             repeated += 1
         elif captured is not None:
@@ -193,7 +198,7 @@ def analyze(stream, watch=None, *, digest=None):
     if not ended:
         status = "interrupted"
     elif (missing or errors or repeated or late or not signals
-          or any(s["samples"] < samples for s in signals.values())):
+          or any(s["samples"] + s.get("warmup_samples", 0) < samples for s in signals.values())):
         status = "degraded"
     report = {
         **header, "session": session, "status": status, "attempts": attempts, "samples": samples,

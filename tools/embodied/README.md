@@ -35,6 +35,8 @@ python3 -B observations.py - --watch contacts 1 < /path/to/trace.ndjson
 
 判定须有连续两个时隙给出相同判断，两次都在各自时隙结束前或结束时返回，源时间递增且间隔小于两个周期。空值、缺槽、读错、重复采集与超期均打断连续证据。`condition.state` 取最后一个时隙的确认结果，缺少结束标记或尾部证据不足时为 `unknown`。流中断前已输出的事件只作历史记录，静默期间不会产生新的时效保证。
 
+在 `microduck.fake_io` 轨迹中，`loop_hz` 首次非零读数之前的零值计入 `warmup_samples`，跳过频率极值和阈值判定。全程预热的采集仍可为 `complete`，频率条件为 `unknown`，无法据此比较。首次非零读数之后的零值按实测频率处理。
+
 ### 采集格式与退出码
 
 ```jsonl

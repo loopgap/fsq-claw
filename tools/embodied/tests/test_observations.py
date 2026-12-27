@@ -28,6 +28,36 @@ def contact(slot, value, **changes):
 
 
 class ObservationTests(unittest.TestCase):
+    def test_fake_io_loop_rate_waits_for_the_first_measurement(self):
+        header = HEADER | {"source": "microduck.fake_io"}
+        events = []
+
+        def replay(rates, minimum):
+            rows = [contact(i, 0, signals={"loop_hz": rate, "loop_missed": 0})
+                    for i, rate in enumerate(rates)]
+            watch = observations.ThresholdWatch("loop_hz", minimum, events.append)
+            return analyze(header | {"slots": len(rows)}, *rows, END, watch=watch)
+
+        cold = replay([0, 0], 0)
+        self.assertEqual(events, [])
+        self.assertEqual(cold["status"], "complete")
+        self.assertEqual(cold["condition"]["state"], "unknown")
+        self.assertEqual(cold["signals"]["loop_hz"],
+                         {"samples": 0, "warmup_samples": 2, "min": None, "max": None})
+        self.assertEqual(cold["signals"]["loop_missed"]["samples"], 2)
+
+        missing = replay([0, None, 0, 0], 45)
+        self.assertEqual(missing["status"], "degraded")
+        self.assertEqual(missing["condition"]["state"], "unknown")
+        self.assertEqual(missing["signals"]["loop_hz"]["warmup_samples"], 3)
+
+        report = replay([0, 0, 50, 50, 0, 0, 49, 49], 45)
+        self.assertEqual(report["status"], "complete")
+        self.assertEqual(report["signals"]["loop_hz"],
+                         {"samples": 6, "warmup_samples": 2, "min": 0, "max": 50})
+        self.assertEqual([(e["event"], e["slot"]) for e in events],
+                         [("met", 3), ("lost", 5), ("restored", 7)])
+
     def test_watch_cli_keeps_capture_quality_separate_from_final_condition(self):
         command = [sys.executable, "-B", observations.__file__, "-", "--watch", "contacts", "1"]
         for values, state, code in [([1, 1], "met", 0), ([0, 0], "unmet", 1), ([1, 0], "unknown", 1)]:
