@@ -39,19 +39,102 @@ class TrialTests(unittest.TestCase):
             return
         return json.loads(result.stdout)
 
-    def trace(self, name, source="microduck.fake_io", period=20, rates=(50,) * 6):
+    def trace(self, name, source="microduck.fake_io", period=20, rates=(50,) * 6, signal="loop_hz"):
         path = self.root / f"{name}.ndjson"
         rows = [{"schema": "claw.observations.v1", "source": source, "slots": len(rates), "period_ms": period}]
         for slot, rate in enumerate(rates):
             rows.append({"slot": slot, "started_us": slot * period * 1000, "latency_us": 100,
                          "session": name, "sequence": slot + 1, "captured_ms": slot * period,
-                         "signals": {"loop_hz": rate}})
+                         "signals": {signal: rate}})
         rows.append({"end": True})
         path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         return path
 
     def record(self, path, *args, scenario="idle", code=0):
         return self.cli("record", path, "--scenario", scenario, "--environment", "fixture", *args, code=code)
+
+    def goal(self, events, **changes):
+        spec = {"schema": "claw.goal.v1", "scenario": "idle", "source": "microduck.fake_io",
+                "period_ms": 20, "slots": 6, "signal": "loop_hz", "at_least": 45,
+                "events": [{"event": name, "earliest_slot": low, "latest_slot": high}
+                           for name, low, high in events]}
+        path = self.root / "goal.json"
+        path.write_text(json.dumps(spec | changes), encoding="utf-8")
+        return path
+
+    def test_goal_checks_the_whole_sequence_at_confirmation_time(self):
+        path = self.trace("dip", rates=(50, 50, 40, 40, 50, 50))
+        self.record(path, *self.build)
+        sequence = [("met", 1, 1), ("lost", 2, 3), ("restored", 5, 5)]
+        spec = self.goal(sequence)
+        result = self.cli("check", path, "--goal", spec)
+        self.assertEqual(result["status"], "matched")
+        self.assertEqual(result["goal_sha256"], hashlib.sha256(spec.read_bytes()).hexdigest())
+        self.assertEqual([(event["event"], event["slot"]) for event in result["events"]],
+                         [("met", 1), ("lost", 3), ("restored", 5)])
+        for events, reason, index in ((sequence[:1], "unexpected_event", 1),
+                                      ([("unmet", 1, 1)], "wrong_event", 0)):
+            with self.subTest(reason=reason):
+                result = self.cli("check", path, "--goal", self.goal(events), code=1)
+                self.assertEqual((result["status"], result["reason"], result["index"]),
+                                 ("mismatch", reason, index))
+        steady = self.trace("steady")
+        self.record(steady, *self.build)
+        result = self.cli("check", steady, "--goal", self.goal(sequence), code=1)
+        self.assertEqual((result["reason"], result["index"]), ("missing_event", 1))
+
+    def test_packaged_idle_goal_requires_a_warm_start(self):
+        goal = CLI.parent / "goals/fake-io-idle.json"
+        for name, first, code in (("warm", 50, 0), ("cold", 0, 1)):
+            path = self.trace(name, period=100, rates=(first,) + (50,) * 19)
+            self.record(path, *self.build)
+            result = self.cli("check", path, "--goal", goal, code=code)
+            self.assertEqual(result.get("reason", result["status"]), "outside_window" if code else "matched")
+
+    def test_goal_detects_late_recovery_with_equal_counts(self):
+        early = self.trace("early", rates=(50, 50, 40, 40, 50, 50, 50, 50))
+        late = self.trace("late", rates=(50, 50, 40, 40, 40, 50, 50, 50))
+        for path in (early, late):
+            self.record(path, *self.build)
+        self.assertEqual(self.cli("compare", early, late, *WATCH)["delta"], {"losses": 0, "recoveries": 0})
+        spec = self.goal([("met", 1, 1), ("lost", 3, 3), ("restored", 5, 5)], slots=8)
+        self.assertEqual(self.cli("check", early, "--goal", spec)["status"], "matched")
+        report = self.cli("check", late, "--goal", spec, code=1)
+        self.assertEqual((report["reason"], report["index"]), ("outside_window", 2))
+        self.assertEqual(report["events"][2]["slot"], 6)
+
+    def test_check_and_compare_distinguish_insufficient_evidence(self):
+        baseline = self.trace("base")
+        self.record(baseline, *self.build)
+        for reason, rates, signal in (("warmup", (0,) * 6, "loop_hz"),
+                                      ("signal_missing", (50,) * 6, "loop_freq"),
+                                      ("unconfirmed_tail", (50,) * 5 + (40,), "loop_hz"),
+                                      ("incomplete", (None,) + (50,) * 5, "loop_hz")):
+            with self.subTest(reason=reason):
+                path = self.trace(reason, rates=rates)
+                self.record(path, *self.build)
+                spec = self.goal([("met", 1, 1)], signal=signal)
+                result = self.cli("check", path, "--goal", spec, code=1)
+                self.assertEqual((result["status"], result["reason"]), ("inconclusive", reason))
+                comparison = self.cli("compare", baseline, path, "--watch", signal, "45", code=1)
+                self.assertIn("candidate_" + reason, comparison["reasons"])
+                self.assertIsNone(comparison["delta"])
+
+    def test_check_rejects_invalid_or_unrelated_goals_and_modified_traces(self):
+        path = self.trace("steady")
+        events = [("met", 1, 1)]
+        self.cli("check", path, "--goal", self.goal(events), code=2)
+        self.record(path, *self.build)
+        for changes in ({"scenario": "walk"}, {"source": "microduck.hardware"}, {"period_ms": 20.0},
+                        {"slots": 4}, {"extra": 1}, {"at_least": True}, {"schema": "unknown"}):
+            with self.subTest(changes=changes):
+                self.cli("check", path, "--goal", self.goal(events, **changes), code=2)
+        for invalid in ([], [("met", 0, 1)], [("met", 1, 6)], [("met", True, 2)], [("met", 3, 2)],
+                        [("other", 1, 1)], [("lost", 1, 1)], [("met", 1, 1), ("lost", 2, 2)]):
+            with self.subTest(invalid=invalid):
+                self.cli("check", path, "--goal", self.goal(invalid), code=2)
+        self.trace("steady", rates=(48,) * 6)
+        self.cli("check", path, "--goal", self.goal(events), code=2)
 
     def test_compare_preserves_transitions_even_when_both_end_met(self):
         baseline = self.trace("baseline")
@@ -128,14 +211,17 @@ class TrialTests(unittest.TestCase):
         self.cli("list", self.root, code=2)
 
     def test_mujoco_result_binds_the_session_and_raw_trace(self):
-        path = self.trace("drop", "mujoco.sphere_plane")
+        contacts = (0,) * 11 + (1,) * 39 + (0,) * 20 + (1,) * 30
+        path = self.trace("drop", "mujoco.sphere_plane", period=10, rates=contacts, signal="contacts")
         result = self.root / "drop.json"
         contact = {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "session": "other", "lift_at_ms": 500}
         for session, code in (("other", 2), ("drop", 0)):
             contact["session"] = session
             result.write_text(json.dumps({"mujoco": "4.0.0", "native_engine": "4.0.0", "python": "3.12.16",
                                           "contact_trace": contact}), encoding="utf-8")
-            self.record(path, "--build", result, code=code)
+            self.record(path, "--build", result, scenario="sphere-drop", code=code)
+        check = self.cli("check", path, "--goal", CLI.parent / "goals/sphere-lift.json")
+        self.assertEqual(check["status"], "matched")
         [trial] = self.cli("list", self.root)
         self.assertEqual(trial["build"]["lift_at_ms"], 500)
         self.assertEqual(trial["trace_sha256"], contact["sha256"])

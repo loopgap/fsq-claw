@@ -77,6 +77,33 @@ python3 -B tools/embodied/trials.py record "$trial/observations.ndjson" --scenar
 - `list` 仅列当前目录，任一记录损坏即报错。`compare` 需要不同会话、相同场景、环境、周期与时隙数，完整采集且末尾条件已确认，源时间间隔须小于两个周期。FakeIo 可与同条件硬件对照，两份硬件记录还需设备和校准一致。球体实验只与球体实验比较。
 - 退出 0 表示操作成功。可比时 `delta` 为候选减基准的失效和恢复次数，双方最终都为 `met` 也可有差值。不可比时退出 1，JSON 给出 `reasons` 和 `delta=null`。输入或文件错误退出 2，诊断写入标准错误。
 
+## 按目标复验一次实验
+
+采集前选定目标文件，使用 UTF-8 编码的 `claw.goal.v1` JSON，最大 64 KiB。登记后用 `check` 从原始轨迹重算所有确认事件，逐个核对顺序与允许的时隙。输出带 `goal_sha256`、轨迹摘要和构建信息。归档时一并保存目标原件、轨迹和收据，已有的 `claw.trial.v1` 收据可直接复验。
+
+在仓库根目录执行下面的命令。`$trial` 沿用球体实验的登记目录。[抬升目标](goals/sphere-lift.json)要求依次确认未接触、接触、失去接触和恢复接触。把输入换成 `control.ndjson` 可看到对照组缺少 `lost` 事件。
+
+```bash
+python3 -B tools/embodied/trials.py check "$trial/lift.ndjson" --goal tools/embodied/goals/sphere-lift.json
+```
+
+[FakeIo 空闲目标](goals/fake-io-idle.json)沿用[只读观测实验](../../integrations/microduck/README.md#只读观测实验)采集并按上文登记的 `observations.ndjson`。目标要求 20 个时隙、周期 100 ms，前两帧均达到 45 Hz，此后没有确认的失效。冷启动时若前几帧仍在预热，首次确认会超窗。保留原记录，预热后另开目录采集。
+
+```bash
+python3 -B tools/embodied/trials.py check "$trial/observations.ndjson" --goal tools/embodied/goals/fake-io-idle.json
+```
+
+目标的 `source`、`scenario`、`period_ms` 和 `slots` 必须与收据一致。`signal` 是标量，`at_least` 是包含等号的下限。`events` 列出整段轨迹中应出现的全部确认事件。时隙从 0 开始，窗口 `earliest_slot` 到 `latest_slot` 包含两端，以连续两帧中的第二帧为准。例如抬升目标在第 70 到 72 槽允许确认恢复，即使最终都恢复，第 73 槽才确认也会报 `outside_window`。源时间只用于检查采集连续性，跨会话对齐使用时隙。
+
+| 退出码 | 结果 | 含义 |
+|---|---|---|
+| 0 | `matched` | 所有确认事件按顺序落入窗口，末尾条件已确认 |
+| 1 | `mismatch` | 首处差异见从 0 开始的 `index`、`expected`、`observed` 和 `reason` |
+| 1 | `inconclusive` | 采集不全、信号缺失、全程预热、源时间断档或尾部未确认 |
+| 2 | 标准错误 | 目标无效、元数据不符、文件读取失败或收据校验失败 |
+
+`compare` 也会按基准和候选分别报告 `incomplete`、`signal_missing`、`warmup`、`capture_gap` 或 `unconfirmed_tail`。目标只检验已确认的观测变化。短暂的单帧偏移可能达不到双帧确认条件。设备动作结果、物理任务达成和安全停机需要各自的执行与实测证据。
+
 ## Rust 网关与官方仿真联调
 
 在 Linux 隔离环境中，从 `tools/embodied` 目录提供三个可执行文件的绝对路径。默认模式占用本地端口 18585，依次启动正常与强制不健康的 `robotd --fake --no-policy` 和真实宿主、网关，结束时关闭并等待全部子进程。它检查诊断巡检、非空 Assistant、SSE 身份与序号、ACK 后的持久 Completed 状态和同请求重放，并确认诊断模式拒绝在线模型、模型调用为零。`--inspection-only` 保留为兼容参数。以下命令使用已按开发规范创建的 Linux Python 环境。
