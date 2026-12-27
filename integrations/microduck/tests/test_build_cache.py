@@ -35,16 +35,16 @@ class BuildCacheContracts(unittest.TestCase):
         self.sdk = self.make_sdk("sdk")
         self.sysroot = self.root / "rust"
         (self.sysroot / "lib/rustlib/aarch64-unknown-linux-gnu/lib").mkdir(parents=True)
-        archive = self.root / "cargo/registry/cache/fixture/libsqlite3-sys-0.37.0.crate"
+        archive = self.root / "cargo/registry/cache/fixture/libsqlite3-sys-0.39.1.crate"
         archive.parent.mkdir(parents=True)
         with tarfile.open(archive, "w:gz") as stream:
             for name, body in (("sqlite3.c", b"/* cache path fixture */\n"),
-                               ("sqlite3.h", b'#define SQLITE_VERSION "3.51.3"\n')):
-                entry = tarfile.TarInfo("libsqlite3-sys-0.37.0/sqlite3/" + name)
+                               ("sqlite3.h", b'#define SQLITE_VERSION "3.54.1"\n')):
+                entry = tarfile.TarInfo("libsqlite3-sys-0.39.1/sqlite3/" + name)
                 entry.size = len(body)
                 stream.addfile(entry, io.BytesIO(body))
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
-        (self.repo / "Cargo.lock").write_text('[[package]]\nname = "libsqlite3-sys"\nversion = "0.37.0"\nchecksum = "' + checksum + '"\n')
+        (self.repo / "Cargo.lock").write_text('[[package]]\nname = "libsqlite3-sys"\nversion = "0.39.1"\nchecksum = "' + checksum + '"\n')
         self.environment = os.environ.copy()
         self.environment.update(PATH=str(self.bin) + ":/usr/bin:/bin", CARGO_HOME=str(self.root / "cargo"),
                                 CARGO_TARGET_DIR=str(self.root / "target"), MICRODUCK_DEPLOY_SDK=str(self.sdk),

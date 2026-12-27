@@ -3748,7 +3748,7 @@ mod tests {
                 .fetch_one(&mut writer)
                 .await
                 .unwrap();
-            assert_eq!(version, "3.51.3");
+            assert_eq!(version, "3.54.1");
             sqlx::query("PRAGMA journal_mode=WAL")
                 .execute(&mut writer)
                 .await
