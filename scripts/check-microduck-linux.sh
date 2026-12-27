@@ -3,15 +3,27 @@ set -eu
 export LC_ALL=C
 
 cd "$(dirname "$0")/.."
+usage() {
+    echo 'Usage: check-microduck-linux.sh [--microduck] [--profile release|embedded-release] [x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu]' >&2
+    exit 2
+}
+
 feature=linux-embedded
 if [ "${1:-}" = --microduck ]; then
     feature=microduck
     shift
 fi
+profile=embedded-release
+if [ "${1:-}" = --profile ]; then
+    case "${2:-}" in
+        release|embedded-release) profile=$2; shift 2 ;;
+        *) usage ;;
+    esac
+fi
 case "$#:$*" in
     0:) targets='x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu' ;;
     1:x86_64-unknown-linux-gnu|1:aarch64-unknown-linux-gnu) targets=$1 ;;
-    *) echo 'Usage: check-microduck-linux.sh [--microduck] [x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu]' >&2; exit 2 ;;
+    *) usage ;;
 esac
 
 output=${MICRODUCK_BUILD_DIR:-"$PWD/.tmp/microduck-linux-build"}
@@ -26,6 +38,9 @@ export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 # Keep build inputs shared and each profile's packages and reports separate.
 if [ "$feature" = microduck ]; then
     output="$output/microduck"
+fi
+if [ "$profile" = release ]; then
+    output="$output/release"
 fi
 mkdir -p "$CARGO_TARGET_DIR" "$output"
 exec 9> "$CARGO_TARGET_DIR/.microduck-build.lock"
@@ -173,6 +188,8 @@ for target in $targets; do
         aarch64-unknown-linux-gnu) compiler=$arm_compiler; machine=AArch64 ;;
     esac
     package="$output/$target"
+    binaries="$CARGO_TARGET_DIR/$target/$profile"
+    printf 'Building %s (%s, %s) in %s\n' "$feature" "$profile" "$target" "$package"
     sqlite_lib="$sqlite_cache/$target"
     mkdir -p "$package/bin" "$package/lib/claw" "$sqlite_lib"
     cargo tree --locked -p claw --target "$target" --no-default-features \
@@ -234,19 +251,19 @@ for target in $targets; do
                 fi
             fi
         fi
-        cargo rustc --locked -p claw --bin claw --target "$target" --profile embedded-release \
+        cargo rustc --locked -p claw --bin claw --target "$target" --profile "$profile" \
             --no-default-features --features "$feature" -- -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/claw'
-        cargo rustc --locked -p claw-gateway --bin claw-gateway --target "$target" --profile embedded-release \
+        cargo rustc --locked -p claw-gateway --bin claw-gateway --target "$target" --profile "$profile" \
             -- -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/claw'
         if [ "$feature" = microduck ]; then
             cargo build --locked -p claw-device-bridge --example microduck_observe \
-                --target "$target" --profile embedded-release
+                --target "$target" --profile "$profile"
         fi
     )
-    install -m 755 "$CARGO_TARGET_DIR/$target/embedded-release/claw" "$package/bin/claw"
-    install -m 755 "$CARGO_TARGET_DIR/$target/embedded-release/claw-gateway" "$package/bin/claw-gateway"
+    install -m 755 "$binaries/claw" "$package/bin/claw"
+    install -m 755 "$binaries/claw-gateway" "$package/bin/claw-gateway"
     if [ "$feature" = microduck ]; then
-        install -m 755 "$CARGO_TARGET_DIR/$target/embedded-release/examples/microduck_observe" "$package/bin/microduck_observe"
+        install -m 755 "$binaries/examples/microduck_observe" "$package/bin/microduck_observe"
         check_elf "$package/bin/microduck_observe" "$machine"
     fi
     check_elf "$package/bin/claw" "$machine"

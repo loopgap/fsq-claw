@@ -32,36 +32,51 @@ Agent socket 是每行一个 JSON-RPC 2.0 对象；请求 id 为非负整数，�
 
 ## 构建研究档
 
-在统一验证镜像内从仓库根运行。默认的 `linux-embedded` 宿主用于通用无界面服务，传入设备 socket 时会拒绝启动。需要通过宿主查询 MicroDuck 健康状态时，显式选择 `--microduck`。省略目标会依次构建 x86_64 和 AArch64。
+在统一验证镜像内从仓库根运行。默认的 `linux-embedded` 宿主用于通用无界面服务，传入设备 socket 时会拒绝启动。查询 Microduck 健康状态时用 `--microduck` 选择 `microduck` feature。省略目标会依次构建 x86_64 和 AArch64。下例在 x86_64 上联调。为 ARM64 构建时，将 `target` 改为 `aarch64-unknown-linux-gnu`，选用同一目标的 [robotd 构建](#固定来源的离线发布构建)，在架构匹配的 Linux 环境运行联调。
 
 ```sh
 export MICRODUCK_BUILD_DIR=/repo/.tmp/microduck-linux-build
 export CARGO_TARGET_DIR=/target
 target=x86_64-unknown-linux-gnu
+build="/path/to/robotd-build/$target"
 sh scripts/check-microduck-linux.sh --microduck "$target"
 package="$MICRODUCK_BUILD_DIR/microduck/$target"
 python3 -B tools/embodied/smoke_gateway.py "$package/bin/claw" \
-  "$package/bin/claw-gateway" /path/to/x86_64/robotd
+  "$package/bin/claw-gateway" "$build/robotd"
 ```
 
-联调用下文[固定来源构建](#固定来源的离线发布构建)得到的同架构 `robotd`。测试会启动独立的 FakeIo 进程，检查健康与强制不健康两种结果、事件流、确认和回放。交叉构建时将目标设为 `aarch64-unknown-linux-gnu`，在匹配的 Linux 环境中运行联调。
+测试会启动独立的 FakeIo 进程，检查健康与强制不健康两种结果、事件流、确认和回放。宿主、Gateway 和随包采样器默认使用 `embedded-release`（体积优化）。性能对照用 `sh scripts/check-microduck-linux.sh --microduck --profile release "$target"`，再将 `package` 指向下表中的包目录。两种 Cargo profile 共用编译缓存和构建锁。依赖树与加载报告保存在各包的上一级目录，文件名含目标架构。
 
-两档共享编译缓存和构建锁。通用档输出到 `$MICRODUCK_BUILD_DIR/$target`，研究档及其依赖树和加载记录单独放在 `$MICRODUCK_BUILD_DIR/microduck/` 下。运行宿主和 Gateway 时保留包内 `bin/` 与 `lib/claw/` 的相对位置。研究档另带独立采样器 `$package/bin/microduck_observe`，可在下节直接作为 `probe` 使用。板端 `deploy-bundle` 只收录宿主、Gateway 与显式提供的 `robotd`，采样器需单独取出，保存到实验目录。
+| 目录相对 `$MICRODUCK_BUILD_DIR` | `embedded-release` | `release` |
+|---|---|---|
+| 通用 `linux-embedded` | `$target/` | `release/$target/` |
+| 研究 `microduck` | `microduck/$target/` | `microduck/release/$target/` |
+
+脚本对所有 AArch64 宿主执行 8 MiB 上限，CI 对 `linux-embedded` 的 AArch64 宿主另有 5 MiB 上限。运行时保留 `bin/` 与 `lib/claw/` 的相对位置。研究档另带独立采样器 `$package/bin/microduck_observe`。板端 `deploy-bundle` 只收录宿主、Gateway 与显式提供的 `robotd`，采样器需单独取出，保存到实验目录。
 
 ## 只读观测实验
 
-在 Linux 上从 fsq-claw 根目录构建独立示例。先用本节指定的补丁启动私有的 `robotd --fake --no-policy`，令 `AGENT_SOCKET` 指向它的 `--agent-socket` 绝对路径。探针通过单独连接串行调用 `agent.observe`。每次新建目录保存轨迹，二进制与记录均放在正式安装目录 `/opt/fsq-claw` 和运行数据目录 `/var/lib/claw-agent` 之外。
+两个终端在同一 Linux 环境的 fsq-claw 根目录运行，分容器时需共享同一个 socket 目录。沿用上节的 `package` 和 `build`。先在第一个终端启动 FakeIo，记下打印的 Agent socket 路径。这个 socket 与健康巡检的 `--socket` 分开。
+
+```bash
+run=$(mktemp -d /tmp/claw-observe.XXXXXXXX)
+echo "$run/agent.sock"
+"$build/robotd" --fake --no-policy --socket "$run/robotd.sock" --agent-socket "$run/agent.sock"
+```
+
+在第二个终端设好 `package`、`build` 和 `AGENT_SOCKET`，等待控制环频率预热后采集。探针通过单独连接串行调用 `agent.observe`。每次新建目录保存轨迹，二进制与记录均放在正式安装目录 `/opt/fsq-claw` 和运行数据目录 `/var/lib/claw-agent` 之外。
 
 ```bash
 mkdir -p .tmp
 trial=$(mktemp -d "$PWD/.tmp/observe.XXXXXX")
-cargo build --locked -p claw-device-bridge --example microduck_observe --profile embedded-release
-probe="${CARGO_TARGET_DIR:-target}/embedded-release/examples/microduck_observe"
-"$probe" "$AGENT_SOCKET" 100 100 > "$trial/observations.ndjson"
+probe="$package/bin/microduck_observe"
+"$probe" "$AGENT_SOCKET" 20 100 > "$trial/observations.ndjson"
 python3 -B tools/embodied/observations.py "$trial/observations.ndjson" --watch loop_hz 45
 ```
 
-两个整数依次为计划时隙数（1–4096）和周期毫秒数（20–1000）。示例观察控制环报告的频率是否达到 45 Hz，此值仅为实验条件。实时观察可用 `"$probe" "$AGENT_SOCKET" 100 100 | python3 -B tools/embodied/observations.py - --watch loop_hz 45`。目标板交叉构建使用已有部署 SDK，追加 `--target aarch64-unknown-linux-gnu`，单独取出该目标目录下的 `embedded-release/examples/microduck_observe` 即可在匹配环境采集，分析可在工作站执行。
+在第二个终端继续[登记轨迹](../../tools/embodied/README.md#登记核对和对比实验)，再用 [FakeIo 空闲目标](../../tools/embodied/README.md#按目标复验一次实验)核对首次确认和后续稳定性。实验结束后在第一个终端按 Ctrl+C 停止 FakeIo。
+
+两个整数依次为计划时隙数（1–4096）和周期毫秒数（20–1000）。45 Hz 是实验条件。实时观察可用 `"$probe" "$AGENT_SOCKET" 100 100 | python3 -B tools/embodied/observations.py - --watch loop_hz 45`。单独开发探针时可用 `cargo build --locked -p claw-device-bridge --example microduck_observe --profile embedded-release`，产物位于 `${CARGO_TARGET_DIR:-target}/embedded-release/examples/microduck_observe`。
 
 连接和单次请求各限 500 ms。启动延迟达到半个周期就跳过该时隙，避免积压后集中补读。遇到 `busy` 或 `observation unavailable` 会记错并等下一个计划时隙。探针退出码 0 表示正常写出结束标记，1 表示运行失败，2 表示参数错误。致命请求错误会尽量保留最后一次耗时。采集质量以[观测分析器](../../tools/embodied/README.md#观测与条件跟踪)的报告为准。
 
@@ -69,25 +84,28 @@ python3 -B tools/embodied/observations.py "$trial/observations.ndjson" --watch l
 
 ## 固定来源的离线发布构建
 
-在统一验证镜像的 Linux 环境中，从仓库根调用构建入口。`--source` 指向已经包含上述固定提交的本地 Git 仓库；脚本归档该提交，不读取或修改 checkout 的工作树。`--out` 必须不存在或为空，且输出和共享 target 都须在该源码仓库之外。
+在统一验证镜像的 Linux 环境中，从仓库根调用构建入口。先将 `target` 设为与宿主相同的 `aarch64-unknown-linux-gnu` 或 `x86_64-unknown-linux-gnu`。`--source` 指向已包含上述固定提交的本地 Git 仓库，脚本从该提交归档。`--out` 必须不存在或为空，且输出和共享 target 都须在该源码仓库之外。
 
 ```sh
 export CARGO_TARGET_DIR=/target
 export MICRODUCK_AARCH64_SDK=/opt/fsq-deploy-sdk
 export MICRODUCK_AARCH64_RUST_SYSROOT=/opt/fsq-deploy-rust
+build="/path/to/robotd-build/$target"
 python3 -B scripts/build-microduck-robotd.py \
   --source /path/to/microduck \
-  --out /path/to/new-robotd-output \
-  --target aarch64-unknown-linux-gnu
+  --out "$build" \
+  --target "$target"
 ```
 
-另一目标是 `x86_64-unknown-linux-gnu`。脚本复用镜像中的 `fsq-deploy-*` 编译器，只应用 `patches/` 目录的 `robotd-agent.patch`，保留上游原始锁文件和 `release` 配置，通过 `cargo rustc --locked --offline` 构建叶二进制；不应用计时补丁，也不启动 robotd。临时源码路径由固定提交和补丁摘要确定，同一路径已占用时明确拒绝，结束时只清理本次创建的副本。
+脚本复用镜像中的 `fsq-deploy-*` 编译器，只应用 `patches/` 目录的 `robotd-agent.patch`，保留上游原始锁文件和 `release` 配置，通过 `cargo rustc --locked --offline` 构建叶二进制。临时源码路径由固定提交和补丁摘要确定，同一路径已占用时明确拒绝，结束时只清理本次创建的副本。
 
 构建、原锁和 ELF 检查全部通过后才输出 `robotd` 与 `build.json`，后者记录来源、归档、锁、补丁、命令、工具版本和产物身份。检查要求目标架构正确、RUNPATH 为字面量 `$ORIGIN/../lib/claw`、最高 GLIBC 需求不超过 2.31。离线依赖缺失或缓存预算不足仍须单独解决，不能用历史二进制替代本次产物；交叉构建也不证明原生 loader、设备时序或 HIL 通过。
 
 ## 离线计时诊断
 
-`robotd-timing.patch` 只用于诊断构建，须在本目录的接管补丁之后应用，并使用独立的 `CARGO_TARGET_DIR`。普通二进制不包含探针。诊断版设置 `MICRODUCK_TIMING=1` 后只允许 `--fake`；控制循环最多预分配 4096 条样本，累计统计和采样记录分别做大小检查，导出时报告缓冲、探针和导出预算的大小。此前 x86 构建的每条记录为 104 字节；实际大小以当前诊断构建的输出为准。记录写满后，累计计数和最大值仍继续更新；分位数只反映已保存的完整样本。
+`robotd-timing.patch` 只用于诊断构建，须在本目录的接管补丁之后应用，并使用独立的 `CARGO_TARGET_DIR`。诊断版按变量是否存在启用探针，`MICRODUCK_TIMING=0` 也会开启，启用后只允许 `--fake`。关闭探针运行对照组前执行 `unset MICRODUCK_TIMING MICRODUCK_TIMING_BODY_US MICRODUCK_TIMING_TAIL_US`。
+
+控制循环最多预分配 4096 条样本。按 20 ms 周期连续采样约覆盖前 81.92 秒。采样缓冲写满后仍更新累计计数和最大值。长程实验以全程漏期数和最坏耗时为准，分位数仅覆盖已保存的完整样本，报告时标注采样范围和丢弃数。缓冲、探针和导出预算的实际大小以诊断构建输出为准。
 
 计划周期的统计窗口从第一次到最后一次 `ticker.tick()` 返回的计划时间，两端均计入；相邻计划时间之间跳过的周期单独计数，最后一次返回之后的周期无法据此推断。每个已开始周期记录计划时间到循环结束的耗时，超过 20 ms 单独计数；未启动的跳过周期也留在分母中。`agent.apply` 提前跳过写入另行计数，这种循环结束时间不能证明写入完成或设备静止。若循环中断而没有结束时间，或本机时钟不满足记录要求，分析结果标为 `unverified`，不报告达标比例。旧版日志没有计划周期总数，也只作为样本查看，不能计算完整周期的达标比例。进程正常关闭且控制循环退出后才会导出数据；时钟值只可在同一进程内比较。
 
@@ -142,3 +160,5 @@ python3 -B tools/embodied/observations.py "$trial/lift.ndjson" --watch contacts 
 ```
 
 每份 JSON 摘要的 `contact_trace` 记录会话、干预时间与轨迹 SHA-256。实验独立于原来的 500 步自检，`wall_ms` 只统计自检。采样器按本机单调时钟调度，错过时隙仍继续积分。`captured_ms` 使用仿真时间，`latency_us` 包含本次积分、接触更新和读数。先检查采集质量，再比较 `lost` 和 `restored` 事件。两组末帧均可能已经触地。
+
+继续用同一个 `$trial` [登记并对比两组轨迹](../../tools/embodied/README.md#登记核对和对比实验)，再按[抬升目标](../../tools/embodied/README.md#按目标复验一次实验)检查接触恢复时刻。完整的对照组应报告缺少 `lost`，抬升组应匹配四次确认。

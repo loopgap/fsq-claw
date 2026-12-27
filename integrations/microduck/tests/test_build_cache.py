@@ -122,7 +122,10 @@ class BuildCacheContracts(unittest.TestCase):
     def test_unknown_or_misplaced_profile_fails_before_building(self):
         target = "aarch64-unknown-linux-gnu"
         for args in (("--unknown",), (target, "--microduck"), ("--microduck", "--microduck"),
-                     ("--microduck", "unknown")):
+                     ("--microduck", "unknown"), ("--profile",), ("--profile", ""),
+                     ("--microduck", "--profile", "debug", target), (target, "--profile", "release"),
+                     ("--profile", "release", "--microduck"),
+                     ("--profile", "release", "--profile", "embedded-release")):
             with self.subTest(args=args):
                 result = subprocess.run(["sh", str(self.repo / "scripts/check-microduck-linux.sh"), *args],
                                         env=self.environment, capture_output=True, text=True, timeout=10)
@@ -182,18 +185,24 @@ esac
         targets = ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
         output = self.root / "packages"
         environment["MICRODUCK_BUILD_DIR"] = str(output)
-        for target, profile in itertools.product(targets, ("linux-embedded", "microduck")):
-            with self.subTest(target=target, profile=profile):
+        for target, profile, requested_profile in itertools.product(
+                targets, ("linux-embedded", "microduck"), (None, "embedded-release", "release")):
+            with self.subTest(target=target, profile=profile, requested_profile=requested_profile):
                 cargo_environment.unlink(missing_ok=True)
                 claw_arguments.unlink(missing_ok=True)
                 gateway_arguments.unlink(missing_ok=True)
                 probe_arguments.unlink(missing_ok=True)
                 environment["CLAW_TEST_PROFILE"] = profile
                 options = ["--microduck"] if profile == "microduck" else []
+                if requested_profile:
+                    options.extend(["--profile", requested_profile])
+                cargo_profile = requested_profile or "embedded-release"
                 result = subprocess.run(["sh", str(self.repo / "scripts/check-microduck-linux.sh"), *options, target],
                                         env=environment, capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 48, result.stderr)
                 directory = output / "microduck" if profile == "microduck" else output
+                if cargo_profile == "release":
+                    directory /= "release"
                 for report in ("tree", "sqlite-features"):
                     self.assertIn("--features " + profile, (directory / f"{report}-{target}.txt").read_text())
                 self.assertIn("--features linux-embedded", (output / f"tree-{target}.txt").read_text())
@@ -201,7 +210,7 @@ esac
                 if profile == "microduck":
                     self.assertEqual(probe_arguments.read_text().splitlines(), [
                         "build", "--locked", "-p", "claw-device-bridge", "--example", "microduck_observe",
-                        "--target", target, "--profile", "embedded-release",
+                        "--target", target, "--profile", cargo_profile,
                     ])
                 values = dict(line.split("=", 1) for line in cargo_environment.read_text().splitlines())
                 self.assertEqual(values.get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"),
@@ -218,7 +227,8 @@ esac
                 self.assertEqual(gateway_args[gateway_args.index("-p") + 1], "claw-gateway")
                 self.assertEqual(gateway_args[gateway_args.index("--bin") + 1], "claw-gateway")
                 self.assertEqual(gateway_args[gateway_args.index("--target") + 1], target)
-                self.assertEqual(gateway_args[gateway_args.index("--profile") + 1], "embedded-release")
+                for args in (claw_args, gateway_args):
+                    self.assertEqual(args[args.index("--profile") + 1], cargo_profile)
                 self.assertEqual(gateway_args[gateway_args.index("--") + 1:],
                                  ["-C", "link-arg=-Wl,-rpath,$ORIGIN/../lib/claw"])
 
