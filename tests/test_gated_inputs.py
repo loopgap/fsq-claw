@@ -10,6 +10,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('quality_check', ROOT / 'scripts/quality-check.py')
@@ -40,6 +41,17 @@ class GatedInputsTests(unittest.TestCase):
         self.assertFalse(gated['conservativeFullTree'])
         again = qc.gated_snapshot(root)
         self.assertEqual(gated['gatedFingerprint'], again['gatedFingerprint'])
+
+    def test_each_required_pattern_is_expanded_once_per_scan(self):
+        catalog = {'steps': [{'name': 'check', 'inputs': ['src/*.rs', 'src/*.rs']},
+                             {'name': 'test', 'inputs': ['src/*.rs', 'Cargo.lock']},
+                             {'name': 'advisory', 'required': False, 'inputs': ['docs/*']}]}
+        root = self.make_root({'src/a.rs': 'v1', 'Cargo.lock': 'lock'}, catalog)
+        with patch.object(Path, 'glob', wraps=root.glob) as expand:
+            self.assertEqual(qc.gated_input_set(root), (['Cargo.lock', 'src/a.rs'], False))
+            self.assertEqual(expand.call_count, 2)
+        (root / 'src/b.rs').touch()
+        self.assertIn('src/b.rs', qc.gated_input_set(root)[0])
 
     def test_changed_gated_content_changes_fingerprint(self):
         root = self.make_root({'src/a.rs': 'v1'}, {'steps': [{'name': 'x', 'inputs': ['src/a.rs']}]})

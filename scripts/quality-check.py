@@ -118,6 +118,7 @@ def gated_input_set(root, catalog=None):
     root = Path(root)
     catalog = catalog if catalog is not None else _load_catalog(root)
     paths = set()
+    seen_patterns = set()
     conservative = False
     for entry in catalog.get("steps", []):
         if not entry.get("name"):
@@ -129,6 +130,9 @@ def gated_input_set(root, catalog=None):
             conservative = True
             continue
         for pattern in globs:
+            if pattern in seen_patterns:
+                continue
+            seen_patterns.add(pattern)
             for match in root.glob(pattern):
                 if match.is_file():
                     paths.add(match.relative_to(root).as_posix())
