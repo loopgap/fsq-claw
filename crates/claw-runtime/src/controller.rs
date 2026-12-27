@@ -433,7 +433,12 @@ impl RuntimeController {
         if self.closed.load(Ordering::Acquire) {
             return Err(RuntimeControllerError::Closed);
         }
-        let current = self.current();
+        // Serialize the workspace check with lease registration before persisting.
+        let mut active = self
+            .active
+            .write()
+            .map_err(|_| RuntimeControllerError::Poisoned)?;
+        let current = Arc::clone(&active);
         if current.generation != prepared.base_generation
             || self.write_epoch.load(Ordering::Acquire) != prepared.base_epoch
         {
@@ -449,14 +454,6 @@ impl RuntimeController {
                 "workspace cannot change while a run is active; wait for it to finish".to_string(),
             )));
         }
-        // Acquire the publication lock before persisting. This makes a
-        // poisoned active lock fail before the disk write, so the controller
-        // cannot report a persisted configuration that it was unable to
-        // publish in memory.
-        let mut active = self
-            .active
-            .write()
-            .map_err(|_| RuntimeControllerError::Poisoned)?;
         Config::save_patch(&self.config_path, &prepared.patch)?;
         // A saved patch (published or deferred) invalidates candidates
         // prepared before it, so stale prepared snapshots cannot silently
@@ -519,6 +516,11 @@ impl RuntimeController {
         if self.closed.load(Ordering::Acquire) {
             return Err(RuntimeControllerError::Closed);
         }
+        // Match activate's active-before-history order and pin the workspace until counted.
+        let active = self
+            .active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let history = self
             .history
             .lock()
@@ -530,7 +532,7 @@ impl RuntimeController {
             .ok_or_else(|| RuntimeControllerError::SnapshotNotFound {
                 fingerprint: fingerprint.to_string(),
             })?;
-        if snapshot.config.workspace.root != self.current().config.workspace.root {
+        if snapshot.config.workspace.root != active.config.workspace.root {
             return Err(RuntimeControllerError::SnapshotNotFound {
                 fingerprint: fingerprint.to_string(),
             });
@@ -1531,6 +1533,90 @@ mod tests {
             controller.lease_for(&fingerprint),
             Err(RuntimeControllerError::Closed)
         ));
+        services.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn historical_lease_blocks_prepared_workspace_switch_until_released() {
+        let (temp, services, controller) = test_controller().await;
+        let original = controller.current();
+        let update = controller
+            .prepare(ConfigPatch {
+                agent: Some(AgentConfigPatch {
+                    stream: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        controller.activate(update).await.unwrap();
+        let before = controller.current();
+        let disk = std::fs::read(&controller.config_path).unwrap();
+        let root = temp.path().join("next-workspace");
+        std::fs::create_dir(&root).unwrap();
+        let patch = ConfigPatch {
+            workspace: Some(claw_config::WorkspaceConfigPatch {
+                root: Some(root.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let prepared = controller.prepare(patch.clone()).await.unwrap();
+        let lease = controller.lease_for(&original.fingerprint).unwrap();
+        assert!(Arc::ptr_eq(lease.snapshot(), &original));
+        assert!(matches!(
+            controller.activate(prepared).await,
+            Err(RuntimeControllerError::Claw(ClawError::Config(_)))
+        ));
+        assert!(Arc::ptr_eq(&before, &controller.current()));
+        assert_eq!(std::fs::read(&controller.config_path).unwrap(), disk);
+
+        drop(lease);
+        let prepared = controller.prepare(patch).await.unwrap();
+        controller.activate(prepared).await.unwrap();
+        assert_eq!(
+            controller.current().config.workspace.root,
+            root.canonicalize().unwrap()
+        );
+        assert!(matches!(
+            controller.lease_for(&original.fingerprint),
+            Err(RuntimeControllerError::SnapshotNotFound { .. })
+        ));
+        services.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn historical_lease_locks_active_before_history() {
+        let (_temp, services, controller) = test_controller().await;
+        let snapshot = controller.current();
+        let lease = std::thread::scope(|scope| {
+            let history = controller.history.lock().unwrap();
+            let reader = scope.spawn(|| controller.lease_for(&snapshot.fingerprint));
+            // Pause the reader at history and observe its publication lock without blocking.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let holds_active = loop {
+                if matches!(
+                    controller.active.try_write(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ) {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            drop(history);
+            let lease = reader.join().unwrap().unwrap();
+            assert!(
+                holds_active,
+                "lease_for must follow the publisher's lock order"
+            );
+            lease
+        });
+        assert!(Arc::ptr_eq(lease.snapshot(), &snapshot));
+        drop(lease);
         services.shutdown().await.unwrap();
     }
 
