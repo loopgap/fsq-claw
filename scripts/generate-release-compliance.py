@@ -157,12 +157,25 @@ def prepare_workspace(root, workspace, inputs):
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / relative, destination)
         if relative.endswith("Cargo.toml"):
+            with destination.open("rb") as stream:
+                manifest = tomllib.load(stream)
+            sources = []
             for source in ("lib.rs", "main.rs"):
                 original = (root / relative).parent / "src" / source
                 if original.is_file():
-                    placeholder = destination.parent / "src" / source
-                    placeholder.parent.mkdir(parents=True, exist_ok=True)
-                    placeholder.write_text("// Temporary metadata-only source placeholder.\n", encoding="utf-8")
+                    sources.append("src/" + source)
+            if "lib" in manifest:
+                sources.append(manifest["lib"].get("path", "src/lib.rs"))
+            for kind, directory in (("bin", "src/bin"), ("bench", "benches"),
+                                    ("test", "tests"), ("example", "examples")):
+                for target in manifest.get(kind, []):
+                    sources.append(target.get("path", f"{directory}/{target['name']}.rs"))
+            for source in sources:
+                placeholder = plain_path(destination.parent / source)
+                require(placeholder.is_relative_to(workspace),
+                        f"Cargo target is outside temporary workspace: {source}")
+                placeholder.parent.mkdir(parents=True, exist_ok=True)
+                placeholder.write_text("// Temporary metadata-only source placeholder.\n", encoding="utf-8")
 
 
 def generate(root, staging_dir, epoch=None, *, runner=subprocess.run, resolver=shutil.which):
@@ -196,8 +209,16 @@ def generate(root, staging_dir, epoch=None, *, runner=subprocess.run, resolver=s
             workspace = Path(temporary)
             prepare_workspace(root, workspace, inputs)
             manifest = workspace / "Cargo.toml"
-            checked([cargo, "cyclonedx", "--locked", "--manifest-path", manifest, "--format", "json",
+            lock = workspace / "Cargo.lock"
+            lock_hash = initial_inputs["Cargo.lock"]["sha256"]
+            require(sha(lock) == lock_hash, "workspace Cargo.lock drift before metadata preflight")
+            # cargo-cyclonedx 0.5.9 has no --locked; enforce the lock before and after it.
+            checked([cargo, "metadata", "--locked", "--all-features", "--format-version", "1",
+                     "--manifest-path", manifest], workspace, env, runner)
+            require(sha(lock) == lock_hash, "workspace Cargo.lock drift during metadata preflight")
+            checked([cargo, "cyclonedx", "--manifest-path", manifest, "--format", "json",
                      "--all", "--all-features", "--spec-version", "1.5"], workspace, env, runner)
+            require(sha(lock) == lock_hash, "workspace Cargo.lock drift during CycloneDX generation")
             candidates = sorted(workspace.rglob("claw.cdx.json"))
             require(len(candidates) == 1, f"Rust CycloneDX generation must produce exactly one claw.cdx.json, found {len(candidates)}")
             created.append(outputs["rust.cdx.json"])
@@ -211,6 +232,7 @@ def generate(root, staging_dir, epoch=None, *, runner=subprocess.run, resolver=s
                                 ("license-manifest.json", ["--format", "json"])):
                 created.append(outputs[name])
                 checked([*about, "--output-file", outputs[name], *extra], workspace, env, runner)
+                require(sha(lock) == lock_hash, "workspace Cargo.lock drift during license generation")
             for name in OUTPUT_NAMES:
                 if name == "sbom-index.json":
                     continue

@@ -25,6 +25,10 @@ SPEC.loader.exec_module(ci)
 CLEAN_CARGO_AUDIT = b'{"vulnerabilities":{"found":false,"count":0,"list":[]}}'
 
 
+def setUpModule():
+    (ROOT / '.tmp').mkdir(exist_ok=True)
+
+
 def binary_fixture(path, machine=0x8664, stack=2 * 1024 * 1024):
     data = bytearray(512)
     data[:2] = b'MZ'

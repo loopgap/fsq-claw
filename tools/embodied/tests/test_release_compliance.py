@@ -17,6 +17,10 @@ SPEC.loader.exec_module(gate)
 
 
 class ReleaseComplianceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        (ROOT / ".tmp").mkdir(exist_ok=True)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="compliance contracts ", dir=ROOT / ".tmp")
         self.addCleanup(self.temporary.cleanup)
@@ -48,6 +52,7 @@ class ReleaseComplianceTests(unittest.TestCase):
         self.mutate = None
         self.cyclonedx_version = "cargo-cyclonedx 0.5.9"
         self.fail_generation = False
+        self.mutate_workspace_lock = None
 
     def run_command(self, command, **options):
         self.calls.append((command, options))
@@ -70,7 +75,12 @@ class ReleaseComplianceTests(unittest.TestCase):
         self.assertEqual(options["env"]["SOURCE_DATE_EPOCH"], "1730000000")
         if self.fail_generation:
             return subprocess.CompletedProcess(command, 42, "fixture generator failure")
+        if self.mutate_workspace_lock == command[1]:
+            (Path(options["cwd"]) / "Cargo.lock").write_text("drift", encoding="utf-8")
+        if "metadata" in command:
+            return subprocess.CompletedProcess(command, 0, "{}")
         if "cyclonedx" in command:
+            self.assertNotIn("--locked", command)
             workspace = Path(options["cwd"])
             self.assertTrue((workspace / "services/gateway-rust/Cargo.toml").is_file())
             self.assertTrue((workspace / "xtask/Cargo.toml").is_file())
@@ -106,8 +116,53 @@ class ReleaseComplianceTests(unittest.TestCase):
         self.assertEqual(json.loads((self.staging / "sbom-index.json").read_text(encoding="utf-8")), index)
         self.assertFalse(any((self.root / ".tmp").iterdir()))
         argv = [command for command, _ in self.calls]
-        self.assertTrue(any("--locked" in command and "cyclonedx" in command for command in argv))
+        metadata = next(command for command in argv if "metadata" in command)
+        self.assertIn("--locked", metadata)
+        self.assertIn("--all-features", metadata)
+        self.assertLess(argv.index(metadata), next(i for i, command in enumerate(argv)
+                                                   if "cyclonedx" in command and "--version" not in command))
         self.assertFalse(any("install" in command or "pwsh" in command for command in argv))
+
+    def test_workspace_lock_drift_fails_and_removes_owned_outputs(self):
+        for command in ("metadata", "cyclonedx", "about"):
+            with self.subTest(command=command):
+                self.mutate_workspace_lock = command
+                with self.assertRaisesRegex(ValueError, "workspace Cargo.lock drift"):
+                    self.generate()
+                self.assertEqual(list(self.staging.iterdir()), [])
+
+    def test_workspace_preparation_preserves_declared_targets(self):
+        manifest = self.root / "xtask/Cargo.toml"
+        with manifest.open("a", encoding="utf-8") as stream:
+            stream.write('[lib]\npath="custom/lib.rs"\n[[bin]]\nname="helper"\npath="cmd/helper.rs"\n'
+                         '[[bench]]\nname="speed"\n[[test]]\nname="contract"\n'
+                         '[[example]]\nname="demo"\n')
+        workspace = self.directory / "workspace"
+        gate.prepare_workspace(self.root, workspace, gate.discover_inputs(self.root))
+        for name in ("custom/lib.rs", "cmd/helper.rs", "benches/speed.rs",
+                     "tests/contract.rs", "examples/demo.rs"):
+            self.assertTrue((workspace / "xtask" / name).is_file(), name)
+
+    def test_workspace_lock_must_match_input_before_preflight(self):
+        prepare = gate.prepare_workspace
+
+        def corrupt_lock(root, workspace, inputs):
+            prepare(root, workspace, inputs)
+            (workspace / "Cargo.lock").write_text("drift", encoding="utf-8")
+
+        with mock.patch.object(gate, "prepare_workspace", side_effect=corrupt_lock):
+            with self.assertRaisesRegex(ValueError, "workspace Cargo.lock drift before"):
+                self.generate()
+        self.assertFalse(any("metadata" in command for command, _ in self.calls))
+        self.assertEqual(list(self.staging.iterdir()), [])
+
+    def test_declared_target_outside_workspace_is_rejected(self):
+        manifest = self.root / "Cargo.toml"
+        with manifest.open("a", encoding="utf-8") as stream:
+            stream.write('[lib]\npath="../escape.rs"\n')
+        with self.assertRaisesRegex(ValueError, "target is outside temporary workspace"):
+            self.generate()
+        self.assertFalse((self.root / ".tmp/escape.rs").exists())
 
     def test_dirty_repository_stops_before_generators(self):
         self.git_status = " M Cargo.toml\n"
