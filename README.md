@@ -88,9 +88,10 @@ cargo build --locked --release -p claw-gui --no-default-features --features nati
 ```bash
 sh scripts/check-microduck-linux.sh               # 通用档
 sh scripts/check-microduck-linux.sh --microduck   # 研究档，附只读采样器
+sh scripts/check-microduck-linux.sh --microduck --profile release aarch64-unknown-linux-gnu
 ```
 
-CI 用真实 AArch64 GNU linker 检查 ELF 架构并对宿主执行 5 MiB 上限门禁。这只证明可链接产物与体积；发布前仍需 QEMU（适用时）与设备 HIL 验证。
+脚本默认用 `embedded-release` 优化体积。最后一条命令用 `release` 构建 ARM64 性能档，AMD64 对应 `x86_64-unknown-linux-gnu`。各档的 ARM64 宿主都要通过脚本的 8 MiB 检查，CI 对 `linux-embedded` 通用档另有 5 MiB 限额。产物目录和清单见[研究档构建说明](integrations/microduck/README.md#构建研究档)。
 
 ## 工作空间
 
@@ -117,10 +118,14 @@ CI 用真实 AArch64 GNU linker 检查 ELF 架构并对宿主执行 5 MiB 上限
 
 ## 嵌入式与 Microduck
 
-Linux 无界面宿主用 `claw serve` 暴露私有 Unix socket；[Rust 网关](services/gateway-rust/README.md)把 HTTP/SSE 转给同一用户的宿主。Microduck 首个 Skill 读取 `robotd` 健康状态，域工具由 `claw-microduck` 扩展 crate 经宿主契约装配。
+具身版（Embodied）与桌面版共用执行契约。Microduck 是具身版的机器人适配目标，[Radxa Zero 3W](deploy/radxa-zero3w/README.md) 是它的 ARM64 板端部署目标。开发机可选 x86_64。构建时分别选择设备能力和优化档，验收时记录实际运行条件。[分层与构建边界](docs/CLAW_RUNTIME_ARCHITECTURE.md#8-profile-与-feature-边界)
 
-- [Microduck 离线入门](docs/microduck-offline-quickstart.md)：FakeIo、不连设备、不启用运动的完整演练（启动三进程 → 提交 `microduck health` → 读取结果 → ACK）。
-- [robotd Agent socket 实验补丁](integrations/microduck/README.md)：针对固定上游 commit 的构建与测试约束。
+Linux 宿主用 `claw serve` 暴露私有 Unix socket。[Rust 网关](services/gateway-rust/README.md)把 HTTP/SSE 转给同一用户的宿主。查询 `robotd` 健康状态需要用 `--microduck` 构建，通用 `linux-embedded` 档只提供无设备适配的宿主。
+
+- [离线巡检](docs/microduck-offline-quickstart.md)使用研究档和 FakeIo，演练提交 `microduck health`、读取结果和 ACK。
+- [构建研究档](integrations/microduck/README.md#构建研究档)后，用随包的 `microduck_observe` 采集控制环频率。也可以在开发机运行 [MuJoCo 球体接触实验](integrations/microduck/README.md#球体接触对照实验)。
+- [配对实验](integrations/microduck/README.md#原生与受管执行对照)在同一个 FakeIo 进程上比较直连和受管执行，保留相同的设备时限。
+- [登记与对比实验](tools/embodied/README.md#登记核对和对比实验)时保留原始轨迹和收据。`trials.py compare` 比较失效和恢复次数，`trials.py check` 按[预设目标](tools/embodied/README.md#按目标复验一次实验)检查每次变化的顺序和时刻。
 
 FakeIo 结果不能作为真机验收；设备发布前还需设备镜像与硬件在环测试。
 

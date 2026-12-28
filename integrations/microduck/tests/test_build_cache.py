@@ -119,6 +119,22 @@ class BuildCacheContracts(unittest.TestCase):
             self.assertIn("Microduck build cache is already in use", result.stderr)
             self.assertEqual(arguments, [])
 
+    def test_shared_output_rejects_another_cache_before_invalidating_manifest(self):
+        import fcntl
+
+        output = self.root / "shared-output"
+        manifest = output / "aarch64-unknown-linux-gnu/artifact-manifest.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text("current writer")
+        directory = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result, arguments = self.invoke(output, dict(self.environment, CARGO_TARGET_DIR=str(self.root / "other-cache")))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("Microduck package output is already in use", result.stderr)
+        self.assertEqual(arguments, [])
+        self.assertEqual(manifest.read_text(), "current writer")
+
     def test_unknown_or_misplaced_profile_fails_before_building(self):
         target = "aarch64-unknown-linux-gnu"
         for args in (("--unknown",), (target, "--microduck"), ("--microduck", "--microduck"),
@@ -133,11 +149,7 @@ class BuildCacheContracts(unittest.TestCase):
                 self.assertIn("Usage: check-microduck-linux.sh", result.stderr)
                 self.assertFalse((self.root / "target").exists())
 
-    def test_host_rust_compiler_is_fixed_for_both_deployment_targets(self):
-        cargo_environment = self.root / "cargo-environment"
-        claw_arguments = self.root / "cargo-claw-arguments"
-        gateway_arguments = self.root / "cargo-gateway-arguments"
-        probe_arguments = self.root / "cargo-probe-arguments"
+    def install_compiler_fixtures(self):
         compiler = '''#!/bin/sh
 output=
 while [ "$#" -gt 0 ]; do
@@ -151,6 +163,71 @@ chmod 700 "$output"
             self.executable(self.bin / name, compiler)
         self.executable(self.bin / "nm", '#!/bin/sh\nprintf "T %s\\n" sqlite3_libversion sqlite3_sourceid sqlite3_unlock_notify sqlite3_serialize sqlite3_deserialize\n')
         self.executable(self.bin / "qemu", '#!/bin/sh\nexit 0\n')
+
+    def test_offline_manifest_binds_checked_files_and_expires_on_rebuild(self):
+        self.install_compiler_fixtures()
+        (self.repo / ".git").mkdir()
+        (self.repo / "config.example.toml").write_bytes(b"# template\n")
+        self.executable(self.bin / "git", '''#!/bin/sh
+case "$*" in
+    *status*) echo "$CLAW_TEST_STATUS";;
+    *:crates/claw-microduck) printf '%040d\n' 2;;
+    *HEAD) printf '%040d\n' 1;;
+    *) exit 49;;
+esac
+''')
+        self.executable(self.bin / "cargo", '''#!/bin/sh
+echo 'libsqlite3-sys feature "unlock_notify"'
+exit "$CLAW_TEST_EXIT"
+''')
+        self.executable(self.bin / "readelf", '''#!/bin/sh
+echo 'Machine: Advanced Micro Devices X86-64
+GLIBC_2.31
+NEEDED libsqlite3.so.0
+Library runpath: [$ORIGIN/../lib/claw]'
+''')
+        target = "x86_64-unknown-linux-gnu"
+        binaries = self.root / "target" / target / "release"
+        self.executable(binaries / "claw", '''#!/bin/sh
+echo "calling init: ${0%/*}/../lib/claw/libsqlite3.so.0" >&2
+echo '--socket --principal --microduck-socket'
+''')
+        self.executable(binaries / "claw-gateway", '#!/bin/sh\necho "claw-gateway FSQ_GATEWAY_SOCKET FSQ_GATEWAY_PRINCIPAL FSQ_GATEWAY_TOKEN"\n')
+        self.executable(binaries / "examples/microduck_observe", '#!/bin/sh\nexit 0\n')
+        output = self.root / "packages"
+        env = dict(self.environment, MICRODUCK_BUILD_DIR=str(output), CLAW_TEST_STATUS="", CLAW_TEST_EXIT="0",
+                   MICRODUCK_X86_64_CC=str(self.bin / "fsq-deploy-x86_64-cc"), MICRODUCK_X86_64_LOADER="")
+        for feature in ("linux-embedded", "microduck"):
+            options = ["--microduck"] if feature == "microduck" else []
+            command = ["sh", self.repo / "scripts/check-microduck-linux.sh", *options, "--profile", "release", target]
+            package = (output / "microduck" if options else output) / "release" / target
+            path = package / "artifact-manifest.json"
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            manifest = json.loads(path.read_bytes())
+            self.assertEqual(manifest["commit"], f"{1:040d}")
+            self.assertEqual(manifest["variant"], feature)
+            self.assertEqual(manifest["profile"], "release")
+            self.assertEqual(manifest["target"], target)
+            self.assertEqual(manifest["artifactSha256"], hashlib.sha256((package / "bin/claw").read_bytes()).hexdigest())
+            self.assertEqual("bin/microduck_observe" in manifest["runtimeFiles"], bool(options))
+            self.assertEqual("adapter" in manifest, bool(options))
+            for key, parent in (("runtimeFiles", package), ("evidence", package.parent)):
+                for name, digest in manifest[key].items():
+                    self.assertEqual(digest, hashlib.sha256((parent / name).read_bytes()).hexdigest())
+            for status, code in ((" M Cargo.lock", 0), ("", 48)):
+                path.write_text("stale")
+                result = subprocess.run(command, env=dict(env, CLAW_TEST_STATUS=status, CLAW_TEST_EXIT=str(code)),
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertFalse(path.exists())
+
+    def test_host_rust_compiler_is_fixed_for_both_deployment_targets(self):
+        self.install_compiler_fixtures()
+        cargo_environment = self.root / "cargo-environment"
+        claw_arguments = self.root / "cargo-claw-arguments"
+        gateway_arguments = self.root / "cargo-gateway-arguments"
+        probe_arguments = self.root / "cargo-probe-arguments"
         self.executable(self.bin / "cargo", '''#!/bin/sh
 case "$1" in
     --version) printf 'fixture cargo\n';;

@@ -7,8 +7,8 @@ Tasks == {"first", "second", "stop"}
 Lanes == {"ordinary", "stop"}
 Lane(t) == IF t = "stop" THEN "stop" ELSE "ordinary"
 
-VARIABLES phase, state, watch
-vars == <<phase, state, watch>>
+VARIABLES phase, state, watch, parked, cancelled
+vars == <<phase, state, watch, parked, cancelled>>
 
 \* The owned admission read guard travels with the reservation to the worker.
 Readers == {t \in Tasks : state[t] \in {"Waiting", "Reserved"}}
@@ -19,10 +19,11 @@ Init ==
     /\ phase = "Running"
     /\ state = [t \in Tasks |-> "Idle"]
     /\ watch = [lane \in Lanes |-> "Check"]
+    /\ parked = {} /\ cancelled = {}
 
 SetState(t, value) ==
     /\ state' = [state EXCEPT ![t] = value]
-    /\ UNCHANGED <<phase, watch>>
+    /\ UNCHANGED <<phase, watch, parked, cancelled>>
 
 Reserve(t) ==
     /\ phase = "Running"
@@ -34,17 +35,34 @@ Reserve(t) ==
 Release(t) ==
     /\ state' = [state EXCEPT ![t] = "Done"]
     /\ watch' = [watch EXCEPT ![Lane(t)] = "Check"]
-    /\ UNCHANGED phase
+    /\ parked' = {u \in parked : Lane(u) # Lane(t)}
+    /\ UNCHANGED <<phase, cancelled>>
+
+\* A parked waiter has registered for the slot, lifecycle and budget signals.
+\* Waking makes it runnable. A later poll rechecks the conditions.
+Park(t) ==
+    /\ phase = "Running" /\ state[t] = "Waiting"
+    /\ t \notin cancelled /\ Holders(Lane(t)) # {}
+    /\ parked' = parked \cup {t}
+    /\ UNCHANGED <<phase, state, watch, cancelled>>
+
+CancelBudget(t) ==
+    /\ state[t] = "Waiting" /\ t \notin cancelled
+    /\ cancelled' = cancelled \cup {t}
+    /\ parked' = parked \ {t}
+    /\ UNCHANGED <<phase, state, watch>>
 
 \* Readers already in preparation may reject or hand off before the writer
 \* takes the gate. Cancelling a running caller never ends the backend work.
 Prepare(t) ==
-    /\ t \in Readers
+    /\ t \in Readers /\ t \notin parked
     /\ phase \in {"Running", "Quiescing"}
-    /\ \/ /\ state[t] = "Waiting" /\ Holders(Lane(t)) = {}
+    /\ \/ Park(t)
+       \/ /\ state[t] = "Waiting" /\ Holders(Lane(t)) = {}
+          /\ phase = "Running" /\ t \notin cancelled
           /\ SetState(t, "Reserved")
        \/ /\ state[t] = "Reserved" /\ SetState(t, "Running")
-       \/ /\ phase = "Quiescing" /\ Release(t)
+       \/ /\ (phase = "Quiescing" \/ t \in cancelled) /\ Release(t)
 
 Cancel(t) ==
     \/ /\ t \in Readers /\ Release(t)
@@ -56,12 +74,13 @@ Finish(t) ==
 
 BeginShutdown ==
     /\ phase = "Running" /\ phase' = "Quiescing"
-    /\ UNCHANGED <<state, watch>>
+    /\ parked' = {}
+    /\ UNCHANGED <<state, watch, cancelled>>
 
 TakeWriter ==
     /\ phase = "Quiescing" /\ Readers = {}
     /\ phase' = "Draining"
-    /\ UNCHANGED <<state, watch>>
+    /\ UNCHANGED <<state, watch, parked, cancelled>>
 
 \* wait_until_idle registers before inspection. A release between a busy
 \* observation and suspension invalidates the pending sleep, just as a wake
@@ -72,12 +91,12 @@ Observe(lane) ==
     /\ watch' = [watch EXCEPT ![lane] =
            IF @ = "Pending" THEN "Sleeping"
            ELSE IF Holders(lane) = {} THEN "Idle" ELSE "Pending"]
-    /\ UNCHANGED <<phase, state>>
+    /\ UNCHANGED <<phase, state, parked, cancelled>>
 
 Close ==
     /\ phase = "Draining" /\ \A lane \in Lanes : watch[lane] = "Idle"
     /\ phase' = "Closed"
-    /\ UNCHANGED <<state, watch>>
+    /\ UNCHANGED <<state, watch, parked, cancelled>>
 
 Progress ==
     \/ \E t \in Tasks : Prepare(t) \/ Finish(t)
@@ -85,7 +104,7 @@ Progress ==
     \/ \E lane \in Lanes : Observe(lane)
     \/ Close
 
-Next == Progress \/ BeginShutdown \/ (\E t \in Tasks : Reserve(t) \/ Cancel(t))
+Next == Progress \/ BeginShutdown \/ (\E t \in Tasks : Reserve(t) \/ Cancel(t) \/ CancelBudget(t))
 
 \* Every non-stuttering path is finite. Only internal work and real backend
 \* completion are fair. No request cancellation or timeout is needed to drain.
@@ -96,6 +115,7 @@ TypeOK ==
     /\ state \in [Tasks -> {"Idle", "Waiting", "Reserved", "Running",
                             "CancelledRunning", "Done"}]
     /\ watch \in [Lanes -> {"Check", "Pending", "Sleeping", "Idle"}]
+    /\ parked \subseteq Tasks /\ cancelled \subseteq Tasks
 
 SeparateSlots ==
     /\ \A lane \in Lanes : Cardinality(Holders(lane)) <= 1
@@ -103,6 +123,13 @@ SeparateSlots ==
     /\ phase = "Running" /\ state["stop"] = "Idle" => ENABLED Reserve("stop")
 
 ClosedIsIdle == phase = "Closed" => \A t \in Tasks : state[t] \in {"Idle", "Done"}
+
+ParkedOnlyWhileBlocked ==
+    \A t \in parked : state[t] = "Waiting" /\ phase = "Running" /\
+                      t \notin cancelled /\ Holders(Lane(t)) # {}
+
+CancelledWaitersNeverStart == \A t \in cancelled : state[t] \in {"Waiting", "Done"}
+WaitersProgress == \A t \in Tasks : (state[t] = "Waiting") ~> (state[t] # "Waiting")
 DrainCompletes == (phase = "Quiescing") ~> (phase = "Closed")
 
 =============================================================================

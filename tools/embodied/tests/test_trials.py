@@ -228,6 +228,49 @@ class TrialTests(unittest.TestCase):
         path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b" \n"))
         self.cli("list", self.root, code=2)
 
+    def test_offline_package_binds_runtime_and_build_reports_before_recording(self):
+        manifest = json.loads(self.manifest.read_bytes())
+        target = manifest["target"]
+        package = self.root / target
+        host = package / "bin/claw"
+        host.parent.mkdir(parents=True)
+        host.write_bytes(self.host.read_bytes())
+        manifest.update(variant="microduck", edition="embodied", artifactFile="claw",
+                        features="--no-default-features --features microduck", profileDir="release",
+                        adapter={"crate": "claw-microduck", "sourceTree": "c" * 40},
+                        configTemplateSha256="d" * 64, runtimeFiles={}, evidence={})
+        runtime = ("bin/claw-gateway", "lib/claw/libsqlite3.so.0", "bin/microduck_observe")
+        reports = ("tree", "sqlite-features", "sqlite-symbols", "loader", "serve-help", "gateway-help", "gateway-version")
+        for key, base, names in (("runtimeFiles", package, runtime),
+                                 ("evidence", self.root, [f"{name}-{target}.txt" for name in reports])):
+            for name in names:
+                path = base / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+                manifest[key][name] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+        metadata = package / "artifact-manifest.json"
+        build = ("--build", metadata, "--artifact", host)
+        trace = self.trace("package")
+        metadata.write_text(json.dumps(manifest))
+        for changed in [*(package / name for name in runtime), self.root / f"loader-{target}.txt"]:
+            with self.subTest(changed=changed):
+                original = changed.read_bytes()
+                changed.write_bytes(b"replacement")
+                self.record(trace, *build, code=2)
+                changed.write_bytes(original)
+        for patch in ({"adapter": None}, {"features": "linux-embedded"}, {"runtimeFiles": {}},
+                      {"evidence": {}}, {"target": "../other"}, {"profileDir": "embedded-release"}):
+            with self.subTest(patch=patch):
+                metadata.write_text(json.dumps({**manifest, **patch}))
+                self.record(trace, *build, code=2)
+        stripped = {k: v for k, v in manifest.items() if k not in ("runtimeFiles", "configTemplateSha256", "evidence")}
+        metadata.write_text(json.dumps(stripped))
+        self.record(trace, *build, code=2)
+        metadata.write_text(json.dumps(manifest))
+        trial = self.record(trace, *build)
+        self.assertEqual(trial["build"]["variant"], "microduck")
+
     def test_rejects_drift_in_build_identity_and_receipt(self):
         path = self.trace("handoff")
         original = self.manifest.read_bytes()

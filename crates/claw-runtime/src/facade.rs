@@ -5,7 +5,9 @@
 //! shutdown drain. Presentation layers only translate these results into
 //! terminal or Tauri/React interactions.
 
-use crate::budget::{ActivePermit, AdmissionBudget, AdmissionSnapshot, WaitingPermit};
+use crate::budget::{
+    ActivePermit, AdmissionBudget, AdmissionSnapshot, WaitingPermit, wait_for_permit,
+};
 use crate::governance::{
     config_patch_risk, fingerprint_serializable, validate_governance_actor,
     validate_governance_target, validate_proposal,
@@ -402,11 +404,21 @@ impl Drop for PendingEventGuard {
     }
 }
 
+fn quiesce_if_running(phase: &watch::Sender<LifecyclePhase>) {
+    phase.send_if_modified(|current| {
+        if *current != LifecyclePhase::Running {
+            return false;
+        }
+        *current = LifecyclePhase::Quiescing;
+        true
+    });
+}
+
 fn spawn_owned_retention(
     session: Arc<crate::SessionManager>,
     days: u32,
     maximum: usize,
-    phase: Arc<RwLock<LifecyclePhase>>,
+    phase: watch::Sender<LifecyclePhase>,
     deleted_total: Arc<AtomicU64>,
     pending: PendingEventGuard,
 ) -> tokio::sync::oneshot::Receiver<Result<usize, ClawError>> {
@@ -433,10 +445,7 @@ fn spawn_owned_retention(
             }
             Err(error) => {
                 tracing::error!(%error, "runtime retention failed");
-                let mut current = phase.write().await;
-                if *current == LifecyclePhase::Running {
-                    *current = LifecyclePhase::Quiescing;
-                }
+                quiesce_if_running(&phase);
             }
         }
         drop(pending);
@@ -1195,7 +1204,7 @@ pub struct RuntimeFacade {
     services: Arc<RuntimeServices>,
     events: broadcast::Sender<RuntimeEvent>,
     controls: Arc<RwLock<HashMap<String, Arc<RunControl>>>>,
-    phase: Arc<RwLock<LifecyclePhase>>,
+    phase: watch::Sender<LifecyclePhase>,
     agents: Arc<RwLock<HashMap<String, AgentInfo>>>,
     /// Agent-local tool profiles.  A profile is copied into each new Agent
     /// lease; active runs keep their original immutable projection.
@@ -1585,7 +1594,7 @@ impl RuntimeFacade {
             services,
             events,
             controls: Arc::new(RwLock::new(HashMap::new())),
-            phase: Arc::new(RwLock::new(LifecyclePhase::Running)),
+            phase: watch::Sender::new(LifecyclePhase::Running),
             agents: Arc::new(RwLock::new(agents)),
             tool_profiles: Arc::new(RwLock::new(HashMap::from([(
                 "default-agent".to_string(),
@@ -1757,7 +1766,7 @@ impl RuntimeFacade {
                     }
                     _ = interval.tick() => {
                         let Some(facade) = weak.upgrade() else { break; };
-                        if *facade.phase.read().await != LifecyclePhase::Running { break; }
+                        if *facade.phase.borrow() != LifecyclePhase::Running { break; }
                         let result = facade.services.maintenance_once().await;
                         let mut status = facade.maintenance_status.lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1803,37 +1812,46 @@ impl RuntimeFacade {
         })
     }
 
+    fn ensure_running(&self) -> Result<(), RuntimeFacadeError> {
+        let phase = *self.phase.borrow();
+        if phase != LifecyclePhase::Running {
+            return Err(RuntimeFacadeError::NotAccepting(phase));
+        }
+        Ok(())
+    }
+
     async fn start_admitted_work(
         &self,
         waiting: WaitingPermit,
         budget: &TaskBudget,
     ) -> Result<ActivePermit, RuntimeFacadeError> {
-        let start = waiting.start();
-        tokio::pin!(start);
-        loop {
-            let phase = *self.phase.read().await;
-            if phase != LifecyclePhase::Running {
-                return Err(RuntimeFacadeError::NotAccepting(phase));
-            }
-            let remaining = budget.remaining(BudgetPhase::Ordinary);
-            if remaining.is_zero() {
-                return Err(ClawError::Execution(
-                    "request deadline expired or request cancelled while waiting".to_string(),
-                )
-                .into());
-            }
+        self.ensure_running()?;
+        let expired = || {
+            ClawError::Execution(
+                "request deadline expired or request cancelled while waiting".to_string(),
+            )
+        };
+        let permit = if waiting.has_active_slot() {
+            waiting.start().await?
+        } else {
+            let acquire = wait_for_permit(budget, BudgetPhase::Ordinary, waiting.start());
             tokio::select! {
-                permit = &mut start => {
-                    let permit = permit?;
-                    if budget.remaining(BudgetPhase::Ordinary).is_zero() {
-                        return Err(ClawError::Execution("request no longer has execution time".to_string()).into());
-                    }
-                    self.peak_run_used.fetch_max(self.resource_snapshot().active, Ordering::AcqRel);
-                    return Ok(permit);
-                }
-                _ = tokio::time::sleep(remaining.min(Duration::from_millis(20))) => {}
+                biased;
+                permit = acquire => permit.ok_or_else(expired)??,
+                _ = async {
+                    let mut phase = self.phase.subscribe();
+                    let _ = phase.wait_for(|value| *value != LifecyclePhase::Running).await;
+                } => return Err(RuntimeFacadeError::NotAccepting(*self.phase.borrow())),
             }
+        };
+        // The permit and a shutdown notification may be ready in the same poll.
+        self.ensure_running()?;
+        if budget.remaining(BudgetPhase::Ordinary).is_zero() {
+            return Err(expired().into());
         }
+        self.peak_run_used
+            .fetch_max(self.resource_snapshot().active, Ordering::AcqRel);
+        Ok(permit)
     }
 
     fn request_claim_gate(&self, thread_id: &str, request_id: &str) -> &Mutex<()> {
@@ -1878,7 +1896,7 @@ impl RuntimeFacade {
     async fn register_retention_caller(&self) -> Result<PendingEventGuard, RuntimeFacadeError> {
         let pending = {
             let _admission = self.run_admission_gate.read().await;
-            let phase = *self.phase.read().await;
+            let phase = *self.phase.borrow();
             if !matches!(phase, LifecyclePhase::Running | LifecyclePhase::Quiescing) {
                 return Err(RuntimeFacadeError::NotAccepting(phase));
             }
@@ -1907,7 +1925,7 @@ impl RuntimeFacade {
             Arc::clone(self.services.session_manager()),
             days,
             maximum,
-            Arc::clone(&self.phase),
+            self.phase.clone(),
             Arc::clone(&self.retention_deleted_total),
             pending,
         )
@@ -2167,10 +2185,7 @@ impl RuntimeFacade {
         patch: claw_config::ConfigPatch,
     ) -> Result<ConfigUpdateResult, RuntimeFacadeError> {
         let _run_admission = self.run_admission_gate.read().await;
-        let phase = *self.phase.read().await;
-        if phase != LifecyclePhase::Running {
-            return Err(RuntimeFacadeError::NotAccepting(phase));
-        }
+        self.ensure_running()?;
         if let Some(domain) = config_patch_risk(&patch) {
             let model = patch
                 .agent
@@ -2321,10 +2336,7 @@ impl RuntimeFacade {
         model: String,
     ) -> Result<ConfigUpdateResult, RuntimeFacadeError> {
         let _run_admission = self.run_admission_gate.read().await;
-        let phase = *self.phase.read().await;
-        if phase != LifecyclePhase::Running {
-            return Err(RuntimeFacadeError::NotAccepting(phase));
-        }
+        self.ensure_running()?;
         let proposal = self
             .services
             .session_manager()
@@ -2542,10 +2554,7 @@ impl RuntimeFacade {
         profile: AgentToolProfile,
     ) -> Result<AgentToolProfile, RuntimeFacadeError> {
         let _run_admission = self.run_admission_gate.read().await;
-        let phase = *self.phase.read().await;
-        if phase != LifecyclePhase::Running {
-            return Err(RuntimeFacadeError::NotAccepting(phase));
-        }
+        self.ensure_running()?;
         let _agent_state = self.agent_state_gate.write().await;
         let proposal = self
             .services
@@ -2951,28 +2960,27 @@ impl RuntimeFacade {
         let gate = match Arc::clone(&self.run_admission_gate).try_read_owned() {
             Ok(gate) => gate,
             Err(_) => {
-                let phase = *self.phase.read().await;
-                if phase != LifecyclePhase::Running {
-                    return Err(RunStartError::rejected(RuntimeFacadeError::NotAccepting(
-                        phase,
-                    )));
-                }
+                self.ensure_running().map_err(RunStartError::rejected)?;
                 // Binding a motion operator can also briefly hold the writer during startup.
-                tokio::time::timeout(
-                    budget.remaining(BudgetPhase::Ordinary),
+                wait_for_permit(
+                    &budget,
+                    BudgetPhase::Ordinary,
                     Arc::clone(&self.run_admission_gate).read_owned(),
                 )
                 .await
-                .map_err(|_| {
-                    RunStartError::rejected(ClawError::Execution(
-                        "request admission deadline expired before reservation".into(),
-                    ))
+                .ok_or_else(|| {
+                    let reason = if budget.is_cancelled() {
+                        "request cancelled before reservation"
+                    } else {
+                        "request admission deadline expired before reservation"
+                    };
+                    RunStartError::rejected(ClawError::Execution(reason.into()))
                 })?
             }
         };
         // The writer may already have finished or timed out before we acquired the gate.
         let waiting = {
-            let phase = self.phase.read().await;
+            let phase = self.phase.borrow();
             if *phase != LifecyclePhase::Running {
                 return Err(RunStartError::rejected(RuntimeFacadeError::NotAccepting(
                     *phase,
@@ -3053,10 +3061,7 @@ impl RuntimeFacade {
         budget
             .check_item_bytes(request.user_message.len())
             .map_err(|error| ClawError::Execution(error.to_string()))?;
-        let phase = *self.phase.read().await;
-        if phase != LifecyclePhase::Running {
-            return Err(RuntimeFacadeError::NotAccepting(phase).into());
-        }
+        self.ensure_running()?;
 
         let _claim_gate = self
             .request_claim_gate(&request.thread_id, &request.request_id)
@@ -3301,10 +3306,7 @@ impl RuntimeFacade {
             }
             Err(crate::session::RequestClaimError::PersistenceIncomplete(error)) => {
                 tracing::error!(%error, "request claim persistence is incomplete");
-                let mut phase = self.phase.write().await;
-                if *phase == LifecyclePhase::Running {
-                    *phase = LifecyclePhase::Quiescing;
-                }
+                quiesce_if_running(&self.phase);
                 return Err(error.into());
             }
         };
@@ -3474,10 +3476,7 @@ impl RuntimeFacade {
                 control
                     .event_compensation_failed
                     .store(true, Ordering::Release);
-                let mut phase = self.phase.write().await;
-                if *phase == LifecyclePhase::Running {
-                    *phase = LifecyclePhase::Quiescing;
-                }
+                quiesce_if_running(&self.phase);
                 return Err(ClawError::Execution(format!(
                     "could not queue the accepted runtime event: {}",
                     control.failure_reason()
@@ -3536,10 +3535,7 @@ impl RuntimeFacade {
         let admission_generation = self.optional_work_generation.load(Ordering::Acquire);
         let _run_admission = self.run_admission_gate.read().await;
         let _agent_state = self.agent_state_gate.read().await;
-        let phase = *self.phase.read().await;
-        if phase != LifecyclePhase::Running {
-            return Err(RuntimeFacadeError::NotAccepting(phase));
-        }
+        self.ensure_running()?;
         let pending = (!approved).then(|| {
             PendingEventGuard::new(
                 Arc::clone(&self.pending_events),
@@ -3847,10 +3843,7 @@ impl RuntimeFacade {
                 control
                     .agent_compensation_failed
                     .store(true, Ordering::Release);
-                let mut phase = facade.phase.write().await;
-                if *phase == LifecyclePhase::Running {
-                    *phase = LifecyclePhase::Quiescing;
-                }
+                quiesce_if_running(&facade.phase);
                 tracing::error!(%error, run_id = %control.run_id, "cancellation did not complete");
             }
             result
@@ -4738,7 +4731,7 @@ impl RuntimeFacade {
     }
 
     pub async fn acknowledge(&self, run_id: &str) -> Result<(), RuntimeFacadeError> {
-        let phase = *self.phase.read().await;
+        let phase = *self.phase.borrow();
         if !matches!(phase, LifecyclePhase::Running | LifecyclePhase::Quiescing) {
             return Err(RuntimeFacadeError::NotAccepting(phase));
         }
@@ -4864,7 +4857,7 @@ impl RuntimeFacade {
         let permit = Arc::new(self.diagnostic_slots.try_enter()?.start().await?);
         let services = Arc::clone(&self.services);
         let controls = Arc::clone(&self.controls);
-        let phase = Arc::clone(&self.phase);
+        let phase = self.phase.clone();
         let owned_run_id = run_id.to_string();
         let task = tokio::spawn(async move {
             let _pending = pending;
@@ -4907,10 +4900,7 @@ impl RuntimeFacade {
                 )))
             });
             if let Err(ManagedAckError::Incomplete(error)) = &result {
-                let mut current = phase.write().await;
-                if *current == LifecyclePhase::Running {
-                    *current = LifecyclePhase::Quiescing;
-                }
+                quiesce_if_running(&phase);
                 tracing::error!(%error, "acknowledgment persistence is incomplete");
             }
             result
@@ -4924,10 +4914,7 @@ impl RuntimeFacade {
                 return Err(error.into());
             }
             Err(error) => {
-                let mut current = self.phase.write().await;
-                if *current == LifecyclePhase::Running {
-                    *current = LifecyclePhase::Quiescing;
-                }
+                quiesce_if_running(&self.phase);
                 return Err(
                     ClawError::Execution(format!("acknowledgment worker failed: {error}")).into(),
                 );
@@ -5993,7 +5980,7 @@ impl RuntimeFacade {
             .cloned()
             .collect();
         Ok(RuntimeLifecycleSnapshot {
-            phase: *self.phase.read().await,
+            phase: *self.phase.borrow(),
             pending_confirmations: runs
                 .iter()
                 .filter(|run| run.state == RunLifecycleState::WaitingConfirmation)
@@ -6027,13 +6014,11 @@ impl RuntimeFacade {
     ) -> Result<(), RuntimeFacadeError> {
         let _shutdown_gate = self.shutdown_gate.lock().await;
         let graceful_deadline = TokioInstant::now() + graceful_timeout;
-        {
-            let mut phase = self.phase.write().await;
-            if *phase == LifecyclePhase::Closed {
-                return Ok(());
-            }
-            *phase = LifecyclePhase::Quiescing;
+        if *self.phase.borrow() == LifecyclePhase::Closed {
+            return Ok(());
         }
+        // Wake queued readers before taking the admission writer.
+        self.phase.send_replace(LifecyclePhase::Quiescing);
         let _run_admission = timeout_at(graceful_deadline, self.run_admission_gate.write())
             .await
             .map_err(|_| {
@@ -6124,7 +6109,7 @@ impl RuntimeFacade {
                             )
                             .await
                         {
-                            *self.phase.write().await = LifecyclePhase::Quiescing;
+                            self.phase.send_replace(LifecyclePhase::Quiescing);
                             return Err(RuntimeFacadeError::Claw(match error {
                                 crate::session::ManagedEventError::NotCommitted(error)
                                 | crate::session::ManagedEventError::Incomplete(error) => error,
@@ -6279,7 +6264,7 @@ impl RuntimeFacade {
                         }
                     }
                     Ok(Err(error)) => {
-                        *self.phase.write().await = LifecyclePhase::Quiescing;
+                        self.phase.send_replace(LifecyclePhase::Quiescing);
                         return Err(error);
                     }
                     Err(_) => {
@@ -6296,7 +6281,7 @@ impl RuntimeFacade {
             .unwrap_or(Duration::ZERO);
         let _drained = self.controller.drain(remaining_grace).await;
         {
-            *self.phase.write().await = LifecyclePhase::Draining;
+            self.phase.send_replace(LifecyclePhase::Draining);
         }
         // A provider/tool that ignores cancellation cannot keep the runtime in
         // an unbounded drain. Persist a conservative terminal state while the
@@ -6314,7 +6299,7 @@ impl RuntimeFacade {
                 .shutdown_control_after_grace(&control, graceful_deadline)
                 .await
             {
-                *self.phase.write().await = LifecyclePhase::Quiescing;
+                self.phase.send_replace(LifecyclePhase::Quiescing);
                 return Err(error);
             }
         }
@@ -6331,7 +6316,7 @@ impl RuntimeFacade {
                 .shutdown_control_after_grace(&control, graceful_deadline)
                 .await
             {
-                *self.phase.write().await = LifecyclePhase::Quiescing;
+                self.phase.send_replace(LifecyclePhase::Quiescing);
                 return Err(error);
             }
         }
@@ -6339,14 +6324,14 @@ impl RuntimeFacade {
             .checked_duration_since(TokioInstant::now())
             .unwrap_or(Duration::ZERO);
         if !self.controller.drain(remaining_grace).await {
-            *self.phase.write().await = LifecyclePhase::Quiescing;
+            self.phase.send_replace(LifecyclePhase::Quiescing);
             return Err(RuntimeFacadeError::Claw(ClawError::Execution(format!(
                 "runtime shutdown lease drain timed out with {} active leases",
                 self.controller.active_lease_count()
             ))));
         }
         if !self.flush_pending_events_until(graceful_deadline).await {
-            *self.phase.write().await = LifecyclePhase::Quiescing;
+            self.phase.send_replace(LifecyclePhase::Quiescing);
             return Err(RuntimeFacadeError::Claw(ClawError::Execution(
                 "runtime event flush timed out before shutdown".to_string(),
             )));
@@ -6371,7 +6356,7 @@ impl RuntimeFacade {
             || self.stop_slots.snapshot().active != 0
             || self.pending_events.load(Ordering::Acquire) != 0
         {
-            *self.phase.write().await = LifecyclePhase::Quiescing;
+            self.phase.send_replace(LifecyclePhase::Quiescing);
             return Err(RuntimeFacadeError::Claw(ClawError::Execution(format!(
                 "runtime shutdown left active leases={}, permits={}/{}, events={}, controls={}",
                 self.controller.active_lease_count(),
@@ -6381,19 +6366,19 @@ impl RuntimeFacade {
                 self.controls.read().await.len()
             ))));
         }
-        *self.phase.write().await = LifecyclePhase::Flushing;
+        self.phase.send_replace(LifecyclePhase::Flushing);
         let snapshot_fingerprint = self.controller.current().fingerprint.clone();
         if let Err(error) = self
             .services
             .shutdown_with_snapshot(&snapshot_fingerprint)
             .await
         {
-            *self.phase.write().await = LifecyclePhase::Quiescing;
+            self.phase.send_replace(LifecyclePhase::Quiescing);
             return Err(RuntimeFacadeError::Claw(ClawError::Execution(
                 error.to_string(),
             )));
         }
-        *self.phase.write().await = LifecyclePhase::Closed;
+        self.phase.send_replace(LifecyclePhase::Closed);
         Ok(())
     }
 
@@ -6622,7 +6607,7 @@ impl RuntimeFacade {
         // and surface an explicit shutdown error even though this attempt's
         // conservative update succeeded.
         if event_timed_out && control.event_compensation_failed.load(Ordering::Acquire) {
-            *self.phase.write().await = LifecyclePhase::Quiescing;
+            self.phase.send_replace(LifecyclePhase::Quiescing);
             return Err(RuntimeFacadeError::Claw(ClawError::Execution(format!(
                 "runtime event compensation failed for run {}",
                 control.run_id
@@ -7129,10 +7114,7 @@ impl RuntimeFacade {
                             owned_control
                                 .event_compensation_failed
                                 .store(true, Ordering::Release);
-                            let mut phase = owned_facade.phase.write().await;
-                            if *phase == LifecyclePhase::Running {
-                                *phase = LifecyclePhase::Quiescing;
-                            }
+                            quiesce_if_running(&owned_facade.phase);
                             tracing::error!(%error, "runtime event persistence is incomplete");
                         }
                         result
@@ -7232,10 +7214,7 @@ impl RuntimeFacade {
                             %error,
                             "terminal runtime retention failed"
                         );
-                        let mut phase = facade.phase.write().await;
-                        if *phase == LifecyclePhase::Running {
-                            *phase = LifecyclePhase::Quiescing;
-                        }
+                        quiesce_if_running(&facade.phase);
                     }
                 }
                 if !matches!(&runtime_event.kind, RuntimeEventKind::Token { .. }) {
@@ -7346,10 +7325,7 @@ impl RuntimeFacade {
                     control
                         .event_compensation_failed
                         .store(true, Ordering::Release);
-                    let mut phase = supervisor_facade.phase.write().await;
-                    if *phase == LifecyclePhase::Running {
-                        *phase = LifecyclePhase::Quiescing;
-                    }
+                    quiesce_if_running(&supervisor_facade.phase);
                     tracing::error!(run_id = %control.run_id, "runtime event persistence is still active");
                 } else if control.session.managed_wal_enabled()
                     && control.event_compensation_failed.load(Ordering::Acquire)
@@ -7429,7 +7405,9 @@ impl RuntimeFacade {
                                 %error,
                                 "event worker compensation did not commit"
                             );
-                            *supervisor_facade.phase.write().await = LifecyclePhase::Quiescing;
+                            supervisor_facade
+                                .phase
+                                .send_replace(LifecyclePhase::Quiescing);
                         }
                         Err(crate::session::ManagedEventError::Incomplete(error)) => {
                             control
@@ -7441,7 +7419,9 @@ impl RuntimeFacade {
                                 %error,
                                 "event worker compensation outcome is uncertain"
                             );
-                            *supervisor_facade.phase.write().await = LifecyclePhase::Quiescing;
+                            supervisor_facade
+                                .phase
+                                .send_replace(LifecyclePhase::Quiescing);
                         }
                     }
                 }
@@ -7468,7 +7448,9 @@ impl RuntimeFacade {
                     && let Err(error) = budget.wait_for_work_settlement().await
                 {
                     tracing::error!(run_id = %control.run_id, %error, "request work settlement failed");
-                    *supervisor_facade.phase.write().await = LifecyclePhase::Quiescing;
+                    supervisor_facade
+                        .phase
+                        .send_replace(LifecyclePhase::Quiescing);
                     return;
                 }
                 if !control.event_compensation_failed.load(Ordering::Acquire)
@@ -7812,10 +7794,7 @@ impl RuntimeFacade {
             control
                 .event_compensation_failed
                 .store(true, Ordering::Release);
-            let mut phase = self.phase.write().await;
-            if *phase == LifecyclePhase::Running {
-                *phase = LifecyclePhase::Quiescing;
-            }
+            quiesce_if_running(&self.phase);
             self.abort_agent_worker(control);
             return;
         }
@@ -7855,7 +7834,7 @@ impl RuntimeFacade {
                 %recovery_error,
                 "runtime event recovery projection could not be persisted"
             );
-            *self.phase.write().await = LifecyclePhase::Quiescing;
+            self.phase.send_replace(LifecyclePhase::Quiescing);
         } else {
             control.lifecycle_handed_off.store(true, Ordering::Release);
         }
@@ -8031,10 +8010,7 @@ impl RuntimeFacade {
                     control
                         .agent_compensation_failed
                         .store(true, Ordering::Release);
-                    let mut phase = facade.phase.write().await;
-                    if *phase == LifecyclePhase::Running {
-                        *phase = LifecyclePhase::Quiescing;
-                    }
+                    quiesce_if_running(&facade.phase);
                     tracing::error!(run_id = %control.run_id, "agent start event did not complete");
                     active_run.complete();
                     return;
@@ -8196,11 +8172,7 @@ impl RuntimeFacade {
                 control
                     .agent_compensation_failed
                     .store(true, Ordering::Release);
-                let mut phase = facade.phase.write().await;
-                if *phase == LifecyclePhase::Running {
-                    *phase = LifecyclePhase::Quiescing;
-                }
-                drop(phase);
+                quiesce_if_running(&facade.phase);
                 tracing::error!(
                     run_id = %control.run_id,
                     "confirmed tool completed without a durable projection receipt"
@@ -8214,11 +8186,7 @@ impl RuntimeFacade {
                 control
                     .agent_compensation_failed
                     .store(true, Ordering::Release);
-                let mut phase = facade.phase.write().await;
-                if *phase == LifecyclePhase::Running {
-                    *phase = LifecyclePhase::Quiescing;
-                }
-                drop(phase);
+                quiesce_if_running(&facade.phase);
                 tracing::error!(
                     run_id = %control.run_id,
                     "confirmed tool result projection did not settle"
@@ -8255,11 +8223,7 @@ impl RuntimeFacade {
                     control
                         .agent_compensation_failed
                         .store(true, Ordering::Release);
-                    let mut phase = facade.phase.write().await;
-                    if *phase == LifecyclePhase::Running {
-                        *phase = LifecyclePhase::Quiescing;
-                    }
-                    drop(phase);
+                    quiesce_if_running(&facade.phase);
                     tracing::error!(
                         run_id = %control.run_id,
                         "agent completion could not acquire the lifecycle gate"
@@ -8346,10 +8310,7 @@ impl RuntimeFacade {
                                 control
                                     .agent_compensation_failed
                                     .store(true, Ordering::Release);
-                                let mut phase = facade.phase.write().await;
-                                if *phase == LifecyclePhase::Running {
-                                    *phase = LifecyclePhase::Quiescing;
-                                }
+                                quiesce_if_running(&facade.phase);
                                 tracing::error!(%error, "agent completion work is unavailable");
                                 active_run.complete();
                                 return;
@@ -8430,20 +8391,14 @@ impl RuntimeFacade {
                                 owned_control
                                     .agent_compensation_failed
                                     .store(true, Ordering::Release);
-                                let mut phase = owned_facade.phase.write().await;
-                                if *phase == LifecyclePhase::Running {
-                                    *phase = LifecyclePhase::Quiescing;
-                                }
+                                quiesce_if_running(&owned_facade.phase);
                             }
                         });
                         if let Err(error) = completion.await {
                             control
                                 .agent_compensation_failed
                                 .store(true, Ordering::Release);
-                            let mut phase = facade.phase.write().await;
-                            if *phase == LifecyclePhase::Running {
-                                *phase = LifecyclePhase::Quiescing;
-                            }
+                            quiesce_if_running(&facade.phase);
                             tracing::error!(%error, "agent completion worker failed");
                         }
                         active_run.complete();
@@ -8572,10 +8527,7 @@ impl RuntimeFacade {
                 supervisor_control
                     .agent_compensation_failed
                     .store(true, Ordering::Release);
-                let mut phase = supervisor_facade.phase.write().await;
-                if *phase == LifecyclePhase::Running {
-                    *phase = LifecyclePhase::Quiescing;
-                }
+                quiesce_if_running(&supervisor_facade.phase);
                 tracing::error!(run_id = %supervisor_control.run_id, "retaining agent state while runtime event persistence is incomplete");
             } else if needs_handoff
                 && !supervisor_control
@@ -8661,7 +8613,9 @@ impl RuntimeFacade {
                         %error,
                         "agent worker lifecycle compensation could not be persisted"
                     );
-                    *supervisor_facade.phase.write().await = LifecyclePhase::Quiescing;
+                    supervisor_facade
+                        .phase
+                        .send_replace(LifecyclePhase::Quiescing);
                 } else {
                     {
                         let mut snapshot = supervisor_control.snapshot.lock().await;
@@ -9273,13 +9227,13 @@ mod configured_model_tests {
         .unwrap();
         let pending = Arc::new(AtomicU64::new(0));
         let notify = Arc::new(Notify::new());
-        let phase = Arc::new(RwLock::new(LifecyclePhase::Running));
+        let phase = watch::Sender::new(LifecyclePhase::Running);
         let deleted = Arc::new(AtomicU64::new(0));
         let receiver = spawn_owned_retention(
             Arc::clone(&session),
             30,
             0,
-            Arc::clone(&phase),
+            phase.clone(),
             Arc::clone(&deleted),
             PendingEventGuard::new(Arc::clone(&pending), Arc::clone(&notify), 5),
         );
@@ -9311,7 +9265,7 @@ mod configured_model_tests {
         settle.send(()).unwrap();
         wait_retention_pending_empty(&pending, &notify).await;
         assert!(gate.try_start().await.unwrap().is_some());
-        assert_eq!(*phase.read().await, LifecyclePhase::Running);
+        assert_eq!(*phase.borrow(), LifecyclePhase::Running);
         assert_eq!(deleted.load(Ordering::Acquire), 1);
         session.close().await;
         store.close().await;
@@ -9328,12 +9282,12 @@ mod configured_model_tests {
             .unwrap();
             let pending = Arc::new(AtomicU64::new(0));
             let notify = Arc::new(Notify::new());
-            let phase = Arc::new(RwLock::new(LifecyclePhase::Running));
+            let phase = watch::Sender::new(LifecyclePhase::Running);
             let receiver = spawn_owned_retention(
                 Arc::clone(&session),
                 30,
                 0,
-                Arc::clone(&phase),
+                phase.clone(),
                 Arc::new(AtomicU64::new(0)),
                 PendingEventGuard::new(Arc::clone(&pending), Arc::clone(&notify), 5),
             );
@@ -9355,7 +9309,7 @@ mod configured_model_tests {
                 );
             }
             wait_retention_pending_empty(&pending, &notify).await;
-            assert_eq!(*phase.read().await, LifecyclePhase::Quiescing);
+            assert_eq!(*phase.borrow(), LifecyclePhase::Quiescing);
             assert!(gate.try_start().await.unwrap().is_some());
             session.close().await;
             store.close().await;
@@ -9370,12 +9324,12 @@ mod configured_model_tests {
             LifecyclePhase::Closed,
         ] {
             let session = Arc::new(crate::SessionManager::new("sqlite::memory:").await.unwrap());
-            let phase = Arc::new(RwLock::new(initial));
+            let phase = watch::Sender::new(initial);
             let receiver = spawn_owned_retention(
                 Arc::clone(&session),
                 30,
                 0,
-                Arc::clone(&phase),
+                phase.clone(),
                 Arc::new(AtomicU64::new(0)),
                 PendingEventGuard::new(Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()), 5),
             );
@@ -9383,7 +9337,7 @@ mod configured_model_tests {
                 receiver.await.unwrap(),
                 Err(ClawError::Execution(_))
             ));
-            assert_eq!(*phase.read().await, initial);
+            assert_eq!(*phase.borrow(), initial);
             session.close().await;
         }
     }
@@ -10879,7 +10833,7 @@ mod configured_model_tests {
                 ),
             )
             .await;
-            let phase = *facade.phase.read().await;
+            let phase = *facade.phase.borrow();
             panic!("provider was not entered; phase={phase:?}, durable={diagnostic:?}");
         }
         let control = facade
@@ -11251,6 +11205,187 @@ mod configured_model_tests {
     }
 
     #[tokio::test]
+    async fn admission_wakes_on_cancellation_and_quiesce_before_permit_handoff() {
+        use std::future::Future;
+        use std::task::{Context, Wake, Waker};
+
+        struct Signal(AtomicBool);
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let (facade, _services, _directory) = test_facade().await;
+        let lanes = AdmissionBudget::new(1, 1).unwrap();
+        let limits = facade.current_snapshot().config.runtime.resources.clone();
+        for cancel in [true, false] {
+            let held = lanes.try_enter().unwrap().start().await.unwrap();
+            let budget = TaskBudget::new(limits.clone(), Instant::now()).unwrap();
+            let mut queued =
+                Box::pin(facade.start_admitted_work(lanes.try_enter().unwrap(), &budget));
+            let signal = Arc::new(Signal(AtomicBool::new(false)));
+            let waker = Waker::from(Arc::clone(&signal));
+            assert!(
+                queued
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            if cancel {
+                budget.cancel();
+            } else {
+                quiesce_if_running(&facade.phase);
+            }
+            assert!(signal.0.load(Ordering::Acquire));
+            // Race a newly assigned permit against the signal before the next poll.
+            drop(held);
+            let error = queued.now_or_never().unwrap().unwrap_err();
+            if cancel {
+                assert!(matches!(
+                    error,
+                    RuntimeFacadeError::Claw(ClawError::Execution(_))
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    RuntimeFacadeError::NotAccepting(LifecyclePhase::Quiescing)
+                ));
+            }
+            assert_eq!(lanes.snapshot().active, 0);
+            assert_eq!(lanes.snapshot().waiting, 0);
+        }
+        facade.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_admission_expires_before_recovery_time_without_releasing_real_work() {
+        let (facade, _services, _directory) = test_facade().await;
+        let lanes = AdmissionBudget::new(1, 1).unwrap();
+        let held = lanes.try_enter().unwrap().start().await.unwrap();
+        let mut limits = facade.current_snapshot().config.runtime.resources.clone();
+        limits.run.max_duration_ms = limits.recovery_reserved_ms + 50;
+        let budget = TaskBudget::new(limits, Instant::now()).unwrap();
+        let queued = facade.start_admitted_work(lanes.try_enter().unwrap(), &budget);
+        let error = timeout(Duration::from_secs(2), queued)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RuntimeFacadeError::Claw(ClawError::Execution(_))
+        ));
+        assert!(budget.remaining(BudgetPhase::Ordinary).is_zero());
+        assert!(!budget.remaining(BudgetPhase::Recovery).is_zero());
+        assert_eq!(lanes.snapshot().active, 1);
+        assert_eq!(lanes.snapshot().waiting, 0);
+        drop(held);
+        facade.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_admission_does_not_wait_for_the_startup_writer() {
+        let (facade, _services, _directory) = test_facade().await;
+        let request = CommandRequest {
+            thread_id: "fault-thread".into(),
+            request_id: "cancel-before-reservation".into(),
+            user_message: "blocked before reservation".into(),
+            snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+            agent_id: None,
+            skill_invocations: None,
+            input_parts: Vec::new(),
+        };
+        let limits = facade.current_snapshot().config.runtime.resources.clone();
+        let budget = TaskBudget::new(limits, Instant::now()).unwrap();
+        let writer = facade.run_admission_gate.write().await;
+        let mut start = std::pin::pin!(facade.start_in_mode(
+            request,
+            budget.clone(),
+            None,
+            RunAdmission::Ordinary,
+        ));
+        assert!(futures::poll!(&mut start).is_pending());
+        budget.cancel();
+        let failure = timeout(WORKER_STOP_TIMEOUT, start)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(failure.request_not_admitted);
+        assert!(matches!(
+            failure.error,
+            RuntimeFacadeError::Claw(ClawError::Execution(_))
+        ));
+        assert_eq!(facade.run_slots.snapshot().active, 0);
+        assert_eq!(facade.run_slots.snapshot().waiting, 0);
+        drop(writer);
+        facade.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_admission_releases_the_reader_without_claiming_a_request() {
+        let (facade, services, _directory) = test_facade().await;
+        let held: Vec<_> = (0..facade.run_capacity)
+            .map(|_| facade.run_slots.try_enter().unwrap())
+            .collect();
+        for cancel in [true, false] {
+            let request = CommandRequest {
+                thread_id: "fault-thread".into(),
+                request_id: format!("queued-cancel-{cancel}"),
+                user_message: "blocked before claim".into(),
+                snapshot_fingerprint: facade.current_snapshot().fingerprint.clone(),
+                agent_id: None,
+                skill_invocations: None,
+                input_parts: Vec::new(),
+            };
+            let limits = facade.current_snapshot().config.runtime.resources.clone();
+            let budget = TaskBudget::new(limits, Instant::now()).unwrap();
+            let mut start =
+                std::pin::pin!(facade.start_with_budget(request.clone(), budget.clone()));
+            assert!(futures::poll!(&mut start).is_pending());
+            timeout(WORKER_STOP_TIMEOUT, async {
+                while facade.phase.receiver_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let mut shutdown = std::pin::pin!(facade.shutdown());
+            if cancel {
+                budget.cancel();
+            } else {
+                assert!(futures::poll!(&mut shutdown).is_pending());
+            }
+            let error = timeout(WORKER_STOP_TIMEOUT, start)
+                .await
+                .unwrap()
+                .unwrap_err();
+            if cancel {
+                assert!(matches!(
+                    error,
+                    RuntimeFacadeError::Claw(ClawError::Execution(_))
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    RuntimeFacadeError::NotAccepting(LifecyclePhase::Quiescing)
+                ));
+            }
+            assert_eq!(facade.run_slots.snapshot().active, held.len());
+            assert_eq!(facade.run_slots.snapshot().waiting, 0);
+            assert!(
+                services
+                    .session_manager()
+                    .get_request(RUNTIME_NAMESPACE, &request.thread_id, &request.request_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        drop(held);
+        facade.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn shutdown_rejects_new_requests_before_reserving_a_slot() {
         let (facade, services, _directory) = test_facade().await;
         let hook = Arc::new(ShutdownSnapshotHook {
@@ -11342,7 +11477,7 @@ mod configured_model_tests {
         snapshot.release.notify_one();
         timeout(Duration::from_secs(5), async {
             loop {
-                if *facade.phase.read().await == LifecyclePhase::Draining {
+                if *facade.phase.borrow() == LifecyclePhase::Draining {
                     break;
                 }
                 assert!(
@@ -11368,7 +11503,7 @@ mod configured_model_tests {
             .expect("shutdown should finish after initialize")
             .unwrap()
             .unwrap();
-        assert_eq!(*facade.phase.read().await, LifecyclePhase::Closed);
+        assert_eq!(*facade.phase.borrow(), LifecyclePhase::Closed);
         assert_eq!(facade.pending_events.load(Ordering::Acquire), 0);
     }
 
@@ -11418,7 +11553,7 @@ mod configured_model_tests {
             LifecyclePhase::Flushing,
             LifecyclePhase::Closed,
         ] {
-            *facade.phase.write().await = phase;
+            facade.phase.send_replace(phase);
             let pending = facade.pending_events.load(Ordering::Acquire);
             let deleted = facade.retention_deleted_count();
             assert!(matches!(
@@ -11435,7 +11570,7 @@ mod configured_model_tests {
         }
 
         *facade.registration_hook.lock().unwrap() = None;
-        *facade.phase.write().await = LifecyclePhase::Quiescing;
+        facade.phase.send_replace(LifecyclePhase::Quiescing);
         facade.acknowledge("quiescing-run").await.unwrap();
         let record = session
             .get_request_by_run(RUNTIME_NAMESPACE, "quiescing-run")
@@ -11828,7 +11963,7 @@ mod configured_model_tests {
             "the failed terminal hand-off must latch the compensation-failure flag"
         );
         assert_eq!(
-            *facade.phase.read().await,
+            *facade.phase.borrow(),
             LifecyclePhase::Quiescing,
             "a failed terminal hand-off must quiesce instead of faking success"
         );
@@ -12505,7 +12640,7 @@ mod configured_model_tests {
                 .unwrap()
                 .unwrap();
             assert!(record.trace_id.is_empty() || record.run_id.is_empty());
-            assert_eq!(*facade.phase.read().await, LifecyclePhase::Running);
+            assert_eq!(*facade.phase.borrow(), LifecyclePhase::Running);
         }
         assert_eq!(calls.load(Ordering::Acquire), 0);
         assert!(facade.controls.read().await.is_empty());
@@ -12922,7 +13057,7 @@ mod configured_model_tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(*facade.phase.read().await, LifecyclePhase::Running);
+        assert_eq!(*facade.phase.borrow(), LifecyclePhase::Running);
         assert_eq!(calls.load(Ordering::Acquire), 0);
         assert!(facade.controls.read().await.is_empty());
         sqlx::query(
@@ -12971,7 +13106,7 @@ mod configured_model_tests {
         limiter.release.notify_one();
         timeout(Duration::from_secs(10), async {
             loop {
-                if *facade.phase.read().await == LifecyclePhase::Quiescing
+                if *facade.phase.borrow() == LifecyclePhase::Quiescing
                     && facade.run_slots.snapshot().active == 0
                 {
                     break;
@@ -14658,7 +14793,7 @@ mod configured_model_tests {
             durable_record(&services, &run_id).lifecycle_state,
             RunLifecycleState::Failed
         );
-        assert_eq!(*facade.phase.read().await, LifecyclePhase::Quiescing);
+        assert_eq!(*facade.phase.borrow(), LifecyclePhase::Quiescing);
 
         *facade.shutdown_snapshot_hook.lock().unwrap() = None;
         facade.shutdown().await.unwrap();
@@ -14801,7 +14936,7 @@ mod configured_model_tests {
         .await
         .expect("the failed event worker must finish compensation");
         assert!(control.event_compensation_failed.load(Ordering::Acquire));
-        assert_eq!(*facade.phase.read().await, LifecyclePhase::Quiescing);
+        assert_eq!(*facade.phase.borrow(), LifecyclePhase::Quiescing);
         assert_eq!(
             durable_record(&services, &control.run_id).lifecycle_state,
             RunLifecycleState::Running
@@ -14828,7 +14963,7 @@ mod configured_model_tests {
             .enter_event_recovery(&control, &error, before.last_sequence + 1, true)
             .await;
         control.worker_stop_notify.notify_one();
-        assert_eq!(*facade.phase.read().await, LifecyclePhase::Quiescing);
+        assert_eq!(*facade.phase.borrow(), LifecyclePhase::Quiescing);
         assert!(control.event_compensation_failed.load(Ordering::Acquire));
         let after = durable_record(&services, &control.run_id);
         assert_eq!(after.last_sequence, before.last_sequence);
@@ -14964,7 +15099,7 @@ mod configured_model_tests {
             .get(&run_id)
             .is_some_and(|control| Weak::ptr_eq(&original_control, &Arc::downgrade(control)));
         let active_work_before_release = budget.active_work();
-        let phase_before_release = *facade.phase.read().await;
+        let phase_before_release = *facade.phase.borrow();
         let after_shutdown = budget.checkpoint();
         let calls_before_release = calls.load(Ordering::Acquire);
 
@@ -15009,7 +15144,7 @@ mod configured_model_tests {
             facade.run_slots.snapshot().available_active,
             facade.run_capacity
         );
-        assert_eq!(*facade.phase.read().await, LifecyclePhase::Closed);
+        assert_eq!(*facade.phase.borrow(), LifecyclePhase::Closed);
     }
 
     /// An escalated cycle has to reach the durable `ecc_cycles` table.
@@ -15220,7 +15355,7 @@ mod configured_model_tests {
             .shutdown()
             .await
             .expect("compensated run should allow clean shutdown");
-        assert_eq!(*facade.phase.read().await, LifecyclePhase::Closed);
+        assert_eq!(*facade.phase.borrow(), LifecyclePhase::Closed);
         assert_eq!(facade.pending_events.load(Ordering::Acquire), 0);
     }
 
@@ -15287,7 +15422,7 @@ mod configured_model_tests {
             .shutdown()
             .await
             .expect("compensated run should allow clean shutdown");
-        assert_eq!(*facade.phase.read().await, LifecyclePhase::Closed);
+        assert_eq!(*facade.phase.borrow(), LifecyclePhase::Closed);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -15338,7 +15473,7 @@ mod configured_model_tests {
             .shutdown()
             .await
             .expect("durably recovered event failure should allow clean shutdown");
-        assert_eq!(*facade.phase.read().await, LifecyclePhase::Closed);
+        assert_eq!(*facade.phase.borrow(), LifecyclePhase::Closed);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -15512,7 +15647,7 @@ mod configured_model_tests {
             .shutdown()
             .await
             .expect("compensated event failure should allow clean shutdown");
-        assert_eq!(*facade.phase.read().await, LifecyclePhase::Closed);
+        assert_eq!(*facade.phase.borrow(), LifecyclePhase::Closed);
         assert_eq!(facade.pending_events.load(Ordering::Acquire), 0);
     }
 
@@ -15553,7 +15688,7 @@ mod configured_model_tests {
             .expect("durable request should remain queryable")
             .expect("durable request should exist");
         assert_eq!(record.lifecycle_state, RunLifecycleState::Accepted);
-        assert_eq!(*facade.phase.read().await, LifecyclePhase::Quiescing);
+        assert_eq!(*facade.phase.borrow(), LifecyclePhase::Quiescing);
         assert_eq!(
             facade.pending_events.load(Ordering::Acquire),
             0,
@@ -15565,7 +15700,7 @@ mod configured_model_tests {
             .shutdown_with_deadline(Duration::from_millis(100))
             .await
             .expect("shutdown retry should compensate after storage recovers");
-        assert_eq!(*facade.phase.read().await, LifecyclePhase::Closed);
+        assert_eq!(*facade.phase.borrow(), LifecyclePhase::Closed);
         assert_eq!(facade.run_capacity().2, facade.run_capacity().0);
         drop(facade);
         drop(services);
@@ -15766,7 +15901,7 @@ mod configured_model_tests {
             elapsed < Duration::from_secs(2),
             "multiple controls exceeded the shared shutdown budget: {elapsed:?}"
         );
-        assert_eq!(*facade.phase.read().await, LifecyclePhase::Closed);
+        assert_eq!(*facade.phase.borrow(), LifecyclePhase::Closed);
         assert_eq!(facade.run_capacity().2, facade.run_capacity().0);
         assert_eq!(facade.pending_events.load(Ordering::Acquire), 0);
     }

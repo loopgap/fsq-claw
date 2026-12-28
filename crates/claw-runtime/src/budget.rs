@@ -2,9 +2,31 @@
 
 use std::sync::Arc;
 
-use claw_api::ClawError;
+use claw_api::{BudgetPhase, ClawError, TaskBudget};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+
+/// Only for cancellable permit acquisition. Dropping a partial acquisition returns its slots.
+pub(crate) async fn wait_for_permit<T>(
+    budget: &TaskBudget,
+    phase: BudgetPhase,
+    acquire: impl Future<Output = T>,
+) -> Option<T> {
+    // Keep one FIFO position and defer the timer and subscription until contention.
+    let permit = tokio::select! {
+        biased;
+        permit = acquire => permit,
+        _ = budget.wait_cancelled(), if phase == BudgetPhase::Ordinary => return None,
+        _ = async {
+            let remaining = budget.remaining(phase);
+            if !remaining.is_zero() {
+                tokio::time::sleep(remaining).await;
+            }
+        } => return None,
+    };
+    // A permit can be assigned just before cancellation or expiry and polled afterwards.
+    (!budget.remaining(phase).is_zero()).then_some(permit)
+}
 
 /// In-process limits; this does not impose a cross-process memory limit.
 #[derive(Debug, Clone)]
@@ -74,7 +96,7 @@ impl AdmissionBudget {
                     active: snapshot.active.saturating_add(snapshot.waiting),
                 }
             })?;
-            Some(permit)
+            Some((permit, Arc::clone(&self.active)))
         };
         Ok(WaitingPermit {
             active: ActivePermit {
@@ -82,7 +104,6 @@ impl AdmissionBudget {
                 released: Arc::clone(&self.released),
             },
             waiting,
-            slots: Arc::clone(&self.active),
         })
     }
 
@@ -118,22 +139,23 @@ impl AdmissionBudget {
 #[derive(Debug)]
 pub struct WaitingPermit {
     active: ActivePermit,
-    waiting: Option<OwnedSemaphorePermit>,
-    slots: Arc<Semaphore>,
+    waiting: Option<(OwnedSemaphorePermit, Arc<Semaphore>)>,
 }
 
 impl WaitingPermit {
+    pub(crate) fn has_active_slot(&self) -> bool {
+        self.active.slot.is_some()
+    }
+
     /// Start work and transfer the execution slot to its actual owner.
     pub async fn start(mut self) -> Result<ActivePermit, ClawError> {
-        if self.active.slot.is_none() {
-            let slot = self
-                .slots
+        if let Some((_waiting, slots)) = self.waiting {
+            let slot = slots
                 .acquire_owned()
                 .await
                 .map_err(|_| ClawError::Execution("admission is closed".to_string()))?;
             self.active.slot = Some(slot);
         }
-        drop(self.waiting.take());
         Ok(self.active)
     }
 }
@@ -156,7 +178,27 @@ impl Drop for ActivePermit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn ordinary_cancellation_preserves_queued_recovery_and_releases_assigned_slots() {
+        let lanes = AdmissionBudget::new(1, 2).unwrap();
+        let held = lanes.try_enter().unwrap().start().await.unwrap();
+        let budget = TaskBudget::new(claw_api::ResourceLimits::default(), Instant::now()).unwrap();
+        let acquire = |phase| wait_for_permit(&budget, phase, lanes.try_enter().unwrap().start());
+        let mut ordinary = std::pin::pin!(acquire(BudgetPhase::Ordinary));
+        let mut recovery = std::pin::pin!(acquire(BudgetPhase::Recovery));
+        assert!(futures::poll!(&mut ordinary).is_pending());
+        assert!(futures::poll!(&mut recovery).is_pending());
+        drop(held);
+        budget.cancel();
+        assert!(futures::poll!(&mut recovery).is_pending());
+        assert!(ordinary.await.is_none());
+        let permit = recovery.await.unwrap().unwrap();
+        assert_eq!(lanes.snapshot().waiting, 0);
+        assert_eq!(lanes.snapshot().active, 1);
+        drop(permit);
+    }
 
     #[tokio::test]
     async fn drain_observes_abandoned_reservations_and_cancelled_handoffs() {

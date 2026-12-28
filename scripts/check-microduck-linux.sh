@@ -45,6 +45,19 @@ fi
 mkdir -p "$CARGO_TARGET_DIR" "$output"
 exec 9> "$CARGO_TARGET_DIR/.microduck-build.lock"
 flock -n 9 || { echo 'Microduck build cache is already in use' >&2; exit 2; }
+# Independent Cargo caches can publish into the same package directory.
+exec 8< "$output"
+flock -n 8 || { echo 'Microduck package output is already in use' >&2; exit 2; }
+
+# A failed rebuild must not leave the previous package certified.
+for target in $targets; do
+    rm -f -- "$output/$target/artifact-manifest.json"
+done
+clean_head() {
+    [ -e .git ] && changes=$(git --no-optional-locks status --porcelain --untracked-files=normal) &&
+        [ -z "$changes" ] && git rev-parse --verify HEAD
+}
+build_head=$(clean_head || :)
 
 arm_qemu=${MICRODUCK_AARCH64_QEMU:-qemu-aarch64}
 arm_qemu_prefix=/usr/aarch64-linux-gnu
@@ -304,4 +317,47 @@ for target in $targets; do
         grep -F -- "$variable" "$output/gateway-help-$target.txt" >/dev/null
     done
     grep -F 'claw-gateway ' "$output/gateway-version-$target.txt"
+
+    if [ -z "$build_head" ] || [ "$build_head" != "$(clean_head || :)" ]; then
+        echo "Skipping $target manifest: need a clean, stable Git checkout" >&2
+        continue
+    fi
+    # Match the host manifest consumed by tools/embodied/trials.py. CI supplies its own run provenance.
+    python3 -B - "$package" "$feature" "$profile" "$build_head" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+package = Path(sys.argv[1])
+feature, profile, commit = sys.argv[2:]
+target = package.name
+host = package / 'bin/claw'
+runtime = ['bin/claw-gateway', 'lib/claw/libsqlite3.so.0']
+reports = ('tree', 'sqlite-features', 'sqlite-symbols', 'loader', 'serve-help', 'gateway-help', 'gateway-version')
+manifest = dict(schemaVersion=1, variant=feature, platform='linux', target=target,
+                profile=profile, profileDir=profile, features='--no-default-features --features ' + feature,
+                rustToolchain=os.environ['RUSTUP_TOOLCHAIN'], commit=commit, headSha=commit,
+                provenance={'headSha': commit}, lockfiles={'Cargo.lock': digest(Path('Cargo.lock'))},
+                configTemplateSha256=digest(Path('config.example.toml')),
+                artifactFile=host.name, artifactSha256=digest(host), sizeBytes=host.stat().st_size)
+if feature == 'microduck':
+    runtime.append('bin/microduck_observe')
+    tree = subprocess.check_output(['git', 'rev-parse', '--verify', commit + ':crates/claw-microduck'], text=True)
+    manifest.update(edition='embodied', adapter={'crate': 'claw-microduck', 'sourceTree': tree.strip()})
+manifest['runtimeFiles'] = {name: digest(package / name) for name in runtime}
+manifest['evidence'] = {name: digest(package.parent / name) for name in
+                        (f'{prefix}-{target}.txt' for prefix in reports)}
+with tempfile.NamedTemporaryFile(mode='w', dir=package, delete=False) as output:
+    json.dump(manifest, output, indent=2)
+    output.write('\n')
+os.replace(output.name, package / 'artifact-manifest.json')
+PY
 done

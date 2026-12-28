@@ -1,6 +1,8 @@
 # Radxa Zero 3W 1 GiB 测试镜像与部署包
 
-本目录是 Radxa Zero 3W（RK3566 / aarch64 / 1 GiB RAM）测试镜像的板卡专属交付层：镜像构建、Windows 刷写、首次启动、SSH/串口验收、故障排查、本机 WSL 环境和 Wi-Fi/mDNS 说明都在这里。
+本目录管理具身版（Embodied）Microduck 在 Radxa Zero 3W（RK3566 / AArch64 / 1 GiB RAM）上的板级支持与交付。镜像、系统服务、网络、刷写和板端验收归这里维护。机器人协议与 FakeIo 约束见 [Microduck 适配](../../integrations/microduck/README.md)，构建、观测和对照实验复用[具身实验工具](../../tools/embodied/README.md)。
+
+复验一个版本时，先核对镜像版本、板端实际安装的 Host、Gateway、robotd 与配置摘要，再关联该次启动的系统、服务、内存、温度和时序记录。仅更新运行包时单独登记包版本。仿真、板上 FakeIo、真实硬件在环分别保留证据。当前实验 Agent socket 只允许 FakeIo。
 
 > 当前唯一交付（2026-12-21）：[general-r5 SSH headless 一致镜像](R5-CONSISTENCY-COMPARISON.md)，网盘发布层见 [releases/2026-12-21-1g/](releases/2026-12-21-1g/README.md)。已纳入 Host、模型、服务、locale 和 LAN 修复。LAN 首启自动选择实际私有地址并生成板端证书，无固定 DHCP 地址或共享私钥。它从已验证的 pwfix2 派生，保守移除桌面/浏览器和非中英文 locale，保留硬件、媒体、开发工具与通用能力。最终哈希以 `D:/Radxa/final/` 的 `.sha256` 为准。2026-12-20 已重刷实板，LAN 首启、HTTPS 页面与运行时、蓝牙、相机采集、ONNX 和 NPU 推理通过；真实 DHCP 漂移 `.80→.97→.80` 已验证。相机近黑因外壳未开，优化 `exposure=4095,gain=8192` 后实板抓图可见，链路正常。当前 `c1c24…` netwatch final 尚未整盘重刷，实板验证对象为上一版 `77b94914…` 加同等 helper 资产哈希一致。证据见 `.sisyphus/evidence/radxa-image-20261220-board-verify/` 和 `.sisyphus/evidence/radxa-image-20261221-new-board/`。
 

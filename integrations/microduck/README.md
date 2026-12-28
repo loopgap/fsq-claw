@@ -54,9 +54,25 @@ python3 -B tools/embodied/smoke_gateway.py "$package/bin/claw" \
 
 脚本对所有 AArch64 宿主执行 8 MiB 上限，CI 对 `linux-embedded` 的 AArch64 宿主另有 5 MiB 上限。运行时保留 `bin/` 与 `lib/claw/` 的相对位置。研究档另带独立采样器 `$package/bin/microduck_observe`。板端 `deploy-bundle` 只收录宿主、Gateway 与显式提供的 `robotd`，采样器需单独取出，保存到实验目录。
 
+在干净且构建前后 HEAD 一致的 Git 检出中，脚本通过检查后写入 `$package/artifact-manifest.json`。清单记录宿主、随包文件、Cargo.lock、配置模板和相邻检查报告的 SHA-256，研究档另记适配器源码树。构建需同时取得编译缓存和输出目录的独占锁，随后使待构建目标的旧清单失效。源码有改动或无法核对版本时仅生成开发包。
+
+登记使用这个宿主的实验时，将 `--build "$package/artifact-manifest.json" --artifact "$package/bin/claw"` 传给 [trials.py record](../../tools/embodied/README.md#登记核对和对比实验)。单独采样时登记实际使用的 robotd。在 [Radxa Zero 3W](../../deploy/radxa-zero3w/README.md) 上另行核对部署配置和设备校准。模板摘要仅标识源码中的示例配置。
+
+## 原生与受管执行对照
+
+在 Linux 仓库根目录使用[固定来源构建](#固定来源的离线发布构建)的 `robotd`。下面的 Rust 测试会自行启动一个 FakeIo 实例，交错执行 20 对相同的移动和停止请求。`CLAW_MICRODUCK_ROBOTD` 指向可直接运行的程序。跨架构时需使用带匹配 sysroot 的 QEMU 启动脚本并记录仿真条件。
+
+```bash
+CLAW_MICRODUCK_ROBOTD="$build/robotd" cargo test --locked -p claw-runtime --features robot \
+  --test microduck_action_recovery -- motion_owner_contract::paired_fakeio_bridge_and_facade \
+  --ignored --exact --nocapture --test-threads=1
+```
+
+`FAKEIO_PAIR` 行按 `pair` 和 `arm` 配对。`bridge` 使用原生 `AgentClient`，`facade` 经过 `RuntimeFacade`、确认和持久化。两臂共享设备会话，检查模型调用为零，按动作身份匹配 `Applied`。移动有效期为 250 ms。停止回复和独立连接的新鲜零意图观测共享 2 秒诊断窗口。分别记录回复和观测时间，保留超时样本与失败日志。实板停止距离和急停效果需要设备测量。
+
 ## 只读观测实验
 
-两个终端在同一 Linux 环境的 fsq-claw 根目录运行，分容器时需共享同一个 socket 目录。沿用上节的 `package` 和 `build`。先在第一个终端启动 FakeIo，记下打印的 Agent socket 路径。这个 socket 与健康巡检的 `--socket` 分开。
+两个终端在同一 Linux 环境的 fsq-claw 根目录运行，分容器时需共享同一个 socket 目录。沿用[构建研究档](#构建研究档)中的 `package` 和 `build`。先在第一个终端启动 FakeIo，记下打印的 Agent socket 路径。这个 socket 与健康巡检的 `--socket` 分开。
 
 ```bash
 run=$(mktemp -d /tmp/claw-observe.XXXXXXXX)

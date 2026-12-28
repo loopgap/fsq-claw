@@ -74,6 +74,8 @@ install -d -m 0700 "$XDG_RUNTIME_DIR/claw"
 
 首次部署可直接跟随 [Microduck 离线入门](microduck-offline-quickstart.md)。构建脚本在开发机运行；构建 ARM64 包时将目标参数替换为 `aarch64-unknown-linux-gnu`，在匹配架构的系统运行。复制时保留完整的 `bin/` 与 `lib/claw/` 相对目录及 SQLite 软链接，不能只复制宿主。Linux 包使用同一锁定源码构建的私有 SQLite，程序通过相对 RUNPATH 查找它；开发机自行运行 Cargo 时也须提供兼容的 SQLite 开发库。
 
+研究档另附只读采样器 `bin/microduck_observe`。按[观测实验](../integrations/microduck/README.md#只读观测实验)使用 FakeIo 的独立 Agent socket 采集，在工作站用 [trials.py](../tools/embodied/README.md#登记核对和对比实验) 登记收据、对比实验和复验目标。修改采集格式或确认规则后，从仓库根运行 `python -B -m unittest discover -s tools/embodied/tests -p "test_trials.py"` 并复跑两种来源的示例。
+
 `memory.path` 与 `workspace.memory_dir` 应始终指向同一组持久数据。记忆数据库首次启动会记录规范化的图库和记忆备份路径；其他宿主共用该库时必须使用相同布局。冲突时先停止相关宿主并核对配置，不要用新路径重新认领原数据。
 
 `memory.max_entries` 在存储器启动时固定，修改后需重启相关宿主。达到上限时新增和批量新增返回容量错误，已有记忆仍可读取和更新；设为 `0` 表示拒绝新增，不表示无限制。该约束不自动删除旧数据，原库已超额时也会保留。Agent 的自动记忆失败沿现有诊断日志报告，正常回复仍可能成功；显式记忆命令会返回错误。多个宿主写同一库时应使用相同上限，并一起升级和重启，旧进程或直接 SQL 不受新写入检查约束。
@@ -415,9 +417,13 @@ GPUI 界面内嵌的图标位于 `crates/claw-gui/src/native/icons/`：窗口 `i
 sh scripts/check-microduck-linux.sh
 sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu
 sh scripts/check-microduck-linux.sh --microduck aarch64-unknown-linux-gnu
+sh scripts/check-microduck-linux.sh --microduck --profile release aarch64-unknown-linux-gnu
+sh scripts/check-microduck-linux.sh --microduck --profile release x86_64-unknown-linux-gnu
 ```
 
-CI 检查宿主 ELF 架构、动态依赖、最高 glibc 符号版本、SHA-256 和 AArch64 可执行文件 5 MiB 上限。两种架构均随包携带由锁定源码构建的私有 SQLite，宿主通过相对 RUNPATH 加载 `lib/claw/libsqlite3.so.0`；复制时保留完整运行目录。可选 Rust 网关和私有库单独计量。设备发布前还需设备镜像和硬件在环测试，覆盖掉电恢复、存储耗尽、网络乱序和断开、看门狗、急停及长时间运行。
+前两条命令构建通用档，第三条构建 Microduck 研究档，最后两条选择性能优化并按架构分别输出。[构建目录与清单](../integrations/microduck/README.md#构建研究档)按 feature、profile 和 target 隔离。脚本对各档的 AArch64 宿主执行 8 MiB 上限。CI 选择通用档，另行检查宿主 ELF 架构、动态依赖、最高 glibc 符号版本、SHA-256 和 5 MiB 上限。两种架构均随包携带由锁定源码构建的私有 SQLite，宿主通过相对 RUNPATH 加载 `lib/claw/libsqlite3.so.0`。网关和私有库单独计量。设备发布前还需设备镜像和硬件在环测试，覆盖掉电恢复、存储耗尽、网络乱序和断开、看门狗、急停及长时间运行。
+
+日常回归用统一 Docker 镜像运行构建契约、FakeIo 和[原生与受管执行对照](../integrations/microduck/README.md#原生与受管执行对照)。内核验证另记宿主和来宾的架构、内核配置、加速器和启动记录。在 x86_64 WSL 上，AMD64 来宾显式选择 KVM，同时核对 QMP 的 `query-kvm` 与来宾串口结果。ARM64 来宾用 TCG 验证引导和接口。调度尾延迟、温升与持续负载在匹配的原生平台测量，并记录实际抢占模式。
 
 新增可选 feature 时至少验证：
 

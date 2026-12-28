@@ -65,7 +65,9 @@ python3 -B tools/embodied/trials.py list "$trial"
 python3 -B tools/embodied/trials.py compare "$trial/control.ndjson" "$trial/lift.ndjson" --watch contacts 1
 ```
 
-Microduck 采集可绑定 CI 的 `artifact-manifest.json` 和对应产物，或绑定 `build-microduck-robotd.py` 输出的 `build.json` 和 `robotd`。登记时校验提交身份、锁文件摘要格式、产物文件名、字节数和 SHA-256。下面沿用[只读观测实验](../../integrations/microduck/README.md#只读观测实验)的 `$trial`，令 `$build` 指向该次采集使用的 [robotd 构建目录](../../integrations/microduck/README.md#固定来源的离线发布构建)。
+使用[离线包](../../integrations/microduck/README.md#构建研究档)运行宿主时，登记参数为 `--build "$package/artifact-manifest.json" --artifact "$package/bin/claw"`。保留完整包和上一级目录的构建报告。`record` 会按档位核对宿主、网关、私有 SQLite、研究档采样器和各份报告的 SHA-256，并检查目标架构、feature、profile 和适配器声明是否一致。收据保留清单摘要，归档时一并保存原清单。
+
+也可绑定 CI 的 `artifact-manifest.json` 和对应产物，或绑定 `build-microduck-robotd.py` 输出的 `build.json` 和 `robotd`。登记时校验提交身份、锁文件摘要格式、产物文件名、字节数和 SHA-256。下面沿用[只读观测实验](../../integrations/microduck/README.md#只读观测实验)的 `$trial`，令 `$build` 指向该次采集使用的 [robotd 构建目录](../../integrations/microduck/README.md#固定来源的离线发布构建)。
 
 ```bash
 python3 -B tools/embodied/trials.py record "$trial/observations.ndjson" --scenario idle \

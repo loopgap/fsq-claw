@@ -42,6 +42,41 @@ def hex_field(row, key, length=64):
     return value
 
 
+def verify_offline_package(manifest, package, artifact):
+    variant = manifest.get("variant")
+    target = manifest.get("target")
+    if (variant not in ("linux-embedded", "microduck") or manifest.get("platform") != "linux"
+            or target not in ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
+            or manifest.get("profile") not in ("embedded-release", "release")
+            or manifest.get("profileDir") != manifest["profile"]
+            or manifest.get("features") != f"--no-default-features --features {variant}"
+            or not artifact.samefile(package / "bin/claw")):
+        raise ValueError("inconsistent Linux package identity")
+    hex_field(manifest, "configTemplateSha256")
+    runtime = {"bin/claw-gateway", "lib/claw/libsqlite3.so.0"}
+    if variant == "microduck":
+        adapter = manifest.get("adapter")
+        if (manifest.get("edition") != "embodied" or not isinstance(adapter, dict)
+                or adapter.get("crate") != "claw-microduck"):
+            raise ValueError("expected the Embodied Microduck adapter")
+        hex_field(adapter, "sourceTree", 40)
+        runtime.add("bin/microduck_observe")
+    elif "adapter" in manifest or "edition" in manifest:
+        raise ValueError("unexpected adapter in generic Linux package")
+
+    # Read only the fixed package layout, never paths supplied by a manifest.
+    reports = ("tree", "sqlite-features", "sqlite-symbols", "loader", "serve-help", "gateway-help", "gateway-version")
+    evidence = {f"{name}-{target}.txt" for name in reports}
+    for key, base, names in (("runtimeFiles", package, runtime), ("evidence", package.parent, evidence)):
+        hashes = manifest.get(key)
+        if not isinstance(hashes, dict) or hashes.keys() != names:
+            raise ValueError(f"unexpected package file set in {key}")
+        for name in sorted(names):
+            path = base / name
+            if not path.is_file() or not path.resolve().is_relative_to(base.resolve()) or file_hash(path) != hashes[name]:
+                raise ValueError(f"{path}: file differs from build manifest")
+
+
 def build_identity(args, capture):
     manifest, digest = read_json(args.build)
     build = {"manifest_sha256": digest}
@@ -74,6 +109,9 @@ def build_identity(args, capture):
         if (not isinstance(provenance, dict) or not isinstance(locks, dict)
                 or commit != manifest.get("headSha") or commit != provenance.get("headSha")):
             raise ValueError("inconsistent build provenance")
+        if (manifest.get("variant") in ("linux-embedded", "microduck")
+                or any(field in manifest for field in ("runtimeFiles", "configTemplateSha256", "evidence"))):
+            verify_offline_package(manifest, args.build.parent, args.artifact)
         build.update(variant=manifest.get("variant"), commit=commit, lock_sha256=locks.get("Cargo.lock"))
         name = manifest.get("artifactFile")
         size, expected = integer(manifest, "sizeBytes", 1), hex_field(manifest, "artifactSha256")
