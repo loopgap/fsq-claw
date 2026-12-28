@@ -2,6 +2,8 @@
 
 这个补丁针对官方 Microduck commit `d13be2c1a2f4b1e0b0e499b08b92f870518b1384`。它处于开发验证阶段，只允许 `robotd --fake --agent-socket ...`；代码拒绝在真实机器人或 MuJoCo 模式打开 Agent socket。该限制不能替代设备鉴权、独立急停或真实设备验证。
 
+依赖的预计支持范围与推荐版本见[开发工具链](../../docs/DEV.md#开发工具链)。本补丁继续固定上游提交、原锁文件与部署 SDK；主机 Rust stable 的升级不替换 Linux 私有 Rust 1.99.1 sysroot，也不代表较新 SDK 或上游版本已兼容。独立部署合同 CI 保留其 Rust 1.99.1 / Python 3.15.2 pin。
+
 将 `robotd-agent.patch` 应用于该版本的干净源码副本，在 Linux 上使用原始 `Cargo.lock` 构建。测试必须使用 `--fake`：
 
 ```sh
@@ -140,7 +142,7 @@ python3 -B /path/to/integrations/microduck/tests/test_timing_binary.py /tmp/robo
 
 ## MuJoCo 4 无界面物理验证
 
-统一镜像已包含独立的 Python 3.12.16 环境，固定 `mujoco-core==4.0.0` 和 `numpy==2.5.5`，可直接执行以下无头自检。MuJoCo 4 官方要求 Python 至少 3.11；核心包提供原生物理引擎，无界面验证无需 Studio。
+统一镜像已包含独立的 Python 3.12.16 环境，固定 `mujoco-core==4.0.0` 和 `numpy==2.5.5`，可直接执行以下无头自检。仓库自检要求 Python 至少 3.11，但推荐及复现版本仍是 3.12.16；该下界不表示其他 Python 或包版本已通过本项目验证，不能将这些精确 pin 改写为“及以上”。核心包提供原生物理引擎，无界面验证无需 Studio。
 
 从仓库根运行，挂载源码只读，容器退出即删除：
 

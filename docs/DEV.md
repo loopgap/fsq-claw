@@ -22,7 +22,29 @@ Claw 采用 Windows-first、profile-driven 的开发方式。实现细节必须�
 
 ## 开发工具链
 
-仓库根的 `rust-toolchain.toml` 固定稳定 Rust。CI、发布候选和本地门禁使用同一版本。升级时一起检查构建、缓存键和证据里的版本。Linux 交叉构建需要与设备镜像兼容的 GNU 链接器和 sysroot。
+依赖版本区分三种口径：**预计支持范围**是满足声明约束、仍需验证的候选范围；**推荐版本**用于开发环境选择；**复现 pin**是正式门禁和产物必须匹配的精确输入。“预计支持某版本及以上”保留兼容上界、平台和 feature 限制，不表示所有未来版本都已验证。以下按 2026-12-29 的源码与本机工具日志核对。
+
+| 依赖/用途 | 预计支持范围及验证状态 | 推荐版本 / 复现 pin |
+|---|---|---|
+| Rust 主项目 | 以 1.100.1 为当前验证起点，后续 stable 需按目标平台验证；尚无完整最低版本矩阵，不能据此声明 MSRV | 本机 stable 1.101.0 用于开发兼容性验证；`rust-toolchain.toml`、主线 CI、发布候选仍固定 1.100.1 |
+| Python 主线脚本与 `tools/embodied` | `pyproject.toml` 与 `uv.lock` 声明 `>=3.15`；后续版本仍需验证；部分标准库编排代码保留 3.12 兼容不代表整个项目支持 3.12 | 推荐并固定主线本地/CI 3.15.3 |
+| uv | 以当前 0.13.15 为使用基线，后续兼容版本需验证，未建立最低版本矩阵 | 推荐 0.13.15；主线 CI/镜像固定该版本及其来源 |
+| 安全审计与发布合规工具 | 不放宽正式工具版本要求 | cargo-audit 0.22.1、cargo-cyclonedx 0.5.9、cargo-about 0.9.1；分别按 CI/生成器 pin 复现 |
+| Microduck / MuJoCo Python | 独立环境；不沿用主线 Python 的支持范围 | 推荐并固定 3.12.16；MuJoCo 环境固定 `mujoco-core==4.0.0`、`numpy==2.5.5` |
+| Linux 部署 SDK 与独立部署合同 CI | 受目标 GLIBC、ABI、sysroot 与上游 robotd 约束，不推定较新 SDK 兼容 | 私有 Rust sysroot 1.99.1；部署合同 CI 独立固定 Rust 1.99.1 / Python 3.15.2，以各自源码为准 |
+
+仓库根的 `rust-toolchain.toml` 固定 Rust。主线 CI、发布候选和本地门禁使用同一版本；开发时显式选择的 `+stable` 不替代正式 pin。升级时一起检查构建、缓存键和证据里的版本。Linux 交叉构建需要与设备镜像兼容的 GNU 链接器和 sysroot；Linux 私有部署 SDK 的 1.99.1 与本机 Windows stable 工具链分开管理。
+
+2026-12-29 的官方 rustup channel 更新日志记录 MSVC/GNU stable 为 1.101.0，channel 更新日期为 2026-12-24。本机 MSVC 的编译链接、测试、rustfmt、Clippy 自检及 `claw-api --all-targets` 检查通过，GNU 原生测试通过；该证据只覆盖这些检查，不代表整个 workspace、GUI 或部署链已在 1.101.0 通过。日志位于本机证据目录 `.sisyphus/evidence/microduck-rua-20261228/resume-20261229/` 的 `rust-update-msvc.log`、`rust-update-gnu.log`、`rust-verify.log` 与 `rust-gnu-verify.log`，不随源码分发。
+
+Cargo 依赖的预计支持范围以各 `Cargo.toml` 的版本约束为准，实际复现版本以 `Cargo.lock` 为准。默认 caret 约束如 `tokio = "1"` 表示 `>=1.0.0, <2.0.0`，`reqwest = "0.12"` 表示 `>=0.12.0, <0.13.0`；这些范围是解析规则，不是每个版本都通过测试的声明。`sqlx = "=0.9.1"`、`libsqlite3-sys = "=0.39.1"` 和 GPUI 系列 `=0.3.0` 等精确 pin 继续保留；git revision、镜像 digest、下载摘要和原生 SDK pin 也不能改写为无上界的“及以上”。
+
+完整依赖明细从当前锁文件读取，按实际 target / feature 选择查看，不在 Markdown 复制长表：
+
+```text
+cargo tree --locked --workspace
+cargo metadata --locked --format-version 1
+```
 
 Windows x64 的 `claw` 主程序由根 `build.rs` 设置 2 MiB 主线程栈预留，以容纳调试构建的异步调用；只给该可执行文件传递链接参数，不增加运行线程。MSVC 构建已检查 PE 预留和实际聊天，GNU 分支仍需对应工具链验证。Linux 和 AArch64 构建不输出该参数，板端资源与性能另按冻结的 Linux 产物验收。
 
@@ -358,7 +380,7 @@ CLI 的确认写入证据不能替代 HTTP 在线模型验证；diagnostic profi
 
 说明：
 
-- Windows 下优先使用 `stable-x86_64-pc-windows-gnu` 跑 strict clippy，规避 MSVC rustfmt/clippy 工具链异常。
+- Windows 按被测产物选择 MSVC/GNU 工具链；本轮 MSVC stable 自检已通过，不再以历史异常为由默认切到 GNU。正式 strict Clippy 仍须使用项目固定工具链并记录实际版本。
 - `cargo fmt --all -- --check` 默认是 required；只有临时隔离格式漂移时才加 `--advisory-format`。
 - 依赖审计使用 `cargo audit --no-fetch`，避免本地验证依赖网络状态；需要跳过审计时加 `--skip-audit`。
 - GUI 为原生 GPUI 界面，使用 Cargo 构建、`cargo test` 与 Clippy 校验，不安装 npm 依赖。
@@ -392,7 +414,7 @@ Linux 验证的 Cargo home 与 target 共用仓库外的构建缓存，默认路
 
 ### 当前分发边界
 
-仓库已包含根目录 `LICENSE`（MITNC-1.0）、本地合规材料生成入口 `scripts/generate-release-compliance.py` 和手动触发的 `.github/workflows/release-candidate.yml`。生成入口固定 cargo-cyclonedx 0.5.9、cargo-about 0.9.1，不安装工具或访问 registry；本地/CI 必须预装或缓存这些工具，且当前候选尚未执行 generator，因此未生成或提交当前 SBOM/第三方许可证材料。release-candidate 需要同提交的 CI `quality_run_id`，在被调用时校验质量与 CLI 二进制证据，组装未发布的 CLI 包、SBOM/许可证材料与严格 manifest，不绑定安装包产物；当前真实 CI、该 workflow、二进制安装/启动/卸载 smoke、签名、SBOM/许可证 generator 和 HIL 均未执行。候选脚本仍执行 CLI 10/5 MiB、合规材料 16 MiB、总包 128 MiB 预算；这些预算是守卫，不是当前产物或发布证明。版权主体（`fsq-claw contributors`）、许可（MITNC-1.0）与发布渠道（GitHub Releases，见 `docs/RELEASING.md`）已确定；维护者仍需决定目标平台、签名密钥与供应链留证，并取得匹配的 local/CI evidence，才能形成对外发布。
+仓库包含根目录 `LICENSE`（MITNC-1.0）、合规材料生成入口 `scripts/generate-release-compliance.py` 和手动触发的 `.github/workflows/release-candidate.yml`。生成入口固定 cargo-cyclonedx 0.5.9、cargo-about 0.9.1，本地/CI 必须预装或缓存工具并离线运行。真实 CI 与合规工具链已执行，但当前候选尚未取得同一干净源码、锁文件和产物绑定的完整通过证据，发布资格仍为 `UNVERIFIED`；局部工具输出不等于完整 SBOM/许可证材料验收。release-candidate 需要同提交的 CI `quality_run_id`，校验质量与 CLI 二进制证据后组装未发布的 CLI 包、SBOM/许可证材料与严格 manifest，不绑定安装包产物。安装/启动/卸载 smoke、签名和 HIL 等资格分别依赖匹配证据，不能由本地工具测试替代。候选脚本保留 CLI 10/5 MiB、合规材料 16 MiB、总包 128 MiB 预算；预算本身不是产物或发布证明。版权主体（`fsq-claw contributors`）、许可（MITNC-1.0）和发布渠道（GitHub Releases，见[发布与产物](RELEASING.md)）已确定，外部发布仍需维护者授权与匹配的完整证据。
 
 ### GUI 品牌与应用图标
 

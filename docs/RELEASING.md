@@ -5,7 +5,7 @@
 ## 当前状态
 
 - 版本：`0.0.1-beta.1`（`Cargo.toml` 的 `[workspace.package] version` 为唯一版本源）。
-- 当前候选整体仍为 `UNVERIFIED`，尚未执行真实 CI、发布候选 workflow、安装/启动 smoke、签名、SBOM/许可证生成或 HIL；已有本地质量证据不等于发布资格。
+- 真实 CI 与合规工具链已执行，但当前候选尚未取得同一干净源码、锁文件和产物绑定的完整通过证据，发布资格仍为 `UNVERIFIED`。局部 SBOM/许可证工具输出及本地检查不等于完整候选验收或外部发布资格。
 - `.github/workflows/release-candidate.yml` 目前只生成 **未发布的 workflow artifact**（`release-candidate-<quality_run_id>-<sha>`），并保持 `contents: read` 最小权限；它不直接创建 GitHub Release。
 
 ## 产物如何进入 GitHub Release
@@ -30,6 +30,10 @@
 ## 后续自动化边界
 
 如果以后要把上传步骤自动化，应新增一个独立的手动 `workflow_dispatch` workflow，只负责把**已批准运行**的候选 artifact 附加到指定 tag 的 Release；该 workflow 才申请 `contents: write`。不要放宽 `release-candidate.yml` 现有的最小权限，也不要把未经验证的构建输出直接发布。发布流程仍受 `docs/QUALITY_GATES.md` 与仓库治理门禁约束。
+
+## 构建依赖与复现
+
+依赖的预计支持范围、推荐版本与复现 pin 见[开发工具链](DEV.md#开发工具链)。发布候选固定 Rust 1.100.1、Python 3.15.3；合规工具固定 cargo-cyclonedx 0.5.9 与 cargo-about 0.9.1。推荐的本机 stable 或依赖声明中的兼容版本范围不能替代这些 pin。Rust 依赖按 `Cargo.lock` 复现，Microduck 上游锁与 Linux 私有部署 SDK 独立管理；升级须重新取得匹配证据。
 
 ## 许可材料
 

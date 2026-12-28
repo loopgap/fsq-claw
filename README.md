@@ -26,6 +26,8 @@ fsq-claw 是一个面向桌面和嵌入式 Linux 的 Rust Agent 运行时（CLI 
 
 需要 [rustup](https://rustup.rs)；工具链由 [`rust-toolchain.toml`](rust-toolchain.toml) 固定为 Rust 1.100.1，首次构建自动安装。默认 capability profile 为 `pc-agent`。
 
+依赖的预计支持范围、推荐版本和复现 pin 见 [开发工具链](docs/DEV.md#开发工具链)。本机 2026-12-29 探测的 stable 为 Rust 1.101.0，可用于开发兼容性验证；正式门禁仍使用仓库 pin。项目尚未建立最低 Rust 版本的完整验证矩阵，“预计支持该版本及以上”仅限声明的兼容范围，不保证所有未来版本。
+
 ```bash
 cargo build --locked --release
 ./target/release/claw --help        # Windows: .\target\release\claw.exe

@@ -2,6 +2,8 @@
 
 使用[开发规范](../../docs/DEV.md#开发工具链)规定的受管 Python，回放与观测分析仅使用标准库。先创建 `.tmp/venv-claw-dev`，以下命令从 `tools/embodied` 目录执行。输入是本地 NDJSON 文件，每行一个由 `claw_api::RuntimeEvent` 序列化的事件。程序不会连接设备或远程服务。`microduck_rl` 使用独立的 Python 3.12.16 环境，不要混用。
 
+`pyproject.toml` 和 `uv.lock` 声明预计支持 Python 3.15 及以上，后续版本仍需实测；推荐及本地/主线 CI 复现版本为 3.15.3，uv 为 0.13.15。本项目没有第三方 Python 运行依赖；此处的版本范围不放宽正式门禁的解释器 pin，也不适用于独立的 Microduck/MuJoCo 环境。
+
 ```powershell
 $python = '../../.tmp/venv-claw-dev/Scripts/python.exe'
 & $python -B embodied.py replay ../../tests/fixtures/embodied/events.ndjson
