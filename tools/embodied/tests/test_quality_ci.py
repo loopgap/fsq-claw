@@ -222,6 +222,10 @@ class CiTests(unittest.TestCase):
         with patch.object(ci, 'checked', side_effect=['rustc 1.100.1 (hash date)', '1.100.1-x86_64-pc-windows-msvc (directory override)']):
             self.assertTrue(ci.assert_rust(include_active=True).startswith('rustc 1.100.1 '))
 
+    def test_rustup_diagnostics_do_not_enter_parsed_tool_output(self):
+        probe = [sys.executable, '-c', 'import sys; print("info: syncing", file=sys.stderr); print("rustc 1.100.1")']
+        self.assertEqual(ci.checked(probe), 'rustc 1.100.1')
+
     def test_pe_validation_reuses_release_parser(self):
         with tempfile.TemporaryDirectory() as temporary:
             binary = Path(temporary) / 'claw.exe'

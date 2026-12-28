@@ -341,7 +341,7 @@ def git(*args):
 def workspace_inventory(strict=False, list_untracked=False, maximum=25):
     metadata = subprocess.run(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'],
                               cwd=ROOT, text=True, encoding='utf-8', errors='replace',
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+                              stdout=subprocess.PIPE, check=False)
     if metadata.returncode:
         _console_print(metadata.stdout)
         return metadata.returncode or 1

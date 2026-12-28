@@ -27,6 +27,10 @@ assert FORBIDDEN_SPEC.loader is not None
 FORBIDDEN_SPEC.loader.exec_module(forbidden)
 
 
+def setUpModule():
+    (ROOT / '.tmp').mkdir(exist_ok=True)
+
+
 class NativeGateTests(unittest.TestCase):
     def test_catalog_and_generated_runtime_commands_do_not_use_powershell(self):
         catalog = json.loads((ROOT / 'scripts/quality-gates.json').read_text(encoding='utf-8'))
@@ -435,10 +439,11 @@ class NativeGateTests(unittest.TestCase):
                     b'?? crates/demo/src/new.rs\n' if args[0] == 'status' else b'', b'')
 
             with patch.object(native, 'ROOT', root), patch.object(native, 'git', side_effect=git), \
-                    patch.object(native.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, metadata)), \
+                    patch.object(native.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, metadata)) as run, \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(native.workspace_inventory(strict=False), 0)
                 self.assertEqual(native.workspace_inventory(strict=True), 1)
+                self.assertIsNot(run.call_args.kwargs.get('stderr'), subprocess.STDOUT)
 
     def test_release_workflow_requires_the_correct_mapping_scope(self):
         source = '''name: Release
