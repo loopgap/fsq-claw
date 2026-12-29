@@ -275,8 +275,10 @@ class CiTests(unittest.TestCase):
             binary = root / 'claw.exe'
             binary_fixture(binary, stack=1024)
             with patch.object(os, 'environ', dict(os.environ, REPORT_DIR=str(root / 'report'), BINARY_PATH=str(binary))):
-                with self.assertRaisesRegex(ValueError, 'size budget'):
-                    ci.windows_verify(arguments)
+                with patch.object(ci.shutil, 'copyfile') as copyfile:
+                    with self.assertRaisesRegex(ValueError, '^binary exceeds size budget: actual=512 bytes, limit=10 bytes$'):
+                        ci.windows_verify(arguments)
+                    copyfile.assert_not_called()
                 arguments.max_bytes = 5242880
                 with patch.object(ci, 'assert_rust'), patch.object(ci, 'checked'):
                     with self.assertRaisesRegex(ValueError, 'stack reserve'):

@@ -182,7 +182,8 @@ def pe_info(path):
 def windows_verify(args):
     report, binary = Path(os.environ['REPORT_DIR']), Path(os.environ['BINARY_PATH'])
     require(binary.is_file(), 'expected binary is missing: ' + str(binary))
-    require(binary.stat().st_size <= args.max_bytes, 'binary exceeds size budget')
+    size = binary.stat().st_size
+    require(size <= args.max_bytes, f'binary exceeds size budget: actual={size} bytes, limit={args.max_bytes} bytes')
     rust, cargo = assert_rust(), checked(['cargo', '--version'])
     info = pe_info(binary)
     require(info['machine'].lower() == args.machine.lower() and info['architecture'] == args.architecture,
