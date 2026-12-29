@@ -26,7 +26,7 @@ class CacheArtifactTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.control, self.native = self.root / "control", self.root / "native"
         self.control.mkdir()
         self.native.mkdir()

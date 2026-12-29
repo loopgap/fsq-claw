@@ -21,7 +21,7 @@ class WorkflowTests(unittest.TestCase):
         self.head_probe = mock.patch.object(workflow, 'current_head', return_value='test-head')
         self.current_head = self.head_probe.start()
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.board_path = self.root / workflow.DEFAULT_BOARD
         self.board_path.parent.mkdir(parents=True)
         self.evidence = self.root / '.sisyphus/evidence/task-r1'
