@@ -57,6 +57,7 @@ jobs:
       - name: Test Python embodied tools
         run: >-
           python -B scripts/quality-ci.py test --format Unittest -- python -B -m unittest discover -s tools/embodied/tests
+          && python -B scripts/quality-ci.py test --format Unittest -- python -B deploy/radxa-zero3w/tests/test_password_ssh.py
 
   fmt:
     name: Rustfmt
@@ -224,6 +225,7 @@ jobs:
         if: matrix.os == 'windows-latest' && matrix.profile == 'pc-agent'
         run: >-
           python -B scripts/quality-ci.py test --format Unittest -- python -B -m unittest discover -s tools/embodied/tests
+          && python -B scripts/quality-ci.py test --format Unittest -- python -B deploy/radxa-zero3w/tests/test_password_ssh.py PasswordSshTests.test_config
 
   recovery-contracts:
     name: Recovery Contracts

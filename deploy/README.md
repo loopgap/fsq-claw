@@ -21,6 +21,8 @@
 | --- | --- | --- |
 | `radxa-zero3w` | Radxa Zero 3W（RK3566，aarch64） | `deploy/radxa-zero3w/`（资料 `materials/`，交付物 `payload/`） |
 
+Radxa 连接与传包遵循 [密码连接与部署规范](radxa-zero3w/SSH.md)：禁用公钥认证，不生成或安装登录密钥，保持严格主机指纹校验。外部 SSH 技能及协同代理同样遵守。
+
 ## 文件归属与版本控制
 
 | 内容 | 归属与维护方式 |

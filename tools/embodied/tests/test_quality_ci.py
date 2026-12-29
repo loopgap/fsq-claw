@@ -1122,6 +1122,16 @@ class CiTests(unittest.TestCase):
         self.assertRegex(windows, r"- name: Test Python framework on Windows\n"
                          r"        if: matrix.os == 'windows-latest' && matrix.profile == 'pc-agent'\n"
                          r"        run: >-\n          " + re.escape(command))
+        ssh_command = ('python -B scripts/quality-ci.py test --format Unittest -- '
+                       'python -B deploy/radxa-zero3w/tests/test_password_ssh.py')
+        for job, step, selected in ((linux, 'Test Python embodied tools', ssh_command),
+                                    (windows, 'Test Python framework on Windows',
+                                     ssh_command + ' PasswordSshTests.test_config')):
+            with self.subTest(step=step):
+                block = job.split('      - name: ' + step + '\n', 1)[1].split('\n      - ', 1)[0]
+                self.assertIn('run: >-\n          ' + command + '\n          && ' + selected + '\n', block)
+                self.assertNotIn('continue-on-error', block)
+                self.assertNotIn('||', block)
         self.assertTrue((ROOT / 'tools/embodied/tests/test_promote_release_candidate.py').is_file())
 
 

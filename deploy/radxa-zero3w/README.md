@@ -4,6 +4,8 @@
 
 复验一个版本时，先核对镜像版本、板端实际安装的 Host、Gateway、robotd 与配置摘要，再关联该次启动的系统、服务、内存、温度和时序记录。仅更新运行包时单独登记包版本。仿真、板上 FakeIo、真实硬件在环分别保留证据。当前实验 Agent socket 只允许 FakeIo。
 
+SSH、传包和隧道必须遵循 [密码连接与部署规范](SSH.md)：只用密码，显式禁用公钥认证，不生成或安装登录密钥。客户端、AI 代理和外部 SSH 技能都使用这份规范；设备指纹继续严格核对。
+
 > 当前唯一交付（2026-12-21）：[general-r5 SSH headless 一致镜像](R5-CONSISTENCY-COMPARISON.md)，网盘发布层见 [releases/2026-12-21-1g/](releases/2026-12-21-1g/README.md)。已纳入 Host、模型、服务、locale 和 LAN 修复。LAN 首启自动选择实际私有地址并生成板端证书，无固定 DHCP 地址或共享私钥。它从已验证的 pwfix2 派生，保守移除桌面/浏览器和非中英文 locale，保留硬件、媒体、开发工具与通用能力。最终哈希以 `D:/Radxa/final/` 的 `.sha256` 为准。2026-12-20 已重刷实板，LAN 首启、HTTPS 页面与运行时、蓝牙、相机采集、ONNX 和 NPU 推理通过；真实 DHCP 漂移 `.80→.97→.80` 已验证。相机近黑因外壳未开，优化 `exposure=4095,gain=8192` 后实板抓图可见，链路正常。当前 `c1c24…` netwatch final 尚未整盘重刷，实板验证对象为上一版 `77b94914…` 加同等 helper 资产哈希一致。证据见 `.sisyphus/evidence/radxa-image-20261220-board-verify/` 和 `.sisyphus/evidence/radxa-image-20261221-new-board/`。
 
 > 文档分层：当前镜像事实与验证结果以 [R5-CONSISTENCY-COMPARISON.md](R5-CONSISTENCY-COMPARISON.md) 为准；操作步骤以 [FLASHING.md](FLASHING.md) 为准；本文件提供概览和入口；`tests/`、`TEST-REPORT.md`、`R2/R3/R4-*.md` 与 `image/IMAGE-FIX-PLAN.md` 是历史记录，不覆盖当前镜像结论；发布事实按版本放 [releases/](releases/README.md)。镜像哈希冲突时以 `.sha256` 和实测值为准。
@@ -78,12 +80,12 @@ Rufus 内：
 上板后：
 
     # 镜像默认主机名 fsq-test；LAN 支持 mDNS 时：
-    ssh radxa@fsq-test.local
+    ssh zero3
 
     # 如果客户端不能解析 .local，先用实际 DHCP IP（从热点/路由器客户端列表获取）：
-    ssh radxa@<实际IP>
+    ssh radxa-ip
 
-密码：radxa。SSH 别名模板见 [ssh/config.snippet](ssh/config.snippet)。
+先按 [密码连接规范](SSH.md) 配置别名并填写已确认地址、核对设备指纹，再运行上述命令。测试镜像的登录密码在原生提示中输入；SSH 别名模板见 [ssh/config.snippet](ssh/config.snippet)。
 
 热点/路由器必须命中 ~/radxa/secrets/networks.json。当前只烘焙一个规范测试网络：SSID=radxa-test，PSK=00000000；热点端必须设成相同值。要换网络就改这个文件后重建。profile 使用 `autoconnect-retries=0`：热点晚开或短暂消失时 NetworkManager 会持续重试，不需要靠反复开关机触发。
 
@@ -125,7 +127,7 @@ Rufus 内：
 - PubkeyAuthentication no；不安装 authorized_keys；
 - AllowUsers radxa；
 - 安装时 ssh-keygen -A；首次启动保留 Radxa 的 regenerate_ssh_hostkey；
-- ssh zero3 使用 fsq-test.local；恢复时可直接 ssh radxa@实际IP，不假设固定 IP。
+- `ssh zero3` 使用 fsq-test.local；恢复时先把已确认 DHCP 地址填入 `radxa-ip`，再用 `ssh radxa-ip`，遵循 [密码连接规范](SSH.md)。
 
 ### 4.3 网络
 
@@ -344,18 +346,18 @@ payload/ + install-board.sh 是镜像之外的板端覆盖安装路径，适合�
 
 > 2026-12-11T16:50+08 已用 22d01d5 candidate 重新生成 payload：`bundle` 7 文件（含 robotd）、MANIFEST 8 行；`SHA256-INDEX` 哈希 `39cf75addc8ccebb4e0e5266a3fa48c9aaa095a4822231dad5993ff25568ffb7`（17 文件、20,120,147 B）；旧产物归档在 `payload/previous-*`。candidate 的 claw/gateway/robotd 哈希与板端安装后一致，详见 [TEST-REPORT.md §19–§21](TEST-REPORT.md) 和 [`.sisyphus/evidence/deploy-22d01d5-20261211/README.md`](../../.sisyphus/evidence/deploy-22d01d5-20261211/README.md)。
 
-如果确实要用：
+如果确实要用，先按 [密码连接规范](SSH.md) 配好 `zero3` 别名、核对设备指纹，并取得本次传包、安装范围的授权。以下为 Bash 命令：
 
     bash deploy/radxa-zero3w/stage-payload.sh \
       --bin-dir .tmp/microduck-linux-build/aarch64-unknown-linux-gnu/bin \
       --lib-src .tmp/microduck-linux-build/aarch64-unknown-linux-gnu \
       --robotd /path/to/robotd
 
-    scp -r deploy/radxa-zero3w/payload/{bundle,board,SHA256-INDEX.txt} radxa@<BOARD_IP>:/tmp/
-    ssh radxa@<BOARD_IP> 'cd /tmp && sha256sum --check SHA256-INDEX.txt'
-    ssh radxa@<BOARD_IP> 'bash /tmp/board/preflight-board.sh'
+    scp -r deploy/radxa-zero3w/payload/{bundle,board,SHA256-INDEX.txt} zero3:/tmp/
+    ssh zero3 'cd /tmp && sha256sum --check SHA256-INDEX.txt'
+    ssh zero3 'bash /tmp/board/preflight-board.sh'
 
-    ssh radxa@<BOARD_IP> 'bash /tmp/board/install-board.sh --bundle /tmp/bundle'
+    ssh zero3 'bash /tmp/board/install-board.sh --bundle /tmp/bundle'
 
 > 2026-12-11 更新：`install-board.sh` 已支持 `--board`，会把整个 `board/` 投放到 `$data_root/board/`（脚本 0755），并在安装后重新生成 canonical `FILE-COUNT.txt`/`MANIFEST-sha256.txt`；`bin/`+`lib/` 逐文件原子替换，避免运行中 `ETXTBSY`。canonical `/opt/fsq-claw/board/preflight-board.sh` 实测 PASS（通用 4 + 板卡 4），安装根 `claw deploy verify` PASS（file-count=30、MANIFEST 31 行）。详见 [TEST-REPORT.md §21](TEST-REPORT.md)。
 

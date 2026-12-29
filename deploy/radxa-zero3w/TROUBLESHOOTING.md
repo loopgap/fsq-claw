@@ -32,7 +32,7 @@ journalctl -b -o short-precise --no-pager > /tmp/boot.log
 | --- | --- | --- |
 | 上电无串口输出 | 供电、卡、Rufus 模式 | 卡未按 raw/DD 写入；卡容量不足；供电不稳 |
 | 串口有输出但无 SSH | `ip -4 addr`、`nmcli` | SSID/PSK 不在 profile；热点未开/隔离；DHCP 失败 |
-| SSH 提示 host key 冲突 | `ssh-keygen -R` | 同 IP 换过板子/重刷过系统 |
+| SSH 提示 host key 冲突 | 停止连接，按 [SSH.md](SSH.md) 经可信控制台核对指纹 | 同 IP 换过板子/重刷过系统，也可能是身份异常 |
 | 登录后根分区仍 7.2 GiB | `df -h /`、`journalctl -u rsetup` | 首启 resize 未完成/失败 |
 | `claw-host` 红字/重启 | `journalctl -u claw-host` | API key 占位符；配置/权限问题 |
 | `robotd` 起不来 | `ldd`、`journalctl -u robotd` | 构建 glibc 过新；二进制缺失/权限 |
@@ -146,23 +146,20 @@ journalctl -u avahi-daemon -u avahi-conflict-check -b --no-pager | tail -100
 
 ```text
 ssh zero3
-# 或
-ssh radxa@fsq-test.local
 # 名称解析失败时用实际 DHCP 地址
-ssh radxa@<实际IP>
+ssh radxa-ip
 ```
 
-密码 `radxa`。首次连接确认新 host key。
+`zero3` / `radxa-ip` 必须先按 [密码连接规范](SSH.md) 配置并填写已确认地址。测试镜像的既有默认密码见镜像说明；登录密码只在终端提示中输入，禁用公钥认证。首次或变更指纹须经可信控制台核对。
 
 ### 4.2 host key 冲突
 
 ```text
-ssh-keygen -R fsq-test.local
-ssh-keygen -R <实际IP>
-ssh zero3
+# 停止连接，通过串口/物理控制台读取完整指纹：
+sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256
 ```
 
-只在确认这是新刷的测试板时删除旧 key；不要关闭全局 `StrictHostKeyChecking`。
+按 [设备身份核对步骤](SSH.md) 验证后，才精确更新对应 known_hosts 记录。不要关闭 `StrictHostKeyChecking`、自动删除旧记录或接受未核对的新指纹。
 
 ### 4.3 密码被拒/账号锁定
 
@@ -372,10 +369,10 @@ mkdir -p /tmp/radxa-evidence
 需要带回 Windows 时：
 
 ```text
-scp -r radxa@<实际IP>:/tmp/radxa-evidence .
+scp -r radxa-ip:/tmp/radxa-evidence .sisyphus/evidence/
 ```
 
-证据只用于排障；不要把它提交到仓库，里面可能含 token、SSID、日志路径。
+`radxa-ip` 须先按 [密码连接规范](SSH.md) 配置并核对目标。证据只用于排障；不要把它提交到仓库，里面可能含 token、SSID、日志路径。
 
 ## 8. WSL 构建侧排障
 

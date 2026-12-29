@@ -111,7 +111,8 @@ Windows 移动热点页面或路由器客户端列表应能看到板子。板子
 Windows 上：
 
     Test-NetConnection fsq-test.local -Port 22
-    ssh radxa@fsq-test.local
+    # 先按 SSH.md 配置别名、核对设备指纹
+    ssh zero3
 
 当前 headless final 继承 pwfix2 账户修复：账号密码仍为 `radxa`，`/etc/shadow` 的 `lastchg=20805`、`min=0`、`max=99999`，不会再强制首次改密；`/etc/passwd` 的 GECOS 已修正，`radxa` home 为 `/home/radxa`。QEMU 内已实际用 `radxa/radxa` SSH 登录通过。**已烧录的旧 r5 必须重刷当前 final**；旧板上的在线改密会失败（`Authentication token manipulation error`）。重刷后直接登录，不需要再执行 `passwd`。
 
@@ -121,15 +122,16 @@ Gateway 首启按板子实际 DHCP 私有地址生成 HTTPS 配置和板端证�
 
 旧 loopback 隧道工具不用于当前 LAN HTTPS 访问；不要用它绕过证书和地址校验。
 
-SSH 别名模板见 [ssh/config.snippet](ssh/config.snippet)。
+SSH 连接必须遵循 [密码连接与部署规范](SSH.md)，别名模板见 [ssh/config.snippet](ssh/config.snippet)。
 
 如果 .local 解析失败：
 
-    ssh radxa@<实际DHCP地址>
+    # 先把已确认 DHCP 地址填入 config.snippet 的 radxa-ip HostName
+    ssh radxa-ip
 
 先用 IP 验证 SSH 是否正常，不要把“mDNS 解析失败”直接判定成“SSH 服务没起来”。Windows 的 mDNS/Bonjour 支持、防火墙和组播都会影响名称解析；见 [NETWORKING.md](NETWORKING.md)。
 
-第一次连接会提示 host key；确认是新板后输入 yes。如果之前用同一 IP 连过别的板子，先删除旧的 known_hosts 行。
+首次连接和刷机后的指纹登记按 [SSH.md](SSH.md) 操作：通过可信控制台核对完整指纹后再确认。指纹冲突立即停止，不因刚刷机就删除 known_hosts 或跳过检查。
 
 当前镜像强制只允许密码登录，公钥认证已关闭；不要添加 authorized_keys。
 
@@ -246,7 +248,8 @@ gateway 的 `/v1/runtime` 需要 `Authorization: Bearer <FSQ_GATEWAY_TOKEN>`；�
 
     nslookup fsq-test.local
     Test-NetConnection <实际IP> -Port 22
-    ssh radxa@<实际IP>
+    # 先把已确认 DHCP 地址填入 radxa-ip 别名
+    ssh radxa-ip
 
 如果 IP SSH 正常，问题在 mDNS 客户端/防火墙/组播，不是 SSH 本身。Windows 可安装可信 Bonjour/mDNS 解析器，或改用 IP；不要用普通 DNS 查询失败断定板子没起来。
 

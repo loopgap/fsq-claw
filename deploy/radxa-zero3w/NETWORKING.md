@@ -111,13 +111,7 @@ avahi-utils 不在 B1 基础镜像中。仓库在 image/offline/ 保存了 Debia
 
 前提：Windows 移动热点已开启，SSID/PSK 为 radxa-test / 00000000；板子已连接。
 
-Windows 客户端配置见 [ssh/config.snippet](ssh/config.snippet)：
-
-    Host zero3
-        HostName fsq-test.local
-        User radxa
-        PreferredAuthentications password,keyboard-interactive,publickey
-        StrictHostKeyChecking accept-new
+Windows 客户端按 [密码连接与部署规范](SSH.md) 核对并登记设备指纹，再使用完整的 [ssh/config.snippet](ssh/config.snippet)。只允许密码与 keyboard-interactive，公钥认证关闭。
 
 检查：
 
@@ -129,7 +123,7 @@ Windows 客户端配置见 [ssh/config.snippet](ssh/config.snippet)：
 如果名称解析失败：
 
 1. 先在 Windows 热点页面/路由器里看板子的 DHCP 地址；
-2. 用 ssh radxa@实际IP 验证 SSH 是否正常；
+2. 把已确认的 DHCP 地址填入 `radxa-ip` 别名后运行 `ssh radxa-ip`，或使用 [固定参数直连](SSH.md)；
 3. 不要把“mDNS 解析失败”直接判定为“SSH 服务没起来”；
 4. 如果要继续用名称，安装/启用可信的 Bonjour/mDNS 解析器，或改用 IP；
 5. 确认 Windows 防火墙没有阻断 mDNS（UDP 5353）和 SSH（TCP 22）。
@@ -143,7 +137,7 @@ Windows 客户端配置见 [ssh/config.snippet](ssh/config.snippet)：
 1. Android 开启热点，SSID/PSK 写入 networks.json；
 2. 板子上电后由 NetworkManager 自动连接；
 3. 在支持 mDNS 的 SSH/网络浏览客户端中查找 _ssh._tcp 或 fsq-test.local；
-4. 若客户端只支持 IP，先从热点客户端列表找到 DHCP 地址，再 ssh radxa@实际IP。
+4. 若客户端只支持 IP，先从热点客户端列表找到 DHCP 地址；按 [密码连接规范](SSH.md) 禁用公钥并核对设备指纹，再连接该地址。不支持这些认证/指纹设置的客户端不能用于部署。
 
 ### Android 作为普通 Wi-Fi 客户端
 
@@ -180,10 +174,10 @@ SSH 登录后：
     systemctl is-active NetworkManager avahi-daemon avahi-conflict-check ssh
     journalctl -u NetworkManager -u avahi-daemon -b --no-pager | tail -100
 
-自动采集：
+先按 [密码连接规范](SSH.md) 配好 `zero3` 并取得本次 `/tmp` 传入脚本的授权。以下为 Bash 采集命令：
 
-    scp deploy/radxa-zero3w/tests/real-board-network.sh radxa@fsq-test.local:/tmp/
-    ssh radxa@fsq-test.local 'sh /tmp/real-board-network.sh' | tee evidence-network.txt
+    scp deploy/radxa-zero3w/tests/real-board-network.sh zero3:/tmp/
+    ssh zero3 'sh /tmp/real-board-network.sh' | tee .sisyphus/evidence/evidence-network.txt
 
 ## 8. 故障恢复
 
