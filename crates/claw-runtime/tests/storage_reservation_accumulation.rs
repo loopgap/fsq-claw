@@ -63,6 +63,8 @@ struct ScriptedProvider {
     calls: AtomicUsize,
     max_tokens_samples: std::sync::Mutex<Vec<Option<u32>>>,
     image_samples: std::sync::Mutex<Vec<ImageRequestSample>>,
+    timing_origin: Option<std::time::Instant>,
+    return_times: std::sync::Mutex<Vec<(String, u128, bool)>>,
 }
 
 #[async_trait]
@@ -144,6 +146,24 @@ impl Provider for ScriptedProvider {
             finish_reason: Some("stop".to_string()),
             usage: None,
         })
+    }
+
+    async fn chat_with_context(
+        &self,
+        request: &ChatRequest,
+        context: &claw_api::ProviderRequestContext,
+    ) -> Result<Response, ClawError> {
+        let result = self.chat(request).await;
+        if let Some(origin) = self.timing_origin {
+            // Record the original chat return, before any runtime completion persistence.
+            let mut returns = self.return_times.lock().unwrap();
+            returns.push((
+                context.trace_id.clone(),
+                origin.elapsed().as_micros(),
+                result.is_ok(),
+            ));
+        }
+        result
     }
 
     async fn stream_chat(
@@ -514,6 +534,50 @@ async fn open_facade(
     (services, facade)
 }
 
+#[tokio::test]
+async fn scripted_provider_records_original_chat_returns_by_trace() {
+    let origin = std::time::Instant::now();
+    let provider = ScriptedProvider {
+        gate: Some((
+            Arc::new(tokio::sync::Semaphore::new(0)),
+            Arc::new(tokio::sync::Semaphore::new(2)),
+        )),
+        timing_origin: Some(origin),
+        ..Default::default()
+    };
+    let request: ChatRequest = serde_json::from_value(json!({
+        "model": "fixture", "messages": [],
+    }))
+    .unwrap();
+    let mut context = claw_api::ProviderRequestContext {
+        call_id: "timing-call".into(),
+        trace_id: "first-trace".into(),
+        deadline: origin + SETTLE_DEADLINE,
+        deadline_utc: chrono::Utc::now(),
+        max_request_bytes: 1024,
+        max_response_bytes: 1024,
+    };
+    assert!(provider.return_times.lock().unwrap().is_empty());
+    for trace in ["first-trace", "second-trace"] {
+        context.trace_id = trace.into();
+        let response = provider
+            .chat_with_context(&request, &context)
+            .await
+            .unwrap();
+        assert_eq!(
+            response.content.as_deref(),
+            Some("storage-repro-acknowledged-answer")
+        );
+    }
+    let returns = provider.return_times.lock().unwrap();
+    assert_eq!(returns.len(), 2);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), returns.len());
+    assert_eq!(returns[0].0, "first-trace");
+    assert_eq!(returns[1].0, "second-trace");
+    assert!(returns.iter().all(|(_, _, ok)| *ok));
+    assert!(returns[0].1 <= returns[1].1 && returns[1].1 <= origin.elapsed().as_micros());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn eight_concurrent_requests_preserve_owners_and_retire_reservations_after_ack() {
     const COUNT: usize = CONCURRENT_REQUESTS;
@@ -525,7 +589,18 @@ async fn eight_concurrent_requests_preserve_owners_and_retire_reservations_after
             calls: AtomicUsize::new(0),
             max_tokens_samples: std::sync::Mutex::default(),
             image_samples: std::sync::Mutex::default(),
+            timing_origin: Some(std::time::Instant::now()),
+            return_times: std::sync::Mutex::default(),
         });
+        let timing_origin = provider.timing_origin.unwrap();
+        let observe_returns = |trace_id: &str| {
+            let returns = provider.return_times.lock().unwrap();
+            json!({
+                "observed_us": timing_origin.elapsed().as_micros(),
+                "returned_count": returns.len(),
+                "trace_returns": returns.iter().filter(|(trace, _, _)| trace == trace_id).collect::<Vec<_>>(),
+            })
+        };
         let (root, services, facade) =
             facade_fixture(context_window, max_tokens, provider.clone()).await;
         assert_eq!(facade.resource_snapshot().available_active, COUNT);
@@ -576,8 +651,10 @@ async fn eight_concurrent_requests_preserve_owners_and_retire_reservations_after
         );
         // Release every real worker before assertions, including when admission failed.
         release.add_permits(COUNT);
-        let pending = futures::future::join_all(accepted.iter().map(|run| {
-            wait_for_state(
+        let pending_timing = std::sync::Mutex::new(Vec::new());
+        let pending = futures::future::join_all(accepted.iter().map(async |run| {
+            let wait_started_us = timing_origin.elapsed().as_micros();
+            let snapshot = wait_for_state(
                 &facade,
                 &run.run_id,
                 &[
@@ -586,12 +663,22 @@ async fn eight_concurrent_requests_preserve_owners_and_retire_reservations_after
                     RunLifecycleState::Cancelled,
                 ],
             )
+            .await;
+            let returns = observe_returns(&run.trace_id);
+            pending_timing.lock().unwrap().push(json!({
+                "run_id": run.run_id, "trace_id": run.trace_id,
+                "request_id": run.request_id, "wait_started_us": wait_started_us,
+                "deadline_us": wait_started_us + SETTLE_DEADLINE.as_micros(),
+                "timed_out": snapshot.is_none(), "provider": returns,
+            }));
+            snapshot
         }))
         .await;
+        let pending_timing = pending_timing.into_inner().unwrap();
         let pending_ledger = read_ledger(services.data_root());
         println!(
             "storage_concurrent_stage={}",
-            json!({"stage":"pending_ack", "context_window":context_window, "max_tokens":max_tokens, "snapshots":pending, "ledger":pending_ledger})
+            json!({"stage":"pending_ack", "context_window":context_window, "max_tokens":max_tokens, "snapshots":pending, "ledger":pending_ledger, "timing":pending_timing})
         );
         let mut acknowledgments =
             futures::future::join_all(accepted.iter().map(|run| facade.acknowledge(&run.run_id)))
@@ -607,6 +694,7 @@ async fn eight_concurrent_requests_preserve_owners_and_retire_reservations_after
             .collect::<Vec<_>>();
         let concurrent_ack_ledger = read_ledger(services.data_root());
         let mut retry_protection = Vec::new();
+        let mut retry_timing = Vec::new();
         // Only a refused single-slot ACK is retried; the original task is never dispatched again.
         for (index, (run, result)) in accepted.iter().zip(&mut acknowledgments).enumerate() {
             if matches!(&*result,
@@ -614,6 +702,10 @@ async fn eight_concurrent_requests_preserve_owners_and_retire_reservations_after
                     if scope == "runtime_tasks")
             {
                 retry_protection.push((index, facade.get_run_snapshot(&run.run_id).await));
+                retry_timing.push(json!({
+                    "index": index, "run_id": run.run_id, "trace_id": run.trace_id,
+                    "request_id": run.request_id, "provider": observe_returns(&run.trace_id),
+                }));
                 *result = facade.acknowledge(&run.run_id).await;
             }
         }
@@ -631,7 +723,7 @@ async fn eight_concurrent_requests_preserve_owners_and_retire_reservations_after
         let post_shutdown_ledger = read_ledger(services.data_root());
         println!(
             "storage_concurrent_stage={}",
-            json!({"stage":"settled", "context_window":context_window, "max_tokens":max_tokens, "ledger":settled_ledger, "concurrent_ack_results":concurrent_ack_results, "concurrent_ack_ledger":concurrent_ack_ledger, "explicit_ack_retries":retry_protection.len(), "ack_results":acknowledgments.iter().map(|result|result.as_ref().map_err(|error|error.to_string())).collect::<Vec<_>>(), "post_shutdown_ledger":post_shutdown_ledger, "shutdown_result":shutdown.as_ref().map_err(|error|error.to_string()), "provider_calls":provider.calls.load(Ordering::SeqCst), "request_max_tokens":*provider.max_tokens_samples.lock().unwrap(), "active":facade.resource_snapshot().active})
+            json!({"stage":"settled", "context_window":context_window, "max_tokens":max_tokens, "ledger":settled_ledger, "concurrent_ack_results":concurrent_ack_results, "concurrent_ack_ledger":concurrent_ack_ledger, "explicit_ack_retries":retry_protection.len(), "retry_timing":retry_timing, "ack_results":acknowledgments.iter().map(|result|result.as_ref().map_err(|error|error.to_string())).collect::<Vec<_>>(), "post_shutdown_ledger":post_shutdown_ledger, "shutdown_result":shutdown.as_ref().map_err(|error|error.to_string()), "provider_calls":provider.calls.load(Ordering::SeqCst), "request_max_tokens":*provider.max_tokens_samples.lock().unwrap(), "active":facade.resource_snapshot().active})
         );
         if pending.iter().any(Option::is_none)
             || acknowledgments.iter().any(Result::is_err)
@@ -656,6 +748,7 @@ async fn eight_concurrent_requests_preserve_owners_and_retire_reservations_after
                     let failure = json!({
                         "root":preserved_root, "context_window":context_window, "max_tokens":max_tokens,
                         "runs":accepted, "pending":pending, "pending_ledger":pending_ledger,
+                        "pending_timing":pending_timing, "retry_timing":retry_timing,
                         "retry_protection":retry_protection.iter().map(|(index, result)| (index, result.as_ref().map_err(|error| error.to_string()))).collect::<Vec<_>>(),
                         "concurrent_ack_results":concurrent_ack_results, "concurrent_ack_ledger":concurrent_ack_ledger,
                         "ack_results":acknowledgments.iter().map(|result|result.as_ref().map_err(|error|error.to_string())).collect::<Vec<_>>(),
