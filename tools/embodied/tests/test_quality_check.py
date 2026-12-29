@@ -24,6 +24,13 @@ SPEC.loader.exec_module(quality_check)
 
 
 class QualityCheckTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # A standalone test run can precede the coordinator's directory setup.
+        for parent in (ROOT / ".tmp/quality", ROOT / ".sisyphus/evidence"):
+            quality_check.assert_no_reparse_chain(parent)
+            parent.mkdir(parents=True, exist_ok=True)
+
     def test_source_snapshot_preserves_mainline_shape_and_detects_same_status_content_drift(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
