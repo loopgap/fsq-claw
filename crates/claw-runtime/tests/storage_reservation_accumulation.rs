@@ -342,8 +342,16 @@ async fn wait_for_state(
     run_id: &str,
     targets: &[RunLifecycleState],
 ) -> Option<RunSnapshot> {
-    tokio::time::timeout(SETTLE_DEADLINE, async {
+    let started = std::time::Instant::now();
+    let mut polls = 0usize;
+    let mut phase = "read";
+    let mut phase_started = started.elapsed();
+    let mut last_snapshot = None;
+    let result = tokio::time::timeout(SETTLE_DEADLINE, async {
         loop {
+            phase = "read";
+            phase_started = started.elapsed();
+            polls += 1;
             let snapshot = facade
                 .get_run_snapshot(run_id)
                 .await
@@ -351,11 +359,26 @@ async fn wait_for_state(
             if targets.contains(&snapshot.state) {
                 return snapshot;
             }
+            last_snapshot = Some((snapshot.state, snapshot.sequence, snapshot.updated_at));
+            phase = "sleep";
+            phase_started = started.elapsed();
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .ok()
+    .ok();
+    if result.is_none() {
+        eprintln!(
+            "storage_wait_timeout={}",
+            json!({
+                "run_id": run_id, "targets": targets, "polls": polls,
+                "elapsed_ms": started.elapsed().as_millis(), "phase": phase,
+                "phase_started_ms": phase_started.as_millis(),
+                "last_snapshot": last_snapshot,
+            })
+        );
+    }
+    result
 }
 
 /// Gather one post-acknowledgment sample: the durable ledger state, the
@@ -610,7 +633,8 @@ async fn eight_concurrent_requests_preserve_owners_and_retire_reservations_after
             "storage_concurrent_stage={}",
             json!({"stage":"settled", "context_window":context_window, "max_tokens":max_tokens, "ledger":settled_ledger, "concurrent_ack_results":concurrent_ack_results, "concurrent_ack_ledger":concurrent_ack_ledger, "explicit_ack_retries":retry_protection.len(), "ack_results":acknowledgments.iter().map(|result|result.as_ref().map_err(|error|error.to_string())).collect::<Vec<_>>(), "post_shutdown_ledger":post_shutdown_ledger, "shutdown_result":shutdown.as_ref().map_err(|error|error.to_string()), "provider_calls":provider.calls.load(Ordering::SeqCst), "request_max_tokens":*provider.max_tokens_samples.lock().unwrap(), "active":facade.resource_snapshot().active})
         );
-        if acknowledgments.iter().any(Result::is_err)
+        if pending.iter().any(Option::is_none)
+            || acknowledgments.iter().any(Result::is_err)
             || !request_tails(&settled_ledger).is_empty()
             || shutdown.is_err()
             || !storage
@@ -631,7 +655,8 @@ async fn eight_concurrent_requests_preserve_owners_and_retire_reservations_after
                     let preserved_root = root.keep();
                     let failure = json!({
                         "root":preserved_root, "context_window":context_window, "max_tokens":max_tokens,
-                        "runs":accepted, "pending":pending,
+                        "runs":accepted, "pending":pending, "pending_ledger":pending_ledger,
+                        "retry_protection":retry_protection.iter().map(|(index, result)| (index, result.as_ref().map_err(|error| error.to_string()))).collect::<Vec<_>>(),
                         "concurrent_ack_results":concurrent_ack_results, "concurrent_ack_ledger":concurrent_ack_ledger,
                         "ack_results":acknowledgments.iter().map(|result|result.as_ref().map_err(|error|error.to_string())).collect::<Vec<_>>(),
                         "ledger":settled_ledger, "post_shutdown_ledger":post_shutdown_ledger,

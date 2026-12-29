@@ -227,6 +227,14 @@ jobs:
           python -B scripts/quality-ci.py test --format Unittest -- python -B -m unittest discover -s tools/embodied/tests
           && python -B scripts/quality-ci.py test --format Unittest -- python -B deploy/radxa-zero3w/tests/test_password_ssh.py PasswordSshTests.test_config
 
+      - name: Upload Windows concurrent storage failure receipt
+        if: always() && matrix.os == 'windows-latest' && matrix.profile == 'pc-agent'
+        uses: actions/upload-artifact@v4
+        with:
+          name: storage-concurrent-windows-pc-agent
+          path: .tmp/storage-fix/concurrent-first-failure-windows.json
+          if-no-files-found: ignore
+
   recovery-contracts:
     name: Recovery Contracts
     runs-on: ubuntu-latest
