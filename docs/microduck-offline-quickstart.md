@@ -4,7 +4,7 @@
 
 ## 准备与启动
 
-先准备同架构的 `bin/claw`、`bin/claw-gateway` 及其所需动态库，并按 [Microduck 构建说明](../integrations/microduck/README.md) 准备 `robotd`。在包含 `bin/` 的目录运行，替换 `ROBOTD` 为该程序的绝对路径。这里的 socket 目录是临时的，运行记录和已有配置仍按 fsq-claw 的配置路径保存。
+先按[研究档构建说明](../integrations/microduck/README.md#构建研究档)使用 `--microduck` 构建宿主、网关和私有库，准备同架构的 `robotd`。在输出目录 `microduck/<target>/` 中运行下列命令，将 `ROBOTD` 替换为程序的绝对路径。这里的 socket 目录是临时的，运行记录和已有配置仍按 fsq-claw 的配置路径保存。
 
 ```bash
 ROBOTD=/absolute/path/to/robotd
@@ -107,3 +107,7 @@ PY
 - HTTP 401 核对 token；403 核对操作者身份；502 核对宿主进程、socket 和两个进程的账户。
 - 示例结束后，确认进程仍运行时执行 `kill "$gateway_pid" "$claw_pid" "$robotd_pid"`；不要把临时 socket 目录当作运行记录的备份。
 - 更多参数见 `./bin/claw serve --help`、`./bin/claw-gateway --help` 和 [网关说明](../services/gateway-rust/README.md)。
+
+## 继续做观测实验
+
+上面的健康巡检只需要 `robotd --socket`。采集时序轨迹时，按[只读观测实验](../integrations/microduck/README.md#只读观测实验)另起带 `--agent-socket` 的 FakeIo 实例，使用研究档中的 `bin/microduck_observe`。预热后采集 20 帧，间隔 100 ms，再[登记轨迹并核对空闲目标](../tools/embodied/README.md#按目标复验一次实验)。

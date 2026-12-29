@@ -1,0 +1,12 @@
+{
+  "schema": "claw.goal.v1",
+  "scenario": "idle",
+  "source": "microduck.fake_io",
+  "period_ms": 100,
+  "slots": 20,
+  "signal": "loop_hz",
+  "at_least": 45,
+  "events": [
+    {"event": "met", "earliest_slot": 1, "latest_slot": 1}
+  ]
+}

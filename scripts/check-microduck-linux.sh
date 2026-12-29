@@ -3,6 +3,29 @@ set -eu
 export LC_ALL=C
 
 cd "$(dirname "$0")/.."
+usage() {
+    echo 'Usage: check-microduck-linux.sh [--microduck] [--profile release|embedded-release] [x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu]' >&2
+    exit 2
+}
+
+feature=linux-embedded
+if [ "${1:-}" = --microduck ]; then
+    feature=microduck
+    shift
+fi
+profile=embedded-release
+if [ "${1:-}" = --profile ]; then
+    case "${2:-}" in
+        release|embedded-release) profile=$2; shift 2 ;;
+        *) usage ;;
+    esac
+fi
+case "$#:$*" in
+    0:) targets='x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu' ;;
+    1:x86_64-unknown-linux-gnu|1:aarch64-unknown-linux-gnu) targets=$1 ;;
+    *) usage ;;
+esac
+
 output=${MICRODUCK_BUILD_DIR:-"$PWD/.tmp/microduck-linux-build"}
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
@@ -12,15 +35,29 @@ case "$CARGO_TARGET_DIR" in /*) ;; *) CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR" 
 export CARGO_TARGET_DIR
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 
-case "$#:$*" in
-    0:) targets='x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu' ;;
-    1:x86_64-unknown-linux-gnu|1:aarch64-unknown-linux-gnu) targets=$1 ;;
-    *) echo 'Usage: check-microduck-linux.sh [x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu]' >&2; exit 2 ;;
-esac
-
-mkdir -p "$CARGO_TARGET_DIR"
+# Keep build inputs shared and each profile's packages and reports separate.
+if [ "$feature" = microduck ]; then
+    output="$output/microduck"
+fi
+if [ "$profile" = release ]; then
+    output="$output/release"
+fi
+mkdir -p "$CARGO_TARGET_DIR" "$output"
 exec 9> "$CARGO_TARGET_DIR/.microduck-build.lock"
 flock -n 9 || { echo 'Microduck build cache is already in use' >&2; exit 2; }
+# Independent Cargo caches can publish into the same package directory.
+exec 8< "$output"
+flock -n 8 || { echo 'Microduck package output is already in use' >&2; exit 2; }
+
+# A failed rebuild must not leave the previous package certified.
+for target in $targets; do
+    rm -f -- "$output/$target/artifact-manifest.json"
+done
+clean_head() {
+    [ -e .git ] && changes=$(git --no-optional-locks status --porcelain --untracked-files=normal) &&
+        [ -z "$changes" ] && git rev-parse --verify HEAD
+}
+build_head=$(clean_head || :)
 
 arm_qemu=${MICRODUCK_AARCH64_QEMU:-qemu-aarch64}
 arm_qemu_prefix=/usr/aarch64-linux-gnu
@@ -164,12 +201,14 @@ for target in $targets; do
         aarch64-unknown-linux-gnu) compiler=$arm_compiler; machine=AArch64 ;;
     esac
     package="$output/$target"
+    binaries="$CARGO_TARGET_DIR/$target/$profile"
+    printf 'Building %s (%s, %s) in %s\n' "$feature" "$profile" "$target" "$package"
     sqlite_lib="$sqlite_cache/$target"
     mkdir -p "$package/bin" "$package/lib/claw" "$sqlite_lib"
     cargo tree --locked -p claw --target "$target" --no-default-features \
-        --features linux-embedded > "$output/tree-$target.txt"
+        --features "$feature" > "$output/tree-$target.txt"
     cargo tree --locked -p claw --target "$target" --no-default-features \
-        --features linux-embedded -e features -i "libsqlite3-sys@$sqlite_sys" > "$output/sqlite-features-$target.txt"
+        --features "$feature" -e features -i "libsqlite3-sys@$sqlite_sys" > "$output/sqlite-features-$target.txt"
     grep -F 'libsqlite3-sys feature "unlock_notify"' "$output/sqlite-features-$target.txt"
     if grep -Eq 'libsqlite3-sys feature "(preupdate_hook|session|sqlcipher|bundled-sqlcipher|with-asan|loadable_extension)"' "$output/sqlite-features-$target.txt"; then
         echo 'Review SQLite compilation flags for the enabled features' >&2; exit 1
@@ -225,13 +264,21 @@ for target in $targets; do
                 fi
             fi
         fi
-        cargo rustc --locked -p claw --bin claw --target "$target" --profile embedded-release \
-            --no-default-features --features linux-embedded -- -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/claw'
-        cargo rustc --locked -p claw-gateway --bin claw-gateway --target "$target" --profile embedded-release \
+        cargo rustc --locked -p claw --bin claw --target "$target" --profile "$profile" \
+            --no-default-features --features "$feature" -- -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/claw'
+        cargo rustc --locked -p claw-gateway --bin claw-gateway --target "$target" --profile "$profile" \
             -- -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/claw'
+        if [ "$feature" = microduck ]; then
+            cargo build --locked -p claw-device-bridge --example microduck_observe \
+                --target "$target" --profile "$profile"
+        fi
     )
-    install -m 755 "$CARGO_TARGET_DIR/$target/embedded-release/claw" "$package/bin/claw"
-    install -m 755 "$CARGO_TARGET_DIR/$target/embedded-release/claw-gateway" "$package/bin/claw-gateway"
+    install -m 755 "$binaries/claw" "$package/bin/claw"
+    install -m 755 "$binaries/claw-gateway" "$package/bin/claw-gateway"
+    if [ "$feature" = microduck ]; then
+        install -m 755 "$binaries/examples/microduck_observe" "$package/bin/microduck_observe"
+        check_elf "$package/bin/microduck_observe" "$machine"
+    fi
     check_elf "$package/bin/claw" "$machine"
     check_elf "$package/bin/claw-gateway" "$machine"
     check_elf "$package/lib/claw/libsqlite3.so.0" "$machine"
@@ -270,4 +317,47 @@ for target in $targets; do
         grep -F -- "$variable" "$output/gateway-help-$target.txt" >/dev/null
     done
     grep -F 'claw-gateway ' "$output/gateway-version-$target.txt"
+
+    if [ -z "$build_head" ] || [ "$build_head" != "$(clean_head || :)" ]; then
+        echo "Skipping $target manifest: need a clean, stable Git checkout" >&2
+        continue
+    fi
+    # Match the host manifest consumed by tools/embodied/trials.py. CI supplies its own run provenance.
+    python3 -B - "$package" "$feature" "$profile" "$build_head" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+package = Path(sys.argv[1])
+feature, profile, commit = sys.argv[2:]
+target = package.name
+host = package / 'bin/claw'
+runtime = ['bin/claw-gateway', 'lib/claw/libsqlite3.so.0']
+reports = ('tree', 'sqlite-features', 'sqlite-symbols', 'loader', 'serve-help', 'gateway-help', 'gateway-version')
+manifest = dict(schemaVersion=1, variant=feature, platform='linux', target=target,
+                profile=profile, profileDir=profile, features='--no-default-features --features ' + feature,
+                rustToolchain=os.environ['RUSTUP_TOOLCHAIN'], commit=commit, headSha=commit,
+                provenance={'headSha': commit}, lockfiles={'Cargo.lock': digest(Path('Cargo.lock'))},
+                configTemplateSha256=digest(Path('config.example.toml')),
+                artifactFile=host.name, artifactSha256=digest(host), sizeBytes=host.stat().st_size)
+if feature == 'microduck':
+    runtime.append('bin/microduck_observe')
+    tree = subprocess.check_output(['git', 'rev-parse', '--verify', commit + ':crates/claw-microduck'], text=True)
+    manifest.update(edition='embodied', adapter={'crate': 'claw-microduck', 'sourceTree': tree.strip()})
+manifest['runtimeFiles'] = {name: digest(package / name) for name in runtime}
+manifest['evidence'] = {name: digest(package.parent / name) for name in
+                        (f'{prefix}-{target}.txt' for prefix in reports)}
+with tempfile.NamedTemporaryFile(mode='w', dir=package, delete=False) as output:
+    json.dump(manifest, output, indent=2)
+    output.write('\n')
+os.replace(output.name, package / 'artifact-manifest.json')
+PY
 done

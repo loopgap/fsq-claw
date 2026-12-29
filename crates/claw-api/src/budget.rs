@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use futures::channel::oneshot;
 use futures::future::{FutureExt, Shared};
 use futures::task::AtomicWaker;
 use serde::{Deserialize, Serialize};
@@ -456,11 +457,14 @@ struct BudgetState {
     agent_context_budget: Mutex<Option<ContextBudgetSnapshot>>,
 }
 
+type CancellationSignal = (oneshot::Sender<()>, Shared<oneshot::Receiver<()>>);
+
 #[derive(Debug, Default)]
 struct WorkOwners {
     lifetime: Option<Weak<dyn Send + Sync>>,
     work: Vec<Weak<WorkState>>,
     settlement: Option<Shared<WorkSettlement>>,
+    cancellation: Option<CancellationSignal>,
 }
 
 #[derive(Debug)]
@@ -915,6 +919,32 @@ impl TaskBudget {
             }
             true
         });
+        let cancellation = owners.cancellation.take();
+        drop(owners);
+        if let Some((sender, _)) = cancellation {
+            let _ = sender.send(());
+        }
+    }
+
+    /// Wait for explicit cancellation across all clones. Deadlines are phase-specific.
+    pub async fn wait_cancelled(&self) {
+        let cancelled = {
+            let mut owners = self
+                .state
+                .work_owners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Check under the registration lock so cancellation cannot miss a new waiter.
+            if self.is_cancelled() {
+                return;
+            }
+            let (_, receiver) = owners.cancellation.get_or_insert_with(|| {
+                let (sender, receiver) = oneshot::channel();
+                (sender, receiver.shared())
+            });
+            receiver.clone()
+        };
+        let _ = cancelled.await;
     }
 
     /// Return whether ordinary work has been cancelled.
@@ -1325,6 +1355,40 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::AcqRel);
         }
+    }
+
+    #[test]
+    fn cancellation_wakes_all_clones_and_is_visible_to_late_waiters() {
+        let budget = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let other = budget.clone();
+        let signals = [
+            Arc::new(SettlementWake::default()),
+            Arc::new(SettlementWake::default()),
+        ];
+        let wakers = signals.clone().map(Waker::from);
+        let mut waiters = [
+            Box::pin(budget.wait_cancelled()),
+            Box::pin(other.wait_cancelled()),
+        ];
+        for (waiter, waker) in waiters.iter_mut().zip(&wakers) {
+            assert!(
+                waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(waker))
+                    .is_pending()
+            );
+        }
+        assert!(other.wait_cancelled().now_or_never().is_none());
+        other.cancel();
+        assert!(
+            signals
+                .iter()
+                .all(|signal| signal.0.load(Ordering::Acquire) > 0)
+        );
+        for waiter in waiters {
+            assert_eq!(waiter.now_or_never(), Some(()));
+        }
+        assert_eq!(budget.wait_cancelled().now_or_never(), Some(()));
     }
 
     #[test]

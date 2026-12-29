@@ -14,5 +14,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 dirs = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["time"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }

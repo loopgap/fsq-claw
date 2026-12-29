@@ -157,12 +157,48 @@ def prepare_workspace(root, workspace, inputs):
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / relative, destination)
         if relative.endswith("Cargo.toml"):
+            with destination.open("rb") as stream:
+                manifest = tomllib.load(stream)
+            sources = []
             for source in ("lib.rs", "main.rs"):
                 original = (root / relative).parent / "src" / source
                 if original.is_file():
-                    placeholder = destination.parent / "src" / source
-                    placeholder.parent.mkdir(parents=True, exist_ok=True)
-                    placeholder.write_text("// Temporary metadata-only source placeholder.\n", encoding="utf-8")
+                    sources.append("src/" + source)
+            if "lib" in manifest:
+                sources.append(manifest["lib"].get("path", "src/lib.rs"))
+            for kind, directory in (("bin", "src/bin"), ("bench", "benches"),
+                                    ("test", "tests"), ("example", "examples")):
+                for target in manifest.get(kind, []):
+                    sources.append(target.get("path", f"{directory}/{target['name']}.rs"))
+            for source in sources:
+                placeholder = plain_path(destination.parent / source)
+                require(placeholder.is_relative_to(workspace),
+                        f"Cargo target is outside temporary workspace: {source}")
+                placeholder.parent.mkdir(parents=True, exist_ok=True)
+                placeholder.write_text("// Temporary metadata-only source placeholder.\n", encoding="utf-8")
+
+
+def prepare_license_workspace(workspace, metadata):
+    """Apply about.toml's first-party exclusion only to temporary workspace members."""
+    packages = {package["id"]: package for package in metadata["packages"]}
+    members = []
+    for member in metadata["workspace_members"]:
+        path = plain_path(packages[member]["manifest_path"])
+        require(path.is_relative_to(workspace), f"license workspace member is outside temporary workspace: {path}")
+        source = path.read_text(encoding="utf-8")
+        manifest = tomllib.loads(source)
+        if manifest["package"].get("publish") is not False:
+            # shortcut: current members omit publish; review explicit publication policy before overriding it.
+            require("publish" not in manifest["package"], f"license workspace member declares an explicit publish policy: {path}")
+            changed, count = re.subn(r"(?m)^(\[package\][ \t]*(?:#[^\n]*)?\n)",
+                                     r"\1publish = false\n", source, count=1)
+            manifest["package"]["publish"] = False
+            require(count == 1 and tomllib.loads(changed) == manifest,
+                    f"unable to mark temporary license workspace member private: {path}")
+            path.write_text(changed, encoding="utf-8")
+        members.append(path.relative_to(workspace).as_posix())
+    require(members, "license metadata contains no workspace members")
+    return members
 
 
 def generate(root, staging_dir, epoch=None, *, runner=subprocess.run, resolver=shutil.which):
@@ -196,8 +232,16 @@ def generate(root, staging_dir, epoch=None, *, runner=subprocess.run, resolver=s
             workspace = Path(temporary)
             prepare_workspace(root, workspace, inputs)
             manifest = workspace / "Cargo.toml"
-            checked([cargo, "cyclonedx", "--locked", "--manifest-path", manifest, "--format", "json",
+            lock = workspace / "Cargo.lock"
+            lock_hash = initial_inputs["Cargo.lock"]["sha256"]
+            require(sha(lock) == lock_hash, "workspace Cargo.lock drift before metadata preflight")
+            # cargo-cyclonedx 0.5.9 has no --locked; enforce the lock before and after it.
+            metadata = json.loads(checked([cargo, "metadata", "--locked", "--all-features", "--format-version", "1",
+                                           "--manifest-path", manifest], workspace, env, runner))
+            require(sha(lock) == lock_hash, "workspace Cargo.lock drift during metadata preflight")
+            checked([cargo, "cyclonedx", "--manifest-path", manifest, "--format", "json",
                      "--all", "--all-features", "--spec-version", "1.5"], workspace, env, runner)
+            require(sha(lock) == lock_hash, "workspace Cargo.lock drift during CycloneDX generation")
             candidates = sorted(workspace.rglob("claw.cdx.json"))
             require(len(candidates) == 1, f"Rust CycloneDX generation must produce exactly one claw.cdx.json, found {len(candidates)}")
             created.append(outputs["rust.cdx.json"])
@@ -205,12 +249,14 @@ def generate(root, staging_dir, epoch=None, *, runner=subprocess.run, resolver=s
                 stream.write(plain_path(candidates[0]).read_bytes())
             template = workspace / "about.hbs"
             template.write_text(ABOUT_TEMPLATE, encoding="utf-8")
+            private_members = prepare_license_workspace(workspace, metadata)
             about = [cargo, "about", "generate", "--workspace", "--all-features", "--frozen", "--fail",
                      "--manifest-path", manifest, "--config", workspace / "about.toml"]
             for name, extra in (("THIRD_PARTY_LICENSES.html", [template]),
                                 ("license-manifest.json", ["--format", "json"])):
                 created.append(outputs[name])
                 checked([*about, "--output-file", outputs[name], *extra], workspace, env, runner)
+                require(sha(lock) == lock_hash, "workspace Cargo.lock drift during license generation")
             for name in OUTPUT_NAMES:
                 if name == "sbom-index.json":
                     continue
@@ -230,6 +276,7 @@ def generate(root, staging_dir, epoch=None, *, runner=subprocess.run, resolver=s
                      "sourceDateEpoch": epoch, "initialRepository": initial_repository,
                      "finalRepository": final_repository, "repositoryStable": True,
                      "inputs": {"initial": initial_inputs, "final": final_inputs, "stable": True},
+                     "licenseWorkspace": {"privateMembers": private_members, "publish": False},
                      "tools": {**TOOL_VERSIONS,
                                "binarySha256": initial_tools, "binarySha256Final": final_tools, "binarySha256Stable": True},
                      "toolBinaries": {**initial_tools, "initial": initial_tools, "final": final_tools, "stable": True},

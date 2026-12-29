@@ -59,7 +59,7 @@ CLI、TUI、桌面与 headless host 的 Agent 对话都从 `RuntimeFacade` 进�
 
 Linux `claw serve` 也使用 `RuntimeFacade`。一个宿主绑定一个操作者身份和持久线程，socket 目录仅限其所有者访问。可选 Rust 网关核对 HTTP 凭据后转发身份，宿主核对同 UID 的 Unix 对端和运行所属线程。确认时还核对当前等待动作的快照指纹及事件序号，然后恢复原 `run_id`。每次订阅先发送快照，遇到序号缺口时重新读取快照。
 
-Microduck 巡检通过受信宿主指定 `robotd` socket 来启用。`RuntimeServices` 注册只读 `microduck_health`，并把规范化的 socket 路径加入新快照的指纹。健康与运动工具实现位于扩展 crate `claw-microduck`（单向依赖 `claw-api`/`claw-device-bridge`，不反向依赖 runtime/tools；测试夹具经 dev-dependency 引用 `claw-tools`）；宿主经 `ExtensionHost` 契约装配、注册工具并绑定原始 scope 解析器。单独的巡检装配只授予 `device-read`；Linux 宿主同时指定独立 agent socket 并显式启用运动时，使用 `start_with_microduck_motion` 注册受限运动工具及其 capability。宿主把健康与运动工具绑定到同一物理资源，daemon session 和动作反馈另行核对；该端点绑定不证明真机设备身份或校准。工具仍由同一 `ExecutionKernel` 校验并审计。[开发说明](DEV.md#linux-无界面宿主) · [Microduck 仿真补丁](../integrations/microduck/README.md)
+启用 `microduck` feature 的受信宿主通过指定 `robotd` socket 启用巡检。`RuntimeServices` 注册只读 `microduck_health`，并把规范化的 socket 路径加入新快照的指纹。健康与运动工具实现位于扩展 crate `claw-microduck`（单向依赖 `claw-api`/`claw-device-bridge`，不反向依赖 runtime/tools；测试夹具经 dev-dependency 引用 `claw-tools`）；宿主经 `ExtensionHost` 契约装配、注册工具并绑定原始 scope 解析器。单独的巡检装配只授予 `device-read`；Linux 宿主同时指定独立 agent socket 并显式启用运动时，使用 `RuntimeServices::start_with_extension` 注册受限运动工具及其 capability。宿主把健康与运动工具绑定到同一物理资源，daemon session 和动作反馈另行核对；该端点绑定不证明真机设备身份或校准。工具仍由同一 `ExecutionKernel` 校验并审计。[开发说明](DEV.md#linux-无界面宿主) · [Microduck 仿真补丁](../integrations/microduck/README.md)
 
 已绑定 Microduck 的快照通过 `GET /v1/runtime` 提供 `microduck` 描述。描述列出健康工具的 RPC、权限名称、超时、帧限制和参数要求，并区分固定源码、FakeIo 和实机证据。API 47 是固定上游的参考版本。设备停止仍由 `robotd` 负责，`robot.stop` 的语义限于清除速度意图；停止 ACK 不证明安全状态已经确认。运动默认关闭，显式装配的动作证据目前仅在 `--fake` 中验证，实机运动限制与物理目标达到仍未验收。描述与已注册工具共享约束，旧版只读快照的指纹算法继续适用。[HTTP 契约](specs/claw-http-v1.openapi.json)
 
@@ -355,12 +355,29 @@ Fetch 仅接受 HTTP/HTTPS，过滤非公网地址和 metadata/localhost 名称�
 
 ## 8. Profile 与 feature 边界
 
+| 维度 | 职责与当前落点 |
+|---|---|
+| Core | RuntimeFacade 与 ExecutionKernel 管理请求身份、授权、资源准入、结果和恢复。对外契约以协议与持久记录为准。 |
+| Edition | Desktop 与 Embodied 选择默认组件和运行策略。独立采样器与外部执行器可直接运行。 |
+| Robot / BSP | `claw-microduck` 和 `claw-device-bridge` 适配机器人。Radxa Zero 3W 的镜像、网络、systemd 和服务组合由 [板级目录](../deploy/radxa-zero3w/README.md) 管理。 |
+| Build profile | 独立选择 AArch64 或 x86_64、Cargo feature 与体积档 `embedded-release` 或性能档 `release`。 |
+| Artifact | 一次交付绑定源码、构建选项、实际运行文件和验收记录。上板时另核对镜像、配置与适配器版本。 |
+
+原生执行器在控制周期内处理观测、时效、失权与写入。通过 FSQ 发起的动作在任务边界执行权限检查、持久化和对账。控制环无需逐帧调用 Agent、GraphRunner 或 SQLite。当前显式工具路径仍经过 Agent 绑定与 checkpoint，可用固定的 FakeIo 对照实验测量其成本。独立观测、仿真、QEMU 和实板分别记录运行条件。
+
+Linux 宿主和 Gateway 通过 `rustix` 读取 `CLOCK_BOOTTIME`，配合内核 boot ID 核对同次启动的预算。时间戳向下量化到原有的 10 ms 精度，跨启动时沿用既有恢复规则。
+
+`RuntimeFacade`、`ExecutionKernel` 和 `GraphRunner` 共用 `wait_for_permit` 处理排队。普通任务取消或到期时归还等待槽和已取得的部分许可。恢复操作使用独立截止时间。图执行器先检查能否回放已有结果，再等待新执行的许可。
+
+`RuntimeFacade` 在预留执行槽前取得准入读锁，并将读锁随预留交给 worker。启动阶段若写锁被占用，等待读锁的请求可由预算取消或普通工作截止唤醒。已有执行槽时直接交接，只有排队者持有等待许可并监听生命周期。关闭先通过 Tokio `watch` 发布 Quiescing 唤醒排队者，再申请写锁。普通槽和停止槽共用关闭期限，后台工作结束后才归还所持许可。[关闭模型与假设](../formal/README.md)
+
 | Profile | 编入 | 明确不编入 | 运行时默认 |
 |---|---|---|---|
 | `pc-agent` | cloud provider、fetch、shell、TUI、sandbox、keyring、mimalloc | GUI 由独立 claw-gui（GPUI）crate 构建 | `PcAgent`；file read/write、shell、network capability |
 | `win-dev` | shell、keyring、mimalloc | cloud、fetch、TUI、sandbox、device bridge | 轻量本地开发，不代表生产完整面 |
 | `linux-runtime` | cloud、fetch、shell、sandbox、keyring、device bridge、mimalloc | TUI | `PcAgent` 行为，Linux 宿主 |
 | `linux-embedded` | embedded config、device bridge | shell、cloud、TUI、network、sandbox、keyring、mimalloc | `EmbeddedAgent`；file-read，硬件连接后增加 device read/write |
+| `microduck` | `linux-embedded`、`claw-microduck`、`claw-runtime/robot` | 与 `linux-embedded` 相同 | `EmbeddedAgent`；配置设备 socket 后可巡检，运动另需 Agent socket 和显式授权 |
 | `minimal` | embedded config | platform、device bridge、shell、cloud、TUI、network、sandbox、keyring、mimalloc | `EmbeddedAgent`；SQLite memory/checkpoint 与 file/search 基线 |
 
 桌面 GUI 语言偏好持久化在配置层 `gui.locale`（`"en"` 或 `"zh-CN"`，默认 `"en"`），经 `RuntimeSnapshot.config` 只读投影给 GUI，不建第二事实源。locale 变更只影响后续 lease/投影，不重写活跃 run；保存失败保留先前配置。
@@ -370,7 +387,7 @@ Fetch 仅接受 HTTP/HTTPS，过滤非公网地址和 metadata/localhost 名称�
 几个容易混淆的边界：
 
 - `linux-embedded` 仍使用 SQLite memory/checkpoint；它不是无文件系统、无 C 依赖的 bare-metal 构建。
-- Cargo 的 `embedded-release` 是纯构建 profile，不是 feature；构建时必须显式搭配 `linux-embedded` 或 `minimal`，不会暗中启用 mimalloc。
+- Cargo 的 `embedded-release` 只决定编译优化。构建时显式选择 `linux-embedded`、`microduck` 或 `minimal` 等 feature。
 - 生产构建只选择一个高层 capability profile；嵌入式构建必须使用 `--no-default-features`。仓库的 `--all-features` 仅用于兼容性检查，发生组合时桌面 profile 有意优先，不能据此声明嵌入式能力面或体积。
 - root `cloud-providers` feature **仍然存在**（`Cargo.toml` 的 `[features]`），root CLI 的 `chat` 子命令仍 gated 于它（`src/cli.rs` 的 `#[cfg(feature = "cloud-providers")]`）。嵌入式构建用 `--no-default-features` 排除该 feature，因此不带 `cloud-providers` 的构建不提供 `chat` 子命令——这是 feature 门控的结果，不是 root `cloud-providers` 已被移除。嵌入式产品若需要模型推理，应在自有宿主中注入受控 `Provider`，或通过受信网关完成推理。
 - Device bridge 编入不等于 transport 安全；机器人配置出现时，RuntimeServices 才连接并授予 device capability。
@@ -392,7 +409,7 @@ Fetch 仅接受 HTTP/HTTPS，过滤非公网地址和 metadata/localhost 名称�
 
 ### 阶段 4：交叉构建门禁
 
-CI 使用：
+CI 的通用档使用以下命令。
 
 ```bash
 sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu
@@ -400,7 +417,9 @@ sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu
 
 脚本使用 AArch64 GNU linker，构建宿主、网关和同一锁定源码的私有 SQLite，核对实际加载路径与 GLIBC 要求，并通过 `readelf -h` 检查 `Machine: AArch64`。记录 SHA-256、toolchain、Cargo.lock 与 feature dependency tree，宿主超过 8,388,608 字节时失败（2026-11-12 裁决 diag-exp3-r1 将门槛由历史 5 MiB 修订为 8 MiB——原 5,242,880 字节自 2026-11-04 参考构建 6,180,136 字节起即不可满足，历史值保留于该裁决与 `.tmp/stage3/exp3-arm64.sh` 的注释中），库和网关单独计量。完整运行目录包含 `bin/` 与 `lib/claw/`；host-only `cargo check` 不能替代这些检查。
 
-上述 8 MiB 是该 Microduck 构建脚本的门槛；CI/发布矩阵仍独立执行 5 MiB 宿主守卫，见 [质量门禁](QUALITY_GATES.md)。必须按实际 target、feature 和 profile 分别验收，不能用一项通过替代另一项。
+给脚本加上 `--microduck` 可单独构建[研究档](../integrations/microduck/README.md#构建研究档)。两档共享编译缓存，宿主按各自的 feature 构建，运行目录分开。8 MiB 是脚本的门槛。CI 和发布矩阵对通用档另行执行 5 MiB 宿主守卫，见[质量门禁](QUALITY_GATES.md)。
+
+研究档的独立进程 `microduck_observe` 只调用 `agent.observe`。工作站的 `trials.py check` 校验收据后复用 `ThresholdWatch` 重放原始轨迹，按[预设目标](../tools/embodied/README.md#按目标复验一次实验)检查事件顺序和确认窗口。结果只描述离线观测，在线运行的终态、动作归因与恢复仍由现有执行链决定。
 
 ### 阶段 5：文件系统与掉电测试
 

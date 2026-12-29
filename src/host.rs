@@ -114,7 +114,6 @@ const CONNECTIONS: usize = 32;
 const CONTROL_CONNECTIONS: usize = 16;
 const SUBSCRIPTIONS: usize = 8;
 const MAX_TASK_DURATION_MS: u64 = 35_000;
-const BOOT_CLOCK_PRECISION_MS: u64 = 10;
 
 #[derive(Serialize)]
 struct RuntimeReply<'a> {
@@ -1446,7 +1445,7 @@ fn budget_from_clock(
     let elapsed = clock
         .uptime_ms
         .saturating_sub(wire.received_uptime_ms)
-        .saturating_add(BOOT_CLOCK_PRECISION_MS);
+        .saturating_add(claw_platform::resource::BootClock::PRECISION_MS);
     if elapsed >= limits.run.max_duration_ms - limits.recovery_reserved_ms {
         return Err(error(
             "timeout",

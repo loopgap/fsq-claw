@@ -114,7 +114,7 @@ Each binary-size job reads and validates the ELF/PE machine field, then records 
 
 Size evidence deliberately separates the Cargo profile name from its output directory. Windows `pc-agent` is built with `release` into `release/`; Windows `minimal` is built with the size-optimized `embedded-release` profile into `embedded-release/`. The Linux matrix records the same two fields for its `release` and `embedded-release` builds, so a report cannot accidentally attest a binary from a different profile directory.
 
-The AArch64 Microduck runtime additionally includes `bin/claw-gateway` and the private SQLite library under `lib/claw/`. Its manifest binds the complete runtime tar by file name, size and SHA-256; the aggregate and candidate scripts check its required files, relative symlink and embedded host hash. The existing 5 MiB limit still applies to the host alone. A checked host ELF without its matching runtime library is not a runnable deployment package.
+The AArch64 `linux-embedded` CI runtime additionally includes `bin/claw-gateway` and the private SQLite library under `lib/claw/`. Its manifest binds the complete runtime tar by file name, size and SHA-256. The aggregate and candidate scripts check its required files, relative symlink and embedded host hash. The 5 MiB limit applies to the host alone. The [Microduck research profile](../integrations/microduck/README.md#构建研究档) has its own output directory and includes a read-only observer. Both AArch64 builds must pass the script's 8 MiB host limit before any separate CI size check.
 
 The root-hygiene volume guard measures only generated/temporary scopes. It applies each scope budget and then the managed-total budget:
 
@@ -148,7 +148,7 @@ Robot simulation commands use a repository-external shared `CARGO_TARGET_DIR`; r
 
 ## Distribution boundary
 
-质量门禁只证明同一提交的源码、锁文件、构建输入和（在 CI 中）被下载复核的二进制证据。仓库现在包含根目录 `LICENSE`（MITNC-1.0）、本地合规材料生成入口 `scripts/generate-release-compliance.py` 和手动触发的 `.github/workflows/release-candidate.yml`。生成入口固定 cargo-cyclonedx 0.5.9、cargo-about 0.9.1，要求本地/CI 预装或缓存工具并离线运行；当前候选尚未执行它，因此不能把未生成的 SBOM/许可证材料写成当前证据。release-candidate 必须绑定同提交 CI `quality_run_id`，在实际运行时校验质量与 CLI 二进制证据，组装未发布的 CLI 包、SBOM/许可证材料与严格 manifest，不绑定安装包产物；当前真实 CI、该 workflow、二进制安装/启动/卸载 smoke、签名、SBOM/许可证 generator 和 HIL 均未执行。即使 local/CI 结果达到 `VERIFIED`，也不能单独宣称已向外部渠道发布；版权主体（`fsq-claw contributors`）、许可（MITNC-1.0）和发布渠道（GitHub Releases，见 [发布与产物](RELEASING.md)）已确定；目标平台、签名/供应链留证与匹配证据仍需维护者明确并单独验证。候选打包守卫的 CLI、合规材料和总包上限分别为 10/5 MiB、16 MiB 和 128 MiB，预算本身不是产物或发布证明。
+质量门禁只证明同一提交的源码、锁文件、构建输入和（在 CI 中）被下载复核的二进制证据。仓库包含根目录 `LICENSE`（MITNC-1.0）、合规材料生成入口 `scripts/generate-release-compliance.py` 和手动触发的 `.github/workflows/release-candidate.yml`。生成入口固定 cargo-cyclonedx 0.5.9、cargo-about 0.9.1，本地/CI 必须预装或缓存工具并离线运行。真实 CI 与合规工具链已执行，但当前候选尚未取得同一干净源码、锁文件和产物绑定的完整通过证据，发布资格仍为 `UNVERIFIED`；局部工具输出不等于完整 SBOM/许可证材料验收。release-candidate 需要同提交的 CI `quality_run_id`，校验质量与 CLI 二进制证据后组装未发布的 CLI 包、SBOM/许可证材料与严格 manifest，不绑定安装包产物。安装/启动/卸载 smoke、签名和 HIL 等资格分别依赖匹配证据，不能由本地工具测试替代。候选脚本保留 CLI 10/5 MiB、合规材料 16 MiB、总包 128 MiB 预算；预算本身不是产物或发布证明。版权主体（`fsq-claw contributors`）、许可（MITNC-1.0）和发布渠道（GitHub Releases，见[发布与产物](RELEASING.md)）已确定，外部发布仍需维护者授权与匹配的完整证据。
 
 ## Historical reports
 
@@ -202,7 +202,9 @@ Durable admission also enforces `runtime.max_outstanding_runs` (default 256) for
 
 ### Runtime formal models
 
-本地 `recovery` 阶段和主线 CI 的 `formal-models` job 都运行 activation diagnostics、action recovery、request lifecycle、snapshot activation 和 admission/safety lane 五个有限 TLA+ 模型。CI 下载固定版本的 TLA+ Tools 1.7.3 并校验 SHA-256，然后上传 TLC 日志和 JSON 报告。本地把同一 JAR 放到 `.tmp/formal-tools/tla2tools-1.7.3.jar` 后运行 `python -B scripts/check-formal-models.py`。
+本地 `recovery` 阶段和主线 CI 的 `formal-models` job 都运行六个有限 TLA+ 模型，覆盖激活诊断、动作恢复、请求生命周期、快照激活、准入与安全通道、关闭排空。CI 下载固定版本的 TLA+ Tools 1.7.3 并校验 SHA-256，然后上传 TLC 日志和 JSON 报告。本地把同一 JAR 放到 `.tmp/formal-tools/tla2tools-1.7.3.jar` 后运行 `python -B scripts/check-formal-models.py`。
+
+[`AdmissionDrain`](../formal/AdmissionDrain.tla) 检查预留与交接、取消后后台占用、停止槽隔离和归还通知。在请求有限、内部步骤弱公平且后台最终完成的假设下，关闭最终完成。Rust 回归另查未轮询的取消、关停中与关闭后的请求拒绝、许可结算和统一截止时间。
 
 这些模型只验证各自声明的有限状态空间，不证明 Rust 精化、SQLite 持久化、设备行为、调度公平、硬实时或 HIL。模型假设和实现映射见[运行时架构与形式化验证审查](specs/2026-12-17-runtime-architecture-and-formal-verification.md)。模型门禁是恢复类别中的一个 required job，不能替代 Rust 恢复测试或硬件证据。
 

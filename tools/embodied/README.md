@@ -2,6 +2,8 @@
 
 使用[开发规范](../../docs/DEV.md#开发工具链)规定的受管 Python，回放与观测分析仅使用标准库。先创建 `.tmp/venv-claw-dev`，以下命令从 `tools/embodied` 目录执行。输入是本地 NDJSON 文件，每行一个由 `claw_api::RuntimeEvent` 序列化的事件。程序不会连接设备或远程服务。`microduck_rl` 使用独立的 Python 3.12.16 环境，不要混用。
 
+`pyproject.toml` 和 `uv.lock` 声明预计支持 Python 3.15 及以上，后续版本仍需实测；推荐及本地/主线 CI 复现版本为 3.15.3，uv 为 0.13.15。本项目没有第三方 Python 运行依赖；此处的版本范围不放宽正式门禁的解释器 pin，也不适用于独立的 Microduck/MuJoCo 环境。
+
 ```powershell
 $python = '../../.tmp/venv-claw-dev/Scripts/python.exe'
 & $python -B embodied.py replay ../../tests/fixtures/embodied/events.ndjson
@@ -65,7 +67,9 @@ python3 -B tools/embodied/trials.py list "$trial"
 python3 -B tools/embodied/trials.py compare "$trial/control.ndjson" "$trial/lift.ndjson" --watch contacts 1
 ```
 
-Microduck 采集可绑定 CI 的 `artifact-manifest.json` 和对应产物，或绑定 `build-microduck-robotd.py` 输出的 `build.json` 和 `robotd`。登记时校验提交身份、锁文件摘要格式、产物文件名、字节数和 SHA-256。下面沿用[只读观测实验](../../integrations/microduck/README.md#只读观测实验)的 `$trial`，令 `$build` 指向该次采集使用的 [robotd 构建目录](../../integrations/microduck/README.md#固定来源的离线发布构建)。
+使用[离线包](../../integrations/microduck/README.md#构建研究档)运行宿主时，登记参数为 `--build "$package/artifact-manifest.json" --artifact "$package/bin/claw"`。保留完整包和上一级目录的构建报告。`record` 会按档位核对宿主、网关、私有 SQLite、研究档采样器和各份报告的 SHA-256，并检查目标架构、feature、profile 和适配器声明是否一致。收据保留清单摘要，归档时一并保存原清单。
+
+也可绑定 CI 的 `artifact-manifest.json` 和对应产物，或绑定 `build-microduck-robotd.py` 输出的 `build.json` 和 `robotd`。登记时校验提交身份、锁文件摘要格式、产物文件名、字节数和 SHA-256。下面沿用[只读观测实验](../../integrations/microduck/README.md#只读观测实验)的 `$trial`，令 `$build` 指向该次采集使用的 [robotd 构建目录](../../integrations/microduck/README.md#固定来源的离线发布构建)。
 
 ```bash
 python3 -B tools/embodied/trials.py record "$trial/observations.ndjson" --scenario idle \
@@ -76,6 +80,33 @@ python3 -B tools/embodied/trials.py record "$trial/observations.ndjson" --scenar
 - `record` 在轨迹旁以硬链接原子创建同名 `.trial.json` 收据，重复登记会报错。归档时成对保留原文件名。清单和二进制在登记时读取，之后 `list` 和 `compare` 只读本地轨迹与收据，重新校验元数据、收据校验和及轨迹字节。摘要用于发现文件变化，来源认证另需签名或可信采集证据。
 - `list` 仅列当前目录，任一记录损坏即报错。`compare` 需要不同会话、相同场景、环境、周期与时隙数，完整采集且末尾条件已确认，源时间间隔须小于两个周期。FakeIo 可与同条件硬件对照，两份硬件记录还需设备和校准一致。球体实验只与球体实验比较。
 - 退出 0 表示操作成功。可比时 `delta` 为候选减基准的失效和恢复次数，双方最终都为 `met` 也可有差值。不可比时退出 1，JSON 给出 `reasons` 和 `delta=null`。输入或文件错误退出 2，诊断写入标准错误。
+
+## 按目标复验一次实验
+
+采集前选定目标文件，使用 UTF-8 编码的 `claw.goal.v1` JSON，最大 64 KiB。登记后用 `check` 从原始轨迹重算所有确认事件，逐个核对顺序与允许的时隙。输出带 `goal_sha256`、轨迹摘要和构建信息。归档时一并保存目标原件、轨迹和收据，已有的 `claw.trial.v1` 收据可直接复验。
+
+在仓库根目录执行下面的命令。`$trial` 沿用球体实验的登记目录。[抬升目标](goals/sphere-lift.json)要求依次确认未接触、接触、失去接触和恢复接触。把输入换成 `control.ndjson` 可看到对照组缺少 `lost` 事件。
+
+```bash
+python3 -B tools/embodied/trials.py check "$trial/lift.ndjson" --goal tools/embodied/goals/sphere-lift.json
+```
+
+[FakeIo 空闲目标](goals/fake-io-idle.json)沿用[只读观测实验](../../integrations/microduck/README.md#只读观测实验)采集并按上文登记的 `observations.ndjson`。目标要求 20 个时隙、周期 100 ms，前两帧均达到 45 Hz，此后没有确认的失效。冷启动时若前几帧仍在预热，首次确认会超窗。保留原记录，预热后另开目录采集。
+
+```bash
+python3 -B tools/embodied/trials.py check "$trial/observations.ndjson" --goal tools/embodied/goals/fake-io-idle.json
+```
+
+目标的 `source`、`scenario`、`period_ms` 和 `slots` 必须与收据一致。`signal` 是标量，`at_least` 是包含等号的下限。`events` 列出整段轨迹中应出现的全部确认事件。时隙从 0 开始，窗口 `earliest_slot` 到 `latest_slot` 包含两端，以连续两帧中的第二帧为准。例如抬升目标在第 70 到 72 槽允许确认恢复，即使最终都恢复，第 73 槽才确认也会报 `outside_window`。源时间只用于检查采集连续性，跨会话对齐使用时隙。
+
+| 退出码 | 结果 | 含义 |
+|---|---|---|
+| 0 | `matched` | 所有确认事件按顺序落入窗口，末尾条件已确认 |
+| 1 | `mismatch` | 首处差异见从 0 开始的 `index`、`expected`、`observed` 和 `reason` |
+| 1 | `inconclusive` | 采集不全、信号缺失、全程预热、源时间断档或尾部未确认 |
+| 2 | 标准错误 | 目标无效、元数据不符、文件读取失败或收据校验失败 |
+
+`compare` 也会按基准和候选分别报告 `incomplete`、`signal_missing`、`warmup`、`capture_gap` 或 `unconfirmed_tail`。目标只检验已确认的观测变化。短暂的单帧偏移可能达不到双帧确认条件。设备动作结果、物理任务达成和安全停机需要各自的执行与实测证据。
 
 ## Rust 网关与官方仿真联调
 

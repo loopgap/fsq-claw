@@ -70,6 +70,8 @@ def command(argv, *, cwd=ROOT, env=None, timeout=None, stderr=subprocess.STDOUT)
 
 
 def checked(argv, **options):
+    # rustup may print synchronization diagnostics before the requested version or JSON.
+    options.setdefault('stderr', None)
     result = command(argv, **options)
     require(result.returncode == 0, f'{argv[0]} failed ({result.returncode}): {result.stdout[-2000:]}')
     return result.stdout.strip()

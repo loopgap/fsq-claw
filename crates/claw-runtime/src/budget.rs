@@ -2,15 +2,38 @@
 
 use std::sync::Arc;
 
-use claw_api::ClawError;
+use claw_api::{BudgetPhase, ClawError, TaskBudget};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+
+/// Only for cancellable permit acquisition. Dropping a partial acquisition returns its slots.
+pub(crate) async fn wait_for_permit<T>(
+    budget: &TaskBudget,
+    phase: BudgetPhase,
+    acquire: impl Future<Output = T>,
+) -> Option<T> {
+    // Keep one FIFO position and defer the timer and subscription until contention.
+    let permit = tokio::select! {
+        biased;
+        permit = acquire => permit,
+        _ = budget.wait_cancelled(), if phase == BudgetPhase::Ordinary => return None,
+        _ = async {
+            let remaining = budget.remaining(phase);
+            if !remaining.is_zero() {
+                tokio::time::sleep(remaining).await;
+            }
+        } => return None,
+    };
+    // A permit can be assigned just before cancellation or expiry and polled afterwards.
+    (!budget.remaining(phase).is_zero()).then_some(permit)
+}
 
 /// In-process limits; this does not impose a cross-process memory limit.
 #[derive(Debug, Clone)]
 pub struct AdmissionBudget {
     active: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
+    released: Arc<Notify>,
     active_limit: usize,
     waiting_limit: usize,
 }
@@ -35,6 +58,7 @@ impl AdmissionBudget {
         Self {
             active,
             waiting,
+            released: Arc::new(Notify::new()),
             active_limit: 0,
             waiting_limit: 0,
         }
@@ -52,6 +76,7 @@ impl AdmissionBudget {
         Ok(Self {
             active: Arc::new(Semaphore::new(active)),
             waiting: Arc::new(Semaphore::new(waiting)),
+            released: Arc::new(Notify::new()),
             active_limit: active,
             waiting_limit: waiting,
         })
@@ -59,26 +84,41 @@ impl AdmissionBudget {
 
     /// Reserve an active slot immediately or one of the bounded waiting slots.
     pub fn try_enter(&self) -> Result<WaitingPermit, ClawError> {
-        if let Ok(active) = Arc::clone(&self.active).try_acquire_owned() {
-            return Ok(WaitingPermit {
-                active: Some(active),
-                waiting: None,
-                budget: self.clone(),
-            });
-        }
-        let waiting = Arc::clone(&self.waiting).try_acquire_owned().map_err(|_| {
-            let snapshot = self.snapshot();
-            ClawError::Busy {
-                scope: "runtime_tasks".to_string(),
-                limit: self.active_limit.saturating_add(self.waiting_limit),
-                active: snapshot.active.saturating_add(snapshot.waiting),
-            }
-        })?;
+        let slot = Arc::clone(&self.active).try_acquire_owned().ok();
+        let waiting = if slot.is_some() {
+            None
+        } else {
+            let permit = Arc::clone(&self.waiting).try_acquire_owned().map_err(|_| {
+                let snapshot = self.snapshot();
+                ClawError::Busy {
+                    scope: "runtime_tasks".to_string(),
+                    limit: self.active_limit.saturating_add(self.waiting_limit),
+                    active: snapshot.active.saturating_add(snapshot.waiting),
+                }
+            })?;
+            Some((permit, Arc::clone(&self.active)))
+        };
         Ok(WaitingPermit {
-            active: None,
-            waiting: Some(waiting),
-            budget: self.clone(),
+            active: ActivePermit {
+                slot,
+                released: Arc::clone(&self.released),
+            },
+            waiting,
         })
+    }
+
+    /// Observe drain without reserving any of the workers' capacity.
+    pub(crate) async fn wait_until_idle(&self) {
+        loop {
+            // Register before inspecting capacity so the final release cannot be lost.
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if self.active.available_permits() == self.active_limit {
+                return;
+            }
+            released.await;
+        }
     }
 
     /// Observe occupied and free slots without changing admission.
@@ -98,36 +138,93 @@ impl AdmissionBudget {
 /// Holds admission while a request has not started real work.
 #[derive(Debug)]
 pub struct WaitingPermit {
-    active: Option<OwnedSemaphorePermit>,
-    waiting: Option<OwnedSemaphorePermit>,
-    budget: AdmissionBudget,
+    active: ActivePermit,
+    waiting: Option<(OwnedSemaphorePermit, Arc<Semaphore>)>,
 }
 
 impl WaitingPermit {
+    pub(crate) fn has_active_slot(&self) -> bool {
+        self.active.slot.is_some()
+    }
+
     /// Start work and transfer the execution slot to its actual owner.
     pub async fn start(mut self) -> Result<ActivePermit, ClawError> {
-        let active = match self.active.take() {
-            Some(active) => active,
-            None => Arc::clone(&self.budget.active)
+        if let Some((_waiting, slots)) = self.waiting {
+            let slot = slots
                 .acquire_owned()
                 .await
-                .map_err(|_| ClawError::Execution("admission is closed".to_string()))?,
-        };
-        drop(self.waiting.take());
-        Ok(ActivePermit { _permit: active })
+                .map_err(|_| ClawError::Execution("admission is closed".to_string()))?;
+            self.active.slot = Some(slot);
+        }
+        Ok(self.active)
     }
 }
 
 /// Holds an execution slot until the real work ends.
 #[derive(Debug)]
 pub struct ActivePermit {
-    _permit: OwnedSemaphorePermit,
+    slot: Option<OwnedSemaphorePermit>,
+    released: Arc<Notify>,
+}
+
+impl Drop for ActivePermit {
+    fn drop(&mut self) {
+        // A cancelled acquisition may also return a slot assigned by the semaphore.
+        drop(self.slot.take());
+        self.released.notify_waiters();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn ordinary_cancellation_preserves_queued_recovery_and_releases_assigned_slots() {
+        let lanes = AdmissionBudget::new(1, 2).unwrap();
+        let held = lanes.try_enter().unwrap().start().await.unwrap();
+        let budget = TaskBudget::new(claw_api::ResourceLimits::default(), Instant::now()).unwrap();
+        let acquire = |phase| wait_for_permit(&budget, phase, lanes.try_enter().unwrap().start());
+        let mut ordinary = std::pin::pin!(acquire(BudgetPhase::Ordinary));
+        let mut recovery = std::pin::pin!(acquire(BudgetPhase::Recovery));
+        assert!(futures::poll!(&mut ordinary).is_pending());
+        assert!(futures::poll!(&mut recovery).is_pending());
+        drop(held);
+        budget.cancel();
+        assert!(futures::poll!(&mut recovery).is_pending());
+        assert!(ordinary.await.is_none());
+        let permit = recovery.await.unwrap().unwrap();
+        assert_eq!(lanes.snapshot().waiting, 0);
+        assert_eq!(lanes.snapshot().active, 1);
+        drop(permit);
+    }
+
+    #[tokio::test]
+    async fn drain_observes_abandoned_reservations_and_cancelled_handoffs() {
+        let budget = AdmissionBudget::new(1, 1).unwrap();
+        let reserved = budget.try_enter().unwrap();
+        let mut queued = Box::pin(budget.try_enter().unwrap().start());
+        assert!(futures::poll!(&mut queued).is_pending());
+        let drain = budget.wait_until_idle();
+        tokio::pin!(drain);
+        assert!(futures::poll!(&mut drain).is_pending());
+        drop(reserved);
+        // The queued future has been assigned the slot but has not resumed yet.
+        assert!(futures::poll!(&mut drain).is_pending());
+        drop(queued);
+        tokio::time::timeout(Duration::from_secs(1), drain)
+            .await
+            .unwrap();
+        assert_eq!(budget.snapshot().available_waiting, 1);
+        let active = budget.try_enter().unwrap().start().await.unwrap();
+        let mut drain = Box::pin(budget.wait_until_idle());
+        assert!(futures::poll!(&mut drain).is_pending());
+        drop(active);
+        assert!(futures::poll!(&mut drain).is_ready());
+        let idle = std::pin::pin!(budget.wait_until_idle());
+        assert!(futures::poll!(idle).is_ready());
+    }
 
     #[tokio::test]
     async fn eight_active_and_sixteen_waiting_are_bounded() {

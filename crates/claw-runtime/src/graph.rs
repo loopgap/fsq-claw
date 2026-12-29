@@ -21,6 +21,7 @@ use std::time::Instant;
 use tokio::sync::{Mutex, Semaphore, broadcast};
 
 use crate::ExecutionKernel;
+use crate::budget::wait_for_permit;
 
 pub const GRAPH_VERSION: u32 = 2;
 
@@ -1223,13 +1224,12 @@ impl GraphRunner {
                     );
                 }
             }
-            let remaining = budget.remaining(phase);
-            let active = match tokio::time::timeout(remaining, waiting.start()).await {
-                Ok(Ok(active)) => Arc::new(active),
-                Ok(Err(error)) => return GraphOutcome::Failed(error.to_string()),
-                Err(_) => {
+            let active = match wait_for_permit(&budget, phase, waiting.start()).await {
+                Some(Ok(active)) => Arc::new(active),
+                Some(Err(error)) => return GraphOutcome::Failed(error.to_string()),
+                None => {
                     return GraphOutcome::Failed(
-                        "task budget expired waiting for admission".to_string(),
+                        "task budget expired or cancelled waiting for admission".to_string(),
                     );
                 }
             };

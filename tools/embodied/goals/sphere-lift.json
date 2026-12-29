@@ -1,0 +1,15 @@
+{
+  "schema": "claw.goal.v1",
+  "scenario": "sphere-drop",
+  "source": "mujoco.sphere_plane",
+  "period_ms": 10,
+  "slots": 100,
+  "signal": "contacts",
+  "at_least": 1,
+  "events": [
+    {"event": "unmet", "earliest_slot": 1, "latest_slot": 1},
+    {"event": "met", "earliest_slot": 11, "latest_slot": 13},
+    {"event": "lost", "earliest_slot": 50, "latest_slot": 52},
+    {"event": "restored", "earliest_slot": 70, "latest_slot": 72}
+  ]
+}

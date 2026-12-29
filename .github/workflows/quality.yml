@@ -79,6 +79,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        run: &linux-desktop-deps |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-x11-dev libwayland-dev
       - uses: actions/cache@v4
         with:
           path: |
@@ -98,6 +103,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Install Linux desktop build dependencies
+        run: *linux-desktop-deps
       - uses: actions/cache@v4
         with:
           path: |
@@ -194,11 +201,9 @@ jobs:
         if: matrix.profile == 'pc-agent'
         with:
           python-version: "3.15.3"
-      - name: Install Linux desktop linker dependencies
+      - name: Install Linux desktop build dependencies
         if: runner.os == 'Linux' && matrix.profile == 'pc-agent'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-x11-dev libwayland-dev
+        run: *linux-desktop-deps
       - uses: dtolnay/rust-toolchain@1.100.1
       - uses: actions/cache@v4
         with:
@@ -566,6 +571,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.15.3"
+      - name: Install Linux desktop build dependencies
+        run: *linux-desktop-deps
       - name: UI/UX scorecard contracts
         run: >-
           python -B scripts/quality-native-gates.py --gate ui-ux-scorecard-contract
@@ -573,9 +580,8 @@ jobs:
         run: >-
           python -B scripts/quality-ci.py test --format Cargo --section-kind "unittests src/native/mod.rs" --section-bin claw_gpui -- cargo test --locked -p claw-gui --no-default-features --features native --bin claw-gpui
       - name: Build native GPUI release binary
-        run: >-
-          cargo build --locked --release -p claw-gui --no-default-features --features native --bin claw-gpui
-          if-no-files-found: warn
+        run: python -B scripts/quality-native-gates.py --gate gui-release-build
+
   security:
     name: Security Boundaries and Audit
     runs-on: ubuntu-latest

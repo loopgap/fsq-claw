@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -17,6 +18,10 @@ SPEC.loader.exec_module(gate)
 
 
 class ReleaseComplianceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        (ROOT / ".tmp").mkdir(exist_ok=True)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="compliance contracts ", dir=ROOT / ".tmp")
         self.addCleanup(self.temporary.cleanup)
@@ -24,7 +29,8 @@ class ReleaseComplianceTests(unittest.TestCase):
         self.root = self.directory / "repo"
         self.root.mkdir()
         self.staging = self.directory / "output"
-        files = {"Cargo.toml": '[workspace]\nmembers=["crates/claw", "services/gateway-rust", "xtask"]\n',
+        files = {"Cargo.toml": '[workspace]\nmembers=["crates/claw", "services/gateway-rust", "xtask"]\n'
+                                '[package]\nname="root"\nversion="0.1.0"\n',
                  "crates/claw/Cargo.toml": '[package]\nname="claw"\nversion="0.1.0"\n',
                  "services/gateway-rust/Cargo.toml": '[package]\nname="gateway"\nversion="0.1.0"\n',
                  "xtask/Cargo.toml": '[package]\nname="xtask"\nversion="0.1.0"\n',
@@ -48,6 +54,7 @@ class ReleaseComplianceTests(unittest.TestCase):
         self.mutate = None
         self.cyclonedx_version = "cargo-cyclonedx 0.5.9"
         self.fail_generation = False
+        self.mutate_workspace_lock = None
 
     def run_command(self, command, **options):
         self.calls.append((command, options))
@@ -70,13 +77,26 @@ class ReleaseComplianceTests(unittest.TestCase):
         self.assertEqual(options["env"]["SOURCE_DATE_EPOCH"], "1730000000")
         if self.fail_generation:
             return subprocess.CompletedProcess(command, 42, "fixture generator failure")
+        if self.mutate_workspace_lock == command[1]:
+            (Path(options["cwd"]) / "Cargo.lock").write_text("drift", encoding="utf-8")
+        if "metadata" in command:
+            workspace = Path(options["cwd"])
+            packages = [{"id": name, "manifest_path": str(workspace / relative)}
+                        for name, relative in (("root", "Cargo.toml"), ("claw", "crates/claw/Cargo.toml"),
+                                               ("gateway", "services/gateway-rust/Cargo.toml"),
+                                               ("xtask", "xtask/Cargo.toml"))]
+            return subprocess.CompletedProcess(command, 0, json.dumps({
+                "packages": packages, "workspace_members": [item["id"] for item in packages]}))
         if "cyclonedx" in command:
+            self.assertNotIn("--locked", command)
             workspace = Path(options["cwd"])
             self.assertTrue((workspace / "services/gateway-rust/Cargo.toml").is_file())
             self.assertTrue((workspace / "xtask/Cargo.toml").is_file())
             self.assertIn("metadata-only", (workspace / "xtask/src/main.rs").read_text(encoding="utf-8"))
             (workspace / "claw.cdx.json").write_text('{"bomFormat":"CycloneDX"}', encoding="utf-8")
         else:
+            with (Path(options["cwd"]) / "xtask/Cargo.toml").open("rb") as stream:
+                self.assertIs(tomllib.load(stream)["package"]["publish"], False)
             target = Path(command[command.index("--output-file") + 1])
             target.write_text(("not JSON" if self.bad_json else "{}") if target.suffix == ".json" else "<html>licenses</html>", encoding="utf-8")
             if self.mutate:
@@ -101,13 +121,112 @@ class ReleaseComplianceTests(unittest.TestCase):
         self.assertIn("services/gateway-rust/Cargo.toml", index["inputs"]["initial"])
         self.assertIn("xtask/Cargo.toml", index["inputs"]["initial"])
         self.assertIn(".cargo/config.toml", index["inputs"]["initial"])
+        self.assertEqual(index["licenseWorkspace"], {"publish": False, "privateMembers": [
+            "Cargo.toml", "crates/claw/Cargo.toml", "services/gateway-rust/Cargo.toml", "xtask/Cargo.toml"]})
         for artifact in index["artifacts"]:
             self.assertEqual(artifact["sha256"], gate.sha(self.staging / artifact["name"]))
         self.assertEqual(json.loads((self.staging / "sbom-index.json").read_text(encoding="utf-8")), index)
         self.assertFalse(any((self.root / ".tmp").iterdir()))
         argv = [command for command, _ in self.calls]
-        self.assertTrue(any("--locked" in command and "cyclonedx" in command for command in argv))
+        metadata = next(command for command in argv if "metadata" in command)
+        self.assertIn("--locked", metadata)
+        self.assertIn("--all-features", metadata)
+        self.assertLess(argv.index(metadata), next(i for i, command in enumerate(argv)
+                                                   if "cyclonedx" in command and "--version" not in command))
         self.assertFalse(any("install" in command or "pwsh" in command for command in argv))
+
+    def test_workspace_lock_drift_fails_and_removes_owned_outputs(self):
+        for command in ("metadata", "cyclonedx", "about"):
+            with self.subTest(command=command):
+                self.mutate_workspace_lock = command
+                with self.assertRaisesRegex(ValueError, "workspace Cargo.lock drift"):
+                    self.generate()
+                self.assertEqual(list(self.staging.iterdir()), [])
+
+    def test_workspace_preparation_preserves_declared_targets(self):
+        manifest = self.root / "xtask/Cargo.toml"
+        with manifest.open("a", encoding="utf-8") as stream:
+            stream.write('[lib]\npath="custom/lib.rs"\n[[bin]]\nname="helper"\npath="cmd/helper.rs"\n'
+                         '[[bench]]\nname="speed"\n[[test]]\nname="contract"\n'
+                         '[[example]]\nname="demo"\n')
+        workspace = self.directory / "workspace"
+        gate.prepare_workspace(self.root, workspace, gate.discover_inputs(self.root))
+        for name in ("custom/lib.rs", "cmd/helper.rs", "benches/speed.rs",
+                     "tests/contract.rs", "examples/demo.rs"):
+            self.assertTrue((workspace / "xtask" / name).is_file(), name)
+
+    def test_workspace_lock_must_match_input_before_preflight(self):
+        prepare = gate.prepare_workspace
+
+        def corrupt_lock(root, workspace, inputs):
+            prepare(root, workspace, inputs)
+            (workspace / "Cargo.lock").write_text("drift", encoding="utf-8")
+
+        with mock.patch.object(gate, "prepare_workspace", side_effect=corrupt_lock):
+            with self.assertRaisesRegex(ValueError, "workspace Cargo.lock drift before"):
+                self.generate()
+        self.assertFalse(any("metadata" in command for command, _ in self.calls))
+        self.assertEqual(list(self.staging.iterdir()), [])
+
+    def test_declared_target_outside_workspace_is_rejected(self):
+        manifest = self.root / "Cargo.toml"
+        with manifest.open("a", encoding="utf-8") as stream:
+            stream.write('[lib]\npath="../escape.rs"\n')
+        with self.assertRaisesRegex(ValueError, "target is outside temporary workspace"):
+            self.generate()
+        self.assertFalse((self.root / ".tmp/escape.rs").exists())
+
+    def test_license_workspace_marks_only_metadata_members_private(self):
+        workspace = self.directory / "license-workspace"
+        gate.prepare_workspace(self.root, workspace, gate.discover_inputs(self.root))
+        member = workspace / "xtask/Cargo.toml"
+        other = workspace / "services/gateway-rust/Cargo.toml"
+        original = member.read_bytes()
+        untouched = other.read_bytes()
+        metadata = {"workspace_members": ["xtask"], "packages": [
+            {"id": "xtask", "manifest_path": str(member)},
+            {"id": "gateway", "manifest_path": str(other)}]}
+        gate.prepare_license_workspace(workspace, metadata)
+        expected = tomllib.loads(original.decode("utf-8"))
+        expected["package"]["publish"] = False
+        self.assertEqual(tomllib.loads(member.read_text(encoding="utf-8")), expected)
+        self.assertEqual(other.read_bytes(), untouched)
+        self.assertEqual((self.root / "xtask/Cargo.toml").read_bytes(), original)
+        self.assertEqual((workspace / "about.toml").read_bytes(), (self.root / "about.toml").read_bytes())
+
+    def test_license_workspace_rejects_member_outside_temporary_workspace(self):
+        metadata = {"workspace_members": ["xtask"], "packages": [
+            {"id": "xtask", "manifest_path": str(self.root / "xtask/Cargo.toml")}]}
+        with self.assertRaisesRegex(ValueError, "license workspace member is outside"):
+            gate.prepare_license_workspace(self.directory / "workspace", metadata)
+
+    def test_license_workspace_preserves_existing_private_member_and_rejects_public_policy(self):
+        for publish in ("false", "true"):
+            with self.subTest(publish=publish):
+                workspace = self.directory / publish
+                workspace.mkdir()
+                path = workspace / "Cargo.toml"
+                source = f'[package]\nname="first-party"\nversion="0.1.0"\npublish={publish}\n'
+                path.write_text(source, encoding="utf-8")
+                metadata = {"workspace_members": ["first-party"], "packages": [
+                    {"id": "first-party", "manifest_path": str(path)}]}
+                if publish == "true":
+                    with self.assertRaisesRegex(ValueError, "explicit publish policy"):
+                        gate.prepare_license_workspace(workspace, metadata)
+                else:
+                    gate.prepare_license_workspace(workspace, metadata)
+                self.assertEqual(path.read_text(encoding="utf-8"), source)
+
+    def test_license_workspace_error_cleans_generated_outputs(self):
+        with (self.root / "xtask/Cargo.toml").open("a", encoding="utf-8") as stream:
+            stream.write("publish=true\n")
+        self.staging.mkdir()
+        note = self.staging / "notes.txt"
+        note.write_text("preserve", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "explicit publish policy"):
+            self.generate()
+        self.assertEqual(list(self.staging.iterdir()), [note])
+        self.assertFalse(any("about" in command and "--version" not in command for command, _ in self.calls))
 
     def test_dirty_repository_stops_before_generators(self):
         self.git_status = " M Cargo.toml\n"
