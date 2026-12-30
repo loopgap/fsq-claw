@@ -429,12 +429,17 @@ jobs:
             -t "$verify_image" .
           docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/work,readonly" \
+            --mount "type=bind,source=$(rustc --print sysroot),target=/opt/fsq-mainline-rust,readonly" \
             --mount "type=bind,source=$PWD/$CARGO_TARGET_DIR,target=/target" \
             --mount "type=bind,source=$scratch/cargo,target=/cargo" \
             --mount "type=bind,source=$scratch/build,target=/build" \
             -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e MICRODUCK_BUILD_DIR=/build \
+            -e MICRODUCK_CI_TOOLCHAIN="$RUST_TOOLCHAIN" -e RUSTUP_AUTO_INSTALL=0 \
+            -e MICRODUCK_AARCH64_RUST_SYSROOT=/opt/fsq-mainline-rust \
             -w /work "$verify_image" sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu \
             | tee "$REPORT_DIR/embedded-builder.txt"
+          test "$(grep '^rustc ' "$REPORT_DIR/embedded-builder.txt")" = "$(rustc --version)"
+          test "$(grep '^cargo ' "$REPORT_DIR/embedded-builder.txt")" = "$(cargo --version)"
       - name: Verify binary architecture and size
         run: |
           if [ ! -f "$BINARY_PATH" ]; then

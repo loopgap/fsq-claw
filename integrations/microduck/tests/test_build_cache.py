@@ -242,7 +242,8 @@ case "$1" in
             if [ "$CLAW_TEST_PROFILE" = microduck ]; then exit 0; fi
             exit 48
         fi
-        printf '%s\n' "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER-}" \
+        printf '%s\n' "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" "RUSTFLAGS=${RUSTFLAGS-}" \
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER-}" \
             "CC_x86_64_unknown_linux_gnu=${CC_x86_64_unknown_linux_gnu-}" \
             "AR_x86_64_unknown_linux_gnu=${AR_x86_64_unknown_linux_gnu-}" > "$CLAW_TEST_CARGO_ENV"
         printf '%s\n' "$@" > "$CLAW_TEST_CLAW_ARGS"
@@ -259,6 +260,8 @@ esac
                            CLAW_TEST_PROBE_ARGS=str(probe_arguments),
                            CLAW_TEST_GATEWAY_ARGS=str(gateway_arguments), ORIGIN="poison-origin")
         environment.pop("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", None)
+        environment.pop("MICRODUCK_CI_TOOLCHAIN", None)
+        environment["RUSTUP_TOOLCHAIN"] = "ambient-toolchain"
         targets = ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
         output = self.root / "packages"
         environment["MICRODUCK_BUILD_DIR"] = str(output)
@@ -274,8 +277,11 @@ esac
                 if requested_profile:
                     options.extend(["--profile", requested_profile])
                 cargo_profile = requested_profile or "embedded-release"
+                build_env = environment.copy()
+                if target == "aarch64-unknown-linux-gnu" and profile == "linux-embedded" and requested_profile is None:
+                    build_env["MICRODUCK_CI_TOOLCHAIN"] = "1.100.1"
                 result = subprocess.run(["sh", str(self.repo / "scripts/check-microduck-linux.sh"), *options, target],
-                                        env=environment, capture_output=True, text=True, timeout=10)
+                                        env=build_env, capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 48, result.stderr)
                 directory = output / "microduck" if profile == "microduck" else output
                 if cargo_profile == "release":
@@ -290,6 +296,9 @@ esac
                         "--target", target, "--profile", cargo_profile,
                     ])
                 values = dict(line.split("=", 1) for line in cargo_environment.read_text().splitlines())
+                self.assertEqual(values["RUSTUP_TOOLCHAIN"], build_env.get("MICRODUCK_CI_TOOLCHAIN", "1.99.1"))
+                if target == "aarch64-unknown-linux-gnu":
+                    self.assertIn(f"--sysroot={self.sysroot}", values["RUSTFLAGS"].split())
                 self.assertEqual(values.get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"),
                                  environment["MICRODUCK_X86_64_CC"])
                 self.assertEqual(values.get("CC_x86_64_unknown_linux_gnu"), environment["MICRODUCK_X86_64_CC"])

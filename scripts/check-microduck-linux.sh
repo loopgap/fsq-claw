@@ -29,7 +29,8 @@ esac
 output=${MICRODUCK_BUILD_DIR:-"$PWD/.tmp/microduck-linux-build"}
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
-export RUSTUP_TOOLCHAIN=1.99.1
+# Mainline CI mounts matching target libraries. Standalone deployments use the SDK pin.
+export RUSTUP_TOOLCHAIN="${MICRODUCK_CI_TOOLCHAIN:-1.99.1}"
 CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$output/target"}
 case "$CARGO_TARGET_DIR" in /*) ;; *) CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR" ;; esac
 export CARGO_TARGET_DIR
