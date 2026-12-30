@@ -41,7 +41,7 @@ SSH、传包和隧道必须遵循 [密码连接与部署规范](SSH.md)：只用
 | SSH 客户端片段 | [ssh/config.snippet](ssh/config.snippet) |
 | 静态/模型/真机测试分层 | [tests/README.md](tests/README.md) |
 | 能力覆盖、交叉验证状态与未完成项 | [tests/CAPABILITY-MATRIX.md](tests/CAPABILITY-MATRIX.md) |
-| 2026-12-11 部署与实机测试报告 | [TEST-REPORT.md §19–§20](TEST-REPORT.md)；证据索引 [deploy-22d01d5-20261211](../../.sisyphus/evidence/deploy-22d01d5-20261211/README.md) |
+| 2026-12-11 部署与实机测试报告 | [TEST-REPORT.md §19–§20](TEST-REPORT.md)。当时的证据索引仅保存在测试机本地的 `.sisyphus/evidence/deploy-22d01d5-20261211/README.md` |
 | 历史 PASS/FAIL/NOT_TESTED 报告 | [TEST-REPORT.md](TEST-REPORT.md)（2026-11-23 快照 + 2026-11-26/11-29 复测段） |
 | 测试覆盖总结：已测/未测清单、结论强度、P0–P2 补测顺序（2026-11-30） | [TEST-REPORT.md §17](TEST-REPORT.md) |
 | 2026-11-30 优化批次：D1/D15/D16/D18/D19 修复、板端 8/8 复测与开放项 | [TEST-REPORT.md §18](TEST-REPORT.md) |
@@ -344,7 +344,7 @@ B1 的 rsetup.service 会读取 config 分区的 /config/before.txt。镜像保�
 
 payload/ + install-board.sh 是镜像之外的板端覆盖安装路径，适合已经启动的测试板做增量验证。它不是当前镜像的主路径；当前镜像已经把 Claw/robotd/systemd 配置烘焙进去。
 
-> 2026-12-11T16:50+08 已用 22d01d5 candidate 重新生成 payload：`bundle` 7 文件（含 robotd）、MANIFEST 8 行；`SHA256-INDEX` 哈希 `39cf75addc8ccebb4e0e5266a3fa48c9aaa095a4822231dad5993ff25568ffb7`（17 文件、20,120,147 B）；旧产物归档在 `payload/previous-*`。candidate 的 claw/gateway/robotd 哈希与板端安装后一致，详见 [TEST-REPORT.md §19–§21](TEST-REPORT.md) 和 [`.sisyphus/evidence/deploy-22d01d5-20261211/README.md`](../../.sisyphus/evidence/deploy-22d01d5-20261211/README.md)。
+> 2026-12-11T16:50+08 已用 22d01d5 candidate 重新生成 payload：`bundle` 7 文件（含 robotd）、MANIFEST 8 行；`SHA256-INDEX` 哈希 `39cf75addc8ccebb4e0e5266a3fa48c9aaa095a4822231dad5993ff25568ffb7`（17 文件、20,120,147 B）；旧产物归档在 `payload/previous-*`。candidate 的 claw/gateway/robotd 哈希与板端安装后一致，详见 [TEST-REPORT.md §19–§21](TEST-REPORT.md)。当时的证据索引仅保存在测试机本地的 `.sisyphus/evidence/deploy-22d01d5-20261211/README.md`。
 
 如果确实要用，先按 [密码连接规范](SSH.md) 配好 `zero3` 别名、核对设备指纹，并取得本次传包、安装范围的授权。以下为 Bash 命令：
 

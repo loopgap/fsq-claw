@@ -37,4 +37,4 @@ python -B scripts/check-formal-models.py --include-advisory
 
 Promoting advisory models to the required gate is B14.4, which depends on
 P0 approval (B8). The model-to-real-case and source-anchor mapping for the
-advisory tier is in [`../.sisyphus/evidence/b14-formal/model-case-mapping.md`](../.sisyphus/evidence/b14-formal/model-case-mapping.md).
+advisory tier was stored only on the test machine at `.sisyphus/evidence/b14-formal/model-case-mapping.md` relative to the repository root.

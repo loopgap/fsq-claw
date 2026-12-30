@@ -194,7 +194,7 @@ SSH 登录后：
 
 ## 9. 2026-11-30 Windows 11 Mobile Hotspot 断连诊断
 
-真机：Radxa ZERO 3W（`fsq-test`，192.168.137.181）+ Windows 11 Mobile Hotspot（承载网络 `radxa-test`，主机侧 `Microsoft Wi-Fi Direct Virtual Adapter #2`，192.168.137.1/24）。原始证据见 [.sisyphus/evidence/npu-20261130-network/README.md](../../.sisyphus/evidence/npu-20261130-network/README.md)。
+真机：Radxa ZERO 3W（`fsq-test`，192.168.137.181）+ Windows 11 Mobile Hotspot（承载网络 `radxa-test`，主机侧 `Microsoft Wi-Fi Direct Virtual Adapter #2`，192.168.137.1/24）。这次诊断的原始证据仅保存在测试机本地的 `.sisyphus/evidence/npu-20261130-network/README.md`。
 
 ### 9.1 已确认事件
 
