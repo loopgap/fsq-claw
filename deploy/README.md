@@ -19,7 +19,7 @@
 
 | board-id | 机型 | 目录 |
 | --- | --- | --- |
-| `radxa-zero3w` | Radxa Zero 3W（RK3566，aarch64） | `deploy/radxa-zero3w/`（资料 `materials/`，交付物 `payload/`） |
+| `radxa-zero3w` | Radxa Zero 3W（RK3566，AArch64） | [板卡入口](radxa-zero3w/README.md)、[资料](radxa-zero3w/materials/README.md)、[运行包](radxa-zero3w/payload/README.md)、[镜像版本](radxa-zero3w/releases/README.md) |
 
 Radxa 连接与传包遵循 [密码连接与部署规范](radxa-zero3w/SSH.md)：禁用公钥认证，不生成或安装登录密钥，保持严格主机指纹校验。外部 SSH 技能及协同代理同样遵守。
 
@@ -46,4 +46,13 @@ Radxa 连接与传包遵循 [密码连接与部署规范](radxa-zero3w/SSH.md)�
 
 ## 与门禁的关系
 
-`scripts/quality-native-gates.py --gate deploy-script-contracts` 对 `deploy/` 下所有 `*.sh` 执行 `bash -n` 与 `shellcheck --severity=warning`（与 `scripts/deploy/` 同一套纪律）。新增板卡脚本自动纳入，不需要改门禁脚本。
+在仓库根目录运行以下命令，先构建健康探针，再核对部署脚本。
+
+```bash
+cargo build --locked -p claw --bin claw
+python -B scripts/quality-native-gates.py --gate deploy-script-contracts
+```
+
+入口委托给 [`xtask shell-static`](../xtask/src/shell_static.rs)。它对 `scripts/deploy/` 中登记的通用脚本和 `deploy/` 下自动发现的 `*.sh` 逐个执行 `bash -n`，跳过生成的 `payload/` 目录。ShellCheck 可用时按 `--severity=warning` 执行，缺失时记录 `SKIP`。另有健康探针和部署包布局回归。
+
+[Deployment Script Contracts](../.github/workflows/deploy-contracts.yml) 在 Linux 上手动触发，结果独立于主线 CI。板端测试的适用范围见 [Radxa 测试说明](radxa-zero3w/tests/README.md)。

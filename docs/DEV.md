@@ -26,16 +26,16 @@ Claw 采用 Windows-first、profile-driven 的开发方式。实现细节必须�
 
 | 依赖/用途 | 预计支持范围及验证状态 | 推荐版本 / 复现 pin |
 |---|---|---|
-| Rust 主项目 | 以 1.100.1 为当前验证起点，后续 stable 需按目标平台验证；尚无完整最低版本矩阵，不能据此声明 MSRV | 本机 stable 1.101.0 用于开发兼容性验证；`rust-toolchain.toml`、主线 CI、发布候选仍固定 1.100.1 |
+| Rust 主项目 | 以 1.100.1 为当前验证起点，后续 stable 需按目标平台验证，尚无完整最低版本矩阵 | `rust-toolchain.toml`、主线 CI 和发布候选固定 1.100.1 |
 | Python 主线脚本与 `tools/embodied` | `pyproject.toml` 与 `uv.lock` 声明 `>=3.15`；后续版本仍需验证；部分标准库编排代码保留 3.12 兼容不代表整个项目支持 3.12 | 推荐并固定主线本地/CI 3.15.3 |
 | uv | 以当前 0.13.15 为使用基线，后续兼容版本需验证，未建立最低版本矩阵 | 推荐 0.13.15；主线 CI/镜像固定该版本及其来源 |
 | 安全审计与发布合规工具 | 不放宽正式工具版本要求 | cargo-audit 0.22.1、cargo-cyclonedx 0.5.9、cargo-about 0.9.1；分别按 CI/生成器 pin 复现 |
 | Microduck / MuJoCo Python | 独立环境；不沿用主线 Python 的支持范围 | 推荐并固定 3.12.16；MuJoCo 环境固定 `mujoco-core==4.0.0`、`numpy==2.5.5` |
 | Linux 部署 SDK 与独立部署合同 CI | 受目标 GLIBC、ABI、sysroot 与上游 robotd 约束，不推定较新 SDK 兼容 | 私有 Rust sysroot 1.99.1；部署合同 CI 独立固定 Rust 1.99.1 / Python 3.15.2，以各自源码为准 |
 
-仓库根的 `rust-toolchain.toml` 固定 Rust。主线 CI、发布候选和本地门禁使用同一版本；开发时显式选择的 `+stable` 不替代正式 pin。升级时一起检查构建、缓存键和证据里的版本。Linux 交叉构建需要与设备镜像兼容的 GNU 链接器和 sysroot；Linux 私有部署 SDK 的 1.99.1 与本机 Windows stable 工具链分开管理。
+仓库根的 [`rust-toolchain.toml`](../rust-toolchain.toml) 固定主线版本。升级时一起核对构建、缓存键和证据中的版本。Linux 交叉构建还需要与设备镜像兼容的 GNU 链接器和 sysroot。主线 AArch64 构建与独立部署的 Rust 版本选择见 [Profile 与迁移验证](#profile-与迁移验证)。
 
-2026-12-29 的官方 rustup channel 更新日志记录 MSVC/GNU stable 为 1.101.0，channel 更新日期为 2026-12-24。本机 MSVC 的编译链接、测试、rustfmt、Clippy 自检及 `claw-api --all-targets` 检查通过，GNU 原生测试通过；该证据只覆盖这些检查，不代表整个 workspace、GUI 或部署链已在 1.101.0 通过。日志位于本机证据目录 `.sisyphus/evidence/microduck-rua-20261228/resume-20261229/` 的 `rust-update-msvc.log`、`rust-update-gnu.log`、`rust-verify.log` 与 `rust-gnu-verify.log`，不随源码分发。
+**历史兼容性检查**　2026-12-29 的官方 rustup channel 更新日志记录 MSVC/GNU stable 为 1.101.0，channel 更新日期为 2026-12-24。本机 MSVC 的编译链接、测试、rustfmt、Clippy 自检及 `claw-api --all-targets` 检查通过，GNU 原生测试通过；该证据只覆盖这些检查，不代表整个 workspace、GUI 或部署链已在 1.101.0 通过。日志位于本机证据目录 `.sisyphus/evidence/microduck-rua-20261228/resume-20261229/` 的 `rust-update-msvc.log`、`rust-update-gnu.log`、`rust-verify.log` 与 `rust-gnu-verify.log`，不随源码分发。
 
 Cargo 依赖的预计支持范围以各 `Cargo.toml` 的版本约束为准，实际复现版本以 `Cargo.lock` 为准。默认 caret 约束如 `tokio = "1"` 表示 `>=1.0.0, <2.0.0`，`reqwest = "0.12"` 表示 `>=0.12.0, <0.13.0`；这些范围是解析规则，不是每个版本都通过测试的声明。`sqlx = "=0.9.1"`、`libsqlite3-sys = "=0.39.1"` 和 GPUI 系列 `=0.3.0` 等精确 pin 继续保留；git revision、镜像 digest、下载摘要和原生 SDK pin 也不能改写为无上界的“及以上”。
 
@@ -207,7 +207,7 @@ quality_report.md
 
 这些入口均位于 `scripts/`。没有系统 Python 时，先用既有 uv 选择固定解释器，例如 `uv run --no-project --offline --no-python-downloads --python 3.15.3 python -B scripts/quality-check.py --list-stages`。后续命令中的 `python` 指该解释器。
 
-部署脚本静态检查继续复用 `xtask shell-static`：批量 `bash -n`、并行 shellcheck、健康探测自证和包布局回归仍由其唯一实现负责。板端需要的原生 shell 操作与 SDK 自证不属于门禁编排迁移。GUI 不再做 npm advisory；依赖审计以 Cargo 审计为准，不替代许可证、install scripts 或 GUI 源码审查。
+[部署脚本契约](../deploy/README.md#与门禁的关系) 由 `xtask shell-static` 逐个执行 `bash -n`、并行运行 ShellCheck，并验证健康探针及包布局。板端操作和 SDK 自证各用独立入口。GUI 依赖审计走 Cargo，许可证、安装脚本和 GUI 源码另行审查。
 
 ### 主线修复、证伪、测试与验收
 
@@ -414,13 +414,13 @@ Linux 验证的 Cargo home 与 target 共用仓库外的构建缓存，默认路
 
 ### 当前分发边界
 
-仓库包含根目录 `LICENSE`（MITNC-1.0）、合规材料生成入口 `scripts/generate-release-compliance.py` 和手动触发的 `.github/workflows/release-candidate.yml`。生成入口固定 cargo-cyclonedx 0.5.9、cargo-about 0.9.1，本地/CI 必须预装或缓存工具并离线运行。真实 CI 与合规工具链已执行，但当前候选尚未取得同一干净源码、锁文件和产物绑定的完整通过证据，发布资格仍为 `UNVERIFIED`；局部工具输出不等于完整 SBOM/许可证材料验收。release-candidate 需要同提交的 CI `quality_run_id`，校验质量与 CLI 二进制证据后组装未发布的 CLI 包、SBOM/许可证材料与严格 manifest，不绑定安装包产物。安装/启动/卸载 smoke、签名和 HIL 等资格分别依赖匹配证据，不能由本地工具测试替代。候选脚本保留 CLI 10/5 MiB、合规材料 16 MiB、总包 128 MiB 预算；预算本身不是产物或发布证明。版权主体（`fsq-claw contributors`）、许可（MITNC-1.0）和发布渠道（GitHub Releases，见[发布与产物](RELEASING.md)）已确定，外部发布仍需维护者授权与匹配的完整证据。
+[发布候选工作流](../.github/workflows/release-candidate.yml) 接收同一提交的 CI `quality_run_id`，验证五份二进制证据，再构建 Windows GPUI 并组装 CLI 包、合规材料和候选清单。合规工具准备与离线生成分开执行。手动核验、校验和与 GitHub Releases 操作见[发布与产物](RELEASING.md)。安装包、签名和 HIL 各自需要匹配的验收证据。
 
 ### GUI 品牌与应用图标
 
-GPUI 界面内嵌的图标位于 `crates/claw-gui/src/native/icons/`：窗口 `icon.ico`、128px 应用 PNG 和单色 `claw-mark-mono.svg`；这些是原生构建输入，不应手工修改。图标母图与生成脚本随 Tauri/React 退役一并由质量门禁线处理。
+Windows 构建通过 [`icon.rc`](../crates/claw-gui/src/native/icon.rc) 嵌入 `icons/icon.ico`。[原生主题](../crates/claw-gui/src/native/theme.rs) 的 `app_icon` 使用 `128x128.png`，`mark` 使用可着色的 `claw-mark-mono.svg`。这些文件位于 [`crates/claw-gui/src/native/icons/`](../crates/claw-gui/src/native/icons/)。
 
-界面导航使用 `ProductGlyph` 统一产品语义，发送、刷新、复制等通用操作继续使用 Lucide。新增图标必须保持 24px viewBox、currentColor 线性轮廓、可见焦点和 `aria-label`/文本状态，不得以 emoji 或孤立颜色替代状态含义。
+工具栏和导航图标复用 `Icon::draw` 的 24 单位网格。图标按钮应有可访问的名称、可见焦点和可辨认的状态文本。
 
 ### GUI 桌面壳生命周期
 
@@ -433,7 +433,9 @@ GPUI 界面内嵌的图标位于 `crates/claw-gui/src/native/icons/`：窗口 `i
 
 ### Profile 与迁移验证
 
-本地 `profiles` 阶段验证 feature graph 和 `embedded-release` 配置。唯一的 [验证镜像](../docker/verify.Dockerfile) 使用现代 Linux 库做原生检查，并用隔离的 glibc 2.31 SDK 生成双架构部署 ELF。在该镜像中运行以下命令，脚本默认构建两个目标，也接受单个目标参数。[CI 调用](../.github/workflows/quality.yml) 使用同一配方。
+本地 `profiles` 阶段检查精简配置和依赖边界。[验证镜像](../docker/verify.Dockerfile) 使用隔离的 glibc 2.31 SDK 构建部署 ELF。独立运行 `check-microduck-linux.sh` 默认选择 Rust 1.99.1，可同时构建两种架构或指定一个目标。
+
+[主线 AArch64 任务](../.github/workflows/quality.yml) 将 runner 的 `rustc --print sysroot` 只读挂载到容器，设置 `MICRODUCK_CI_TOOLCHAIN` 和 `MICRODUCK_AARCH64_RUST_SYSROOT`，并核对 `embedded-builder.txt` 中的 `rustc`、`cargo` 完整版本与宿主一致。以下命令供在验证镜像中独立运行。
 
 ```bash
 sh scripts/check-microduck-linux.sh
@@ -443,7 +445,7 @@ sh scripts/check-microduck-linux.sh --microduck --profile release aarch64-unknow
 sh scripts/check-microduck-linux.sh --microduck --profile release x86_64-unknown-linux-gnu
 ```
 
-前两条命令构建通用档，第三条构建 Microduck 研究档，最后两条选择性能优化并按架构分别输出。[构建目录与清单](../integrations/microduck/README.md#构建研究档)按 feature、profile 和 target 隔离。脚本对各档的 AArch64 宿主执行 8 MiB 上限。CI 选择通用档，另行检查宿主 ELF 架构、动态依赖、最高 glibc 符号版本、SHA-256 和 5 MiB 上限。两种架构均随包携带由锁定源码构建的私有 SQLite，宿主通过相对 RUNPATH 加载 `lib/claw/libsqlite3.so.0`。网关和私有库单独计量。设备发布前还需设备镜像和硬件在环测试，覆盖掉电恢复、存储耗尽、网络乱序和断开、看门狗、急停及长时间运行。
+前两条命令构建通用档，第三条构建 Microduck 研究档，最后两条选择性能优化并按架构分别输出。[构建目录与清单](../integrations/microduck/README.md#构建研究档)按 feature、profile 和 target 隔离。脚本对各档的 AArch64 宿主执行 8 MiB 上限。CI 选择通用档，另行检查宿主 ELF 架构、动态依赖、最高 glibc 符号版本、SHA-256 和 [7 MiB 上限](QUALITY_GATES.md#binary-size-budgets)。两种架构均随包携带由锁定源码构建的私有 SQLite，宿主通过相对 RUNPATH 加载 `lib/claw/libsqlite3.so.0`。网关和私有库单独计量。设备发布前还需设备镜像和硬件在环测试，覆盖掉电恢复、存储耗尽、网络乱序和断开、看门狗、急停及长时间运行。
 
 日常回归用统一 Docker 镜像运行构建契约、FakeIo 和[原生与受管执行对照](../integrations/microduck/README.md#原生与受管执行对照)。内核验证另记宿主和来宾的架构、内核配置、加速器和启动记录。在 x86_64 WSL 上，AMD64 来宾显式选择 KVM，同时核对 QMP 的 `query-kvm` 与来宾串口结果。ARM64 来宾用 TCG 验证引导和接口。调度尾延迟、温升与持续负载在匹配的原生平台测量，并记录实际抢占模式。
 
@@ -481,7 +483,7 @@ python -B scripts/quality-native-gates.py --gate root-hygiene
 文档只写可由当前代码、测试或 CI 产物证明的事实：
 
 - 不记录未经同一提交复测的性能、启动时间、测试数量或质量分数。
-- “5 MiB”分别是 AArch64 `linux-embedded`、Linux x86_64 `minimal` 与 Windows x86_64 `minimal` 的 CI 产物门槛；不代表其他 profile/target 的当前大小，也不构成实机运行证明。
+- 引用 [CI 包体上限](QUALITY_GATES.md#binary-size-budgets) 时注明 target、feature 和 Cargo profile。产物实测值与长期优化趋势另附同条件的测量记录。
 - SHA-256 audit chain 使用 `tamper-evident`，不能写成 `tamper-proof`。
 - SQLite 快照只发生在启停边界，不写成连续备份或零数据丢失。
 - 机器人 TCP 与通用 UDP telemetry 写成可信 transport 假设，不能写成安全通道；UDP 不得进入执行器命令配置。

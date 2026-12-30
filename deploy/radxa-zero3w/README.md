@@ -6,11 +6,11 @@
 
 SSH、传包和隧道必须遵循 [密码连接与部署规范](SSH.md)：只用密码，显式禁用公钥认证，不生成或安装登录密钥。客户端、AI 代理和外部 SSH 技能都使用这份规范；设备指纹继续严格核对。
 
-> 当前唯一交付（2026-12-21）：[general-r5 SSH headless 一致镜像](R5-CONSISTENCY-COMPARISON.md)，网盘发布层见 [releases/2026-12-21-1g/](releases/2026-12-21-1g/README.md)。已纳入 Host、模型、服务、locale 和 LAN 修复。LAN 首启自动选择实际私有地址并生成板端证书，无固定 DHCP 地址或共享私钥。它从已验证的 pwfix2 派生，保守移除桌面/浏览器和非中英文 locale，保留硬件、媒体、开发工具与通用能力。最终哈希以 `D:/Radxa/final/` 的 `.sha256` 为准。2026-12-20 已重刷实板，LAN 首启、HTTPS 页面与运行时、蓝牙、相机采集、ONNX 和 NPU 推理通过；真实 DHCP 漂移 `.80→.97→.80` 已验证。相机近黑因外壳未开，优化 `exposure=4095,gain=8192` 后实板抓图可见，链路正常。当前 `c1c24…` netwatch final 尚未整盘重刷，实板验证对象为上一版 `77b94914…` 加同等 helper 资产哈希一致。证据见 `.sisyphus/evidence/radxa-image-20261220-board-verify/` 和 `.sisyphus/evidence/radxa-image-20261221-new-board/`。
+**镜像版本**　[2026-12-21-1g](releases/2026-12-21-1g/README.md) 记录 general-r5 SSH headless 镜像的压缩包、原始镜像和 SHA-256。该版本保留 Host、Gateway、Microduck、模型和开发工具。LAN 首启选择实际私有地址并生成板端证书。
 
-> 文档分层：当前镜像事实与验证结果以 [R5-CONSISTENCY-COMPARISON.md](R5-CONSISTENCY-COMPARISON.md) 为准；操作步骤以 [FLASHING.md](FLASHING.md) 为准；本文件提供概览和入口；`tests/`、`TEST-REPORT.md`、`R2/R3/R4-*.md` 与 `image/IMAGE-FIX-PLAN.md` 是历史记录，不覆盖当前镜像结论；发布事实按版本放 [releases/](releases/README.md)。镜像哈希冲突时以 `.sha256` 和实测值为准。
+**历史实机范围**　2026-12-20 的重刷验证使用 `77b94914…` 镜像，覆盖 LAN 首启、HTTPS、蓝牙、相机、ONNX、NPU 与 DHCP 地址变更。最终 `c1c24…` 镜像中的 netwatch 辅助文件已比对哈希，完整镜像仍待重新刷写验证。差异见 [R5 一致性对照](R5-CONSISTENCY-COMPARISON.md)。这批实测记录位于测试机的 `.sisyphus/evidence/radxa-image-20261220-board-verify/` 和 `.sisyphus/evidence/radxa-image-20261221-new-board/`。
 
-> 当前网盘发布层：[2026-12-21-1g — Radxa Zero 3W 1G + Microduck](releases/2026-12-21-1g/README.md)，20 个 zip 分片，蓝奏云 [发布目录](https://wwbmu.lanzoue.com/b01giko03e) / 密码 `gufq`。
+刷写和首启见 [FLASHING.md](FLASHING.md)，已发布镜像按版本查阅 [releases/](releases/README.md)。[测试索引](tests/ASSET-INDEX.md) 列出当前脚本。历史矩阵保存在 [tests/history/](tests/history/)，历史实机记录见 [TEST-REPORT.md](TEST-REPORT.md)。
 
 > 历史快照：本文既有镜像与板端结果记录于 2026-11-21—2026-11-30，保留原构建与配置身份，不证明后续提交；2026-12-11 的部署、实机与镜像固化测试作为独立附录记录在 [TEST-REPORT.md §19–§21](TEST-REPORT.md)。工作区进度见[主线任务看板](../../docs/specs/2026-12-04-mainline-task-board.md)。**以下历史段落中列出的 `D:/Radxa/final` 旧文件均已删除；只保留测试结论和哈希审计，不代表当前可下载文件。**
 
@@ -55,9 +55,9 @@ SSH、传包和隧道必须遵循 [密码连接与部署规范](SSH.md)：只用
 | 全功能并发/agent 准入压测脚本 | [tests/full-load/README.md](tests/full-load/README.md) |
 | 镜像是否需要修/修复顺序 | [image/IMAGE-FIX-PLAN.md](image/IMAGE-FIX-PLAN.md) |
 
-> 现状边界（2026-11-30 01:58 +08）：canonical `/opt/fsq-claw` 已装入 2026-11-30 优化批次构建（`bin/claw` sha256 `a3bc0245…84a0`，基线 HEAD 38ceb4c + 未提交修复）；数据根 `/var/lib/claw-agent-v5`；板端 01:54 重启后三项服务 active，`restart-state` 1/15、2/hour、`permit_pending=false`。8 项参数矩阵 **8/8 PASS**（含 `probe_storage_ledger`），`test-health-probe.sh` **36/36 PASS**，`health-probe.sh --json` **7/7 且 7 行纯 NDJSON**（原始文件已取回），安装根 `deploy verify` PASS（docs 与 `board/health-probe.sh` 回灌后 MANIFEST **31/31 OK**、file-count=30）。D1/D15/D16/D18/D19 已修复；D17（terminal cancel 502，文档既定）为观察项；D2/D3/D4/D5/D6/D7/D8/D12/D14 仍开放。本批次未提交，dirty 树含其他会话文件，不能宣称 VERIFIED。备份：`/root/backups/opt-fsq-claw-20261130T0105Z.tgz`、docs 旧副本 `/root/backups/monitor-contract-20261130T0155Z.md`；细节 [TEST-REPORT.md §18](TEST-REPORT.md)、[UPGRADE.md §1.10](UPGRADE.md)。**板端 02:08 复查 SSH 再次超时**（重启后 01:54–02:01 窗口内全部证据已取回）；**qemu/单次板端结果不等于长稳或物理安全**；板端矩阵入口 [tests/param-matrix/README.md](tests/param-matrix/README.md)。
+> 历史部署快照（2026-11-30 01:58 +08）：canonical `/opt/fsq-claw` 已装入 2026-11-30 优化批次构建（`bin/claw` sha256 `a3bc0245…84a0`，基线 HEAD 38ceb4c + 未提交修复）；数据根 `/var/lib/claw-agent-v5`；板端 01:54 重启后三项服务 active，`restart-state` 1/15、2/hour、`permit_pending=false`。8 项参数矩阵 **8/8 PASS**（含 `probe_storage_ledger`），`test-health-probe.sh` **36/36 PASS**，`health-probe.sh --json` **7/7 且 7 行纯 NDJSON**（原始文件已取回），安装根 `deploy verify` PASS（docs 与 `board/health-probe.sh` 回灌后 MANIFEST **31/31 OK**、file-count=30）。D1/D15/D16/D18/D19 已修复；D17（terminal cancel 502，文档既定）为观察项；D2/D3/D4/D5/D6/D7/D8/D12/D14 仍开放。本批次未提交，dirty 树含其他会话文件，不能宣称 VERIFIED。备份：`/root/backups/opt-fsq-claw-20261130T0105Z.tgz`、docs 旧副本 `/root/backups/monitor-contract-20261130T0155Z.md`；细节 [TEST-REPORT.md §18](TEST-REPORT.md)、[UPGRADE.md §1.10](UPGRADE.md)。**板端 02:08 复查 SSH 再次超时**（重启后 01:54–02:01 窗口内全部证据已取回）；**qemu/单次板端结果不等于长稳或物理安全**；板端矩阵入口 [tests/param-matrix/README.md](tests/param-matrix/README.md)。
 
-## 2. 30 秒快速开始
+## 2. 快速开始
 
 当前镜像：1,551,380,940 bytes；SHA-256 `c1c24ce986c803f30f3d9abc81049bf5d78212e0073b53e55c773f101cf8a078`。lean 变体：仅不烘焙 tests/board 诊断脚本；Microduck/robotd/ONNX/模型保留，测试资产经 SSH 注入。实板已重刷上一版 lean final（`77b94914…`）并逐字节验证；当前 netwatch final 新增的 watchdog/camera helper 与 unit 已在 `192.168.137.86` 安装，文件哈希与镜像内一致，整盘尚未重刷 `c1c24…`。仅本地，未上传云盘。
 
@@ -77,7 +77,7 @@ Rufus 内：
 4. 如果 Rufus 仍要求分区方案（ISO 模式），选 GPT + UEFI；
 5. START → 确认清空该卡 → 等待完成 → 安全弹出。
 
-上板后：
+上板后，先按 [SSH 说明](SSH.md) 配置别名。`zero3` 使用 mDNS 域名 `fsq-test.local`。
 
     # 镜像默认主机名 fsq-test；LAN 支持 mDNS 时：
     ssh zero3
@@ -312,7 +312,7 @@ B1 的 rsetup.service 会读取 config 分区的 /config/before.txt。镜像保�
 - RSDK：/home/radxa/radxa/rsdk，固定 commit 912ae8a7a798acbd09cc2f65db7ff683deb191e3；
 - /usr/local/bin/rsdk 已加入 PATH；
 - aarch64 qemu binfmt、systemd-nspawn、kpartx、dmsetup、shellcheck、jq、xz、python3 可用；
-- WSL `radxa` 用户已有 Rust 1.99.1 和 aarch64 target；payload 仍是预编译产物。修改 Rust 源码后必须按 [wsl/README.md](wsl/README.md) 使用匹配的 glibc/SDK 重建，不能直接把 Ubuntu 24.04 的 glibc 2.39 二进制带进 B1（glibc 2.36）。
+- 独立部署使用 Rust 1.99.1 与 AArch64 目标。`payload/` 由 [`stage-payload.sh`](stage-payload.sh) 生成，重建时按 [WSL 说明](wsl/README.md) 选择匹配的 glibc 和 SDK。Ubuntu 24.04 的 glibc 2.39 构建不能直接部署到使用 glibc 2.36 的 B1。主线 CI 交叉构建的版本选择见 [Profile 与迁移验证](../../docs/DEV.md#profile-与迁移验证)。
 
 配置步骤和检查命令见 [wsl/README.md](wsl/README.md)。
 
@@ -383,12 +383,15 @@ payload/ + install-board.sh 是镜像之外的板端覆盖安装路径，适合�
     ├── FLASHING.md               # Windows + Rufus + 首启 + SSH
     ├── NETWORKING.md             # 单测试 Wi-Fi、mDNS、Windows/Android/iPhone
     ├── TROUBLESHOOTING.md        # 排障手册
-    ├── UPGRADE.md                # 升到新构建：2026-11-29 HEAD 38ceb4c + 2026-11-30 优化批次；canonical /opt/fsq-claw、D1/D15/D16/D19、历史 11-26 迁移
+    ├── UPGRADE.md                # 旧版运行包迁移与回退记录
+    ├── SSH.md                    # SSH 登录、传包和隧道
+    ├── releases/                 # 按版本归档的镜像说明与下载校验
+    ├── assets/                   # 模型、夹具与离线依赖说明
     ├── board.env                 # 板卡事实源
     ├── image/                    # 镜像 staging/overlay/unit/templates
     ├── wsl/                      # WSL 环境脚本与说明
     ├── tools/                    # Rufus、校验脚本（exe 不入 git）
-    ├── payload/                  # 板端 bundle/board（含本地归档）
+    ├── payload/                  # stage-payload.sh 生成的 bundle、board 和校验清单
     ├── systemd/                  # 板端旧路径单元
     ├── ssh/                      # SSH 片段
     ├── materials/                # 板卡资料与出处
