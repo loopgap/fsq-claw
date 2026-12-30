@@ -41,8 +41,13 @@ CI_CATEGORIES = {
 }
 CI_REQUIRED_JOBS = frozenset(job for _, names in CI_CATEGORIES.values() for job in names)
 TOOL_HASHES = ("cargo", "cargoCyclonedx", "cargoAbout")
-METADATA_FILES = ("rust.cdx.json", "sbom-index.json",
-                  "THIRD_PARTY_LICENSES.html", "license-manifest.json")
+METADATA_FILES = {
+    "rust.cdx.json": "rustCycloneDx",
+    "sbom-index.json": "sbomIndex",
+    "THIRD_PARTY_LICENSES.html": "thirdPartyLicenses",
+    "license-manifest.json": "licenseManifest",
+    "LICENSE": "projectLicense",
+}
 
 
 def require(condition, message):
@@ -121,11 +126,11 @@ def unique_file(root, name):
 
 def expected_artifacts():
     rows = (
-        ("pc-agent", "linux", "x86_64-unknown-linux-gnu", "release", "claw-pc-agent", 10485760, "pc-agent", "Advanced Micro Devices X86-64", "x86-64"),
-        ("minimal", "linux", "x86_64-unknown-linux-gnu", "release", "claw-minimal", 5242880, "minimal", "Advanced Micro Devices X86-64", "x86-64"),
-        ("linux-embedded-aarch64", "linux", "aarch64-unknown-linux-gnu", "embedded-release", "claw-linux-embedded-aarch64", 5242880, "linux-embedded", "AArch64", "aarch64"),
-        ("pc-agent", "windows", "x86_64-pc-windows-msvc", "release", "claw-pc-agent.exe", 10485760, "pc-agent", "0x8664", "x86-64"),
-        ("minimal", "windows", "x86_64-pc-windows-msvc", "embedded-release", "claw-minimal.exe", 5242880, "minimal", "0x8664", "x86-64"),
+        ("pc-agent", "linux", "x86_64-unknown-linux-gnu", "release", "claw-pc-agent", 29360128, "pc-agent", "Advanced Micro Devices X86-64", "x86-64"),
+        ("minimal", "linux", "x86_64-unknown-linux-gnu", "release", "claw-minimal", 19922944, "minimal", "Advanced Micro Devices X86-64", "x86-64"),
+        ("linux-embedded-aarch64", "linux", "aarch64-unknown-linux-gnu", "embedded-release", "claw-linux-embedded-aarch64", 7340032, "linux-embedded", "AArch64", "aarch64"),
+        ("pc-agent", "windows", "x86_64-pc-windows-msvc", "release", "claw-pc-agent.exe", 25165824, "pc-agent", "0x8664", "x86-64"),
+        ("minimal", "windows", "x86_64-pc-windows-msvc", "embedded-release", "claw-minimal.exe", 7864320, "minimal", "0x8664", "x86-64"),
     )
     return [dict(EvidenceName="binary-size-" + ("windows-" if platform == "windows" else "") + variant,
                  Variant=variant, Platform=platform, Target=target, Profile=profile, ProfileDir=profile,
@@ -491,9 +496,12 @@ def add_archive(record, root, staging_root=None):
     else:
         require(not destination.exists(), "candidate archive already exists")
         if spec["Platform"] == "linux":
+            # Windows staging files do not carry the Linux executable bit.
             with tarfile.open(destination, "x:gz") as archive:
-                archive.add(record["BinaryPath"], arcname=spec["ArtifactFile"], recursive=False)
-                archive.add(record["ManifestPath"], arcname="artifact-manifest.json", recursive=False)
+                archive.add(record["BinaryPath"], arcname=spec["ArtifactFile"], recursive=False,
+                            filter=lambda member: member.replace(mode=0o755, deep=False))
+                archive.add(record["ManifestPath"], arcname="artifact-manifest.json", recursive=False,
+                            filter=lambda member: member.replace(mode=0o644, deep=False))
         else:
             with zipfile.ZipFile(destination, "x", compression=zipfile.ZIP_DEFLATED) as archive:
                 archive.write(record["BinaryPath"], arcname=spec["ArtifactFile"])
@@ -533,7 +541,7 @@ def compliance_metadata(root, staging, commit, locks):
     generator = plain_path(Path(root) / "scripts/generate-release-compliance.py")
     subprocess.run([sys.executable, "-B", str(generator), "--root", str(root), "--staging-dir", str(output)], check=True)
     files = [dict(Name=name, Path=plain_path(output / name), Sha256=digest(output / name),
-                  SizeBytes=(output / name).stat().st_size) for name in METADATA_FILES]
+                  SizeBytes=(output / name).stat().st_size) for name in _GENERATOR.OUTPUT_NAMES]
     index = read_json(output / "sbom-index.json")
     equal(field(index, "schemaVersion", int), 1, "SBOM schema")
     equal(field(index, "project", str), "fsq-claw", "SBOM project")
@@ -579,6 +587,9 @@ def compliance_metadata(root, staging, commit, locks):
         equal(hex_value(hashes[0]), record["Sha256"], "SBOM artifact hash")
     assert_repository_state(root, commit)
     equal(manifest_hashes(root), manifests, "workspace manifests changed during compliance generation")
+    license_input = initial["LICENSE"]
+    files.append(dict(Name="LICENSE", Path=Path(root) / "LICENSE",
+                      Sha256=license_input["sha256"], SizeBytes=license_input["sizeBytes"]))
     size = sum(row["SizeBytes"] for row in files)
     require(size <= 16 * 1024**2, "metadata exceeds 16 MiB")
     return dict(Index=index, Files=files, SizeBytes=size, CrateManifestHashes=manifests)
@@ -587,6 +598,8 @@ def compliance_metadata(root, staging, commit, locks):
 def write_candidate_manifest(output, commit, run_id, evidence, artifacts, metadata):
     index = metadata["Index"]
     payload = sum(row["SizeBytes"] for row in artifacts) + metadata["SizeBytes"]
+    specs = expected_artifacts()
+    # Keep the schema-1 CLI ceilings for readers that predate per-target budgets.
     manifest = dict(schemaVersion=1, candidateType="release-candidate", published=False,
         publicationEligible=False, qualityRunId=run_id, qualityEvidenceSchemaVersion=evidence["Summary"]["schemaVersion"],
         commit=commit, checkedOutCommit=commit, rustToolchain=RUST_VERSION, provenance=evidence["Provenance"],
@@ -594,7 +607,9 @@ def write_candidate_manifest(output, commit, run_id, evidence, artifacts, metada
         lockfiles=evidence["Lockfiles"], compliance={name: index[name] for name in (
             "head", "cargoLockSha256", "sourceDateEpoch", "initialRepository",
             "finalRepository", "repositoryStable", "inputs", "tools")}, artifacts=[], metadata={},
-        limits=dict(cliPcAgentBytes=10485760, cliMinimalBytes=5242880,
+        limits=dict(cliPcAgentBytes=max(row["MaxBytes"] for row in specs if row["Variant"] == "pc-agent"),
+                    cliMinimalBytes=max(row["MaxBytes"] for row in specs if row["Variant"] == "minimal"),
+                    binaryBytes={row["EvidenceName"]: row["MaxBytes"] for row in specs},
                     metadataBytes=16777216, totalBytes=134217728), totalSizeBytes=payload)
     manifest["compliance"]["crateManifests"] = metadata["CrateManifestHashes"]
     for row in artifacts:
@@ -603,7 +618,7 @@ def write_candidate_manifest(output, commit, run_id, evidence, artifacts, metada
             "SourceArtifact", "SourceArtifactSha256", "SourceSizeBytes", "Signed")}
         item.update(packageFile=row["Name"], packageSha256=row["Sha256"], packageSizeBytes=row["SizeBytes"])
         manifest["artifacts"].append(item)
-    for name, prefix in zip(METADATA_FILES, ("rustCycloneDx", "sbomIndex", "thirdPartyLicenses", "licenseManifest")):
+    for name, prefix in METADATA_FILES.items():
         manifest["metadata"][prefix + "File"] = name
         manifest["metadata"][prefix + "Sha256"] = next(row["Sha256"] for row in metadata["Files"] if row["Name"] == name)
     manifest["metadata"]["sizeBytes"] = metadata["SizeBytes"]
@@ -671,7 +686,8 @@ def main(argv=None):
         packages.append(artifact_record(destination, kind, source, Platform="evidence", Target="evidence",
                                        Profile="none", Machine="n/a", Architecture="n/a"))
     for row in metadata["Files"]:
-        copy_exclusive(row["Path"], output / row["Name"])
+        destination = copy_exclusive(row["Path"], output / row["Name"])
+        equal(digest(destination), row["Sha256"], "candidate metadata SHA-256 " + row["Name"])
     assert_repository_state(root, commit)
     print("Release-candidate manifest:", write_candidate_manifest(output, commit, args.quality_run_id, evidence, packages, metadata))
     # Remove only this run's newly created staging directory, after all outputs

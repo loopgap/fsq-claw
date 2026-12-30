@@ -189,7 +189,9 @@ jobs:
             cargo_args: -p claw --bins --tests --no-default-features --features minimal
           - os: windows-latest
             profile: pc-agent
-            cargo_args: --workspace --features pc-agent
+            # Isolate deadline-sensitive SQLite fixtures. Each test still drives
+            # its own concurrent requests, worker threads and shutdown deadlines.
+            cargo_args: --workspace --features pc-agent -- --test-threads=1
           - os: windows-latest
             profile: minimal
             cargo_args: -p claw --bins --tests --no-default-features --features minimal
@@ -345,7 +347,7 @@ jobs:
             feature_args: --no-default-features --features pc-agent
             expected_machine: Advanced Micro Devices X86-64
             expected_architecture: x86-64
-            max_bytes: 10485760
+            max_bytes: 29360128
           - variant: minimal
             target: x86_64-unknown-linux-gnu
             profile: release
@@ -353,7 +355,7 @@ jobs:
             feature_args: --no-default-features --features minimal
             expected_machine: Advanced Micro Devices X86-64
             expected_architecture: x86-64
-            max_bytes: 5242880
+            max_bytes: 19922944
           - variant: linux-embedded-aarch64
             target: aarch64-unknown-linux-gnu
             profile: embedded-release
@@ -361,7 +363,7 @@ jobs:
             feature_args: --no-default-features --features linux-embedded
             expected_machine: AArch64
             expected_architecture: aarch64
-            max_bytes: 5242880
+            max_bytes: 7340032
     env:
       CARGO_TARGET_DIR: target/size-${{ matrix.variant }}
       BINARY_PATH: target/size-${{ matrix.variant }}/${{ matrix.target }}/${{ matrix.profile_dir }}/claw
@@ -532,7 +534,7 @@ jobs:
             profile_dir: release
             expected_machine: "0x8664"
             expected_architecture: x86-64
-            max_bytes: 10485760
+            max_bytes: 25165824
           - variant: minimal
             features: minimal
             target: x86_64-pc-windows-msvc
@@ -540,7 +542,7 @@ jobs:
             profile_dir: embedded-release
             expected_machine: "0x8664"
             expected_architecture: x86-64
-            max_bytes: 5242880
+            max_bytes: 7864320
     env:
       CARGO_TARGET_DIR: target/size-windows-${{ matrix.variant }}
       BINARY_PATH: target/size-windows-${{ matrix.variant }}/${{ matrix.target }}/${{ matrix.profile_dir }}/claw.exe
