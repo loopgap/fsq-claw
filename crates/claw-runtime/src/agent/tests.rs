@@ -1330,16 +1330,31 @@ async fn durable_request_fixture(
     crate::GraphOwner,
     Arc<crate::ActivePermit>,
 ) {
-    let limits = claw_api::ResourceLimits::default();
-    let budget = claw_api::TaskBudget::new(limits.clone(), std::time::Instant::now()).unwrap();
-    let admission = crate::AdmissionBudget::new(8, 16).unwrap();
-    let permit = Arc::new(admission.try_enter().unwrap().start().await.unwrap());
-    budget.attach_work_lifetime(permit.clone()).unwrap();
+    durable_request_fixture_with_limits(claw_api::ResourceLimits::default(), url, trace_id, message)
+        .await
+}
+
+async fn durable_request_fixture_with_limits(
+    limits: claw_api::ResourceLimits,
+    url: &str,
+    trace_id: &str,
+    message: &str,
+) -> (
+    claw_api::TaskBudget,
+    Arc<crate::SessionManager>,
+    crate::GraphOwner,
+    Arc<crate::ActivePermit>,
+) {
     let ledger = Arc::new(crate::SessionManager::new(url).await.unwrap());
     ledger
         .bind_storage_limits(limits.storage, 30)
         .await
         .unwrap();
+    // Start the request clock after database setup, before admission and durable writes.
+    let budget = claw_api::TaskBudget::new(limits, std::time::Instant::now()).unwrap();
+    let admission = crate::AdmissionBudget::new(8, 16).unwrap();
+    let permit = Arc::new(admission.try_enter().unwrap().start().await.unwrap());
+    budget.attach_work_lifetime(permit.clone()).unwrap();
     let owner = crate::GraphOwner {
         namespace: "runtime".to_string(),
         thread_id: trace_id.to_string(),
@@ -4368,58 +4383,6 @@ fn agent_tool_profile_projects_skill_dependencies_from_the_original_catalog() {
     assert_eq!(serde_json::to_vec(templates.as_ref()).unwrap(), original);
 }
 
-/// Variant of [`durable_request_fixture`] with explicit resource limits so a
-/// test can shrink the task budget's window.
-async fn durable_request_fixture_with_limits(
-    limits: claw_api::ResourceLimits,
-    url: &str,
-    trace_id: &str,
-    message: &str,
-) -> (
-    claw_api::TaskBudget,
-    Arc<crate::SessionManager>,
-    crate::GraphOwner,
-    Arc<crate::ActivePermit>,
-) {
-    let budget = claw_api::TaskBudget::new(limits.clone(), std::time::Instant::now()).unwrap();
-    let admission = crate::AdmissionBudget::new(8, 16).unwrap();
-    let permit = Arc::new(admission.try_enter().unwrap().start().await.unwrap());
-    budget.attach_work_lifetime(permit.clone()).unwrap();
-    let ledger = Arc::new(crate::SessionManager::new(url).await.unwrap());
-    ledger
-        .bind_storage_limits(limits.storage, 30)
-        .await
-        .unwrap();
-    let owner = crate::GraphOwner {
-        namespace: "runtime".to_string(),
-        thread_id: trace_id.to_string(),
-        request_id: format!("request-{trace_id}"),
-        trace_id: trace_id.to_string(),
-    };
-    let identity = crate::RequestIdentity {
-        namespace: &owner.namespace,
-        thread_id: &owner.thread_id,
-        request_id: &owner.request_id,
-        trace_id: &owner.trace_id,
-        snapshot_fingerprint: "fixture-snapshot",
-    };
-    let start = ledger
-        .begin_request_with_agent_and_profile_and_input_bounded_with_budget(
-            identity,
-            message,
-            "default-agent",
-            &format!("run-{trace_id}"),
-            &crate::AgentToolProfile::all(),
-            &[],
-            None,
-            &budget.checkpoint().unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(start, crate::RequestStart::Created(_)));
-    (budget, ledger, owner, permit)
-}
-
 /// Provider for the skill model-call fence tests: parks until released so a
 /// test controls exactly when the response arrives, counts logical calls,
 /// and can delay before completing.
@@ -4507,14 +4470,7 @@ impl Provider for SkillProbeProvider {
 
 #[tokio::test]
 async fn skill_model_call_times_out_without_blocking_on_the_provider() {
-    // The managed provider path refuses to start with less than one second
-    // of ordinary budget left (process.rs). A two-second budget leaves under
-    // one second of headroom for the pre-provider reservation work, which
-    // the suite's parallel load pushed past that floor (2026-11-17: 2/2
-    // in-suite failures, solo passes), so the pre-flight refusal raced the
-    // deadline. Four seconds keep the same semantics — the budget deadline
-    // still fires while the provider is parked, well inside the outer
-    // 10-second guard — while tripling the loaded-machine headroom.
+    // The request deadline must expire while the provider is parked.
     let mut limits = claw_api::ResourceLimits::default();
     limits.run.max_duration_ms = 4_000;
     limits.recovery_reserved_ms = 100;
@@ -4523,19 +4479,20 @@ async fn skill_model_call_times_out_without_blocking_on_the_provider() {
     std::fs::File::create(&database).unwrap();
     let url = format!("sqlite://{}", database.to_string_lossy().replace('\\', "/"));
     let trace_id = "skill-timeout-trace";
-    let (budget, ledger, owner, _permit) =
-        durable_request_fixture_with_limits(limits, &url, trace_id, "skill timeout probe").await;
     let provider = SkillProbeProvider::parked();
-    let clock = Arc::new(crate::TaskVersionClock::default());
-    let issued = clock.bump(&owner.thread_id);
-    let mut agent = Agent::new(
+    let agent = Agent::new(
         provider.clone() as Arc<dyn Provider>,
         vec![],
         AgentConfig::default(),
-    )
-    .with_task_budget(budget.clone())
-    .with_request_ledger(ledger.clone())
-    .with_task_version_clock(Arc::clone(&clock));
+    );
+    let (budget, ledger, owner, _permit) =
+        durable_request_fixture_with_limits(limits, &url, trace_id, "skill timeout probe").await;
+    let clock = Arc::new(crate::TaskVersionClock::default());
+    let issued = clock.bump(&owner.thread_id);
+    let mut agent = agent
+        .with_task_budget(budget.clone())
+        .with_request_ledger(ledger)
+        .with_task_version_clock(clock);
     agent.set_graph_owner(owner.clone());
     let request = agent.build_request().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);

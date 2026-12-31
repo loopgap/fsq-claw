@@ -29,8 +29,13 @@ pub enum ResourceError {
 pub struct BootClock {
     /// Kernel boot identifier.
     pub boot_id: String,
-    /// Milliseconds since boot, rounded down from `/proc/uptime`.
+    /// Milliseconds since boot including suspend, rounded down to the wire precision.
     pub uptime_ms: u64,
+}
+
+impl BootClock {
+    /// Older peers read centiseconds from `/proc/uptime` and reject future timestamps.
+    pub const PRECISION_MS: u64 = 10;
 }
 
 /// Version of the hierarchy serving an individual controller.
@@ -990,27 +995,16 @@ mod linux {
         }))
     }
 
-    fn parse_uptime(text: &str) -> Result<u64, ResourceError> {
-        let value = text
-            .split_whitespace()
-            .next()
-            .ok_or_else(|| ResourceError::InvalidData("empty uptime".into()))?;
-        let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-        if whole.is_empty()
-            || !whole.bytes().all(|b| b.is_ascii_digit())
-            || !fraction.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(ResourceError::InvalidData("invalid uptime".into()));
+    fn boot_millis(stamp: rustix::time::Timespec) -> Result<u64, ResourceError> {
+        if !(0..1_000_000_000).contains(&stamp.tv_nsec) {
+            return Err(ResourceError::InvalidData(
+                "invalid boot nanoseconds".into(),
+            ));
         }
-        let seconds = number(whole, "uptime seconds")?;
-        let mut millis = 0u64;
-        for (index, digit) in fraction.bytes().take(3).enumerate() {
-            millis += u64::from(digit - b'0') * [100, 10, 1][index];
-        }
-        seconds
-            .checked_mul(1000)
-            .and_then(|value| value.checked_add(millis))
-            .ok_or_else(|| ResourceError::InvalidData("uptime overflow".into()))
+        let millis = std::time::Duration::try_from(stamp)
+            .and_then(|elapsed| u64::try_from(elapsed.as_millis()))
+            .map_err(|_| ResourceError::InvalidData("boot time out of range".into()))?;
+        Ok(millis - millis % BootClock::PRECISION_MS)
     }
 
     fn parse_boot_id(text: &str) -> Result<String, ResourceError> {
@@ -1030,8 +1024,12 @@ mod linux {
     }
 
     pub(super) fn read_boot_clock() -> Result<BootClock, ResourceError> {
+        use rustix::time::{DynamicClockId, clock_gettime_dynamic};
+
         let boot_id = parse_boot_id(&required(Path::new("/proc/sys/kernel/random/boot_id"))?)?;
-        let uptime_ms = parse_uptime(&required(Path::new("/proc/uptime"))?)?;
+        let stamp = clock_gettime_dynamic(DynamicClockId::Boottime)
+            .map_err(|error| ResourceError::Unavailable(format!("CLOCK_BOOTTIME: {error}")))?;
+        let uptime_ms = boot_millis(stamp)?;
         Ok(BootClock { boot_id, uptime_ms })
     }
 
@@ -1674,11 +1672,17 @@ mod linux {
 
         #[test]
         fn boot_clock_parses_without_float_or_rounding_up() {
-            assert_eq!(parse_uptime("123.4569 88.00\n").unwrap(), 123_456);
-            assert_eq!(parse_uptime("1.2 0\n").unwrap(), 1_200);
-            assert_eq!(parse_uptime("7 0\n").unwrap(), 7_000);
-            assert!(parse_uptime("1.2x 0").is_err());
-            assert!(parse_uptime("18446744073709551615.9 0").is_err());
+            let millis = |tv_sec, tv_nsec| boot_millis(rustix::time::Timespec { tv_sec, tv_nsec });
+            assert_eq!(millis(0, 9_999_999).unwrap(), 0);
+            assert_eq!(millis(0, 999_999_999).unwrap(), 990);
+            assert_eq!(millis(1, 0).unwrap(), 1_000);
+            assert_eq!(millis(123, 459_999_999).unwrap(), 123_450);
+            assert_eq!(millis(1, 10_000_000).unwrap(), 1_010);
+            assert_eq!(millis(7, 0).unwrap(), 7_000);
+            assert!(millis(-1, 0).is_err());
+            assert!(millis(0, -1).is_err());
+            assert!(millis(0, 1_000_000_000).is_err());
+            assert!(millis(i64::MAX, 0).is_err());
             assert_eq!(
                 parse_boot_id("A1234567-89AB-CDEF-0123-456789ABCDEF\n").unwrap(),
                 "a1234567-89ab-cdef-0123-456789abcdef"

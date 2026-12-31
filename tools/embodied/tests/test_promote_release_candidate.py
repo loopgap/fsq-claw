@@ -125,9 +125,75 @@ class PromotionTests(unittest.TestCase):
             elif spec["Platform"] == "linux":
                 with tarfile.open(row["Path"]) as archive:
                     self.assertEqual(set(archive.getnames()), {spec["ArtifactFile"], "artifact-manifest.json"})
+                    self.assertEqual(archive.getmember(spec["ArtifactFile"]).mode, 0o755)
+                    self.assertEqual(archive.getmember("artifact-manifest.json").mode, 0o644)
+                    for source in (record["BinaryPath"], record["ManifestPath"]):
+                        with archive.extractfile(source.name) as stream:
+                            self.assertEqual(stream.read(), source.read_bytes())
             else:
                 with zipfile.ZipFile(row["Path"]) as archive:
                     self.assertEqual(set(archive.namelist()), {spec["ArtifactFile"], "artifact-manifest.json"})
+
+    def test_candidate_includes_license_bound_to_compliance_inputs(self):
+        for name in ("Cargo.toml", "crates/claw-gui/Cargo.toml", "about.toml"):
+            (self.repo / name).write_bytes(b"# fixture\n")
+        license_path = self.repo / "LICENSE"
+        license_path.write_bytes(b"project license\n")
+        generator = self.repo / "scripts/generate-release-compliance.py"
+        generator.parent.mkdir()
+        generator.touch()
+        api = self.root / "api.json"
+        write_json(api, dict(self.summary["provenance"], head_sha=COMMIT))
+        tools = self.root / "tools.json"
+        hashes = {name: promotion.digest(generator) for name in promotion.TOOL_HASHES}
+        binaries = {name: dict(command=name, path=str(generator), sha256=value) for name, value in hashes.items()}
+        write_json(tools, dict(promotion.TOOL_PINS, binaries=binaries))
+
+        def generate(command, *, check):
+            self.assertTrue(check)
+            output = Path(command[-1])
+            output.mkdir()
+            artifacts = []
+            for name in ("rust.cdx.json", "THIRD_PARTY_LICENSES.html", "license-manifest.json"):
+                (output / name).write_bytes(b"{}")
+                artifacts.append(dict(name=name, sha256=promotion.digest(output / name)))
+            inputs = promotion._GENERATOR.input_summary(self.repo, promotion._GENERATOR.discover_inputs(self.repo))
+            snapshot = dict(head=COMMIT, clean=True, statusCount=0, status=[])
+            write_json(output / "sbom-index.json", dict(
+                schemaVersion=1, project="fsq-claw", head=COMMIT, repositoryStable=True, sourceDateEpoch=1,
+                cargoLockSha256=self.locks["Cargo.lock"], initialRepository=snapshot, finalRepository=snapshot,
+                inputs=dict(initial=inputs, final=inputs, stable=True), artifacts=artifacts,
+                tools=dict(promotion.TOOL_PINS, binarySha256=hashes), toolBinaries=hashes))
+
+        output = self.root / "candidate"
+        args = ["--repository-root", str(self.repo), "--expected-commit", COMMIT, "--quality-run-id", "12345",
+                "--quality-evidence-root", str(self.quality), "--binary-evidence-root", str(self.binary),
+                "--quality-run-provenance-path", str(api), "--sbom-tool-versions-path", str(tools),
+                "--output-root", str(output)]
+        with patch.object(promotion, "assert_repository_state"), patch.object(promotion.subprocess, "run", generate):
+            self.assertEqual(promotion.main(args), 0)
+            manifest = promotion.read_json(output / "release-candidate-manifest.json")
+            self.assertEqual(manifest["limits"]["binaryBytes"], {
+                "binary-size-pc-agent": 29360128, "binary-size-minimal": 19922944,
+                "binary-size-linux-embedded-aarch64": 7340032,
+                "binary-size-windows-pc-agent": 25165824, "binary-size-windows-minimal": 7864320,
+            })
+            self.assertEqual(manifest["limits"]["cliPcAgentBytes"], 29360128)
+            self.assertEqual(manifest["limits"]["cliMinimalBytes"], 19922944)
+            self.assertEqual(manifest["metadata"]["projectLicenseFile"], "LICENSE")
+            self.assertEqual(manifest["metadata"]["projectLicenseSha256"], promotion.digest(license_path))
+            self.assertEqual((output / "LICENSE").read_bytes(), license_path.read_bytes())
+            metadata_size = sum((output / name).stat().st_size for name in promotion.METADATA_FILES)
+            self.assertEqual(manifest["metadata"]["sizeBytes"], metadata_size)
+            self.assertEqual(manifest["totalSizeBytes"], sum(path.stat().st_size for path in output.iterdir()))
+
+            # Change the source between SBOM verification and copying into the bundle.
+            changed = self.root / "changed"
+            args[-1] = str(changed)
+            with patch.object(promotion, "validate_sbom_tool_versions", side_effect=lambda *_: license_path.write_bytes(b"changed")):
+                with self.assertRaisesRegex(ValueError, "candidate metadata SHA-256 LICENSE"):
+                    promotion.main(args)
+            self.assertFalse((changed / "release-candidate-manifest.json").exists())
 
     def test_summary_mutations_fail_closed(self):
         valid = copy.deepcopy(self.summary)

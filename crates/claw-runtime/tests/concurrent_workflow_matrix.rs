@@ -1927,7 +1927,9 @@ async fn concurrent_terminal_adjudication_persists_exactly_one_verdict() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_with_running_runs_exits_bounded_and_settles_cancelled() {
     let mut violations = 0usize;
+    let mut preserved_failure = false;
     for phase in 0..SHUTDOWN_PHASES {
+        let phase_start_violations = violations;
         let (held, calls, entered, finished) = held_answer_channel();
         let provider: Arc<dyn Provider> = Arc::new(HeldAnswerProvider {
             held: Arc::clone(&held),
@@ -1937,7 +1939,7 @@ async fn shutdown_with_running_runs_exits_bounded_and_settles_cancelled() {
                 finished,
             },
         });
-        let harness = assemble(provider, Vec::new(), 8, 2048).await;
+        let mut harness = assemble(provider, Vec::new(), 8, 2048).await;
         let thread_id = format!("matrix-shutdown-{phase}");
         harness.ensure_session(&thread_id).await;
         held.send_replace(true);
@@ -1967,40 +1969,109 @@ async fn shutdown_with_running_runs_exits_bounded_and_settles_cancelled() {
 
         let shutdown_started = Instant::now();
         let facade_for_shutdown = Arc::clone(&harness.facade);
-        let shutdown_task = tokio::spawn(async move { facade_for_shutdown.shutdown().await });
+        let shutdown_task = tokio::spawn(async move {
+            let body_entry_offset = shutdown_started.elapsed();
+            let result = facade_for_shutdown.shutdown().await;
+            (result, body_entry_offset, shutdown_started.elapsed())
+        });
+        let mut observations = Vec::with_capacity(RUNS_PER_SHUTDOWN);
+        let mut observation_failures = 0usize;
 
         // 有界观察：每个 Running 任务必须在存储关闭前先落地 Cancelled。
         for run_id in &run_ids {
             let facade_for_poll = Arc::clone(&harness.facade);
             let run_id_for_poll = run_id.clone();
-            let observed = tokio::time::timeout(SETTLE_DEADLINE, async move {
+            let mut polls = 0usize;
+            let mut last_snapshot = None;
+            let mut read_error = None;
+            let observed = tokio::time::timeout(SETTLE_DEADLINE, async {
                 loop {
+                    polls += 1;
                     match facade_for_poll.get_run_snapshot(&run_id_for_poll).await {
-                        Ok(snapshot) if snapshot.state == RunLifecycleState::Cancelled => {
-                            return true;
+                        Ok(snapshot) => {
+                            let cancelled = snapshot.state == RunLifecycleState::Cancelled;
+                            last_snapshot =
+                                Some((snapshot.state, snapshot.sequence, snapshot.updated_at));
+                            if cancelled {
+                                return true;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
                         }
-                        Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
-                        Err(_) => return false,
+                        Err(error) => {
+                            read_error = Some(error.to_string());
+                            return false;
+                        }
                     }
                 }
             })
-            .await
-            .unwrap_or(false);
+            .await;
+            let timed_out = observed.is_err();
+            let observed = observed.unwrap_or(false);
             if !observed {
                 violations += 1;
+                observation_failures += 1;
             }
+            observations.push(json!({
+                "run_id": run_id, "observed": observed, "polls": polls,
+                "last_snapshot": last_snapshot, "read_error": read_error,
+                "timed_out": timed_out, "observed_end_ms": shutdown_started.elapsed().as_millis()
+            }));
         }
+        let observe_end = shutdown_started.elapsed();
         // 释放挂起的提供者工作器：取消后的分离工作器得以收尾。
         held.send_replace(false);
-        match tokio::time::timeout(Duration::from_secs(10), shutdown_task).await {
-            Ok(Ok(Ok(()))) => {}
+        let provider_release = shutdown_started.elapsed();
+        let returned = tokio::time::timeout(Duration::from_secs(10), shutdown_task).await;
+        let join_end = shutdown_started.elapsed();
+        let body_offsets = returned.as_ref().ok().and_then(|joined| {
+            joined
+                .as_ref()
+                .ok()
+                .map(|(_, entry, returned)| (entry.as_millis(), returned.as_millis()))
+        });
+        let returned_diagnostic = format!("{returned:?}");
+        let mut shutdown_failures = 0usize;
+        match returned {
+            Ok(Ok((Ok(()), _, _))) => {}
             other => {
                 violations += 1;
+                shutdown_failures += 1;
                 eprintln!("bounded shutdown returned an unexpected result: {other:?}");
             }
         }
+        let mut elapsed_failures = 0usize;
         if shutdown_started.elapsed() > Duration::from_secs(9) {
             violations += 1;
+            elapsed_failures += 1;
+        }
+        eprintln!(
+            "workflow_shutdown_phase={}",
+            json!({
+                "phase": phase, "observations": observations,
+                "observation_failed": observation_failures != 0,
+                "shutdown_unexpected": shutdown_failures != 0,
+                "elapsed_over_9s": elapsed_failures != 0,
+                "observation_failures": observation_failures,
+                "shutdown_failures": shutdown_failures, "elapsed_failures": elapsed_failures,
+                "phase_violations": violations - phase_start_violations,
+                "returned": returned_diagnostic, "body_offsets_ms": body_offsets,
+                "observe_end_ms": observe_end.as_millis(),
+                "provider_release_ms": provider_release.as_millis(),
+                "join_end_ms": join_end.as_millis()
+            })
+        );
+        if violations != phase_start_violations && !preserved_failure {
+            eprintln!(
+                "workflow shutdown phase {phase} maintenance: {:?}",
+                harness.facade.maintenance_status()
+            );
+            if let Some(directory) = harness.directory.take() {
+                eprintln!(
+                    "preserved first shutdown fixture for phase {phase}: {}",
+                    directory.keep().display()
+                );
+                preserved_failure = true;
+            }
         }
         // facade.shutdown 已通过 shutdown_with_snapshot 关闭共享运行时
         // （facade.rs:4860-4871），此处不再重复调用 services.shutdown。

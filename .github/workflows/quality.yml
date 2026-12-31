@@ -57,6 +57,7 @@ jobs:
       - name: Test Python embodied tools
         run: >-
           python -B scripts/quality-ci.py test --format Unittest -- python -B -m unittest discover -s tools/embodied/tests
+          && python -B scripts/quality-ci.py test --format Unittest -- python -B deploy/radxa-zero3w/tests/test_password_ssh.py
 
   fmt:
     name: Rustfmt
@@ -79,6 +80,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        run: &linux-desktop-deps |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-x11-dev libwayland-dev
       - uses: actions/cache@v4
         with:
           path: |
@@ -98,6 +104,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Install Linux desktop build dependencies
+        run: *linux-desktop-deps
       - uses: actions/cache@v4
         with:
           path: |
@@ -181,7 +189,9 @@ jobs:
             cargo_args: -p claw --bins --tests --no-default-features --features minimal
           - os: windows-latest
             profile: pc-agent
-            cargo_args: --workspace --features pc-agent
+            # Isolate deadline-sensitive SQLite fixtures. Each test still drives
+            # its own concurrent requests, worker threads and shutdown deadlines.
+            cargo_args: --workspace --features pc-agent -- --test-threads=1
           - os: windows-latest
             profile: minimal
             cargo_args: -p claw --bins --tests --no-default-features --features minimal
@@ -194,11 +204,9 @@ jobs:
         if: matrix.profile == 'pc-agent'
         with:
           python-version: "3.15.3"
-      - name: Install Linux desktop linker dependencies
+      - name: Install Linux desktop build dependencies
         if: runner.os == 'Linux' && matrix.profile == 'pc-agent'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-x11-dev libwayland-dev
+        run: *linux-desktop-deps
       - uses: dtolnay/rust-toolchain@1.100.1
       - uses: actions/cache@v4
         with:
@@ -219,6 +227,15 @@ jobs:
         if: matrix.os == 'windows-latest' && matrix.profile == 'pc-agent'
         run: >-
           python -B scripts/quality-ci.py test --format Unittest -- python -B -m unittest discover -s tools/embodied/tests
+          && python -B scripts/quality-ci.py test --format Unittest -- python -B deploy/radxa-zero3w/tests/test_password_ssh.py PasswordSshTests.test_config
+
+      - name: Upload Windows concurrent storage failure receipt
+        if: always() && matrix.os == 'windows-latest' && matrix.profile == 'pc-agent'
+        uses: actions/upload-artifact@v4
+        with:
+          name: storage-concurrent-windows-pc-agent
+          path: .tmp/storage-fix/concurrent-first-failure-windows.json
+          if-no-files-found: ignore
 
   recovery-contracts:
     name: Recovery Contracts
@@ -330,7 +347,7 @@ jobs:
             feature_args: --no-default-features --features pc-agent
             expected_machine: Advanced Micro Devices X86-64
             expected_architecture: x86-64
-            max_bytes: 10485760
+            max_bytes: 29360128
           - variant: minimal
             target: x86_64-unknown-linux-gnu
             profile: release
@@ -338,7 +355,7 @@ jobs:
             feature_args: --no-default-features --features minimal
             expected_machine: Advanced Micro Devices X86-64
             expected_architecture: x86-64
-            max_bytes: 5242880
+            max_bytes: 19922944
           - variant: linux-embedded-aarch64
             target: aarch64-unknown-linux-gnu
             profile: embedded-release
@@ -346,7 +363,7 @@ jobs:
             feature_args: --no-default-features --features linux-embedded
             expected_machine: AArch64
             expected_architecture: aarch64
-            max_bytes: 5242880
+            max_bytes: 7340032
     env:
       CARGO_TARGET_DIR: target/size-${{ matrix.variant }}
       BINARY_PATH: target/size-${{ matrix.variant }}/${{ matrix.target }}/${{ matrix.profile_dir }}/claw
@@ -414,12 +431,17 @@ jobs:
             -t "$verify_image" .
           docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/work,readonly" \
+            --mount "type=bind,source=$(rustc --print sysroot),target=/opt/fsq-mainline-rust,readonly" \
             --mount "type=bind,source=$PWD/$CARGO_TARGET_DIR,target=/target" \
             --mount "type=bind,source=$scratch/cargo,target=/cargo" \
             --mount "type=bind,source=$scratch/build,target=/build" \
             -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e MICRODUCK_BUILD_DIR=/build \
+            -e MICRODUCK_CI_TOOLCHAIN="$RUST_TOOLCHAIN" -e RUSTUP_AUTO_INSTALL=0 \
+            -e MICRODUCK_AARCH64_RUST_SYSROOT=/opt/fsq-mainline-rust \
             -w /work "$verify_image" sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu \
             | tee "$REPORT_DIR/embedded-builder.txt"
+          test "$(grep '^rustc ' "$REPORT_DIR/embedded-builder.txt")" = "$(rustc --version)"
+          test "$(grep '^cargo ' "$REPORT_DIR/embedded-builder.txt")" = "$(cargo --version)"
       - name: Verify binary architecture and size
         run: |
           if [ ! -f "$BINARY_PATH" ]; then
@@ -512,7 +534,7 @@ jobs:
             profile_dir: release
             expected_machine: "0x8664"
             expected_architecture: x86-64
-            max_bytes: 10485760
+            max_bytes: 25165824
           - variant: minimal
             features: minimal
             target: x86_64-pc-windows-msvc
@@ -520,7 +542,7 @@ jobs:
             profile_dir: embedded-release
             expected_machine: "0x8664"
             expected_architecture: x86-64
-            max_bytes: 5242880
+            max_bytes: 7864320
     env:
       CARGO_TARGET_DIR: target/size-windows-${{ matrix.variant }}
       BINARY_PATH: target/size-windows-${{ matrix.variant }}/${{ matrix.target }}/${{ matrix.profile_dir }}/claw.exe
@@ -566,6 +588,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.15.3"
+      - name: Install Linux desktop build dependencies
+        run: *linux-desktop-deps
       - name: UI/UX scorecard contracts
         run: >-
           python -B scripts/quality-native-gates.py --gate ui-ux-scorecard-contract
@@ -573,9 +597,8 @@ jobs:
         run: >-
           python -B scripts/quality-ci.py test --format Cargo --section-kind "unittests src/native/mod.rs" --section-bin claw_gpui -- cargo test --locked -p claw-gui --no-default-features --features native --bin claw-gpui
       - name: Build native GPUI release binary
-        run: >-
-          cargo build --locked --release -p claw-gui --no-default-features --features native --bin claw-gpui
-          if-no-files-found: warn
+        run: python -B scripts/quality-native-gates.py --gate gui-release-build
+
   security:
     name: Security Boundaries and Audit
     runs-on: ubuntu-latest

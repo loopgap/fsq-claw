@@ -70,6 +70,8 @@ def command(argv, *, cwd=ROOT, env=None, timeout=None, stderr=subprocess.STDOUT)
 
 
 def checked(argv, **options):
+    # rustup may print synchronization diagnostics before the requested version or JSON.
+    options.setdefault('stderr', None)
     result = command(argv, **options)
     require(result.returncode == 0, f'{argv[0]} failed ({result.returncode}): {result.stdout[-2000:]}')
     return result.stdout.strip()
@@ -180,7 +182,11 @@ def pe_info(path):
 def windows_verify(args):
     report, binary = Path(os.environ['REPORT_DIR']), Path(os.environ['BINARY_PATH'])
     require(binary.is_file(), 'expected binary is missing: ' + str(binary))
-    require(binary.stat().st_size <= args.max_bytes, 'binary exceeds size budget')
+    size = binary.stat().st_size
+    if size > args.max_bytes and report.is_dir():
+        (report / 'binary-metadata.txt').write_text(
+            f'size_bytes={size}\nmax_bytes={args.max_bytes}\n', encoding='utf-8')
+    require(size <= args.max_bytes, f'binary exceeds size budget: actual={size} bytes, limit={args.max_bytes} bytes')
     rust, cargo = assert_rust(), checked(['cargo', '--version'])
     info = pe_info(binary)
     require(info['machine'].lower() == args.machine.lower() and info['architecture'] == args.architecture,
@@ -244,6 +250,40 @@ def linux_manifest(args):
     return 0
 
 
+def _reported_size_overrun(directory, spec, origin):
+    """Include only this job's measurements in the missing-manifest error."""
+    def fields(filename, keys):
+        path = load('promote-release-candidate').plain_path(directory / filename)
+        if path.stat().st_size > 64 * 1024:
+            return {}
+        values = {}
+        for line in path.read_text(encoding='utf-8').splitlines():
+            key, _, value = line.partition('=')
+            if key in keys:
+                if key in values:
+                    return {}
+                values[key] = value
+        return values
+
+    expected = dict(variant=spec['Variant'], target=spec['Target'], profile=spec['Profile'],
+                    profile_dir=spec['ProfileDir'], commit=origin['headSha'], run_id=str(origin['runId']),
+                    run_attempt=str(origin['runAttempt']), repository=origin['repository'], workflow_ref=origin['workflowRef'])
+    try:
+        if fields('toolchain.txt', expected) != expected:
+            return ''
+        sizes = fields('binary-metadata.txt', ('size_bytes', 'max_bytes'))
+    except (OSError, ValueError):
+        return ''
+    limit = spec['MaxBytes']
+    actual = sizes.get('size_bytes', '')
+    if sizes.get('max_bytes') != str(limit) or not re.fullmatch(r'[1-9][0-9]{0,19}', actual):
+        return ''
+    size = int(actual)
+    if size <= limit:
+        return ''
+    return f' (reported size exceeds budget: actual={size} bytes, limit={limit} bytes, excess={size - limit} B)'
+
+
 def validate_binary_artifacts(args):
     """Validate downloaded binary manifests against this Actions run."""
     promotion = load('promote-release-candidate')
@@ -277,7 +317,8 @@ def validate_binary_artifacts(args):
         artifact_path = evidence_dir / spec['ArtifactFile']
         entry_valid = valid_run
         if not manifest_path.is_file():
-            reject(evidence_name + ' is missing artifact-manifest.json')
+            detail = _reported_size_overrun(evidence_dir, spec, origin) if valid_run else ''
+            reject(evidence_name + ' is missing artifact-manifest.json' + detail)
             continue
         try:
             manifest, manifest_hash = promotion.read_binary_manifest(manifest_path)

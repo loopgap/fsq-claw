@@ -1,6 +1,7 @@
-"""Record, inspect and compare offline Microduck and MuJoCo trials as JSON."""
+"""Record, inspect, compare and check offline Microduck and MuJoCo trials as JSON."""
 import argparse
 import hashlib
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,41 @@ def hex_field(row, key, length=64):
     return value
 
 
+def verify_offline_package(manifest, package, artifact):
+    variant = manifest.get("variant")
+    target = manifest.get("target")
+    if (variant not in ("linux-embedded", "microduck") or manifest.get("platform") != "linux"
+            or target not in ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
+            or manifest.get("profile") not in ("embedded-release", "release")
+            or manifest.get("profileDir") != manifest["profile"]
+            or manifest.get("features") != f"--no-default-features --features {variant}"
+            or not artifact.samefile(package / "bin/claw")):
+        raise ValueError("inconsistent Linux package identity")
+    hex_field(manifest, "configTemplateSha256")
+    runtime = {"bin/claw-gateway", "lib/claw/libsqlite3.so.0"}
+    if variant == "microduck":
+        adapter = manifest.get("adapter")
+        if (manifest.get("edition") != "embodied" or not isinstance(adapter, dict)
+                or adapter.get("crate") != "claw-microduck"):
+            raise ValueError("expected the Embodied Microduck adapter")
+        hex_field(adapter, "sourceTree", 40)
+        runtime.add("bin/microduck_observe")
+    elif "adapter" in manifest or "edition" in manifest:
+        raise ValueError("unexpected adapter in generic Linux package")
+
+    # Read only the fixed package layout, never paths supplied by a manifest.
+    reports = ("tree", "sqlite-features", "sqlite-symbols", "loader", "serve-help", "gateway-help", "gateway-version")
+    evidence = {f"{name}-{target}.txt" for name in reports}
+    for key, base, names in (("runtimeFiles", package, runtime), ("evidence", package.parent, evidence)):
+        hashes = manifest.get(key)
+        if not isinstance(hashes, dict) or hashes.keys() != names:
+            raise ValueError(f"unexpected package file set in {key}")
+        for name in sorted(names):
+            path = base / name
+            if not path.is_file() or not path.resolve().is_relative_to(base.resolve()) or file_hash(path) != hashes[name]:
+                raise ValueError(f"{path}: file differs from build manifest")
+
+
 def build_identity(args, capture):
     manifest, digest = read_json(args.build)
     build = {"manifest_sha256": digest}
@@ -73,6 +109,9 @@ def build_identity(args, capture):
         if (not isinstance(provenance, dict) or not isinstance(locks, dict)
                 or commit != manifest.get("headSha") or commit != provenance.get("headSha")):
             raise ValueError("inconsistent build provenance")
+        if (manifest.get("variant") in ("linux-embedded", "microduck")
+                or any(field in manifest for field in ("runtimeFiles", "configTemplateSha256", "evidence"))):
+            verify_offline_package(manifest, args.build.parent, args.artifact)
         build.update(variant=manifest.get("variant"), commit=commit, lock_sha256=locks.get("Cargo.lock"))
         name = manifest.get("artifactFile")
         size, expected = integer(manifest, "sizeBytes", 1), hex_field(manifest, "artifactSha256")
@@ -80,6 +119,21 @@ def build_identity(args, capture):
             or file_hash(args.artifact) != expected):
         raise ValueError(f"{args.artifact}: artifact differs from build manifest")
     return {**build, "artifact_sha256": expected}
+
+
+def evidence_issue(report, signal):
+    if report["status"] != "complete":
+        return "incomplete"
+    if signal not in report["signals"]:
+        return "signal_missing"
+    if not report["signals"][signal]["samples"]:
+        return "warmup"
+    intervals = report["capture_interval_ms"]
+    if intervals and intervals["max"] >= 2 * report["period_ms"]:
+        return "capture_gap"
+    if report["condition"]["state"] == "unknown":
+        return "unconfirmed_tail"
+    return None
 
 
 def read_trace(path, watch=None):
@@ -94,6 +148,8 @@ def read_trace(path, watch=None):
     summary = {key: report[key] for key in fields}
     if watch:
         summary["condition"] = report["condition"]
+        if issue := evidence_issue(report, watch.signal):
+            summary["condition"]["reason"] = issue
     return {"trace": path.name, "trace_sha256": digest.hexdigest(), **summary}
 
 
@@ -183,15 +239,66 @@ def compare(args):
     if (baseline["source"] == SIMULATION) != (candidate["source"] == SIMULATION):
         mismatches.append("different_signal_domains")
     for role, trial in (("baseline", baseline), ("candidate", candidate)):
-        if trial["status"] != "complete" or trial["condition"]["state"] == "unknown":
-            mismatches.append(f"{role}_incomplete")
-        elif trial["capture_interval_ms"]["max"] >= 2 * trial["period_ms"]:
-            mismatches.append(f"{role}_capture_gap")
+        if reason := trial["condition"].get("reason"):
+            mismatches.append(f"{role}_{reason}")
     result = {"baseline": baseline, "candidate": candidate, "reasons": mismatches}
     if mismatches:
         return {**result, "status": "incompatible", "delta": None}
     delta = {k: candidate["condition"][k] - baseline["condition"][k] for k in ("losses", "recoveries")}
     return {**result, "status": "comparable", "delta": delta}
+
+
+def validate_goal(goal):
+    fields = {"schema", "source", "scenario", "period_ms", "slots", "signal", "at_least", "events"}
+    if goal.keys() != fields or goal["schema"] != "claw.goal.v1":
+        raise ValueError("expected claw.goal.v1 with source, scenario, period_ms, slots, signal, at_least and events")
+    integer(goal, "period_ms", 1, 60000)
+    slots = integer(goal, "slots", 2, 4096)
+    events = goal["events"]
+    if not isinstance(events, list) or not events:
+        raise ValueError("expected a nonempty list of confirmation events")
+    successors = {None: ("met", "unmet"), "unmet": ("met",), "met": ("lost",),
+                  "lost": ("restored",), "restored": ("lost",)}
+    previous = None
+    earliest = 1
+    for index, step in enumerate(events):
+        if (not isinstance(step, dict) or step.keys() != {"event", "earliest_slot", "latest_slot"}
+                or step["event"] not in successors[previous]):
+            raise ValueError(f"invalid confirmation event at index {index}, expected {successors[previous]}")
+        low = integer(step, "earliest_slot", 1, slots - 1)
+        high = integer(step, "latest_slot", low, slots - 1)
+        if earliest > high:
+            raise ValueError(f"event at index {index} leaves too few slots for two-frame confirmation")
+        # Each transition needs two new frames after the preceding confirmation.
+        earliest = max(earliest, low) + 2
+        previous = step["event"]
+
+
+def check(args):
+    goal, digest = read_json(args.goal)
+    validate_goal(goal)
+    events = []
+    trial = load_trial(args.trace, ThresholdWatch(goal["signal"], goal["at_least"], events.append))
+    for key in ("source", "scenario", "period_ms", "slots"):
+        if goal[key] != trial[key]:
+            raise ValueError(f"goal {key} differs from trial: expected {goal[key]!r}, got {trial[key]!r}")
+    result = {"goal_sha256": digest, "trial": trial, "events": events}
+    if issue := trial["condition"].get("reason"):
+        return {**result, "status": "inconclusive", "reason": issue}
+    for index, (expected, observed) in enumerate(zip_longest(goal["events"], events)):
+        if expected is None:
+            reason = "unexpected_event"
+        elif observed is None:
+            reason = "missing_event"
+        elif observed["event"] != expected["event"]:
+            reason = "wrong_event"
+        elif not expected["earliest_slot"] <= observed["slot"] <= expected["latest_slot"]:
+            reason = "outside_window"
+        else:
+            continue
+        return {**result, "status": "mismatch", "reason": reason, "index": index,
+                "expected": expected, "observed": observed}
+    return {**result, "status": "matched"}
 
 
 def main(argv=None):
@@ -211,6 +318,9 @@ def main(argv=None):
     diff.add_argument("baseline", type=Path)
     diff.add_argument("candidate", type=Path)
     diff.add_argument("--watch", required=True, nargs=2, metavar=("SIGNAL", "MINIMUM"))
+    verify = commands.add_parser("check", help="check a recorded trace against ordered confirmation windows")
+    verify.add_argument("trace", type=Path)
+    verify.add_argument("--goal", required=True, type=Path, help="claw.goal.v1 JSON file")
     args = parser.parse_args(argv)
     try:
         if args.command == "record":
@@ -219,9 +329,9 @@ def main(argv=None):
             emit([load_trial(path.with_name(path.name.removesuffix(SUFFIX)))
                   for path in sorted(args.directory.iterdir()) if path.name.endswith(SUFFIX)])
         else:
-            result = compare(args)
+            result = check(args) if args.command == "check" else compare(args)
             emit(result)
-            return 1 if result["status"] == "incompatible" else 0
+            return 0 if result["status"] in ("matched", "comparable") else 1
     except (OSError, ValueError, OverflowError, RecursionError) as error:
         parser.error(str(error))
     return 0

@@ -7,6 +7,12 @@ case $local_port in
   ''|*[!0-9]*) echo "invalid LOCAL_PORT" >&2; exit 2 ;;
 esac
 [ "$local_port" -gt 0 ] && [ "$local_port" -le 65535 ] || { echo "invalid LOCAL_PORT" >&2; exit 2; }
-exec ssh -N -o ExitOnForwardFailure=yes \
-  -L "$local_port:127.0.0.1:$local_port" "$host" \
+# The remote port-discovery helper must run; -N would suppress that command.
+exec ssh -T -o SessionType=default -o ExitOnForwardFailure=yes \
+  -o PreferredAuthentications=password,keyboard-interactive \
+  -o PubkeyAuthentication=no -o PasswordAuthentication=yes \
+  -o KbdInteractiveAuthentication=yes -o IdentityAgent=none -o BatchMode=no \
+  -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o NumberOfPasswordPrompts=1 \
+  -o ControlMaster=no -o ControlPath=none \
+  -L "$local_port:127.0.0.1:$local_port" -- "$host" \
   "sudo -n LOCAL_PORT=$local_port /usr/local/bin/fsq-gateway-tunnel"

@@ -3,7 +3,8 @@
 # 用法：把需要的 Host 段追加到 Windows 的 %USERPROFILE%\.ssh\config。
 # 不要提交真实私钥或密码到仓库；OpenSSH 配置不支持把登录密码直接写在这里。
 #
-# 默认走密码认证：ssh zero3 会提示输入 radxa 的密码。
+# 只允许密码认证；完整连接与指纹登记流程见 ../SSH.md。
+# 放在其他通配 Host 规则之前；密码由用户在原生提示中输入。
 # mDNS 名称：fsq-test.local。客户端必须能解析 mDNS；解析失败时用实际 IP，
 # 不要把名称解析失败误判成 SSH 服务没起来。
 
@@ -15,20 +16,31 @@ Host zero3
     PubkeyAuthentication no
     PasswordAuthentication yes
     KbdInteractiveAuthentication yes
+    IdentityAgent none
+    BatchMode no
+    UpdateHostKeys no
+    NumberOfPasswordPrompts 1
+    ControlMaster no
+    ControlPath none
     ServerAliveInterval 15
     ServerAliveCountMax 3
-    # 首次连接用 accept-new；确认指纹后建议改为 strict
-    StrictHostKeyChecking accept-new
+    StrictHostKeyChecking yes
 
-# 可选：mDNS 不工作时，把 HostName 改成当前 DHCP 地址。
+# 可选：mDNS 不工作时，把占位地址改成已确认的当前 DHCP 地址再连接。
 Host radxa-ip
-    HostName 192.168.137.10
+    HostName replace-with-confirmed-dhcp-address.invalid
     User radxa
     Port 22
     PreferredAuthentications password,keyboard-interactive
     PubkeyAuthentication no
     PasswordAuthentication yes
     KbdInteractiveAuthentication yes
+    IdentityAgent none
+    BatchMode no
+    UpdateHostKeys no
+    NumberOfPasswordPrompts 1
+    ControlMaster no
+    ControlPath none
     ServerAliveInterval 15
     ServerAliveCountMax 3
-    StrictHostKeyChecking accept-new
+    StrictHostKeyChecking yes

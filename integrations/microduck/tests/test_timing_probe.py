@@ -1,6 +1,9 @@
 """Checks for timing sample accounting and reported intervals."""
+from pathlib import Path
+import sys
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'probes'))
 from analyze_timing import analyze
 
 MISSING = (1 << 64) - 1

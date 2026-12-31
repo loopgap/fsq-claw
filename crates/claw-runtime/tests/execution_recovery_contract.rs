@@ -524,6 +524,51 @@ async fn fixture_effect_log_appends_across_reopen_without_overwrite() {
 }
 
 #[tokio::test]
+async fn cancelled_direct_and_graph_requests_leave_the_queue_before_a_slot_opens() {
+    let admission = Arc::new(claw_runtime::AdmissionBudget::new(1, 2).unwrap());
+    let held = admission.try_enter().unwrap().start().await.unwrap();
+    let kernel = Arc::new(
+        ExecutionKernel::with_tools(vec![Arc::new(IndependentRead)], PolicyGate::default())
+            .with_admission(Arc::clone(&admission)),
+    );
+    let store = Arc::new(MemoryCheckpointStore::default());
+    let runner = GraphRunner::new(Arc::clone(&kernel), store.clone());
+    let task = budget();
+    let request = ExecutionRequest::new(
+        "fixture-thread",
+        "diagnostic",
+        Action::new(
+            "direct",
+            ActionKind::Custom("independent_read".into()),
+            "independent_read",
+            serde_json::json!({}),
+        ),
+    );
+    let mut direct = std::pin::pin!(kernel.dispatch_with_budget(request, task.clone()));
+    let mut graph = std::pin::pin!(runner.command_with_budget(
+        start("queued-run", "independent_read", "queued"),
+        task.clone(),
+    ));
+    assert!(futures::poll!(&mut direct).is_pending());
+    assert!(futures::poll!(&mut graph).is_pending());
+    assert_eq!(admission.snapshot().waiting, 2);
+    task.cancel();
+    let direct = futures::poll!(&mut direct);
+    let graph = futures::poll!(&mut graph);
+    assert_eq!(admission.snapshot().waiting, 0);
+    assert_eq!(admission.snapshot().active, 1);
+    assert!(
+        matches!(direct, std::task::Poll::Ready(result) if result.state == ExecutionState::Denied)
+    );
+    assert!(matches!(
+        graph,
+        std::task::Poll::Ready(GraphOutcome::Failed(_))
+    ));
+    assert!(store.load("queued-run").await.unwrap().is_none());
+    drop(held);
+}
+
+#[tokio::test]
 async fn repeated_start_reads_original_after_entry_and_rejects_when_queue_is_full() {
     let admission = Arc::new(claw_runtime::AdmissionBudget::new(8, 16).unwrap());
     let kernel = Arc::new(

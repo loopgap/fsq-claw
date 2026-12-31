@@ -1048,6 +1048,7 @@ mod tests {
         for cancelled in [false, true] {
             let (mut client, mut server) = client();
             client.timeout = Duration::from_millis(40);
+            let received = tokio::sync::Notify::new();
             let fake = async {
                 respond(&mut server, 1, "agent.acquire", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session\":\"boot\",\"lease\":\"lease\",\"expires_ms\":80}}\n").await;
                 let mut line = String::new();
@@ -1056,17 +1057,19 @@ mod tests {
                     serde_json::from_str::<Value>(&line).unwrap()["method"],
                     "agent.renew"
                 );
+                received.notify_one();
                 line.clear();
                 assert_eq!(server.read_line(&mut line).await.unwrap(), 0);
             };
             let caller = async {
                 client.acquire().await.unwrap();
                 if cancelled {
-                    assert!(
-                        tokio::time::timeout(Duration::from_millis(5), client.renew(200))
-                            .await
-                            .is_err()
-                    );
+                    // Drop the pending renewal as soon as the peer has read it.
+                    tokio::select! {
+                        biased;
+                        () = received.notified() => {}
+                        _ = client.renew(200) => panic!("renewal completed before cancellation"),
+                    }
                 } else {
                     assert!(matches!(
                         client.renew(200).await,

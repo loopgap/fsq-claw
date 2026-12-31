@@ -686,7 +686,8 @@ fn tool_test_declined_side_effect_tool_does_not_execute() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
-        "declined run should resolve as aborted"
+        "declined run should resolve as aborted\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
     assert!(stdout.contains("Aborted."), "{stdout}");
 }

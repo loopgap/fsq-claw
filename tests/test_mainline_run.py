@@ -22,7 +22,7 @@ class RunnerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.out = self.root / '.sisyphus/evidence/task-r1'
         self.out.mkdir(parents=True)
         self.prefix = 'example'

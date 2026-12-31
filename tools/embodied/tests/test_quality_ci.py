@@ -25,6 +25,10 @@ SPEC.loader.exec_module(ci)
 CLEAN_CARGO_AUDIT = b'{"vulnerabilities":{"found":false,"count":0,"list":[]}}'
 
 
+def setUpModule():
+    (ROOT / '.tmp').mkdir(exist_ok=True)
+
+
 def binary_fixture(path, machine=0x8664, stack=2 * 1024 * 1024):
     data = bytearray(512)
     data[:2] = b'MZ'
@@ -222,6 +226,10 @@ class CiTests(unittest.TestCase):
         with patch.object(ci, 'checked', side_effect=['rustc 1.100.1 (hash date)', '1.100.1-x86_64-pc-windows-msvc (directory override)']):
             self.assertTrue(ci.assert_rust(include_active=True).startswith('rustc 1.100.1 '))
 
+    def test_rustup_diagnostics_do_not_enter_parsed_tool_output(self):
+        probe = [sys.executable, '-c', 'import sys; print("info: syncing", file=sys.stderr); print("rustc 1.100.1")']
+        self.assertEqual(ci.checked(probe), 'rustc 1.100.1')
+
     def test_pe_validation_reuses_release_parser(self):
         with tempfile.TemporaryDirectory() as temporary:
             binary = Path(temporary) / 'claw.exe'
@@ -238,7 +246,7 @@ class CiTests(unittest.TestCase):
 
     def test_windows_artifact_manifest_binds_both_locks_and_workflow(self):
         arguments = argparse.Namespace(variant='minimal', features='minimal', target='x86_64-pc-windows-msvc',
-            profile='embedded-release', profile_dir='embedded-release', max_bytes=5242880,
+            profile='embedded-release', profile_dir='embedded-release', max_bytes=7864320,
             machine='0x8664', architecture='x86-64')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -267,13 +275,27 @@ class CiTests(unittest.TestCase):
             binary = root / 'claw.exe'
             binary_fixture(binary, stack=1024)
             with patch.object(os, 'environ', dict(os.environ, REPORT_DIR=str(root / 'report'), BINARY_PATH=str(binary))):
-                with self.assertRaisesRegex(ValueError, 'size budget'):
-                    ci.windows_verify(arguments)
-                arguments.max_bytes = 5242880
+                with patch.object(ci.shutil, 'copyfile') as copyfile:
+                    with self.assertRaisesRegex(ValueError, '^binary exceeds size budget: actual=512 bytes, limit=10 bytes$'):
+                        ci.windows_verify(arguments)
+                    copyfile.assert_not_called()
+                arguments.max_bytes = 7864320
                 with patch.object(ci, 'assert_rust'), patch.object(ci, 'checked'):
                     with self.assertRaisesRegex(ValueError, 'stack reserve'):
                         ci.windows_verify(arguments)
             self.assertFalse((root / 'report').exists())
+
+    def test_windows_oversize_records_only_measurements_in_existing_report(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            report = Path(temporary) / 'report'
+            report.mkdir()
+            binary = Path(temporary) / 'claw.exe'
+            binary_fixture(binary)
+            with patch.dict(os.environ, REPORT_DIR=str(report), BINARY_PATH=str(binary)):
+                with self.assertRaisesRegex(ValueError, 'binary exceeds size budget'):
+                    ci.windows_verify(argparse.Namespace(max_bytes=10))
+            self.assertEqual(list(report.iterdir()), [report / 'binary-metadata.txt'])
+            self.assertEqual((report / 'binary-metadata.txt').read_text(), 'size_bytes=512\nmax_bytes=10\n')
 
     def test_linux_manifest_binds_artifact_runtime_package_locks_and_provenance(self):
         arguments = argparse.Namespace(variant='linux-embedded-aarch64',
@@ -281,7 +303,7 @@ class CiTests(unittest.TestCase):
             profile_dir='embedded-release', features='--no-default-features --features linux-embedded',
             machine='AArch64', architecture='aarch64', rust_toolchain='1.100.1',
             rustc_version='rustc 1.100.1 (test)', cargo_version='cargo 1.100.1 (test)',
-            artifact_file='claw-linux-embedded-aarch64', max_bytes=5 * 1024 * 1024,
+            artifact_file='claw-linux-embedded-aarch64', max_bytes=7 * 1024 * 1024,
             runtime_package_file='claw-linux-embedded-aarch64-runtime.tar.gz')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -877,6 +899,55 @@ class CiTests(unittest.TestCase):
             self.assertEqual(runtime['downloadedRuntimePackageSha256'], runtime['runtimePackageSha256'])
             self.assertEqual((output.parent / 'artifact-validation-errors.txt').read_text(), '')
 
+    def test_missing_manifests_report_only_matching_over_budget_measurements(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, environment = self.make_binary_evidence(root)
+            limits = {}
+            for spec in ci.load('promote-release-candidate').expected_artifacts():
+                if spec['Variant'] != 'minimal':
+                    continue
+                directory = evidence / spec['EvidenceName']
+                (directory / 'artifact-manifest.json').unlink()
+                (directory / spec['ArtifactFile']).unlink()
+                fields = dict(variant='minimal', target=spec['Target'], profile=spec['Profile'],
+                              profile_dir=spec['ProfileDir'], commit=environment['GITHUB_SHA'], run_id=123,
+                              run_attempt=2, repository='owner/repo', workflow_ref=environment['GITHUB_WORKFLOW_REF'])
+                (directory / 'toolchain.txt').write_text(''.join(f'{k}={v}\n' for k, v in fields.items()))
+                limit = spec['MaxBytes']
+                limits[spec['EvidenceName']] = limit
+                metadata = f'size_bytes={limit + 1}\nmax_bytes={limit}\n'
+                if spec['Platform'] == 'linux':
+                    metadata = 'claw: ELF 64-bit\n' + metadata + 'ELF Header:\n'
+                (directory / 'binary-metadata.txt').write_text(metadata)
+
+            def validate(case, **overrides):
+                output = root / case / 'binary-validation.json'
+                with patch.dict(os.environ, {**environment, **overrides}), contextlib.redirect_stdout(io.StringIO()):
+                    ci.validate_binary_artifacts(argparse.Namespace(evidence_dir=evidence, output=output))
+                result = json.loads(output.read_bytes())
+                self.assertFalse(result['artifactIntegrity'])
+                self.assertEqual(len(result['artifacts']), 3)
+                return [error for error in result['errors'] if 'reported size' in error]
+
+            details = validate('valid')
+            self.assertEqual(len(details), 2)
+            for name, limit in limits.items():
+                self.assertIn(f'{name} is missing artifact-manifest.json (reported size exceeds budget: '
+                              f'actual={limit + 1} bytes, limit={limit} bytes, excess=1 B)', details)
+            self.assertEqual(validate('stale', GITHUB_RUN_ATTEMPT='3'), [])
+            linux = limits['binary-size-minimal']
+            windows = limits['binary-size-windows-minimal']
+            (evidence / 'binary-size-minimal' / 'binary-metadata.txt').write_text(
+                f'size_bytes={linux + 1}\nsize_bytes={linux + 2}\nmax_bytes={linux}\n')
+            (evidence / 'binary-size-windows-minimal' / 'binary-metadata.txt').write_text(
+                f'size_bytes={windows + 1}\nmax_bytes=10\n')
+            self.assertEqual(validate('ambiguous'), [])
+            (evidence / 'binary-size-minimal' / 'binary-metadata.txt').write_text(
+                f'size_bytes={linux}\nmax_bytes={linux}\n')
+            (evidence / 'binary-size-windows-minimal' / 'binary-metadata.txt').write_bytes(b'\xff')
+            self.assertEqual(validate('ineligible'), [])
+
     def test_binary_artifact_validation_rejects_missing_duplicate_and_mutated_inputs(self):
         mutations = {
             'artifact hash': lambda spec, manifest, artifact, directory: manifest.update(artifactSha256='0' * 64)
@@ -1050,6 +1121,15 @@ class CiTests(unittest.TestCase):
         needs = quality.split('\n  evidence-summary:\n', 1)[1].split('\n    needs:\n', 1)[1].split('\n    runs-on:', 1)[0]
         self.assertCountEqual(re.findall(r'^      - ([\w-]+)$', needs, re.M),
                               ci.load('promote-release-candidate').CI_REQUIRED_JOBS)
+        budgets = []
+        for row in quality.split('\n          - variant: ')[1:]:
+            variant, _, fields = row.partition('\n')
+            values = dict(re.findall(r'^            (target|profile|max_bytes): (\S+)$',
+                                     fields.split('\n    env:', 1)[0], re.M))
+            budgets.append((variant, values['target'], values['profile'], int(values['max_bytes'])))
+        self.assertCountEqual(budgets, [
+            (spec['Variant'], spec['Target'], spec['Profile'], spec['MaxBytes'])
+            for spec in ci.load('promote-release-candidate').expected_artifacts()])
         for marker in ('profile: linux-embedded', 'variant: linux-embedded-aarch64', 'profile: minimal',
                        'variant: pc-agent', 'variant: minimal',
                        'name: cargo-audit-evidence', 'name: quality-gate-evidence', 'name: binary-size-windows-${{ matrix.variant }}'):
@@ -1059,6 +1139,9 @@ class CiTests(unittest.TestCase):
                        'rc-clean-staging', 'pattern: binary-size-*', 'retention-days: 14', 'actions: read',
                        'required: true', 'cancel-in-progress: false'):
             self.assertIn(marker, release)
+        fetch = release.index('run: cargo fetch --locked')
+        self.assertLess(release.index('run: python -B scripts/quality-ci.py rc-validate'), fetch)
+        self.assertLess(fetch, release.index('run: python -B scripts/quality-ci.py rc-assemble'))
 
     def test_deploy_script_contracts_are_manual_and_outside_mainline_required_jobs(self):
         quality = (ROOT / '.github/workflows/quality.yml').read_text(encoding='utf-8')
@@ -1114,6 +1197,16 @@ class CiTests(unittest.TestCase):
         self.assertRegex(windows, r"- name: Test Python framework on Windows\n"
                          r"        if: matrix.os == 'windows-latest' && matrix.profile == 'pc-agent'\n"
                          r"        run: >-\n          " + re.escape(command))
+        ssh_command = ('python -B scripts/quality-ci.py test --format Unittest -- '
+                       'python -B deploy/radxa-zero3w/tests/test_password_ssh.py')
+        for job, step, selected in ((linux, 'Test Python embodied tools', ssh_command),
+                                    (windows, 'Test Python framework on Windows',
+                                     ssh_command + ' PasswordSshTests.test_config')):
+            with self.subTest(step=step):
+                block = job.split('      - name: ' + step + '\n', 1)[1].split('\n      - ', 1)[0]
+                self.assertIn('run: >-\n          ' + command + '\n          && ' + selected + '\n', block)
+                self.assertNotIn('continue-on-error', block)
+                self.assertNotIn('||', block)
         self.assertTrue((ROOT / 'tools/embodied/tests/test_promote_release_candidate.py').is_file())
 
 

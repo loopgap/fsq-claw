@@ -793,7 +793,9 @@ impl RetentionCycle<'_> {
 mod tests {
     use super::*;
     use crate::CheckpointStore;
-    use crate::session::tests::{retention_completed_request, retention_graph};
+    use crate::session::tests::{
+        reacquire_retention_locks, retention_completed_request, retention_graph,
+    };
     use claw_api::budget::StorageLimits;
     use claw_api::storage_budget::{
         StorageDemand, StorageReservation, WalAllocation, WalAllocationReceipt,
@@ -1741,20 +1743,12 @@ mod tests {
         let run_guards = tokio::time::timeout(Duration::from_secs(10), run_waiter)
             .await
             .expect("the run lock must outlive actual receipt settlement");
-        let (maintenance_guard, operation_guard) =
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    if let Some(maintenance_guard) = maintenance.try_start().await.unwrap()
-                        && let Some(operation_guard) =
-                            fixture.store.try_collection_lock().await.unwrap()
-                    {
-                        break (maintenance_guard, operation_guard);
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the worker must release maintenance and operation locks");
+        let (maintenance_guard, operation_guard) = tokio::time::timeout(
+            Duration::from_secs(10),
+            reacquire_retention_locks(&maintenance, &fixture.store),
+        )
+        .await
+        .expect("the worker must release maintenance and operation locks");
         drop(run_guards);
         drop(maintenance_guard);
         drop(operation_guard);

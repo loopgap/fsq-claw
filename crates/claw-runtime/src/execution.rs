@@ -1,5 +1,6 @@
 //! Execution kernel for authorized, observable tool dispatch.
 
+use crate::budget::wait_for_permit;
 use chrono::{DateTime, Utc};
 use claw_api::budget::{BudgetPhase, ResourceLimits, TaskBudget, WorkReservation};
 use claw_api::{
@@ -783,11 +784,11 @@ impl ExecutionKernel {
                 "task budget expired before admission".to_string(),
             ));
         }
-        let active = tokio::time::timeout(remaining, waiting.start())
+        let active = wait_for_permit(budget, phase, waiting.start())
             .await
-            .map_err(|_| {
+            .ok_or_else(|| {
                 ClawError::ResourceLimit(
-                    "task budget expired while waiting for admission".to_string(),
+                    "task budget expired or cancelled while waiting for admission".to_string(),
                 )
             })??;
         let active = Arc::new(active);
@@ -1579,12 +1580,11 @@ impl ExecutionKernel {
             && self.registry.registration_source(tool_name) == Some("builtin")
         {
             // The bounded dispatcher must leave the global slot for its child tool.
-            let remaining = budget.remaining(BudgetPhase::Ordinary);
-            let per_tool = tokio::time::timeout(remaining, per_tool.acquire_owned())
+            let per_tool = wait_for_permit(budget, BudgetPhase::Ordinary, per_tool.acquire_owned())
                 .await
-                .map_err(|_| {
+                .ok_or_else(|| {
                     ClawError::ResourceLimit(
-                        "task budget expired waiting for skill dispatcher".into(),
+                        "task budget expired or cancelled waiting for skill dispatcher".into(),
                     )
                 })?
                 .map_err(|_| ClawError::ResourceLimit("skill dispatcher gate closed".into()))?;
@@ -1595,37 +1595,36 @@ impl ExecutionKernel {
                 .map_err(|_| {
                     ClawError::ResourceLimit("tool waiting capacity exhausted".to_string())
                 })?;
-            let remaining = budget.remaining(BudgetPhase::Ordinary);
-            if remaining.is_zero() {
-                return Err(ClawError::ResourceLimit(
-                    "task budget expired while waiting for tool".to_string(),
-                ));
-            }
-            let (global, per_tool, effect) = tokio::time::timeout(remaining, async {
-                let global = global_slots.acquire_owned().await.map_err(|_| {
-                    ClawError::ResourceLimit("tool concurrency gate closed".to_string())
-                })?;
-                let per_tool = per_tool.acquire_owned().await.map_err(|_| {
-                    ClawError::ResourceLimit("tool concurrency gate closed".to_string())
-                })?;
-                let effect = if let Some(health) = &effect_health {
-                    Some(
-                        Arc::clone(&health.effect_slot)
-                            .acquire_owned()
-                            .await
-                            .map_err(|_| {
-                                ClawError::ResourceLimit("tool resource gate closed".to_string())
-                            })?,
+            let (global, per_tool, effect) =
+                wait_for_permit(budget, BudgetPhase::Ordinary, async {
+                    let global = global_slots.acquire_owned().await.map_err(|_| {
+                        ClawError::ResourceLimit("tool concurrency gate closed".to_string())
+                    })?;
+                    let per_tool = per_tool.acquire_owned().await.map_err(|_| {
+                        ClawError::ResourceLimit("tool concurrency gate closed".to_string())
+                    })?;
+                    let effect = if let Some(health) = &effect_health {
+                        Some(
+                            Arc::clone(&health.effect_slot)
+                                .acquire_owned()
+                                .await
+                                .map_err(|_| {
+                                    ClawError::ResourceLimit(
+                                        "tool resource gate closed".to_string(),
+                                    )
+                                })?,
+                        )
+                    } else {
+                        None
+                    };
+                    Ok::<_, ClawError>((global, per_tool, effect))
+                })
+                .await
+                .ok_or_else(|| {
+                    ClawError::ResourceLimit(
+                        "task budget expired or cancelled while waiting for tool".to_string(),
                     )
-                } else {
-                    None
-                };
-                Ok::<_, ClawError>((global, per_tool, effect))
-            })
-            .await
-            .map_err(|_| {
-                ClawError::ResourceLimit("task budget expired while waiting for tool".to_string())
-            })??;
+                })??;
             (Some(global), per_tool, None, effect)
         };
         if let Some(health) = &effect_health
@@ -3234,6 +3233,47 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("shutting down"))
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_tool_returns_its_partial_permits() {
+        let kernel = ExecutionKernel::with_tools(
+            vec![Arc::new(BlockingTool {
+                started: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+            })],
+            PolicyGate::default(),
+        );
+        let task = TaskBudget::new(ResourceLimits::default(), Instant::now()).unwrap();
+        let args = serde_json::json!({});
+        let held = kernel
+            .acquire_tool_permit_for("blocking", &args, &task)
+            .await
+            .unwrap();
+        let global = kernel.tool_global_slots.available_permits();
+        let waiting = kernel.tool_wait_slots.available_permits();
+        let mut queued = std::pin::pin!(kernel.acquire_tool_permit_for("blocking", &args, &task));
+        assert!(futures::poll!(&mut queued).is_pending());
+        assert_eq!(kernel.tool_global_slots.available_permits(), global - 1);
+        task.cancel();
+        assert!(matches!(
+            futures::poll!(&mut queued),
+            std::task::Poll::Ready(Err(ClawError::ResourceLimit(_)))
+        ));
+        assert_eq!(kernel.tool_global_slots.available_permits(), global);
+        assert_eq!(kernel.tool_wait_slots.available_permits(), waiting);
+
+        let mut limits = ResourceLimits::default();
+        limits.run.max_duration_ms = limits.recovery_reserved_ms + 1;
+        let expired = TaskBudget::new(limits, Instant::now() - Duration::from_millis(2)).unwrap();
+        let mut late = std::pin::pin!(kernel.acquire_tool_permit_for("blocking", &args, &expired));
+        assert!(matches!(
+            futures::poll!(&mut late),
+            std::task::Poll::Ready(Err(ClawError::ResourceLimit(_)))
+        ));
+        assert_eq!(kernel.tool_global_slots.available_permits(), global);
+        assert_eq!(kernel.tool_wait_slots.available_permits(), waiting);
+        drop(held);
     }
 
     #[tokio::test]

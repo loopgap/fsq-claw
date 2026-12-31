@@ -40,6 +40,10 @@ class RequiredProgressTests(unittest.TestCase):
             cls.runner = runpy.run_path(str(UPDATER.with_name('mainline-run.py')), run_name='runner_fixture')
             cls.workflow = runpy.run_path(str(UPDATER.with_name('mainline-workflow.py')),
                                           run_name='mainline_workflow_fixture')
+        coordinator = cls.helpers['quality_coordinator']()
+        for parent in (UPDATER.parents[1] / '.tmp/quality', UPDATER.parents[1] / '.sisyphus/evidence'):
+            coordinator['assert_no_reparse_chain'](parent)
+            parent.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
     def successful_receipt():

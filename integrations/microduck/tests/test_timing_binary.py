@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'probes'))
 from analyze_timing import analyze
 
 

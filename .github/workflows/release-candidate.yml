@@ -124,6 +124,9 @@ jobs:
       - name: Validate quality evidence and commit binding
         run: python -B scripts/quality-ci.py rc-validate
 
+      - name: Fetch locked workspace dependencies for offline compliance checks
+        run: cargo fetch --locked
+
       - name: Resolve Cargo target directory
         run: python -B scripts/quality-ci.py rc-resolve-target
 

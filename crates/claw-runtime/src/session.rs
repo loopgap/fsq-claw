@@ -10925,6 +10925,21 @@ mod tests {
         checkpoints.close().await;
     }
 
+    pub(super) async fn reacquire_retention_locks(
+        maintenance: &crate::file_lock::MaintenanceGate,
+        store: &crate::SqliteCheckpointStore,
+    ) -> (Arc<crate::file_lock::MaintenanceGuard>, std::fs::File) {
+        // Acquiring a run lock does not synchronize the two independent file locks.
+        loop {
+            if let Some(maintenance_guard) = maintenance.try_start().await.unwrap()
+                && let Some(operation_guard) = store.try_collection_lock().await.unwrap()
+            {
+                return (maintenance_guard, operation_guard);
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[tokio::test]
     async fn cancelled_retention_keeps_graph_locks_until_real_collection_finishes() {
         use crate::CheckpointStore;
@@ -11157,11 +11172,14 @@ mod tests {
         assert!(store.try_collection_lock().await.unwrap().is_none());
         assert!(futures::poll!(run_waiter.as_mut()).is_pending());
         blocker.settlement_release.notify_one();
-        let run_guards = tokio::time::timeout(Duration::from_secs(10), run_waiter)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let run_guards = tokio::time::timeout_at(deadline, run_waiter)
             .await
             .expect("the run lock must release after the real graph write finishes");
-        let maintenance_guard = maintenance.try_start().await.unwrap().unwrap();
-        let operation_guard = store.try_collection_lock().await.unwrap().unwrap();
+        let (maintenance_guard, operation_guard) =
+            tokio::time::timeout_at(deadline, reacquire_retention_locks(&maintenance, &store))
+                .await
+                .expect("the worker must release maintenance and operation locks");
         drop(run_guards);
         drop(maintenance_guard);
         drop(operation_guard);
