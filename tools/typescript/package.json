@@ -1,0 +1,14 @@
+{
+  "name": "fsq-claw-checks",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p ../../services/gateway-rust/ui",
+    "check": "tsc --noEmit --strict --target ES2022 --module NodeNext --allowImportingTsExtensions --erasableSyntaxOnly --types node ../../scripts/rc-provenance.mts ../../scripts/rc-provenance.test.mts console.test.mts",
+    "test": "node --test ../../scripts/rc-provenance.test.mts console.test.mts"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "playwright-core": "1.62.1",
+    "typescript": "5.9.3"
+  }
+}

@@ -35,56 +35,28 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - name: Validate quality run input
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const value = process.env.QUALITY_RUN_ID;
-            if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(Number(value))) {
-              throw new Error("quality_run_id must be a numeric Actions run ID");
-            }
-
-      - name: Validate selected quality run provenance
-        uses: actions/github-script@v7
-        env:
-          EXPECTED_REPOSITORY: ${{ github.repository }}
-          EXPECTED_REF: ${{ github.ref }}
-          EXPECTED_WORKFLOW_PATH: ${{ env.QUALITY_WORKFLOW_PATH }}
-          EXPECTED_WORKFLOW_NAME: ${{ env.QUALITY_WORKFLOW_NAME }}
-        with:
-          script: |
-            const runId = Number(process.env.QUALITY_RUN_ID);
-            if (!Number.isSafeInteger(runId) || runId < 1) throw new Error("invalid quality run ID");
-            const {owner, repo} = context.repo;
-            const {data: run} = await github.rest.actions.getWorkflowRun({owner, repo, run_id: runId});
-            if (run.id !== runId || run.repository.full_name !== process.env.EXPECTED_REPOSITORY) {
-              throw new Error("quality run identity or repository mismatch");
-            }
-            if (!Number.isSafeInteger(run.workflow_id) || run.workflow_id < 1) throw new Error("invalid workflow ID");
-            const {data: workflow} = await github.rest.actions.getWorkflow({owner, repo, workflow_id: run.workflow_id});
-            const workflowPath = workflow.path.replaceAll("\\", "/");
-            if (workflowPath !== process.env.EXPECTED_WORKFLOW_PATH || workflow.name !== process.env.EXPECTED_WORKFLOW_NAME) {
-              throw new Error("quality workflow identity mismatch");
-            }
-            if (run.status !== "completed" || run.conclusion !== "success") throw new Error("quality run is not completed/success");
-            if (run.head_sha.toLowerCase() !== process.env.EXPECTED_COMMIT.toLowerCase()) throw new Error("quality commit mismatch");
-            const ref = run.head_branch.startsWith("refs/") ? run.head_branch : `refs/heads/${run.head_branch}`;
-            if (ref !== process.env.EXPECTED_REF || !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) {
-              throw new Error("quality ref or attempt mismatch");
-            }
-            const provenance = {
-              runId: run.id, runAttempt: run.run_attempt, repository: run.repository.full_name,
-              workflowPath, workflowRef: `${run.repository.full_name}/${workflowPath}@${ref}`,
-              ref, head_sha: run.head_sha, conclusion: run.conclusion
-            };
-            const path = require("node:path").join(process.env.RUNNER_TEMP, "rc-quality-run-provenance.json");
-            require("node:fs").writeFileSync(path, JSON.stringify(provenance, null, 2) + "\n", {encoding: "utf8", flag: "wx"});
-            core.exportVariable("RC_QUALITY_RUN_PROVENANCE", path);
-
-      - name: Check out the quality commit
+      - name: Check out the trusted provenance verifier
+        id: verifier
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Validate selected quality run provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/rc-provenance.mts
+
+      - name: Check out the quality commit
+        if: steps.verifier.outputs.commit != github.sha
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - uses: actions/setup-python@v6
         with:

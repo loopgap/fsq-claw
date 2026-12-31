@@ -1114,6 +1114,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "claw-api",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

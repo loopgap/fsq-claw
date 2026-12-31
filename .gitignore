@@ -10,6 +10,7 @@
 /deploy/radxa-zero3w/image/*.deb
 
 # Local caches and generated evidence
+/tools/typescript/node_modules/
 /.cache/
 /.local-tools/
 .fastembed_cache/

@@ -1,4 +1,4 @@
-"""Summarize or watch a claw.observations.v1 NDJSON stream without device access."""
+"""Analyze observation or native monitor NDJSON streams without device access."""
 import argparse
 import json
 import math
@@ -82,6 +82,57 @@ def percentiles(values):
     return {**result, "max": values[-1]}
 
 
+def analyze_monitor(stream, *, digest=None):
+    """Summarize a bounded claw.monitor.v1 trace, separate from observations."""
+    rows = records(stream, digest)
+    header = next(rows, {})
+    if header.get("schema") != "claw.monitor.v1" or header.keys() != {"schema", "frames"}:
+        raise ValueError("expected claw.monitor.v1 header")
+    frames = integer(header, "frames", 1, 4096)
+    receive_delays, ready_delays, total_delays, intervals, rates = [], [], [], [], []
+    captured = ready = 0
+    first_missed = last_missed = None
+    ended = False
+    for row in rows:
+        if ended:
+            raise ValueError("unexpected data after end marker")
+        if row.get("end") is True and len(row) == 1:
+            if len(rates) != frames:
+                raise ValueError("end marker does not match planned frame count")
+            ended = True
+            continue
+        if (len(rates) == frames
+                or row.keys() != {"captured_ns", "received_ns", "ready_ns", "loop_hz", "loop_missed"}):
+            raise ValueError("invalid monitor frame")
+        stamp = integer(row, "captured_ns", captured + 1)
+        received = integer(row, "received_ns", max(stamp, ready))
+        ready = integer(row, "ready_ns", received)
+        rate = row["loop_hz"]
+        if type(rate) not in (int, float) or not 0 <= rate <= sys.float_info.max:
+            raise ValueError("expected finite nonnegative loop_hz")
+        last_missed = integer(row, "loop_missed", last_missed or 0)
+        if first_missed is None:
+            first_missed = last_missed
+        if captured:
+            intervals.append(stamp - captured)
+        captured = stamp
+        rates.append(rate)
+        receive_delays.append(received - stamp)
+        ready_delays.append(ready - received)
+        total_delays.append(ready - stamp)
+    return {
+        **header, "status": "complete" if ended else "interrupted",
+        "samples": len(rates), "missing_frames": frames - len(rates),
+        "captured_to_received_ns": percentiles(receive_delays),
+        "received_to_ready_ns": percentiles(ready_delays),
+        "captured_to_ready_ns": percentiles(total_delays),
+        "capture_interval_ns": percentiles(intervals),
+        "loop_hz": {"samples": len(rates), "min": min(rates, default=None), "max": max(rates, default=None)},
+        "loop_missed": {"first": first_missed, "last": last_missed,
+                        "increase": last_missed - first_missed if rates else None},
+    }
+
+
 class ThresholdWatch:
     """Confirm a scalar condition on two consecutive fresh, on-time observations."""
 
@@ -138,7 +189,9 @@ class ThresholdWatch:
                 "confirmed_slot": self.confirmed_slot, "losses": self.losses, "recoveries": self.recoveries}
 
 
-def analyze(stream, watch=None, *, digest=None):
+def analyze(stream, watch=None, *, digest=None, progress_every=None):
+    if progress_every is not None and (type(progress_every) is not int or not 1 <= progress_every <= 4096):
+        raise ValueError("--progress-every expects an integer in [1, 4096]")
     rows = records(stream, digest)
     header = next(rows, {})
     if (header.get("schema") != "claw.observations.v1"
@@ -147,12 +200,35 @@ def analyze(stream, watch=None, *, digest=None):
     label(header["source"], "source")
     slots = integer(header, "slots", 1, 4096)
     period_us = integer(header, "period_ms", 1, 60000) * 1000
-    latencies, intervals = [], []
+    latencies, start_offsets, intervals = [], [], []
     signals, shapes = {}, {}
     session = captured = None
     last_slot = sequence = -1
-    errors = repeated = late = finished = 0
+    errors = repeated = late = late_rpc = finished = 0
     ended = False
+    last_progress = 0
+
+    def counts(processed):
+        attempts = len(latencies)
+        return {
+            "attempts": attempts, "samples": attempts - errors - repeated, "missing_slots": processed - attempts,
+            "rpc_errors": errors, "late_slots": late, "repeated_captures": repeated,
+        }
+
+    def progress(processed, *, final=False):
+        nonlocal last_progress
+        if progress_every is None or processed == last_progress:
+            return
+        # One late row can reveal several missed intervals. Emit only the current totals.
+        if not final and processed // progress_every == last_progress // progress_every:
+            return
+        last_progress = processed
+        emit({
+            "event": "progress", "source": header["source"], "session": session,
+            "processed_slots": processed, "slots": slots, **counts(processed),
+            "slot_latency_us": latencies[-1] if processed == last_slot + 1 else None,
+        })
+
     for row in rows:
         if ended:
             raise ValueError("unexpected data after end marker")
@@ -165,13 +241,16 @@ def analyze(stream, watch=None, *, digest=None):
             raise ValueError(f"start outside slot {slot}")
         latency = integer(row, "latency_us")
         latencies.append(latency)
+        start_offsets.append(started - slot * period_us)
         finished = started + latency
         overdue = finished > (slot + 1) * period_us
         late += overdue
+        late_rpc += latency > period_us
         last_slot = slot
         if row.keys() == TIMING | {"error"}:
             label(row["error"], "error", MAX_LINE)
             errors += 1
+            progress(slot + 1)
             continue
         if row.keys() != TIMING | {"session", "sequence", "captured_ms", "signals"}:
             raise ValueError(f"invalid observation at slot {slot}")
@@ -190,20 +269,21 @@ def analyze(stream, watch=None, *, digest=None):
         elif captured is not None:
             intervals.append(stamp - captured)
         captured = stamp
+        progress(slot + 1)
 
-    attempts = len(latencies)
-    samples = attempts - errors - repeated
-    missing = slots - attempts
+    progress(slots if ended else last_slot + 1, final=True)
+    totals = counts(slots)
     status = "complete"
     if not ended:
         status = "interrupted"
-    elif (missing or errors or repeated or late or not signals
-          or any(s["samples"] + s.get("warmup_samples", 0) < samples for s in signals.values())):
+    elif (totals["missing_slots"] or errors or repeated or late or not signals
+          or any(s["samples"] + s.get("warmup_samples", 0) < totals["samples"] for s in signals.values())):
         status = "degraded"
     report = {
-        **header, "session": session, "status": status, "attempts": attempts, "samples": samples,
-        "missing_slots": missing, "rpc_errors": errors, "late_slots": late, "repeated_captures": repeated,
-        "latency_us": percentiles(latencies), "capture_interval_ms": percentiles(intervals), "signals": signals,
+        **header, "session": session, "status": status, **totals,
+        "late_rpc_slots": late_rpc, "late_offset_slots": late - late_rpc,
+        "latency_us": percentiles(latencies), "start_offset_us": percentiles(start_offsets),
+        "capture_interval_ms": percentiles(intervals), "signals": signals,
     }
     if watch is not None:
         report["condition"] = watch.result(ended, slots)
@@ -217,19 +297,26 @@ def emit(row):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", help="capture path, or - for standard input")
+    parser.add_argument("--monitor", action="store_true", help="analyze a native claw.monitor.v1 timing trace")
     parser.add_argument("--watch", nargs=2, metavar=("SIGNAL", "MINIMUM"),
                         help="emit confirmed changes of SIGNAL >= MINIMUM before the final report")
+    parser.add_argument("--progress-every", type=int, metavar="N",
+                        help="emit cumulative counters every N scheduled slots (1–4096)")
     args = parser.parse_args(argv)
+    if args.monitor and (args.watch or args.progress_every is not None):
+        parser.error("--monitor does not support --watch or --progress-every")
     try:
         watch = None
         if args.watch:
             signal, minimum = args.watch
             watch = ThresholdWatch(signal, json.loads(minimum), emit)
+        analyze_capture = analyze_monitor if args.monitor else analyze
+        options = {} if args.monitor else {"watch": watch, "progress_every": args.progress_every}
         if args.file == "-":
-            report = analyze(sys.stdin.buffer, watch)
+            report = analyze_capture(sys.stdin.buffer, **options)
         else:
             with Path(args.file).open("rb") as stream:
-                report = analyze(stream, watch)
+                report = analyze_capture(stream, **options)
         emit(report)
     except (OSError, ValueError, OverflowError, RecursionError) as error:
         print(f"error: {error}", file=sys.stderr)

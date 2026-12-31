@@ -126,7 +126,7 @@ system messages
 
 主请求在原共享 `TaskBudget` 中记录可选的 `ContextBudgetSnapshot`，并随原 `BudgetCheckpoint` 保存。它包含有效窗口、输出预留、headroom、system/catalog/input-parts、原始/保护/选中消息成本与数量、总上界及构建结果。成功沿原 provider 预算保存；拒绝在原 owner 的恢复写入额度内保存诊断后返回原错误，持久化失败显式返回。辅助反思/KGR 不覆盖主请求记录，文字流不计入未发送的工具目录。已持久化 User 媒体只在消息中计量一次。
 
-`RuntimeFacade::run_diagnostics` 先读取原活跃预算，再回退到持久记录；不重建提示、不刷新时钟，也不创建第二张预算表。旧记录缺值表示未知；恢复和 Session 写入校验分项算术。这些数值是保守估算，不能替代完整 wire 字节上限或厂商实际 token 使用量。该诊断供现有宿主适配使用，当前公共 HTTP 契约没有 run-diagnostics endpoint。
+`RuntimeFacade::run_diagnostics` 先读取原活跃预算，再回退到持久记录。旧记录缺值表示未知，恢复和 Session 写入时校验分项算术。这些数值是保守估算，完整请求字节上限和供应商实际 token 用量需另行核对。网关通过 `GET /v1/runs/{run_id}/diagnostics` 查询原任务诊断。宿主校验线程归属，返回首个动作页，`next_graph_cursor` 非空表示仍有后续记录。
 
 `RunDiagnostics.graph_writes` 从原 `RunCancellation` 取得图写入阶段，先于图和动作的持久诊断读取采样。每页最多 16 条、每条最多 9 个阶段，按原 owner 过滤并保留 run/action/sequence、单调耗时和各自观测时间。弱引用不保留任务，generation 防止旧写入更新覆盖新写入；任务结束后返回空页，截断显式报告。阶段包括操作锁、图锁、预约、SQLite 连接、BEGIN、写入、COMMIT/回滚和 WAL 结算。`finished` 只表示观测作用域结束，提交结果仍以持久记录为准；这些分段不能相加代替请求墙钟，也不包含账本内部每次同步的细分耗时。
 
@@ -417,7 +417,7 @@ sh scripts/check-microduck-linux.sh aarch64-unknown-linux-gnu
 
 脚本使用 AArch64 GNU linker，构建宿主、网关和同一锁定源码的私有 SQLite，核对实际加载路径与 GLIBC 要求，并通过 `readelf -h` 检查 `Machine: AArch64`。记录 SHA-256、toolchain、Cargo.lock 与 feature dependency tree，宿主超过 8,388,608 字节时失败（2026-11-12 裁决 diag-exp3-r1 将门槛由历史 5 MiB 修订为 8 MiB——原 5,242,880 字节自 2026-11-04 参考构建 6,180,136 字节起即不可满足，历史值保留于该裁决与 `.tmp/stage3/exp3-arm64.sh` 的注释中），库和网关单独计量。完整运行目录包含 `bin/` 与 `lib/claw/`；host-only `cargo check` 不能替代这些检查。
 
-给脚本加上 `--microduck` 可单独构建[研究档](../integrations/microduck/README.md#构建研究档)。两档共享编译缓存，宿主按各自的 feature 构建，运行目录分开。8 MiB 是脚本的门槛。CI 和发布矩阵对通用档另行执行 5 MiB 宿主守卫，见[质量门禁](QUALITY_GATES.md)。
+给脚本加上 `--microduck` 可单独构建[研究档](../integrations/microduck/README.md#构建研究档)。两档共享编译缓存，宿主按各自的 feature 构建，运行目录分开。脚本对两档 AArch64 宿主执行 8 MiB 上限，CI 和发布矩阵对 `linux-embedded` 通用档宿主另行执行 [7 MiB 上限](QUALITY_GATES.md#binary-size-budgets)。
 
 研究档的独立进程 `microduck_observe` 只调用 `agent.observe`。工作站的 `trials.py check` 校验收据后复用 `ThresholdWatch` 重放原始轨迹，按[预设目标](../tools/embodied/README.md#按目标复验一次实验)检查事件顺序和确认窗口。结果只描述离线观测，在线运行的终态、动作归因与恢复仍由现有执行链决定。
 
