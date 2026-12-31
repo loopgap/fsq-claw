@@ -24,8 +24,9 @@
 | 存储与媒体 | SQLite/WAL、尾预约及容量对账、受管 MediaRef、备份校验与恢复核对沿共享存储路径；恢复不以空库替代损坏状态 | 媒体 GC 明确暂缓；真实相机来源、保护/备份交叉崩溃窗口及真实数据迁移仍待验收 |
 | 记忆 | 现有 SQLite/FTS5、MemoryRouter 和 ECC；字面查询、候选过滤、来源及预算修复已接通 | 不把词面召回当中文语义检索；事件摘要、时间/设备精确查询及跨会话效果仍开放 |
 | GUI 与治理 | GUI 使用后端事件/快照投影，错误、附件、ACK、导航和诊断已有分项验证；核心和原生 GUI 已注册模型/profile 应用方法 | 前端只审批提案；实际应用至 `Applied` 持久化的失败窗口尚未收口，原生窗口证据未收齐 |
+| Gateway 控制台 | TypeScript 源码生成 Rust 网关嵌入的静态资源；可按需读取存储与运行诊断，跟踪 SSE，并沿原身份找回、确认和签收请求 | 运行时不需要 Node.js；恢复状态、身份及序号检查仍由后端契约约束，页面结果不代表设备动作已完成 |
 
-上下文诊断先读活跃预算，再读持久记录，查询过程中保留原 prompt 和时间信息。旧记录缺值保持未知。公开 HTTP 契约目前没有 run-diagnostics endpoint。
+上下文诊断先读活跃预算，再读持久记录，查询过程中保留原 prompt 和时间信息。旧记录缺值保持未知。Rust 网关通过 `GET /v1/runs/{run_id}/diagnostics` 提供当前运行诊断；接口和控制台操作见 [Gateway 说明](../services/gateway-rust/README.md)。
 
 统一 Linux 验证镜像由 [docker/verify.Dockerfile](../docker/verify.Dockerfile)构建，固定身份由[镜像门禁](../scripts/verification-image.py)核对。门禁、MuJoCo 和双架构部署 SDK 共用这一入口；检查容器退出即删除，缓存复用已登记的仓库外数据根。Docker 逻辑空间与 Windows VHDX 实际压缩分别验收。
 

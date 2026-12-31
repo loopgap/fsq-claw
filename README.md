@@ -1,16 +1,12 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="crates/claw-gui/src/native/icons/claw-mark-mono.svg">
-    <img src="crates/claw-gui/src/native/icons/128x128.png" width="96" height="96" alt="fsq-claw 应用标志">
-  </picture>
+  <img src="crates/claw-gui/public/brand/claw-app-icon.png" width="128" height="128" alt="fsq-claw 应用标志：青紫色环绕六边形">
 </p>
 
 # fsq-claw
 
-[![main 分支 CI](https://github.com/loopgap/fsq-claw/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/loopgap/fsq-claw/actions/workflows/quality.yml?query=branch%3Amain)
-[![GPUI 需要 Rust ≥1.100](https://img.shields.io/badge/GPUI%20Rust-%E2%89%A51.100-b45309.svg)](docs/DEV.md#开发工具链)
-[![实验工具需要 Python ≥3.15](https://img.shields.io/badge/Embodied%20Python-%E2%89%A53.15-306998.svg)](tools/embodied/pyproject.toml)
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-52525b.svg)](LICENSE)
+[![main 分支 CI](https://github.com/loopgap/fsq-claw/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/loopgap/fsq-claw/actions/workflows/quality.yml?query=branch%3Amain) [![开发阶段：Beta](https://img.shields.io/badge/Stage-Beta-8b5cf6.svg)](docs/STATUS.md) [![界面：CLI、TUI、GPUI](https://img.shields.io/badge/Interfaces-CLI%20%7C%20TUI%20%7C%20GPUI-0e7490.svg)](#使用) [![平台：Windows 与 Linux](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux-475569.svg)](#构建-profile)
+
+[![GPUI 需要 Rust ≥1.100](https://img.shields.io/badge/GPUI%20Rust-%E2%89%A51.100-b45309.svg?logo=rust&logoColor=white)](docs/DEV.md#开发工具链) [![实验工具需要 Python ≥3.15](https://img.shields.io/badge/Embodied%20Python-%E2%89%A53.15-306998.svg?logo=python&logoColor=white)](tools/embodied/pyproject.toml) [![Gateway 开发使用 TypeScript 5.9.3](https://img.shields.io/badge/Gateway%20TypeScript-5.9.3-3178c6.svg?logo=typescript&logoColor=white)](tools/typescript/package.json) [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-52525b.svg)](LICENSE)
 
 fsq-claw 是面向桌面和嵌入式 Linux 的 Rust Agent 运行时。你可以用 `claw` 在命令行或终端界面中对话，用 `claw-gpui` 打开原生桌面应用，也可以在 Linux 上启动无界面宿主。各入口通过 `RuntimeFacade` 共享工具授权、审计、确认和恢复机制。
 

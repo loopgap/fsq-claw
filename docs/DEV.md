@@ -22,7 +22,7 @@ Claw 采用 Windows-first、profile-driven 的开发方式。实现细节必须�
 
 ## 开发工具链
 
-README 的环境标签标明具体组件的依赖下限。复现 CI 或发布候选时，使用下表和相应工作流指定的版本。其他版本需要按目标平台和 feature 验证。
+README 的 Rust 和 Python 标签标明具体组件的依赖下限，TypeScript 标签对应 Gateway 开发工具的锁定版本；平台和界面标签描述已有入口，不代表每个 feature 都适用于所有平台。复现 CI 或发布候选时，使用下表和相应工作流指定的版本。其他版本需要按目标平台和 feature 验证。
 
 | 依赖与用途 | 兼容范围与依据 | 开发与复现版本 |
 |---|---|---|
@@ -46,6 +46,10 @@ npm test
 ```
 
 核对生成的 `services/gateway-rust/ui/app.js`，与 TypeScript 源码一起提交。Cargo 直接嵌入浏览器资源，离线交叉构建和板端运行只使用生成结果。交互验收见[界面评审](UI_UX_SCORECARD.md)。
+
+Gateway 的手写浏览器源码是 `app.ts`，浏览器回归和发布来源校验使用 `.mts`；`app.js` 是 `tsc` 生成的离线资源，不能直接编辑或删除。CI 重新生成它并检查 Git 差异，再运行严格类型检查和测试。
+
+README 与原生应用使用同一套[品牌资源](../crates/claw-gui/public/brand/)。Windows ICO、Linux PNG、macOS ICNS 和触屏图标由[品牌投影脚本](../crates/claw-gui/packaging/brand/README.md)核对；更新时一起检查这些格式，避免文档与应用显示不同标志。
 
 Cargo 依赖的预计支持范围以各 `Cargo.toml` 的版本约束为准，实际复现版本以 `Cargo.lock` 为准。默认 caret 约束如 `tokio = "1"` 表示 `>=1.0.0, <2.0.0`，`reqwest = "0.12"` 表示 `>=0.12.0, <0.13.0`；这些范围是解析规则，不是每个版本都通过测试的声明。`sqlx = "=0.9.1"`、`libsqlite3-sys = "=0.39.1"` 和 GPUI 系列 `=0.3.0` 等精确 pin 继续保留；git revision、镜像 digest、下载摘要和原生 SDK pin 也不能改写为无上界的“及以上”。
 
