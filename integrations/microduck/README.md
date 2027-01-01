@@ -54,7 +54,7 @@ python3 -B tools/embodied/smoke_gateway.py "$package/bin/claw" \
 | 通用 `linux-embedded` | `$target/` | `release/$target/` |
 | 研究 `microduck` | `microduck/$target/` | `microduck/release/$target/` |
 
-脚本对所有 AArch64 宿主执行 8 MiB 上限，CI 对 `linux-embedded` 的 AArch64 宿主另有 5 MiB 上限。运行时保留 `bin/` 与 `lib/claw/` 的相对位置。研究档另带独立采样器 `$package/bin/microduck_observe`。板端 `deploy-bundle` 只收录宿主、Gateway 与显式提供的 `robotd`，采样器需单独取出，保存到实验目录。
+脚本对所有 AArch64 宿主执行 8 MiB 上限，CI 对 `linux-embedded` 的 AArch64 宿主另有 [7 MiB 上限](../../docs/QUALITY_GATES.md#binary-size-budgets)。运行时保留 `bin/` 与 `lib/claw/` 的相对位置。研究档另带独立采样器 `$package/bin/microduck_observe`。板端 `deploy-bundle` 只收录宿主、Gateway 与显式提供的 `robotd`，采样器需单独取出，保存到实验目录。
 
 在干净且构建前后 HEAD 一致的 Git 检出中，脚本通过检查后写入 `$package/artifact-manifest.json`。清单记录宿主、随包文件、Cargo.lock、配置模板和相邻检查报告的 SHA-256，研究档另记适配器源码树。构建需同时取得编译缓存和输出目录的独占锁，随后使待构建目标的旧清单失效。源码有改动或无法核对版本时仅生成开发包。
 

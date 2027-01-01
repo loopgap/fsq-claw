@@ -1,5 +1,9 @@
-//! Finite, read-only FakeIo sampling. See integrations/microduck/README.md.
+//! Finite, read-only sampling. See integrations/microduck/README.md.
 use std::process::ExitCode;
+
+#[cfg(target_os = "linux")]
+#[path = "microduck_observe/monitor.rs"]
+mod monitor;
 
 #[cfg(not(unix))]
 fn main() -> ExitCode {
@@ -14,9 +18,19 @@ async fn main() -> ExitCode {
         eprintln!(
             "Usage: microduck_observe ABSOLUTE_AGENT_SOCKET SLOTS(1..4096) PERIOD_MS(20..1000)"
         );
+        #[cfg(target_os = "linux")]
+        eprintln!("       microduck_observe --monitor ABSOLUTE_OPERATOR_SOCKET FRAMES(1..4096)");
         return ExitCode::from(2);
     };
-    match probe::capture(&socket, slots, period_ms, std::io::stdout().lock()).await {
+    let out = std::io::stdout().lock();
+    let result = match period_ms {
+        Some(period) => probe::capture(&socket, slots, period, out).await,
+        #[cfg(target_os = "linux")]
+        None => monitor::capture(&socket, slots, out).await,
+        #[cfg(not(target_os = "linux"))]
+        None => return ExitCode::from(2),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("microduck_observe: {error}");
@@ -34,7 +48,7 @@ mod probe {
     use claw_device_bridge::microduck_agent::{AgentClient, AgentError, Observation, RobotState};
     use serde::Deserialize;
     use serde_json::{Value, json};
-    use tokio::time::{Instant, sleep_until};
+    use std::time::Instant;
 
     #[derive(Deserialize)]
     struct Sensors {
@@ -51,14 +65,19 @@ mod probe {
         quat: Option<[f64; 4]>,
     }
 
-    pub(super) fn arguments() -> Option<(PathBuf, u32, u64)> {
-        let mut args = std::env::args_os().skip(1);
+    pub(super) fn arguments() -> Option<(PathBuf, u32, Option<u64>)> {
+        let mut args = std::env::args_os().skip(1).peekable();
+        let monitor = cfg!(target_os = "linux") && args.next_if(|a| a == "--monitor").is_some();
         let socket = PathBuf::from(args.next()?);
         let slots = args.next()?.to_str()?.parse().ok()?;
-        let period_ms = args.next()?.to_str()?.parse().ok()?;
+        let period_ms = if monitor {
+            None
+        } else {
+            Some(args.next()?.to_str()?.parse().ok()?)
+        };
         (socket.is_absolute()
             && (1..=4096).contains(&slots)
-            && (20..=1000).contains(&period_ms)
+            && period_ms.is_none_or(|ms| (20..=1000).contains(&ms))
             && args.next().is_none())
         .then_some((socket, slots, period_ms))
     }
@@ -119,8 +138,10 @@ mod probe {
         let origin = Instant::now();
         for slot in 0..slots {
             let planned = origin + period * slot;
-            if Instant::now() < planned {
-                sleep_until(planned).await;
+            // This single-purpose probe has no outstanding I/O between requests.
+            // Sleep on the OS clock to avoid rounding the deadline to a Tokio timer tick.
+            if let Some(remaining) = planned.checked_duration_since(Instant::now()) {
+                std::thread::sleep(remaining);
             }
             let started = Instant::now();
             // Once the next tick is closer, wait for it instead of issuing catch-up reads.

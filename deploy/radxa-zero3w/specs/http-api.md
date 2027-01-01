@@ -98,7 +98,7 @@
 | 3 | POST | /v1/skills/preview | SkillPreview | 普通 | **unix.rs:164-166** |
 | 4 | GET | /v1/runs/{run_id} | Snapshot | 控制 | **unix.rs:167-169** |
 | 5 | GET | /v1/runs/{run_id}/events | Events | 控制 | **unix.rs:170-172** |
-| 6 | GET | /v1/runs/{run_id}/diagnostics | RunDiagnostics | 控制 | **unix.rs:173-175** |
+| 6 | GET | /v1/runs/{run_id}/diagnostics | RunDiagnostics | 控制 | **unix.rs:227-229** |
 | 7 | POST | /v1/runs/{run_id}/{confirm\|cancel\|ack} | Confirm/Cancel/Ack | 控制 | **unix.rs:176-184** |
 | 8 | 任意 | 其余（含错误方法、未知路径、非法 id） | None → 404 **not_found** / **unknown endpoint** | 不连接宿主 | **unix.rs:185,320-322** |
 
@@ -394,19 +394,19 @@ curl -sS -H "$AUTH" "$BASE/v1/runs/$RID" | python3 -c 'import json,sys;d=json.lo
 
 ### 4.8 GET /v1/runs/{run_id}/diagnostics
 
-请求：仅路径参数；**无 cursor 参数**（网关始终传 None，**src/host.rs:814-822**）。响应 RunDiagnostics（**crates/claw-runtime/src/projection.rs:49-65**）：
+请求只需路径参数 `run_id`。宿主核对所属线程后读取首个动作页，保留任务原有期限。响应中的 [RunDiagnostics](../../../docs/specs/claw-http-v1.openapi.json#/components/schemas/RunDiagnostics) 包含以下字段（**src/host.rs:805-812**、**crates/claw-runtime/src/projection.rs:49-65**）。
 
 | 字段 | 语义 |
 |---|---|
 | run_id/snapshot_fingerprint | 持久身份 |
 | budget/persisted_budget | 活跃预算与持久预算检查点；未知为 null |
 | agent_context_budget | 上下文预算快照 |
-| storage_tail | 持久写入尾部阶段 |
+| storage_tail | 当前请求的写前日志（WAL）剩余预留和在途分配，未知为 null |
 | graph_writes | 图写入诊断页：writes ≤16 条、每条 stages ≤9（超出 stages_truncated=true），页级 truncated；observed_at 为采样时刻 |
 | cancelled | 取消状态 |
-| worker_settled | 可选；工作线程是否已结算 |
-| actions | 动作级诊断数组（RunActionDiagnostic）；单页 ≤33 行且受 max_item_bytes 字节上限约束（**checkpoint.rs:2134**） |
-| next_graph_cursor | 页游标；动作多到分页时**可能非 null**，但 HTTP 没有 cursor 入参，无法续页（**facade.rs:5109,5164**；**services.rs:1012-1020**） |
+| worker_settled | 工作线程是否已结束，无法读取活动任务状态时为 null |
+| actions | 动作级诊断数组（RunActionDiagnostic）。每页最多返回 32 条，检查点数据还受 max_item_bytes 限制（**checkpoint.rs:2147-2169**） |
+| next_graph_cursor | 字符串表示宿主还有后续动作记录，末页为 null。HTTP 仅支持读取首页 |
 
 状态：200 / 401 / 404 / 429 / 502 / 504。
 
@@ -682,7 +682,6 @@ PY
 
 | 不一致 | 实现事实 | 文档事实 | 处理 |
 |---|---|---|---|
-| GET /v1/runs/{id}/diagnostics | 路由存在（**unix.rs:173-175**），200 可用 | OpenAPI 未声明；**docs/CLAW_RUNTIME_ARCHITECTURE.md:114** 称“公共 HTTP 契约没有 run-diagnostics endpoint” | 以源码为准；矩阵把 H25 记为“实现有、文档缺”，建议后续补文档 |
 | POST /v1/skills/preview 的 400/503 | 未知技能→502 tool；源码无 503 分支 | OpenAPI 声明 400“unsupported skill”与 503 | 以源码为准；矩阵按 502/403/400 断言，不断言 503 |
 | skills/preview 的 socket | 走普通 socket | OpenAPI 描述正确（“ordinary private socket carries this operation”） | 无需处理 |
 | diagnostic 中文措辞 | 当前源码为 **离线模式接受 microduck health 或显式技能；在线模型须先验证服务组限制** | 板上旧构建为 **诊断模式仅接受 microduck health；…**（**TEST-REPORT.md**） | 矩阵断言 code=unavailable，message 用“包含 microduck health”这类弱断言；升级后重采 |
@@ -714,7 +713,7 @@ PY
 | crates/claw-runtime/src/controller.rs | 快照指纹、lease_for | 297-308, 479-508, 627-657 |
 | crates/claw-runtime/src/skill_run.rs | 冻结计划、预览结构、未知技能错误、可见性拒绝 | 122-151, 186-319 |
 | crates/claw-runtime/src/session.rs | 重放内容比较口径 | 382-404 |
-| crates/claw-runtime/src/checkpoint.rs | 诊断动作分页上限（33 行/字节上限） | 2101-2145 |
+| crates/claw-runtime/src/checkpoint.rs | 诊断动作分页上限（查询 33 行，每页返回最多 32 条） | 2126-2185 |
 | crates/claw-runtime/src/projection.rs | RunDiagnostics 字段 | 49-82 |
 | crates/claw-runtime/src/storage_budget.rs | StorageStatus 字段 | 130-160 |
 | crates/claw-runtime/src/graph.rs | 图写入诊断上限（16 条/9 阶段） | 60-93 |
@@ -723,8 +722,8 @@ PY
 | crates/claw-runtime/src/agent/process.rs | ModelContextBudget | 62-76 |
 | src/host.rs | 宿主 IO、RuntimeReply、Start gating、confirm/cancel/ack、resource_status、events、预算 | 112-156, 588-663, 722-899, 980-1196, 1388-1528 |
 | src/host/provider.rs | microduck health 常量 | 18 |
-| docs/specs/claw-http-v1.openapi.json | 公开契约对照（缺 diagnostics） | 13-271, 733-864, 1035-1104 |
-| docs/CLAW_RUNTIME_ARCHITECTURE.md | 413 规则、durable identity、确认/事件语义、diagnostics 文档缺口 | 57-83, 73-77 |
+| docs/specs/claw-http-v1.openapi.json | 公开 HTTP 契约和任务诊断字段 | paths、components.schemas.RunDiagnostics |
+| docs/CLAW_RUNTIME_ARCHITECTURE.md | 413 规则、durable identity、确认/事件语义、任务诊断 | 第 2、3 节 |
 | deploy/radxa-zero3w/TEST-REPORT.md | 实机 503/429/ack 证据 | 366-371, 422-437 |
 | deploy/radxa-zero3w/tests/history/TEST-MATRIX-2026-11-23-26.md | T18/T20 实机结论 | 71, 73, 75 |
 | .sisyphus/evidence/npu-20261123/full-load-20261126b/probe-hello.json | 诊断 profile 响应实测 | 全文件 |

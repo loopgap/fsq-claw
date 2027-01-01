@@ -30,10 +30,14 @@ $python = '../../.tmp/venv-claw-dev/Scripts/python.exe'
 
 ```bash
 python3 -B observations.py /path/to/trace.ndjson
-python3 -B observations.py - --watch contacts 1 < /path/to/trace.ndjson
+python3 -B observations.py - --watch contacts 1 --progress-every 10 < /path/to/trace.ndjson
 ```
 
-第一条命令输出一份 JSON 汇总。第二条在读取过程中监测标量 `contacts >= 1`，每次确认变化立即输出一行，最后输出带 `condition` 的汇总。首次确认为 `met` 或 `unmet`，已满足后失效为 `lost`，再次满足为 `restored`。事件保留来源、会话、确认序号、首帧与确认帧的时隙和源时间。初次满足可能来自初始状态。观测只描述对应时间的条件，动作归因、完成确认和重试仍由原执行链负责。
+默认只输出一份 JSON 汇总。第二条命令同时监测 `contacts >= 1` 和采集进度，每个事件立即输出一行 NDJSON，最后一行是带 `condition` 的汇总。两个选项可单独使用。
+
+`--progress-every N` 按计划时隙计数（1–4096）。`event=progress` 给出已处理时隙 `processed_slots`、计划总数 `slots`、累计尝试、有效帧、缺槽、错误、重读和超期次数，以及当前时隙耗时 `slot_latency_us`。跨过多个报告点时合并输出一次。流结束时补报尾批，有结束标记时计入尾部缺槽，末槽缺测时耗时为 `null`。中断时进度只算至最后一次尝试，最终汇总按完整计划计算缺槽。
+
+`--watch` 首次确认时输出 `met` 或 `unmet`，已满足后失效为 `lost`，再次满足为 `restored`。事件保留来源、会话、确认序号、首帧与确认帧的时隙和源时间。初次满足可能来自初始状态。观测只描述对应时间的条件，动作归因、完成确认和重试仍由原执行链负责。
 
 判定须有连续两个时隙给出相同判断，两次都在各自时隙结束前或结束时返回，源时间递增且间隔小于两个周期。空值、缺槽、读错、重复采集与超期均打断连续证据。`condition.state` 取最后一个时隙的确认结果，缺少结束标记或尾部证据不足时为 `unknown`。流中断前已输出的事件只作历史记录，静默期间不会产生新的时效保证。
 
@@ -53,6 +57,20 @@ python3 -B observations.py - --watch contacts 1 < /path/to/trace.ndjson
 - `slot` 从 0 起算。`started_us` 是距采集起点的本地单调时间，`latency_us` 是本次尝试耗时，失败也纳入分位数。`captured_ms` 只在源时钟内比较。每次采集最多 64 个信号，每个名称最多 64 字符。数值须有限，向量维度固定且上限为 128，空数组或 `null` 表示缺测。
 - `attempts` 统计尝试，`samples` 统计去除错误和重复时间戳后的帧，信号各自统计有效值。`missing_slots`、`rpc_errors`、`repeated_captures` 和 `late_slots` 分别记录缺槽、错误、重读与超期。上例曾确认接触，末尾读错，报告为 `degraded`，条件为 `unknown`。
 - 退出码 0 要求 `status=complete`，启用跟踪时还要求最终条件为 `met`。降级、中断、条件未满足或未知返回 1。参数、格式或文件错误返回 2。中断时保留完整记录可供分析，截断的 JSON 行按格式错误处理。
+
+### 原生 monitor 时间分析
+
+Rust `microduck_observe --monitor` 的被动订阅轨迹使用独立的 `claw.monitor.v1` 格式，显式选择以下入口：
+
+```bash
+python3 -B observations.py /path/to/monitor.ndjson --monitor
+```
+
+首行必须只含 `schema=claw.monitor.v1` 和计划帧数 `frames`（1–4096）。每帧只含 `captured_ns`、`received_ns`、`ready_ns`、`loop_hz` 和 `loop_missed`，结束行为 `{"end":true}`。时间戳为非负 64 位整数，源时间须严格递增且大于零，每帧满足 `captured_ns <= received_ns <= ready_ns`，下一帧接收时间不得早于上一帧的 ready 时间。`loop_hz` 须为有限非负数；`loop_missed` 是不可回退的累计 64 位超期计数。沿用每行 16 KiB、重复键和结束后数据的校验。
+
+汇总保留 `schema=claw.monitor.v1`，输出 `samples`、`missing_frames`，以及四组纳秒分位数 `p50`、`p95`、`p99`、`max`：`captured_to_received_ns` 是源时间至完整帧接收的差值，`received_to_ready_ns` 是接收后至解析校验就绪的差值，`captured_to_ready_ns` 是前两者之和，`capture_interval_ns` 是相邻源时间差。`loop_hz` 给出样本数和极值，包含启动时的零值；`loop_missed` 给出 `first`、`last` 和采集期间的 `increase`，不累加各帧的累计值。无样本的统计量为 `null`，只有一帧时没有采集间隔。
+
+有结束标记时必须恰好收到计划帧数，否则返回格式错误；缺少结束标记时，完整记录仍可分析，`status=interrupted`，即使帧数已经达到计划值。退出码沿用 0（完整）、1（中断）、2（格式、参数或文件错误）。`--monitor` 不支持 `--watch` 或 `--progress-every`。Python 调用使用 `analyze_monitor(stream, *, digest=None)`；原有 `analyze` 和 `trials.py` 只接受 `claw.observations.v1`。原生订阅时间用于分析采集链路，不作为动作完成、阈值条件或 trials 实验证据。
 
 ## 登记、核对和对比实验
 

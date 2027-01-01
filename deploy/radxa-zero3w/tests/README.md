@@ -11,7 +11,7 @@
 | 能力型 profile 边界 | [../image/CAPABILITY-PROFILE.md](../image/CAPABILITY-PROFILE.md) | 非桌面能力清单、`CAPABILITY_ENABLED` 语义、NPU 资源边界和 HIL 未完成项 | 实机能力验收 |
 | 模型/模拟 | [test_network_render.py](test_network_render.py)、[test-network-contract.sh](test-network-contract.sh) | 模板生成、优先级、autoconnect-retries=0、特殊 SSID、重复 SSID 拒绝、XML | 无线网卡、DHCP、Avahi 真机行为 |
 | 工具链 | image/install-tools.sh、tools.list | gdb/strace/tcpdump/iperf3/sqlite3 等可执行、无编译器进入镜像 | 工具在真实内核上全部可用 |
-| Microduck FakeIo | [test_fake_socket.py](../../../integrations/microduck/test_fake_socket.py)、[test_api47_seeded.py](../../../integrations/microduck/test_api47_seeded.py)（构建时复制到板端 `/opt/fsq-claw/tests/`；本批板端 `test_fake_socket.py` 另有版本漂移，详见 TEST-REPORT §20.9；新镜像 baked 副本已与仓库哈希一致（`71d201ec…`）） | robotd fake socket 契约/API 47 种子行为 | 真实舵机、HIL、真实总线 |
+| Microduck FakeIo | [test_fake_socket.py](../../../integrations/microduck/tests/test_fake_socket.py)、[test_api47_seeded.py](../../../integrations/microduck/tests/test_api47_seeded.py)（构建时复制到板端 `/opt/fsq-claw/tests/`；本批板端 `test_fake_socket.py` 另有版本漂移，详见 TEST-REPORT §20.9；新镜像 baked 副本已与仓库哈希一致（`71d201ec…`）） | robotd fake socket 契约/API 47 种子行为 | 真实舵机、HIL、真实总线 |
 | CPU ONNX | [test_onnx_models.py](test_onnx_models.py) | 真实 libonnxruntime、pickup/pet 模型加载、50x63 输入、fixture 数值和环缓冲交互 | 摄像头、YOLO/RKNN、NPU、真实机器人视觉 |
 | 摄像头前置 | [camera-preflight.sh](camera-preflight.sh) | V4L2 设备、格式、30 帧抓取、GStreamer 30 buffer（UVC 或 MIPI CSI） | 高帧率/画质、ONNX 图像推理、NPU |
 | 依赖预检 | [preflight-dependencies.sh](preflight-dependencies.sh) | 二进制库、tools.list 全包、CA、用户/组、配置权限、Claw/Microduck unit、服务状态、ONNX runtime/模型 | 真实 provider 调用、真实硬件、NPU |

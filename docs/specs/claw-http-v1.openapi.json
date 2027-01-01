@@ -111,6 +111,30 @@
         }
       }
     },
+    "/v1/runs/{run_id}/diagnostics": {
+      "parameters": [
+        { "$ref": "#/components/parameters/RunId" }
+      ],
+      "get": {
+        "summary": "Read diagnostics for the original run",
+        "description": "The host checks the run against the authenticated thread and returns 404 for a missing run or a different thread. Reading diagnostics preserves the original deadline. HTTP exposes only the first page of actions.",
+        "responses": {
+          "200": {
+            "description": "Run budgets, storage, graph writes and action records",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunDiagnostics"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/v1/runs/{run_id}/confirm": {
       "parameters": [
         {
@@ -993,6 +1017,67 @@
             "type": "string",
             "format": "date-time"
           }
+        }
+      },
+      "RunDiagnostics": {
+        "type": "object",
+        "required": [
+          "run_id", "snapshot_fingerprint", "budget", "persisted_budget", "agent_context_budget",
+          "storage_tail", "graph_writes", "cancelled", "worker_settled", "actions", "next_graph_cursor"
+        ],
+        "properties": {
+          "run_id": { "type": "string" },
+          "snapshot_fingerprint": { "type": "string" },
+          "budget": { "type": ["object", "null"], "description": "Live task budget, when available." },
+          "persisted_budget": { "type": ["object", "null"], "description": "Last durable budget checkpoint, when available." },
+          "agent_context_budget": {
+            "type": ["object", "null"],
+            "description": "Latest primary agent context estimate from the live budget or its checkpoint. Null when unavailable."
+          },
+          "storage_tail": { "type": ["object", "null"], "description": "Remaining and in-flight WAL reservations for this trace, when available." },
+          "graph_writes": {
+            "type": "object",
+            "description": "Live write phases sampled before reading durable actions. A finished write scope alone cannot establish a successful commit.",
+            "required": ["observed_at", "writes", "truncated"],
+            "properties": {
+              "observed_at": { "type": "string", "format": "date-time" },
+              "writes": { "type": "array", "maxItems": 16, "items": { "type": "object" } },
+              "truncated": { "type": "boolean" }
+            }
+          },
+          "cancelled": { "type": "boolean" },
+          "worker_settled": { "type": ["boolean", "null"], "description": "Null when live worker state is unavailable." },
+          "actions": {
+            "type": "array",
+            "maxItems": 32,
+            "items": { "$ref": "#/components/schemas/RunActionDiagnostic" }
+          },
+          "next_graph_cursor": {
+            "type": ["string", "null"],
+            "description": "A string indicates more action records on the host. The HTTP endpoint accepts only the run ID."
+          }
+        }
+      },
+      "RunActionDiagnostic": {
+        "type": "object",
+        "required": [
+          "run_id", "parent_run_id", "action_id", "tool_name", "status", "node", "sequence", "action_phase",
+          "plan_fingerprint", "completion_evidence", "physical_resource", "media", "updated_at"
+        ],
+        "properties": {
+          "run_id": { "type": "string" },
+          "parent_run_id": { "type": "string" },
+          "action_id": { "type": "string" },
+          "tool_name": { "type": "string" },
+          "status": { "type": "string", "enum": ["running", "waiting", "completed", "failed", "cancelled"] },
+          "node": { "type": "string" },
+          "sequence": { "type": "integer", "format": "uint64", "minimum": 0 },
+          "action_phase": { "type": ["string", "null"] },
+          "plan_fingerprint": { "type": ["string", "null"] },
+          "completion_evidence": { "type": ["string", "null"], "description": "Executor guarantee recorded before dispatch." },
+          "physical_resource": { "type": ["string", "null"] },
+          "media": { "type": "array", "items": { "type": "object" } },
+          "updated_at": { "type": "string", "format": "date-time" }
         }
       },
       "RuntimeEvent": {

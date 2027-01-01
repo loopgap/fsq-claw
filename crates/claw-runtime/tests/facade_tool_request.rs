@@ -512,6 +512,7 @@ async fn model_apply_process_kill_reconciles_original_receipt() {
     const ROOT_ENV: &str = "CLAW_MODEL_APPLY_TEST_ROOT";
     const STAGE_ENV: &str = "CLAW_MODEL_APPLY_TEST_STAGE";
     const MODEL: &str = "reviewed-model";
+    const STARTUP: Duration = Duration::from_secs(20);
     if let Some(root) = std::env::var_os(ROOT_ENV) {
         let root = std::path::PathBuf::from(root);
         let stage = std::env::var(STAGE_ENV).unwrap();
@@ -528,6 +529,19 @@ async fn model_apply_process_kill_reconciles_original_receipt() {
         let provider = Arc::new(NoProvider::default());
         let (services, facade) =
             open(&config, vec![Arc::new(ProbeTool::new())], provider.clone()).await;
+        std::fs::write(root.join("model-ready.marker"), &stage).unwrap();
+        tokio::time::timeout(STARTUP, async {
+            loop {
+                if std::fs::read(root.join("model-go.marker"))
+                    .is_ok_and(|data| data == stage.as_bytes())
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("model helper should receive the start signal");
         if stage != "before-activation" {
             let result = facade
                 .apply_approved_model_change(&proposal.proposal_id, MODEL.into())
@@ -619,28 +633,52 @@ async fn model_apply_process_kill_reconciles_original_receipt() {
             .stderr(child_log)
             .spawn()
             .unwrap();
-        let marker = root.path().join("model-apply.marker");
-        let started = std::time::Instant::now();
-        let mut reached = false;
-        while started.elapsed() < SETTLE {
-            if std::fs::read(&marker).is_ok_and(|data| data == stage.as_bytes()) {
-                reached = true;
-                break;
+        let mut phase = "runtime startup";
+        let mut started = std::time::Instant::now();
+        let mut observed_status = None;
+        // Keep runtime startup outside the model-application deadline.
+        let reached: std::io::Result<bool> = async {
+            for (next_phase, marker, timeout) in [
+                ("runtime startup", "model-ready.marker", STARTUP),
+                ("model apply", "model-apply.marker", SETTLE),
+            ] {
+                phase = next_phase;
+                started = std::time::Instant::now();
+                loop {
+                    observed_status = child.try_wait()?;
+                    if observed_status.is_some() {
+                        return Ok(false);
+                    }
+                    if started.elapsed() >= timeout {
+                        return Ok(false);
+                    }
+                    if std::fs::read(root.path().join(marker))
+                        .is_ok_and(|data| data == stage.as_bytes())
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if phase == "runtime startup" {
+                    std::fs::write(root.path().join("model-go.marker"), stage)?;
+                }
             }
-            if child.try_wait().unwrap().is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(true)
         }
+        .await;
+        let elapsed = started.elapsed();
         let killed = child.kill();
         let exited = child.wait();
         assert!(
-            reached,
-            "child missed {stage}: {}",
-            std::fs::read_to_string(&child_path).unwrap()
+            reached.as_ref().is_ok_and(|reached| *reached)
+                && killed.is_ok()
+                && exited.as_ref().is_ok_and(|status| !status.success()),
+            "child missed {stage}: phase={phase}, elapsed={elapsed:?}, \
+             observed_status={observed_status:?}, reached={reached:?}, \
+             kill={killed:?}, wait={exited:?}\n{}",
+            std::fs::read_to_string(&child_path)
+                .unwrap_or_else(|error| format!("child log unavailable: {error}"))
         );
-        killed.unwrap();
-        assert!(!exited.unwrap().success());
 
         for reopen in 0..2 {
             let current_config = Config::load(&path).unwrap();

@@ -22,12 +22,13 @@ Claw 采用 Windows-first、profile-driven 的开发方式。实现细节必须�
 
 ## 开发工具链
 
-依赖版本区分三种口径：**预计支持范围**是满足声明约束、仍需验证的候选范围；**推荐版本**用于开发环境选择；**复现 pin**是正式门禁和产物必须匹配的精确输入。“预计支持某版本及以上”保留兼容上界、平台和 feature 限制，不表示所有未来版本都已验证。以下按 2026-12-29 的源码与本机工具日志核对。
+README 的 Rust 和 Python 标签标明具体组件的依赖下限，TypeScript 标签对应 Gateway 开发工具的锁定版本；平台和界面标签描述已有入口，不代表每个 feature 都适用于所有平台。复现 CI 或发布候选时，使用下表和相应工作流指定的版本。其他版本需要按目标平台和 feature 验证。
 
-| 依赖/用途 | 预计支持范围及验证状态 | 推荐版本 / 复现 pin |
+| 依赖与用途 | 兼容范围与依据 | 开发与复现版本 |
 |---|---|---|
-| Rust 主项目 | 以 1.100.1 为当前验证起点，后续 stable 需按目标平台验证，尚无完整最低版本矩阵 | `rust-toolchain.toml`、主线 CI 和发布候选固定 1.100.1 |
-| Python 主线脚本与 `tools/embodied` | `pyproject.toml` 与 `uv.lock` 声明 `>=3.15`；后续版本仍需验证；部分标准库编排代码保留 3.12 兼容不代表整个项目支持 3.12 | 推荐并固定主线本地/CI 3.15.3 |
+| Rust 与 GPUI | [锁定依赖](../Cargo.lock) `gpui-macros` 和 `gpui_platform_linux` 0.3.0 调用了 Rust 1.100.0 稳定的 `str::trim_prefix`。GPUI 因此需要 Rust ≥1.100。CLI 和整个工作区的最低可用版本尚待验证。 | 主线和发布候选固定 Rust 1.100.1 |
+| Python 实验工具 | [项目清单](../tools/embodied/pyproject.toml)和 [uv.lock](../tools/embodied/uv.lock) 均声明 Python ≥3.15。 | Windows 本地门禁、主线 CI 和发布候选固定 Python 3.15.3 |
+| Gateway 控制台与发布来源校验 | 修改控制台脚本时用 TypeScript 生成浏览器资源。发布工作流直接运行 [Node.js 校验脚本](../scripts/rc-provenance.mts)。 | Node.js 24、TypeScript 5.9.3 |
 | uv | 以当前 0.13.15 为使用基线，后续兼容版本需验证，未建立最低版本矩阵 | 推荐 0.13.15；主线 CI/镜像固定该版本及其来源 |
 | 安全审计与发布合规工具 | 不放宽正式工具版本要求 | cargo-audit 0.22.1、cargo-cyclonedx 0.5.9、cargo-about 0.9.1；分别按 CI/生成器 pin 复现 |
 | Microduck / MuJoCo Python | 独立环境；不沿用主线 Python 的支持范围 | 推荐并固定 3.12.16；MuJoCo 环境固定 `mujoco-core==4.0.0`、`numpy==2.5.5` |
@@ -35,7 +36,20 @@ Claw 采用 Windows-first、profile-driven 的开发方式。实现细节必须�
 
 仓库根的 [`rust-toolchain.toml`](../rust-toolchain.toml) 固定主线版本。升级时一起核对构建、缓存键和证据中的版本。Linux 交叉构建还需要与设备镜像兼容的 GNU 链接器和 sysroot。主线 AArch64 构建与独立部署的 Rust 版本选择见 [Profile 与迁移验证](#profile-与迁移验证)。
 
-**历史兼容性检查**　2026-12-29 的官方 rustup channel 更新日志记录 MSVC/GNU stable 为 1.101.0，channel 更新日期为 2026-12-24。本机 MSVC 的编译链接、测试、rustfmt、Clippy 自检及 `claw-api --all-targets` 检查通过，GNU 原生测试通过；该证据只覆盖这些检查，不代表整个 workspace、GUI 或部署链已在 1.101.0 通过。日志位于本机证据目录 `.sisyphus/evidence/microduck-rua-20261228/resume-20261229/` 的 `rust-update-msvc.log`、`rust-update-gnu.log`、`rust-verify.log` 与 `rust-gnu-verify.log`，不随源码分发。
+修改 [Gateway 控制台源码](../services/gateway-rust/ui/app.ts)或发布来源校验脚本后，在 [tools/typescript](../tools/typescript/package.json) 目录复用 CI 的锁定工具。浏览器回归默认使用本机 Chrome，也可将 `CHROME_PATH` 指向现有 Chromium 可执行文件。
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+npm run build
+npm run check
+npm test
+```
+
+核对生成的 `services/gateway-rust/ui/app.js`，与 TypeScript 源码一起提交。Cargo 直接嵌入浏览器资源，离线交叉构建和板端运行只使用生成结果。交互验收见[界面评审](UI_UX_SCORECARD.md)。
+
+Gateway 的手写浏览器源码是 `app.ts`，浏览器回归和发布来源校验使用 `.mts`；`app.js` 是 `tsc` 生成的离线资源，不能直接编辑或删除。CI 重新生成它并检查 Git 差异，再运行严格类型检查和测试。
+
+README 与原生应用使用同一套[品牌资源](../crates/claw-gui/public/brand/)。Windows ICO、Linux PNG、macOS ICNS 和触屏图标由[品牌投影脚本](../crates/claw-gui/packaging/brand/README.md)核对；更新时一起检查这些格式，避免文档与应用显示不同标志。
 
 Cargo 依赖的预计支持范围以各 `Cargo.toml` 的版本约束为准，实际复现版本以 `Cargo.lock` 为准。默认 caret 约束如 `tokio = "1"` 表示 `>=1.0.0, <2.0.0`，`reqwest = "0.12"` 表示 `>=0.12.0, <0.13.0`；这些范围是解析规则，不是每个版本都通过测试的声明。`sqlx = "=0.9.1"`、`libsqlite3-sys = "=0.39.1"` 和 GPUI 系列 `=0.3.0` 等精确 pin 继续保留；git revision、镜像 digest、下载摘要和原生 SDK pin 也不能改写为无上界的“及以上”。
 
@@ -53,7 +67,7 @@ rustup show active-toolchain
 rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
 ```
 
-Claw 自有主线验证脚本用 uv 0.13.15。Windows 本地门禁与主线 CI 均固定 Python 3.15.3；两端各自严格探测和记录实际版本，不把不同解释器的结果视为等价。独立部署合同 workflow 的工具链由部署线维护。GUI 已迁移到原生 GPUI，构建与依赖审计均不依赖 Node/npm。虚拟环境放在 `.tmp`，用其中的解释器运行本仓脚本。MuJoCo 使用独立的 Python 3.12.16 环境。
+主线门禁会探测并记录实际的 Python 版本。将虚拟环境放在 `.tmp`，用其中的解释器运行本仓脚本。MuJoCo 使用独立环境。
 
 主线登记、看板归并和质量编排的标准库代码保持 CPython 3.12 兼容基线。登记的规划摘要不绑定宿主 `sys.executable` 的安装路径；实际执行命令、显式 Python 版本、工具链探测和证据中的解释器身份仍保留。该兼容范围不降低正式门禁的固定版本要求，也不改变 `tools/embodied/pyproject.toml` 的 Python 版本约束。采用较新解释器的可选加速特性前，须有实际收益证据、能力检测和语义一致的兼容路径；不能仅按版本号引入第二套实现。
 
@@ -177,7 +191,7 @@ quality_report.md
 | `docs/` | 项目文档 | ❌ |
 | `src/` | 源代码 | ❌ |
 | `crates/` | 工作空间 crates | ❌ |
-| `services/gateway-rust/` | 可选 Rust 网关和模型转发 | ❌ |
+| `services/gateway-rust/` | 可选 Rust 网关、浏览器控制台和模型转发 | ❌ |
 | `tools/embodied/` | Python 回放、评测和 Skill 草稿 | ❌ |
 | `skills/` | 运行时可加载的 Skill 模板 | ❌ |
 | `integrations/microduck/` | 固定上游版本的兼容补丁和复现说明 | ❌ |
@@ -257,7 +271,7 @@ D14 的连接与双锁寿命由共享 lifetime guard 约束；用真实 SQLite w
 
 新批次的 `board.md` 位于其 evidence 目录，canonical board 与 `CURRENT.md` 继续原位发布，生成视图不会反过来改变源码快照。登记先保存只写一次的 snapshot、baseline 和旧 board，再通过原有可恢复事务发布进度、视图与 CURRENT，最后写 board。发布前失败保留旧发布状态和新目录供追溯，重试需新唯一目录；存在 pending 发布时先恢复该事务。环境计划只作为执行配置引用，runner 保留原缓存、预算、资源和镜像约束，并把 `/evidence` 挂载指向新目录；历史环境引用本身不是新产品测试证据。
 
-新 baseline 的 spec 附加挂载只允许仓库内既有的 `.tmp`、evidence 两个精确输出路径（旧 GUI `node_modules`、`dist`、`src-tauri/gen` 挂载随 Tauri/React 退役移除），附加环境只允许一次 `HOME=/tmp`。执行前拒绝源码覆盖挂载、重复项和其他环境覆盖；归并时用同一构造函数重建完整容器 argv，并核对 spec 摘要、登记计划与 owner，不能只检查命令末尾。合法输出挂载不构成 GUI 构建或原生运行证据。
+新 baseline 的 spec 附加挂载只允许仓库内既有的 `.tmp`、evidence 两个精确输出路径，附加环境只允许一次 `HOME=/tmp`。执行前拒绝源码覆盖挂载、重复项和其他环境覆盖；归并时用同一构造函数重建完整容器 argv，并核对 spec 摘要、登记计划与 owner，不能只检查命令末尾。合法输出挂载不构成 GUI 构建或原生运行证据。
 
 ```text
 # 只读查看登记状态

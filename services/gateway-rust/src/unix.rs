@@ -1820,7 +1820,11 @@ mod tests {
         );
 
         for (path, content_type, marker) in [
-            ("/", "text/html; charset=utf-8", "Microduck 控制台"),
+            (
+                "/",
+                "text/html; charset=utf-8",
+                "<title>FSQ-Claw Gateway</title>",
+            ),
             (
                 "/app.js",
                 "text/javascript; charset=utf-8",

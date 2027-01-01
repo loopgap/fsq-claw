@@ -1134,7 +1134,18 @@ class CiTests(unittest.TestCase):
                        'variant: pc-agent', 'variant: minimal',
                        'name: cargo-audit-evidence', 'name: quality-gate-evidence', 'name: binary-size-windows-${{ matrix.variant }}'):
             self.assertIn(marker, quality)
-        for marker in ('getWorkflowRun', 'getWorkflow', 'run.head_sha', 'run.run_attempt', 'run.conclusion',
+        verifier = (ROOT / 'scripts/rc-provenance.mts').read_text(encoding='utf-8')
+        for marker in ('"gh", ["api", "--method", "GET"', '/runs/${runId}', '/workflows/${run.workflow_id}',
+                       'run.head_sha', 'run.run_attempt', 'run.conclusion', 'RC_QUALITY_RUN_PROVENANCE'):
+            self.assertIn(marker, verifier)
+        self.assertNotIn('actions/github-script', release)
+        self.assertEqual(release.count('GH_TOKEN:'), 1)
+        self.assertEqual(release.count('persist-credentials: false'), 2)
+        verify = release.index('GH_TOKEN: ${{ github.token }}\n        run: node scripts/rc-provenance.mts')
+        self.assertLess(release.index('ref: refs/heads/${{ github.event.repository.default_branch }}'), verify)
+        self.assertLess(verify, release.index('ref: ${{ github.sha }}'))
+        self.assertLess(verify, release.index('uses: actions/download-artifact'))
+        for marker in ('node-version: "24"', 'if: steps.verifier.outputs.commit != github.sha',
                        'rc-validate', 'rc-prepare-tools', 'rc-resolve-target', 'rc-assemble',
                        'rc-clean-staging', 'pattern: binary-size-*', 'retention-days: 14', 'actions: read',
                        'required: true', 'cancel-in-progress: false'):

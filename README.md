@@ -1,15 +1,12 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="crates/claw-gui/src/native/icons/claw-mark-mono.svg">
-    <img src="crates/claw-gui/src/native/icons/128x128.png" width="96" height="96" alt="fsq-claw 应用标志">
-  </picture>
+  <img src="crates/claw-gui/public/brand/claw-app-icon.png" width="128" height="128" alt="fsq-claw 应用标志：青紫色环绕六边形">
 </p>
 
 # fsq-claw
 
-[![main 分支 CI](https://github.com/loopgap/fsq-claw/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/loopgap/fsq-claw/actions/workflows/quality.yml?query=branch%3Amain)
-[![Rust 1.100.1](https://img.shields.io/badge/Rust-1.100.1-b45309.svg)](rust-toolchain.toml)
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-52525b.svg)](LICENSE)
+[![main 分支 CI](https://github.com/loopgap/fsq-claw/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/loopgap/fsq-claw/actions/workflows/quality.yml?query=branch%3Amain) [![开发阶段：Beta](https://img.shields.io/badge/Stage-Beta-8b5cf6.svg)](docs/STATUS.md) [![界面：CLI、TUI、GPUI](https://img.shields.io/badge/Interfaces-CLI%20%7C%20TUI%20%7C%20GPUI-0e7490.svg)](#使用) [![平台：Windows 与 Linux](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux-475569.svg)](#构建-profile)
+
+[![GPUI 需要 Rust ≥1.100](https://img.shields.io/badge/GPUI%20Rust-%E2%89%A51.100-b45309.svg?logo=rust&logoColor=white)](docs/DEV.md#开发工具链) [![实验工具需要 Python ≥3.15](https://img.shields.io/badge/Embodied%20Python-%E2%89%A53.15-306998.svg?logo=python&logoColor=white)](tools/embodied/pyproject.toml) [![Gateway 开发使用 TypeScript 5.9.3](https://img.shields.io/badge/Gateway%20TypeScript-5.9.3-3178c6.svg?logo=typescript&logoColor=white)](tools/typescript/package.json) [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-52525b.svg)](LICENSE)
 
 fsq-claw 是面向桌面和嵌入式 Linux 的 Rust Agent 运行时。你可以用 `claw` 在命令行或终端界面中对话，用 `claw-gpui` 打开原生桌面应用，也可以在 Linux 上启动无界面宿主。各入口通过 `RuntimeFacade` 共享工具授权、审计、确认和恢复机制。
 
@@ -125,7 +122,7 @@ sh scripts/check-microduck-linux.sh --microduck --profile release aarch64-unknow
 
 Microduck 是具身运行时的机器人适配目标。开发机可选 x86_64 Linux，ARM64 部署见 [Radxa Zero 3W 指南](deploy/radxa-zero3w/README.md)。
 
-在 Linux 上，`claw serve` 通过私有 Unix socket 接收请求，可选的 [Rust 网关](services/gateway-rust/README.md)提供 HTTP/SSE 接口。查询 `robotd` 健康状态需要用 `--microduck` 构建，并在启动时提供 `--microduck-socket`。
+在 Linux 上，`claw serve` 通过私有 Unix socket 接收请求。[Rust 网关](services/gateway-rust/README.md)提供 HTTP/SSE 接口和[浏览器控制台](deploy/radxa-zero3w/SKYDIVE-CONSOLE.md)，可查看请求准入、跟踪运行事件、确认动作和签收结果。查询 `robotd` 健康状态需要用 `--microduck` 构建，并在启动时提供 `--microduck-socket`。
 
 - [离线巡检](docs/microduck-offline-quickstart.md)使用研究档和 FakeIo，演练提交 `microduck health`、读取结果和 ACK。
 - [构建研究档](integrations/microduck/README.md#构建研究档)后，用随包的 `microduck_observe` 采集控制环频率。也可以在开发机运行 [MuJoCo 球体接触实验](integrations/microduck/README.md#球体接触对照实验)。
@@ -136,7 +133,7 @@ FakeIo 用于验证软件链路。实机运动、标定、设备镜像及硬件�
 
 ## 质量与验证
 
-主线验证脚本使用 Python 3.15.3。日常开发可运行 `quick`，完整验收在干净工作树中运行 `all`。
+按[开发工具链](docs/DEV.md#开发工具链)准备主线固定版本。日常开发可运行 `quick`，完整验收在干净工作树中运行 `all`。
 
 ```bash
 python -B scripts/quality-check.py --stage quick
@@ -158,7 +155,7 @@ python -B scripts/quality-check.py --stage all --strict-git-state
 | [QUALITY_GATES.md](docs/QUALITY_GATES.md) | 门禁构成、证据规则与容器化验证 |
 | [STATUS.md](docs/STATUS.md) | 当前状态、已知缺口与证据解析 |
 | [RELEASING.md](docs/RELEASING.md) | 发布流程与产物边界 |
-| [UI_UX_SCORECARD.md](docs/UI_UX_SCORECARD.md) | 交互与可访问性评分规范 |
+| [界面评审](docs/UI_UX_SCORECARD.md) | 实际操作、可访问性、界面表现与性能验收 |
 | [AGENTS.md](AGENTS.md) | AI/协作规范（唯一规范源） |
 
 ## 发布
