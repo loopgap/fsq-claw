@@ -535,17 +535,28 @@ class QualityCheckTests(unittest.TestCase):
         self.assertNotIn("own command not re-executed", rows[1].get("Note", ""))
 
     def test_aborted_receipt_records_remaining_not_run_gates(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / ".sisyphus/evidence") as directory:
-            run_id = "20261207-123456123-0123456789abcdef0123456789abcdef"
-            row = {"Stage": "hygiene", "Name": "gate", "Required": True,
-                   "Status": "NotRun", "ExitCode": None}
-            receipt = quality_check.write_aborted(Path(directory), run_id, "all", "2026-12-07T00:00:00Z",
-                                                  [row], "interrupted")
-            result = json.loads(receipt.read_text(encoding="utf-8"))
-            self.assertFalse(result["completed"])
-            self.assertTrue(result["aborted"])
-            self.assertEqual(result["status"], "ABORTED")
-            self.assertEqual(result["gates"][0]["Status"], "NotRun")
+        for name, system, release, machine in (("windows", "Windows", "11", "AMD64"),
+                    ("linux", "Linux", "6.6.87.2-microsoft-standard-WSL2", "x86_64"),
+                    ("macos", "Darwin", "25.0.0", "arm64")):
+            with self.subTest(platform=name), \
+                 tempfile.TemporaryDirectory(dir=ROOT / ".sisyphus/evidence") as directory, \
+                 mock.patch("platform.system", return_value=system), \
+                 mock.patch("platform.release", return_value=release), \
+                 mock.patch("platform.machine", return_value=machine), \
+                 mock.patch.dict(os.environ, {"CLAW_VERIFY": "0", "CLAW_VERIFY_IMAGE": ""}):
+                run_id = "20261207-123456123-0123456789abcdef0123456789abcdef"
+                row = {"Stage": "hygiene", "Name": "gate", "Required": True,
+                       "Status": "NotRun", "ExitCode": None}
+                receipt = quality_check.write_aborted(Path(directory), run_id, "all", "2026-12-07T00:00:00Z",
+                                                      [row], "interrupted", platform_name=name)
+                result = json.loads(receipt.read_text(encoding="utf-8"))
+                self.assertFalse(result["completed"])
+                self.assertTrue(result["aborted"])
+                self.assertEqual(result["status"], "ABORTED")
+                self.assertEqual(result["gates"][0]["Status"], "NotRun")
+                self.assertEqual(result["execution"], {"platform": name, "system": system,
+                                 "kernelRelease": release, "machine": machine,
+                                 "inContainer": False, "containerImage": None})
 
     def test_schema2_report_preserves_existing_fixture_fields_and_unavailable_cache_is_not_run(self):
         fixture_path = ROOT / "tests/fixtures/quality-report-schema2.json"
@@ -563,13 +574,25 @@ class QualityCheckTests(unittest.TestCase):
         assessed = {"status": "UNVERIFIED", "score": None, "localGateVerified": False,
                     "evidenceCoverage": 100, "evidencedGateCount": 1, "requiredGateCount": 1,
                     "categories": []}
-        ctx = {"windowsGnu": False}
-        report = quality_check.build_report("20261207-123456123-0123456789abcdef0123456789abcdef",
+        ctx = {"platform": "linux", "windowsGnu": False}
+        with mock.patch("platform.system", return_value="Linux"), \
+             mock.patch("platform.release", return_value="6.6.87.2-microsoft-standard-WSL2"), \
+             mock.patch("platform.machine", return_value="x86_64"), \
+             mock.patch.dict(os.environ, {"CLAW_VERIFY": "1", "CLAW_VERIFY_IMAGE": "fixture-image"}):
+            report = quality_check.build_report("20261207-123456123-0123456789abcdef0123456789abcdef",
                     "2026-12-07T00:00:00Z", "2026-12-07T00:01:00Z", "2026-12-07T00:01:01Z",
                     "all", args, report_info, log_info, log_info["path"], sample, sample,
-                    assessment, {"uv": {"ExitCode": 127}}, False, "rust mismatch", False, "python mismatch", False,
+                    assessment, {"uv": {"Command": "uv --version", "ExitCode": 127, "Output": "unavailable"}},
+                    False, "rust mismatch", False, "python mismatch", False,
                     assessed, [], ROOT, ctx)
-        self.assertEqual(set(report), set(fixture['requiredTopLevelKeys']))
+        self.assertEqual(set(report), set(fixture['requiredTopLevelKeys']) | {'execution'})
+        self.assertEqual(report["execution"], {"platform": "linux", "system": "Linux",
+                         "kernelRelease": "6.6.87.2-microsoft-standard-WSL2", "machine": "x86_64",
+                         "inContainer": True, "containerImage": "fixture-image"})
+        rendered = quality_check.markdown(report)
+        self.assertIn("Execution location: container (CLAW_VERIFY=1, image: fixture-image)", rendered)
+        self.assertIn("Execution platform: `linux` (Linux), kernel `6.6.87.2-microsoft-standard-WSL2`, machine `x86_64`",
+                      rendered)
         for name, keys in fixture['requiredObjectKeys'].items():
             additions = ({'uvVersionMatches', 'windowsGnuToolchain', 'allowCacheOverBudget'} if name == 'options'
                          else {'sourceSnapshotContentSha256', 'finalSourceSnapshotContentSha256', 'sourceSnapshotStable',
@@ -755,6 +778,7 @@ class QualityCheckTests(unittest.TestCase):
             self.assertEqual(list(Path(report_dir).glob("quality-check-*.json")), [])
             receipt = json.loads(receipts[0].read_text(encoding="utf-8"))
             self.assertEqual([item["Status"] for item in receipt["gates"]], ["Fail", "NotRun"])
+            self.assertEqual(receipt["execution"]["platform"], context_value["platform"])
             self.assertTrue(receipt["cargoTarget"]["markerStable"])
             self.assertTrue((Path(cache_dir) / "target").is_dir())
 

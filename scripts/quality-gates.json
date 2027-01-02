@@ -731,6 +731,8 @@
       "requiredPlatform": "Linux",
       "note": "compiler/cache path contracts; no Rust compilation or physical device",
       "inputs": [
+        "integrations/microduck/tests/test_build_cache.py",
+        "integrations/microduck/patches/robotd-agent.patch",
         "Cargo.toml",
         "Cargo.lock",
         ".cargo/config.toml",

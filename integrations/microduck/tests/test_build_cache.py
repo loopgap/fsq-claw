@@ -415,6 +415,9 @@ elif args[0] == "apply":
         if mode == "patch-lock-change":
             with open("Cargo.lock", "ab") as stream:
                 stream.write(b"changed by patch\\n")
+        if mode == "patch-input-change":
+            patch = Path(os.environ["CLAW_TEST_ROBOTD_PATCH"])
+            patch.write_bytes(patch.read_bytes().replace(b"/* applied */", b"/* changed */"))
 else:
     raise SystemExit(92)
 ''')
@@ -448,6 +451,9 @@ artifact.write_bytes(b"\\x7fELF" + bytes([2, 1, 1]) + b"\\0" * 11 + machine.to_b
 if mode == "cargo-lock-change":
     with open("Cargo.lock", "ab") as stream:
         stream.write(b"changed by cargo\\n")
+if mode == "cargo-patch-input-change":
+    patch = Path(os.environ["CLAW_TEST_ROBOTD_PATCH"])
+    patch.write_bytes(patch.read_bytes().replace(b"/* applied */", b"/* changed */"))
 ''')
         self.executable(self.bin / "rustc", "#!/bin/sh\nprintf 'rustc 1.99.1 fixture\\n'\n")
         self.executable(self.bin / "readelf", python + '''import os
@@ -528,7 +534,8 @@ else:
                     self.assertEqual(metadata["sourceTree"], self.tree)
                     self.assertEqual(metadata["archiveSha256"], self.archive_hash.read_text())
                     self.assertEqual(metadata["originalCargoLockSha256"], hashlib.sha256(self.lock).hexdigest())
-                    self.assertEqual(metadata["agentPatchSha256"], hashlib.sha256(self.patch.read_bytes()).hexdigest())
+                    self.assertEqual(metadata["agentPatchSha256"],
+                                     hashlib.sha256(self.patch.read_bytes().replace(b"\r\n", b"\n")).hexdigest())
                     self.assertEqual(metadata["target"], target)
                     self.assertEqual(metadata["profile"], "release")
                     self.assertEqual(metadata["command"], ["cargo", *expected])
@@ -544,7 +551,8 @@ else:
                     applies = [call for call in calls if "apply" in call["arguments"]]
                     self.assertEqual(len(applies), 2)
                     self.assertEqual(sum("--check" not in call["arguments"] for call in applies), 1)
-                    self.assertTrue(all(str(self.patch) == call["arguments"][-1] for call in applies))
+                    self.assertTrue(all(str(Path(capture["cwd"]).parent / "robotd-agent.patch")
+                                        == call["arguments"][-1] for call in applies))
                     self.assertEqual((self.source / "Cargo.lock").read_bytes(), b"working-tree lock must not be used\n")
                     self.assertEqual(self.poison.read_text(), "do not archive the working tree\n")
                 workspace = Path(previous_cwd)
@@ -617,7 +625,7 @@ else:
                 self.assertFalse((output / "robotd").exists())
                 self.assertFalse(Path(json.loads(self.capture.read_text())["cwd"]).exists())
 
-    def test_agent_patch_changes_snapshot_inside_an_outer_git_repository(self):
+    def test_agent_patch_line_endings_and_changes_inside_an_outer_git_repository(self):
         real_git = shutil.which("git")
         self.assertIsNotNone(real_git, "real Git is required for archive patch isolation")
         subprocess.run([real_git, "init", "-q", str(self.root)], check=True,
@@ -628,16 +636,35 @@ else:
         copied_script.write_bytes(self.script.read_bytes())
         patch = copied_root / "integrations/microduck/patches/robotd-agent.patch"
         patch.parent.mkdir(parents=True)
-        patch.write_text("diff --git a/robotd/src/main.rs b/robotd/src/main.rs\n"
-                         "--- a/robotd/src/main.rs\n+++ b/robotd/src/main.rs\n"
-                         "@@ -1 +1 @@\n-fn main() {}\n+fn main() { /* applied */ }\n")
+        patch_bytes = (b"diff --git a/robotd/src/main.rs b/robotd/src/main.rs\n"
+                       b"--- a/robotd/src/main.rs\n+++ b/robotd/src/main.rs\n"
+                       b"@@ -1 +1 @@\n-fn main() {}\n+fn main() { /* applied */ }\n")
         self.script = copied_script
-        with mock.patch.dict(self.environment, {"CLAW_TEST_ROBOTD_REAL_GIT": real_git}):
-            result, output = self.invoke("outer-repository-output")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(json.loads(self.capture.read_text())["sourceMain"],
-                         "fn main() { /* applied */ }\n")
-        self.assertTrue((output / "build.json").is_file())
+        previous_cwd = None
+        for newline, mode in itertools.product((b"\n", b"\r\n"),
+                                                ("", "patch-input-change", "cargo-patch-input-change")):
+            with self.subTest(newline=newline, mode=mode):
+                original = patch_bytes.replace(b"\n", newline)
+                patch.write_bytes(original)
+                overrides = {"CLAW_TEST_ROBOTD_REAL_GIT": real_git,
+                             "CLAW_TEST_ROBOTD_PATCH": str(patch)}
+                with mock.patch.dict(self.environment, overrides):
+                    result, output = self.invoke(f"outer-repository-{len(newline)}-{mode}", mode=mode)
+                self.assertEqual(result.returncode, 1 if mode else 0, result.stdout + result.stderr)
+                if mode:
+                    self.assertIn("agent patch or original upstream Cargo.lock", result.stderr)
+                    self.assertEqual(self.capture.exists(), mode == "cargo-patch-input-change")
+                    self.assertFalse((output / "build.json").exists())
+                    self.assertFalse((output / "robotd").exists())
+                    continue
+                capture = json.loads(self.capture.read_text())
+                self.assertEqual(capture["sourceMain"], "fn main() { /* applied */ }\n")
+                if previous_cwd is not None:
+                    self.assertEqual(capture["cwd"], previous_cwd)
+                previous_cwd = capture["cwd"]
+                metadata = json.loads((output / "build.json").read_text())
+                self.assertEqual(metadata["agentPatchSha256"], hashlib.sha256(patch_bytes).hexdigest())
+                self.assertEqual(patch.read_bytes(), original)
 
 
 class NativeVerificationCacheContracts(unittest.TestCase):
