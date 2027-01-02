@@ -16,6 +16,7 @@ services/gateway-rust/ui/app.js linguist-generated
 *.mjs text eol=lf
 *.ps1 text eol=lf
 *.sh text eol=lf
+*.patch text eol=lf
 *.ico binary
 *.png binary
 *.jpg binary

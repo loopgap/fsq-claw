@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import signal
@@ -537,17 +538,29 @@ def prune_owned_artifacts(report_root, log_root, current_run_id, now_utc=None):
                     path.unlink()
 
 
+def execution_environment(platform_name=None):
+    """Record the current process environment without inferring its physical host."""
+    return {"platform": platform_name or ("windows" if os.name == "nt" else
+                                         "linux" if sys.platform.startswith("linux") else "macos"),
+            "system": platform.system(), "kernelRelease": platform.release(), "machine": platform.machine(),
+            "inContainer": os.environ.get("CLAW_VERIFY") == "1",
+            "containerImage": os.environ.get("CLAW_VERIFY_IMAGE") or None}
+
+
 def markdown(report):
     score = "UNVERIFIED" if report["score"] is None else f"{report['score']}/100"
     location = (f"container (CLAW_VERIFY=1, image: {report['options']['containerImage']})"
                 if report["options"]["inContainer"] else "host")
     repository = report["repository"]
+    execution = report.get("execution", {})
     lines = ["# Claw quality gate report", "", f"- Run ID: `{report['runId']}`",
              f"- Started (UTC): {report['runStartedUtc']}", f"- Generated (UTC): {report['generatedUtc']}",
              f"- Repository: `{repository['root']}`", f"- Commit: `{repository['commit']}`",
              f"- Dirty at start/end: **{repository['dirty']} / {repository['finalDirty']}**",
              f"- Repository state stable: **{repository['stable']}**",
              f"- Stage: `{report['stage']}`", f"- Execution location: {location}",
+             f"- Execution platform: `{execution.get('platform', 'unknown')}` ({execution.get('system', 'unknown')}), "
+             f"kernel `{execution.get('kernelRelease', 'unknown')}`, machine `{execution.get('machine', 'unknown')}`",
              f"- Status: **{report['status']}**", "- Completed: **True**",
              f"- Score: **{score}**",
              f"- Evidence coverage: **{report['evidenceCoverage']}%** ({report['evidencedGates']}/{report['applicableGates']} hard gates)",
@@ -642,7 +655,7 @@ def write_report(report, report_dir, reparse_check=is_reparse_point, publish_lin
 
 
 def write_aborted(report_dir, run_id, stage, started_utc, rows, reason, target_provenance=None,
-                  allow_cache_over_budget=False):
+                  allow_cache_over_budget=False, platform_name=None):
     if not RUN_ID.fullmatch(run_id):
         raise ValueError("refusing to publish an invalid quality run identifier")
     report_dir = resolve_managed_path(report_dir, ".sisyphus/evidence", "ReportDir")["path"]
@@ -655,6 +668,7 @@ def write_aborted(report_dir, run_id, stage, started_utc, rows, reason, target_p
     payload = {"schemaVersion": 2, "completed": False, "aborted": True,
                "runId": run_id, "runStartedUtc": started_utc, "abortedUtc": now(),
                "stage": stage, "status": "ABORTED", "reason": reason,
+               "execution": execution_environment(platform_name),
                "options": {"allowCacheOverBudget": bool(allow_cache_over_budget)},
                "gates": [{key: row.get(key) for key in ("Stage", "Name", "Required", "Status", "ExitCode")}
                          for row in rows]}
@@ -839,8 +853,10 @@ def build_report(run_id, started_utc, generated_utc, completed_utc, stage, args,
                          "previousMarker": None, "initialBytes": None, "finalBytes": None,
                          "budgetBytes": CARGO_TARGET_BUDGET, "status": "NotRun",
                          "reason": "Cargo target was not prepared"}
+    execution = execution_environment(context_value["platform"])
     return {
         "schemaVersion": 2, "completed": True, "runId": run_id,
+        "execution": execution,
         "runStartedUtc": started_utc, "generatedUtc": generated_utc,
         "completedUtc": completed_utc, "stage": stage, "status": assessed["status"],
         "score": assessed["score"], "attestationScope": "local",
@@ -888,8 +904,8 @@ def build_report(run_id, started_utc, generated_utc, completed_utc, stage, args,
         },
         "options": {"advisoryFormat": bool(args.advisory_format),
                     "strictGitState": bool(args.strict_git_state), "skipAudit": bool(args.skip_audit),
-                    "inContainer": os.environ.get("CLAW_VERIFY") == "1",
-                    "containerImage": os.environ.get("CLAW_VERIFY_IMAGE") or None,
+                    "inContainer": execution["inContainer"],
+                    "containerImage": execution["containerImage"],
                     "allowCacheOverBudget": bool(args.allow_cache_over_budget),
                     "windowsGnuToolchain": context_value["windowsGnu"],
                     "uvVersionMatches": toolchain["uv"]["ExitCode"] == 0},
@@ -1038,20 +1054,20 @@ def main(argv=None, *, interpreter_resolver=resolve_pinned_python,
                 complete_target(target_provenance, initial, lock, args.allow_cache_over_budget)
                 write_aborted(report_info["path"], run_id, args.stage, started_utc, rows,
                               f"gate process returned cancellation exit code {cancel_code}", target_provenance,
-                              args.allow_cache_over_budget)
+                              args.allow_cache_over_budget, context_value["platform"])
                 return cancel_code
         except RunCancelled as error:
             remaining_steps = plan["steps"][len(rows):]
             rows.extend(new_not_run_rows(remaining_steps, plan["selectedStages"], "run cancelled before this gate started"))
             complete_target(target_provenance, initial, lock, args.allow_cache_over_budget)
             receipt = write_aborted(report_info["path"], run_id, args.stage, started_utc, rows, str(error),
-                                    target_provenance, args.allow_cache_over_budget)
+                                    target_provenance, args.allow_cache_over_budget, context_value["platform"])
             print(f"Quality run aborted; receipt: {receipt}", file=sys.stderr)
             return error.exit_code
         except Exception as error:
             complete_target(target_provenance, initial, lock, args.allow_cache_over_budget)
             receipt = write_aborted(report_info["path"], run_id, args.stage, started_utc, rows, str(error),
-                                    target_provenance, args.allow_cache_over_budget)
+                                    target_provenance, args.allow_cache_over_budget, context_value["platform"])
             print(f"Quality run aborted; receipt: {receipt}; {error}", file=sys.stderr)
             return 1
         finally:
@@ -1094,7 +1110,7 @@ def main(argv=None, *, interpreter_resolver=resolve_pinned_python,
         if report_info is not None:
             try:
                 receipt = write_aborted(report_info["path"], run_id, args.stage, started_utc, rows, str(error),
-                                        target_provenance, args.allow_cache_over_budget)
+                                        target_provenance, args.allow_cache_over_budget, context_value["platform"])
                 print(f"Quality run aborted; receipt: {receipt}; {error}", file=sys.stderr)
             except Exception as receipt_error:
                 print(f"Quality run aborted and receipt publication failed: {receipt_error}; {error}", file=sys.stderr)

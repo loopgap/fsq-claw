@@ -24,6 +24,32 @@ def context(platform='windows', **changes):
 
 
 class QualityPlanTests(unittest.TestCase):
+    def test_microduck_build_contract_binds_test_and_patch_content(self):
+        spec = importlib.util.spec_from_file_location('gated_quality_check', ROOT / 'scripts/quality-check.py')
+        quality = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(quality)
+        catalog = json.loads((ROOT / 'scripts/quality-gates.json').read_text(encoding='utf-8'))
+        inputs = ('integrations/microduck/tests/test_build_cache.py',
+                  'integrations/microduck/patches/robotd-agent.patch')
+        bound, conservative = quality.gated_input_set(ROOT, catalog)
+        self.assertFalse(conservative)
+        for name in inputs:
+            with self.subTest(input=name):
+                self.assertIn(name, bound)
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as directory:
+            root = Path(directory)
+            for name in inputs:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'original')
+            for name in inputs:
+                with self.subTest(changed=name):
+                    before = quality.gated_snapshot(root, catalog)
+                    (root / name).write_bytes(b'changed')
+                    after = quality.gated_snapshot(root, catalog)
+                    self.assertNotEqual(before['gatedFingerprint'], after['gatedFingerprint'])
+                    self.assertEqual(before['gatedInputs'], after['gatedInputs'])
+
     def test_native_gui_is_required_once_and_runs_without_web_dependencies(self):
         for platform in ('windows', 'linux', 'macos'):
             with self.subTest(platform=platform):

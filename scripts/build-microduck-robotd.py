@@ -140,7 +140,11 @@ def build(args):
         raise ValueError("CARGO_TARGET_DIR is not a directory")
 
     patch = Path(__file__).resolve().parents[1] / "integrations/microduck/patches/robotd-agent.patch"
-    patch_hash = sha256(patch)
+    patch_bytes = patch.read_bytes()
+    original_patch_hash = hashlib.sha256(patch_bytes).hexdigest()
+    # This fixed Rust patch uses LF; existing Windows checkouts may contain CRLF.
+    patch_bytes = patch_bytes.replace(b"\r\n", b"\n")
+    patch_hash = hashlib.sha256(patch_bytes).hexdigest()
     temporary_root = Path(os.environ["TMPDIR"] if "TMPDIR" in os.environ else tempfile.gettempdir())
     if not temporary_root.is_absolute() or not temporary_root.is_dir():
         raise ValueError("TMPDIR must name an existing absolute directory")
@@ -161,10 +165,13 @@ def build(args):
     # The exclusive, stable source path also keeps Cargo path fingerprints stable.
     workspace.mkdir(mode=0o700)
     try:
+        normalized_patch = workspace / "robotd-agent.patch"
+        normalized_patch.write_bytes(patch_bytes)
         archive = workspace / "source.tar"
         snapshot = workspace / "source"
         snapshot.mkdir(mode=0o700)
-        run([*git, "-C", str(source), "archive", "--format=tar", "--output", str(archive), SOURCE_COMMIT],
+        run([*git, "-c", "core.autocrlf=false", "-C", str(source), "archive", "--format=tar",
+             "--output", str(archive), SOURCE_COMMIT],
             cwd=source, env=env)
         archive_hash = sha256(archive)
         with tarfile.open(archive, "r:") as stream:
@@ -172,16 +179,16 @@ def build(args):
         lock = snapshot / "Cargo.lock"
         lock_hash = sha256(lock)
         apply_env = dict(env, GIT_CEILING_DIRECTORIES=str(workspace))
-        run([*git, "apply", "--check", str(patch)], cwd=snapshot, env=apply_env)
-        run([*git, "apply", str(patch)], cwd=snapshot, env=apply_env)
-        if sha256(lock) != lock_hash or sha256(patch) != patch_hash:
+        run([*git, "apply", "--check", str(normalized_patch)], cwd=snapshot, env=apply_env)
+        run([*git, "apply", str(normalized_patch)], cwd=snapshot, env=apply_env)
+        if sha256(lock) != lock_hash or sha256(patch) != original_patch_hash:
             raise ValueError("The agent patch or original upstream Cargo.lock changed")
         versions = {tool: run([tool, "--version"], cwd=snapshot, env=env, capture=True)
                     for tool in ("rustc", "cargo")}
         command = ["cargo", "rustc", "--locked", "--offline", "--release", "-p", "robotd",
                    "--bin", "robotd", "--target", args.target, "--", "-C", "link-arg=-Wl,-rpath," + RUNPATH]
         run(command, cwd=snapshot, env=env)
-        if sha256(lock) != lock_hash or sha256(patch) != patch_hash:
+        if sha256(lock) != lock_hash or sha256(patch) != original_patch_hash:
             raise ValueError("The build changed the agent patch or original upstream Cargo.lock")
         binary = workspace / "robotd"
         shutil.copyfile(target_dir / args.target / "release/robotd", binary)
