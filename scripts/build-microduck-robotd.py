@@ -170,7 +170,8 @@ def build(args):
         archive = workspace / "source.tar"
         snapshot = workspace / "source"
         snapshot.mkdir(mode=0o700)
-        run([*git, "-C", str(source), "archive", "--format=tar", "--output", str(archive), SOURCE_COMMIT],
+        run([*git, "-c", "core.autocrlf=false", "-C", str(source), "archive", "--format=tar",
+             "--output", str(archive), SOURCE_COMMIT],
             cwd=source, env=env)
         archive_hash = sha256(archive)
         with tarfile.open(archive, "r:") as stream:

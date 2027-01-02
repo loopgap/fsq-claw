@@ -381,6 +381,8 @@ arguments = sys.argv[1:]
 with open(os.environ["CLAW_TEST_ROBOTD_GIT_CALLS"], "a") as stream:
     stream.write(json.dumps({"arguments": arguments, "cwd": str(Path.cwd())}) + "\\n")
 args = [arg for arg in arguments if arg != "--no-optional-locks"]
+if args[:2] == ["-c", "core.autocrlf=false"]:
+    args = args[2:]
 if args[:1] == ["-C"]:
     args = args[2:]
 mode = os.environ.get("CLAW_TEST_ROBOTD_MODE", "")
@@ -396,15 +398,18 @@ if args[0] == "rev-parse":
 elif args[0] == "archive":
     assert args[-1] == os.environ["CLAW_TEST_ROBOTD_COMMIT"], args
     archive = Path(args[args.index("--output") + 1])
-    with tarfile.open(archive, "w") as stream:
-        files = {"Cargo.toml": b'[workspace]\\nmembers = ["robotd"]\\n',
-                 "Cargo.lock": os.environ["CLAW_TEST_ROBOTD_LOCK"].encode(),
-                 "robotd/Cargo.toml": b'[package]\\nname = "robotd"\\nversion = "0.0.0"\\n',
-                 "robotd/src/main.rs": b'fn main() {}\\n'}
-        for name, body in files.items():
-            entry = tarfile.TarInfo(name)
-            entry.size = len(body)
-            stream.addfile(entry, io.BytesIO(body))
+    if os.environ.get("CLAW_TEST_ROBOTD_REAL_GIT"):
+        subprocess.run([os.environ["CLAW_TEST_ROBOTD_REAL_GIT"], *arguments], check=True)
+    else:
+        with tarfile.open(archive, "w") as stream:
+            files = {"Cargo.toml": b'[workspace]\\nmembers = ["robotd"]\\n',
+                     "Cargo.lock": os.environ["CLAW_TEST_ROBOTD_LOCK"].encode(),
+                     "robotd/Cargo.toml": b'[package]\\nname = "robotd"\\nversion = "0.0.0"\\n',
+                     "robotd/src/main.rs": b'fn main() {}\\n'}
+            for name, body in files.items():
+                entry = tarfile.TarInfo(name)
+                entry.size = len(body)
+                stream.addfile(entry, io.BytesIO(body))
     Path(os.environ["CLAW_TEST_ROBOTD_ARCHIVE_HASH"]).write_text(hashlib.sha256(archive.read_bytes()).hexdigest())
 elif args[0] == "apply":
     assert args[-1].endswith("robotd-agent.patch"), args
@@ -630,26 +635,47 @@ else:
         self.assertIsNotNone(real_git, "real Git is required for archive patch isolation")
         subprocess.run([real_git, "init", "-q", str(self.root)], check=True,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run([real_git, "init", "-q", str(self.source)], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        (self.source / "robotd/src").mkdir(parents=True)
+        (self.source / "Cargo.toml").write_bytes(b'[workspace]\nmembers = ["robotd"]\n')
+        (self.source / "Cargo.lock").write_bytes(self.lock)
+        (self.source / "robotd/Cargo.toml").write_bytes(
+            b'[package]\nname = "robotd"\nversion = "0.0.0"\n')
+        (self.source / "robotd/src/main.rs").write_bytes(b'fn main() {}\n')
+        subprocess.run([real_git, "-C", str(self.source), "-c", "core.autocrlf=false", "add",
+                        "Cargo.toml", "Cargo.lock", "robotd"], check=True, capture_output=True)
+        subprocess.run([real_git, "-C", str(self.source), "-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"],
+                       check=True, capture_output=True)
+        commit = subprocess.check_output([real_git, "-C", str(self.source), "rev-parse", "HEAD"], text=True).strip()
+        tree = subprocess.check_output([real_git, "-C", str(self.source), "rev-parse", "HEAD^{tree}"], text=True).strip()
+        self.environment.update(CLAW_TEST_ROBOTD_COMMIT=commit, CLAW_TEST_ROBOTD_TREE=tree)
         copied_root = self.root / "builder-copy"
         (copied_root / "scripts").mkdir(parents=True)
         copied_script = copied_root / "scripts/build-microduck-robotd.py"
-        copied_script.write_bytes(self.script.read_bytes())
+        copied_script.write_bytes(self.script.read_bytes().replace(self.commit.encode(), commit.encode())
+                                  .replace(self.tree.encode(), tree.encode()))
         patch = copied_root / "integrations/microduck/patches/robotd-agent.patch"
         patch.parent.mkdir(parents=True)
         patch_bytes = (b"diff --git a/robotd/src/main.rs b/robotd/src/main.rs\n"
                        b"--- a/robotd/src/main.rs\n+++ b/robotd/src/main.rs\n"
                        b"@@ -1 +1 @@\n-fn main() {}\n+fn main() { /* applied */ }\n")
         self.script = copied_script
-        previous_cwd = None
-        for newline, mode in itertools.product((b"\n", b"\r\n"),
+        previous_cwd, previous_archive = None, None
+        for autocrlf, newline, mode in itertools.product(("false", "true"), (b"\n", b"\r\n"),
                                                 ("", "patch-input-change", "cargo-patch-input-change")):
-            with self.subTest(newline=newline, mode=mode):
+            with self.subTest(autocrlf=autocrlf, newline=newline, mode=mode):
+                subprocess.run([real_git, "-C", str(self.source), "config", "core.autocrlf", autocrlf],
+                               check=True, capture_output=True)
                 original = patch_bytes.replace(b"\n", newline)
                 patch.write_bytes(original)
                 overrides = {"CLAW_TEST_ROBOTD_REAL_GIT": real_git,
                              "CLAW_TEST_ROBOTD_PATCH": str(patch)}
                 with mock.patch.dict(self.environment, overrides):
-                    result, output = self.invoke(f"outer-repository-{len(newline)}-{mode}", mode=mode)
+                    result, output = self.invoke(f"outer-repository-{autocrlf}-{len(newline)}-{mode}", mode=mode)
+                self.assertEqual(subprocess.check_output(
+                    [real_git, "-C", str(self.source), "config", "core.autocrlf"], text=True).strip(), autocrlf)
                 self.assertEqual(result.returncode, 1 if mode else 0, result.stdout + result.stderr)
                 if mode:
                     self.assertIn("agent patch or original upstream Cargo.lock", result.stderr)
@@ -663,6 +689,10 @@ else:
                     self.assertEqual(capture["cwd"], previous_cwd)
                 previous_cwd = capture["cwd"]
                 metadata = json.loads((output / "build.json").read_text())
+                if previous_archive is not None:
+                    self.assertEqual(metadata["archiveSha256"], previous_archive)
+                previous_archive = metadata["archiveSha256"]
+                self.assertEqual(metadata["originalCargoLockSha256"], hashlib.sha256(self.lock).hexdigest())
                 self.assertEqual(metadata["agentPatchSha256"], hashlib.sha256(patch_bytes).hexdigest())
                 self.assertEqual(patch.read_bytes(), original)
 
